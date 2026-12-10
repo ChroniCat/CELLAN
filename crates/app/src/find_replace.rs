@@ -772,6 +772,61 @@ pub(crate) fn replace_comment_text_at_opts(
 // ============================================================================
 
 const FIND_INPUT_ID_KEY: &str = "find_dialog_query_input_id";
+const FIND_COMPACT_BAR_KEY: &str = "find_dialog_compact_bar_mode";
+const FIND_COMPACT_FOCUS_KEY: &str = "find_compact_bar_request_focus";
+
+/// 读取当前是否处于右上角精简悬浮查找条模式（默认 `false`，保持既有完整对话框默认行为）。
+pub(crate) fn is_compact_find_bar(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(FIND_COMPACT_BAR_KEY)))
+        .unwrap_or(false)
+}
+
+/// 切换精简悬浮查找条模式，并在切换时自动请求搜索框聚焦。
+pub(crate) fn set_compact_find_bar(ctx: &egui::Context, compact: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(FIND_COMPACT_BAR_KEY), compact);
+        d.insert_temp(egui::Id::new(FIND_COMPACT_FOCUS_KEY), true);
+    });
+}
+
+/// 翻转精简悬浮查找条模式并返回切换后的状态。
+#[allow(dead_code)]
+pub(crate) fn toggle_compact_find_bar(ctx: &egui::Context) -> bool {
+    let next = !is_compact_find_bar(ctx);
+    set_compact_find_bar(ctx, next);
+    next
+}
+
+/// 计算右上角精简悬浮查找条的视口内安全矩形（始终严格裁剪在屏幕边界内）。
+pub(crate) fn compute_compact_find_bar_rect(screen: Rect) -> Rect {
+    let safe = screen.shrink(8.0);
+    let w = 436.0_f32.min(safe.width().max(220.0));
+    let h = 38.0_f32;
+    let x = (safe.right() - w - 8.0).clamp(safe.left(), (safe.right() - w).max(safe.left()));
+    let y = (screen.top() + 84.0).clamp(safe.top(), (safe.bottom() - h).max(safe.top()));
+    Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h))
+}
+
+/// 为精简查找条格式化紧凑匹配计数（如 `1/12`、`–/12`、`0/0`），返回 `(文案, 是否零命中)`。
+pub(crate) fn format_compact_match_counter(
+    hits: Option<&[Hit]>,
+    cur: Hit,
+    order: SearchOrder,
+    has_query: bool,
+) -> Option<(String, bool)> {
+    if !has_query {
+        return None;
+    }
+    let hits = hits?;
+    if hits.is_empty() {
+        return Some(("0/0".to_owned(), true));
+    }
+    if let Some(idx) = sheetcore::search::position(hits, cur, order) {
+        Some((format!("{}/{}", idx + 1, hits.len()), false))
+    } else {
+        Some((format!("–/{}", hits.len()), false))
+    }
+}
 
 pub(crate) enum FindUiAction {
     FindNext { backwards: bool },
@@ -822,6 +877,7 @@ pub(crate) fn consume_find_result_step_key(
         || !(find_input_focused || find.dialog_kb_active)
         || !find.has_query()
         || find.results_collapsed
+        || (is_compact_find_bar(ctx) && find.tab == 0)
         || ctx.memory(|m| m.any_popup_open())
     {
         return None;
@@ -854,7 +910,11 @@ pub(crate) fn should_refresh_inline_hits(
     has_current_hits: bool,
     is_indexing: bool,
 ) -> bool {
-    if !find.has_query() || find.results_collapsed || find_jobs.find_scan.is_some() {
+    let compact_find = is_compact_find_bar(ctx) && find.tab == 0;
+    if !find.has_query()
+        || (find.results_collapsed && !compact_find)
+        || find_jobs.find_scan.is_some()
+    {
         return false;
     }
     if find.results_dirty {
@@ -874,16 +934,499 @@ pub(crate) fn should_refresh_inline_hits(
     }
 }
 
-/// 查找/替换窗口（内置选区范围感知与内嵌结果列表，支持直接点选任意命中行定位）。
-pub(crate) fn show_find_dialog(
+/// 精简悬浮查找条模式（VS Code / 飞书表格风格单行胶囊，贴靠视口右上角）。
+fn show_compact_find_bar(
     ctx: &egui::Context,
     ui_ctx: &mut FindUiCtx<'_>,
 ) -> Vec<FindUiAction> {
     let mut actions = Vec::new();
     let find_input_id_key = egui::Id::new(FIND_INPUT_ID_KEY);
+    let focus_req_key = egui::Id::new(FIND_COMPACT_FOCUS_KEY);
+    let now = ctx.input(|i| i.time);
+    let en = crate::i18n::is_en();
+    let pal = theme::palette();
+
+    let mut close = false;
+    let mut do_find = false;
+    let mut do_prev = false;
+    let mut expand_full = false;
+    let mut text_changed = false;
+    let mut request_refresh = false;
+
+    let screen = ctx.screen_rect();
+    let bar_rect = compute_compact_find_bar_rect(screen);
+    let bar_w = bar_rect.width();
+
+    let area_id = egui::Id::new("find_compact_floating_bar");
+    let want_focus = ctx
+        .data(|d| d.get_temp::<bool>(focus_req_key))
+        .unwrap_or(false);
+    if want_focus {
+        ctx.data_mut(|d| d.insert_temp(focus_req_key, false));
+    }
+
+    let prev_case = ui_ctx.find.match_case;
+    let current_hits_for_bar = if ui_ctx.find.has_query() {
+        ui_ctx.current_hits.clone()
+    } else {
+        None
+    };
+    if ui_ctx.is_indexing {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let indexing =
+        ui_ctx.find.has_query() && (ui_ctx.is_indexing || ui_ctx.find.debounce_since.is_some());
+
+    egui::Area::new(area_id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(bar_rect.min)
+        .default_size(bar_rect.size())
+        .constrain_to(screen.shrink(4.0))
+        .fade_in(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let stroke_w = if pal.theme == theme::AppTheme::HighContrast {
+                1.5_f32
+            } else {
+                1.0_f32
+            };
+            let stroke_col = if pal.theme == theme::AppTheme::HighContrast {
+                pal.accent
+            } else {
+                pal.card_border
+            };
+            egui::Frame::NONE
+                .fill(pal.dialog_bg)
+                .stroke(Stroke::new(stroke_w, stroke_col))
+                .corner_radius(egui::CornerRadius::same(crate::tokens::surface::DIALOG_R))
+                .shadow(ui_kit::popup_shadow(pal))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_min_width((bar_w - 16.0).max(200.0));
+                    ui.set_max_width((bar_w - 16.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let has_query = ui_ctx.find.has_query();
+
+                        let compact_icon_btn = |ui: &mut egui::Ui,
+                                                id_salt: &str,
+                                                enabled: bool,
+                                                active: Option<bool>,
+                                                tip: &str,
+                                                paint_glyph: &dyn Fn(&mut egui::Ui, Rect, Color32)|
+                         -> egui::Response {
+                            let sense = if enabled { Sense::click() } else { Sense::hover() };
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
+                            if enabled && resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let is_on = active == Some(true);
+                            let hov_t = ui_kit::anim_hover(
+                                ui.ctx(),
+                                resp.id.with(id_salt),
+                                enabled && resp.hovered(),
+                            );
+                            let base_bg = if is_on {
+                                pal.accent_tint
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let bg = if !enabled {
+                                Color32::TRANSPARENT
+                            } else if resp.is_pointer_button_down_on() {
+                                pal.pressed
+                            } else {
+                                ui_kit::lerp_color(base_bg, pal.hover, hov_t)
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 4.0, bg);
+                            }
+                            if is_on {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    4.0,
+                                    Stroke::new(1.0_f32, pal.accent_border()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let fg = if !enabled {
+                                ui_kit::disabled_color(pal)
+                            } else if is_on {
+                                pal.accent
+                            } else if resp.hovered() {
+                                pal.text
+                            } else {
+                                pal.text_weak
+                            };
+                            paint_glyph(ui, rect, fg);
+                            ui_kit::focus_ring(ui, &resp, rect, 4.0);
+                            ui_kit::a11y_name(&resp, tip, enabled, active);
+                            if resp.hovered() || resp.contains_pointer() {
+                                resp.on_hover_text(tip)
+                            } else {
+                                resp
+                            }
+                        };
+
+                        let paint_vsep = |ui: &mut egui::Ui| {
+                            let (sr, _) =
+                                ui.allocate_exact_size(Vec2::new(3.0, 20.0), Sense::hover());
+                            ui.painter().vline(
+                                sr.center().x,
+                                (sr.top() + 3.0)..=(sr.bottom() - 3.0),
+                                Stroke::new(1.0_f32, pal.chrome_separator()),
+                            );
+                        };
+
+                        // 右侧动作区固定排布，左侧搜索输入区自适应吃满剩余宽度
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ui_kit::close_icon_button(
+                                ui,
+                                if en { "Close Find (Esc)" } else { "关闭查找 (Esc)" },
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                            if compact_icon_btn(
+                                ui,
+                                "expand",
+                                true,
+                                None,
+                                if en {
+                                    "Expand to full Find & Replace dialog"
+                                } else {
+                                    "展开完整查找与替换对话框"
+                                },
+                                &|ui, rect, fg| {
+                                    ui_icons::draw_mono(
+                                        ui.painter(),
+                                        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+                                        ui_icons::Icon::ShowDetail,
+                                        fg,
+                                    );
+                                },
+                            )
+                            .clicked()
+                            {
+                                expand_full = true;
+                            }
+                            paint_vsep(ui);
+                            if compact_icon_btn(
+                                ui,
+                                "next",
+                                has_query,
+                                None,
+                                if en {
+                                    "Next match (Enter)"
+                                } else {
+                                    "查找下一个 (Enter)"
+                                },
+                                &|ui, rect, fg| {
+                                    ui_kit::caret(ui, rect.center(), fg);
+                                },
+                            )
+                            .clicked()
+                            {
+                                do_find = true;
+                            }
+                            if compact_icon_btn(
+                                ui,
+                                "prev",
+                                has_query,
+                                None,
+                                if en {
+                                    "Previous match (Shift+Enter)"
+                                } else {
+                                    "查找上一个 (Shift+Enter)"
+                                },
+                                &|ui, rect, fg| {
+                                    ui_kit::caret_up(ui, rect.center(), fg);
+                                },
+                            )
+                            .clicked()
+                            {
+                                do_prev = true;
+                            }
+                            if compact_icon_btn(
+                                ui,
+                                "case",
+                                true,
+                                Some(ui_ctx.find.match_case),
+                                if en { "Match case" } else { "区分大小写" },
+                                &|ui, rect, fg| {
+                                    let g = ui.painter().layout_no_wrap(
+                                        "Aa".to_owned(),
+                                        ui_kit::medium_in(ui.ctx(), 11.0),
+                                        fg,
+                                    );
+                                    let pos = Align2::CENTER_CENTER
+                                        .anchor_size(rect.center(), g.size())
+                                        .min;
+                                    ui.painter().galley(pos, g, fg);
+                                },
+                            )
+                            .clicked()
+                            {
+                                ui_ctx.find.match_case = !ui_ctx.find.match_case;
+                                ui_ctx.find.dialog_kb_active = true;
+                            }
+                            paint_vsep(ui);
+
+                            // 匹配计数徽章（例如 1/12 或 0/0）
+                            let cur_hit = Hit {
+                                sheet: ui_ctx.sheet_idx,
+                                row: ui_ctx.sel.0,
+                                col: ui_ctx.sel.1,
+                            };
+                            if let Some((cnt_txt, is_zero)) = format_compact_match_counter(
+                                current_hits_for_bar.as_deref().map(|v| v.as_slice()),
+                                cur_hit,
+                                ui_ctx.find.search_order(),
+                                has_query,
+                            ) {
+                                let cnt_col = if is_zero { pal.err_fg } else { pal.text_weak };
+                                ui.label(
+                                    egui::RichText::new(cnt_txt)
+                                        .font(FontId::monospace(11.0))
+                                        .color(cnt_col),
+                                );
+                            } else if indexing {
+                                ui.spinner();
+                            }
+
+                            // 左侧：搜索图标 + 单行输入框 + 清空按钮
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(16.0, 24.0), Sense::hover());
+                                let input_id_prev =
+                                    ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key));
+                                let prev_focused = input_id_prev
+                                    .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+                                ui_icons::draw_mono(
+                                    ui.painter(),
+                                    Rect::from_center_size(ic_rect.center(), Vec2::splat(14.0)),
+                                    ui_icons::Icon::Find,
+                                    if prev_focused { pal.accent } else { pal.text_weak },
+                                );
+                                let clear_reserve = if ui_ctx.find.find.is_empty() {
+                                    0.0
+                                } else {
+                                    20.0
+                                };
+                                let edit_w = (ui.available_width() - clear_reserve).max(72.0);
+                                let margin = egui::Margin::symmetric(4, 3);
+                                let shape = ui.painter().add(egui::Shape::Noop);
+                                let mut r = ui_kit::singleline_edit(ui, &mut ui_ctx.find.find, |te| {
+                                    te.frame(false)
+                                        .margin(margin)
+                                        .min_size(Vec2::new(edit_w, 26.0))
+                                        .desired_width(edit_w)
+                                        .vertical_align(egui::Align::Center)
+                                        .font(FontId::proportional(ui_kit::T_BODY))
+                                        .text_color(pal.text)
+                                        .hint_text(
+                                            egui::RichText::new(if en {
+                                                "Find in sheet…"
+                                            } else {
+                                                "查找…"
+                                            })
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                        )
+                                });
+                                r.rect += margin;
+                                let focused = r.has_focus();
+                                ui.painter().set(
+                                    shape,
+                                    egui::epaint::RectShape::new(
+                                        r.rect,
+                                        4.0,
+                                        if focused {
+                                            pal.grid_bg
+                                        } else {
+                                            pal.surface_subtle()
+                                        },
+                                        if focused {
+                                            Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+                                        } else {
+                                            Stroke::new(1.0_f32, pal.chrome_separator())
+                                        },
+                                        egui::StrokeKind::Inside,
+                                    ),
+                                );
+                                ui_kit::autofocus(ui, &r);
+                                if want_focus {
+                                    r.request_focus();
+                                }
+                                ctx.data_mut(|d| d.insert_temp(find_input_id_key, r.id));
+                                if r.has_focus() || r.clicked() {
+                                    ui_ctx.find.dialog_kb_active = true;
+                                }
+                                text_changed = r.changed();
+
+                                let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), r.id);
+                                let any_popup = ui.ctx().memory(|m| m.any_popup_open());
+                                if !ime_busy
+                                    && !any_popup
+                                    && (r.lost_focus() || r.has_focus())
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    let shift = ui.input(|i| {
+                                        i.modifiers.shift
+                                            || i.events.iter().any(|ev| {
+                                                matches!(
+                                                    ev,
+                                                    egui::Event::Key {
+                                                        key: Key::Enter,
+                                                        pressed: true,
+                                                        modifiers,
+                                                        ..
+                                                    } if modifiers.shift
+                                                )
+                                            })
+                                    });
+                                    if shift {
+                                        do_prev = true;
+                                    } else {
+                                        do_find = true;
+                                    }
+                                    r.request_focus();
+                                    ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                                        i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
+                                    });
+                                }
+                                if !ime_busy
+                                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                                {
+                                    close = true;
+                                }
+                                if !ui_ctx.find.find.is_empty() {
+                                    let (cr, cresp) =
+                                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                    if cresp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let chov = ui_kit::anim_hover(
+                                        ui.ctx(),
+                                        cresp.id.with("cclr"),
+                                        cresp.hovered(),
+                                    );
+                                    let cbg = ui_kit::lerp_color(
+                                        Color32::TRANSPARENT,
+                                        pal.hover,
+                                        chov,
+                                    );
+                                    if cbg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(cr, 3.0, cbg);
+                                    }
+                                    ui_icons::draw_mono(
+                                        ui.painter(),
+                                        Rect::from_center_size(cr.center(), Vec2::splat(12.0)),
+                                        ui_icons::Icon::Close,
+                                        if cresp.hovered() {
+                                            pal.text
+                                        } else {
+                                            pal.text_weak
+                                        },
+                                    );
+                                    let clr_tip = if en { "Clear search" } else { "清空搜索" };
+                                    ui_kit::a11y_name(&cresp, clr_tip, true, None);
+                                    if cresp.on_hover_text(clr_tip).clicked() {
+                                        ui_ctx.find.find.clear();
+                                        text_changed = true;
+                                        r.request_focus();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+
+    if text_changed {
+        ui_ctx.find.dialog_kb_active = true;
+        if !ui_ctx.find.has_query() {
+            ui_ctx.find.debounce_since = None;
+            ui_ctx.find.results_dirty = false;
+            if ui_ctx.find_jobs.find_scan.is_none() {
+                ui_ctx.find_jobs.find_navigation = None;
+            }
+            ui_ctx.find.hits = 0;
+            ui_ctx.find.find_all = Default::default();
+            ui_ctx.current_hits = None;
+        } else {
+            ui_ctx.find.debounce_since = Some(now);
+        }
+    }
+    if ui_ctx.find.match_case != prev_case && ui_ctx.find.has_query() {
+        ui_ctx.find.results_dirty = true;
+    }
+    if !do_find
+        && !do_prev
+        && should_refresh_inline_hits(
+            ctx,
+            ui_ctx.find,
+            ui_ctx.find_jobs,
+            now,
+            ui_ctx.current_hits.is_some(),
+            ui_ctx.is_indexing,
+        )
+    {
+        request_refresh = true;
+    }
+    if expand_full {
+        set_compact_find_bar(ctx, false);
+        ctx.request_repaint();
+    }
+    if do_find {
+        ui_ctx.find.dialog_kb_active = true;
+        ui_ctx.find.debounce_since = None;
+        ui_ctx.find.results_dirty = false;
+        actions.push(FindUiAction::FindNext { backwards: false });
+    }
+    if do_prev {
+        ui_ctx.find.dialog_kb_active = true;
+        ui_ctx.find.debounce_since = None;
+        ui_ctx.find.results_dirty = false;
+        actions.push(FindUiAction::FindNext { backwards: true });
+    }
+    if request_refresh && !do_find && !do_prev {
+        ui_ctx.find.results_dirty = false;
+        actions.push(FindUiAction::RefreshInlineHits);
+    }
+    if close {
+        ui_ctx.find.open = false;
+        ui_ctx.find_jobs.find_navigation = None;
+        ui_ctx.find.find_all_open = false;
+        ui_ctx.find.debounce_since = None;
+        ui_ctx.find.dialog_kb_active = false;
+        if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        ctx.memory_mut(|m| m.stop_text_input());
+    }
+    actions
+}
+
+/// 查找/替换窗口（内置选区范围感知与内嵌结果列表，支持直接点选任意命中行定位；
+/// 支持一键切换右上角精简悬浮查找条模式）。
+pub(crate) fn show_find_dialog(
+    ctx: &egui::Context,
+    ui_ctx: &mut FindUiCtx<'_>,
+) -> Vec<FindUiAction> {
+    if is_compact_find_bar(ctx) && ui_ctx.find.tab == 0 {
+        return show_compact_find_bar(ctx, ui_ctx);
+    }
+    let mut actions = Vec::new();
+    let find_input_id_key = egui::Id::new(FIND_INPUT_ID_KEY);
     let now = ctx.input(|i| i.time);
     let mut open = true;
     let mut close = false;
+    let mut switch_to_compact = false;
     let mut do_find = false;
     let mut do_prev = false;
     let mut do_repl = false;
@@ -912,7 +1455,32 @@ pub(crate) fn show_find_dialog(
             } else {
                 ["查找", "替换"]
             };
-            ui_kit::dialog_tabs(ui, &mut ui_ctx.find.tab, &tabs);
+            ui.horizontal(|ui| {
+                let pill_reserve = if en { 98.0_f32 } else { 78.0_f32 };
+                let tabs_w = (ui.available_width() - pill_reserve).max(180.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(tabs_w, 34.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui_kit::dialog_tabs(ui, &mut ui_ctx.find.tab, &tabs);
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_kit::pill(
+                        ui,
+                        if en { "Compact Bar" } else { "精简浮条" },
+                        if en {
+                            "Switch to compact top-right floating Find bar"
+                        } else {
+                            "切换为右上角精简悬浮查找条"
+                        },
+                    )
+                    .clicked()
+                    {
+                        switch_to_compact = true;
+                    }
+                });
+            });
             ui.add_space(4.0);
             let mut text_changed = false;
             ui_kit::field(ui, if en { "Find what" } else { "查找内容" }, |ui| {
@@ -1885,6 +2453,12 @@ pub(crate) fn show_find_dialog(
     } else if request_refresh && !do_find && !do_prev && !do_list {
         ui_ctx.find.results_dirty = false;
         actions.push(FindUiAction::RefreshInlineHits);
+    }
+
+    if switch_to_compact {
+        ui_ctx.find.tab = 0;
+        set_compact_find_bar(ctx, true);
+        ctx.request_repaint();
     }
 
     let now_open = open && !close;
@@ -3297,5 +3871,176 @@ mod tests {
         assert_eq!(find_hit_col_a_context(&wb, 0, 3, 1), col_a);
         assert_eq!(find_hit_col_a_context(&wb, 0, 3, 0), None);
         assert_eq!(find_hit_col_header_context(&wb, 0, 0, 1), None);
+    }
+
+    #[test]
+    fn compact_find_bar_mode_toggle_counter_and_navigation() {
+        let ctx = egui::Context::default();
+        assert!(!is_compact_find_bar(&ctx), "default find mode must stay full dialog");
+        assert!(toggle_compact_find_bar(&ctx));
+        assert!(is_compact_find_bar(&ctx));
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let bar_rect = compute_compact_find_bar_rect(screen);
+        assert!(bar_rect.right() <= screen.right());
+        assert!(bar_rect.left() >= screen.left());
+        assert!(bar_rect.top() >= screen.top());
+        assert!(bar_rect.bottom() <= screen.bottom());
+        // Narrow viewport still clamps inside screen
+        let narrow = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(300.0, 120.0));
+        let narrow_rect = compute_compact_find_bar_rect(narrow);
+        assert!(narrow_rect.left() >= narrow.left());
+        assert!(narrow_rect.right() <= narrow.right());
+        assert!(narrow_rect.top() >= narrow.top());
+        assert!(narrow_rect.bottom() <= narrow.bottom());
+
+        // Match counter formatting
+        let hits = vec![
+            Hit { sheet: 0, row: 0, col: 0 },
+            Hit { sheet: 0, row: 2, col: 1 },
+            Hit { sheet: 0, row: 5, col: 0 },
+        ];
+        assert_eq!(
+            format_compact_match_counter(Some(&hits), hits[0], SearchOrder::RowMajor, true),
+            Some(("1/3".into(), false))
+        );
+        assert_eq!(
+            format_compact_match_counter(Some(&hits), hits[1], SearchOrder::RowMajor, true),
+            Some(("2/3".into(), false))
+        );
+        assert_eq!(
+            format_compact_match_counter(
+                Some(&hits),
+                Hit { sheet: 0, row: 9, col: 9 },
+                SearchOrder::RowMajor,
+                true
+            ),
+            Some(("–/3".into(), false))
+        );
+        assert_eq!(
+            format_compact_match_counter(Some(&[]), hits[0], SearchOrder::RowMajor, true),
+            Some(("0/0".into(), true))
+        );
+        assert_eq!(
+            format_compact_match_counter(Some(&hits), hits[0], SearchOrder::RowMajor, false),
+            None
+        );
+
+        // Render compact bar & verify Enter / Shift+Enter navigation + Escape close
+        let wb = Workbook::new_blank();
+        let mut find = FindState {
+            open: true,
+            tab: 0,
+            find: "revenue".into(),
+            results_collapsed: true,
+            ..Default::default()
+        };
+        let mut jobs = FindJobsState::default();
+        assert!(
+            should_refresh_inline_hits(&ctx, &mut find, &jobs, 1.0, false, false),
+            "compact bar must still refresh hit counter even if results_collapsed is true"
+        );
+        assert_eq!(
+            consume_find_result_step_key(&ctx, false, &find),
+            None,
+            "compact bar must not steal arrow keys for hidden inline list"
+        );
+
+        let hits_arc = Arc::new(hits);
+        let run_bar = |events: Vec<egui::Event>, find: &mut FindState, jobs: &mut FindJobsState| {
+            let mut out = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(2.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ui_ctx = FindUiCtx {
+                        wb: &wb,
+                        sheet_idx: 0,
+                        sel: (0, 0),
+                        sel_rect: (0, 0, 0, 0),
+                        extra_sel: &[],
+                        find,
+                        find_jobs: jobs,
+                        current_hits: Some(Arc::clone(&hits_arc)),
+                        is_indexing: false,
+                        indexing_summary: false,
+                    };
+                    out = show_find_dialog(ctx, &mut ui_ctx);
+                },
+            );
+            out
+        };
+
+        // Frame 1-2 settle & focus input
+        let _ = run_bar(vec![], &mut find, &mut jobs);
+        let _ = run_bar(vec![], &mut find, &mut jobs);
+
+        // Press Enter -> FindNext { backwards: false }
+        let acts_next = run_bar(
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut find,
+            &mut jobs,
+        );
+        assert!(
+            acts_next
+                .iter()
+                .any(|a| matches!(a, FindUiAction::FindNext { backwards: false })),
+            "Enter in compact find bar should emit FindNext(false)"
+        );
+
+        // Press Shift+Enter -> FindNext { backwards: true }
+        let acts_prev = run_bar(
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            &mut find,
+            &mut jobs,
+        );
+        assert!(
+            acts_prev
+                .iter()
+                .any(|a| matches!(a, FindUiAction::FindNext { backwards: true })),
+            "Shift+Enter in compact find bar should emit FindNext(true)"
+        );
+
+        // Replace tab (tab == 1) falls back cleanly to full dialog without losing compact preference
+        find.tab = 1;
+        let _ = run_bar(vec![], &mut find, &mut jobs);
+        assert!(find.open);
+        assert!(is_compact_find_bar(&ctx));
+
+        // Return to Find tab and press Escape -> closes compact bar cleanly
+        find.tab = 0;
+        let _ = run_bar(vec![], &mut find, &mut jobs);
+        let _ = run_bar(
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut find,
+            &mut jobs,
+        );
+        assert!(!find.open, "Escape should close compact find bar");
+
+        // Toggle back to full dialog mode
+        assert!(!toggle_compact_find_bar(&ctx));
+        assert!(!is_compact_find_bar(&ctx));
     }
 }

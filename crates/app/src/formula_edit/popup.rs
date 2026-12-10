@@ -239,6 +239,161 @@ fn suggestion_name_job(
     job
 }
 
+/// Semantic function category for autocomplete row pills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormulaCategory {
+    Financial,
+    Lookup,
+    Statistical,
+    Logical,
+    Math,
+    Text,
+    DateTime,
+    Info,
+    Engineering,
+    Database,
+    Other,
+}
+
+/// Pure visual badge metadata for a spreadsheet function's category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FormulaCategoryBadge {
+    pub(crate) category: FormulaCategory,
+    pub(crate) zh: &'static str,
+    pub(crate) en: &'static str,
+}
+
+impl FormulaCategoryBadge {
+    pub(crate) fn label(self) -> &'static str {
+        crate::i18n::pick(self.zh, self.en)
+    }
+
+    /// Theme-aware `(fill, border, text)` colors across Light, EyeCare, Dark, and HighContrast.
+    pub(crate) fn colors(self, pal: theme::ThemePalette) -> (Color32, Color32, Color32) {
+        if pal.theme.resolve() == theme::AppTheme::HighContrast {
+            return (pal.surface_subtle(), pal.card_border, pal.text);
+        }
+        let dark = pal.theme.is_dark();
+        match self.category {
+            FormulaCategory::Financial => {
+                if dark {
+                    (Color32::from_rgb(20, 56, 44), Color32::from_rgb(44, 124, 96), Color32::from_rgb(110, 231, 183))
+                } else {
+                    (Color32::from_rgb(232, 249, 240), Color32::from_rgb(167, 232, 198), Color32::from_rgb(6, 118, 71))
+                }
+            }
+            FormulaCategory::Lookup => {
+                if dark {
+                    (Color32::from_rgb(24, 48, 84), Color32::from_rgb(56, 112, 186), Color32::from_rgb(147, 197, 253))
+                } else {
+                    (Color32::from_rgb(235, 244, 255), Color32::from_rgb(180, 212, 254), Color32::from_rgb(29, 78, 216))
+                }
+            }
+            FormulaCategory::Statistical => {
+                if dark {
+                    (Color32::from_rgb(48, 36, 82), Color32::from_rgb(112, 86, 184), Color32::from_rgb(196, 181, 253))
+                } else {
+                    (Color32::from_rgb(243, 238, 255), Color32::from_rgb(212, 198, 254), Color32::from_rgb(109, 40, 217))
+                }
+            }
+            FormulaCategory::Logical => {
+                if dark {
+                    (Color32::from_rgb(68, 46, 22), Color32::from_rgb(156, 108, 44), Color32::from_rgb(252, 211, 128))
+                } else {
+                    (Color32::from_rgb(254, 245, 228), Color32::from_rgb(248, 214, 152), Color32::from_rgb(161, 86, 10))
+                }
+            }
+            FormulaCategory::Math => {
+                if dark {
+                    (Color32::from_rgb(34, 40, 82), Color32::from_rgb(88, 100, 188), Color32::from_rgb(165, 180, 252))
+                } else {
+                    (Color32::from_rgb(238, 242, 255), Color32::from_rgb(194, 206, 254), Color32::from_rgb(67, 56, 202))
+                }
+            }
+            FormulaCategory::Text => {
+                if dark {
+                    (Color32::from_rgb(20, 56, 66), Color32::from_rgb(46, 128, 150), Color32::from_rgb(125, 224, 242))
+                } else {
+                    (Color32::from_rgb(232, 249, 252), Color32::from_rgb(165, 228, 240), Color32::from_rgb(14, 116, 144))
+                }
+            }
+            FormulaCategory::DateTime => {
+                if dark {
+                    (Color32::from_rgb(72, 32, 50), Color32::from_rgb(166, 76, 114), Color32::from_rgb(253, 164, 194))
+                } else {
+                    (Color32::from_rgb(255, 238, 242), Color32::from_rgb(252, 194, 208), Color32::from_rgb(190, 24, 93))
+                }
+            }
+            FormulaCategory::Info
+            | FormulaCategory::Engineering
+            | FormulaCategory::Database
+            | FormulaCategory::Other => (pal.surface_subtle(), pal.card_border, pal.text_weak),
+        }
+    }
+}
+
+/// Pure classification helper mapping a spreadsheet function name to its category badge.
+pub(crate) fn formula_category_badge(name: &str) -> FormulaCategoryBadge {
+    let trimmed = name.trim();
+    match sheetcore::formula::fncat::category(trimmed) {
+        "财务" => FormulaCategoryBadge {
+            category: FormulaCategory::Financial,
+            zh: "财务",
+            en: "Fin",
+        },
+        "查找与引用" => FormulaCategoryBadge {
+            category: FormulaCategory::Lookup,
+            zh: "查找",
+            en: "Lookup",
+        },
+        "统计" => FormulaCategoryBadge {
+            category: FormulaCategory::Statistical,
+            zh: "统计",
+            en: "Stat",
+        },
+        "逻辑" => FormulaCategoryBadge {
+            category: FormulaCategory::Logical,
+            zh: "逻辑",
+            en: "Logic",
+        },
+        "数学与三角函数" => FormulaCategoryBadge {
+            category: FormulaCategory::Math,
+            zh: "数学",
+            en: "Math",
+        },
+        "文本" => FormulaCategoryBadge {
+            category: FormulaCategory::Text,
+            zh: "文本",
+            en: "Text",
+        },
+        "日期与时间" => FormulaCategoryBadge {
+            category: FormulaCategory::DateTime,
+            zh: "日期",
+            en: "Date",
+        },
+        "信息" => FormulaCategoryBadge {
+            category: FormulaCategory::Info,
+            zh: "信息",
+            en: "Info",
+        },
+        "工程" => FormulaCategoryBadge {
+            category: FormulaCategory::Engineering,
+            zh: "工程",
+            en: "Eng",
+        },
+        "数据库" => FormulaCategoryBadge {
+            category: FormulaCategory::Database,
+            zh: "数据",
+            en: "DB",
+        },
+        _ => FormulaCategoryBadge {
+            category: FormulaCategory::Other,
+            zh: "函数",
+            en: "Fn",
+        },
+    }
+}
+
 fn draw_fx_badge(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -325,7 +480,7 @@ fn estimate_signature_height(
     let prefix_w = GRIP_W + GRIP_GAP + 18.0 + 6.0;
     let name_font = ui_kit::medium_in(ctx, tokens::text::BODY);
     let arg_font = FontId::proportional(tokens::text::SMALL);
-    let active_font = ui_kit::ui_bold_in(ctx, tokens::text::BODY);
+    let active_font = ui_kit::medium_in(ctx, tokens::text::BODY);
 
     let (sig_h, desc_h) = ctx.fonts(|f| {
         let mut x = prefix_w; // drag grip (6+4) + fx badge (18x16) + 6px space
@@ -478,7 +633,7 @@ fn draw_signature_section(
 
                             let name_font = ui_kit::medium_in(&ctx, tokens::text::BODY);
                             let arg_font = FontId::proportional(tokens::text::SMALL);
-                            let active_font = ui_kit::ui_bold_in(&ctx, tokens::text::BODY);
+                            let active_font = ui_kit::medium_in(&ctx, tokens::text::BODY);
 
                             if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
                                 && close > open
@@ -536,11 +691,14 @@ fn draw_signature_section(
                                                 if pal.theme == theme::AppTheme::HighContrast {
                                                     Stroke::new(tokens::stroke::HAIR, pal.accent)
                                                 } else {
-                                                    Stroke::NONE
+                                                    Stroke::new(
+                                                        tokens::stroke::HAIR,
+                                                        pal.accent_border(),
+                                                    )
                                                 };
                                             ui.painter().rect(
                                                 pill_rect,
-                                                CornerRadius::same(tokens::radius::MD as u8),
+                                                CornerRadius::same(tokens::radius::LG as u8),
                                                 pal.accent_tint,
                                                 stroke,
                                                 egui::StrokeKind::Inside,
@@ -773,21 +931,11 @@ pub(crate) fn draw_formula_help(
         }
     }
 
-    let shadow_color = match pal.theme {
-        theme::AppTheme::HighContrast => Color32::TRANSPARENT,
-        theme::AppTheme::Dark => Color32::from_black_alpha(84),
-        _ => Color32::from_black_alpha(28),
-    };
     let card_frame = egui::Frame::NONE
         .fill(pal.dialog_bg)
         .stroke(Stroke::new(tokens::stroke::HAIR, pal.card_border))
         .corner_radius(CornerRadius::same(tokens::radius::CARD as u8))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: shadow_color,
-        })
+        .shadow(ui_kit::popup_shadow(pal))
         .inner_margin(egui::Margin::ZERO);
 
     let mut close_btn_rect: Option<Rect> = None;
@@ -938,11 +1086,39 @@ pub(crate) fn draw_formula_help(
                                         );
                                         draw_fx_badge(ctx, ui.painter(), badge, is_sel, pal);
 
+                                        let cat_badge = formula_category_badge(name);
+                                        let (cat_bg, cat_border, cat_fg) = cat_badge.colors(pal);
+                                        let cat_galley = ui.painter().layout_no_wrap(
+                                            cat_badge.label().to_owned(),
+                                            FontId::proportional(10.0),
+                                            cat_fg,
+                                        );
+                                        let cat_w = (cat_galley.size().x + 10.0).ceil();
+                                        let cat_rect = Rect::from_min_size(
+                                            Pos2::new(
+                                                row_rect.right() - 8.0 - cat_w,
+                                                row_rect.center().y - 8.5,
+                                            ),
+                                            Vec2::new(cat_w, 17.0),
+                                        );
+                                        ui.painter().rect(
+                                            cat_rect,
+                                            CornerRadius::same(tokens::radius::LG as u8),
+                                            cat_bg,
+                                            Stroke::new(tokens::stroke::HAIR, cat_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let cat_pos = Align2::CENTER_CENTER
+                                            .anchor_size(cat_rect.center(), cat_galley.size())
+                                            .min;
+                                        ui.painter().galley(cat_pos, cat_galley, cat_fg);
+
+                                        let right_content_limit = cat_rect.left() - 8.0;
                                         let name_x = row_rect.left() + 35.0;
                                         let max_name_w = if !desc.is_empty() {
-                                            ((row_rect.width() - 45.0) * 0.48).clamp(96.0, 168.0)
+                                            ((right_content_limit - name_x) * 0.48).clamp(84.0, 152.0)
                                         } else {
-                                            (row_rect.right() - 10.0 - name_x).max(48.0)
+                                            (right_content_limit - name_x).max(48.0)
                                         };
                                         let mut name_job =
                                             suggestion_name_job(ctx, name, &help.token, pal);
@@ -959,9 +1135,9 @@ pub(crate) fn draw_formula_help(
                                         ui.painter().galley(name_pos, name_galley, pal.text);
 
                                         let min_desc_x = row_rect.left()
-                                            + (row_rect.width() * 0.37).clamp(110.0, 136.0);
-                                        let desc_x = (name_x + name_w + 10.0).max(min_desc_x);
-                                        let desc_w = (row_rect.right() - 10.0 - desc_x).max(0.0);
+                                            + (row_rect.width() * 0.35).clamp(106.0, 132.0);
+                                        let desc_x = (name_x + name_w + 8.0).max(min_desc_x);
+                                        let desc_w = (right_content_limit - desc_x).max(0.0);
                                         if desc_w > 24.0 && !desc.is_empty() {
                                             let mut djob = egui::text::LayoutJob::default();
                                             djob.append(
@@ -1745,5 +1921,45 @@ mod tests {
         );
         clear_formula_help_rect(&ctx);
         clear_formula_help_pick_guard(&ctx);
+    }
+
+    #[test]
+    fn formula_category_badge_classifies_core_families_and_themes_safely() {
+        let cases = [
+            ("PMT", FormulaCategory::Financial, "财务", "Fin"),
+            ("xirr", FormulaCategory::Financial, "财务", "Fin"),
+            ("VLOOKUP", FormulaCategory::Lookup, "查找", "Lookup"),
+            ("XLOOKUP", FormulaCategory::Lookup, "查找", "Lookup"),
+            ("AVERAGE", FormulaCategory::Statistical, "统计", "Stat"),
+            ("IF", FormulaCategory::Logical, "逻辑", "Logic"),
+            ("SUM", FormulaCategory::Math, "数学", "Math"),
+            ("LEFT", FormulaCategory::Text, "文本", "Text"),
+            ("TODAY", FormulaCategory::DateTime, "日期", "Date"),
+            ("ISBLANK", FormulaCategory::Info, "信息", "Info"),
+            ("DEC2HEX", FormulaCategory::Engineering, "工程", "Eng"),
+            ("DSUM", FormulaCategory::Database, "数据", "DB"),
+            ("UNKNOWN_CUSTOM_FN", FormulaCategory::Other, "函数", "Fn"),
+        ];
+        for (name, expected_cat, zh, en) in cases {
+            let b = formula_category_badge(name);
+            assert_eq!(b.category, expected_cat, "category mismatch for {name}");
+            assert_eq!(b.zh, zh);
+            assert_eq!(b.en, en);
+        }
+        // Distinct category tints on Light & Dark, and HighContrast falls back to crisp theme tokens
+        for th in [theme::AppTheme::Light, theme::AppTheme::EyeCare, theme::AppTheme::Dark] {
+            let pal = theme::palette_for(th);
+            let fin = formula_category_badge("PMT").colors(pal);
+            let lkp = formula_category_badge("VLOOKUP").colors(pal);
+            let log = formula_category_badge("IF").colors(pal);
+            assert_ne!(fin.0, lkp.0);
+            assert_ne!(lkp.0, log.0);
+        }
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+        assert_eq!(
+            formula_category_badge("PMT").colors(hc),
+            (hc.surface_subtle(), hc.card_border, hc.text)
+        );
+        assert_eq!(ui_kit::popup_shadow(hc), egui::epaint::Shadow::NONE);
     }
 }

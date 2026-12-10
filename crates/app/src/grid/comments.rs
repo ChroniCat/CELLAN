@@ -181,6 +181,7 @@ impl SheetApp {
                 mc2: u32,
                 author: String,
                 text: String,
+                is_thread: bool,
                 resolved: bool,
                 reply_count: usize,
                 pinned: bool,
@@ -219,6 +220,7 @@ impl SheetApp {
                         mc2,
                         author: tc.root_author().to_string(),
                         text: tc.summary_text(),
+                        is_thread: true,
                         resolved: tc.resolved,
                         reply_count: tc.entries.len(),
                         pinned,
@@ -233,6 +235,7 @@ impl SheetApp {
                     mc2,
                     author: n.author.clone(),
                     text: n.text.clone(),
+                    is_thread: false,
                     resolved: false,
                     reply_count: 0,
                     pinned,
@@ -335,6 +338,12 @@ impl SheetApp {
                     continue;
                 };
                 let key = sheetcore::model::CellRef::new(card.mr1, card.mc1);
+                let tr = crate::i18n::pick;
+                let avatar_author = if card.author.trim().is_empty() {
+                    "CELLAN"
+                } else {
+                    card.author.trim()
+                };
                 let mut hdr = if card.author.trim().is_empty() {
                     cell_name(card.mr1, card.mc1)
                 } else {
@@ -344,8 +353,18 @@ impl SheetApp {
                     hdr.push_str(&format!(" ({})", card.reply_count));
                 }
                 if card.resolved {
-                    hdr.push_str(" [已解决]");
+                    hdr.push_str(tr(" [已解决]", " [Resolved]"));
                 }
+                let card_kind = if card.is_thread && card.resolved {
+                    crate::comments_panel::CommentCardKind::ThreadedResolved
+                } else if card.is_thread {
+                    crate::comments_panel::CommentCardKind::ThreadedOpen
+                } else {
+                    crate::comments_panel::CommentCardKind::LegacyNote
+                };
+                let surf = crate::comments_panel::comment_surface_palette(pal, card_kind);
+                let (bg_col, hdr_bg, border_col, hdr_color) =
+                    (surf.body_bg, surf.header_bg, surf.border, surf.header_fg);
                 let line_count = card.text.split('\n').count().max(1);
                 let is_long_card = line_count > 10 || card.text.chars().count() > 260;
                 let screen_max_w = (screen.width() - 32.0).max(220.0);
@@ -356,7 +375,7 @@ impl SheetApp {
                 } else {
                     380.0f32.min(screen_max_w)
                 };
-                let min_card_w = (if edit_blocked_now { 168.0f32 } else { 228.0f32 }).min(max_card_w);
+                let min_card_w = (if edit_blocked_now { 184.0f32 } else { 236.0f32 }).min(max_card_w);
                 let screen_body_cap = (screen.height() - 108.0).max(110.0);
                 let max_body_h = if multi_mode {
                     (screen.height() * 0.30).clamp(150.0, 240.0).min(screen_body_cap)
@@ -367,49 +386,6 @@ impl SheetApp {
                     egui::Order::Foreground,
                     egui::Id::new("note_callout_leader_layer"),
                 ));
-                let (bg_col, hdr_bg, border_col, hdr_color) = if card.resolved {
-                    match pal.theme {
-                        theme::AppTheme::HighContrast => (
-                            pal.card_bg,
-                            pal.surface_subtle(),
-                            pal.accent,
-                            pal.accent,
-                        ),
-                        theme::AppTheme::Dark => (
-                            Color32::from_rgb(24, 42, 33),
-                            Color32::from_rgb(30, 54, 42),
-                            Color32::from_rgb(64, 132, 96),
-                            Color32::from_rgb(120, 224, 164),
-                        ),
-                        _ => (
-                            Color32::from_rgb(240, 250, 244),
-                            Color32::from_rgb(224, 244, 232),
-                            Color32::from_rgb(134, 198, 158),
-                            Color32::from_rgb(22, 128, 72),
-                        ),
-                    }
-                } else {
-                    match pal.theme {
-                        theme::AppTheme::HighContrast => (
-                            pal.card_bg,
-                            pal.surface_subtle(),
-                            pal.warn_border(),
-                            pal.warn_fg,
-                        ),
-                        theme::AppTheme::Dark => (
-                            Color32::from_rgb(44, 39, 26),
-                            Color32::from_rgb(58, 50, 31),
-                            Color32::from_rgb(138, 112, 56),
-                            Color32::from_rgb(247, 215, 134),
-                        ),
-                        _ => (
-                            Color32::from_rgb(255, 252, 235),
-                            Color32::from_rgb(252, 243, 207),
-                            Color32::from_rgb(217, 191, 132),
-                            Color32::from_rgb(92, 64, 18),
-                        ),
-                    }
-                };
                 let body_g_initial = measure_p.layout(
                     card.text.clone(),
                     FontId::proportional(12.0),
@@ -418,10 +394,11 @@ impl SheetApp {
                 );
                 let hdr_g = measure_p.layout_no_wrap(
                     hdr.clone(),
-                    ui_kit::bold_in(ctx, 12.0),
+                    ui_kit::medium_in(ctx, 12.0),
                     hdr_color,
                 );
-                let toolbar_extra = if edit_blocked_now { 46.0 } else { 116.0 };
+                // 预留头像(22px) + 右侧 14px 图标按钮组(编辑态 4×22px，只读态 1×22px)与左右内边距
+                let toolbar_extra = if edit_blocked_now { 66.0 } else { 134.0 };
                 let box_w = (hdr_g.size().x + toolbar_extra)
                     .max(body_g_initial.size().x + 26.0)
                     .clamp(min_card_w, max_card_w);
@@ -492,16 +469,23 @@ impl SheetApp {
                     .fade_in(false)
                     .interactable(true)
                     .show(ctx, |ui| {
+                        let card_r = crate::tokens::surface::CARD_R;
                         egui::Frame::new()
                             .fill(bg_col)
-                            .stroke(Stroke::new(1.0_f32, border_col))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .shadow(egui::Shadow {
-                                offset: [0, 2],
-                                blur: 6,
-                                spread: 0,
-                                color: pal.shadow_color(),
-                            })
+                            .stroke(Stroke::new(
+                                if pal.theme == theme::AppTheme::HighContrast {
+                                    1.5_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                border_col,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(card_r))
+                            .shadow(ui_kit::card_shadow(
+                                pal,
+                                crate::tokens::elevation::CARD.0,
+                                crate::tokens::elevation::CARD.1,
+                            ))
                             .inner_margin(egui::Margin::same(0))
                             .show(ui, |ui| {
                                 ui.set_min_width(box_w);
@@ -511,26 +495,35 @@ impl SheetApp {
                                 let hdr_frame = egui::Frame::new()
                                     .fill(hdr_bg)
                                     .corner_radius(egui::CornerRadius {
-                                        nw: 6,
-                                        ne: 6,
+                                        nw: card_r,
+                                        ne: card_r,
                                         sw: 0,
                                         se: 0,
                                     })
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            crate::comments_panel::author_avatar_widget(
+                                                ui,
+                                                avatar_author,
+                                                18.0,
+                                                pal,
+                                            );
                                             let title_resp = ui
                                                 .add(
                                                     egui::Label::new(
                                                         egui::RichText::new(&hdr)
-                                                            .font(ui_kit::bold_in(ctx, 12.0))
+                                                            .font(ui_kit::medium_in(ctx, 12.0))
                                                             .color(hdr_color),
                                                     )
                                                     .truncate()
                                                     .sense(Sense::click_and_drag()),
                                                 )
-                                                .on_hover_text("拖动可调整便签位置；双击恢复默认位置");
+                                                .on_hover_text(tr(
+                                                    "拖动可调整便签位置；双击恢复默认位置",
+                                                    "Drag to reposition; double-click to reset",
+                                                ));
                                             if title_resp.dragged() {
                                                 actions.push(CalloutAction::DragOffset(
                                                     cur_sheet_id,
@@ -543,35 +536,122 @@ impl SheetApp {
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                                let mini_btn = |ui: &mut egui::Ui, lbl: &str, col: Color32, tip: &str| {
-                                                    ui.add(
-                                                        egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col))
-                                                            .frame(false)
-                                                            .min_size(Vec2::new(22.0, 18.0)),
-                                                    )
-                                                    .on_hover_text(tip)
+                                                let icon_btn = |ui: &mut egui::Ui,
+                                                                tag: &str,
+                                                                icon: crate::ui_icons::Icon,
+                                                                col: Color32,
+                                                                hover_fill: Color32,
+                                                                active: Option<bool>,
+                                                                tip: &str|
+                                                 -> egui::Response {
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        Vec2::splat(20.0),
+                                                        Sense::click(),
+                                                    );
+                                                    if resp.hovered() {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    let is_on = active == Some(true);
+                                                    let hov_t = ui_kit::anim_hover(
+                                                        ui.ctx(),
+                                                        resp.id.with(tag),
+                                                        resp.hovered(),
+                                                    );
+                                                    let base_bg = if is_on {
+                                                        surf.badge_bg
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    };
+                                                    let bg = if resp.is_pointer_button_down_on() {
+                                                        pal.pressed
+                                                    } else {
+                                                        ui_kit::lerp_color(base_bg, hover_fill, hov_t)
+                                                    };
+                                                    if bg != Color32::TRANSPARENT {
+                                                        ui.painter().rect_filled(rect, 4.0, bg);
+                                                    }
+                                                    if is_on
+                                                        && pal.theme
+                                                            == theme::AppTheme::HighContrast
+                                                    {
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            4.0,
+                                                            Stroke::new(1.0_f32, pal.accent),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    crate::ui_icons::draw_mono(
+                                                        ui.painter(),
+                                                        Rect::from_center_size(
+                                                            rect.center(),
+                                                            Vec2::splat(14.0),
+                                                        ),
+                                                        icon,
+                                                        col,
+                                                    );
+                                                    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+                                                    ui_kit::a11y_name(&resp, tip, true, active);
+                                                    if resp.hovered() || resp.contains_pointer() {
+                                                        resp.on_hover_text(tip)
+                                                    } else {
+                                                        resp
+                                                    }
+                                                };
+                                                let subtle_hover = if pal.theme.is_dark() {
+                                                    Color32::from_white_alpha(22)
+                                                } else {
+                                                    Color32::from_black_alpha(16)
                                                 };
                                                 if !edit_blocked_now {
-                                                    if mini_btn(ui, "删", pal.err_fg, "删除批注").clicked() {
+                                                    if icon_btn(
+                                                        ui,
+                                                        "del",
+                                                        crate::ui_icons::Icon::Close,
+                                                        pal.err_fg,
+                                                        pal.err_bg,
+                                                        None,
+                                                        tr("删除批注", "Delete comment"),
+                                                    )
+                                                    .clicked()
+                                                    {
                                                         actions.push(CalloutAction::Delete(card.mr1, card.mc1));
                                                     }
-                                                    let pin_lbl = if card.pinned { "取消" } else { "固定" };
                                                     let pin_col = if card.pinned {
-                                                        pal.info_fg
+                                                        pal.accent
                                                     } else {
                                                         hdr_color
                                                     };
-                                                    if mini_btn(
+                                                    if icon_btn(
                                                         ui,
-                                                        pin_lbl,
+                                                        "pin",
+                                                        crate::ui_icons::Icon::Pin,
                                                         pin_col,
-                                                        if card.pinned { "取消固定显示" } else { "固定常显此批注" },
+                                                        subtle_hover,
+                                                        Some(card.pinned),
+                                                        if card.pinned {
+                                                            tr("取消固定显示", "Unpin comment")
+                                                        } else {
+                                                            tr("固定常显此批注", "Pin comment visible")
+                                                        },
                                                     )
                                                     .clicked()
                                                     {
                                                         actions.push(CalloutAction::TogglePin(card.mr1, card.mc1));
                                                     }
-                                                    if mini_btn(ui, "改", hdr_color, "编辑批注 (Shift+F2)").clicked() {
+                                                    if icon_btn(
+                                                        ui,
+                                                        "edit",
+                                                        crate::ui_icons::Icon::RichText,
+                                                        hdr_color,
+                                                        subtle_hover,
+                                                        None,
+                                                        tr("编辑批注 (Shift+F2)", "Edit comment (Shift+F2)"),
+                                                    )
+                                                    .clicked()
+                                                    {
                                                         actions.push(CalloutAction::Edit(
                                                             card.mr1,
                                                             card.mc1,
@@ -579,7 +659,17 @@ impl SheetApp {
                                                         ));
                                                     }
                                                 }
-                                                if mini_btn(ui, "复制", hdr_color, "复制批注全文").clicked() {
+                                                if icon_btn(
+                                                    ui,
+                                                    "copy",
+                                                    crate::ui_icons::Icon::Copy,
+                                                    hdr_color,
+                                                    subtle_hover,
+                                                    None,
+                                                    tr("复制批注全文", "Copy comment text"),
+                                                )
+                                                .clicked()
+                                                {
                                                     actions.push(CalloutAction::Copy(
                                                         card.mr1,
                                                         card.mc1,
@@ -621,42 +711,7 @@ impl SheetApp {
                                         if needs_scroll {
                                             ui.scope(|ui| {
                                                 let orig_widgets = ui.visuals().widgets.clone();
-                                                ui.spacing_mut().scroll.floating = false;
-                                                ui.spacing_mut().scroll.foreground_color = false;
-                                                ui.spacing_mut().scroll.bar_width = 7.0;
-                                                ui.spacing_mut().scroll.bar_inner_margin = 3.0;
-                                                ui.spacing_mut().scroll.handle_min_length = 24.0;
-                                                let (thumb_idle, thumb_hover, thumb_active) = match (pal.theme, card.resolved) {
-                                                    (theme::AppTheme::HighContrast, _) => (
-                                                        pal.card_border,
-                                                        pal.accent,
-                                                        pal.accent,
-                                                    ),
-                                                    (theme::AppTheme::Dark, true) => (
-                                                        Color32::from_rgb(64, 118, 86),
-                                                        Color32::from_rgb(88, 154, 114),
-                                                        Color32::from_rgb(110, 184, 140),
-                                                    ),
-                                                    (theme::AppTheme::Dark, false) => (
-                                                        Color32::from_rgb(122, 102, 54),
-                                                        Color32::from_rgb(156, 130, 70),
-                                                        Color32::from_rgb(188, 158, 86),
-                                                    ),
-                                                    (_, true) => (
-                                                        Color32::from_rgb(138, 194, 158),
-                                                        Color32::from_rgb(94, 162, 120),
-                                                        Color32::from_rgb(64, 134, 92),
-                                                    ),
-                                                    (_, false) => (
-                                                        Color32::from_rgb(204, 180, 126),
-                                                        Color32::from_rgb(172, 142, 82),
-                                                        Color32::from_rgb(140, 110, 52),
-                                                    ),
-                                                };
-                                                ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
-                                                ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
-                                                ui.visuals_mut().widgets.active.bg_fill = thumb_active;
-
+                                                ui_kit::style_list_scrollbar(ui);
                                                 let body_scroll_id = egui::Id::new((
                                                     "note_callout_scroll",
                                                     cur_sheet_id,
@@ -705,18 +760,19 @@ impl SheetApp {
                                         .corner_radius(egui::CornerRadius {
                                             nw: 0,
                                             ne: 0,
-                                            sw: 6,
-                                            se: 6,
+                                            sw: card_r,
+                                            se: card_r,
                                         })
                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 4.0;
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "共 {} 行 · 滚轮翻阅",
-                                                        line_count
-                                                    ))
+                                                    egui::RichText::new(if crate::i18n::is_en() {
+                                                        format!("{line_count} lines · Scroll")
+                                                    } else {
+                                                        format!("共 {line_count} 行 · 滚轮翻阅")
+                                                    })
                                                     .size(11.0)
                                                     .color(hdr_color),
                                                 );
@@ -724,19 +780,68 @@ impl SheetApp {
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let foot_btn = |ui: &mut egui::Ui,
+                                                                        tag: &str,
+                                                                        lbl: &str,
+                                                                        tip: &str|
+                                                         -> egui::Response {
+                                                            let g = ui.painter().layout_no_wrap(
+                                                                lbl.to_owned(),
+                                                                FontId::proportional(11.0),
+                                                                hdr_color,
+                                                            );
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(g.size().x + 8.0, 18.0),
+                                                                Sense::click(),
+                                                            );
+                                                            if resp.hovered() {
+                                                                ui.ctx().set_cursor_icon(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            }
+                                                            let hov_t = ui_kit::anim_hover(
+                                                                ui.ctx(),
+                                                                resp.id.with(tag),
+                                                                resp.hovered(),
+                                                            );
+                                                            let hov_bg = if pal.theme.is_dark() {
+                                                                Color32::from_white_alpha(22)
+                                                            } else {
+                                                                Color32::from_black_alpha(14)
+                                                            };
+                                                            let bg = ui_kit::lerp_color(
+                                                                Color32::TRANSPARENT,
+                                                                hov_bg,
+                                                                hov_t,
+                                                            );
+                                                            if bg != Color32::TRANSPARENT {
+                                                                ui.painter().rect_filled(r, 3.0, bg);
+                                                            }
+                                                            let tp = egui::Align2::CENTER_CENTER
+                                                                .anchor_size(r.center(), g.size())
+                                                                .min;
+                                                            ui.painter().galley(tp, g, hdr_color);
+                                                            ui_kit::focus_ring(ui, &resp, r, 3.0);
+                                                            ui_kit::a11y_name(&resp, tip, true, None);
+                                                            if resp.hovered()
+                                                                || resp.contains_pointer()
+                                                            {
+                                                                resp.on_hover_text(tip)
+                                                            } else {
+                                                                resp
+                                                            }
+                                                        };
                                                         if !edit_blocked_now
-                                                            && ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new("大窗")
-                                                                            .size(11.0)
-                                                                            .color(hdr_color),
-                                                                    )
-                                                                    .frame(false)
-                                                                    .min_size(Vec2::new(24.0, 16.0)),
-                                                                )
-                                                                .on_hover_text("打开可查找、可缩放的批注窗口")
-                                                                .clicked()
+                                                            && foot_btn(
+                                                                ui,
+                                                                "big",
+                                                                tr("大窗", "Expand"),
+                                                                tr(
+                                                                    "打开可查找、可缩放的批注窗口",
+                                                                    "Open resizable comment editor",
+                                                                ),
+                                                            )
+                                                            .clicked()
                                                         {
                                                             actions.push(CalloutAction::Edit(
                                                                 card.mr1,
@@ -744,18 +849,13 @@ impl SheetApp {
                                                                 cell_rect.right_top(),
                                                             ));
                                                         }
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("底部")
-                                                                        .size(11.0)
-                                                                        .color(hdr_color),
-                                                                )
-                                                                .frame(false)
-                                                                .min_size(Vec2::new(24.0, 16.0)),
-                                                            )
-                                                            .on_hover_text("跳到批注末尾")
-                                                            .clicked()
+                                                        if foot_btn(
+                                                            ui,
+                                                            "bot",
+                                                            tr("底部", "Bottom"),
+                                                            tr("跳到批注末尾", "Jump to bottom"),
+                                                        )
+                                                        .clicked()
                                                         {
                                                             actions.push(CalloutAction::ScrollJump(
                                                                 cur_sheet_id,
@@ -763,18 +863,13 @@ impl SheetApp {
                                                                 true,
                                                             ));
                                                         }
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("顶部")
-                                                                        .size(11.0)
-                                                                        .color(hdr_color),
-                                                                )
-                                                                .frame(false)
-                                                                .min_size(Vec2::new(24.0, 16.0)),
-                                                            )
-                                                            .on_hover_text("回到批注开头")
-                                                            .clicked()
+                                                        if foot_btn(
+                                                            ui,
+                                                            "top",
+                                                            tr("顶部", "Top"),
+                                                            tr("回到批注开头", "Jump to top"),
+                                                        )
+                                                        .clicked()
                                                         {
                                                             actions.push(CalloutAction::ScrollJump(
                                                                 cur_sheet_id,
@@ -799,16 +894,34 @@ impl SheetApp {
                 // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
                 // 首帧直接用测得的 actual_rect 在同一前景层补绘卡片本体，彻底消除 1 帧闪烁并保证首帧即刻可见。
                 if area_first_frame {
+                    let card_r_f = f32::from(crate::tokens::surface::CARD_R);
                     let card_p = measure_p.with_clip_rect(actual_rect.expand(2.0));
-                    card_p.rect_filled(actual_rect, 6.0, bg_col);
+                    card_p.rect_filled(actual_rect, card_r_f, bg_col);
                     let hdr_rect = Rect::from_min_max(
                         actual_rect.min,
-                        egui::pos2(actual_rect.right(), (actual_rect.top() + 24.0).min(actual_rect.bottom())),
+                        egui::pos2(actual_rect.right(), (actual_rect.top() + 28.0).min(actual_rect.bottom())),
                     );
-                    card_p.rect_filled(hdr_rect, 6.0, hdr_bg);
-                    card_p.rect_stroke(actual_rect, 6.0, Stroke::new(1.0_f32, border_col), egui::StrokeKind::Inside);
+                    card_p.rect_filled(
+                        hdr_rect,
+                        egui::CornerRadius {
+                            nw: crate::tokens::surface::CARD_R,
+                            ne: crate::tokens::surface::CARD_R,
+                            sw: 0,
+                            se: 0,
+                        },
+                        hdr_bg,
+                    );
+                    card_p.rect_stroke(actual_rect, card_r_f, Stroke::new(1.0_f32, border_col), egui::StrokeKind::Inside);
+                    crate::comments_panel::paint_author_avatar(
+                        ctx,
+                        &card_p,
+                        egui::pos2(actual_rect.left() + 17.0, hdr_rect.center().y),
+                        18.0,
+                        avatar_author,
+                        pal,
+                    );
                     card_p.galley(
-                        egui::pos2(actual_rect.left() + 8.0, actual_rect.top() + 5.0),
+                        egui::pos2(actual_rect.left() + 31.0, hdr_rect.center().y - hdr_g.size().y * 0.5),
                         hdr_g,
                         hdr_color,
                     );

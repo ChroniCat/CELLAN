@@ -536,7 +536,174 @@ pub(super) fn format_hidden_gap_tooltip(
     }
 }
 
+const RESIZE_HUD_PAD: Vec2 = Vec2::new(16.0, 8.0);
+const RESIZE_HUD_CURSOR_OFFSET: Vec2 = Vec2::new(14.0, 18.0);
+const RESIZE_HUD_VIEWPORT_MARGIN: f32 = 6.0;
+
+/// 计算列宽/行高拖拽 HUD 胶囊在视口内的安全矩形：
+/// 默认紧随光标右下方（与 `grid/canvas.rs` 图形拖拽 HUD 视觉一致），贴近右边/底边时自动向左上翻转并裁剪在视口内。
+pub(crate) fn compute_resize_hud_rect(
+    cursor: egui::Pos2,
+    content_size: Vec2,
+    viewport: Rect,
+) -> Rect {
+    let safe = viewport.shrink(RESIZE_HUD_VIEWPORT_MARGIN);
+    let size = Vec2::new(
+        (content_size.x + RESIZE_HUD_PAD.x).max(RESIZE_HUD_PAD.x),
+        (content_size.y + RESIZE_HUD_PAD.y).max(20.0),
+    );
+    let mut x = cursor.x + RESIZE_HUD_CURSOR_OFFSET.x;
+    if x + size.x > safe.right() {
+        x = cursor.x - size.x - RESIZE_HUD_CURSOR_OFFSET.x;
+    }
+    x = x.clamp(safe.left(), (safe.right() - size.x).max(safe.left()));
+
+    let mut y = cursor.y + RESIZE_HUD_CURSOR_OFFSET.y;
+    if y + size.y > safe.bottom() {
+        y = cursor.y - size.y - RESIZE_HUD_CURSOR_OFFSET.y;
+    }
+    y = y.clamp(safe.top(), (safe.bottom() - size.y).max(safe.top()));
+    Rect::from_min_size(egui::pos2(x, y), size)
+}
+
+/// 返回拖拽 HUD 胶囊的主题配色 `(bg_fill, border_stroke, primary_fg, secondary_fg)`：
+/// 常规主题采用与图形拖拽一致的深色半透明胶囊，高对比度主题切换为不透明高对比实色外框与前景色。
+pub(crate) fn resize_hud_colors(
+    pal: theme::ThemePalette,
+) -> (Color32, Stroke, Color32, Color32) {
+    if pal.theme.resolve() == theme::AppTheme::HighContrast {
+        (
+            pal.dialog_bg,
+            Stroke::new(1.5_f32, pal.accent),
+            pal.accent,
+            pal.text,
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(24, 30, 42, 232),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            Color32::WHITE,
+            Color32::from_rgb(194, 206, 224),
+        )
+    }
+}
+
+/// 构造拖拽 HUD 胶囊的富文本排版：数字与小数点使用等宽字体（防止拖拽时数字水平抖动），
+/// 标签与中文单位使用清晰比例字体，主数值与附加说明分层着色。
+pub(crate) fn build_resize_hud_layout_job(
+    text: &str,
+    primary_fg: Color32,
+    secondary_fg: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let append_mixed = |job: &mut egui::text::LayoutJob, segment: &str, color: Color32| {
+        if segment.is_empty() {
+            return;
+        }
+        let mut run_start = 0usize;
+        let mut run_mono = segment
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
+        for (idx, ch) in segment.char_indices() {
+            let is_mono = ch.is_ascii_digit() || ch == '.';
+            if is_mono != run_mono {
+                let font_id = if run_mono {
+                    FontId::monospace(11.0)
+                } else {
+                    FontId::proportional(11.0)
+                };
+                job.append(
+                    &segment[run_start..idx],
+                    0.0,
+                    egui::TextFormat {
+                        font_id,
+                        color,
+                        ..Default::default()
+                    },
+                );
+                run_start = idx;
+                run_mono = is_mono;
+            }
+        }
+        if run_start < segment.len() {
+            let font_id = if run_mono {
+                FontId::monospace(11.0)
+            } else {
+                FontId::proportional(11.0)
+            };
+            job.append(
+                &segment[run_start..],
+                0.0,
+                egui::TextFormat {
+                    font_id,
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+
+    if let Some((head, tail)) = text.split_once(" · ") {
+        append_mixed(&mut job, head, primary_fg);
+        append_mixed(&mut job, " · ", secondary_fg);
+        append_mixed(&mut job, tail, secondary_fg);
+    } else {
+        append_mixed(&mut job, text, primary_fg);
+    }
+    job
+}
+
+/// 绘制跟随光标的列宽/行高实时尺寸 HUD 胶囊（无首帧闪烁、非交互不截断拖拽、严格裁剪在视口内）。
+fn paint_resize_hud_capsule(
+    ctx: &egui::Context,
+    id_salt: &'static str,
+    anchor: egui::Pos2,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    if !screen.is_positive() {
+        return;
+    }
+    let pal = theme::palette();
+    let (bg_fill, border_stroke, primary_fg, secondary_fg) = resize_hud_colors(pal);
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new(id_salt),
+        ))
+        .with_clip_rect(screen);
+    let job = build_resize_hud_layout_job(text, primary_fg, secondary_fg);
+    let galley = painter.layout_job(job);
+    let cursor = ctx.pointer_interact_pos().unwrap_or(anchor);
+    let hud_rect = compute_resize_hud_rect(cursor, galley.size(), screen);
+    let corner = egui::CornerRadius::same(crate::tokens::surface::PILL_R);
+    let shadow = ui_kit::card_shadow(pal, 8, 2);
+    if shadow != egui::epaint::Shadow::NONE {
+        painter.add(shadow.as_shape(hud_rect, corner));
+    }
+    painter.rect(
+        hud_rect,
+        corner,
+        bg_fill,
+        border_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = egui::pos2(
+        hud_rect.left() + RESIZE_HUD_PAD.x * 0.5,
+        hud_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, primary_fg);
+}
+
 pub(super) fn paint_header_tooltip_pill(ctx: &egui::Context, id_salt: &'static str, anchor: egui::Pos2, text: &str) {
+    if id_salt == "header_drag_size_tooltip" {
+        paint_resize_hud_capsule(ctx, id_salt, anchor, text);
+        return;
+    }
     let screen = ctx.screen_rect().shrink(6.0);
     let pos = egui::pos2(
         anchor.x.clamp(screen.left(), (screen.right() - 240.0).max(screen.left())),
@@ -1060,6 +1227,86 @@ mod tests {
                 Some(HeaderDividerHit::ResizeVisible { index: 2, edge: r2_edge })
             );
         }
+    }
+
+    #[test]
+    fn resize_hud_layout_clamps_inside_viewport_and_flips_near_edges() {
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let content = Vec2::new(140.0, 14.0);
+
+        // Normal middle position sits right-below cursor
+        let mid = compute_resize_hud_rect(egui::pos2(200.0, 120.0), content, viewport);
+        assert_eq!(mid.left(), 200.0 + RESIZE_HUD_CURSOR_OFFSET.x);
+        assert_eq!(mid.top(), 120.0 + RESIZE_HUD_CURSOR_OFFSET.y);
+        assert!(mid.right() <= viewport.right() - RESIZE_HUD_VIEWPORT_MARGIN);
+        assert!(mid.bottom() <= viewport.bottom() - RESIZE_HUD_VIEWPORT_MARGIN);
+
+        // Near bottom-right corner flips cleanly to left-above cursor and stays inside viewport
+        let br = compute_resize_hud_rect(egui::pos2(790.0, 590.0), content, viewport);
+        assert!(br.right() <= 790.0, "HUD near right edge should flip left of cursor");
+        assert!(br.bottom() <= 590.0, "HUD near bottom edge should flip above cursor");
+        assert!(br.left() >= viewport.left() + RESIZE_HUD_VIEWPORT_MARGIN);
+        assert!(br.top() >= viewport.top() + RESIZE_HUD_VIEWPORT_MARGIN);
+        assert!(br.right() <= viewport.right() - RESIZE_HUD_VIEWPORT_MARGIN);
+        assert!(br.bottom() <= viewport.bottom() - RESIZE_HUD_VIEWPORT_MARGIN);
+
+        // Near top-left outside edge clamps inside safe viewport margin
+        let tl = compute_resize_hud_rect(egui::pos2(-40.0, -40.0), content, viewport);
+        assert!(tl.left() >= viewport.left() + RESIZE_HUD_VIEWPORT_MARGIN);
+        assert!(tl.top() >= viewport.top() + RESIZE_HUD_VIEWPORT_MARGIN);
+    }
+
+    #[test]
+    fn resize_hud_job_uses_monospace_numbers_and_renders_across_themes() {
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+        let (l_bg, _, l_fg, l_sec) = resize_hud_colors(light);
+        let (hc_bg, hc_stroke, hc_fg, _) = resize_hud_colors(hc);
+        assert_eq!(l_bg.a(), 232, "regular theme HUD must be sleek semi-transparent dark");
+        assert_eq!(hc_bg, hc.dialog_bg, "HighContrast HUD must use opaque dialog surface");
+        assert_eq!(hc_stroke.color, hc.accent);
+        assert_eq!(hc_fg, hc.accent);
+
+        let text = "宽: 14.5 字符 (121 px) · 3 列";
+        let job = build_resize_hud_layout_job(text, l_fg, l_sec);
+        assert_eq!(job.text, text);
+        let has_mono_num = job.sections.iter().any(|s| {
+            let slice = &job.text[s.byte_range.clone()];
+            slice == "14.5" && s.format.font_id.family == egui::FontFamily::Monospace
+        });
+        let has_prop_cjk = job.sections.iter().any(|s| {
+            let slice = &job.text[s.byte_range.clone()];
+            slice.contains("字符") && s.format.font_id.family == egui::FontFamily::Proportional
+        });
+        let has_secondary_tint = job.sections.iter().any(|s| {
+            let slice = &job.text[s.byte_range.clone()];
+            slice.contains("列") && s.format.color == l_sec
+        });
+        assert!(has_mono_num, "numeric values must use tabular monospace font");
+        assert!(has_prop_cjk, "CJK labels must stay proportional font");
+        assert!(has_secondary_tint, "secondary suffix must use muted contrast ink");
+
+        // Smoke-render HUD capsule across all 4 themes
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        for th in theme::AppTheme::ALL {
+            theme::set_current_theme(th);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    paint_header_tooltip_pill(
+                        ctx,
+                        "header_drag_size_tooltip",
+                        egui::pos2(300.0, 120.0),
+                        text,
+                    );
+                },
+            );
+        }
+        theme::set_current_theme(theme::AppTheme::Light);
     }
 }
 

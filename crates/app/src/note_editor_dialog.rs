@@ -84,7 +84,7 @@ pub(crate) fn compute_note_window_layout(
         + 78.0
         + if phrases_manage_open { 68.0 } else { 0.0 }
         + if has_thread { 184.0 } else { 0.0 }
-        + 118.0;
+        + 138.0;
     let hard_editor_cap = (max_h - chrome_overhead).max(96.0);
     let editor_max_h = if expanded {
         hard_editor_cap
@@ -276,25 +276,22 @@ pub(crate) fn show_note_dialog(
     );
 
     let pal = crate::theme::palette();
-    let (bg_col, border_col) = match pal.theme.resolve() {
-        crate::theme::AppTheme::HighContrast => (pal.dialog_bg, pal.accent),
-        crate::theme::AppTheme::Dark => {
-            if is_resolved {
-                (Color32::from_rgb(28, 42, 34), Color32::from_rgb(76, 152, 108))
-            } else {
-                (Color32::from_rgb(44, 41, 31), Color32::from_rgb(164, 138, 82))
-            }
-        }
-        crate::theme::AppTheme::Light
-        | crate::theme::AppTheme::EyeCare
-        | crate::theme::AppTheme::System => {
-            if is_resolved {
-                (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
-            } else {
-                (Color32::from_rgb(255, 253, 240), Color32::from_rgb(217, 191, 132))
-            }
-        }
+    let card_kind = if is_resolved {
+        comments_panel::CommentCardKind::ThreadedResolved
+    } else if ui_ctx.thread_snap.is_some() {
+        comments_panel::CommentCardKind::ThreadedOpen
+    } else {
+        comments_panel::CommentCardKind::LegacyNote
     };
+    let surf = comments_panel::comment_surface_palette(pal, card_kind);
+    let (bg_col, border_col) = (
+        if matches!(pal.theme.resolve(), crate::theme::AppTheme::HighContrast) {
+            pal.dialog_bg
+        } else {
+            surf.body_bg
+        },
+        surf.border,
+    );
     let win_resp = egui::Window::new(&title)
         .id(win_id)
         .collapsible(false)
@@ -309,20 +306,15 @@ pub(crate) fn show_note_dialog(
             egui::Frame::window(&ctx.style())
                 .fill(bg_col)
                 .stroke(Stroke::new(
-                    if matches!(pal.theme, crate::theme::AppTheme::HighContrast) {
+                    if matches!(pal.theme.resolve(), crate::theme::AppTheme::HighContrast) {
                         2.0_f32
                     } else {
                         1.0_f32
                     },
                     border_col,
                 ))
-                .corner_radius(8.0)
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: pal.shadow_color(),
-                })
+                .corner_radius(crate::tokens::surface::DIALOG_R)
+                .shadow(ui_kit::dialog_shadow(pal))
                 .inner_margin(egui::Margin::symmetric(12, 10)),
         )
         .show(ctx, |ui| {
@@ -368,19 +360,14 @@ pub(crate) fn show_note_dialog(
                 }
             }
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(tr("面板", "Panel"))
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text(tr("打开右侧批注管理面板", "Open Comments sidebar"))
-                        .clicked()
+                    if ui_kit::pill(
+                        ui,
+                        tr("面板", "Panel"),
+                        tr("打开右侧批注管理面板", "Open Comments sidebar"),
+                    )
+                    .clicked()
                     {
                         open_sidebar = true;
                     }
@@ -407,6 +394,40 @@ pub(crate) fn show_note_dialog(
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let avatar_name = if ui_ctx.existing_author.trim().is_empty() {
+                            ui_ctx.default_author_for_stamp
+                        } else {
+                            ui_ctx.existing_author
+                        };
+                        comments_panel::author_avatar_widget(ui, avatar_name, 18.0, pal);
+                        let kind_lbl = match card_kind {
+                            comments_panel::CommentCardKind::ThreadedResolved => {
+                                tr("已解决", "Resolved")
+                            }
+                            comments_panel::CommentCardKind::ThreadedOpen => tr("讨论", "Thread"),
+                            comments_panel::CommentCardKind::LegacyNote => tr("便签", "Note"),
+                        };
+                        let bgal = ui.painter().layout_no_wrap(
+                            kind_lbl.to_owned(),
+                            egui::FontId::proportional(10.0),
+                            surf.badge_fg,
+                        );
+                        let (brect, _) = ui.allocate_exact_size(
+                            Vec2::new(bgal.size().x + 10.0, 17.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect(
+                            brect,
+                            8.5,
+                            surf.badge_bg,
+                            Stroke::new(1.0_f32, surf.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let bpos = egui::Align2::CENTER_CENTER
+                            .anchor_size(brect.center(), bgal.size())
+                            .min;
+                        ui.painter().galley(bpos, bgal, surf.badge_fg);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(tr(
@@ -443,7 +464,7 @@ pub(crate) fn show_note_dialog(
                             format!("共 {} 行 · {} 字", layout.line_count, layout.char_count)
                         })
                         .size(ui_kit::T_SMALL)
-                        .color(pal.warn_fg),
+                        .color(surf.header_fg),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -455,41 +476,31 @@ pub(crate) fn show_note_dialog(
                         if (layout.editor_needs_scroll
                             || layout.is_long_note
                             || ui_ctx.note_editor_ui.expanded)
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(exp_lbl)
-                                            .size(ui_kit::T_SMALL)
-                                            .color(pal.text),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(tr(
+                            && ui_kit::pill(
+                                ui,
+                                exp_lbl,
+                                tr(
                                     "切换大窗口查看更多批注行",
                                     "Toggle larger window to view more lines",
-                                ))
-                                .clicked()
+                                ),
+                            )
+                            .clicked()
                         {
                             ui_ctx.note_editor_ui.expanded = !ui_ctx.note_editor_ui.expanded;
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if ui_ctx.note_editor_ui.find_open {
-                                        tr("收起查找", "Hide Find")
-                                    } else {
-                                        tr("查找", "Find")
-                                    })
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(tr(
+                        if ui_kit::pill(
+                            ui,
+                            if ui_ctx.note_editor_ui.find_open {
+                                tr("收起查找", "Hide Find")
+                            } else {
+                                tr("查找", "Find")
+                            },
+                            tr(
                                 "在当前批注内快速查找定位 (Ctrl+F)",
                                 "Find text in this comment (Ctrl+F)",
-                            ))
-                            .clicked()
+                            ),
+                        )
+                        .clicked()
                         {
                             ui_ctx.note_editor_ui.find_open = !ui_ctx.note_editor_ui.find_open;
                             if ui_ctx.note_editor_ui.find_open {
@@ -500,34 +511,24 @@ pub(crate) fn show_note_dialog(
                             }
                         }
                         if layout.editor_needs_scroll || layout.line_count > 10 {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("底部", "Bottom"))
-                                            .size(ui_kit::T_SMALL)
-                                            .color(pal.text),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(tr(
+                            if ui_kit::pill(
+                                ui,
+                                tr("底部", "Bottom"),
+                                tr(
                                     "滚动到批注末尾查看最新记录",
                                     "Scroll to bottom of comment",
-                                ))
-                                .clicked()
+                                ),
+                            )
+                            .clicked()
                             {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("顶部", "Top"))
-                                            .size(ui_kit::T_SMALL)
-                                            .color(pal.text),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(tr("滚动回批注开头", "Scroll to top of comment"))
-                                .clicked()
+                            if ui_kit::pill(
+                                ui,
+                                tr("顶部", "Top"),
+                                tr("滚动回批注开头", "Scroll to top of comment"),
+                            )
+                            .clicked()
                             {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Top);
                             }
@@ -552,59 +553,48 @@ pub(crate) fn show_note_dialog(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text(tr("关闭查找 (Esc)", "Close Find (Esc)"))
+                        if ui_kit::close_icon_button(ui, tr("关闭查找 (Esc)", "Close Find (Esc)"))
                             .clicked()
                         {
                             close_find = true;
                         }
-                        if ui
-                            .add_enabled(
-                                !matches.is_empty(),
-                                egui::Button::new(tr("下一处", "Next")).small(),
-                            )
-                            .on_hover_text(tr("跳转到下一处匹配 (Enter)", "Go to next match (Enter)"))
-                            .clicked()
-                        {
-                            step_find = Some(1);
-                        }
-                        if ui
-                            .add_enabled(
-                                !matches.is_empty(),
-                                egui::Button::new(tr("上一处", "Prev")).small(),
-                            )
-                            .on_hover_text(tr(
-                                "跳转到上一处匹配 (Shift+Enter)",
-                                "Go to previous match (Shift+Enter)",
-                            ))
-                            .clicked()
-                        {
-                            step_find = Some(-1);
-                        }
+                        ui.add_enabled_ui(!matches.is_empty(), |ui| {
+                            if ui_kit::compact_button(ui, tr("下一处", "Next"))
+                                .on_hover_text(tr(
+                                    "跳转到下一处匹配 (Enter)",
+                                    "Go to next match (Enter)",
+                                ))
+                                .clicked()
+                            {
+                                step_find = Some(1);
+                            }
+                            if ui_kit::compact_button(ui, tr("上一处", "Prev"))
+                                .on_hover_text(tr(
+                                    "跳转到上一处匹配 (Shift+Enter)",
+                                    "Go to previous match (Shift+Enter)",
+                                ))
+                                .clicked()
+                            {
+                                step_find = Some(-1);
+                            }
+                        });
                         if !ui_ctx.note_editor_ui.find_query.trim().is_empty() {
                             let badge = if matches.is_empty() {
                                 "0/0".to_string()
                             } else {
                                 format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, matches.len())
                             };
-                            ui.label(egui::RichText::new(badge).size(11.0).weak());
+                            ui.label(egui::RichText::new(badge).size(11.0).color(pal.text_weak));
                         }
-                        let mut f_resp = ui.add(
-                            egui::TextEdit::singleline(&mut ui_ctx.note_editor_ui.find_query)
-                                .id(find_id)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(tr(
-                                    "在当前批注内查找关键词（如单号、日期）…",
-                                    "Find in this comment (e.g., ID, date)…",
-                                )),
-                        );
-                        ui_kit::text_edit_context_menu(
+                        let f_resp = note_singleline_box(
                             ui,
-                            &mut f_resp,
+                            Some(find_id),
                             &mut ui_ctx.note_editor_ui.find_query,
-                            false,
-                            false,
+                            tr(
+                                "在当前批注内查找关键词（如单号、日期）…",
+                                "Find in this comment (e.g., ID, date)…",
+                            ),
+                            pal,
                         );
                         if ui_ctx.note_editor_ui.find_focus_requested {
                             f_resp.request_focus();
@@ -620,7 +610,9 @@ pub(crate) fn show_note_dialog(
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
                             }
                         }
-                        let enter_in_find = f_resp.lost_focus()
+                        let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), f_resp.id);
+                        let enter_in_find = !ime_busy
+                            && (f_resp.lost_focus() || f_resp.has_focus())
                             && ui.input(|i| {
                                 i.key_pressed(egui::Key::Enter)
                                     && !i.modifiers.ctrl
@@ -658,17 +650,17 @@ pub(crate) fn show_note_dialog(
 
             // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
             let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
-            let box_fill = bg_col;
+            let box_fill = if te_focused { pal.grid_bg } else { bg_col };
             let box_stroke = if te_focused {
-                Stroke::new(1.5_f32, pal.accent)
+                Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
             } else {
                 Stroke::new(1.0_f32, border_col)
             };
-            let out = egui::Frame::NONE
+            let out_resp = egui::Frame::NONE
                 .fill(box_fill)
                 .stroke(box_stroke)
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(6, 5))
+                .corner_radius(egui::CornerRadius::same(crate::tokens::surface::CONTROL_R))
+                .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         let orig_widgets = ui.visuals().widgets.clone();
@@ -689,28 +681,37 @@ pub(crate) fn show_note_dialog(
                         }
                         sa.show(ui, |ui| {
                             ui.visuals_mut().widgets = orig_widgets;
-                            let mut out = egui::TextEdit::multiline(ui_ctx.text)
-                                .id(te_id)
-                                .frame(false)
-                                .margin(egui::Margin::ZERO)
-                                .desired_rows(5)
-                                .desired_width(f32::INFINITY)
-                                .text_color(pal.text)
-                                .hint_text(
-                                    egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
-                                        .color(pal.text_weak),
-                                )
-                                .show(ui);
-                            ui_kit::text_edit_context_menu(
-                                ui,
-                                &mut out.response,
-                                ui_ctx.text,
-                                true,
-                                false,
-                            );
+                            let resp = ui_kit::multiline_edit_with_id(ui, te_id, ui_ctx.text, |te| {
+                                te.frame(false)
+                                    .margin(egui::Margin::ZERO)
+                                    .font(egui::FontId::proportional(ui_kit::T_BODY))
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY)
+                                    .text_color(pal.text)
+                                    .hint_text(
+                                        egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
+                                            .color(pal.text_weak),
+                                    )
+                            });
+
+                            let need_galley = !find_matches.is_empty()
+                                || matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Match(_)));
+                            let galley_info = need_galley.then(|| {
+                                let g = ui.fonts(|f| {
+                                    f.layout(
+                                        ui_ctx.text.clone(),
+                                        egui::FontId::proportional(ui_kit::T_BODY),
+                                        pal.text,
+                                        resp.rect.width().max(16.0),
+                                    )
+                                });
+                                (resp.rect.min, g)
+                            });
 
                             // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
-                            if !find_matches.is_empty() {
+                            if let Some((galley_pos, ref galley)) = galley_info
+                                && !find_matches.is_empty()
+                            {
                                 let painter = ui.painter();
                                 let active_idx =
                                     ui_ctx.note_editor_ui.find_idx.min(find_matches.len() - 1);
@@ -726,32 +727,27 @@ pub(crate) fn show_note_dialog(
                                     } else {
                                         Color32::from_rgba_unmultiplied(250, 204, 21, 82)
                                     };
-                                    let p_start = out
-                                        .galley
-                                        .pos_from_ccursor(egui::text::CCursor::new(cs));
-                                    let p_end = out
-                                        .galley
-                                        .pos_from_ccursor(egui::text::CCursor::new(ce));
+                                    let p_start =
+                                        galley.pos_from_ccursor(egui::text::CCursor::new(cs));
+                                    let p_end =
+                                        galley.pos_from_ccursor(egui::text::CCursor::new(ce));
                                     if (p_start.min.y - p_end.min.y).abs() < 1.0 {
                                         let r_hi = Rect::from_min_max(
-                                            out.galley_pos + p_start.min.to_vec2(),
-                                            out.galley_pos + p_end.max.to_vec2(),
+                                            galley_pos + p_start.min.to_vec2(),
+                                            galley_pos + p_end.max.to_vec2(),
                                         );
                                         painter.rect_filled(r_hi, 2.0, col);
                                     } else {
                                         let r1 = Rect::from_min_max(
-                                            out.galley_pos + p_start.min.to_vec2(),
+                                            galley_pos + p_start.min.to_vec2(),
                                             egui::pos2(
-                                                out.galley_pos.x + out.galley.size().x,
-                                                out.galley_pos.y + p_start.max.y,
+                                                galley_pos.x + galley.size().x,
+                                                galley_pos.y + p_start.max.y,
                                             ),
                                         );
                                         let r2 = Rect::from_min_max(
-                                            egui::pos2(
-                                                out.galley_pos.x,
-                                                out.galley_pos.y + p_end.min.y,
-                                            ),
-                                            out.galley_pos + p_end.max.to_vec2(),
+                                            egui::pos2(galley_pos.x, galley_pos.y + p_end.min.y),
+                                            galley_pos + p_end.max.to_vec2(),
                                         );
                                         painter.rect_filled(r1, 2.0, col);
                                         painter.rect_filled(r2, 2.0, col);
@@ -762,7 +758,7 @@ pub(crate) fn show_note_dialog(
                             // 响应回底或查找定位滚动指令
                             match scroll_cmd {
                                 Some(comments_panel::NoteScrollCmd::Bottom) => {
-                                    let rr = out.response.rect;
+                                    let rr = resp.rect;
                                     let bottom_sliver = Rect::from_min_size(
                                         egui::pos2(rr.left(), (rr.bottom() - 2.0).max(rr.top())),
                                         Vec2::new(2.0, 2.0),
@@ -770,13 +766,14 @@ pub(crate) fn show_note_dialog(
                                     ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
                                 }
                                 Some(comments_panel::NoteScrollCmd::Match(mi)) => {
-                                    if let Some(&(cs, _)) = find_matches.get(mi) {
-                                        let p = out
-                                            .galley
-                                            .pos_from_ccursor(egui::text::CCursor::new(cs));
+                                    if let Some((galley_pos, ref galley)) = galley_info
+                                        && let Some(&(cs, _)) = find_matches.get(mi)
+                                    {
+                                        let p =
+                                            galley.pos_from_ccursor(egui::text::CCursor::new(cs));
                                         let target_rect = Rect::from_min_max(
-                                            out.galley_pos + p.min.to_vec2(),
-                                            out.galley_pos + p.max.to_vec2(),
+                                            galley_pos + p.min.to_vec2(),
+                                            galley_pos + p.max.to_vec2(),
                                         )
                                         .expand(24.0);
                                         ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
@@ -784,7 +781,7 @@ pub(crate) fn show_note_dialog(
                                 }
                                 _ => {}
                             }
-                            out
+                            resp
                         })
                         .inner
                     })
@@ -793,16 +790,20 @@ pub(crate) fn show_note_dialog(
                 .inner;
 
             // 快捷时间戳与高频审阅常用语芯片条
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                if ui
-                    .small_button(tr("时间戳", "Timestamp"))
-                    .on_hover_text(tr(
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if note_phrase_chip(
+                    ui,
+                    tr("时间戳", "Timestamp"),
+                    true,
+                    tr(
                         "插入当前日期时间与用户名 (Ctrl+;)",
                         "Insert current date, time, and author (Ctrl+;)",
-                    ))
-                    .clicked()
+                    ),
+                    pal,
+                )
+                .clicked()
                 {
                     let stamp =
                         comments_panel::format_comment_timestamp(ui_ctx.default_author_for_stamp);
@@ -815,14 +816,14 @@ pub(crate) fn show_note_dialog(
                     comments_panel::BUILTIN_COMMENT_PHRASES
                 };
                 for &phrase in builtin_phrases {
-                    if ui.small_button(phrase).clicked() {
+                    if note_phrase_chip(ui, phrase, false, "", pal).clicked() {
                         comments_panel::append_comment_snippet(ui_ctx.text, phrase);
                         inserted_snippet = true;
                     }
                 }
                 let custom_copy = ui_ctx.comments_panel.custom_phrases.clone();
                 for phrase in &custom_copy {
-                    if ui.small_button(phrase.as_str()).clicked() {
+                    if note_phrase_chip(ui, phrase.as_str(), false, "", pal).clicked() {
                         comments_panel::append_comment_snippet(ui_ctx.text, phrase);
                         inserted_snippet = true;
                     }
@@ -832,79 +833,79 @@ pub(crate) fn show_note_dialog(
                 } else {
                     tr("自定义…", "Quick Phrases…")
                 };
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new(mgr_lbl).size(11.0).weak())
-                            .frame(false),
-                    )
-                    .clicked()
-                {
+                if ui_kit::pill(ui, mgr_lbl, "").clicked() {
                     ui_ctx.comments_panel.phrases_manage_open =
                         !ui_ctx.comments_panel.phrases_manage_open;
                 }
             });
             if ui_ctx.comments_panel.phrases_manage_open {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !ui_ctx.text.trim().is_empty()
-                            && ui
-                                .small_button(tr("存当前", "Save Current"))
-                                .on_hover_text(tr(
-                                    "把当前批注正文存为自定义常用语",
-                                    "Save current comment text as a quick phrase",
-                                ))
-                                .clicked()
-                        {
-                            let _ = ui_ctx.comments_panel.add_custom_phrase(ui_ctx.text.trim());
-                        }
-                        if ui.small_button(tr("添加", "Add")).clicked() {
-                            let val = std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
-                            let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
-                        }
-                        let mut phrase_resp = ui.add(
-                            egui::TextEdit::singleline(&mut ui_ctx.comments_panel.new_phrase_buf)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(tr("添加自定义常用语…", "Add custom quick phrase…")),
-                        );
-                        ui_kit::text_edit_context_menu(
-                            ui,
-                            &mut phrase_resp,
-                            &mut ui_ctx.comments_panel.new_phrase_buf,
-                            false,
-                            false,
-                        );
-                    });
-                });
-                if !ui_ctx.comments_panel.custom_phrases.is_empty() {
-                    let mut del_idx = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-                        for (pi, p) in ui_ctx.comments_panel.custom_phrases.iter().enumerate() {
-                            if ui
-                                .small_button(format!("{p} ×"))
-                                .on_hover_text(tr(
-                                    "点击移除此自定义常用语",
-                                    "Click to remove this custom quick phrase",
-                                ))
-                                .clicked()
+                ui.add_space(3.0);
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !ui_ctx.text.trim().is_empty()
+                                && ui_kit::compact_button(ui, tr("存当前", "Save Current"))
+                                    .on_hover_text(tr(
+                                        "把当前批注正文存为自定义常用语",
+                                        "Save current comment text as a quick phrase",
+                                    ))
+                                    .clicked()
                             {
-                                del_idx = Some(pi);
+                                let _ = ui_ctx.comments_panel.add_custom_phrase(ui_ctx.text.trim());
                             }
-                        }
+                            if ui_kit::compact_button(ui, tr("添加", "Add")).clicked() {
+                                let val =
+                                    std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
+                                let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
+                            }
+                            let _ = note_singleline_box(
+                                ui,
+                                None,
+                                &mut ui_ctx.comments_panel.new_phrase_buf,
+                                tr("添加自定义常用语…", "Add custom quick phrase…"),
+                                pal,
+                            );
+                        });
                     });
-                    if let Some(di) = del_idx {
-                        ui_ctx.comments_panel.remove_custom_phrase(di);
+                    if !ui_ctx.comments_panel.custom_phrases.is_empty() {
+                        let mut del_idx = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                            for (pi, p) in ui_ctx.comments_panel.custom_phrases.iter().enumerate() {
+                                if note_phrase_chip(
+                                    ui,
+                                    &format!("{p} ×"),
+                                    false,
+                                    tr(
+                                        "点击移除此自定义常用语",
+                                        "Click to remove this custom quick phrase",
+                                    ),
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    del_idx = Some(pi);
+                                }
+                            }
+                        });
+                        if let Some(di) = del_idx {
+                            ui_ctx.comments_panel.remove_custom_phrase(di);
+                        }
                     }
-                }
+                });
             }
             if want_focus || inserted_snippet {
-                out.response.request_focus();
+                out_resp.request_focus();
                 let end = egui::text::CCursor::new(ui_ctx.text.chars().count());
-                let mut state = out.state;
+                let mut state =
+                    egui::TextEdit::load_state(ui.ctx(), out_resp.id).unwrap_or_default();
                 state
                     .cursor
                     .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                state.store(ui.ctx(), out.response.id);
+                state.store(ui.ctx(), out_resp.id);
                 *ui_ctx.note_focus_requested = false;
                 if inserted_snippet {
                     ui_ctx.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
@@ -912,86 +913,106 @@ pub(crate) fn show_note_dialog(
                 }
             }
             if let Some(tc) = ui_ctx.thread_snap {
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(if en {
-                            format!(
-                                "Thread ({}){}",
-                                tc.entries.len(),
-                                if tc.resolved { " · Resolved" } else { "" }
-                            )
-                        } else {
-                            format!(
-                                "讨论线程（{} 条）{}",
-                                tc.entries.len(),
-                                if tc.resolved { " · 已解决" } else { "" }
-                            )
-                        })
-                        .size(11.0)
-                        .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if tc.resolved {
-                            tr("重新打开", "Reopen")
-                        } else {
-                            tr("标记已解决", "Resolve")
-                        };
-                        if ui_kit::secondary_button(ui, lbl).clicked() {
-                            toggle_resolved = true;
-                        }
-                    });
-                });
-                ui.scope(|ui| {
-                    let orig_widgets = ui.visuals().widgets.clone();
-                    ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
-                        .max_height(130.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.visuals_mut().widgets = orig_widgets;
-                            for entry in &tc.entries {
-                                let hdr = if entry.timestamp.is_empty() {
-                                    entry.author.clone()
-                                } else {
-                                    format!("{} · {}", entry.author, entry.timestamp)
-                                };
-                                ui.label(egui::RichText::new(hdr).size(11.0).weak());
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&entry.text).size(12.0))
-                                        .selectable(true)
-                                        .wrap(),
-                                );
-                                ui.add_space(2.0);
+                ui.add_space(6.0);
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if en {
+                                format!(
+                                    "Thread ({}){}",
+                                    tc.entries.len(),
+                                    if tc.resolved { " · Resolved" } else { "" }
+                                )
+                            } else {
+                                format!(
+                                    "讨论线程（{} 条）{}",
+                                    tc.entries.len(),
+                                    if tc.resolved { " · 已解决" } else { "" }
+                                )
+                            })
+                            .font(ui_kit::medium_in(ctx, ui_kit::T_SMALL))
+                            .color(surf.header_fg),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let lbl = if tc.resolved {
+                                tr("重新打开", "Reopen")
+                            } else {
+                                tr("标记已解决", "Resolve")
+                            };
+                            if ui_kit::compact_button(ui, lbl).clicked() {
+                                toggle_resolved = true;
                             }
                         });
+                    });
+                    ui.scope(|ui| {
+                        let orig_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
+                            .max_height(130.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = orig_widgets;
+                                for entry in &tc.entries {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let who = if entry.author.trim().is_empty() {
+                                            "CELLAN"
+                                        } else {
+                                            entry.author.as_str()
+                                        };
+                                        comments_panel::author_avatar_widget(ui, who, 16.0, pal);
+                                        let hdr = if entry.timestamp.is_empty() {
+                                            entry.author.clone()
+                                        } else {
+                                            format!("{} · {}", entry.author, entry.timestamp)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(hdr)
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                        );
+                                    });
+                                    ui.indent(("thread_entry_body", entry.id.as_str()), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.text)
+                                                    .size(12.0)
+                                                    .color(pal.text),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                            });
+                    });
                 });
             }
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 32.0),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let reply_clicked = ui_kit::secondary_button(ui, tr("回复", "Reply")).clicked();
-                    let mut r_resp = ui.add(
-                        egui::TextEdit::singleline(ui_ctx.note_reply_buf)
-                            .id(reply_id)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(tr(
-                                "添加线程回复（Enter 发送）…",
-                                "Add a reply (Enter to send)…",
-                            )),
-                    );
-                    ui_kit::text_edit_context_menu(
+                    let r_resp = note_singleline_box(
                         ui,
-                        &mut r_resp,
+                        Some(reply_id),
                         ui_ctx.note_reply_buf,
-                        false,
-                        false,
+                        tr(
+                            "添加线程回复（Enter 发送）…",
+                            "Add a reply (Enter to send)…",
+                        ),
+                        pal,
                     );
-                    let enter_in_reply = r_resp.lost_focus()
+                    let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), r_resp.id);
+                    let enter_in_reply = !ime_busy
+                        && !ui_kit::text_edit_context_menu_open(ui.ctx(), r_resp.id)
+                        && r_resp.lost_focus()
                         && ui.input(|i| {
                             i.key_pressed(egui::Key::Enter)
                                 && !i.modifiers.ctrl
@@ -1022,17 +1043,7 @@ pub(crate) fn show_note_dialog(
                 ui,
                 |ui| {
                     if ui_ctx.has_existing {
-                        let del_btn = egui::Button::new(
-                            egui::RichText::new(tr("删除", "Delete"))
-                                .size(ui_kit::T_BODY)
-                                .color(pal.err_fg),
-                        )
-                        .fill(pal.err_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.err_border()))
-                        .corner_radius(6.0)
-                        .min_size(Vec2::new(if en { 64.0_f32 } else { 52.0_f32 }, 32.0));
-                        if ui
-                            .add(del_btn)
+                        if ui_kit::compact_danger_button(ui, tr("删除", "Delete"))
                             .on_hover_text(tr("删除当前批注", "Delete this comment"))
                             .clicked()
                         {
@@ -1040,17 +1051,7 @@ pub(crate) fn show_note_dialog(
                         }
                     }
                     if !ui_ctx.text.trim().is_empty() {
-                        let copy_btn = egui::Button::new(
-                            egui::RichText::new(tr("复制", "Copy"))
-                                .size(ui_kit::T_BODY)
-                                .color(pal.text),
-                        )
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.card_border))
-                        .corner_radius(6.0)
-                        .min_size(Vec2::new(if en { 56.0_f32 } else { 52.0_f32 }, 32.0));
-                        if ui
-                            .add(copy_btn)
+                        if ui_kit::compact_button(ui, tr("复制", "Copy"))
                             .on_hover_text(tr("复制批注内容", "Copy comment text"))
                             .clicked()
                         {
@@ -1144,6 +1145,122 @@ pub(crate) fn show_note_dialog(
         actions.push(NoteDialogAction::Cancel);
     }
     actions
+}
+
+/// Fluent 风格紧凑单行输入框（走 `ui_kit::singleline_edit`，自带右键菜单与中文 IME 守卫）。
+fn note_singleline_box(
+    ui: &mut egui::Ui,
+    explicit_id: Option<egui::Id>,
+    buf: &mut String,
+    hint: &str,
+    pal: crate::theme::ThemePalette,
+) -> egui::Response {
+    let margin = egui::Margin::symmetric(8, 3);
+    let shape = ui.painter().add(egui::Shape::Noop);
+    let mut resp = ui_kit::singleline_edit(ui, buf, |te| {
+        let te = if let Some(id) = explicit_id {
+            te.id(id)
+        } else {
+            te
+        };
+        te.frame(false)
+            .margin(margin)
+            .min_size(Vec2::new(0.0, 26.0))
+            .desired_width(f32::INFINITY)
+            .vertical_align(egui::Align::Center)
+            .font(egui::FontId::proportional(ui_kit::T_BODY))
+            .text_color(pal.text)
+            .hint_text(
+                egui::RichText::new(hint)
+                    .size(ui_kit::T_BODY)
+                    .color(pal.text_weak),
+            )
+    });
+    resp.rect += margin;
+    let focused = resp.has_focus();
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("nbox_hov"), resp.hovered() && !focused);
+    let border = if focused {
+        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+    } else {
+        Stroke::new(
+            1.0_f32,
+            ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t),
+        )
+    };
+    ui.painter().set(
+        shape,
+        egui::epaint::RectShape::new(
+            resp.rect,
+            f32::from(crate::tokens::surface::CONTROL_R),
+            if focused {
+                pal.grid_bg
+            } else {
+                pal.card_bg
+            },
+            border,
+            egui::StrokeKind::Inside,
+        ),
+    );
+    resp
+}
+
+/// 审阅常用语/时间戳紧凑芯片按钮（统一圆角、悬停微动效、焦点圈与 A11y 名称）。
+fn note_phrase_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    accented: bool,
+    tip: &str,
+    pal: crate::theme::ThemePalette,
+) -> egui::Response {
+    let font = if accented {
+        ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL)
+    } else {
+        egui::FontId::proportional(ui_kit::T_SMALL)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + 12.0, 21.0),
+        egui::Sense::click(),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("nchip"), resp.hovered());
+    let (fill, border, fg) = if resp.is_pointer_button_down_on() {
+        (pal.pressed, pal.accent, pal.text)
+    } else if accented {
+        (
+            ui_kit::lerp_color(pal.accent_tint, pal.accent_tint.lerp_to_gamma(pal.accent, 0.14), hov_t),
+            pal.accent_border(),
+            pal.accent,
+        )
+    } else {
+        (
+            ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t),
+            ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t),
+            ui_kit::lerp_color(pal.text_weak, pal.text, hov_t),
+        )
+    };
+    ui.painter().rect(
+        rect,
+        5.0,
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let tpos = egui::Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley_with_override_text_color(tpos, galley, fg);
+    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+    ui_kit::a11y_name(&resp, label, true, None);
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
 }
 
 /// 带矢量左右箭头的紧凑批注翻页按钮（替代易变豆腐块的 Unicode 三角字符）。

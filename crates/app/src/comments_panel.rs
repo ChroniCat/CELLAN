@@ -1,10 +1,256 @@
 //! 批注管理侧边栏、审阅常用语模板、批量操作与「批注汇总」工作表导出（第二期 P2/P3）。
 
-use crate::{SheetApp, cell_name, ui_icons::Icon, ui_kit};
-use eframe::egui::{self, Color32, Rect, Sense, Stroke, Vec2};
+use crate::{SheetApp, cell_name, theme, ui_icons::Icon, ui_kit};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
 use std::path::PathBuf;
+
+/// 批注视觉类型（区分传统黄色便签、讨论型线程批注与已解决线程）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommentCardKind {
+    LegacyNote,
+    ThreadedOpen,
+    ThreadedResolved,
+}
+
+/// 跨 4 套主题（浅色 / 护眼 / 深色 / 高对比）统一的批注卡片表面配色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommentSurfacePalette {
+    pub(crate) body_bg: Color32,
+    pub(crate) header_bg: Color32,
+    pub(crate) border: Color32,
+    pub(crate) header_fg: Color32,
+    pub(crate) badge_bg: Color32,
+    pub(crate) badge_fg: Color32,
+    pub(crate) accent_bar: Color32,
+}
+
+/// 按当前主题与批注类型返回柔和协调的卡片配色：
+/// - 线程讨论采用品牌强调色系（随用户所选强调色自适应）；
+/// - 传统便签采用柔和暖琥珀色系；
+/// - 已解决线程采用克制青翠完成色系；
+/// - 高对比度主题严格使用高对比轮廓与前景色。
+pub(crate) fn comment_surface_palette(
+    pal: theme::ThemePalette,
+    kind: CommentCardKind,
+) -> CommentSurfacePalette {
+    match kind {
+        CommentCardKind::ThreadedResolved => match pal.theme.resolve() {
+            theme::AppTheme::HighContrast => CommentSurfacePalette {
+                body_bg: pal.card_bg,
+                header_bg: pal.surface_subtle(),
+                border: pal.accent,
+                header_fg: pal.accent,
+                badge_bg: pal.accent_tint,
+                badge_fg: pal.accent,
+                accent_bar: pal.accent,
+            },
+            theme::AppTheme::Dark => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(24, 41, 33),
+                header_bg: Color32::from_rgb(30, 54, 42),
+                border: Color32::from_rgb(64, 132, 96),
+                header_fg: Color32::from_rgb(120, 224, 164),
+                badge_bg: Color32::from_rgb(32, 68, 49),
+                badge_fg: Color32::from_rgb(120, 224, 164),
+                accent_bar: Color32::from_rgb(52, 211, 153),
+            },
+            theme::AppTheme::EyeCare => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(228, 243, 232),
+                header_bg: Color32::from_rgb(210, 234, 217),
+                border: Color32::from_rgb(118, 182, 142),
+                header_fg: Color32::from_rgb(22, 114, 64),
+                badge_bg: Color32::from_rgb(204, 231, 212),
+                badge_fg: Color32::from_rgb(22, 114, 64),
+                accent_bar: Color32::from_rgb(22, 148, 84),
+            },
+            theme::AppTheme::Light | theme::AppTheme::System => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(242, 251, 245),
+                header_bg: Color32::from_rgb(224, 244, 232),
+                border: Color32::from_rgb(134, 198, 158),
+                header_fg: Color32::from_rgb(22, 128, 72),
+                badge_bg: Color32::from_rgb(218, 242, 228),
+                badge_fg: Color32::from_rgb(22, 128, 72),
+                accent_bar: Color32::from_rgb(22, 163, 74),
+            },
+        },
+        CommentCardKind::ThreadedOpen => match pal.theme.resolve() {
+            theme::AppTheme::HighContrast => CommentSurfacePalette {
+                body_bg: pal.card_bg,
+                header_bg: pal.surface_subtle(),
+                border: pal.info_fg,
+                header_fg: pal.info_fg,
+                badge_bg: pal.info_bg,
+                badge_fg: pal.info_fg,
+                accent_bar: pal.info_fg,
+            },
+            theme::AppTheme::Dark => CommentSurfacePalette {
+                body_bg: pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.24),
+                header_bg: pal.accent_tint,
+                border: pal.accent_border(),
+                header_fg: pal.accent,
+                badge_bg: pal.accent_tint.lerp_to_gamma(pal.accent, 0.14),
+                badge_fg: pal.accent,
+                accent_bar: pal.accent,
+            },
+            theme::AppTheme::EyeCare => CommentSurfacePalette {
+                body_bg: pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.28),
+                header_bg: pal.accent_tint,
+                border: pal.accent_border(),
+                header_fg: pal.accent,
+                badge_bg: pal.accent_tint,
+                badge_fg: pal.accent,
+                accent_bar: pal.accent,
+            },
+            theme::AppTheme::Light | theme::AppTheme::System => CommentSurfacePalette {
+                body_bg: Color32::WHITE.lerp_to_gamma(pal.accent_tint, 0.34),
+                header_bg: pal.accent_tint,
+                border: pal.accent_border(),
+                header_fg: pal.accent,
+                badge_bg: pal.accent_tint,
+                badge_fg: pal.accent,
+                accent_bar: pal.accent,
+            },
+        },
+        CommentCardKind::LegacyNote => match pal.theme.resolve() {
+            theme::AppTheme::HighContrast => CommentSurfacePalette {
+                body_bg: pal.card_bg,
+                header_bg: pal.surface_subtle(),
+                border: pal.warn_border(),
+                header_fg: pal.warn_fg,
+                badge_bg: pal.warn_bg,
+                badge_fg: pal.warn_fg,
+                accent_bar: pal.warn_fg,
+            },
+            theme::AppTheme::Dark => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(44, 39, 27),
+                header_bg: Color32::from_rgb(58, 50, 32),
+                border: Color32::from_rgb(138, 112, 56),
+                header_fg: Color32::from_rgb(247, 215, 134),
+                badge_bg: Color32::from_rgb(70, 58, 32),
+                badge_fg: Color32::from_rgb(247, 215, 134),
+                accent_bar: Color32::from_rgb(217, 168, 62),
+            },
+            theme::AppTheme::EyeCare => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(247, 243, 224),
+                header_bg: Color32::from_rgb(239, 230, 194),
+                border: Color32::from_rgb(198, 174, 114),
+                header_fg: Color32::from_rgb(106, 74, 20),
+                badge_bg: Color32::from_rgb(236, 224, 180),
+                badge_fg: Color32::from_rgb(106, 74, 20),
+                accent_bar: Color32::from_rgb(194, 138, 34),
+            },
+            theme::AppTheme::Light | theme::AppTheme::System => CommentSurfacePalette {
+                body_bg: Color32::from_rgb(255, 252, 238),
+                header_bg: Color32::from_rgb(253, 243, 206),
+                border: Color32::from_rgb(220, 193, 130),
+                header_fg: Color32::from_rgb(112, 74, 16),
+                badge_bg: Color32::from_rgb(252, 238, 190),
+                badge_fg: Color32::from_rgb(112, 74, 16),
+                accent_bar: Color32::from_rgb(217, 154, 38),
+            },
+        },
+    }
+}
+
+/// 提取批注作者头像单字徽标（支持中英文；拉丁首字母自动大写，空作者回退为 `?`）。
+pub(crate) fn author_initial(author: &str) -> String {
+    let trimmed = author.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return "?".to_owned();
+    };
+    if first.is_ascii_alphabetic() {
+        first.to_ascii_uppercase().to_string()
+    } else {
+        first.to_string()
+    }
+}
+
+/// 按作者名称确定性映射柔和头像配色 `(fill, border, fg)`（跨运行稳定，兼容全部 4 套主题）。
+pub(crate) fn author_avatar_colors(
+    author: &str,
+    pal: theme::ThemePalette,
+) -> (Color32, Color32, Color32) {
+    if pal.theme.resolve() == theme::AppTheme::HighContrast {
+        return (pal.accent_tint, pal.accent, pal.accent);
+    }
+    let trimmed = author.trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for ch in trimmed.chars() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let idx = (hash as usize) % 8;
+    if pal.theme.is_dark() {
+        const DARK_PALETTE: [(Color32, Color32, Color32); 8] = [
+            (Color32::from_rgb(33, 55, 92), Color32::from_rgb(76, 128, 206), Color32::from_rgb(159, 204, 255)),
+            (Color32::from_rgb(24, 64, 52), Color32::from_rgb(56, 150, 118), Color32::from_rgb(122, 232, 188)),
+            (Color32::from_rgb(58, 42, 92), Color32::from_rgb(132, 96, 206), Color32::from_rgb(206, 182, 255)),
+            (Color32::from_rgb(74, 52, 24), Color32::from_rgb(172, 124, 52), Color32::from_rgb(252, 212, 132)),
+            (Color32::from_rgb(80, 36, 54), Color32::from_rgb(184, 82, 122), Color32::from_rgb(255, 174, 202)),
+            (Color32::from_rgb(22, 62, 74), Color32::from_rgb(52, 146, 172), Color32::from_rgb(130, 224, 245)),
+            (Color32::from_rgb(42, 46, 94), Color32::from_rgb(102, 112, 212), Color32::from_rgb(180, 190, 255)),
+            (Color32::from_rgb(24, 64, 62), Color32::from_rgb(52, 152, 144), Color32::from_rgb(128, 232, 222)),
+        ];
+        DARK_PALETTE[idx]
+    } else {
+        const LIGHT_PALETTE: [(Color32, Color32, Color32); 8] = [
+            (Color32::from_rgb(219, 234, 254), Color32::from_rgb(147, 197, 253), Color32::from_rgb(29, 78, 216)),
+            (Color32::from_rgb(209, 250, 229), Color32::from_rgb(110, 231, 183), Color32::from_rgb(4, 120, 87)),
+            (Color32::from_rgb(237, 233, 254), Color32::from_rgb(196, 181, 253), Color32::from_rgb(109, 40, 217)),
+            (Color32::from_rgb(254, 243, 199), Color32::from_rgb(252, 211, 77), Color32::from_rgb(161, 98, 7)),
+            (Color32::from_rgb(255, 228, 230), Color32::from_rgb(253, 164, 175), Color32::from_rgb(190, 18, 60)),
+            (Color32::from_rgb(207, 250, 254), Color32::from_rgb(103, 232, 249), Color32::from_rgb(14, 116, 144)),
+            (Color32::from_rgb(224, 231, 255), Color32::from_rgb(165, 180, 252), Color32::from_rgb(67, 56, 202)),
+            (Color32::from_rgb(204, 251, 241), Color32::from_rgb(94, 234, 212), Color32::from_rgb(15, 118, 110)),
+        ];
+        LIGHT_PALETTE[idx]
+    }
+}
+
+/// 绘制圆形作者首字头像徽标（用于批注浮签头、侧边栏卡片与线程条目）。
+pub(crate) fn paint_author_avatar(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    center: Pos2,
+    diameter: f32,
+    author: &str,
+    pal: theme::ThemePalette,
+) {
+    let (fill, border, fg) = author_avatar_colors(author, pal);
+    let r = (diameter * 0.5).max(6.0);
+    painter.circle(center, r, fill, Stroke::new(1.0_f32, border));
+    let initial = author_initial(author);
+    let font_size = (diameter * 0.54).round().clamp(9.0, 12.0);
+    let font = ui_kit::medium_in(ctx, font_size);
+    let galley = painter.layout_no_wrap(initial, font, fg);
+    let tpos = Align2::CENTER_CENTER
+        .anchor_size(center + Vec2::new(0.0, -0.3), galley.size())
+        .min;
+    painter.galley(tpos, galley, fg);
+}
+
+/// 作为交互布局控件绘制圆形作者头像（附带完整作者悬停提示）。
+pub(crate) fn author_avatar_widget(
+    ui: &mut egui::Ui,
+    author: &str,
+    diameter: f32,
+    pal: theme::ThemePalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+    paint_author_avatar(ui.ctx(), ui.painter(), rect.center(), diameter, author, pal);
+    let trimmed = author.trim();
+    if !trimmed.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(trimmed)
+    } else {
+        resp
+    }
+}
 
 /// 内置高频审阅常用语（一键插入批注，支持用户扩展自定义常用语）
 pub(crate) const BUILTIN_COMMENT_PHRASES: &[&str] = &[
@@ -1903,6 +2149,8 @@ impl SheetApp {
                 .anchor_size(rect.center(), galley.size())
                 .min;
             ui.painter().galley_with_override_text_color(tpos, galley, fg);
+            ui_kit::focus_ring(ui, &resp, rect, 4.0);
+            ui_kit::a11y_name(&resp, label, true, None);
             resp
         };
 
@@ -1926,6 +2174,8 @@ impl SheetApp {
                 .min;
             ui.painter()
                 .galley_with_override_text_color(tpos, galley, pal.on_err());
+            ui_kit::focus_ring(ui, &resp, rect, 4.0);
+            ui_kit::a11y_name(&resp, label, true, None);
             resp
         };
 
@@ -2103,30 +2353,26 @@ impl SheetApp {
                                     }
                                     let margin = egui::Margin::symmetric(8, 3);
                                     let shape = ui.painter().add(egui::Shape::Noop);
-                                    let mut q_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.comments_panel.query)
-                                            .frame(false)
-                                            .margin(margin)
-                                            .min_size(Vec2::new(0.0, 26.0))
-                                            .desired_width(f32::INFINITY)
-                                            .vertical_align(egui::Align::Center)
-                                            .font(egui::FontId::proportional(ui_kit::T_BODY))
-                                            .text_color(pal.text)
-                                            .hint_text(
-                                                egui::RichText::new(tr(
-                                                    "搜索批注内容、作者或单元格…",
-                                                    "Search comment text, author, or cell…",
-                                                ))
-                                                .size(ui_kit::T_BODY)
-                                                .color(pal.text_weak),
-                                            ),
-                                    );
-                                    ui_kit::text_edit_context_menu(
+                                    let mut q_resp = ui_kit::singleline_edit(
                                         ui,
-                                        &mut q_resp,
                                         &mut self.comments_panel.query,
-                                        false,
-                                        false,
+                                        |te| {
+                                            te.frame(false)
+                                                .margin(margin)
+                                                .min_size(Vec2::new(0.0, 26.0))
+                                                .desired_width(f32::INFINITY)
+                                                .vertical_align(egui::Align::Center)
+                                                .font(egui::FontId::proportional(ui_kit::T_BODY))
+                                                .text_color(pal.text)
+                                                .hint_text(
+                                                    egui::RichText::new(tr(
+                                                        "搜索批注内容、作者或单元格…",
+                                                        "Search comment text, author, or cell…",
+                                                    ))
+                                                    .size(ui_kit::T_BODY)
+                                                    .color(pal.text_weak),
+                                                )
+                                        },
                                     );
                                     q_resp.rect += margin;
                                     let focused = q_resp.has_focus();
@@ -2301,48 +2547,52 @@ impl SheetApp {
                         .comments
                         .pinned_comments
                         .contains(&(sheet_id, CellRef::new(item.row, item.col)));
-                    let (card_bg, card_border) = if item.is_thread && item.resolved {
-                        (
-                            pal.accent_tint,
-                            if is_selected {
-                                pal.accent
-                            } else {
-                                pal.accent_border()
-                            },
-                        )
+                    let card_kind = if item.is_thread && item.resolved {
+                        CommentCardKind::ThreadedResolved
+                    } else if item.is_thread {
+                        CommentCardKind::ThreadedOpen
                     } else {
-                        let note_bg = if is_selected {
-                            pal.warn_bg
-                        } else {
-                            pal.card_bg
-                        };
-                        (
-                            note_bg,
-                            if is_selected {
-                                pal.info_fg
-                            } else {
-                                pal.card_border
-                            },
-                        )
+                        CommentCardKind::LegacyNote
+                    };
+                    let surf = comment_surface_palette(pal, card_kind);
+                    let card_bg = if is_selected {
+                        surf.header_bg.lerp_to_gamma(surf.body_bg, 0.35)
+                    } else {
+                        surf.body_bg
+                    };
+                    let card_border = if is_selected {
+                        surf.accent_bar
+                    } else {
+                        surf.border
                     };
 
                     let card_resp = egui::Frame::NONE
                         .fill(card_bg)
-                        .stroke(Stroke::new(if is_selected { 1.4 } else { 1.0_f32 }, card_border))
-                        .corner_radius(8.0)
-                        .shadow(ui_kit::card_shadow(pal, 4, 1))
+                        .stroke(Stroke::new(if is_selected { 1.5 } else { 1.0_f32 }, card_border))
+                        .corner_radius(crate::tokens::surface::CARD_R)
+                        .shadow(ui_kit::card_shadow(
+                            pal,
+                            crate::tokens::elevation::CARD.0,
+                            crate::tokens::elevation::CARD.1,
+                        ))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            // 卡片头：坐标跳转 + 状态徽标 + 快捷操作
+                            // 卡片头：作者圆形头像 + 坐标跳转 + 作者名 + 类型/状态徽标
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                let avatar_author = if item.author.trim().is_empty() {
+                                    "CELLAN"
+                                } else {
+                                    item.author.as_str()
+                                };
+                                author_avatar_widget(ui, avatar_author, 20.0, pal);
                                 let loc_lbl = if self.comments_panel.scope_all_sheets {
                                     format!("{}!{}", item.sheet_name, item.cell_addr)
                                 } else {
                                     item.cell_addr.clone()
                                 };
-                                if mini_action_btn(ui, &loc_lbl, pal.info_fg, pal.info_bg)
+                                if mini_action_btn(ui, &loc_lbl, surf.header_fg, surf.header_bg)
                                     .on_hover_text(tr("定位到该单元格", "Jump to cell"))
                                     .clicked()
                                 {
@@ -2352,28 +2602,51 @@ impl SheetApp {
                                         item.col,
                                     ));
                                 }
-                                if !item.author.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&item.author)
-                                            .size(11.0)
-                                            .color(pal.warn_fg),
+                                if !item.author.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(item.author.trim())
+                                                .font(ui_kit::medium_in(ctx, ui_kit::T_SMALL))
+                                                .color(pal.text),
+                                        )
+                                        .truncate(),
                                     );
                                 }
-                                if item.is_thread {
-                                    let (badge, bcol) = if item.resolved {
-                                        (tr("已解决", "Resolved"), pal.accent)
-                                    } else {
-                                        (tr("未解决", "Open"), pal.warn_fg)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "[{badge}·{}]",
-                                            item.reply_count
-                                        ))
-                                        .size(11.0)
-                                        .color(bcol),
-                                    );
-                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let kind_badge = if item.is_thread {
+                                            let st_txt = if item.resolved {
+                                                tr("已解决", "Resolved")
+                                            } else {
+                                                tr("讨论", "Thread")
+                                            };
+                                            format!("{st_txt} · {}", item.reply_count)
+                                        } else {
+                                            tr("便签", "Note").to_owned()
+                                        };
+                                        let bgal = ui.painter().layout_no_wrap(
+                                            kind_badge,
+                                            FontId::proportional(10.0),
+                                            surf.badge_fg,
+                                        );
+                                        let (brect, _) = ui.allocate_exact_size(
+                                            Vec2::new(bgal.size().x + 10.0, 17.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect(
+                                            brect,
+                                            8.5,
+                                            surf.badge_bg,
+                                            Stroke::new(1.0_f32, surf.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let bpos = Align2::CENTER_CENTER
+                                            .anchor_size(brect.center(), bgal.size())
+                                            .min;
+                                        ui.painter().galley(bpos, bgal, surf.badge_fg);
+                                    },
+                                );
                             });
 
                             if !item.cell_value.is_empty() {
@@ -2601,33 +2874,64 @@ impl SheetApp {
                                         |ui| {
                                             let send_clicked =
                                                 filter_chip(ui, tr("发送", "Send"), true).clicked();
-                                            let mut r_resp = ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.comments_panel.reply_draft,
-                                                )
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text(tr(
-                                                    "输入回复，Enter 发送…",
-                                                    "Write a reply, press Enter to send…",
-                                                )),
-                                            );
-                                            ui_kit::text_edit_context_menu(
+                                            let r_margin = egui::Margin::symmetric(8, 3);
+                                            let r_shape = ui.painter().add(egui::Shape::Noop);
+                                            let mut r_resp = ui_kit::singleline_edit(
                                                 ui,
-                                                &mut r_resp,
                                                 &mut self.comments_panel.reply_draft,
-                                                false,
-                                                false,
+                                                |te| {
+                                                    te.frame(false)
+                                                        .margin(r_margin)
+                                                        .min_size(Vec2::new(0.0, 26.0))
+                                                        .desired_width(f32::INFINITY)
+                                                        .vertical_align(egui::Align::Center)
+                                                        .font(FontId::proportional(ui_kit::T_BODY))
+                                                        .text_color(pal.text)
+                                                        .hint_text(
+                                                            egui::RichText::new(tr(
+                                                                "输入回复，Enter 发送…",
+                                                                "Write a reply, press Enter to send…",
+                                                            ))
+                                                            .size(ui_kit::T_BODY)
+                                                            .color(pal.text_weak),
+                                                        )
+                                                },
                                             );
-                                            let ime_composing = ctx.input(|i| {
-                                                i.events.iter().any(|e| {
-                                                    matches!(
-                                                        e,
-                                                        egui::Event::Ime(egui::ImeEvent::Preedit(s))
-                                                            if !s.is_empty()
-                                                    )
-                                                })
-                                            });
-                                            let enter_send = !ime_composing
+                                            r_resp.rect += r_margin;
+                                            let r_focused = r_resp.has_focus();
+                                            let r_hov = ui_kit::anim_hover(
+                                                ui.ctx(),
+                                                r_resp.id.with("crp_hov"),
+                                                r_resp.hovered() && !r_focused,
+                                            );
+                                            let r_border = if r_focused {
+                                                Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+                                            } else {
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    ui_kit::lerp_color(
+                                                        pal.card_border,
+                                                        pal.text_muted,
+                                                        r_hov,
+                                                    ),
+                                                )
+                                            };
+                                            ui.painter().set(
+                                                r_shape,
+                                                egui::epaint::RectShape::new(
+                                                    r_resp.rect,
+                                                    4.0,
+                                                    if r_focused {
+                                                        pal.grid_bg
+                                                    } else {
+                                                        pal.surface_subtle()
+                                                    },
+                                                    r_border,
+                                                    egui::StrokeKind::Inside,
+                                                ),
+                                            );
+                                            let enter_send = !ui_kit::text_edit_ime_busy(ctx, r_resp.id)
+                                                && !ui_kit::text_edit_context_menu_open(ctx, r_resp.id)
                                                 && r_resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                             if (send_clicked || enter_send)
@@ -2653,7 +2957,15 @@ impl SheetApp {
                                 });
                             }
                         });
-                    card_resp.response.rect.height().max(48.0)
+                    let cr = card_resp.response.rect;
+                    if cr.height() > 16.0 {
+                        let bar = Rect::from_min_max(
+                            egui::pos2(cr.left() + 1.0, cr.top() + 8.0),
+                            egui::pos2(cr.left() + 3.5, cr.bottom() - 8.0),
+                        );
+                        ui.painter().rect_filled(bar, 1.5, surf.accent_bar);
+                    }
+                    cr.height().max(48.0)
                 };
 
                 let scroll_h = body_ui.available_height().max(40.0);
@@ -2929,6 +3241,41 @@ mod ux_safety_onboarding_tests {
                     .map(|d| &d.pending),
                 Some(crate::app_state::NameOnboardingAction::JoinShared)
             ));
+        }
+    }
+
+    #[test]
+    fn comment_avatar_and_surface_palettes_distinguish_threads_and_notes_across_all_themes() {
+        assert_eq!(author_initial("alice"), "A");
+        assert_eq!(author_initial("  张会计 "), "张");
+        assert_eq!(author_initial("   "), "?");
+
+        for th in theme::AppTheme::ALL {
+            let pal = theme::palette_for(th);
+            // Deterministic author colors (case- and whitespace-insensitive)
+            assert_eq!(
+                author_avatar_colors("Alice", pal),
+                author_avatar_colors("  alice ", pal),
+                "avatar color must be deterministic for {th:?}"
+            );
+            let legacy = comment_surface_palette(pal, CommentCardKind::LegacyNote);
+            let thread_open = comment_surface_palette(pal, CommentCardKind::ThreadedOpen);
+            let thread_done = comment_surface_palette(pal, CommentCardKind::ThreadedResolved);
+            assert_ne!(
+                (legacy.border, legacy.header_fg),
+                (thread_open.border, thread_open.header_fg),
+                "threaded comment must visually differ from legacy sticky note in {th:?}"
+            );
+            if th != theme::AppTheme::HighContrast {
+                assert_ne!(
+                    legacy.header_bg, thread_open.header_bg,
+                    "threaded header tint must differ from warm amber note header in {th:?}"
+                );
+                assert_ne!(
+                    thread_open.header_bg, thread_done.header_bg,
+                    "resolved thread tint must differ from open thread in {th:?}"
+                );
+            }
         }
     }
 }

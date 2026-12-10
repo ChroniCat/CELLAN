@@ -6,6 +6,147 @@ use sheetcore::sync::SheetMetaKind;
 use sheetcore::undo::{ChartUndoEdit, MetaEdit};
 use std::sync::Arc;
 
+/// 将模型像素列宽换算为 Excel 字符数（与 `sheetcore::layout::col_width_to_px` 互逆：`px = chars * 8 + 5`）。
+pub(crate) fn px_to_col_chars(px: f32) -> f32 {
+    if !px.is_finite() || px <= 0.0 {
+        0.0
+    } else if px <= 12.0 {
+        px / 12.0
+    } else {
+        (px - 5.0) / 8.0
+    }
+}
+
+/// 将模型像素行高换算为磅值 pt（96 DPI 基准：`pt = px * 72 / 96 = px * 0.75`）。
+pub(crate) fn px_to_row_pt(px: f32) -> f32 {
+    if !px.is_finite() || px <= 0.0 {
+        0.0
+    } else {
+        px * 0.75
+    }
+}
+
+/// 按显式语言标志格式化列宽/行高拖拽 HUD 胶囊文案（便于确定性双语测试）。
+pub(crate) fn format_axis_resize_hud_lang(
+    columns: bool,
+    size_px: f32,
+    anchor: u32,
+    target_count: usize,
+    unhiding: bool,
+    en: bool,
+) -> String {
+    let clamped_px = if size_px.is_finite() {
+        size_px.max(0.0)
+    } else {
+        0.0
+    };
+    let px_rounded = clamped_px.round() as u32;
+    let base = if columns {
+        let chars = px_to_col_chars(clamped_px);
+        if en {
+            format!("Width: {chars:.1} chars ({px_rounded} px)")
+        } else {
+            format!("宽: {chars:.1} 字符 ({px_rounded} px)")
+        }
+    } else {
+        let pt = px_to_row_pt(clamped_px);
+        if en {
+            format!("Height: {pt:.1} pt ({px_rounded} px)")
+        } else {
+            format!("高: {pt:.1} pt ({px_rounded} px)")
+        }
+    };
+
+    if clamped_px <= 0.0 {
+        let suffix = if unhiding {
+            if columns {
+                let col = super::col_label(anchor);
+                if en {
+                    format!("Keep Col {col} hidden")
+                } else {
+                    format!("保持 {col} 列隐藏")
+                }
+            } else if en {
+                format!("Keep Row {} hidden", anchor + 1)
+            } else {
+                format!("保持第 {} 行隐藏", anchor + 1)
+            }
+        } else if target_count <= 1 {
+            if columns {
+                let col = super::col_label(anchor);
+                if en {
+                    format!("Release to hide Col {col}")
+                } else {
+                    format!("松开隐藏 {col} 列")
+                }
+            } else if en {
+                format!("Release to hide Row {}", anchor + 1)
+            } else {
+                format!("松开隐藏第 {} 行", anchor + 1)
+            }
+        } else if columns {
+            if en {
+                format!("Release to hide {target_count} cols")
+            } else {
+                format!("松开隐藏 {target_count} 列")
+            }
+        } else if en {
+            format!("Release to hide {target_count} rows")
+        } else {
+            format!("松开隐藏 {target_count} 行")
+        };
+        return format!("{base} · {suffix}");
+    }
+
+    if unhiding {
+        let suffix = if columns {
+            let col = super::col_label(anchor);
+            if en {
+                format!("Unhide Col {col}")
+            } else {
+                format!("展开 {col} 列")
+            }
+        } else if en {
+            format!("Unhide Row {}", anchor + 1)
+        } else {
+            format!("展开第 {} 行", anchor + 1)
+        };
+        format!("{base} · {suffix}")
+    } else if target_count > 1 {
+        if columns {
+            if en {
+                format!("{base} · {target_count} cols")
+            } else {
+                format!("{base} · {target_count} 列")
+            }
+        } else if en {
+            format!("{base} · {target_count} rows")
+        } else {
+            format!("{base} · {target_count} 行")
+        }
+    } else {
+        base
+    }
+}
+
+/// 格式化列宽/行高拖拽时的实时 HUD 胶囊文案（遵循当前界面语言）。
+pub(crate) fn format_axis_resize_hud(
+    columns: bool,
+    size_px: f32,
+    anchor: u32,
+    target_count: usize,
+    unhiding: bool,
+) -> String {
+    format_axis_resize_hud_lang(
+        columns,
+        size_px,
+        anchor,
+        target_count,
+        unhiding,
+        crate::i18n::is_en(),
+    )
+}
+
 impl SheetApp {
     pub(super) fn bind_layout_drag(&mut self) {
         self.interaction.layout_drag_target = Some(SheetEditTarget::current(self, self.sel));
@@ -142,35 +283,7 @@ impl SheetApp {
                 .map(|&(i, _)| (i, size * axis_scale)),
         );
         d.preview = Some((size, Arc::new(preview)));
-        self.status = if size <= 0.0 {
-            if unhiding {
-                if columns {
-                    format!("列宽 0 像素（保持 {} 列隐藏）", super::col_label(d.anchor))
-                } else {
-                    format!("行高 0 像素（保持第 {} 行隐藏）", d.anchor + 1)
-                }
-            } else if d.targets.len() == 1 {
-                if columns {
-                    format!("列宽 0 像素（松开隐藏 {} 列）", super::col_label(d.anchor))
-                } else {
-                    format!("行高 0 像素（松开隐藏第 {} 行）", d.anchor + 1)
-                }
-            } else if columns {
-                format!("列宽 0 像素（松开隐藏 {} 列）", d.targets.len())
-            } else {
-                format!("行高 0 像素（松开隐藏 {} 行）", d.targets.len())
-            }
-        } else if unhiding {
-            if columns {
-                format!("展开 {} 列：列宽 {:.0} 像素", super::col_label(d.anchor), size)
-            } else {
-                format!("展开第 {} 行：行高 {:.0} 像素", d.anchor + 1, size)
-            }
-        } else if columns {
-            format!("列宽 {:.0} 像素（共 {} 列）", size, d.targets.len())
-        } else {
-            format!("行高 {:.0} 像素（共 {} 行）", size, d.targets.len())
-        };
+        self.status = format_axis_resize_hud(columns, size, d.anchor, d.targets.len(), unhiding);
     }
 
     pub(super) fn finish_axis_drag(&mut self, columns: bool) {
@@ -430,5 +543,60 @@ impl SheetApp {
                 format!("已展开第 {} 行（行高 {:.0} 像素）", anchor + 1, size)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_unit_conversions_match_excel_col_chars_and_row_points() {
+        assert_eq!(px_to_col_chars(0.0), 0.0);
+        assert_eq!(px_to_col_chars(-10.0), 0.0);
+        assert!((px_to_col_chars(6.0) - 0.5).abs() < 1e-4);
+        assert!((px_to_col_chars(12.0) - 1.0).abs() < 1e-4);
+        // CELLAN default col width 72px -> Excel 8.375 chars (rounds to 8.4)
+        assert!((px_to_col_chars(72.0) - 8.375).abs() < 1e-4);
+        // Exact inverse of col_width_to_px(14.5) = 121px and col_width_to_px(21.25) = 175px
+        assert!((px_to_col_chars(121.0) - 14.5).abs() < 1e-4);
+        assert!((px_to_col_chars(175.0) - 21.25).abs() < 1e-4);
+
+        assert_eq!(px_to_row_pt(0.0), 0.0);
+        assert_eq!(px_to_row_pt(-4.0), 0.0);
+        assert!((px_to_row_pt(32.0) - 24.0).abs() < 1e-4);
+        assert!((px_to_row_pt(19.0) - 14.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn axis_resize_hud_formatter_covers_zh_en_multi_collapse_and_unhide() {
+        assert_eq!(
+            format_axis_resize_hud_lang(true, 121.0, 0, 1, false, false),
+            "宽: 14.5 字符 (121 px)"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(true, 121.0, 0, 3, false, false),
+            "宽: 14.5 字符 (121 px) · 3 列"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(false, 32.0, 4, 1, false, false),
+            "高: 24.0 pt (32 px)"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(false, 32.0, 4, 5, false, true),
+            "Height: 24.0 pt (32 px) · 5 rows"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(true, 0.0, 1, 1, false, false),
+            "宽: 0.0 字符 (0 px) · 松开隐藏 B 列"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(false, 0.0, 2, 1, true, false),
+            "高: 0.0 pt (0 px) · 保持第 3 行隐藏"
+        );
+        assert_eq!(
+            format_axis_resize_hud_lang(true, 72.0, 2, 1, true, true),
+            "Width: 8.4 chars (72 px) · Unhide Col C"
+        );
     }
 }
