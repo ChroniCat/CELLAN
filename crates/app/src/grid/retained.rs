@@ -19,12 +19,53 @@ pub(crate) struct CellRenderCtx<'a> {
     pub(crate) painter: &'a egui::Painter,
 }
 
+/// 当深色模式下用户启用「保留亮色表格纸张」(`paper_canvas_in_dark`) 时，
+/// 返回亮色纸张画布 (`grid_bg` / `grid_line` / `default_cell_text`)，同时完整保留深色应用外壳配色；
+/// 高对比度、浅色与护眼主题始终原样返回。
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn effective_grid_palette(
+    pal: theme::ThemePalette,
+    paper_canvas_in_dark: bool,
+) -> theme::ThemePalette {
+    if !paper_canvas_in_dark || pal.theme.resolve() != theme::AppTheme::Dark {
+        return pal;
+    }
+    let light = theme::palette_for(theme::AppTheme::Light);
+    theme::ThemePalette {
+        grid_bg: light.grid_bg,
+        grid_line: light.grid_line,
+        default_cell_text: light.default_cell_text,
+        ..pal
+    }
+}
+
+/// 将画布行高密度档位映射为视觉行高缩放系数：
+/// - `0`（紧凑 Compact）：`0.92`
+/// - `1`（标准 Standard，默认）：`1.0`
+/// - `2`（舒适 Comfortable）：`1.18`
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn density_row_scale(density: u8) -> f32 {
+    match density {
+        0 => 0.92,
+        2 => 1.18,
+        _ => 1.0,
+    }
+}
+
 #[inline]
 pub(super) fn hyperlink_color(pal: theme::ThemePalette) -> Color32 {
     match pal.theme.resolve() {
         theme::AppTheme::Light | theme::AppTheme::System => Color32::from_rgb(5, 99, 193),
         theme::AppTheme::EyeCare => Color32::from_rgb(14, 92, 168),
-        theme::AppTheme::Dark => Color32::from_rgb(120, 186, 255),
+        theme::AppTheme::Dark => {
+            if is_dark_canvas(pal) {
+                Color32::from_rgb(120, 186, 255)
+            } else {
+                Color32::from_rgb(5, 99, 193)
+            }
+        }
         theme::AppTheme::HighContrast => Color32::from_rgb(120, 225, 255),
     }
 }
@@ -59,6 +100,22 @@ pub(super) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 }
 
 #[inline]
+pub(super) fn is_dark_canvas(pal: theme::ThemePalette) -> bool {
+    pal.theme.is_dark() && relative_luminance(pal.grid_bg) < 0.24
+}
+
+/// 低亮度中性深灰/炭黑文字判定（如 `#333333` / `#262626` / `#1F2937` / `#595959`）：
+/// 相对亮度 `< 0.14` 且通道彩度 `max - min <= 38`，与显式红/蓝/绿等语义彩色文字清晰区分。
+#[inline]
+fn is_dark_charcoal_rgb(rgb: [u8; 3]) -> bool {
+    let fg = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let max_ch = rgb[0].max(rgb[1]).max(rgb[2]);
+    let min_ch = rgb[0].min(rgb[1]).min(rgb[2]);
+    let chroma = max_ch - min_ch;
+    relative_luminance(fg) < 0.14 && chroma <= 38
+}
+
+#[inline]
 pub(super) fn resolve_cell_text_color(
     base_color: [u8; 3],
     is_link: bool,
@@ -67,6 +124,7 @@ pub(super) fn resolve_cell_text_color(
     bg_fill: Option<Color32>,
     pal: theme::ThemePalette,
 ) -> Color32 {
+    let dark_canvas = is_dark_canvas(pal);
     if is_link {
         let link = hyperlink_color(pal);
         if let Some(bg) = bg_fill
@@ -82,10 +140,15 @@ pub(super) fn resolve_cell_text_color(
     }
     if let Some(bg) = bg_fill {
         let fg = Color32::from_rgb(base_color[0], base_color[1], base_color[2]);
+        let bg_is_dark = relative_luminance(bg) < 0.24;
         let need_contrast_adapt = (!explicit_color && base_color == [0, 0, 0])
-            || (is_cf_fill_only && contrast_ratio(fg, bg) < 3.0);
+            || (is_cf_fill_only && contrast_ratio(fg, bg) < 3.0)
+            || (dark_canvas
+                && bg_is_dark
+                && is_dark_charcoal_rgb(base_color)
+                && contrast_ratio(fg, bg) < 3.0);
         if need_contrast_adapt {
-            return if relative_luminance(bg) < 0.24 {
+            return if bg_is_dark {
                 if pal.theme == theme::AppTheme::HighContrast {
                     pal.text
                 } else {
@@ -97,11 +160,26 @@ pub(super) fn resolve_cell_text_color(
         }
         return fg;
     }
-    if base_color == [0, 0, 0] && pal.theme.is_dark() {
-        pal.default_cell_text
-    } else {
-        Color32::from_rgb(base_color[0], base_color[1], base_color[2])
+    if dark_canvas {
+        if base_color == [0, 0, 0] {
+            return pal.default_cell_text;
+        }
+        if is_dark_charcoal_rgb(base_color) {
+            if pal.theme == theme::AppTheme::HighContrast {
+                return pal.default_cell_text;
+            }
+            let lum = relative_luminance(Color32::from_rgb(
+                base_color[0],
+                base_color[1],
+                base_color[2],
+            ));
+            let t = (lum / 0.14).clamp(0.0, 1.0) * 0.65;
+            return pal.default_cell_text.lerp_to_gamma(pal.text_weak, t);
+        }
+    } else if !explicit_color && base_color == [0, 0, 0] {
+        return pal.default_cell_text;
     }
+    Color32::from_rgb(base_color[0], base_color[1], base_color[2])
 }
 
 #[inline]
@@ -115,6 +193,9 @@ pub(super) fn theme_table_fill(
     match pal.theme.resolve() {
         theme::AppTheme::Light | theme::AppTheme::EyeCare | theme::AppTheme::System => Some(base),
         theme::AppTheme::Dark => {
+            if !is_dark_canvas(pal) {
+                return Some(base);
+            }
             if is_header {
                 Some(base.lerp_to_gamma(pal.header_bg, 0.24))
             } else {
@@ -129,6 +210,221 @@ pub(super) fn theme_table_fill(
             }
         }
     }
+}
+
+/// 向 `egui::Mesh` 追加带圆角与水平线性渐变的凸扇形网格：
+/// - `r_left` / `r_right` 分别控制左右两端的圆角半径（跨零轴数据条贴轴一端可设为 `0.0` 保持齐平）；
+/// - 顶点色按预乘 sRGBA (`lerp_to_gamma`) 沿 x 精确插值，在 GPU 线性插值下无缝平滑、零条带断层。
+fn append_rounded_gradient_rect(
+    mesh: &mut egui::Mesh,
+    rect: Rect,
+    r_left: f32,
+    r_right: f32,
+    col_left: Color32,
+    col_right: Color32,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.1 || h <= 0.1 {
+        return;
+    }
+    let max_ry = h * 0.5;
+    let mut rl = r_left.clamp(0.0, max_ry);
+    let mut rr = r_right.clamp(0.0, max_ry);
+    if rl + rr > w {
+        let scale = w / (rl + rr).max(1e-4);
+        rl *= scale;
+        rr *= scale;
+    }
+    let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(16);
+    let push_pt = |pts: &mut Vec<egui::Pos2>, p: egui::Pos2| {
+        if pts.last().is_none_or(|prev| prev.distance_sq(p) > 0.0025) {
+            pts.push(p);
+        }
+    };
+    const SEG: usize = 3;
+    let push_arc = |pts: &mut Vec<egui::Pos2>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
+        for i in 0..=SEG {
+            let t = i as f32 / SEG as f32;
+            let a = a0 + (a1 - a0) * t;
+            push_pt(pts, egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+    // 顺时针绕行：左上 -> 右上 -> 右下 -> 左下
+    if rl > 0.25 {
+        push_arc(
+            &mut pts,
+            x0 + rl,
+            y0 + rl,
+            rl,
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        );
+    } else {
+        push_pt(&mut pts, egui::pos2(x0, y0));
+    }
+    if rr > 0.25 {
+        push_arc(
+            &mut pts,
+            x1 - rr,
+            y0 + rr,
+            rr,
+            1.5 * std::f32::consts::PI,
+            std::f32::consts::TAU,
+        );
+    } else {
+        push_pt(&mut pts, egui::pos2(x1, y0));
+    }
+    if rr > 0.25 {
+        push_arc(
+            &mut pts,
+            x1 - rr,
+            y1 - rr,
+            rr,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        );
+    } else {
+        push_pt(&mut pts, egui::pos2(x1, y1));
+    }
+    if rl > 0.25 {
+        push_arc(
+            &mut pts,
+            x0 + rl,
+            y1 - rl,
+            rl,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        );
+    } else {
+        push_pt(&mut pts, egui::pos2(x0, y1));
+    }
+    while pts.len() > 3 && pts.first().unwrap().distance_sq(*pts.last().unwrap()) <= 0.0025 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return;
+    }
+    let color_at = |x: f32| -> Color32 {
+        let t = ((x - x0) / w).clamp(0.0, 1.0);
+        col_left.lerp_to_gamma(col_right, t)
+    };
+    let uv = egui::epaint::WHITE_UV;
+    let center = rect.center();
+    let center_idx = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv,
+        color: color_at(center.x),
+    });
+    for &p in &pts {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv,
+            color: color_at(p.x),
+        });
+    }
+    let n = pts.len() as u32;
+    for k in 0..n {
+        let next = (k + 1) % n;
+        mesh.indices
+            .extend_from_slice(&[center_idx, center_idx + 1 + k, center_idx + 1 + next]);
+    }
+}
+
+/// 将条件格式数据条（平滑水平渐变 + 2.0px 柔和圆角 + 双向负值条与清晰零轴线）追加进 `egui::Mesh`。
+/// 返回实际绘制的数据条像素宽度（供诊断 dump 保持既有格式）。
+pub(super) fn append_cf_data_bar_to_mesh(
+    mesh: &mut egui::Mesh,
+    rect: Rect,
+    bar: sheetcore::cf::BarOverlay,
+    pal: theme::ThemePalette,
+) -> Option<f32> {
+    let inner = if rect.width() > 6.0 && rect.height() > 6.0 {
+        rect.shrink2(Vec2::new(2.0, 2.0))
+    } else {
+        rect.shrink(1.0)
+    };
+    let mut painted_w = None;
+    let x0 = inner.min.x + inner.width() * bar.start.clamp(0.0, 1.0);
+    let x1 = inner.min.x + inner.width() * bar.end.clamp(0.0, 1.0);
+    let w = (x1 - x0).max(0.0);
+    if w > 0.5 && inner.height() > 0.5 {
+        let bar_rect = Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
+        let base_rgb = Color32::from_rgb(bar.color[0], bar.color[1], bar.color[2]);
+        let (rich_col, fade_col) = match pal.theme.resolve() {
+            theme::AppTheme::HighContrast => (
+                Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 215),
+                Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 115),
+            ),
+            theme::AppTheme::Dark if is_dark_canvas(pal) => (
+                Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 184),
+                Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 58),
+            ),
+            _ => {
+                let rich =
+                    Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 190);
+                let tip_tint = base_rgb.lerp_to_gamma(pal.grid_bg, 0.35);
+                let fade =
+                    Color32::from_rgba_unmultiplied(tip_tint.r(), tip_tint.g(), tip_tint.b(), 72);
+                (rich, fade)
+            }
+        };
+        let (col_left, col_right) = if bar.is_neg {
+            (fade_col, rich_col)
+        } else {
+            (rich_col, fade_col)
+        };
+        let (r_left, r_right) = if bar.axis.is_some() {
+            if bar.is_neg {
+                (2.0_f32, 0.0_f32)
+            } else {
+                (0.0_f32, 2.0_f32)
+            }
+        } else {
+            (2.0_f32, 2.0_f32)
+        };
+        append_rounded_gradient_rect(mesh, bar_rect, r_left, r_right, col_left, col_right);
+        if pal.theme == theme::AppTheme::HighContrast
+            && bar_rect.width() >= 2.0
+            && bar_rect.height() >= 2.0
+        {
+            let hc_edge =
+                Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 245);
+            mesh.add_colored_rect(
+                Rect::from_min_max(
+                    bar_rect.left_top(),
+                    egui::pos2(bar_rect.right(), bar_rect.top() + 1.0),
+                ),
+                hc_edge,
+            );
+            mesh.add_colored_rect(
+                Rect::from_min_max(
+                    egui::pos2(bar_rect.left(), bar_rect.bottom() - 1.0),
+                    bar_rect.right_bottom(),
+                ),
+                hc_edge,
+            );
+        }
+        painted_w = Some(w);
+    }
+    if let Some(ax) = bar.axis {
+        let ax_x = inner.min.x + inner.width() * ax.clamp(0.0, 1.0);
+        let (ax_col, half_w) = if pal.theme == theme::AppTheme::HighContrast {
+            (pal.text, 0.65_f32)
+        } else {
+            (pal.text_weak, 0.5_f32)
+        };
+        mesh.add_colored_rect(
+            Rect::from_min_max(
+                egui::pos2(ax_x - half_w, inner.min.y),
+                egui::pos2(ax_x + half_w, inner.max.y),
+            ),
+            ax_col,
+        );
+    }
+    painted_w
 }
 
 #[inline]
@@ -149,6 +445,94 @@ pub(crate) fn has_filter_button_at(
     })
 }
 
+/// 统一生成筛选下拉按钮的矢量图元（匹配 `ui_icons` 12–18px 清晰圆头线宽风格，
+/// 在浅色/护眼/深色/高对比主题下由直接绘制与保留式缓存路径共享，零视觉分叉）。
+pub(super) fn emit_filter_funnel_shapes(
+    btn: Rect,
+    active: bool,
+    hovered: bool,
+    pal: theme::ThemePalette,
+    mut push: impl FnMut(egui::Shape),
+) {
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let fill = if hovered {
+        if active {
+            if is_hc {
+                pal.accent_tint
+            } else {
+                pal.accent_tint.lerp_to_gamma(pal.accent, 0.22)
+            }
+        } else {
+            pal.hover
+        }
+    } else if active {
+        pal.accent_tint
+    } else {
+        pal.card_bg
+    };
+    let border = if hovered || active {
+        pal.accent
+    } else {
+        pal.card_border
+    };
+    let radius = 3.0_f32;
+    push(egui::Shape::rect_filled(btn, radius, fill));
+    push(egui::Shape::rect_stroke(
+        btn,
+        radius,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    ));
+    let c = btn.center();
+    if active {
+        let fg = if is_hc { pal.text } else { pal.accent };
+        let tl = c + Vec2::new(-3.7, -3.1);
+        let tr = c + Vec2::new(3.7, -3.1);
+        let nr = c + Vec2::new(0.95, 0.15);
+        let br = c + Vec2::new(0.95, 3.0);
+        let bl = c + Vec2::new(-0.95, 2.25);
+        let nl = c + Vec2::new(-0.95, 0.15);
+        // 柔和半透明内填增强 14px 尺度下已筛选漏斗的辨识度
+        let tint = fg.gamma_multiply(if is_hc { 0.24 } else { 0.16 });
+        push(egui::Shape::convex_polygon(
+            vec![tl, tr, nr, nl],
+            tint,
+            Stroke::NONE,
+        ));
+        push(egui::Shape::convex_polygon(
+            vec![nl, nr, br, bl],
+            tint,
+            Stroke::NONE,
+        ));
+        // 闭合描边 + 端点圆帽，消除旧开放折线首尾接缝缺口，对齐 Lucide 圆头视觉重量
+        let sw = 1.35_f32;
+        push(egui::Shape::closed_line(
+            vec![tl, tr, nr, br, bl, nl],
+            Stroke::new(sw, fg),
+        ));
+        let cap_r = sw * 0.5;
+        for pt in [tl, tr, br, bl] {
+            push(egui::Shape::circle_filled(pt, cap_r, fg));
+        }
+        // 右下角激活状态圆点（带按钮底色光环，与漏斗柄干净分离）
+        let dot_c = c + Vec2::new(3.5, 2.9);
+        push(egui::Shape::circle_filled(dot_c, 2.15, fill));
+        push(egui::Shape::circle_filled(dot_c, 1.45, pal.accent));
+    } else {
+        let fg = if hovered { pal.text } else { pal.text_weak };
+        let p0 = c + Vec2::new(-3.0, -1.35);
+        let p1 = c + Vec2::new(0.0, 1.65);
+        let p2 = c + Vec2::new(3.0, -1.35);
+        let sw = 1.5_f32;
+        let cap_r = sw * 0.5;
+        push(egui::Shape::line(vec![p0, p1, p2], Stroke::new(sw, fg)));
+        // 真正圆角端帽与柔和折角，匹配 ui_icons 12–18px Lucide chevron 风格
+        for pt in [p0, p1, p2] {
+            push(egui::Shape::circle_filled(pt, cap_r, fg));
+        }
+    }
+}
+
 impl SheetApp {
     pub(crate) fn draw_filter_funnel_styled(
         painter: &egui::Painter,
@@ -158,55 +542,9 @@ impl SheetApp {
     ) {
         let pal = theme::palette();
         let btn = Self::filter_button(rect);
-        let fill = if hovered {
-            if active {
-                pal.accent_tint.lerp_to_gamma(pal.accent, 0.22)
-            } else {
-                pal.hover
-            }
-        } else if active {
-            pal.accent_tint
-        } else {
-            pal.card_bg
-        };
-        let border = if hovered || active {
-            pal.accent
-        } else {
-            pal.card_border
-        };
-        painter.rect_filled(btn, 2.5, fill);
-        painter.rect_stroke(btn, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-        let c = btn.center();
-        if active {
-            let fg = if pal.theme == theme::AppTheme::HighContrast {
-                pal.text
-            } else {
-                pal.accent
-            };
-            painter.add(egui::Shape::line(
-                vec![
-                    c + Vec2::new(-3.8, -3.2),
-                    c + Vec2::new(3.8, -3.2),
-                    c + Vec2::new(1.0, 0.3),
-                    c + Vec2::new(1.0, 3.2),
-                    c + Vec2::new(-1.0, 2.4),
-                    c + Vec2::new(-1.0, 0.3),
-                    c + Vec2::new(-3.8, -3.2),
-                ],
-                Stroke::new(1.1_f32, fg),
-            ));
-            painter.circle_filled(c + Vec2::new(3.6, 3.0), 1.6, pal.accent);
-        } else {
-            let fg = if hovered { pal.text } else { pal.text_weak };
-            painter.add(egui::Shape::line(
-                vec![
-                    c + Vec2::new(-3.2, -1.2),
-                    c + Vec2::new(0.0, 2.0),
-                    c + Vec2::new(3.2, -1.2),
-                ],
-                Stroke::new(1.3_f32, fg),
-            ));
-        }
+        emit_filter_funnel_shapes(btn, active, hovered, pal, |shape| {
+            painter.add(shape);
+        });
     }
 
     pub(crate) fn draw_filter_funnel(painter: &egui::Painter, rect: Rect, active: bool) {
@@ -221,52 +559,9 @@ impl SheetApp {
     ) {
         let pal = theme::palette();
         let button = Self::filter_button(rect);
-        let c = button.center();
-        let fill = if active { pal.accent_tint } else { pal.card_bg };
-        let border = if active { pal.accent } else { pal.card_border };
-        rec.push_overlay(clip, egui::Shape::rect_filled(button, 2.5, fill));
-        rec.push_overlay(
-            clip,
-            egui::Shape::rect_stroke(button, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside),
-        );
-        if active {
-            let fg = if pal.theme == theme::AppTheme::HighContrast {
-                pal.text
-            } else {
-                pal.accent
-            };
-            rec.push_overlay(
-                clip,
-                egui::Shape::line(
-                    vec![
-                        c + Vec2::new(-3.8, -3.2),
-                        c + Vec2::new(3.8, -3.2),
-                        c + Vec2::new(1.0, 0.3),
-                        c + Vec2::new(1.0, 3.2),
-                        c + Vec2::new(-1.0, 2.4),
-                        c + Vec2::new(-1.0, 0.3),
-                        c + Vec2::new(-3.8, -3.2),
-                    ],
-                    Stroke::new(1.1_f32, fg),
-                ),
-            );
-            rec.push_overlay(
-                clip,
-                egui::Shape::circle_filled(c + Vec2::new(3.6, 3.0), 1.6, pal.accent),
-            );
-        } else {
-            rec.push_overlay(
-                clip,
-                egui::Shape::line(
-                    vec![
-                        c + Vec2::new(-3.2, -1.2),
-                        c + Vec2::new(0.0, 2.0),
-                        c + Vec2::new(3.2, -1.2),
-                    ],
-                    Stroke::new(1.3_f32, pal.text_weak),
-                ),
-            );
-        }
+        emit_filter_funnel_shapes(button, active, false, pal, |shape| {
+            rec.push_overlay(clip, shape);
+        });
     }
 
     /// 合并单元格的从格若位于合并块外沿（如 OOXML 把外框右/下边框存在从格上），
@@ -903,7 +1198,12 @@ impl SheetApp {
                         let rb = run.bold || st.bold;
                         let ri = run.italic || italic;
                         let (rfam, rfsz, _) = if rb { bold_font(run_name, rsz) } else { (cell_family(run_name), rsz, false) };
-                        let rc_col = run.color.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(color);
+                        let rc_col = run
+                            .color
+                            .map(|c| {
+                                resolve_cell_text_color(c, false, c != [0, 0, 0], false, bg_fill, pal)
+                            })
+                            .unwrap_or(color);
                         job.append(
                             &run.text,
                             0.0,
@@ -1583,46 +1883,7 @@ impl SheetApp {
             Self::append_pattern_to_mesh(fills_mesh, rect, pat);
         }
         if let Some(bar) = entry.cf_bar {
-            let inner = if rect.width() > 6.0 && rect.height() > 6.0 {
-                rect.shrink2(Vec2::new(2.0, 2.0))
-            } else {
-                rect.shrink(1.0)
-            };
-            let x0 = inner.min.x + inner.width() * bar.start.clamp(0.0, 1.0);
-            let x1 = inner.min.x + inner.width() * bar.end.clamp(0.0, 1.0);
-            let w = (x1 - x0).max(0.0);
-            if w > 0.5 && inner.height() > 0.5 {
-                let bar_rect = Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
-                let col = Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 165);
-                let border_col = Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 230);
-                fills_mesh.add_colored_rect(bar_rect, col);
-                if bar_rect.width() >= 2.0 && bar_rect.height() >= 2.0 {
-                    fills_mesh.add_colored_rect(
-                        Rect::from_min_max(bar_rect.left_top(), egui::pos2(bar_rect.right(), bar_rect.top() + 1.0)),
-                        border_col,
-                    );
-                    fills_mesh.add_colored_rect(
-                        Rect::from_min_max(egui::pos2(bar_rect.left(), bar_rect.bottom() - 1.0), bar_rect.right_bottom()),
-                        border_col,
-                    );
-                    fills_mesh.add_colored_rect(
-                        Rect::from_min_max(bar_rect.left_top(), egui::pos2(bar_rect.left() + 1.0, bar_rect.bottom())),
-                        border_col,
-                    );
-                    fills_mesh.add_colored_rect(
-                        Rect::from_min_max(egui::pos2(bar_rect.right() - 1.0, bar_rect.top()), bar_rect.right_bottom()),
-                        border_col,
-                    );
-                }
-            }
-            if let Some(ax) = bar.axis {
-                let ax_x = inner.min.x + inner.width() * ax.clamp(0.0, 1.0);
-                let ax_col = theme::palette().text_muted;
-                fills_mesh.add_colored_rect(
-                    Rect::from_min_max(egui::pos2(ax_x - 0.5, inner.min.y), egui::pos2(ax_x + 0.5, inner.max.y)),
-                    ax_col,
-                );
-            }
+            let _ = append_cf_data_bar_to_mesh(fills_mesh, rect, bar, theme::palette());
         }
         if let Some((kind, col, up, down)) = entry.diagonal {
             if up {
@@ -2053,6 +2314,296 @@ impl SheetApp {
                     Stroke::NONE,
                 ),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_mode_adapts_charcoal_text_and_preserves_colors_and_explicit_fills() {
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let eyecare = theme::palette_for(theme::AppTheme::EyeCare);
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+        let dark_paper = effective_grid_palette(dark, true);
+
+        // 1) 深色与高对比画布下：纯黑及常见财务模板深炭灰文字 (#333333 / #262626 / #1F2937 / #595959) 自动提亮保持高可读性
+        assert_eq!(
+            resolve_cell_text_color([0, 0, 0], false, false, false, None, dark),
+            dark.default_cell_text
+        );
+        for rgb in [[51, 51, 51], [38, 38, 38], [31, 41, 55], [89, 89, 89]] {
+            let col_dark = resolve_cell_text_color(rgb, false, true, false, None, dark);
+            assert!(
+                contrast_ratio(col_dark, dark.grid_bg) >= 7.0,
+                "dark mode charcoal {rgb:?} should meet >=7:1 contrast on grid_bg, got {:.2} ({col_dark:?})",
+                contrast_ratio(col_dark, dark.grid_bg)
+            );
+            assert_eq!(
+                resolve_cell_text_color(rgb, false, true, false, None, hc),
+                hc.default_cell_text,
+                "high contrast charcoal {rgb:?} should map to hc.default_cell_text"
+            );
+            // 浅色、护眼与深色亮纸画布下保持原始深灰文字
+            assert_eq!(
+                resolve_cell_text_color(rgb, false, true, false, None, light),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+            assert_eq!(
+                resolve_cell_text_color(rgb, false, true, false, None, eyecare),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+            assert_eq!(
+                resolve_cell_text_color(rgb, false, true, false, None, dark_paper),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+        }
+
+        // 2) 显式语义彩色文字（红/蓝/绿）在深色模式下原样保留
+        for rgb in [
+            [200, 30, 30],
+            [192, 0, 0],
+            [0, 112, 192],
+            [0, 0, 255],
+            [0, 128, 0],
+            [0, 97, 0],
+        ] {
+            assert_eq!(
+                resolve_cell_text_color(rgb, false, true, false, None, dark),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "explicit colorful text {rgb:?} must be preserved in dark mode"
+            );
+        }
+
+        // 3) 单元格存在显式浅色填充底色时，深炭灰文字保持深色以维持清晰对比度
+        let bright_yellow = Color32::from_rgb(255, 242, 204);
+        assert_eq!(
+            resolve_cell_text_color([51, 51, 51], false, true, false, Some(bright_yellow), dark),
+            Color32::from_rgb(51, 51, 51)
+        );
+        let default_on_yellow =
+            resolve_cell_text_color([0, 0, 0], false, false, false, Some(bright_yellow), dark);
+        assert!(
+            contrast_ratio(default_on_yellow, bright_yellow) >= 12.0,
+            "default black on bright yellow fill must stay dark"
+        );
+
+        // 4) 深色模式下经主题适配后的深色表格条纹行上，#333333 炭灰文字仍自动翻亮
+        let dark_stripe = theme_table_fill(false, Some([217, 225, 242]), dark).unwrap();
+        let on_stripe =
+            resolve_cell_text_color([51, 51, 51], false, true, false, Some(dark_stripe), dark);
+        assert!(
+            contrast_ratio(on_stripe, dark_stripe) >= 7.0,
+            "charcoal text on dark-adapted table stripe must stay readable"
+        );
+
+        // 5) 护眼模式与深色亮纸模式下默认无色文字采用主题 default_cell_text，超链接保持亮底可读蓝
+        assert_eq!(
+            resolve_cell_text_color([0, 0, 0], false, false, false, None, eyecare),
+            eyecare.default_cell_text
+        );
+        assert_eq!(
+            resolve_cell_text_color([0, 0, 0], false, false, false, None, dark_paper),
+            dark_paper.default_cell_text
+        );
+        let paper_link = resolve_cell_text_color([0, 0, 0], true, false, false, None, dark_paper);
+        assert!(
+            contrast_ratio(paper_link, dark_paper.grid_bg) >= 5.0,
+            "hyperlink on paper canvas in dark mode must have >=5:1 contrast"
+        );
+        assert_eq!(
+            theme_table_fill(false, Some([217, 225, 242]), dark_paper),
+            Some(Color32::from_rgb(217, 225, 242))
+        );
+    }
+
+    #[test]
+    fn effective_grid_palette_preserves_dark_chrome_and_protects_non_dark_themes() {
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let eyecare = theme::palette_for(theme::AppTheme::EyeCare);
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+
+        // 开关关闭时所有主题原样透传
+        for pal in [light, eyecare, dark, hc] {
+            let same = effective_grid_palette(pal, false);
+            assert_eq!(same.theme, pal.theme);
+            assert_eq!(same.grid_bg, pal.grid_bg);
+            assert_eq!(same.grid_line, pal.grid_line);
+            assert_eq!(same.default_cell_text, pal.default_cell_text);
+            assert_eq!(same.ribbon_bg, pal.ribbon_bg);
+        }
+
+        // 深色模式开启纸张画布：网格区切换为亮纸色，外围深色界面 chrome 完整保留
+        let paper = effective_grid_palette(dark, true);
+        assert_eq!(paper.theme, theme::AppTheme::Dark);
+        assert_eq!(paper.grid_bg, light.grid_bg);
+        assert_eq!(paper.grid_line, light.grid_line);
+        assert_eq!(paper.default_cell_text, light.default_cell_text);
+        assert_eq!(paper.ribbon_bg, dark.ribbon_bg);
+        assert_eq!(paper.page_bg, dark.page_bg);
+        assert_eq!(paper.card_bg, dark.card_bg);
+        assert_eq!(paper.card_border, dark.card_border);
+        assert_eq!(paper.title_bg, dark.title_bg);
+        assert_eq!(paper.status_bg, dark.status_bg);
+        assert_eq!(paper.header_bg, dark.header_bg);
+        assert_eq!(paper.header_sel, dark.header_sel);
+        assert_eq!(paper.header_text, dark.header_text);
+        assert_eq!(paper.accent, dark.accent);
+        assert_eq!(paper.text, dark.text);
+        assert_eq!(paper.dialog_bg, dark.dialog_bg);
+
+        // 高对比度、护眼、浅色模式不受 paper_canvas_in_dark 影响
+        let hc_same = effective_grid_palette(hc, true);
+        assert_eq!(hc_same.grid_bg, hc.grid_bg);
+        assert_eq!(hc_same.grid_line, hc.grid_line);
+        assert_eq!(hc_same.default_cell_text, hc.default_cell_text);
+
+        let eye_same = effective_grid_palette(eyecare, true);
+        assert_eq!(eye_same.grid_bg, eyecare.grid_bg);
+        assert_eq!(eye_same.grid_line, eyecare.grid_line);
+        assert_eq!(eye_same.default_cell_text, eyecare.default_cell_text);
+
+        let light_same = effective_grid_palette(light, true);
+        assert_eq!(light_same.grid_bg, light.grid_bg);
+    }
+
+    #[test]
+    fn density_row_scale_maps_all_tiers_and_falls_back_safely() {
+        assert!((density_row_scale(0) - 0.92).abs() < 1e-6);
+        assert!((density_row_scale(1) - 1.0).abs() < 1e-6);
+        assert!((density_row_scale(2) - 1.18).abs() < 1e-6);
+        assert!((density_row_scale(3) - 1.0).abs() < 1e-6);
+        assert!((density_row_scale(255) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cf_data_bar_mesh_emits_rounded_horizontal_gradient_negative_bars_and_crisp_axis() {
+        let cell = Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(100.0, 22.0));
+        let pos_bar = sheetcore::cf::BarOverlay {
+            start: 0.0,
+            end: 0.75,
+            axis: None,
+            color: [99, 142, 198],
+            is_neg: false,
+            show_value: true,
+        };
+        for theme in theme::AppTheme::ALL {
+            let pal = theme::palette_for(theme);
+            let mut mesh = egui::Mesh::default();
+            let painted_w = append_cf_data_bar_to_mesh(&mut mesh, cell, pos_bar, pal);
+            assert!(painted_w.is_some_and(|w| w > 60.0));
+            assert_eq!(mesh.indices.len() % 3, 0);
+            // 圆角扇形顶点数远高于旧的 4 顶点扁平矩形
+            assert!(mesh.vertices.len() > 10, "{theme:?} expected rounded gradient mesh");
+            for v in &mesh.vertices {
+                assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                assert!(
+                    cell.expand(0.5).contains(v.pos),
+                    "vertex {:?} out of cell bounds {:?}",
+                    v.pos,
+                    cell
+                );
+            }
+            // 正值条左端 alpha 高于右端（由浓到淡水平渐变）
+            let min_x = mesh.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+            let max_x = mesh.vertices.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            let left_alpha = mesh
+                .vertices
+                .iter()
+                .filter(|v| (v.pos.x - min_x).abs() < 0.25)
+                .map(|v| v.color.a())
+                .min()
+                .unwrap();
+            let right_alpha = mesh
+                .vertices
+                .iter()
+                .filter(|v| (v.pos.x - max_x).abs() < 0.25)
+                .map(|v| v.color.a())
+                .min()
+                .unwrap();
+            assert!(
+                left_alpha > right_alpha,
+                "{theme:?} positive bar should fade left->right ({left_alpha} vs {right_alpha})"
+            );
+        }
+
+        // 跨零双向负值条：零轴在 0.5，负值向左延伸，右侧贴轴浓、左端渐淡，同时绘制清晰零轴线
+        let neg_bar = sheetcore::cf::BarOverlay {
+            start: 0.15,
+            end: 0.5,
+            axis: Some(0.5),
+            color: [220, 53, 69],
+            is_neg: true,
+            show_value: true,
+        };
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let mut neg_mesh = egui::Mesh::default();
+        assert!(append_cf_data_bar_to_mesh(&mut neg_mesh, cell, neg_bar, dark).is_some());
+        let has_axis = neg_mesh.vertices.iter().any(|v| v.color == dark.text_weak);
+        assert!(has_axis, "bidirectional data bar must emit crisp zero axis line");
+        let bar_verts: Vec<_> = neg_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color != dark.text_weak)
+            .collect();
+        let min_x = bar_verts.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+        let max_x = bar_verts.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+        let left_alpha = bar_verts
+            .iter()
+            .filter(|v| (v.pos.x - min_x).abs() < 0.25)
+            .map(|v| v.color.a())
+            .max()
+            .unwrap();
+        let right_alpha = bar_verts
+            .iter()
+            .filter(|v| (v.pos.x - max_x).abs() < 0.25)
+            .map(|v| v.color.a())
+            .max()
+            .unwrap();
+        assert!(
+            right_alpha > left_alpha,
+            "negative bar should fade from axis right -> tip left ({right_alpha} vs {left_alpha})"
+        );
+
+        // 极窄条与零宽条安全无 NaN
+        let tiny_bar = sheetcore::cf::BarOverlay {
+            start: 0.0,
+            end: 0.015,
+            axis: None,
+            color: [45, 178, 160],
+            is_neg: false,
+            show_value: true,
+        };
+        let mut tiny_mesh = egui::Mesh::default();
+        assert!(append_cf_data_bar_to_mesh(&mut tiny_mesh, cell, tiny_bar, dark).is_some());
+        assert!(tiny_mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()));
+    }
+
+    #[test]
+    fn filter_funnel_shapes_match_rounded_cap_weight_across_all_themes() {
+        let btn = Rect::from_center_size(egui::pos2(80.0, 30.0), Vec2::splat(14.0));
+        for theme in theme::AppTheme::ALL {
+            let pal = theme::palette_for(theme);
+            for hovered in [false, true] {
+                let mut idle_shapes = Vec::new();
+                emit_filter_funnel_shapes(btn, false, hovered, pal, |s| idle_shapes.push(s));
+                let idle_caps = idle_shapes
+                    .iter()
+                    .filter(|s| matches!(s, egui::Shape::Circle(_)))
+                    .count();
+                assert_eq!(idle_caps, 3, "{theme:?} idle chevron should have 3 round caps/join");
+
+                let mut active_shapes = Vec::new();
+                emit_filter_funnel_shapes(btn, true, hovered, pal, |s| active_shapes.push(s));
+                let has_closed = active_shapes.iter().any(|s| {
+                    matches!(s, egui::Shape::Path(p) if p.closed && p.stroke.width >= 1.2)
+                });
+                assert!(has_closed, "{theme:?} active funnel must emit crisp closed outline");
+            }
         }
     }
 }

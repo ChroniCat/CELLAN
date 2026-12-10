@@ -4,6 +4,8 @@ mod geometry;
 mod frozen;
 mod retained;
 pub(crate) use retained::{CellRenderCtx, has_filter_button_at};
+#[allow(unused_imports)]
+pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
 mod headers;
 pub(crate) mod page_view;
@@ -245,6 +247,22 @@ fn selection_quads(
         }
     }
     out
+}
+
+/// 仅当主选区四条真实外边完整落在当前可视象限内且非拆分窗格时，
+/// 施加 1.5px 细微圆角；跨冻结窗格、拆分窗格或视口裁切边一律保持 0px 锐角齐平。
+#[inline]
+fn selection_frame_rounding(qraw: Rect, qclip: Rect, edges: [bool; 4], is_split: bool) -> f32 {
+    let all_four = edges == [true, true, true, true];
+    let fully_visible = qraw.left() >= qclip.left() - 0.5
+        && qraw.right() <= qclip.right() + 0.5
+        && qraw.top() >= qclip.top() - 0.5
+        && qraw.bottom() <= qclip.bottom() + 0.5;
+    if all_four && !is_split && fully_visible && qraw.width() >= 6.0 && qraw.height() >= 6.0 {
+        1.5
+    } else {
+        0.0
+    }
 }
 
 /// 绘制跨冻结象限选区外框的可见外沿（内描 2px，不画冻结拆分接缝内边）。
@@ -2236,9 +2254,10 @@ impl SheetApp {
                 for &(qraw, qclip, edges) in &sel_quads {
                     let qp = painter.with_clip_rect(qclip);
                     if edges == [true, true, true, true] {
+                        let rounding = selection_frame_rounding(qraw, qclip, edges, is_split);
                         qp.rect_stroke(
                             qraw,
-                            0.0,
+                            rounding,
                             Stroke::new(2.0_f32, grid_pal.accent),
                             egui::StrokeKind::Inside,
                         );
@@ -2361,8 +2380,8 @@ impl SheetApp {
             let hx = sx + sw;
             let hy = sy + sh;
             if let Some(handle) = hit_zones.fill_handle_visual.filter(|_| handle_corner_visible) {
-                handle_painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
-                handle_painter.rect_filled(handle, 0.0, grid_pal.accent);
+                let handle_id = ui.make_persistent_id(("fill_handle", self.sheet_idx));
+                let mut handle_hot = self.interaction.fill_drag.is_some();
                 if let Some(grab) = hit_zones.fill_handle_hit {
                     let handle_under_pivot_overlay = self
                         .pivot_ui
@@ -2387,11 +2406,7 @@ impl SheetApp {
                     } else {
                         egui::Sense::click_and_drag()
                     };
-                    let resp_h = ui.interact(
-                        grab,
-                        ui.make_persistent_id(("fill_handle", self.sheet_idx)),
-                        handle_sense,
-                    );
+                    let resp_h = ui.interact(grab, handle_id, handle_sense);
                     let dv_btn_rect = self.dv_arrow_rect(sel_box, sel_clip);
                     let totals_btn_rect = self.table_totals_arrow_rect(sel_box, sel_clip);
                     let handle_blocked = self.chrome.dialog_modal
@@ -2409,6 +2424,7 @@ impl SheetApp {
                                 || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         });
                     if !handle_blocked && !modifier_outer_fringe && (resp_h.hovered() || resp_h.dragged()) {
+                        handle_hot = true;
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
                     if !handle_blocked && resp_h.double_clicked() {
@@ -2437,6 +2453,14 @@ impl SheetApp {
                         fill_handle_clicked_pos = resp_h.interact_pointer_pos();
                     }
                 }
+                let hover_t = ui_kit::anim_hover(ctx, handle_id.with("hov"), handle_hot);
+                let vis_handle = handle.expand(hover_t * 1.0);
+                let halo_pad = pixel.max(1.25);
+                let handle_r = 1.5_f32;
+                let halo_r = handle_r + halo_pad * 0.5;
+                let fill_col = ui_kit::lerp_color(grid_pal.accent, grid_pal.accent_hover, hover_t);
+                handle_painter.rect_filled(vis_handle.expand(halo_pad), halo_r, grid_pal.grid_bg);
+                handle_painter.rect_filled(vis_handle, handle_r, fill_col);
             }
             if !readonly && self.interaction.fill_drag.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -3491,5 +3515,94 @@ impl SheetApp {
             }
         }
         ctx.set_cursor_icon(egui::CursorIcon::Cell);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_frame_rounding_rounds_only_fully_visible_non_split_quads() {
+        let clip = Rect::from_min_max(egui::pos2(35.0, 20.0), egui::pos2(800.0, 600.0));
+        let full = Rect::from_min_size(egui::pos2(35.0, 20.0), egui::vec2(72.0, 22.0));
+        assert!((selection_frame_rounding(full, clip, [true; 4], false) - 1.5).abs() < 1e-6);
+
+        // 拆分窗格或跨冻结接缝（任一边为 false）保持 0px 锐角齐平
+        assert_eq!(selection_frame_rounding(full, clip, [true; 4], true), 0.0);
+        assert_eq!(
+            selection_frame_rounding(full, clip, [true, true, true, false], false),
+            0.0
+        );
+        assert_eq!(
+            selection_frame_rounding(full, clip, [false, true, true, true], false),
+            0.0
+        );
+
+        // 被视口或表头裁切（例如整列选区或滚出一半）保持 0px 锐角
+        let clipped_bottom = Rect::from_min_max(egui::pos2(35.0, 20.0), egui::pos2(107.0, 650.0));
+        assert_eq!(
+            selection_frame_rounding(clipped_bottom, clip, [true; 4], false),
+            0.0
+        );
+        let clipped_top = Rect::from_min_max(egui::pos2(35.0, 10.0), egui::pos2(107.0, 40.0));
+        assert_eq!(
+            selection_frame_rounding(clipped_top, clip, [true; 4], false),
+            0.0
+        );
+
+        // 极小缩放单元（<6px）不施加圆角
+        let tiny = Rect::from_min_size(egui::pos2(50.0, 50.0), egui::vec2(4.0, 4.0));
+        assert_eq!(selection_frame_rounding(tiny, clip, [true; 4], false), 0.0);
+    }
+
+    #[test]
+    fn selection_frame_and_fill_handle_render_cleanly_in_all_themes() {
+        let _env = crate::test_env::TestEnv::new("grid-selection-fill-handle-themes");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        for th in theme::AppTheme::ALL {
+            theme::apply_app_theme(&ctx, th);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            let pal = theme::palette();
+            let has_rounded_sel = out.shapes.iter().any(|cs| {
+                matches!(
+                    &cs.shape,
+                    egui::Shape::Rect(rs)
+                        if rs.stroke.color == pal.accent
+                            && rs.stroke.width >= 1.9
+                            && rs.corner_radius.nw >= 1
+                )
+            });
+            assert!(
+                has_rounded_sel,
+                "{th:?}: primary fully-visible selection frame should render with subtle rounding"
+            );
+            let has_rounded_handle = out.shapes.iter().any(|cs| {
+                matches!(
+                    &cs.shape,
+                    egui::Shape::Rect(rs)
+                        if rs.fill == pal.accent
+                            && rs.rect.width() <= 10.0
+                            && rs.rect.height() <= 10.0
+                            && rs.corner_radius.nw >= 1
+                )
+            });
+            assert!(
+                has_rounded_handle,
+                "{th:?}: fill handle should render with subtle rounded corners"
+            );
+        }
+        theme::apply_app_theme(&ctx, theme::AppTheme::Light);
     }
 }

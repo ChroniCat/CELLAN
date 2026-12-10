@@ -151,37 +151,14 @@ impl SheetApp {
                 })
             });
             if let Some(bar) = bar_eff {
-                let inner = if rect.width() > 6.0 && rect.height() > 6.0 {
-                    rect.shrink2(Vec2::new(2.0, 2.0))
-                } else {
-                    rect.shrink(1.0)
-                };
-                let x0 = inner.min.x + inner.width() * bar.start.clamp(0.0, 1.0);
-                let x1 = inner.min.x + inner.width() * bar.end.clamp(0.0, 1.0);
-                let w = (x1 - x0).max(0.0);
-                if w > 0.5 && inner.height() > 0.5 {
-                    let bar_rect = Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
-                    painter.rect_filled(
-                        bar_rect,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 165),
-                    );
-                    painter.rect_stroke(
-                        bar_rect,
-                        0.0,
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 230)),
-                        egui::StrokeKind::Inside,
-                    );
-                    if dumping {
-                        dump.push(format!("cf-bar ({},{}) w={:.0} rgb={:?}", r, c, w, bar.color));
-                    }
+                let mut bar_mesh = egui::Mesh::default();
+                let painted_w =
+                    super::retained::append_cf_data_bar_to_mesh(&mut bar_mesh, rect, bar, pal);
+                if !bar_mesh.is_empty() {
+                    painter.add(egui::Shape::mesh(bar_mesh));
                 }
-                if let Some(ax) = bar.axis {
-                    let ax_x = inner.min.x + inner.width() * ax.clamp(0.0, 1.0);
-                    painter.line_segment(
-                        [egui::pos2(ax_x, inner.min.y), egui::pos2(ax_x, inner.max.y)],
-                        egui::Stroke::new(1.0_f32, pal.text_muted),
-                    );
+                if dumping && let Some(w) = painted_w {
+                    dump.push(format!("cf-bar ({},{}) w={:.0} rgb={:?}", r, c, w, bar.color));
                 }
             }
         }
@@ -386,7 +363,16 @@ impl SheetApp {
                             (
                                 FontId::new(fsz, fam),
                                 run.color
-                                    .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+                                    .map(|c| {
+                                        super::retained::resolve_cell_text_color(
+                                            c,
+                                            false,
+                                            c != [0, 0, 0],
+                                            false,
+                                            effective_bg,
+                                            pal,
+                                        )
+                                    })
                                     .unwrap_or(color),
                             )
                         })

@@ -1,20 +1,48 @@
 use eframe::egui::{self, pos2, vec2, Color32, Mesh, Painter, Pos2, Shape};
 use sheetcore::style::Border;
 
+#[inline]
+fn relative_luminance_rgb(rgb: [u8; 3]) -> f32 {
+    let ch = |u: u8| {
+        let s = u as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+}
+
 /// 将单元格边框 RGB 颜色按当前主题解析为可见颜色：
-/// 在暗黑与高对比度主题下，Excel 默认纯黑 `[0, 0, 0]` 边框在深色网格底上几乎不可见，
-/// 自动反转为可读的浅色（高对比度用 `pal.text`，暗黑主题用 `pal.text_weak`）。
+/// 在暗黑与高对比度主题（且网格底色为深色）下，Excel 默认纯黑 `[0, 0, 0]` 及极深灰/炭黑边框
+/// （如 `#222222` / `#333333` / `#1F2937`，相对亮度 < 0.08 且低彩度）在深色网格底上几乎不可见，
+/// 自动适配为可读浅色（高对比度用 `pal.text`，暗黑主题纯黑用 `pal.text_weak`，深灰渐变保留轻重层次），
+/// 同时完整保留显式彩色边框与亮色纸张画布下的原始深色边框。
 #[inline]
 pub(crate) fn resolve_border_color_for_theme(
     rgb: [u8; 3],
     pal: crate::theme::ThemePalette,
 ) -> Color32 {
-    if rgb == [0, 0, 0] {
-        if pal.theme == crate::theme::AppTheme::HighContrast {
-            return pal.text;
-        }
-        if pal.theme.is_dark() {
+    let grid_bg_lum = relative_luminance_rgb([pal.grid_bg.r(), pal.grid_bg.g(), pal.grid_bg.b()]);
+    let dark_canvas = pal.theme.is_dark() && grid_bg_lum < 0.24;
+    if dark_canvas {
+        if rgb == [0, 0, 0] {
+            if pal.theme == crate::theme::AppTheme::HighContrast {
+                return pal.text;
+            }
             return pal.text_weak;
+        }
+        let max_ch = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min_ch = rgb[0].min(rgb[1]).min(rgb[2]);
+        let chroma = max_ch - min_ch;
+        let lum = relative_luminance_rgb(rgb);
+        if lum < 0.08 && chroma <= 40 {
+            if pal.theme == crate::theme::AppTheme::HighContrast {
+                return pal.text;
+            }
+            let t = (lum / 0.08).clamp(0.0, 1.0) * 0.45;
+            return pal.text_weak.lerp_to_gamma(pal.text_muted, t);
         }
     }
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -308,5 +336,69 @@ mod tests {
             resolve_border_color_for_theme([200, 30, 30], dark),
             Color32::from_rgb(200, 30, 30)
         );
+    }
+
+    #[test]
+    fn dark_and_high_contrast_adapt_charcoal_borders_while_preserving_colors_and_paper() {
+        let light = crate::theme::palette_for(crate::theme::AppTheme::Light);
+        let eyecare = crate::theme::palette_for(crate::theme::AppTheme::EyeCare);
+        let dark = crate::theme::palette_for(crate::theme::AppTheme::Dark);
+        let hc = crate::theme::palette_for(crate::theme::AppTheme::HighContrast);
+        let dark_paper = crate::grid::effective_grid_palette(dark, true);
+
+        let dark_bg_lum =
+            relative_luminance_rgb([dark.grid_bg.r(), dark.grid_bg.g(), dark.grid_bg.b()]);
+        let contrast_with = |c: Color32, bg_lum: f32| -> f32 {
+            let l = relative_luminance_rgb([c.r(), c.g(), c.b()]);
+            let (hi, lo) = if l >= bg_lum { (l, bg_lum) } else { (bg_lum, l) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        // 暗黑与高对比主题下，极深炭灰边框（#222222 / #333333 / #1F2937）自动适配为可读浅色
+        for rgb in [[34, 34, 34], [51, 51, 51], [31, 41, 55], [64, 64, 64]] {
+            let adapted_dark = resolve_border_color_for_theme(rgb, dark);
+            assert_ne!(
+                adapted_dark,
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "dark mode must lift charcoal border {rgb:?}"
+            );
+            assert!(
+                contrast_with(adapted_dark, dark_bg_lum) >= 5.0,
+                "dark border contrast too low for {rgb:?}: {:?}",
+                adapted_dark
+            );
+            assert_eq!(
+                resolve_border_color_for_theme(rgb, hc),
+                hc.text,
+                "high contrast must lift charcoal border {rgb:?} to hc.text"
+            );
+            // 浅色、护眼与深色亮纸模式下保持原始深色边框
+            assert_eq!(
+                resolve_border_color_for_theme(rgb, light),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+            assert_eq!(
+                resolve_border_color_for_theme(rgb, eyecare),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+            assert_eq!(
+                resolve_border_color_for_theme(rgb, dark_paper),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            );
+        }
+        assert_eq!(
+            resolve_border_color_for_theme([0, 0, 0], dark_paper),
+            Color32::BLACK,
+            "paper canvas in dark mode must preserve pure black borders"
+        );
+
+        // 显式彩色边框与中亮灰色边框在深色模式下原样保留
+        for rgb in [[200, 30, 30], [0, 0, 255], [0, 128, 0], [180, 180, 180]] {
+            assert_eq!(
+                resolve_border_color_for_theme(rgb, dark),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "explicit color border {rgb:?} should be preserved"
+            );
+        }
     }
 }

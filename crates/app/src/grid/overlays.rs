@@ -1,5 +1,81 @@
 use super::*;
 
+/// 绘制跨表公式追踪迷你工作表图标（匹配 `ui_icons` 清晰圆头线宽风格，适配全部 4 主题与悬停态）。
+pub(super) fn paint_cross_sheet_trace_icon(
+    painter: &egui::Painter,
+    icon_rect: Rect,
+    hover_t: f32,
+    pal: theme::ThemePalette,
+) {
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let ht = hover_t.clamp(0.0, 1.0);
+    let radius = 3.0_f32;
+    let bg_fill = if is_hc {
+        pal.card_bg
+    } else {
+        ui_kit::lerp_color(pal.card_bg, pal.info_bg, ht * 0.85)
+    };
+    let frame_col = if is_hc {
+        pal.info_fg
+    } else {
+        ui_kit::lerp_color(
+            pal.info_fg.lerp_to_gamma(pal.text_weak, 0.30),
+            pal.info_fg,
+            ht,
+        )
+    };
+    let inner_grid_col = if is_hc {
+        pal.text_weak
+    } else {
+        pal.card_border.lerp_to_gamma(frame_col, 0.38 + ht * 0.20)
+    };
+    // 细微画布底色外光环，确保图标叠在网格线或边框之上依然干脆可辨
+    painter.rect_filled(icon_rect.expand(1.0), radius + 0.5, pal.grid_bg);
+    painter.rect_filled(icon_rect, radius, bg_fill);
+    // 顶部表头色带（贴合外框圆角内侧）
+    let hdr_y = icon_rect.top() + 5.0;
+    let hdr_band = Rect::from_min_max(
+        egui::pos2(icon_rect.left() + 1.2, icon_rect.top() + 1.2),
+        egui::pos2(icon_rect.right() - 1.2, hdr_y),
+    );
+    let hdr_tint = if is_hc {
+        pal.info_bg
+    } else {
+        pal.info_fg.gamma_multiply(0.20 + ht * 0.12)
+    };
+    painter.rect_filled(hdr_band, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, hdr_tint);
+    // 圆角外框（1.4px 视觉重量匹配 ui_icons）
+    painter.rect_stroke(
+        icon_rect,
+        radius,
+        Stroke::new(1.4_f32, frame_col),
+        egui::StrokeKind::Inside,
+    );
+    // 圆头内网格分隔线（严格内缩避开圆角外框）
+    let inner_sw = 1.25_f32;
+    let cap_r = inner_sw * 0.5;
+    let h_a = egui::pos2(icon_rect.left() + 1.6, hdr_y);
+    let h_b = egui::pos2(icon_rect.right() - 1.6, hdr_y);
+    painter.line_segment([h_a, h_b], Stroke::new(inner_sw, frame_col));
+    painter.circle_filled(h_a, cap_r, frame_col);
+    painter.circle_filled(h_b, cap_r, frame_col);
+
+    let col_x = icon_rect.left() + 6.5;
+    let v_a = egui::pos2(col_x, hdr_y + 0.6);
+    let v_b = egui::pos2(col_x, icon_rect.bottom() - 1.6);
+    painter.line_segment([v_a, v_b], Stroke::new(inner_sw, inner_grid_col));
+    painter.circle_filled(v_b, cap_r, inner_grid_col);
+
+    let row2_y = icon_rect.top() + 9.5;
+    if row2_y < icon_rect.bottom() - 2.0 {
+        let r_a = egui::pos2(icon_rect.left() + 1.6, row2_y);
+        let r_b = egui::pos2(icon_rect.right() - 1.6, row2_y);
+        painter.line_segment([r_a, r_b], Stroke::new(inner_sw, inner_grid_col));
+        painter.circle_filled(r_a, cap_r, inner_grid_col);
+        painter.circle_filled(r_b, cap_r, inner_grid_col);
+    }
+}
+
 impl SheetApp {
     pub(super) fn draw_collaborators(&mut self, ui: &mut egui::Ui, surface: &GridSurface) {
         let view = surface.view;
@@ -542,6 +618,8 @@ impl SheetApp {
                     vec![a, m1, m2, b],
                     Stroke::new(1.5_f32, col),
                 ));
+                tp.circle_filled(m1, 0.75, col);
+                tp.circle_filled(m2, 0.75, col);
                 tp.circle_filled(a, 2.2, col);
                 let dir = (b - m2).normalized();
                 let dir = if dir.length() > 0.0 { dir } else { -nrm };
@@ -561,7 +639,7 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             let tp = painter.with_clip_rect(clip);
-            let dash_col = grid_pal.text_weak;
+            let is_hc = grid_pal.theme == theme::AppTheme::HighContrast;
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
             for (idx, &(cell_rc, ref targets)) in self.doc.analysis.cross_sheet_traces.iter().enumerate() {
                 let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
@@ -575,38 +653,40 @@ impl SheetApp {
                 if !clip.intersects(icon_rect.union(Rect::from_center_size(target_pt, Vec2::splat(8.0)))) {
                     continue;
                 }
-                // 虚线连接线段
-                let seg_start = icon_rect.right_bottom();
-                let delta = target_pt - seg_start;
-                let len = delta.length().max(1.0);
-                let steps = (len / 6.0).ceil() as usize;
-                for s in (0..steps).step_by(2) {
-                    let t0 = (s as f32 / steps as f32).min(1.0);
-                    let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
-                    tp.line_segment(
-                        [seg_start + delta * t0, seg_start + delta * t1],
-                        Stroke::new(1.3_f32, dash_col),
-                    );
-                }
-                // 迷你工作表图标
-                tp.rect_filled(icon_rect, 2.0, grid_pal.card_bg);
-                tp.rect_stroke(icon_rect, 2.0, Stroke::new(1.2_f32, dash_col), egui::StrokeKind::Inside);
-                tp.line_segment(
-                    [egui::pos2(icon_rect.left(), icon_rect.top() + 4.5), egui::pos2(icon_rect.right(), icon_rect.top() + 4.5)],
-                    Stroke::new(1.0_f32, grid_pal.info_fg),
-                );
-                tp.line_segment(
-                    [egui::pos2(icon_rect.left() + 6.0, icon_rect.top() + 4.5), egui::pos2(icon_rect.left() + 6.0, icon_rect.bottom())],
-                    Stroke::new(0.9_f32, grid_pal.card_border),
-                );
-                let ir = ui.interact(
-                    icon_rect.expand(3.0),
-                    ui.make_persistent_id(("cross_trace_icon", idx)),
-                    Sense::click(),
-                );
+                let icon_id = ui.make_persistent_id(("cross_trace_icon", idx));
+                let ir = ui.interact(icon_rect.expand(3.0), icon_id, Sense::click());
                 if ir.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
+                let hover_t = ui_kit::anim_hover(ctx, icon_id.with("hov"), ir.hovered());
+                let dash_col = if is_hc {
+                    grid_pal.info_fg
+                } else {
+                    ui_kit::lerp_color(
+                        grid_pal.info_fg.lerp_to_gamma(grid_pal.text_weak, 0.35),
+                        grid_pal.info_fg,
+                        hover_t,
+                    )
+                };
+                // 圆头虚线连接线段 + 目标格锚点圆点（匹配公式追踪线视觉重量）
+                let seg_start = icon_rect.right_bottom();
+                let delta = target_pt - seg_start;
+                let len = delta.length().max(1.0);
+                let steps = (len / 5.5).ceil().max(2.0) as usize;
+                let dash_sw = 1.4_f32;
+                let dash_cap = dash_sw * 0.5;
+                for s in (0..steps).step_by(2) {
+                    let t0 = (s as f32 / steps as f32).min(1.0);
+                    let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
+                    let p0 = seg_start + delta * t0;
+                    let p1 = seg_start + delta * t1;
+                    tp.line_segment([p0, p1], Stroke::new(dash_sw, dash_col));
+                    tp.circle_filled(p0, dash_cap, dash_col);
+                    tp.circle_filled(p1, dash_cap, dash_col);
+                }
+                tp.circle_filled(target_pt, 2.0, grid_pal.info_fg);
+                // 迷你工作表图标
+                paint_cross_sheet_trace_icon(&tp, icon_rect, hover_t, grid_pal);
                 if ir
                     .on_hover_text(format!(
                         "跨表关联 {} 处引用（点击查看并跳转）",
@@ -645,6 +725,53 @@ impl SheetApp {
                     view.y.body_start,
                     self.interaction.paint_scale,
                     readonly || self.chrome.dialog_modal,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_sheet_trace_icon_paints_cleanly_across_all_themes_and_hover_states() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_center_size(egui::pos2(60.0, 40.0), Vec2::new(18.0, 14.0));
+        for th in theme::AppTheme::ALL {
+            let pal = theme::palette_for(th);
+            for hover_t in [0.0_f32, 0.5, 1.0] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(200.0, 120.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            paint_cross_sheet_trace_icon(ui.painter(), rect, hover_t, pal);
+                        });
+                });
+                let cap_circles = out
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+                    .count();
+                assert!(
+                    cap_circles >= 5,
+                    "{th:?} hover={hover_t}: expected rounded-cap inner grid strokes"
+                );
+                let has_rounded_frame = out.shapes.iter().any(|s| {
+                    matches!(
+                        &s.shape,
+                        egui::Shape::Rect(rs)
+                            if rs.rect == rect && rs.stroke.width >= 1.3 && rs.corner_radius.nw >= 2
+                    )
+                });
+                assert!(
+                    has_rounded_frame,
+                    "{th:?} hover={hover_t}: expected crisp rounded outer frame"
                 );
             }
         }
