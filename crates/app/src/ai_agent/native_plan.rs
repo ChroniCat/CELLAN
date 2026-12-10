@@ -267,16 +267,34 @@ pub(crate) fn guidance(prompt: &str) -> Option<String> {
         "clean rows",
         "normalize",
     ]);
+    let audit = has(&[
+        "对账",
+        "对帐",
+        "逐笔核对",
+        "勾稽",
+        "reconcile",
+        "reconciliation",
+    ]);
+    let tables = has(&[
+        "表头",
+        "字段对应",
+        "字段匹配",
+        "列对应",
+        "列映射",
+        "多级表",
+        "识别表格",
+        "表结构",
+    ]);
     let selected = [
         (books, Task::Books),
         (clean, Task::Clean),
         (duplicates, Task::Duplicates),
         (join, Task::Join),
         (photos, Task::Photos),
-        (amounts, Task::Amounts),
+        (amounts && !audit, Task::Amounts),
         (split, Task::Split),
     ];
-    if !selected.iter().any(|(include, _)| *include) {
+    if !audit && !tables && !selected.iter().any(|(include, _)| *include) {
         return None;
     }
     let read_only = has(&[
@@ -302,6 +320,12 @@ pub(crate) fn guidance(prompt: &str) -> Option<String> {
     let mut out = String::from(
         "按用户原意和指定次序选择以下建议，未要求的写入或导出不得执行。宿主函数须在 run_python 中调用。",
     );
+    if audit || tables || join || books {
+        out.push_str("复杂表头或跨表字段先用 analyze_tables，核对 header_row、fields、alignment 的列号和歧义。将来源读取、字段对应和差异摘要合在一次 run_python，返回结构化结果，勿逐行请求模型。");
+    }
+    if audit {
+        out.push_str("两侧逐笔对账用 analyze_tables(left, right, reconcile=True)。有明确业务列时按用户指定，未明确时仅采用唯一对应。报告实际核对范围、分币种合计和异常原行号。未匹配、重复、金额或币种错误、表头不确定时不得擅自回填，不能用总额相等推断逐笔一致。");
+    }
     if photos || join {
         out.push_str("编号仅去除首尾空白，区分大小写及前导零。缺失、空白、重复和歧义项保留原值，列出供人工核对，禁止猜配。");
     }
@@ -402,6 +426,9 @@ mod tests {
             assert!(msg.contains(term));
         }
         assert!(!msg.contains("MY_TOKEN") && !msg.contains("my_token"));
+        let audit = guidance("请核对两份订单金额并逐笔对账").unwrap();
+        assert!(audit.contains("analyze_tables") && audit.contains("reconcile=True"));
+        assert!(!audit.contains("profile_columns") && !audit.contains("verify_workbook_result"));
         let read = guidance("只检查图片编号匹配，带上金额统计，不修改原表").unwrap();
         assert!(read.contains("match_keys") && read.contains("profile_columns"));
         assert!(!read.contains("wb_insert_images") && !read.contains("wb_set_cells"));

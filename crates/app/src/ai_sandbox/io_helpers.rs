@@ -468,6 +468,39 @@ pub fn read_table_json_with_progress(
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<JsonValue, GuardError> {
+    read_table_impl(mounts, virtual_path, sheet, max_rows, max_cols, progress, cancel, false)
+}
+
+// Analysis must see every row. Check the shape before allocating the dense Excel
+// grid and retain source coordinates even when the used range starts far down.
+pub(super) fn read_analysis_table(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    sheet: Option<&str>,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<JsonValue, GuardError> {
+    read_table_impl(mounts, virtual_path, sheet, HARD_TABLE_MAX_ROWS, HARD_TABLE_MAX_COLS, progress, cancel, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_table_impl(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    sheet: Option<&str>,
+    max_rows: usize,
+    max_cols: usize,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+    analysis: bool,
+) -> Result<JsonValue, GuardError> {
+    let check_size = |rows: usize, cols: usize| {
+        if analysis && (rows > max_rows || cols > max_cols || rows.saturating_mul(cols) > 500_000) {
+            return Err(guard_err(HostExcType::ValueError,
+                "附件超出分析范围（最多 50000 行、500 列、50 万格），请按业务分区，不能用截断样本对账"));
+        }
+        Ok(())
+    };
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
@@ -499,14 +532,25 @@ pub fn read_table_json_with_progress(
             } else {
                 sheetcore::csv::sniff(&text)
             };
-            let parsed = sheetcore::csv::records_strict(&text, delim)
-                .unwrap_or_else(|_| sheetcore::csv::parse(&text, delim));
+            let parsed = if analysis {
+                if _bad {
+                    return Err(guard_err(HostExcType::ValueError, "文本编码有误，请核对来源文件"));
+                }
+                sheetcore::csv::bounded_records(&text, delim, max_rows, max_cols, 500_000, || {
+                    touch_progress(progress);
+                    !is_cancelled(cancel)
+                }).map_err(|e| guard_err(HostExcType::ValueError, e))?
+            } else {
+                sheetcore::csv::records_strict(&text, delim)
+                    .unwrap_or_else(|_| sheetcore::csv::parse(&text, delim))
+            };
             if is_cancelled(cancel) {
                 return Err(cancelled_guard_error());
             }
             touch_progress(progress);
             let total_rows = parsed.len();
             let total_cols = parsed.iter().map(Vec::len).max().unwrap_or(0);
+            check_size(total_rows, total_cols)?;
             let truncated = total_rows > max_rows || total_cols > max_cols;
             let mut rows = Vec::with_capacity(total_rows.min(max_rows));
             for (idx, r) in parsed.into_iter().take(max_rows).enumerate() {
@@ -553,6 +597,9 @@ pub fn read_table_json_with_progress(
                 return Err(cancelled_guard_error());
             }
             touch_progress(progress);
+            if analysis && wb.load_incomplete {
+                return Err(guard_err(HostExcType::ValueError, "附件工作簿未完整加载，不能核对"));
+            }
             let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
             if wb.sheets.is_empty() {
                 return Err(guard_err(
@@ -582,13 +629,17 @@ pub fn read_table_json_with_progress(
                     })?,
             };
             let sh = &wb.sheets[target_idx];
+            let mut origin = (1, 1);
+            let mut formulas = Vec::new();
             let (rows, total_rows, total_cols, truncated) = match sh.used_bounds() {
                 None => (Vec::new(), 0usize, 0usize, false),
                 Some((r1, c1, r2, c2)) => {
-                    let start_r = if (r1 as usize) < max_rows { 0 } else { r1 };
-                    let start_c = if (c1 as usize) < max_cols { 0 } else { c1 };
+                    let start_r = if !analysis && (r1 as usize) < max_rows { 0 } else { r1 };
+                    let start_c = if !analysis && (c1 as usize) < max_cols { 0 } else { c1 };
                     let total_rows = (r2 - start_r + 1) as usize;
                     let total_cols = (c2 - start_c + 1) as usize;
+                    check_size(total_rows, total_cols)?;
+                    origin = (start_r + 1, start_c + 1);
                     let out_rows = total_rows.min(max_rows);
                     let out_cols = total_cols.min(max_cols);
                     let truncated = total_rows > max_rows || total_cols > max_cols;
@@ -604,9 +655,11 @@ pub fn read_table_json_with_progress(
                         let mut row = Vec::with_capacity(out_cols);
                         for dc in 0..out_cols {
                             let c = start_c + dc as u32;
-                            let val = sh
-                                .get(r, c)
-                                .map(|cell| cell_value_to_json(&cell.value))
+                            let cell = sh.get(r, c);
+                            if analysis && cell.as_ref().is_some_and(|c| c.formula.is_some()) {
+                                formulas.push((dr, dc));
+                            }
+                            let val = cell.map(|cell| cell_value_to_json(&cell.value))
                                 .unwrap_or(JsonValue::Null);
                             row.push(val);
                         }
@@ -616,14 +669,20 @@ pub fn read_table_json_with_progress(
                 }
             };
             touch_progress(progress);
-            Ok(json!({
+            let mut output = json!({
                 "sheet": sh.name,
                 "sheets": sheet_names,
-                "rows": rows,
                 "total_rows": total_rows,
                 "total_cols": total_cols,
                 "truncated": truncated,
-            }))
+            });
+            output["rows"] = JsonValue::Array(rows);
+            if analysis {
+                output["start_row"] = json!(origin.0);
+                output["start_col"] = json!(origin.1);
+                output["cached_formulas"] = json!(formulas);
+            }
+            Ok(output)
         }
         other => Err(guard_err(
             HostExcType::ValueError,

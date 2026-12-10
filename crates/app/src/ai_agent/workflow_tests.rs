@@ -1305,3 +1305,102 @@ fn ai_scheduled_slices_send_one_parent_result_and_no_intermediate_requests() {
     assert_eq!(message.undo_ids.len(), 5);
     assert!(matches!(chat.listener.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
+
+#[test]
+fn ai_business_reconciliation_one_tool_round_trip_and_no_silent_success() {
+    let mut chat = Conversation::new();
+    let root = chat._env.path("ledgers");
+    std::fs::create_dir_all(&root).unwrap();
+    // A displaced Excel table with a title, a repeated header and a footer.
+    let mut book = sheetcore::Workbook::new_blank();
+    for (r, c, v) in [
+        (39, 2, "华东订单明细"),
+        (40, 2, "订单编号"),
+        (40, 3, "金额"),
+        (41, 2, "0001"),
+        (41, 3, "10.50"),
+        (42, 2, "订单编号"),
+        (42, 3, "金额"),
+        (43, 2, "0002"),
+        (43, 3, "20.50"),
+        (44, 2, "合计"),
+        (44, 3, "31.00"),
+    ] {
+        book.sheet_mut(0).set(
+            r,
+            c,
+            Cell {
+                value: Value::Text(v.into()),
+                formula: None,
+            },
+        );
+    }
+    sheetcore::xlsx::save_atomic(&root.join("a.xlsx"), &book).unwrap();
+    std::fs::write(
+        root.join("b.csv"),
+        "\u{feff}金额,订单号\r\n\r\n20.51,0002\r\n10.49,0001\r\n",
+    )
+    .unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
+    chat.app
+        .start_ai_prompt("请按订单号对账，列出逐笔差异，不修改原表".into());
+    let (first, body) = chat.request();
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("analyze_tables")
+    );
+    respond(
+        first,
+        tool_event(
+            "run_python",
+            json!({
+                "summary":"核对两份订单",
+                "code":"analyze_tables({'path':'/input/a.xlsx'}, {'path':'/input/b.csv'}, reconcile=True)"
+            }),
+        ),
+    );
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    chat.poll_until(|app| app.ai.round == 2 || app.ai.confirmation_label.is_some());
+    assert!(chat.app.ai.confirmation_label.is_none());
+    let (last, body) = chat.request();
+    let observations: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(observations.len(), 1);
+    let result: JsonValue =
+        serde_json::from_str(observations[0]["content"].as_str().unwrap()).unwrap();
+    let report = &result["value"];
+    assert_eq!(report["status"], "differences", "{result}");
+    assert_eq!(report["left"]["header_row"], 41);
+    assert_eq!(report["left"]["start_col"], 3);
+    assert_eq!(report["left"]["repeated_headers"], json!([43]));
+    assert_eq!(report["left"]["total_rows"], json!([45]));
+    assert_eq!(report["reconciliation"]["columns"]["key"], json!([3, 2]));
+    assert_eq!(
+        report["reconciliation"]["issue_counts"]["amount_mismatch"],
+        2
+    );
+    assert_eq!(
+        report["reconciliation"]["totals_by_currency"]["unspecified"]["delta_cents"],
+        0
+    );
+    let first_diff = &report["reconciliation"]["examples"][0];
+    assert_eq!(first_diff["left_row"], 42);
+    assert_eq!(first_diff["right_row"], 4);
+    assert_eq!(first_diff["delta_cents"], 1);
+    assert_eq!(result["business_check"]["issues"], 2);
+    assert_eq!(result["stats"]["files_read"], 2);
+    respond(last, json!({"choices":[{"delta":{"content":"处理完成"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    let m = chat.app.ai.messages.last().unwrap();
+    assert!(m.content.contains("表格分析曾发现差异"), "{}", m.content);
+    assert!(m.tool_logs.last().unwrap().contains("2 次请求"));
+    assert!(m.undo_ids.is_empty() && !chat.app.undo.can_undo());
+    assert!(matches!(chat.listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+}

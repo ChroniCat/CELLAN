@@ -25,6 +25,7 @@ pub(super) struct Execution {
     python_used: bool,
     verify_mismatch: HashSet<u64>,
     file_mismatch: bool,
+    business_review: bool,
     schedule_interrupted: bool,
     reminded: bool,
     pub(super) time: Timing,
@@ -179,6 +180,10 @@ impl Execution {
             return;
         }
         self.python_used = true;
+        if let Some(check) = result.get("business_check") {
+            self.business_review |= ["issues","needs_review"].iter()
+                .any(|&k| check[k].as_u64().unwrap_or(0)>0);
+        }
         if result["schedule"]["check_partial_effects"] == true {
             self.schedule_interrupted = true;
         }
@@ -245,6 +250,9 @@ impl Execution {
                 .or_else(|| result["matched"].as_bool())
             {
                 receipt["matched"] = json!(matched);
+            }
+            if let Some(check) = result.get("business_check") {
+                receipt["business_check"] = check.clone();
             }
             if let Some(summary) = result.get("schedule") {
                 receipt["schedule"] = json!({"completed":summary["completed"].as_u64(),"total":summary["total"].as_u64()});
@@ -321,6 +329,9 @@ impl Execution {
         if !self.stale_checks.is_empty() {
             warnings.push("核对后数据或表结构已变化，结果需复核");
         }
+        if self.business_review {
+            warnings.push("表格分析曾发现差异或未确认项，请按原始行号和字段核实");
+        }
         if self.file_mismatch {
             warnings.push("文件核对曾发现差异，请核实遗漏项");
         }
@@ -372,7 +383,7 @@ impl Execution {
             "undo_entries":self.writes,"files_created":self.exported,"batches":groups,
             "python_session":self.session(warm),
             "recent_steps":self.recent, "verification_mismatch":!self.verify_mismatch.is_empty(),
-            "verification_stale":!self.stale_checks.is_empty(),"file_discrepancies":self.mismatch_count}),
+            "verification_stale":!self.stale_checks.is_empty(),"business_review":self.business_review,"file_discrepancies":self.mismatch_count}),
         )
     }
 

@@ -222,6 +222,7 @@ dependencies = [
  "rfd",
  "ruff_python_ast",
  "ruff_python_parser",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

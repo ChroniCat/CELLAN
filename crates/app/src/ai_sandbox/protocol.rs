@@ -37,6 +37,7 @@ pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "list_files_page",
     "verify_files",
     "match_keys",
+    "analyze_tables",
     "plan_image_batches",
     "read_text",
     "read_table",

@@ -21,6 +21,7 @@ rfd = "0.17.2"
 # Parse literal host calls without evaluating model-provided Python.
 ruff_python_ast = "0.0.21"
 ruff_python_parser = "0.0.21"
+same-file = "1.0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.1"

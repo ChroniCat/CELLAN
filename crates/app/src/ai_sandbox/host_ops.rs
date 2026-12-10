@@ -723,6 +723,7 @@ impl StagedWorkbookPatch {
     }
 }
 
+mod business;
 mod file_workflow;
 
 #[cfg(test)]
@@ -753,6 +754,8 @@ pub struct WorkbookBridge {
     total_image_bytes: usize,
     image_cache: io_helpers::ImageCache,
     file_usage: file_workflow::FileUsage,
+    business: crate::ai_agent::business::Receipt,
+    analyzed_workbook: bool,
     list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
@@ -789,6 +792,7 @@ impl WorkbookBridge {
     pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
         let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
         working_wb.decrypted = live.decrypted.clone();
+        working_wb.load_incomplete |= live.load_incomplete;
         // `calc_snapshot_workbook` omits drawing pictures, rich text, and freeze panes;
         // clone these lightweight Arc-backed fields so `export_sheet_image` and
         // `export_filtered_xlsx` preserve them faithfully.
@@ -857,6 +861,8 @@ impl WorkbookBridge {
             total_image_bytes: 0,
             image_cache: io_helpers::ImageCache::new(),
             file_usage: Default::default(),
+            business: Default::default(),
+            analyzed_workbook: false,
             list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
@@ -2525,6 +2531,7 @@ impl SandboxHost for WorkbookBridge {
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
+            "analyze_tables" => self.op_analyze_tables(&req),
             "match_keys" => match (req.param(0, "keys"), req.param(1, "candidates")) {
                 (Some(keys), Some(candidates)) if req.args.len() + req.kwargs.len() == 2 => {
                     match crate::ai_agent::native_plan::match_keys(keys, candidates) {
@@ -2554,6 +2561,9 @@ impl SandboxHost for WorkbookBridge {
                 format!("unknown sandbox host function: '{other}'"),
             ),
         };
+        if self.analyzed_workbook && (!self.cell_edits.is_empty() || !self.sheet_ops.is_empty()) {
+            self.business.invalidate();
+        }
         if matches!(req.name.as_str(), "read_text" | "read_table")
             && matches!(&response, HostResponse::Ok { .. })
             && let Some(path) = req.arg_str(0, "virtual_path")
@@ -2569,7 +2579,7 @@ impl SandboxHost for WorkbookBridge {
     }
 }
 
-pub(super) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = range.split_once(':').unwrap_or((range, range));
     let (ra, ca) = parse_a1_checked(a)?;
     let (rb, cb) = parse_a1_checked(b)?;

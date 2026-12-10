@@ -811,3 +811,98 @@ fn verification_expires_when_python_replaces_the_read_baseline() {
     app.finish_ai_round("汇总完成".into(), None, Ok(vec![]), &ctx);
     assert!(app.ai.messages[0].content.contains("结果需复核"));
 }
+
+#[test]
+fn python_business_read_set_tracks_both_sheets_and_retains_audit_on_truncation() {
+    let _env = TestEnv::new("business-readset");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        &mut app.wb,
+        1,
+        sheetcore::model::Sheet::new("来源")
+    ));
+    for si in 0..2 {
+        for (r, c, s) in [
+            (4, 1, "编号"),
+            (4, 2, "金额"),
+            (5, 1, "01"),
+            (5, 2, if si == 0 { "100.01" } else { "100" }),
+        ] {
+            app.wb.sheet_mut(si).set(
+                r,
+                c,
+                sheetcore::model::Cell {
+                    value: sheetcore::Value::Text(s.into()),
+                    formula: None,
+                },
+            );
+        }
+    }
+    app.refresh_ai_baseline();
+    run(
+        &mut app,
+        &ctx,
+        "audit",
+        "a = analyze_tables({'range':'B5:C6'}, {'sheet':'来源','range':'B5:C6'}, True)\n'x' * 30000",
+    );
+    let result = observation(&app, "audit");
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["business_check"]["first_issue"]["left_row"], 6);
+    assert_eq!(result["business_check"]["first_issue"]["delta_cents"], 1);
+    assert_eq!(result["business_check"]["issues"], 1);
+    assert!(app.ai.active_round.as_ref().unwrap().python_reads.len() >= 2);
+    assert!(!app.undo.can_undo());
+    app.wb.sheet_mut(1).set(5, 2, number(5.0));
+    app.doc_gen += 1;
+    assert!(
+        app.ai_turn_conflict(app.ai.active_round.as_ref().unwrap())
+            .is_some()
+    );
+}
+
+#[test]
+fn python_business_ambiguous_or_same_source_never_matches() {
+    let env = TestEnv::new("business-ambiguous");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let root = env.path("source");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("a.csv");
+    std::fs::write(&path, "\u{feff}编号,金额\n01,12.01\n").unwrap();
+    std::fs::write(
+        root.join("b.csv"),
+        "\u{feff}编号,金额,金额\n01,12.01,15.00\n",
+    )
+    .unwrap();
+    app.ai.add_sandbox_mount(app.doc_uid, root);
+    app.ai.add_sandbox_mount(app.doc_uid, path);
+    run(
+        &mut app,
+        &ctx,
+        "compare",
+        r#"
+a = {'path':'/input/a.csv'}
+b = {'path':'/input/b.csv'}
+alias = analyze_tables(a, {'path':'/files/a.csv'}, True)
+ambiguous = analyze_tables(a, b, True)
+a['key_col'], a['amount_col'] = 1, 2
+b['key_col'], b['amount_col'], b['header_row'] = 'A', 'B', 1
+explicit = analyze_tables(a,b,True)
+verify_files(['/input/a.csv','/input/b.csv','/files/a.csv'], kind='reads')
+[alias['status'], ambiguous['status'], explicit['matched']]
+"#,
+    );
+    let result = observation(&app, "compare");
+    assert_eq!(
+        result["value"],
+        json!(["needs_review", "needs_review", true]),
+        "{result}"
+    );
+    assert_eq!(result["business_check"]["needs_review"], 2);
+    assert_eq!(result["business_check"]["compared"], 1);
+    assert_eq!(result["file_check"]["matched"], true);
+    assert!(!app.undo.can_undo());
+}

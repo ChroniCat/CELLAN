@@ -309,6 +309,9 @@ fn compact_tool_observation_content(raw: &str) -> Option<String> {
                     }
                 }
             }
+            if let Some(check) = map.get("business_check") {
+                stub.insert("business_check".into(), json!({"issues":check["issues"],"needs_review":check["needs_review"]}));
+            }
             if stub.len() <= 1 {
                 stub.insert("preview".into(), json!(bounded(raw.to_owned(), 200)));
             }
@@ -3989,7 +3992,7 @@ impl SheetApp {
                 let mut stub = json!({"truncated":true});
                 for key in ["ok", "mutated_workbook", "session_reset", "session_hint",
                     "session_restored", "warnings", "error", "hint", "elapsed_ms",
-                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared"] {
+                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared", "business_check", "business_hint"] {
                     if let Some(value) = result.get(key)
                         && value.to_string().len() <= 1024
                     {
@@ -4003,7 +4006,7 @@ impl SheetApp {
                     stub["file_check"] = execution::compact_file_check(check);
                 }
                 if let Some(page) = result.get("value").filter(|v| v.is_object()) {
-                    for key in ["truncated", "next_offset", "warning", "matched", "missing_count", "extra_count", "batch_count"] {
+                    for key in ["truncated", "next_offset", "warning", "matched", "compared", "status", "reason", "missing_count", "extra_count", "batch_count"] {
                         if let Some(value) = page.get(key)
                             && value.to_string().len() <= 1024
                         {

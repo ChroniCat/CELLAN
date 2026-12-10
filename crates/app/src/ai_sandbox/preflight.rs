@@ -40,6 +40,7 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
         "image_info" => (&["virtual_path"], 1),
         "verify_files" => (&["paths", "kind"], 1),
         "plan_image_batches" => (&["paths", "batch_size", "max_dim_px"], 1),
+        "analyze_tables" => (&["left", "right", "reconcile", "limit"], 1),
         "match_keys" => (&["keys", "candidates"], 2),
         "wb_sheets" => (&[], 0),
         "wb_read_range" => (&["sheet", "range"], 0),
@@ -280,6 +281,40 @@ impl Report {
             return Err(format!("缺少参数 {}，请核对 {}", params[i], hint()));
         }
         let arg = |k: &str| params.iter().position(|&p| p == k).and_then(|i| values[i]);
+        if name == "analyze_tables" {
+            if let Some(n) = arg("limit").and_then(integer)
+                && !(1..=20).contains(&n)
+            {
+                return Err("分析异常样本 limit 应为 1 到 20".into());
+            }
+            for side in ["left", "right"] {
+                let Some(Expr::Dict(d)) = arg(side) else {
+                    continue;
+                };
+                // A computed key or expansion can change the descriptor. In
+                // that case let the host validate the final dictionary.
+                let Some(fields) = d
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let k = text(item.key.as_ref()?)?;
+                        let v = text(&item.value)
+                            .map(Value::from)
+                            .or_else(|| integer(&item.value).map(Value::from))?;
+                        Some((k, v))
+                    })
+                    .collect::<Option<serde_json::Map<_, _>>>()
+                else {
+                    continue;
+                };
+                let source = crate::ai_agent::business::Source::parse(&Value::Object(fields))?;
+                if let Some(path) = source.path {
+                    self.files.insert(path);
+                } else if !*dynamic_sheets && let Some(sheet) = source.sheet {
+                    self.sheets.insert(sheet.trim().to_owned());
+                }
+            }
+        }
         coordinates(name, arg("row"), arg("col"))?;
         if let Some(entries) = arg("edits").or_else(|| arg("items")) {
             self.batch(name, entries, *dynamic_sheets)?;
@@ -518,6 +553,10 @@ mod tests {
             "wb_set_cells(editz=[])",
             "wb_insert_image(1, 1)",
             "wb_read_range('A1:XFD10')",
+            "analyze_tables({'range':'A1:XFD10'})",
+            "analyze_tables({'range':'A1:B2','key_col':'XFE'})",
+            "analyze_tables({'range':'A1:B2'},limit=0)",
+            "analyze_tables({'path':'/input/a.csv','range':'A1:C4'})",
             "wb_read_range(range='A0:B1')",
             "list_files_page(limit=5001)",
             "match_keys(['123'])",

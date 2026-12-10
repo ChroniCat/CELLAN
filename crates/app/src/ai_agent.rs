@@ -5,6 +5,7 @@
 //! （内置死循环/连续报错熔断与轮内上下文自动折叠），
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协作编辑锁。
 
+pub(crate) mod business;
 mod checkpoint;
 pub(crate) mod native_plan;
 #[cfg(test)]

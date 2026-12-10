@@ -198,6 +198,7 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少不必要的往返。",
                 "os 仅支持获授权的只读查询。yield、del 和 os.path.relpath 等用法请先查阅运行时能力。",
                 "可用语法及库以系统消息中的运行时探测结果为准。若收到 python_preflight 错误，按提示修正后重试，原脚本未执行。",
+                "只读 analyze_tables(left, right=None, reconcile=False, limit=8) 一次识别表头、合计行和字段对应。每侧为字典，当前工作簿用 {'sheet':'销售','range':'used'} 或 A1 区域，附件用 {'path':'/input/回款.xlsx','sheet':'明细'}。可指定原表 header_row、header_depth(1或2)、key_col、amount_col、currency_col（列为原表字母或1起序号）。附件每表上限5万行、500列、50万格，当前区域5万格。逐笔对账传 reconcile=True，两侧明确指定或自动匹配唯一列，limit=1至20。只核对明细，币种未指定且无币种列时须说明按同币种假设。根据 status、compared、reconciliation.issue_counts 和 examples 汇报，差额为左减右的分。needs_review 或 business_check.stale 时先确认原因或重新核对，不得宣称一致。",
                 "只读编号匹配 match_keys(keys, candidates) 接受两个最多 50000 项的一维数组，文本保留前导零且区分大小写。indices 按 keys 顺序给出双侧唯一匹配的 candidates 零基下标，否则为 None。missing、ambiguous、duplicate_keys、blank 为目标零基下标，duplicate_candidates、blank_candidates 为来源零基下标。",
                 "虚拟路径范围：仅当已附带单个文件时存在 /files/<文件名>；已附带文件夹位于 /input、/input_2…；/output 仅支持通过 export_* 函数新建导出，不可直接 os/pathlib 读写，严禁覆盖或删除已有文件。",
                 "可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串按纯文本原样写入）：",
