@@ -6005,7 +6005,8 @@ impl SheetApp {
     fn sheet_structure_unavailable_reason(&self) -> Option<&'static str> {
         structural_ops::sheet_structure_unavailable_reason(
             &self.wb,
-            self.net.is_some(),
+            self.doc.collab.room_lost,
+            self.net.as_ref().is_none_or(|n| n.supports_sheet_tab_tx()),
             self.tasks.open_rx.is_some(),
         )
     }
@@ -9554,6 +9555,11 @@ impl SheetApp {
         structural_ops::hide_current_sheet(self);
     }
 
+    /// 取消隐藏指定工作表（通过统一工作表事务提交）
+    pub(crate) fn unhide_sheet(&mut self, idx: usize) -> bool {
+        structural_ops::unhide_sheet(self, idx)
+    }
+
     // ---------------------------------------------------------------- 辅助功能 / 批注导航
 
     fn a11y_scan(&mut self) {
@@ -12576,8 +12582,8 @@ impl SheetApp {
     pub(crate) fn tab_ctx_menu_rows(&self, _idx: usize) -> Vec<CtxRow> {
         let vis_ok = structural_ops::sheet_visibility_unavailable_reason(
             &self.wb,
-            self.is_collab_guest(),
             self.doc.collab.room_lost,
+            self.net.as_ref().is_none_or(|n| n.supports_sheet_tab_tx()),
             self.tasks.open_rx.is_some(),
         )
         .is_none();
@@ -14897,6 +14903,9 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn transfer_sheet_to_workbook(&mut self, from: usize, target_doc: usize, copy: bool) -> bool {
         SheetApp::transfer_sheet_to_workbook(self, from, target_doc, copy)
     }
+    fn unhide_sheet(&mut self, idx: usize) -> bool {
+        SheetApp::unhide_sheet(self, idx)
+    }
     fn activate_sheet_tab(&mut self, idx: usize) -> bool {
         SheetApp::activate_sheet_tab(self, idx)
     }
@@ -16627,6 +16636,13 @@ impl doc_io::DocIoHost for SheetApp {
     fn print_to_printer_native(&mut self) { SheetApp::print_to_printer_native(self); }
     fn switch_sheet_view(&mut self, idx: usize) -> bool { SheetApp::switch_sheet_view(self, idx) }
     fn finish_sheet_change(&mut self) { SheetApp::finish_sheet_change(self); }
+    fn submit_room_sheet_tab_ops(
+        &mut self,
+        ops: Vec<sheetcore::tx::SheetTabOp>,
+        label: Option<&str>,
+    ) -> Result<(), String> {
+        SheetApp::submit_room_sheet_tab_ops(self, ops, label)
+    }
     fn open_csv_dialog(&mut self, path: &std::path::Path) { SheetApp::open_csv_dialog(self, path); }
     fn confirm_csv(&mut self, dlg: CsvDlg) { SheetApp::confirm_csv(self, dlg); }
     fn import_csv_choice(

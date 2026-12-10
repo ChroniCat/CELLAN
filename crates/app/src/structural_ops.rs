@@ -2120,13 +2120,16 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
 
 pub(crate) fn sheet_structure_unavailable_reason(
     wb: &Workbook,
-    has_net: bool,
+    room_lost: bool,
+    sheet_tab_tx_supported: bool,
     open_rx_active: bool,
 ) -> Option<&'static str> {
     if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
         Some("工作簿结构已受保护，无法增删、改名、移动或隐藏工作表")
-    } else if has_net {
-        Some("协作期间暂不支持增删、改名或移动工作表，请先断开协作")
+    } else if room_lost {
+        Some("协作连接中断，重连后再调整工作表")
+    } else if !sheet_tab_tx_supported {
+        Some("协作宿主或房间成员版本较旧，请升级后再增删、改名或移动工作表")
     } else if open_rx_active {
         Some("正在加载或重算，完成后再调整工作表")
     } else {
@@ -2149,16 +2152,16 @@ pub(crate) fn pivot_new_sheet_unavailable_reason(
 
 pub(crate) fn sheet_visibility_unavailable_reason(
     wb: &Workbook,
-    is_guest: bool,
     room_lost: bool,
+    sheet_tab_tx_supported: bool,
     open_rx_active: bool,
 ) -> Option<&'static str> {
     if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
         Some("工作簿结构已受保护，无法隐藏或取消隐藏工作表")
-    } else if is_guest {
-        Some("协作访客暂不支持隐藏或取消隐藏工作表，请由主持人操作")
     } else if room_lost {
         Some("协作连接中断，重连后再调整工作表可见性")
+    } else if !sheet_tab_tx_supported {
+        Some("协作宿主或房间成员版本较旧，请升级后再隐藏或取消隐藏工作表")
     } else if open_rx_active {
         Some("正在加载或重算，完成后再调整工作表")
     } else {
@@ -2169,11 +2172,11 @@ pub(crate) fn sheet_visibility_unavailable_reason(
 pub(crate) fn can_change_sheet_visibility(host: &mut impl StructuralOpsHost) -> bool {
     {
         let ctx = host.ctx_mut();
-        let is_guest = ctx.net.is_some_and(|n| !n.hosting);
+        let supported = ctx.net.is_none_or(|n| n.supports_sheet_tab_tx());
         if let Some(reason) = sheet_visibility_unavailable_reason(
             ctx.wb,
-            is_guest,
             ctx.collab.room_lost,
+            supported,
             ctx.tasks.open_rx.is_some(),
         ) {
             *ctx.status = reason.into();
@@ -2186,9 +2189,11 @@ pub(crate) fn can_change_sheet_visibility(host: &mut impl StructuralOpsHost) -> 
 pub(crate) fn can_change_sheets(host: &mut impl StructuralOpsHost) -> bool {
     {
         let ctx = host.ctx_mut();
+        let supported = ctx.net.is_none_or(|n| n.supports_sheet_tab_tx());
         if let Some(reason) = sheet_structure_unavailable_reason(
             ctx.wb,
-            ctx.net.is_some(),
+            ctx.collab.room_lost,
+            supported,
             ctx.tasks.open_rx.is_some(),
         ) {
             *ctx.status = reason.into();
@@ -2227,12 +2232,12 @@ pub(crate) fn set_sheet_name(host: &mut impl StructuralOpsHost, idx: usize, name
         return false;
     }
     let trimmed = name.trim();
-    let focus = {
+    let (focus, was_collab) = {
         let ctx = host.ctx_mut();
         if ctx.wb.sheets.get(idx).is_some_and(|sheet| sheet.name == trimmed) {
             return true;
         }
-        (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+        ((*ctx.sheet_idx, ctx.sel.0, ctx.sel.1), ctx.net.is_some())
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Rename {
         index: idx,
@@ -2240,10 +2245,13 @@ pub(crate) fn set_sheet_name(host: &mut impl StructuralOpsHost, idx: usize, name
     });
     match host.execute_local_tx(intent, None, focus) {
         Ok(_) => {
-            *host.ctx_mut().status = format!("已重命名为 {trimmed}");
+            if !was_collab {
+                *host.ctx_mut().status = format!("已重命名为 {trimmed}");
+            }
             true
         }
         Err(TxError::NoOp) => true,
+        Err(TxError::CollabRejected) => false,
         Err(_) => {
             *host.ctx_mut().status = "工作表名称无效或已存在".into();
             false
@@ -2255,7 +2263,7 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
     if !can_change_sheets(host) {
         return;
     }
-    let (prev_focus, name) = {
+    let (prev_focus, name, was_collab) = {
         let ctx = host.ctx_mut();
         let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
         let n = ctx.wb.sheets.len() + 1;
@@ -2265,16 +2273,22 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
             k += 1;
             name = format!("Sheet{k}");
         }
-        (prev_focus, name)
+        (prev_focus, name, ctx.net.is_some())
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
         sheet: Sheet::new(&name),
     });
-    if host.execute_local_tx(intent, None, prev_focus).is_err() {
-        *host.ctx_mut().status = "无法创建工作表：名称无效或已存在".into();
-        return;
+    match host.execute_local_tx(intent, None, prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                *host.ctx_mut().status = format!("已新建 {name}");
+            }
+        }
+        Err(TxError::CollabRejected) => {}
+        Err(_) => {
+            *host.ctx_mut().status = "无法创建工作表：名称无效或已存在".into();
+        }
     }
-    *host.ctx_mut().status = format!("已新建 {name}");
 }
 
 /// 统计待删除工作表的非空内容（单元格、图表、透视表、批注、图片、文本框）。
@@ -2346,22 +2360,35 @@ pub(crate) fn delete_sheet_immediate(host: &mut impl StructuralOpsHost, idx: usi
     if idx >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
         return;
     }
-    let (name, prev_focus) = {
+    let (name, prev_focus, was_collab) = {
         let ctx = host.ctx_mut();
         if ctx.wb.sheets.len() <= 1 {
             *ctx.status = "至少保留一张工作表".into();
             return;
         }
+        let has_other_visible = ctx
+            .wb
+            .sheets
+            .iter()
+            .enumerate()
+            .any(|(k, s)| k != idx && !s.is_hidden());
+        if !has_other_visible {
+            *ctx.status = "至少要留一张可见的工作表".into();
+            return;
+        }
         (
             ctx.wb.sheets[idx].name.clone(),
             (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1),
+            ctx.net.is_some(),
         )
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Delete { index: idx });
     if host.execute_local_tx(intent, None, prev_focus).is_err() {
         return;
     }
-    *host.ctx_mut().status = format!("已删除 {name}（可 Ctrl+Z 撤销）");
+    if !was_collab {
+        *host.ctx_mut().status = format!("已删除 {name}（可 Ctrl+Z 撤销）");
+    }
 }
 
 /// 确认删除工作表确认框中的待删工作表（按 `sheet_identity` 与 `wb_epoch` 复核防误删）。
@@ -2400,12 +2427,16 @@ pub(crate) fn cancel_delete_sheet(host: &mut impl StructuralOpsHost) {
 }
 
 pub(crate) fn move_sheet(host: &mut impl StructuralOpsHost, idx: usize, delta: i32) {
-    let to = idx as i32 + delta;
-    if to < 0 || to as usize >= host.ctx_mut().wb.sheets.len() {
-        return;
-    }
-    if swap_sheet_positions(host, idx, to as usize) {
-        *host.ctx_mut().sheet_idx = to as usize;
+    let (to, was_collab) = {
+        let ctx = host.ctx_mut();
+        let to = idx as i32 + delta;
+        if to < 0 || to as usize >= ctx.wb.sheets.len() {
+            return;
+        }
+        (to as usize, ctx.net.is_some())
+    };
+    if swap_sheet_positions(host, idx, to) && !was_collab {
+        *host.ctx_mut().sheet_idx = to;
     }
 }
 
@@ -2431,10 +2462,10 @@ pub(crate) fn duplicate_sheet(host: &mut impl StructuralOpsHost, i: usize) {
     if i >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
         return;
     }
-    let (mut copy, base, wb_snapshot) = {
+    let (prev_focus, name, was_collab) = {
         let ctx = host.ctx_mut();
-        let mut copy = ctx.wb.sheets[i].clone();
-        let base = copy.name.clone();
+        let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
+        let base = ctx.wb.sheets[i].name.clone();
         let copy_name = |n| {
             let suffix = format!(" ({n})");
             let prefix: String = base
@@ -2449,15 +2480,23 @@ pub(crate) fn duplicate_sheet(host: &mut impl StructuralOpsHost, i: usize) {
             n += 1;
             name = copy_name(n);
         }
-        copy.name = name;
-        (copy, base, ctx.wb.clone())
+        (prev_focus, name, ctx.net.is_some())
     };
-    host.prepare_cloned_sheet_objects(&wb_snapshot, &mut copy, &base);
-    // Keep spill ownership so the next recalc clears and rebuilds its tail.
-    let inserted = sheetcore::sheet_ops::insert_sheet(host.ctx_mut().wb, i + 1, copy);
-    if inserted {
-        switch_sheet_view(host, i + 1);
-        finish_sheet_change(host);
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Duplicate {
+        from: i,
+        to: i + 1,
+        name: name.clone(),
+    });
+    match host.execute_local_tx(intent, Some("复制工作表".into()), prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                *host.ctx_mut().status = format!("已复制为「{name}」（可 Ctrl+Z 撤销）");
+            }
+        }
+        Err(TxError::CollabRejected) => {}
+        Err(_) => {
+            *host.ctx_mut().status = "复制工作表失败：名称无效或已存在".into();
+        }
     }
 }
 
@@ -2474,9 +2513,9 @@ pub(crate) fn move_sheet_to(
     if !can_change_sheets(host) {
         return false;
     }
-    let prev_focus = {
+    let (prev_focus, was_collab) = {
         let ctx = host.ctx_mut();
-        (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+        ((*ctx.sheet_idx, ctx.sel.0, ctx.sel.1), ctx.net.is_some())
     };
     let mut dest = if target > from { target - 1 } else { target };
     dest = dest.min(len - 1);
@@ -2487,12 +2526,14 @@ pub(crate) fn move_sheet_to(
     if host.execute_local_tx(intent, None, prev_focus).is_err() {
         return false;
     }
-    let ctx = host.ctx_mut();
-    *ctx.status = format!(
-        "已移动「{}」到第 {} 位（可 Ctrl+Z 撤销）",
-        ctx.wb.sheet(dest).name,
-        dest + 1
-    );
+    if !was_collab {
+        let ctx = host.ctx_mut();
+        *ctx.status = format!(
+            "已移动「{}」到第 {} 位（可 Ctrl+Z 撤销）",
+            ctx.wb.sheet(dest).name,
+            dest + 1
+        );
+    }
     true
 }
 
@@ -2509,11 +2550,10 @@ pub(crate) fn copy_sheet_to(
     if !can_change_sheets(host) {
         return false;
     }
-    let (prev_focus, mut copy, base, name, at, wb_snapshot) = {
+    let (prev_focus, name, at, was_collab) = {
         let ctx = host.ctx_mut();
         let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
-        let mut copy = ctx.wb.sheets[from].clone();
-        let base = copy.name.clone();
+        let base = ctx.wb.sheets[from].name.clone();
         let mut n = 2;
         let suffix = format!(" ({n})");
         let mut name = format!(
@@ -2532,26 +2572,27 @@ pub(crate) fn copy_sheet_to(
                     .collect::<String>()
             );
         }
-        copy.name = name.clone();
-        copy.hidden = false;
-        copy.very_hidden = false;
         let at = target.min(ctx.wb.sheets.len());
-        (prev_focus, copy, base, name, at, ctx.wb.clone())
+        (prev_focus, name, at, ctx.net.is_some())
     };
-    host.prepare_cloned_sheet_objects(&wb_snapshot, &mut copy, &base);
-    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Insert {
-        index: at,
-        sheet: copy,
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Duplicate {
+        from,
+        to: at,
+        name: name.clone(),
     });
-    if host
-        .execute_local_tx(intent, Some("复制工作表".into()), prev_focus)
-        .is_err()
-    {
-        *host.ctx_mut().status = "复制工作表失败：名称无效或已存在".into();
-        return false;
+    match host.execute_local_tx(intent, Some("复制工作表".into()), prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                *host.ctx_mut().status = format!("已复制为「{name}」（可 Ctrl+Z 撤销）");
+            }
+            true
+        }
+        Err(TxError::CollabRejected) => false,
+        Err(_) => {
+            *host.ctx_mut().status = "复制工作表失败：名称无效或已存在".into();
+            false
+        }
     }
-    *host.ctx_mut().status = format!("已复制为「{name}」（可 Ctrl+Z 撤销）");
-    true
 }
 
 /// 跨工作簿移动或复制工作表（目标可为另一个已打开标签或新建工作簿；完整重映射样式并克隆图表/表格）
@@ -2674,6 +2715,13 @@ pub(crate) fn transfer_sheet_to_workbook(
                     *ctx.status = format!("目标工作簿「{}」结构已受保护，无法写入工作表", doc.title);
                     return false;
                 }
+                if doc.core.net.is_some() {
+                    *ctx.status = format!(
+                        "目标工作簿「{}」正在协作中，请先切换到该标签页或复制到新工作簿",
+                        doc.title
+                    );
+                    return false;
+                }
                 let (sh, placed) = build_remapped_sheet(&mut doc.core.wb);
                 let dst_snapshot = doc.core.wb.clone();
                 Some((sh, placed, dst_snapshot))
@@ -2753,50 +2801,77 @@ pub(crate) fn hide_current_sheet(host: &mut impl StructuralOpsHost) {
     if !can_change_sheet_visibility(host) {
         return;
     }
-    // 隐藏会切表，必须先提交正在编辑的内容；验证拒绝时保留原表、编辑文本、选区。
-    if !host.finish_pending_edit() {
-        return;
-    }
-    {
+    let (i, name, prev_focus, was_collab) = {
         let ctx = host.ctx_mut();
         let visible = ctx.wb.sheets.iter().filter(|s| !s.is_hidden()).count();
         if visible <= 1 {
             *ctx.status = "至少要留一张可见的工作表".into();
             return;
         }
-    }
-    remember_sheet_view(host);
-    let (name, next_visible) = {
-        let ctx = host.ctx_mut();
         let i = *ctx.sheet_idx;
         let name = ctx.wb.sheet(i).name.clone();
-        let sh = ctx.wb.sheet_mut(i);
-        sh.set_visibility(sheetcore::model::SheetVisibility::Hidden);
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        if let Some(net) = ctx.net {
-            ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
-                i,
-                SheetMetaKind::SheetTab(sheetcore::sync::SheetTabSync::Visibility {
-                    name: name.clone(),
-                    hidden: true,
-                    very_hidden: false,
-                }),
-            );
-        }
-        let next = ctx
-            .wb
-            .sheets
-            .iter()
-            .enumerate()
-            .position(|(k, s)| k != i && !s.is_hidden());
-        (name, next)
+        (i, name, (i, ctx.sel.0, ctx.sel.1), ctx.net.is_some())
     };
-    // 切到下一张可见表，走统一入口（提交/清格式刷/加载视图）。
-    if let Some(next) = next_visible {
-        let _ = switch_sheet_view(host, next);
+    remember_sheet_view(host);
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Visibility {
+        index: i,
+        visibility: sheetcore::model::SheetVisibility::Hidden,
+    });
+    match host.execute_local_tx(intent, Some("隐藏工作表".into()), prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                *host.ctx_mut().status = format!("已隐藏「{name}」；视图 → 取消隐藏 可以恢复");
+            }
+        }
+        Err(TxError::CollabRejected) | Err(TxError::NoOp) => {}
+        Err(err) => {
+            *host.ctx_mut().status = err.message().into();
+        }
     }
-    *host.ctx_mut().status = format!("已隐藏「{name}」；视图 → 取消隐藏 可以恢复");
+}
+
+/// 取消隐藏指定工作表（通过统一工作表事务提交，单机与协作共用）。
+pub(crate) fn unhide_sheet(host: &mut impl StructuralOpsHost, idx: usize) -> bool {
+    if !can_change_sheet_visibility(host) {
+        return false;
+    }
+    let (name, prev_focus, was_collab) = {
+        let ctx = host.ctx_mut();
+        let Some(sh) = ctx.wb.sheets.get(idx) else {
+            return false;
+        };
+        if !sh.is_hidden() {
+            return true;
+        }
+        (
+            sh.name.clone(),
+            (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1),
+            ctx.net.is_some(),
+        )
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Visibility {
+        index: idx,
+        visibility: sheetcore::model::SheetVisibility::Visible,
+    });
+    match host.execute_local_tx(intent, Some("取消隐藏工作表".into()), prev_focus) {
+        Ok(_) => {
+            if !was_collab {
+                let en = crate::i18n::is_en();
+                *host.ctx_mut().status = if en {
+                    format!("Unhid sheet \"{name}\"")
+                } else {
+                    format!("已取消隐藏「{name}」")
+                };
+            }
+            true
+        }
+        Err(TxError::NoOp) => true,
+        Err(TxError::CollabRejected) => false,
+        Err(err) => {
+            *host.ctx_mut().status = err.message().into();
+            false
+        }
+    }
 }
 
 // ============================================================================

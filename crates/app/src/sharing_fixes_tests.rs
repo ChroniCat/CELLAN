@@ -1556,28 +1556,42 @@ fn collab_ux_fix_3_host_sheet_visibility_sync_and_guest_tab_switch() {
     wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
     assert_eq!(wb.sheets.len(), 2);
 
-    // Helper checks: host allowed during collab (is_guest=false, room_lost=false), guest & disconnected blocked
-    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, false, false, false).is_none());
-    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, true, false, false).is_some());
-    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, false, true, false).is_some());
-    let host_rows = ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(&wb, false, true);
-    let guest_rows = ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(&wb, false, false);
+    // Helper checks: both host and guest allowed during collab (room_lost=false, supported=true),
+    // while room_lost or legacy protocol generation blocks visibility edits.
+    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, false, true, false).is_none());
+    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, true, true, false).is_some());
+    assert!(structural_ops::sheet_visibility_unavailable_reason(&wb, false, false, false).is_some());
+    let enabled_rows = ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(&wb, true, true);
+    let legacy_rows = ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(&wb, false, false);
     assert!(
-        host_rows.iter().any(|r| r.act == Some(ctx_menu_ops::CtxAct::HideSheet) && r.enabled),
-        "collab host should have HideSheet enabled"
+        enabled_rows.iter().any(|r| r.act == Some(ctx_menu_ops::CtxAct::HideSheet) && r.enabled),
+        "collab host and guest should both have HideSheet enabled"
     );
     assert!(
-        guest_rows.iter().any(|r| r.act == Some(ctx_menu_ops::CtxAct::HideSheet) && !r.enabled),
-        "collab guest should have HideSheet disabled"
+        legacy_rows.iter().any(|r| r.act == Some(ctx_menu_ops::CtxAct::HideSheet) && !r.enabled),
+        "legacy/disconnected peers should have HideSheet disabled"
     );
 
     let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, false);
     assert_eq!(host.sheet_idx, 0);
     assert_eq!(guest.sheet_idx, 0);
 
-    // Guest cannot hide active sheet
+    // Guest has equal full permission: guest can hide & unhide Sheet2 and both peers converge
+    guest.switch_sheet_view(1);
     guest.hide_current_sheet();
-    assert!(!guest.wb.sheets[0].is_hidden());
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest hide syncs to host and switches guest back to Sheet1",
+        |p| p[0].wb.sheets[1].is_hidden() && p[1].wb.sheets[1].is_hidden() && p[1].sheet_idx == 0,
+    );
+    assert!(guest.unhide_sheet(1));
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest unhide syncs to host",
+        |p| !p[0].wb.sheets[1].is_hidden() && !p[1].wb.sheets[1].is_hidden(),
+    );
 
     // Guest is actively editing on Sheet1 when host hides Sheet1 -> edit must be cancelled and tab switched to Sheet2
     guest.sel = (0, 0);
@@ -1585,15 +1599,18 @@ fn collab_ux_fix_3_host_sheet_visibility_sync_and_guest_tab_switch() {
     guest.begin_edit(Some("未提交草稿".into()));
     assert!(guest.editing.is_some());
 
-    // Host hides Sheet1 -> switches locally to Sheet2 AND broadcasts Visibility -> guest cancels edit, hides Sheet1, switches to Sheet2
+    // Host hides Sheet1 -> coordinated RoomTx commits on both peers -> guest cancels edit, hides Sheet1, switches to Sheet2
     host.hide_current_sheet();
-    assert!(host.wb.sheets[0].is_hidden());
-    assert_eq!(host.sheet_idx, 1);
     review_183_poll_until(
         &mut [&mut host, &mut guest],
         6000,
-        "host sheet hide syncs to guest and switches guest tab",
-        |p| p[1].wb.sheets[0].is_hidden() && p[1].sheet_idx == 1,
+        "host sheet hide syncs to guest and switches both tabs",
+        |p| {
+            p[0].wb.sheets[0].is_hidden()
+                && p[0].sheet_idx == 1
+                && p[1].wb.sheets[0].is_hidden()
+                && p[1].sheet_idx == 1
+        },
     );
     assert!(
         guest.editing.is_none(),

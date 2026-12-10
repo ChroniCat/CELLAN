@@ -184,6 +184,18 @@ pub(crate) fn receive_host_save_with_watermark(
                 if sh.foreign_anchors_dirty && sm.covers_foreign_anchors(sh) {
                     sh.foreign_anchors_dirty = false;
                 }
+                if sh.hidden_dirty && sm.covers_visibility(sh) {
+                    sh.hidden_dirty = false;
+                }
+                if sh.tab_color_dirty && sm.covers_tab_color(sh) {
+                    sh.tab_color_dirty = false;
+                }
+                if sh.protect_dirty && sm.covers_protection(sh) {
+                    sh.protect_dirty = false;
+                }
+                if sh.outline_pr_dirty && sm.covers_outline_pr(sh) {
+                    sh.outline_pr_dirty = false;
+                }
             }
         }
         if c.wb.names_dirty

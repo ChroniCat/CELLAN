@@ -191,6 +191,23 @@ impl SheetApp {
             .iter()
             .map(|s| s.name.to_lowercase())
             .collect();
+        if self.net.is_some() {
+            let mut next_idx = self.wb.sheets.len();
+            let mut ops = Vec::with_capacity(sheets.len());
+            for mut sheet in sheets {
+                sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
+                ops.push(sheetcore::tx::SheetTabOp::Insert {
+                    index: next_idx,
+                    sheet: Box::new(sheetcore::tx::PortableNewSheet::capture(&self.wb, &sheet)),
+                });
+                next_idx += 1;
+            }
+            if !ops.is_empty() {
+                self.submit_room_sheet_tab_ops(ops, Some(label))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            return Ok(());
+        }
         for mut sheet in sheets {
             sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
             let last = self.wb.sheets.len();
@@ -313,6 +330,36 @@ impl SheetApp {
                 ensure!(self.can_change_sheets(), "{}", self.status);
                 ensure!(!d.sheets.is_empty(), "请选择工作表");
                 if d.management == 3 {
+                    if self.net.is_some() {
+                        let mut used: HashSet<String> = self
+                            .wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.name.to_lowercase())
+                            .collect();
+                        let mut next_to = self.wb.sheets.len();
+                        let mut ops = Vec::with_capacity(d.sheets.len());
+                        for &id in &d.sheets {
+                            let i = self
+                                .wb
+                                .sheets
+                                .iter()
+                                .position(|s| s.identity == id)
+                                .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
+                            let base = self.wb.sheets[i].name.clone();
+                            let new_name = wps_data::unique_sheet_name(&format!("{base} (2)"), &mut used);
+                            ops.push(sheetcore::tx::SheetTabOp::Duplicate {
+                                from: i,
+                                from_name: base,
+                                to: next_to,
+                                new_name,
+                            });
+                            next_to += 1;
+                        }
+                        self.submit_room_sheet_tab_ops(ops, Some("批量复制工作表"))
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        return Ok(());
+                    }
                     for &id in &d.sheets {
                         let i = self
                             .wb
@@ -352,6 +399,24 @@ impl SheetApp {
                     };
                     let new = wps_data::unique_sheet_name(&proposed, &mut used);
                     plan.push((i, new));
+                }
+                if self.net.is_some() {
+                    let ops: Vec<sheetcore::tx::SheetTabOp> = plan
+                        .into_iter()
+                        .filter_map(|(index, new_name)| {
+                            let old_name = self.wb.sheets.get(index)?.name.clone();
+                            (old_name != new_name).then_some(sheetcore::tx::SheetTabOp::Rename {
+                                index,
+                                old_name,
+                                new_name,
+                            })
+                        })
+                        .collect();
+                    if !ops.is_empty() {
+                        self.submit_room_sheet_tab_ops(ops, Some("批量重命名工作表"))
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    }
+                    return Ok(());
                 }
                 for (index, name) in plan {
                     self.execute_local_tx(

@@ -1609,17 +1609,25 @@ impl SheetApp {
         sh.filter_dirty = true;
 
         let index = self.wb.sheets.len();
-        if !sheetcore::sheet_ops::insert_sheet(&mut self.wb, index, sh) {
-            self.status = "无法创建批注汇总工作表".into();
+        let was_collab = self.net.is_some();
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
+        );
+        if self
+            .execute_local_tx(intent, Some("导出批注汇总".into()), prev_focus)
+            .is_err()
+        {
+            if !was_collab {
+                self.status = "无法创建批注汇总工作表".into();
+            }
             return None;
         }
-        self.undo.record_appended_sheet(&self.wb, prev_focus);
-        self.switch_sheet_view(index);
-        self.interaction.selected_sheets.clear();
-        self.sel = (0, 0);
-        self.sel_end = (0, 0);
-        self.refresh_after_sheet_change();
-        self.status = format!("已生成「{sheet_name}」（共 {} 条批注，点击单元格列可回跳）", items.len());
+        if !was_collab {
+            self.status = format!(
+                "已生成「{sheet_name}」（共 {} 条批注，点击单元格列可回跳）",
+                items.len()
+            );
+        }
         Some(index)
     }
 

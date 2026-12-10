@@ -289,6 +289,8 @@ fn handshake_room_capabilities(port: u16, site: u32, full_tx_overlay: bool, cond
         "doc": "doc",
         "proof": room.proof(challenge["nonce"].as_u64().unwrap()),
         "auth": format!("legacy-rtx-{site}"),
+        "protocol_gen": if record_moves { sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED } else { 1 },
+        "min_protocol_gen": 1,
         "base_hash": "",
         "cell_shifts_v2": true,
         "room_tx": true,
@@ -646,8 +648,8 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
             nonce: 91,
             salt: sheetcore::wire::b64_encode(&salt),
             room_salt: sheetcore::wire::b64_encode(&room_salt),
-            protocol_gen: 0,
-            min_protocol_gen: 0,
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            min_protocol_gen: 1,
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -668,6 +670,8 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
         // Exercise the legacy overlay codec with the current record admission contract.
         send_json(json!({
             "t": "Welcome",
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "min_protocol_gen": 1,
             "reorder_tx": true,
             "site": 2,
             "doc": "doc",

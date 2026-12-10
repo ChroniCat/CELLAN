@@ -160,67 +160,7 @@ pub(crate) fn prepare_cloned_sheet_objects(
     sheet: &mut sheetcore::Sheet,
     orig_name: &str,
 ) {
-    sheet.renew_identity();
-    sheet.edited = true;
-    if !sheet.notes.is_empty() {
-        sheet.notes_dirty = true;
-    }
-    if !sheet.threads.is_empty() {
-        sheet.threads_dirty = true;
-    }
-    // 表格对象：保留并保证表名在目标工作簿内全局唯一
-    if !sheet.tables.is_empty() {
-        let mut taken: std::collections::HashSet<String> = wb
-            .sheets
-            .iter()
-            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
-            .collect();
-        for t in &mut sheet.tables {
-            let mut cand = t.name.clone();
-            if cand.is_empty() {
-                cand = "Table1".into();
-            }
-            let base = cand.clone();
-            let mut k = 2usize;
-            while taken.contains(&cand.to_ascii_lowercase()) {
-                cand = format!("{base}_{k}");
-                k += 1;
-            }
-            taken.insert(cand.to_ascii_lowercase());
-            t.name = cand.clone();
-            t.display = cand;
-        }
-        sheet.tables_dirty = true;
-        // A cloned table with no filter was explicitly closed in its source.
-        sheet.filter_dirty = true;
-    }
-    // 图表对象：清空源部件路径，保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
-    if !sheet.charts.is_empty() {
-        let new_name = sheet.name.clone();
-        for ch in sheet.charts.iter_mut() {
-            ch.uid = sheetcore::charts::ChartUid::next();
-            ch.part.clear();
-            ch.drawing.clear();
-            ch.ref_fixes.clear();
-            if !orig_name.eq_ignore_ascii_case(&new_name) {
-                for s in &mut ch.series {
-                    if !s.name_ref.is_empty() {
-                        s.name_ref =
-                            sheetcore::refs::rewrite_sheet(&s.name_ref, orig_name, Some(&new_name));
-                    }
-                    if !s.cat_ref.is_empty() {
-                        s.cat_ref =
-                            sheetcore::refs::rewrite_sheet(&s.cat_ref, orig_name, Some(&new_name));
-                    }
-                    if !s.val_ref.is_empty() {
-                        s.val_ref =
-                            sheetcore::refs::rewrite_sheet(&s.val_ref, orig_name, Some(&new_name));
-                    }
-                }
-            }
-        }
-        sheet.charts_dirty = true;
-    }
+    sheetcore::sheet_ops::prepare_cloned_sheet_objects(wb, sheet, orig_name);
 }
 
 /// 选一个工作簿，把它的每张表复制到当前工作簿末尾（后台读取不冻结界面，值 + 公式 + 样式重映射 + 图表/表格保真）
@@ -259,6 +199,47 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
 }
 
 pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
+    let collab_ops = {
+        let (c, _) = host.io_mut();
+        if c.net.is_some() {
+            let mut taken: Vec<String> = c.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let mut ops = Vec::with_capacity(other.sheets.len());
+            let mut next_idx = c.wb.sheets.len();
+            for src in other.sheets.iter() {
+                let base = src.name.clone();
+                let mut name = base.clone();
+                let mut n = 2;
+                while taken.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    let suffix = format!(" ({n})");
+                    let prefix: String = base
+                        .chars()
+                        .take(31usize.saturating_sub(suffix.chars().count()))
+                        .collect();
+                    name = format!("{prefix}{suffix}");
+                    n += 1;
+                }
+                taken.push(name.clone());
+                let mut captured = sheetcore::tx::PortableNewSheet::capture(&other, src);
+                captured.name = name;
+                ops.push(sheetcore::tx::SheetTabOp::Insert {
+                    index: next_idx,
+                    sheet: Box::new(captured),
+                });
+                next_idx += 1;
+            }
+            Some(ops)
+        } else {
+            None
+        }
+    };
+    if let Some(ops) = collab_ops {
+        if ops.is_empty() {
+            *host.io_mut().0.status = "目标文件里没有工作表".into();
+        } else if let Err(reason) = host.submit_room_sheet_tab_ops(ops, Some("导入工作表")) {
+            *host.io_mut().0.status = reason;
+        }
+        return;
+    }
     let (added, first_added) = {
         let (c, _) = host.io_mut();
         let mut added: Vec<String> = Vec::new();

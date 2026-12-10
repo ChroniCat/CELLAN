@@ -41,6 +41,8 @@ impl LegacyPeer {
         peer.send(json!({
             "t": "Hello", "site": site, "name": format!("Guest {site}"), "doc": "doc",
             "proof": room.proof(challenge["nonce"].as_u64().unwrap()), "auth": format!("old-{site}"),
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             "base_hash": "", "reorder_tx": true, "sort_permutation": false, "palette_styles": false,
             "resume_room": room_id, "resume_watermark": watermark, "resume_struct_rev": 0,
             "binary_v3": false, "compact_v3": false
@@ -171,15 +173,21 @@ fn legacy_welcome_keeps_normal_notes_available_and_rejects_conditional_thread_up
         let key = sheetcore::wire::RoomKey::derive("test-pw", &room_salt);
         let mut session = sheetcore::wire::Session::host_side(&key, &salt);
         let challenge = json!({"t":"ChallengeSalt", "nonce":42, "salt":sheetcore::wire::b64_encode(&salt),
-            "room_salt":sheetcore::wire::b64_encode(&room_salt)});
+            "room_salt":sheetcore::wire::b64_encode(&room_salt),
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, "min_protocol_gen": 1});
         write_line(&mut writer, &challenge.to_string()).unwrap();
         let hello = read_line_bounded(&mut reader, MAX_PREAUTH_LINE)
             .unwrap()
             .unwrap();
         let hello: Value = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
         assert_eq!(hello["proof"], key.proof(42));
-        let welcome = r#"{"t":"Welcome","site":2,"doc":"doc","peers":[[1,"Host",1]],"delta_sync":false,"batch_ops":true,"clock":1,"reorder_tx":true,"binary_v3":false,"compact_v3":false}"#;
-        write_line(&mut writer, &session.seal(welcome)).unwrap();
+        let welcome = json!({
+            "t":"Welcome","site":2,"doc":"doc","peers":[[1,"Host",1]],
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, "min_protocol_gen": 1,
+            "delta_sync":false,"batch_ops":true,"clock":1,"reorder_tx":true,
+            "binary_v3":false,"compact_v3":false
+        }).to_string();
+        write_line(&mut writer, &session.seal(&welcome)).unwrap();
         write_line(&mut writer, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
         loop {
             let line = read_line_bounded(&mut reader, MAX_LINE).unwrap().unwrap();

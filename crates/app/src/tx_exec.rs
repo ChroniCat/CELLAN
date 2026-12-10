@@ -459,6 +459,14 @@ impl SheetApp {
         if let TxIntent::CellBatch(batch) = intent {
             return self.execute_cell_batch_tx_opts(batch, label, focus, false, true);
         }
+        let intent = match intent {
+            TxIntent::SheetTab(tab)
+                if self.net.is_some() && !self.doc.collab.shift_intro.applying_room_sheet_tab =>
+            {
+                return self.submit_sheet_tab_intent_in_room(tab, label);
+            }
+            other => other,
+        };
         let is_sheet_tab = matches!(intent, TxIntent::SheetTab(_));
         let is_cell_shift = matches!(
             intent,
@@ -473,7 +481,11 @@ impl SheetApp {
         };
         let save_view_before = matches!(
             intent,
-            TxIntent::SheetTab(SheetTabIntent::Append { .. } | SheetTabIntent::Insert { .. })
+            TxIntent::SheetTab(
+                SheetTabIntent::Append { .. }
+                    | SheetTabIntent::Insert { .. }
+                    | SheetTabIntent::Duplicate { .. }
+            )
         );
 
         // Preflight before touching view caches or workbook state so failures are 100% atomic.
@@ -508,7 +520,9 @@ impl SheetApp {
     }
 
     fn local_tx_delivery_state(&self) -> TxDeliveryState {
-        if self.net.as_ref().is_some_and(|n| n.hosting) {
+        if self.doc.collab.shift_intro.applying_room_sheet_tab {
+            TxDeliveryState::RemoteApplied
+        } else if self.net.as_ref().is_some_and(|n| n.hosting) {
             TxDeliveryState::HostConfirmed
         } else {
             TxDeliveryState::LocalCommitted

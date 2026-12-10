@@ -255,6 +255,14 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || struct_meta.is_some_and(|m| m.covers_textboxes(sh));
                 let foreign_anchors_synced = !sh.foreign_anchors_dirty
                     || struct_meta.is_some_and(|m| m.covers_foreign_anchors(sh));
+                let visibility_synced = !sh.hidden_dirty
+                    || struct_meta.is_some_and(|m| m.covers_visibility(sh));
+                let tab_color_synced = !sh.tab_color_dirty
+                    || struct_meta.is_some_and(|m| m.covers_tab_color(sh));
+                let protection_synced = !sh.protect_dirty
+                    || struct_meta.is_some_and(|m| m.covers_protection(sh));
+                let outline_pr_synced = !sh.outline_pr_dirty
+                    || struct_meta.is_some_and(|m| m.covers_outline_pr(sh));
                 !page_synced
                     || !pictures_synced
                     || !col_styles_synced
@@ -265,11 +273,11 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || (sh.layout_dirty && !layout_synced)
                     || sh.scenarios_dirty
                     || !ignored_errors_synced
-                    || sh.outline_pr_dirty
+                    || !outline_pr_synced
                     || !tables_synced
                     || !charts_synced
-                    || sh.tab_color_dirty
-                    || sh.protect_dirty
+                    || !tab_color_synced
+                    || !protection_synced
                     || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
                         && !collab
                             .synced_record_metadata
@@ -278,7 +286,7 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || !sparklines_synced
                     || !textboxes_synced
                     || !foreign_anchors_synced
-                    || sh.hidden_dirty
+                    || !visibility_synced
             }))
 }
 

@@ -5,17 +5,27 @@
 //! [`crate::sync`], while keeping `Msg::CellShift*` and `TxPatch::CellShift`
 //! 100% wire-compatible with older peers.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cell_shift_patch::CellShiftPatch;
-use crate::model::Workbook;
+use crate::cell_shift_patch::{
+    CellShiftPatch, OverlayFilter, valid_link, valid_note, valid_point, valid_rect, valid_thread,
+};
+use crate::model::{Cell, CellRef, InputOrigin, Sheet, SheetVisibility, Value, Workbook};
 use crate::refs::{Axis, AxisMove};
+use crate::style::CellStyle;
+use crate::sync::{Op, ValueWire};
 use crate::transform::CoordTransform;
-use crate::tx::{DefinedNameIntent, TxIntent, TxPatch, WorkbookTx};
+use crate::tx::{DefinedNameIntent, SheetTabIntent, TxIntent, TxPatch, WorkbookTx};
 
 const MAX_DEFINED_NAMES: usize = 16_384;
+const MAX_SHEET_TAB_OPS: usize = 256;
+const MAX_SHEET_TAB_CELLS: usize = 200_000;
+const MAX_SHEET_TAB_MERGES: usize = 65_536;
+const MAX_SHEET_TAB_IMAGES: usize = 512;
+const MAX_SHEET_TAB_AXIS_SIZE: f32 = 100_000.0;
 
 #[inline]
 pub(crate) fn is_shared_defined_name(name: &str) -> bool {
@@ -412,12 +422,1237 @@ impl AxisPermutePatch {
     }
 }
 
+fn valid_excel_sheet_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 31
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "[]:*?/\\".contains(c))
+        && !name.starts_with('\'')
+        && !name.ends_with('\'')
+}
+
+fn valid_sheet_name_list(names: &[String]) -> bool {
+    if names.is_empty() || names.len() > crate::sync::MAX_SHEET_INDEX {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(names.len());
+    names
+        .iter()
+        .all(|n| valid_excel_sheet_label(n) && seen.insert(n.to_ascii_lowercase()))
+}
+
+fn visibility_from_flags(hidden: bool, very_hidden: bool) -> SheetVisibility {
+    if very_hidden {
+        SheetVisibility::VeryHidden
+    } else if hidden {
+        SheetVisibility::Hidden
+    } else {
+        SheetVisibility::Visible
+    }
+}
+
+/// 便携式新建工作表单格载荷（供 `SheetTabOp::Insert` 在协作端之间精确还原新工作表）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortableSheetCell {
+    pub row: u32,
+    pub col: u32,
+    #[serde(flatten, with = "crate::sync::value_fields")]
+    pub value: ValueWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_idx: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich: Option<Vec<crate::richtext::RichRun>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink: Option<crate::hyperlinks::Hyperlink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<crate::notes::Note>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<crate::notes::ThreadedComment>,
+}
+
+/// 便携式新建工作表快照（空白表仅序列化表名；含内容表如批注汇总/答案报告/WPS 合并拆分表完整携带单元格、样式、布局与对象）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortableNewSheet {
+    pub name: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub very_hidden: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_palette: Vec<(CellStyle, bool)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<PortableSheetCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_widths: Vec<(u32, f32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights: Vec<(u32, f32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merges: Vec<(u32, u32, u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<OverlayFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cell_images: Vec<(String, crate::cell_images::CellImage)>,
+}
+
+impl PortableNewSheet {
+    /// 仅包含表名的空白工作表快照。
+    pub fn blank(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            hidden: false,
+            very_hidden: false,
+            style_palette: Vec::new(),
+            cells: Vec::new(),
+            col_widths: Vec::new(),
+            row_heights: Vec::new(),
+            merges: Vec::new(),
+            freeze: None,
+            filter: None,
+            tab_color: None,
+            cell_images: Vec::new(),
+        }
+    }
+
+    /// 从内存 `Sheet` 与当前 `Workbook` 样式表/图片池捕获便携快照（仅采纳真实作者输入 `authored_input`，不泄露派生溢出缓存）。
+    pub fn capture(wb: &Workbook, sh: &Sheet) -> Self {
+        Self::capture_with_assets(&wb.styles, &wb.cell_images, sh)
+    }
+
+    pub fn capture_with_assets(
+        styles: &crate::style::StyleTable,
+        cell_images_pool: &crate::cell_images::Assets,
+        sh: &Sheet,
+    ) -> Self {
+        let mut coords: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for (k, _) in sh.iter() {
+            coords.insert((k.row, k.col));
+        }
+        for (k, &sid) in sh.styles.iter() {
+            if sid != 0 {
+                coords.insert((k.row, k.col));
+            }
+        }
+        for &(r, c) in sh.rich.keys() {
+            coords.insert((r, c));
+        }
+        for &(r, c) in sh.hyperlinks.keys() {
+            coords.insert((r, c));
+        }
+        for &k in sh.notes.keys() {
+            coords.insert((k.row, k.col));
+        }
+        for &k in sh.threads.keys() {
+            coords.insert((k.row, k.col));
+        }
+
+        let mut palette: Vec<(CellStyle, bool)> = Vec::new();
+        let mut style_map: HashMap<u16, u16> = HashMap::new();
+        let mut cells: Vec<PortableSheetCell> = Vec::new();
+        let mut image_ids: BTreeSet<String> = BTreeSet::new();
+
+        for (r, c) in coords {
+            let st_state = sh.input_state(r, c);
+            let authored = if st_state.origin == InputOrigin::SpillTail {
+                None
+            } else {
+                st_state.input
+            };
+            let (value, formula) = match authored {
+                Some(cell) => {
+                    if let Some(f) = cell.formula.as_deref() {
+                        if let Some(id) = extract_dispimg_id(f) {
+                            image_ids.insert(id.to_owned());
+                        }
+                        (ValueWire::Empty, Some(f.to_owned()))
+                    } else {
+                        (ValueWire::from(&cell.value), None)
+                    }
+                }
+                None => (ValueWire::Empty, None),
+            };
+            let explicit_sid = sh.explicit_style_of(r, c).unwrap_or(0);
+            let style_idx = if explicit_sid != 0 {
+                let idx = *style_map.entry(explicit_sid).or_insert_with(|| {
+                    let next = palette.len() as u16;
+                    palette.push((
+                        styles.get(explicit_sid).clone(),
+                        styles.quote_of(explicit_sid),
+                    ));
+                    next
+                });
+                Some(idx)
+            } else {
+                None
+            };
+            let rich = sh.rich.get(&(r, c)).cloned();
+            let hyperlink = sh.hyperlinks.get(&(r, c)).cloned();
+            let note = sh.notes.get(&CellRef::new(r, c)).cloned();
+            let thread = sh.threads.get(&CellRef::new(r, c)).cloned();
+            if matches!(value, ValueWire::Empty)
+                && formula.is_none()
+                && style_idx.is_none()
+                && rich.is_none()
+                && hyperlink.is_none()
+                && note.is_none()
+                && thread.is_none()
+            {
+                continue;
+            }
+            cells.push(PortableSheetCell {
+                row: r,
+                col: c,
+                value,
+                formula,
+                style_idx,
+                rich,
+                hyperlink,
+                note,
+                thread,
+            });
+        }
+
+        let mut col_widths = Vec::new();
+        for span in sh.cols.spans() {
+            for col in span.start..=span.end {
+                if col_widths.len() >= crate::sync::MAX_COLS as usize {
+                    break;
+                }
+                col_widths.push((col, span.size));
+            }
+        }
+        let mut row_heights = Vec::new();
+        for span in sh.rows.spans() {
+            for row in span.start..=span.end {
+                if row_heights.len() >= 100_000 {
+                    break;
+                }
+                row_heights.push((row, span.size));
+            }
+        }
+        let merges: Vec<_> = sh.merges.iter().copied().collect();
+        let filter = sh.filter.as_ref().map(OverlayFilter::capture);
+        let cell_images: Vec<_> = image_ids
+            .into_iter()
+            .filter_map(|id| cell_images_pool.get(&id).cloned().map(|img| (id, img)))
+            .collect();
+
+        Self {
+            name: sh.name.clone(),
+            hidden: sh.hidden,
+            very_hidden: sh.very_hidden,
+            style_palette: palette,
+            cells,
+            col_widths,
+            row_heights,
+            merges,
+            freeze: sh.freeze,
+            filter,
+            tab_color: sh.tab_color,
+            cell_images,
+        }
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        if !valid_excel_sheet_label(&self.name)
+            || self.style_palette.len() > u16::MAX as usize + 1
+            || self.cells.len() > MAX_SHEET_TAB_CELLS
+            || self.col_widths.len() > crate::sync::MAX_COLS as usize
+            || self.row_heights.len() > 100_000
+            || self.merges.len() > MAX_SHEET_TAB_MERGES
+            || self.cell_images.len() > MAX_SHEET_TAB_IMAGES
+        {
+            return false;
+        }
+        if self
+            .freeze
+            .is_some_and(|(r, c)| !valid_point(r, c))
+        {
+            return false;
+        }
+        if !self
+            .col_widths
+            .iter()
+            .all(|&(c, w)| c < crate::sync::MAX_COLS && w.is_finite() && (0.0..=MAX_SHEET_TAB_AXIS_SIZE).contains(&w))
+        {
+            return false;
+        }
+        if !self
+            .row_heights
+            .iter()
+            .all(|&(r, h)| r < crate::sync::MAX_ROWS && h.is_finite() && (0.0..=MAX_SHEET_TAB_AXIS_SIZE).contains(&h))
+        {
+            return false;
+        }
+        if !self
+            .merges
+            .iter()
+            .all(|m| valid_rect(m) && (m.2 > m.0 || m.3 > m.1))
+        {
+            return false;
+        }
+        if let Some(f) = &self.filter {
+            if !f.valid() {
+                return false;
+            }
+        }
+        if !self.cell_images.iter().all(|(id, img)| {
+            !id.is_empty()
+                && id.len() <= crate::sync::MAX_SHORT_TEXT
+                && img.ext.len() <= 32
+                && img.alt.len() <= crate::sync::MAX_SHORT_TEXT
+        }) {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(self.cells.len());
+        self.cells.iter().all(|c| {
+            let val_ok = match &c.value {
+                ValueWire::Number(n) => n.is_finite(),
+                ValueWire::Text(s) => s.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES,
+                ValueWire::Error(s) => s.len() <= crate::sync::MAX_SHORT_TEXT,
+                ValueWire::Empty | ValueWire::Bool(_) => true,
+            };
+            val_ok
+                && valid_point(c.row, c.col)
+                && seen.insert((c.row, c.col))
+                && c.formula
+                    .as_ref()
+                    .is_none_or(|f| f.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES)
+                && c.style_idx
+                    .is_none_or(|idx| (idx as usize) < self.style_palette.len())
+                && c.hyperlink
+                    .as_ref()
+                    .is_none_or(|h| valid_link(c.row, c.col, h))
+                && c.note
+                    .as_ref()
+                    .is_none_or(|n| valid_note(c.row, c.col, n))
+                && c.thread
+                    .as_ref()
+                    .is_none_or(|t| valid_thread(c.row, c.col, t))
+        })
+    }
+
+    /// 将便携快照还原为 `Sheet`，并将调色板与图片资产登记进目标 `Workbook`。
+    pub fn to_sheet(&self, wb: &mut Workbook) -> Sheet {
+        let mut sh = Sheet::new(&self.name);
+        sh.set_visibility(visibility_from_flags(self.hidden, self.very_hidden));
+        let palette_ids: Vec<u16> = self
+            .style_palette
+            .iter()
+            .map(|(st, quote)| wb.styles.intern_with_quote(st.clone(), *quote))
+            .collect();
+        for c in &self.cells {
+            if !matches!(c.value, ValueWire::Empty) || c.formula.is_some() {
+                sh.set(
+                    c.row,
+                    c.col,
+                    Cell {
+                        value: Value::from(&c.value),
+                        formula: c.formula.as_deref().map(Arc::from),
+                    },
+                );
+            }
+            if let Some(pidx) = c.style_idx
+                && let Some(&sid) = palette_ids.get(pidx as usize)
+                && sid != 0
+            {
+                sh.set_style(c.row, c.col, sid);
+            }
+            if let Some(runs) = &c.rich {
+                sh.rich.insert((c.row, c.col), runs.clone());
+                sh.rich_dirty = true;
+            }
+            if let Some(link) = &c.hyperlink {
+                sh.hyperlinks.insert((c.row, c.col), link.clone());
+                sh.hyperlinks_dirty = true;
+            }
+            if let Some(note) = &c.note {
+                sh.notes.insert(CellRef::new(c.row, c.col), note.clone());
+                sh.notes_dirty = true;
+            }
+            if let Some(thread) = &c.thread {
+                sh.threads
+                    .insert(CellRef::new(c.row, c.col), thread.clone());
+                sh.threads_dirty = true;
+            }
+        }
+        if !self.col_widths.is_empty() {
+            for &(col, w) in &self.col_widths {
+                sh.cols.set(col, w);
+            }
+            sh.layout_dirty = true;
+        }
+        if !self.row_heights.is_empty() {
+            for &(row, h) in &self.row_heights {
+                sh.rows.set(row, h);
+            }
+            sh.layout_dirty = true;
+        }
+        if !self.merges.is_empty() {
+            sh.merges = self.merges.clone().into();
+            sh.merges_dirty = true;
+        }
+        if let Some(frz) = self.freeze {
+            sh.freeze = Some(frz);
+            sh.freeze_dirty = true;
+        }
+        if let Some(flt) = &self.filter {
+            sh.filter = Some(flt.to_filter());
+            sh.filter_dirty = true;
+        }
+        if let Some(tc) = self.tab_color {
+            sh.tab_color = Some(tc);
+            sh.tab_color_dirty = true;
+        }
+        for (id, asset) in &self.cell_images {
+            wb.cell_image_catalog.insert(id.clone());
+            wb.cell_images
+                .entry(id.clone())
+                .or_insert_with(|| asset.clone());
+        }
+        sh.edited = true;
+        sh
+    }
+
+    /// 校验当前工作表是否仍与本新建快照匹配（撤销新建前防误删他人已写入的数据）。
+    pub fn matches_sheet(&self, wb: &Workbook, sh: &Sheet) -> bool {
+        if sh.name != self.name
+            || sh.hidden != self.hidden
+            || sh.very_hidden != self.very_hidden
+            || !sh.charts.is_empty()
+            || !sh.pictures.is_empty()
+            || !sh.textboxes.is_empty()
+            || !sh.tables.is_empty()
+            || !sh.dv.is_empty()
+            || !sh.cf.blocks.is_empty()
+            || !sh.sparklines.is_empty()
+            || sh.merges != self.merges
+        {
+            return false;
+        }
+        let expected: HashMap<(u32, u32), &PortableSheetCell> =
+            self.cells.iter().map(|c| ((c.row, c.col), c)).collect();
+        for (k, _) in sh.iter() {
+            let st_state = sh.input_state(k.row, k.col);
+            if st_state.origin == InputOrigin::SpillTail {
+                continue;
+            }
+            let Some(cell) = st_state.input else {
+                continue;
+            };
+            if cell.is_blank() {
+                continue;
+            }
+            let Some(exp) = expected.get(&(k.row, k.col)) else {
+                return false;
+            };
+            let exp_cell = Cell {
+                value: Value::from(&exp.value),
+                formula: exp.formula.as_deref().map(Arc::from),
+            };
+            if !cell.same_input(&exp_cell) {
+                return false;
+            }
+        }
+        for c in &self.cells {
+            if !matches!(c.value, ValueWire::Empty) || c.formula.is_some() {
+                let exp_cell = Cell {
+                    value: Value::from(&c.value),
+                    formula: c.formula.as_deref().map(Arc::from),
+                };
+                let Some(live) = sh.authored_input(c.row, c.col) else {
+                    return false;
+                };
+                if !live.same_input(&exp_cell) {
+                    return false;
+                }
+            }
+            if let Some(pidx) = c.style_idx
+                && let Some((exp_st, exp_quote)) = self.style_palette.get(pidx as usize)
+            {
+                let live_sid = sh.style_of(c.row, c.col);
+                if wb.styles.get(live_sid) != exp_st || wb.styles.quote_of(live_sid) != *exp_quote {
+                    return false;
+                }
+            }
+        }
+        if sh.notes.len() != self.cells.iter().filter(|c| c.note.is_some()).count()
+            || sh.threads.len() != self.cells.iter().filter(|c| c.thread.is_some()).count()
+            || sh.hyperlinks.len() != self.cells.iter().filter(|c| c.hyperlink.is_some()).count()
+            || sh.rich.len() != self.cells.iter().filter(|c| c.rich.is_some()).count()
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn extract_dispimg_id(formula: &str) -> Option<&str> {
+    let upper = formula.to_ascii_uppercase();
+    let pos = upper.find("DISPIMG(")?;
+    let rest = &formula[pos + "DISPIMG(".len()..];
+    let q1 = rest.find('"')?;
+    let after = &rest[q1 + 1..];
+    let q2 = after.find('"')?;
+    let id = &after[..q2];
+    (!id.is_empty()).then_some(id)
+}
+
+/// 单条工作表标签结构原子操作。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum SheetTabOp {
+    Insert {
+        index: usize,
+        sheet: Box<PortableNewSheet>,
+    },
+    Rename {
+        index: usize,
+        old_name: String,
+        new_name: String,
+    },
+    Delete {
+        index: usize,
+        name: String,
+    },
+    Move {
+        from: usize,
+        to: usize,
+    },
+    Duplicate {
+        from: usize,
+        from_name: String,
+        to: usize,
+        new_name: String,
+    },
+    Visibility {
+        index: usize,
+        name: String,
+        before_hidden: bool,
+        before_very_hidden: bool,
+        after_hidden: bool,
+        after_very_hidden: bool,
+    },
+}
+
+impl SheetTabOp {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Insert { sheet, .. } => {
+                if sheet.cells.is_empty() {
+                    "新建工作表"
+                } else {
+                    "插入工作表"
+                }
+            }
+            Self::Rename { .. } => "重命名工作表",
+            Self::Delete { .. } => "删除工作表",
+            Self::Move { .. } => "移动工作表",
+            Self::Duplicate { .. } => "复制工作表",
+            Self::Visibility {
+                after_hidden,
+                after_very_hidden,
+                ..
+            } => {
+                if *after_hidden || *after_very_hidden {
+                    "隐藏工作表"
+                } else {
+                    "取消隐藏工作表"
+                }
+            }
+        }
+    }
+}
+
+/// 全员平等权限的工作表结构协同事务补丁（支持单步及批量原子提交，带完整表名列表 CAS 校验与可逆回放）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetTabPatch {
+    pub base_sheets: Vec<String>,
+    pub after_sheets: Vec<String>,
+    pub ops: Vec<SheetTabOp>,
+}
+
+impl SheetTabPatch {
+    /// 从单条 [`SheetTabIntent`] 构造协同补丁。
+    pub fn prepare_intent(wb: &Workbook, intent: &SheetTabIntent) -> Option<Self> {
+        let op = match intent {
+            SheetTabIntent::Append { sheet } => SheetTabOp::Insert {
+                index: wb.sheets.len(),
+                sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
+            },
+            SheetTabIntent::Insert { index, sheet } => SheetTabOp::Insert {
+                index: *index,
+                sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
+            },
+            SheetTabIntent::Delete { index } => SheetTabOp::Delete {
+                index: *index,
+                name: wb.sheets.get(*index)?.name.clone(),
+            },
+            SheetTabIntent::Move { from, to } => SheetTabOp::Move {
+                from: *from,
+                to: *to,
+            },
+            SheetTabIntent::Rename { index, name } => SheetTabOp::Rename {
+                index: *index,
+                old_name: wb.sheets.get(*index)?.name.clone(),
+                new_name: name.trim().to_owned(),
+            },
+            SheetTabIntent::Duplicate { from, to, name } => SheetTabOp::Duplicate {
+                from: *from,
+                from_name: wb.sheets.get(*from)?.name.clone(),
+                to: *to,
+                new_name: name.trim().to_owned(),
+            },
+            SheetTabIntent::Visibility { index, visibility } => {
+                let sh = wb.sheets.get(*index)?;
+                let (after_hidden, after_very_hidden) = match visibility {
+                    SheetVisibility::Visible => (false, false),
+                    SheetVisibility::Hidden => (true, false),
+                    SheetVisibility::VeryHidden => (true, true),
+                };
+                if sh.hidden == after_hidden && sh.very_hidden == after_very_hidden {
+                    return None;
+                }
+                SheetTabOp::Visibility {
+                    index: *index,
+                    name: sh.name.clone(),
+                    before_hidden: sh.hidden,
+                    before_very_hidden: sh.very_hidden,
+                    after_hidden,
+                    after_very_hidden,
+                }
+            }
+            SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+                return (*forward).then(|| (**patch).clone());
+            }
+        };
+        Self::prepare_ops(wb, vec![op])
+    }
+
+    /// 从一组有序 [`SheetTabOp`] 构造原子协同补丁（自动推导并校验 `base_sheets` / `after_sheets`）。
+    pub fn prepare_ops(wb: &Workbook, ops: Vec<SheetTabOp>) -> Option<Self> {
+        if ops.is_empty() || ops.len() > MAX_SHEET_TAB_OPS {
+            return None;
+        }
+        let base_sheets: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let after_sheets = simulate_sheet_names(&base_sheets, &ops)?;
+        let patch = Self {
+            base_sheets,
+            after_sheets,
+            ops,
+        };
+        patch.matches(wb, true).then_some(patch)
+    }
+
+    pub fn is_reversible(&self) -> bool {
+        self.ops
+            .iter()
+            .all(|op| !matches!(op, SheetTabOp::Delete { .. } | SheetTabOp::Duplicate { .. }))
+    }
+
+    pub fn changes_sheet_topology(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| !matches!(op, SheetTabOp::Visibility { .. }))
+    }
+
+    pub fn is_append_only_at_end(&self) -> bool {
+        let mut len = self.base_sheets.len();
+        for op in &self.ops {
+            match op {
+                SheetTabOp::Insert { index, .. } if *index == len => {
+                    len += 1;
+                }
+                _ => return false,
+            }
+        }
+        !self.ops.is_empty()
+    }
+
+    pub fn cell_op_count(&self) -> usize {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                SheetTabOp::Insert { sheet, .. } => sheet
+                    .cells
+                    .iter()
+                    .filter(|c| !matches!(c.value, ValueWire::Empty) || c.formula.is_some())
+                    .count(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// 计算在事务执行前对应于原工作簿下标的所有「将被删除的表 `(pre_idx, name)`」，用于全表编辑锁冲突校验。
+    pub fn deleted_sheets_pre_tx(&self, forward: bool) -> Vec<(usize, String)> {
+        // Track each slot back to its original pre-tx sheet index (`Some(orig_idx)` or `None` if inserted inside this patch).
+        if forward {
+            let mut origins: Vec<Option<usize>> =
+                (0..self.base_sheets.len()).map(Some).collect();
+            let mut deleted = Vec::new();
+            for op in &self.ops {
+                match op {
+                    SheetTabOp::Insert { index, .. } | SheetTabOp::Duplicate { to: index, .. } => {
+                        if *index <= origins.len() {
+                            origins.insert(*index, None);
+                        }
+                    }
+                    SheetTabOp::Delete { index, name } => {
+                        if *index < origins.len() {
+                            if let Some(orig) = origins.remove(*index) {
+                                deleted.push((orig, name.clone()));
+                            }
+                        }
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *from < origins.len() && *to < origins.len() {
+                            let item = origins.remove(*from);
+                            origins.insert(*to, item);
+                        }
+                    }
+                    SheetTabOp::Rename { .. } | SheetTabOp::Visibility { .. } => {}
+                }
+            }
+            deleted
+        } else {
+            let mut origins: Vec<Option<usize>> =
+                (0..self.after_sheets.len()).map(Some).collect();
+            let mut deleted = Vec::new();
+            for op in self.ops.iter().rev() {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        if *index < origins.len() {
+                            if let Some(orig) = origins.remove(*index) {
+                                deleted.push((orig, sheet.name.clone()));
+                            }
+                        }
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *to < origins.len() && *from < origins.len() {
+                            let item = origins.remove(*to);
+                            origins.insert(*from, item);
+                        }
+                    }
+                    SheetTabOp::Rename { .. }
+                    | SheetTabOp::Visibility { .. }
+                    | SheetTabOp::Delete { .. }
+                    | SheetTabOp::Duplicate { .. } => {}
+                }
+            }
+            deleted
+        }
+    }
+
+    /// 构造正向提交时所有 `Insert` 操作中非空单元格的确定性 `Op` 列表（按 `ops` 顺序，坐标为该表插入时的下标，
+    /// 供逐条应用并写入宿主/副本 LWW 状态机）。
+    pub fn insert_cell_ops_for_op(
+        site: u32,
+        first_ts: &mut u64,
+        sheet_index: usize,
+        sheet: &PortableNewSheet,
+    ) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for c in &sheet.cells {
+            if matches!(c.value, ValueWire::Empty) && c.formula.is_none() {
+                continue;
+            }
+            ops.push(Op {
+                site,
+                sheet: sheet_index,
+                row: c.row,
+                col: c.col,
+                ts: *first_ts,
+                value: c.value.clone(),
+                formula: c.formula.as_deref().map(Arc::from),
+            });
+            *first_ts = first_ts.saturating_add(1);
+        }
+        ops
+    }
+
+    pub fn target_sheet(&self) -> usize {
+        match self.ops.last() {
+            Some(SheetTabOp::Insert { index, .. }) => *index,
+            Some(SheetTabOp::Rename { index, .. }) => *index,
+            Some(SheetTabOp::Delete { index, .. }) => index.saturating_sub(1),
+            Some(SheetTabOp::Move { to, .. }) => *to,
+            Some(SheetTabOp::Duplicate { to, .. }) => *to,
+            Some(SheetTabOp::Visibility { index, .. }) => *index,
+            None => 0,
+        }
+    }
+
+    pub fn referenced_sheets(&self) -> Vec<usize> {
+        (0..self.base_sheets.len().max(self.after_sheets.len())).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        if self.ops.is_empty()
+            || self.ops.len() > MAX_SHEET_TAB_OPS
+            || !valid_sheet_name_list(&self.base_sheets)
+            || !valid_sheet_name_list(&self.after_sheets)
+        {
+            return false;
+        }
+        let mut total_cells = 0usize;
+        for op in &self.ops {
+            match op {
+                SheetTabOp::Insert { sheet, .. } => {
+                    if !sheet.wire_valid() {
+                        return false;
+                    }
+                    total_cells = total_cells.saturating_add(sheet.cells.len());
+                    if total_cells > MAX_SHEET_TAB_CELLS {
+                        return false;
+                    }
+                }
+                SheetTabOp::Rename {
+                    old_name, new_name, ..
+                } => {
+                    if !valid_excel_sheet_label(old_name)
+                        || !valid_excel_sheet_label(new_name)
+                        || old_name == new_name
+                    {
+                        return false;
+                    }
+                }
+                SheetTabOp::Delete { name, .. } => {
+                    if !valid_excel_sheet_label(name) {
+                        return false;
+                    }
+                }
+                SheetTabOp::Move { from, to } => {
+                    if from == to {
+                        return false;
+                    }
+                }
+                SheetTabOp::Duplicate {
+                    from_name,
+                    new_name,
+                    ..
+                } => {
+                    if !valid_excel_sheet_label(from_name) || !valid_excel_sheet_label(new_name) {
+                        return false;
+                    }
+                }
+                SheetTabOp::Visibility {
+                    name,
+                    before_hidden,
+                    before_very_hidden,
+                    after_hidden,
+                    after_very_hidden,
+                    ..
+                } => {
+                    if !valid_excel_sheet_label(name)
+                        || (*before_hidden == *after_hidden
+                            && *before_very_hidden == *after_very_hidden)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        simulate_sheet_names(&self.base_sheets, &self.ops).as_deref()
+            == Some(self.after_sheets.as_slice())
+    }
+
+    pub fn can_install(&self, wb: &Workbook) -> bool {
+        if !self.wire_valid() {
+            return false;
+        }
+        let cur: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+        let matches_base = cur.len() == self.base_sheets.len()
+            && cur.iter().zip(&self.base_sheets).all(|(a, b)| *a == b.as_str());
+        let matches_after = cur.len() == self.after_sheets.len()
+            && cur.iter().zip(&self.after_sheets).all(|(a, b)| *a == b.as_str());
+        matches_base || matches_after
+    }
+
+    pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
+        self.matches(wb, true).then(|| self.clone())
+    }
+
+    pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+        if !self.wire_valid() {
+            return false;
+        }
+        if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+            return false;
+        }
+        if forward {
+            if wb.sheets.len() != self.base_sheets.len()
+                || wb
+                    .sheets
+                    .iter()
+                    .zip(&self.base_sheets)
+                    .any(|(s, name)| s.name != *name)
+            {
+                return false;
+            }
+            // 模拟名称与可见性状态，保证每一步均满足至少留一张可见表且前后状态精确吻合。
+            let mut sim: Vec<(String, bool, bool)> = wb
+                .sheets
+                .iter()
+                .map(|s| (s.name.clone(), s.hidden, s.very_hidden))
+                .collect();
+            for op in &self.ops {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        if *index > sim.len()
+                            || sim.len() >= crate::sync::MAX_SHEET_INDEX
+                            || sim.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&sheet.name))
+                        {
+                            return false;
+                        }
+                        sim.insert(*index, (sheet.name.clone(), sheet.hidden, sheet.very_hidden));
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        if sim.get(*index).map(|(n, ..)| n.as_str()) != Some(old_name.as_str())
+                            || sim
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (n, ..))| i != *index && n.eq_ignore_ascii_case(new_name))
+                        {
+                            return false;
+                        }
+                        sim[*index].0 = new_name.clone();
+                    }
+                    SheetTabOp::Delete { index, name } => {
+                        if sim.len() <= 1
+                            || sim.get(*index).map(|(n, ..)| n.as_str()) != Some(name.as_str())
+                        {
+                            return false;
+                        }
+                        sim.remove(*index);
+                        if !sim.iter().any(|(_, h, vh)| !*h && !*vh) {
+                            return false;
+                        }
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *from >= sim.len() || *to >= sim.len() || from == to {
+                            return false;
+                        }
+                        let item = sim.remove(*from);
+                        sim.insert(*to, item);
+                    }
+                    SheetTabOp::Duplicate {
+                        from,
+                        from_name,
+                        to,
+                        new_name,
+                    } => {
+                        if sim.get(*from).map(|(n, ..)| n.as_str()) != Some(from_name.as_str())
+                            || *to > sim.len()
+                            || sim.len() >= crate::sync::MAX_SHEET_INDEX
+                            || sim.iter().any(|(n, ..)| n.eq_ignore_ascii_case(new_name))
+                        {
+                            return false;
+                        }
+                        sim.insert(*to, (new_name.clone(), false, false));
+                    }
+                    SheetTabOp::Visibility {
+                        index,
+                        name,
+                        before_hidden,
+                        before_very_hidden,
+                        after_hidden,
+                        after_very_hidden,
+                    } => {
+                        let Some(entry) = sim.get_mut(*index) else {
+                            return false;
+                        };
+                        if entry.0 != *name
+                            || entry.1 != *before_hidden
+                            || entry.2 != *before_very_hidden
+                        {
+                            return false;
+                        }
+                        entry.1 = *after_hidden;
+                        entry.2 = *after_very_hidden;
+                        if !sim.iter().any(|(_, h, vh)| !*h && !*vh) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            sim.len() == self.after_sheets.len()
+                && sim
+                    .iter()
+                    .zip(&self.after_sheets)
+                    .all(|((n, ..), exp)| n == exp)
+        } else {
+            if !self.is_reversible() {
+                return false;
+            }
+            if wb.sheets.len() != self.after_sheets.len()
+                || wb
+                    .sheets
+                    .iter()
+                    .zip(&self.after_sheets)
+                    .any(|(s, name)| s.name != *name)
+            {
+                return false;
+            }
+            let mut sim: Vec<(Option<usize>, String, bool, bool)> = wb
+                .sheets
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (Some(i), s.name.clone(), s.hidden, s.very_hidden))
+                .collect();
+            for op in self.ops.iter().rev() {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        if sim.len() <= 1 || *index >= sim.len() {
+                            return false;
+                        }
+                        let (live_idx, name, ..) = &sim[*index];
+                        if *name != sheet.name {
+                            return false;
+                        }
+                        if let Some(orig_si) = *live_idx
+                            && !sheet.matches_sheet(wb, &wb.sheets[orig_si])
+                        {
+                            return false;
+                        }
+                        sim.remove(*index);
+                        if !sim.iter().any(|(_, _, h, vh)| !*h && !*vh) {
+                            return false;
+                        }
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        if sim.get(*index).map(|(_, n, ..)| n.as_str()) != Some(new_name.as_str())
+                            || sim
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (_, n, ..))| i != *index && n.eq_ignore_ascii_case(old_name))
+                        {
+                            return false;
+                        }
+                        sim[*index].1 = old_name.clone();
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *to >= sim.len() || *from >= sim.len() || from == to {
+                            return false;
+                        }
+                        let item = sim.remove(*to);
+                        sim.insert(*from, item);
+                    }
+                    SheetTabOp::Visibility {
+                        index,
+                        name,
+                        before_hidden,
+                        before_very_hidden,
+                        after_hidden,
+                        after_very_hidden,
+                    } => {
+                        let Some(entry) = sim.get_mut(*index) else {
+                            return false;
+                        };
+                        if entry.1 != *name
+                            || entry.2 != *after_hidden
+                            || entry.3 != *after_very_hidden
+                        {
+                            return false;
+                        }
+                        entry.2 = *before_hidden;
+                        entry.3 = *before_very_hidden;
+                        if !sim.iter().any(|(_, _, h, vh)| !*h && !*vh) {
+                            return false;
+                        }
+                    }
+                    SheetTabOp::Delete { .. } | SheetTabOp::Duplicate { .. } => return false,
+                }
+            }
+            sim.len() == self.base_sheets.len()
+                && sim
+                    .iter()
+                    .zip(&self.base_sheets)
+                    .all(|((_, n, ..), exp)| n == exp)
+        }
+    }
+
+    pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
+        self.matches(wb, forward)
+    }
+
+    pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
+        self.matches(wb, forward) && self.apply_committed(wb, forward)
+    }
+
+    pub fn apply_committed(&self, wb: &mut Workbook, forward: bool) -> bool {
+        if !self.matches(wb, forward) {
+            return false;
+        }
+        if forward {
+            for op in &self.ops {
+                let ok = match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        let built = sheet.to_sheet(wb);
+                        crate::sheet_ops::insert_sheet(wb, *index, built)
+                    }
+                    SheetTabOp::Rename {
+                        index, new_name, ..
+                    } => crate::sheet_ops::rename_sheet(wb, *index, new_name),
+                    SheetTabOp::Delete { index, .. } => crate::sheet_ops::delete_sheet(wb, *index),
+                    SheetTabOp::Move { from, to } => {
+                        crate::sheet_ops::reorder_sheet(wb, *from, *to)
+                    }
+                    SheetTabOp::Duplicate {
+                        from,
+                        to,
+                        new_name,
+                        ..
+                    } => crate::sheet_ops::duplicate_sheet_in_workbook(wb, *from, *to, new_name),
+                    SheetTabOp::Visibility {
+                        index,
+                        after_hidden,
+                        after_very_hidden,
+                        ..
+                    } => crate::sheet_ops::set_sheet_visibility(
+                        wb,
+                        *index,
+                        visibility_from_flags(*after_hidden, *after_very_hidden),
+                    ),
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        } else {
+            for op in self.ops.iter().rev() {
+                let ok = match op {
+                    SheetTabOp::Insert { index, .. } => crate::sheet_ops::delete_sheet(wb, *index),
+                    SheetTabOp::Rename {
+                        index, old_name, ..
+                    } => crate::sheet_ops::rename_sheet(wb, *index, old_name),
+                    SheetTabOp::Move { from, to } => {
+                        crate::sheet_ops::reorder_sheet(wb, *to, *from)
+                    }
+                    SheetTabOp::Visibility {
+                        index,
+                        before_hidden,
+                        before_very_hidden,
+                        ..
+                    } => crate::sheet_ops::set_sheet_visibility(
+                        wb,
+                        *index,
+                        visibility_from_flags(*before_hidden, *before_very_hidden),
+                    ),
+                    SheetTabOp::Delete { .. } | SheetTabOp::Duplicate { .. } => return false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.ops.len() == 1 {
+            self.ops[0].label()
+        } else {
+            "批量调整工作表"
+        }
+    }
+}
+
+fn simulate_sheet_names(base: &[String], ops: &[SheetTabOp]) -> Option<Vec<String>> {
+    let mut names = base.to_vec();
+    for op in ops {
+        match op {
+            SheetTabOp::Insert { index, sheet } => {
+                if *index > names.len()
+                    || names.len() >= crate::sync::MAX_SHEET_INDEX
+                    || !valid_excel_sheet_label(&sheet.name)
+                    || names.iter().any(|n| n.eq_ignore_ascii_case(&sheet.name))
+                {
+                    return None;
+                }
+                names.insert(*index, sheet.name.clone());
+            }
+            SheetTabOp::Rename {
+                index,
+                old_name,
+                new_name,
+            } => {
+                if names.get(*index).map(String::as_str) != Some(old_name.as_str())
+                    || !valid_excel_sheet_label(new_name)
+                    || old_name == new_name
+                    || names
+                        .iter()
+                        .enumerate()
+                        .any(|(i, n)| i != *index && n.eq_ignore_ascii_case(new_name))
+                {
+                    return None;
+                }
+                names[*index] = new_name.clone();
+            }
+            SheetTabOp::Delete { index, name } => {
+                if names.len() <= 1 || names.get(*index).map(String::as_str) != Some(name.as_str())
+                {
+                    return None;
+                }
+                names.remove(*index);
+            }
+            SheetTabOp::Move { from, to } => {
+                if *from >= names.len() || *to >= names.len() || from == to {
+                    return None;
+                }
+                let item = names.remove(*from);
+                names.insert(*to, item);
+            }
+            SheetTabOp::Duplicate {
+                from,
+                from_name,
+                to,
+                new_name,
+            } => {
+                if names.get(*from).map(String::as_str) != Some(from_name.as_str())
+                    || *to > names.len()
+                    || names.len() >= crate::sync::MAX_SHEET_INDEX
+                    || !valid_excel_sheet_label(new_name)
+                    || names.iter().any(|n| n.eq_ignore_ascii_case(new_name))
+                {
+                    return None;
+                }
+                names.insert(*to, new_name.clone());
+            }
+            SheetTabOp::Visibility { index, name, .. } => {
+                if names.get(*index).map(String::as_str) != Some(name.as_str()) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(names)
+}
+
 /// Explicitly tagged wire payload for `Msg::RoomTx*` collaborative transaction
 /// frames.
 ///
 /// Mirrors [`TxPatch`] with an explicit `"kind"` discriminator on the wire so
-/// `DefinedNames`, `AxisPermute`, and `CellShift` payloads are unambiguously
-/// framed while leaving legacy `Msg::CellShift*` frames untouched.
+/// `DefinedNames`, `AxisPermute`, `CellShift`, `ConditionalPaste`, and `SheetTab`
+/// payloads are unambiguously framed while leaving legacy `Msg::CellShift*` frames untouched.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RoomTxPatch {
@@ -425,6 +1660,7 @@ pub enum RoomTxPatch {
     DefinedNames(DefinedNamesPatch),
     AxisPermute(AxisPermutePatch),
     CellShift(CellShiftPatch),
+    SheetTab(SheetTabPatch),
 }
 
 impl From<DefinedNamesPatch> for RoomTxPatch {
@@ -445,6 +1681,12 @@ impl From<CellShiftPatch> for RoomTxPatch {
     }
 }
 
+impl From<SheetTabPatch> for RoomTxPatch {
+    fn from(patch: SheetTabPatch) -> Self {
+        Self::SheetTab(patch)
+    }
+}
+
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
@@ -452,6 +1694,7 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::DefinedNames(p) => Self::DefinedNames(p),
             TxPatch::AxisPermute(p) => Self::AxisPermute(p),
             TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
+            TxPatch::SheetTab(p) => Self::SheetTab(p),
         }
     }
 }
@@ -463,6 +1706,7 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::DefinedNames(p) => Self::DefinedNames(p),
             RoomTxPatch::AxisPermute(p) => Self::AxisPermute(p),
             RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
+            RoomTxPatch::SheetTab(p) => Self::SheetTab(p),
         }
     }
 }
@@ -493,6 +1737,13 @@ impl RoomTxPatch {
         }
     }
 
+    pub fn as_sheet_tab(&self) -> Option<&SheetTabPatch> {
+        match self {
+            Self::SheetTab(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn to_tx_patch(&self) -> TxPatch {
         TxPatch::from(self.clone())
     }
@@ -510,11 +1761,27 @@ impl RoomTxPatch {
         matches!(self, Self::ConditionalPaste(p) if p.uses_validations())
     }
 
+    pub fn needs_sheet_tab_sync(&self) -> bool {
+        matches!(self, Self::SheetTab(_))
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
+        self.cell_op_count_for_phase(true)
+    }
+
+    /// Number of per-cell LWW op timestamps consumed by this patch for a given commit direction.
+    pub fn cell_op_count_for_phase(&self, forward: bool) -> usize {
         match self {
             Self::CellShift(p) => p.cells.len(),
             Self::ConditionalPaste(p) => p.cells.len(),
+            Self::SheetTab(p) => {
+                if forward {
+                    p.cell_op_count()
+                } else {
+                    0
+                }
+            }
             Self::DefinedNames(_) | Self::AxisPermute(_) => 0,
         }
     }
@@ -525,6 +1792,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.target_sheet(),
             Self::ConditionalPaste(p) => p.target_sheet(),
             Self::CellShift(p) => p.target_sheet(),
+            Self::SheetTab(p) => p.target_sheet(),
         }
     }
 
@@ -534,6 +1802,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.referenced_sheets(),
             Self::ConditionalPaste(p) => p.referenced_sheets(),
             Self::CellShift(p) => p.referenced_sheets(),
+            Self::SheetTab(p) => p.referenced_sheets(),
         }
     }
 
@@ -543,6 +1812,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.wire_valid(),
             Self::ConditionalPaste(p) => p.wire_valid(),
             Self::CellShift(p) => p.wire_valid(),
+            Self::SheetTab(p) => p.wire_valid(),
         }
     }
 
@@ -552,6 +1822,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.can_install(wb),
             Self::ConditionalPaste(p) => p.can_install(wb),
             Self::CellShift(p) => p.can_install(wb),
+            Self::SheetTab(p) => p.can_install(wb),
         }
     }
 
@@ -561,6 +1832,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
             Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
             Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
+            Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
         }
     }
 
@@ -570,6 +1842,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.matches(wb, forward),
             Self::ConditionalPaste(p) => p.matches(wb, forward),
             Self::CellShift(p) => p.matches(wb, forward),
+            Self::SheetTab(p) => p.matches(wb, forward),
         }
     }
 
@@ -579,6 +1852,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.matches_replica(wb, forward),
             Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
             Self::CellShift(p) => p.matches_replica(wb, forward),
+            Self::SheetTab(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -588,6 +1862,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.apply(wb, forward),
             Self::ConditionalPaste(p) => p.apply(wb, forward),
             Self::CellShift(p) => p.apply(wb, forward),
+            Self::SheetTab(p) => p.apply(wb, forward),
         }
     }
 
@@ -597,6 +1872,7 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.apply_committed(wb, forward),
             Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
             Self::CellShift(p) => p.apply_committed(wb, forward),
+            Self::SheetTab(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -605,6 +1881,7 @@ impl RoomTxPatch {
             Self::DefinedNames(p) => p.label(),
             Self::AxisPermute(p) => p.label(),
             Self::ConditionalPaste(p) => p.label(),
+            Self::SheetTab(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -621,6 +1898,269 @@ impl RoomTxPatch {
             Self::AxisPermute(p) => p.is_empty(),
             Self::ConditionalPaste(p) => p.is_empty(),
             Self::CellShift(p) => p.is_empty(),
+            Self::SheetTab(p) => p.is_empty(),
         }
+    }
+}
+
+#[cfg(test)]
+mod sheet_tab_tests {
+    use super::*;
+    use crate::model::{Cell, Sheet, SheetVisibility, Value, Workbook};
+    use crate::sync::{BaselineBook, LockTable, Peer, remap_sheet_index_reorder};
+
+    fn make_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Alpha".into();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        let mut s2 = Sheet::new("Beta");
+        s2.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=Alpha!A1*2")),
+            },
+        );
+        wb.sheets.push(s2);
+        let mut s3 = Sheet::new("Gamma");
+        s3.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=SUM(Alpha:Gamma!A1)")),
+            },
+        );
+        wb.sheets.push(s3);
+        wb
+    }
+
+    #[test]
+    fn sheet_tab_patch_covers_insert_rename_move_visibility_duplicate_delete_and_cas() {
+        let mut wb = make_wb();
+
+        // 1. Insert (with content) -> undo -> redo
+        let mut new_sh = Sheet::new("Delta");
+        new_sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("hello".into()),
+                formula: None,
+            },
+        );
+        new_sh.set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=Alpha!A1+5")),
+            },
+        );
+        let ins_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Insert {
+                index: 1,
+                sheet: Box::new(PortableNewSheet::capture(&wb, &new_sh)),
+            }],
+        )
+        .expect("insert patch");
+        assert!(ins_patch.wire_valid());
+        assert!(ins_patch.is_reversible());
+        assert!(!ins_patch.is_append_only_at_end());
+        assert_eq!(ins_patch.cell_op_count(), 2);
+        assert!(ins_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets.len(), 4);
+        assert_eq!(wb.sheets[1].name, "Delta");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).map(|c| c.value.clone()),
+            Some(Value::Text("hello".into()))
+        );
+        // Modifying the inserted sheet blocks undo CAS!
+        wb.sheets[1].set(
+            2,
+            0,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        assert!(!ins_patch.matches(&wb, false));
+        wb.sheets[1].remove(2, 0);
+        assert!(ins_patch.matches(&wb, false));
+        assert!(ins_patch.apply_committed(&mut wb, false));
+        assert_eq!(wb.sheets.len(), 3);
+        assert!(ins_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets.len(), 4);
+        assert!(ins_patch.apply_committed(&mut wb, false));
+
+        // 2. Rename with cross-sheet formula rewrite + undo
+        let ren_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Rename {
+                index: 0,
+                old_name: "Alpha".into(),
+                new_name: "Alpha New".into(),
+            }],
+        )
+        .expect("rename patch");
+        assert!(ren_patch.wire_valid());
+        assert!(ren_patch.is_reversible());
+        assert!(ren_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets[0].name, "Alpha New");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).and_then(|c| c.formula.as_deref().map(str::to_string)).as_deref(),
+            Some("='Alpha New'!A1*2")
+        );
+        assert!(ren_patch.apply_committed(&mut wb, false));
+        assert_eq!(wb.sheets[0].name, "Alpha");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).and_then(|c| c.formula.as_deref().map(str::to_string)).as_deref(),
+            Some("='Alpha'!A1*2")
+        );
+
+        // 3. Move + undo
+        let mv_patch = SheetTabPatch::prepare_ops(&wb, vec![SheetTabOp::Move { from: 0, to: 2 }])
+            .expect("move patch");
+        assert!(mv_patch.wire_valid());
+        assert!(mv_patch.is_reversible());
+        assert!(mv_patch.apply_committed(&mut wb, true));
+        assert_eq!(
+            wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Beta", "Gamma", "Alpha"]
+        );
+        assert!(mv_patch.apply_committed(&mut wb, false));
+        assert_eq!(
+            wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+
+        // 4. Visibility + undo + guard against hiding last visible
+        let vis_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Visibility {
+                index: 1,
+                name: "Beta".into(),
+                before_hidden: false,
+                before_very_hidden: false,
+                after_hidden: true,
+                after_very_hidden: false,
+            }],
+        )
+        .expect("visibility patch");
+        assert!(vis_patch.is_reversible());
+        assert!(!vis_patch.changes_sheet_topology());
+        assert!(vis_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets[1].visibility(), SheetVisibility::Hidden);
+        assert!(vis_patch.apply_committed(&mut wb, false));
+        assert_eq!(wb.sheets[1].visibility(), SheetVisibility::Visible);
+
+        // 5. Duplicate (irreversible in collab)
+        let dup_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Duplicate {
+                from: 0,
+                from_name: "Alpha".into(),
+                to: 1,
+                new_name: "Alpha (2)".into(),
+            }],
+        )
+        .expect("duplicate patch");
+        assert!(!dup_patch.is_reversible());
+        assert!(dup_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets.len(), 4);
+        assert_eq!(wb.sheets[1].name, "Alpha (2)");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).map(|c| c.value.clone()),
+            Some(Value::Number(10.0))
+        );
+
+        // 6. Delete (irreversible in collab, reports pre-tx index for lock check)
+        let del_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Delete {
+                index: 1,
+                name: "Alpha (2)".into(),
+            }],
+        )
+        .expect("delete patch");
+        assert!(!del_patch.is_reversible());
+        assert_eq!(
+            del_patch.deleted_sheets_pre_tx(true),
+            vec![(1, "Alpha (2)".to_string())]
+        );
+        assert!(del_patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets.len(), 3);
+
+        // 7. Workbook lock_structure blocks matching
+        wb.protection = Some(crate::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(!ren_patch.matches(&wb, true));
+    }
+
+    #[test]
+    fn sync_sheet_tab_mirrors_reorder_rename_delete_duplicate_and_sheet_locks() {
+        assert_eq!(remap_sheet_index_reorder(0, 0, 2), 2);
+        assert_eq!(remap_sheet_index_reorder(1, 0, 2), 0);
+        assert_eq!(remap_sheet_index_reorder(2, 0, 2), 1);
+        assert_eq!(remap_sheet_index_reorder(2, 2, 0), 0);
+        assert_eq!(remap_sheet_index_reorder(0, 2, 0), 1);
+        assert_eq!(remap_sheet_index_reorder(1, 2, 0), 2);
+
+        let mut locks = LockTable::default();
+        assert!(matches!(
+            locks.request(1, 3, 4, 2, "Guest", 100),
+            crate::sync::LockOutcome::Granted { .. }
+        ));
+        assert!(locks.conflicts_sheet(1, 1, 150).is_some());
+        assert!(locks.conflicts_sheet(1, 2, 150).is_none());
+        locks.reorder_sheet(1, 0);
+        assert!(locks.conflicts_sheet(0, 1, 150).is_some());
+        assert!(locks.conflicts_sheet(1, 1, 150).is_none());
+
+        let wb = make_wb();
+        let mut peer = Peer::new(1);
+        peer.cells.set_baseline(BaselineBook::from_workbook(1, &wb));
+        peer.local_set(
+            1,
+            0,
+            0,
+            &Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=Alpha!A1*2")),
+            },
+        );
+        peer.rename_sheet_formulas(0, "Alpha", "One");
+        assert_eq!(
+            peer.cells.get(&(1, 0, 0)).and_then(|o| o.formula.as_deref().map(str::to_string)).as_deref(),
+            Some("='One'!A1*2")
+        );
+        peer.reorder_sheet(1, 0);
+        assert!(peer.cells.get(&(0, 0, 0)).is_some());
+        peer.duplicate_sheet(0, 2, "Beta (2)");
+        assert!(peer.cells.get(&(2, 0, 0)).is_some());
+
+        let mut base = BaselineBook::from_workbook(1, &wb);
+        base.rename_sheet(0, "Alpha", "One");
+        assert_eq!(
+            base.sheets[1].get(0, 0).and_then(|c| c.formula.as_deref().map(str::to_string)).as_deref(),
+            Some("='One'!A1*2")
+        );
+        base.delete_sheet_with_formulas(0, "One", &["One".into(), "Beta".into(), "Gamma".into()]);
+        assert_eq!(base.sheets.len(), 2);
+        assert_eq!(
+            base.sheets[0].get(0, 0).and_then(|c| c.formula.as_deref().map(str::to_string)).as_deref(),
+            Some("=#REF!*2")
+        );
     }
 }

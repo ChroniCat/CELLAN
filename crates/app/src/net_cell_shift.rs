@@ -90,6 +90,7 @@ pub(super) struct ShiftJournal {
     used_table_image_sync: bool,
     used_validation_sync: bool,
     used_full_overlay_tx: bool,
+    used_sheet_tab_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
 }
@@ -241,6 +242,7 @@ impl CellShiftHost {
         reorder_tx: bool,
         table_image_sync: bool,
         validation_sync: bool,
+        sheet_tab_tx: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -248,6 +250,11 @@ impl CellShiftHost {
         }
         if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
+        }
+        if sheet_tab_tx && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
+            return Err(
+                "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
+            );
         }
         if table_image_sync && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
@@ -328,6 +335,25 @@ impl CellShiftHost {
                 Ok(())
             }
             RoomTxPatch::CellShift(cs) => self.check_cells(site, phase, cs),
+            RoomTxPatch::SheetTab(st) => {
+                let forward = phase != CellShiftPhase::Undo;
+                let deleted = st.deleted_sheets_pre_tx(forward);
+                if !deleted.is_empty() {
+                    let locks = lock_unpoison(&self.locks);
+                    let now = self.t0.elapsed().as_millis() as u64;
+                    for (pre_idx, name) in deleted {
+                        if let Some(((r, c), holder)) = locks.conflicts_sheet(pre_idx, site, now) {
+                            return Err(format!(
+                                "{} 正在编辑工作表「{}」的 {}，请等其结束编辑后再删除",
+                                holder.name,
+                                name,
+                                sheetcore::cell_name(r, c)
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -626,7 +652,8 @@ impl CellShiftHost {
         if matches!(*patch, RoomTxPatch::CellShift(_)) {
             return Err("局部单元格插删请使用标准位移通道".into());
         }
-        let requires_full_overlay = matches!(*patch, RoomTxPatch::AxisPermute(_));
+        let requires_full_overlay =
+            matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::SheetTab(_));
         let digest = fingerprint_room_tx(&patch)?;
         let (tx, rx) = channel();
         let observed = {
@@ -652,6 +679,7 @@ impl CellShiftHost {
                 patch.needs_record_move_sync(),
                 patch.needs_table_image_sync(),
                 patch.needs_validation_sync(),
+                patch.needs_sheet_tab_sync(),
             )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
@@ -683,7 +711,10 @@ impl CellShiftHost {
         {
             return Err("宿主历史与操作不匹配".into());
         }
-        let canonical_requires_full_overlay = matches!(*canonical, RoomTxPatch::AxisPermute(_));
+        let canonical_requires_full_overlay = matches!(
+            *canonical,
+            RoomTxPatch::AxisPermute(_) | RoomTxPatch::SheetTab(_)
+        );
         let _order = lock_unpoison(&self.order);
         self.check_room_tx(
             site,
@@ -694,6 +725,7 @@ impl CellShiftHost {
             canonical.needs_record_move_sync(),
             canonical.needs_table_image_sync(),
             canonical.needs_validation_sync(),
+            canonical.needs_sheet_tab_sync(),
         )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -794,9 +826,20 @@ impl CellShiftHost {
             RoomTxPatch::CellShift(_) => {
                 return Err("局部单元格插删请使用标准位移通道".into());
             }
+            RoomTxPatch::SheetTab(st) => {
+                let op_count = if forward { st.cell_op_count() } else { 0 };
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                }
+                let seq = self.record_sheet_tab_patch_state(&mut wm, site, first_ts, st, forward);
+                (seq, st.changes_sheet_topology())
+            }
         };
         let accepted_ts = canonical
-            .cell_op_count()
+            .cell_op_count_for_phase(forward)
             .checked_sub(1)
             .map(|last| first_ts + last as u64);
         if let Some(ts) = accepted_ts {
@@ -814,6 +857,7 @@ impl CellShiftHost {
         journal.used_validation_sync |= canonical.needs_validation_sync();
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
+        journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -855,6 +899,345 @@ impl CellShiftHost {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
         Ok(())
+    }
+
+    fn record_sheet_tab_patch_state(
+        &self,
+        wm: &mut HostWatermark,
+        site: u32,
+        first_ts: u64,
+        patch: &sheetcore::tx::SheetTabPatch,
+        forward: bool,
+    ) -> u64 {
+        use sheetcore::sync::{SheetMetaKind, SheetTabSync};
+        use sheetcore::tx::SheetTabOp;
+
+        let mut next_ts = first_ts;
+        let push_meta = |sheet_idx: usize, kind: SheetMetaKind, wm: &mut HostWatermark| {
+            let mut log = lock_unpoison(&self.meta_log);
+            if log.len() >= 10_000 {
+                log.remove(0);
+            }
+            log.push((sheet_idx, kind.clone()));
+            wm.record_sheet_meta(sheet_idx, kind);
+        };
+
+        if forward {
+            for op in &patch.ops {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        let idx = *index;
+                        remap_host_sheets_insert(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            idx,
+                            &sheet.name,
+                        );
+                        wm.remap_sheets_insert(idx, 1);
+
+                        let ops = sheetcore::tx::SheetTabPatch::insert_cell_ops_for_op(
+                            site,
+                            &mut next_ts,
+                            idx,
+                            sheet,
+                        );
+                        if !ops.is_empty() {
+                            wm.record_ops(ops.iter());
+                            let last_ts = next_ts.saturating_sub(1);
+                            update_host_shared_ops(
+                                &self.state,
+                                &self.delta,
+                                &self.formula_keys,
+                                &self.clock,
+                                ops.into_iter().map(Arc::new),
+                            );
+                            self.clock.fetch_max(last_ts, Ordering::AcqRel);
+                        }
+
+                        let mut style_items = Vec::new();
+                        for c in &sheet.cells {
+                            if let Some(pidx) = c.style_idx
+                                && let Some((st, _)) = sheet.style_palette.get(pidx as usize)
+                            {
+                                style_items.push((c.row, c.col, st.clone()));
+                            }
+                        }
+                        if !style_items.is_empty() {
+                            update_host_styles(&self.styles, &self.delta_styles, idx, &style_items);
+                            wm.record_styles(idx, &style_items);
+                        }
+
+                        if !sheet.merges.is_empty() {
+                            let mut merges = lock_unpoison(&self.merges);
+                            for &rect in &sheet.merges {
+                                merges.push((idx, rect.0, rect.1, rect.2, rect.3, true));
+                                wm.record_merge(idx, rect, true);
+                            }
+                        }
+                        if !sheet.col_widths.is_empty() {
+                            push_meta(idx, SheetMetaKind::ColWidths(sheet.col_widths.clone()), wm);
+                        }
+                        if !sheet.row_heights.is_empty() {
+                            push_meta(
+                                idx,
+                                SheetMetaKind::RowHeights(sheet.row_heights.clone()),
+                                wm,
+                            );
+                        }
+                        if let Some(frz) = sheet.freeze {
+                            push_meta(idx, SheetMetaKind::Freeze(Some(frz)), wm);
+                        }
+                        if sheet.hidden || sheet.very_hidden {
+                            push_meta(
+                                idx,
+                                SheetMetaKind::SheetTab(SheetTabSync::Visibility {
+                                    name: sheet.name.clone(),
+                                    hidden: sheet.hidden,
+                                    very_hidden: sheet.very_hidden,
+                                }),
+                                wm,
+                            );
+                        }
+                        let mut comments = lock_unpoison(&self.threads);
+                        for c in &sheet.cells {
+                            if let Some(tc) = &c.thread {
+                                comments.insert(
+                                    (idx, c.row, c.col),
+                                    HostComment::Thread(tc.clone()),
+                                );
+                            } else if let Some(note) = &c.note {
+                                comments.insert(
+                                    (idx, c.row, c.col),
+                                    HostComment::Note(note.clone()),
+                                );
+                            }
+                            if let Some(link) = &c.hyperlink {
+                                let target = if link.external {
+                                    link.target.clone()
+                                } else {
+                                    format!("#{}", link.location)
+                                };
+                                push_meta(
+                                    idx,
+                                    SheetMetaKind::Hyperlink {
+                                        row: c.row,
+                                        col: c.col,
+                                        target: Some(target),
+                                        tooltip: link.tooltip.clone(),
+                                    },
+                                    wm,
+                                );
+                            }
+                        }
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        remap_host_sheets_rename(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.sheet_names,
+                            *index,
+                            old_name,
+                            new_name,
+                        );
+                    }
+                    SheetTabOp::Delete { index, .. } => {
+                        remap_host_sheets_delete_with_formulas(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            *index,
+                        );
+                        wm.remap_sheets_remove(*index, 1);
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        remap_host_sheets_reorder(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            *from,
+                            *to,
+                        );
+                        wm.remap_sheets_reorder(*from, *to);
+                    }
+                    SheetTabOp::Duplicate {
+                        from,
+                        to,
+                        new_name,
+                        ..
+                    } => {
+                        remap_host_sheets_duplicate(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            *from,
+                            *to,
+                            new_name,
+                        );
+                        wm.remap_sheets_duplicate(*from, *to);
+                    }
+                    SheetTabOp::Visibility {
+                        index,
+                        name,
+                        after_hidden,
+                        after_very_hidden,
+                        ..
+                    } => {
+                        push_meta(
+                            *index,
+                            SheetMetaKind::SheetTab(SheetTabSync::Visibility {
+                                name: name.clone(),
+                                hidden: *after_hidden,
+                                very_hidden: *after_very_hidden,
+                            }),
+                            wm,
+                        );
+                    }
+                }
+            }
+        } else {
+            for op in patch.ops.iter().rev() {
+                match op {
+                    SheetTabOp::Insert { index, .. } => {
+                        remap_host_sheets_delete_with_formulas(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            *index,
+                        );
+                        wm.remap_sheets_remove(*index, 1);
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        remap_host_sheets_rename(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.sheet_names,
+                            *index,
+                            new_name,
+                            old_name,
+                        );
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        remap_host_sheets_reorder(
+                            &self.baseline,
+                            &self.formula_keys,
+                            &self.state,
+                            &self.delta,
+                            &self.base_hash,
+                            &self.styles,
+                            &self.delta_styles,
+                            &self.locks,
+                            &self.cursors,
+                            &self.threads,
+                            &self.merges,
+                            &self.meta_log,
+                            &self.structs,
+                            &self.sheet_names,
+                            *to,
+                            *from,
+                        );
+                        wm.remap_sheets_reorder(*to, *from);
+                    }
+                    SheetTabOp::Visibility {
+                        index,
+                        name,
+                        before_hidden,
+                        before_very_hidden,
+                        ..
+                    } => {
+                        push_meta(
+                            *index,
+                            SheetMetaKind::SheetTab(SheetTabSync::Visibility {
+                                name: name.clone(),
+                                hidden: *before_hidden,
+                                very_hidden: *before_very_hidden,
+                            }),
+                            wm,
+                        );
+                    }
+                    SheetTabOp::Delete { .. } | SheetTabOp::Duplicate { .. } => {}
+                }
+            }
+        }
+
+        let seq = wm.bump();
+        if patch.changes_sheet_topology() {
+            wm.log_floor_seq = seq;
+            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
+            wm.op_log.clear();
+            wm.style_log.clear();
+            Arc::make_mut(&mut wm.checkpoints).clear();
+        }
+        seq
     }
 
     fn check_pivot_sync_locks(
@@ -1413,6 +1796,9 @@ impl CellShiftHost {
                 if j.used_conditional_paste && !caps.supports_conditional_paste_bundle() {
                     return Err("该房间已使用协作条件格式粘贴，请升级客户端后加入".into());
                 }
+                if j.used_sheet_tab_tx && !caps.supports_sheet_tab_tx() {
+                    return Err("该房间已增删、改名或调整工作表，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;
                     match &receipt.payload {
@@ -1692,6 +2078,12 @@ impl Net {
         }
         if patch.needs_validation_sync() && !self.supports_validation_sync() {
             return Err("协作宿主版本较旧，请升级后再同步数据验证".into());
+        }
+        if matches!(*patch, RoomTxPatch::SheetTab(_)) && !self.supports_sheet_tab_tx() {
+            return Err(
+                "协作宿主或房间成员版本较旧，请所有成员升级后再增删、改名、移动、复制或隐藏工作表"
+                    .into(),
+            );
         }
         fingerprint_room_tx(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {

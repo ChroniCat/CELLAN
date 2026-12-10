@@ -380,6 +380,114 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
     true
 }
 
+/// 为复制/导入的工作表准备独立部件身份、唯一表名与可落盘的新图表副本。
+pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name: &str) {
+    sheet.renew_identity();
+    sheet.edited = true;
+    if !sheet.notes.is_empty() {
+        sheet.notes_dirty = true;
+    }
+    if !sheet.threads.is_empty() {
+        sheet.threads_dirty = true;
+    }
+    // 表格对象：保留并保证表名在目标工作簿内全局唯一
+    if !sheet.tables.is_empty() {
+        let mut taken: std::collections::HashSet<String> = wb
+            .sheets
+            .iter()
+            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
+            .collect();
+        for t in &mut sheet.tables {
+            let mut cand = t.name.clone();
+            if cand.is_empty() {
+                cand = "Table1".into();
+            }
+            let base = cand.clone();
+            let mut k = 2usize;
+            while taken.contains(&cand.to_ascii_lowercase()) {
+                cand = format!("{base}_{k}");
+                k += 1;
+            }
+            taken.insert(cand.to_ascii_lowercase());
+            t.name = cand.clone();
+            t.display = cand;
+        }
+        sheet.tables_dirty = true;
+        // A cloned table with no filter was explicitly closed in its source.
+        sheet.filter_dirty = true;
+    }
+    // 图表对象：清空源部件路径，保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
+    if !sheet.charts.is_empty() {
+        let new_name = sheet.name.clone();
+        for ch in sheet.charts.iter_mut() {
+            ch.uid = crate::charts::ChartUid::next();
+            ch.part.clear();
+            ch.drawing.clear();
+            ch.ref_fixes.clear();
+            if !orig_name.eq_ignore_ascii_case(&new_name) {
+                for s in &mut ch.series {
+                    if !s.name_ref.is_empty() {
+                        s.name_ref =
+                            crate::refs::rewrite_sheet(&s.name_ref, orig_name, Some(&new_name));
+                    }
+                    if !s.cat_ref.is_empty() {
+                        s.cat_ref =
+                            crate::refs::rewrite_sheet(&s.cat_ref, orig_name, Some(&new_name));
+                    }
+                    if !s.val_ref.is_empty() {
+                        s.val_ref =
+                            crate::refs::rewrite_sheet(&s.val_ref, orig_name, Some(&new_name));
+                    }
+                }
+            }
+        }
+        sheet.charts_dirty = true;
+    }
+}
+
+/// 确定性克隆同工作簿中的工作表 `from` 并以 `name` 插入到 `to`（单机与协作共用的单一真源）。
+pub fn duplicate_sheet_in_workbook(wb: &mut Workbook, from: usize, to: usize, name: &str) -> bool {
+    let trimmed = name.trim();
+    if from >= wb.sheets.len() || to > wb.sheets.len() || !valid_name(wb, None, trimmed) {
+        return false;
+    }
+    let mut copy = wb.sheets[from].clone();
+    let orig_name = copy.name.clone();
+    copy.name = trimmed.to_owned();
+    copy.hidden = false;
+    copy.very_hidden = false;
+    copy.source_part = None;
+    prepare_cloned_sheet_objects(wb, &mut copy, &orig_name);
+    insert_sheet(wb, to, copy)
+}
+
+/// 切换工作表可见性，保证工作簿至少保留一张可见工作表；无变化时返回 `false`。
+pub fn set_sheet_visibility(
+    wb: &mut Workbook,
+    idx: usize,
+    visibility: crate::model::SheetVisibility,
+) -> bool {
+    let Some(sheet) = wb.sheets.get(idx) else {
+        return false;
+    };
+    if sheet.visibility() == visibility {
+        return false;
+    }
+    if visibility != crate::model::SheetVisibility::Visible
+        && !wb
+            .sheets
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != idx && !s.is_hidden())
+    {
+        return false;
+    }
+    wb.sheets[idx].set_visibility(visibility);
+    wb.bump_coord_epoch();
+    wb.dirty = true;
+    true
+}
+
 #[derive(Hash, Eq, PartialEq)]
 enum ReferenceField {
     Formula(usize, crate::CellRef),

@@ -262,7 +262,8 @@ impl StagedWorkbookPatch {
         let planned_tabs = if !self.sheet_ops.is_empty() {
             if let Some(reason) = crate::structural_ops::sheet_structure_unavailable_reason(
                 &app.wb,
-                app.net.is_some(),
+                app.doc.collab.room_lost,
+                app.net.as_ref().is_none_or(|n| n.supports_sheet_tab_tx()),
                 app.tasks.open_rx.is_some(),
             ) {
                 return Err(reason.into());
@@ -499,6 +500,74 @@ impl StagedWorkbookPatch {
                 exported_files: self.exported_files,
                 output_root: self.output_root,
                 mutated_workbook: false,
+            });
+        }
+
+        if app.net.is_some() && !self.sheet_ops.is_empty() {
+            let has_other_writes = !batches.is_empty()
+                || self.col_widths.values().any(|cols| !cols.is_empty())
+                || self.row_heights.values().any(|rows| !rows.is_empty())
+                || self.pictures.values().any(|pics| !pics.is_empty());
+            if has_other_writes {
+                return Err(
+                    "协作模式下请将新建或重命名工作表与写入单元格、样式或图片分开执行。本次未写入。"
+                        .into(),
+                );
+            }
+            let mut next_idx = app.wb.sheets.len();
+            let mut sim_names: Vec<String> = app.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let mut ops = Vec::with_capacity(self.sheet_ops.len());
+            let mut created_sheets = Vec::new();
+            let mut renamed_sheets = Vec::new();
+            for op in self.sheet_ops {
+                match op {
+                    StagedSheetOp::Create { name } => {
+                        ops.push(sheetcore::tx::SheetTabOp::Insert {
+                            index: next_idx,
+                            sheet: Box::new(sheetcore::tx::PortableNewSheet::blank(name.clone())),
+                        });
+                        sim_names.push(name.clone());
+                        created_sheets.push(name);
+                        next_idx += 1;
+                    }
+                    StagedSheetOp::Rename {
+                        sheet_idx,
+                        old_name,
+                        new_name,
+                    } => {
+                        let cur_old = sim_names
+                            .get(sheet_idx)
+                            .cloned()
+                            .unwrap_or_else(|| old_name.clone());
+                        if cur_old != new_name {
+                            ops.push(sheetcore::tx::SheetTabOp::Rename {
+                                index: sheet_idx,
+                                old_name: cur_old,
+                                new_name: new_name.clone(),
+                            });
+                            if let Some(slot) = sim_names.get_mut(sheet_idx) {
+                                *slot = new_name.clone();
+                            }
+                            renamed_sheets.push((old_name, new_name));
+                        }
+                    }
+                }
+            }
+            if !ops.is_empty() {
+                app.submit_room_sheet_tab_ops(ops, Some("AI 工作表操作"))?;
+            }
+            let mutated_workbook = !created_sheets.is_empty() || !renamed_sheets.is_empty();
+            return Ok(CommitReceipt {
+                undo_ids: Vec::new(),
+                pending_room_tx: None,
+                pending_room_sheet: None,
+                stats: self.stats,
+                active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                created_sheets,
+                renamed_sheets,
+                exported_files: self.exported_files,
+                output_root: self.output_root,
+                mutated_workbook,
             });
         }
 

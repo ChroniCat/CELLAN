@@ -80,6 +80,7 @@ pub(crate) trait CellSheetHost {
     fn move_sheet_to(&mut self, from: usize, target: usize) -> bool;
     fn copy_sheet_to(&mut self, from: usize, target: usize) -> bool;
     fn transfer_sheet_to_workbook(&mut self, from: usize, target_doc: usize, copy: bool) -> bool;
+    fn unhide_sheet(&mut self, idx: usize) -> bool;
     fn activate_sheet_tab(&mut self, idx: usize) -> bool;
     fn set_zoom(&mut self, zoom: f32);
     fn set_cols_hidden_undoable(&mut self, lo: u32, hi: u32, hide: bool);
@@ -2426,41 +2427,8 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
         }
     });
     if let Some(i) = show_idx {
-        let is_guest = ctx.net.is_some_and(|n| !n.hosting);
-        if let Some(reason) = crate::structural_ops::sheet_visibility_unavailable_reason(
-            ctx.wb,
-            is_guest,
-            ctx.collab.room_lost,
-            false,
-        ) {
-            *ctx.status = reason.into();
-            ctx.cell_sheet.unhide_open = false;
-            return;
-        }
-        let name = ctx.wb.sheet(i).name.clone();
-        let sh = ctx.wb.sheet_mut(i);
-        sh.set_visibility(sheetcore::model::SheetVisibility::Visible);
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        let broadcast = ctx.net.is_some();
-        *ctx.status = if en {
-            format!("Unhid sheet \"{name}\"")
-        } else {
-            format!("已取消隐藏「{name}」")
-        };
         ctx.cell_sheet.unhide_open = false;
-        if broadcast {
-            host.send_ordered_sheet_meta(
-                i,
-                sheetcore::sync::SheetMetaKind::SheetTab(
-                    sheetcore::sync::SheetTabSync::Visibility {
-                        name,
-                        hidden: false,
-                        very_hidden: false,
-                    },
-                ),
-            );
-        }
+        let _ = host.unhide_sheet(i);
         return;
     }
     ctx.cell_sheet.unhide_open = open;

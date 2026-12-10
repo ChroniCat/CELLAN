@@ -21,7 +21,10 @@ use crate::transform::CoordTransform;
 use crate::undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot};
 
 pub use crate::cell_shift_patch::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay as TxOverlay};
-pub use crate::room_tx::{AxisPermutePatch, DefinedNamesPatch, RoomTxPatch};
+pub use crate::room_tx::{
+    AxisPermutePatch, DefinedNamesPatch, PortableNewSheet, PortableSheetCell, RoomTxPatch,
+    SheetTabOp, SheetTabPatch,
+};
 
 /// Sheet-tab structural mutation intent.
 #[derive(Clone, Debug)]
@@ -31,6 +34,16 @@ pub enum SheetTabIntent {
     Delete { index: usize },
     Move { from: usize, to: usize },
     Rename { index: usize, name: String },
+    Duplicate { from: usize, to: usize, name: String },
+    Visibility {
+        index: usize,
+        visibility: crate::model::SheetVisibility,
+    },
+    /// Apply a host-committed collaborative [`SheetTabPatch`] atomically inside `WorkbookTx`.
+    ApplyRoomPatch {
+        patch: Arc<SheetTabPatch>,
+        forward: bool,
+    },
 }
 
 /// Workbook defined-name mutation intent.
@@ -309,6 +322,13 @@ impl TxIntent {
                 SheetTabIntent::Delete { .. } => "删除工作表".into(),
                 SheetTabIntent::Move { .. } => "移动工作表".into(),
                 SheetTabIntent::Rename { .. } => "重命名工作表".into(),
+                SheetTabIntent::Duplicate { .. } => "复制工作表".into(),
+                SheetTabIntent::Visibility { visibility, .. } => match visibility {
+                    crate::model::SheetVisibility::Visible => "取消隐藏工作表".into(),
+                    crate::model::SheetVisibility::Hidden
+                    | crate::model::SheetVisibility::VeryHidden => "隐藏工作表".into(),
+                },
+                SheetTabIntent::ApplyRoomPatch { patch, .. } => patch.label().into(),
             },
             Self::DefinedNames(names) => match names {
                 DefinedNameIntent::Define { name, .. } => format!("定义名称 {}", name.trim()),
@@ -691,13 +711,17 @@ pub enum SheetTabChange {
         after: String,
         references: RenameReferences,
     },
+    Visibility {
+        before: crate::model::SheetVisibility,
+        after: crate::model::SheetVisibility,
+    },
 }
 
 /// Wire-compatible generalized collaborative transaction patch.
 ///
 /// Uses `#[serde(untagged)]` so `TxPatch::CellShift(p)` serializes and
 /// deserializes byte-for-byte identically to `CellShiftPatch` on the wire,
-/// while `DefinedNames` and `AxisPermute` carry mutually disjoint JSON fields.
+/// while `DefinedNames`, `AxisPermute`, and `SheetTab` carry mutually disjoint JSON fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TxPatch {
@@ -705,6 +729,7 @@ pub enum TxPatch {
     CellShift(CellShiftPatch),
     AxisPermute(AxisPermutePatch),
     DefinedNames(DefinedNamesPatch),
+    SheetTab(SheetTabPatch),
 }
 
 impl From<CellShiftPatch> for TxPatch {
@@ -722,6 +747,12 @@ impl From<DefinedNamesPatch> for TxPatch {
 impl From<AxisPermutePatch> for TxPatch {
     fn from(patch: AxisPermutePatch) -> Self {
         Self::AxisPermute(patch)
+    }
+}
+
+impl From<SheetTabPatch> for TxPatch {
+    fn from(patch: SheetTabPatch) -> Self {
+        Self::SheetTab(patch)
     }
 }
 
@@ -749,7 +780,8 @@ impl TxPatch {
             TxIntent::DefinedNames(names) => {
                 DefinedNamesPatch::prepare(wb, names).map(Self::DefinedNames)
             }
-            TxIntent::SheetTab(_) | TxIntent::CellBatch(_) => None,
+            TxIntent::SheetTab(tab) => SheetTabPatch::prepare_intent(wb, tab).map(Self::SheetTab),
+            TxIntent::CellBatch(_) => None,
         }
     }
 
@@ -763,6 +795,10 @@ impl TxPatch {
 
     pub fn from_axis_permute(patch: AxisPermutePatch) -> Self {
         Self::AxisPermute(patch)
+    }
+
+    pub fn from_sheet_tab(patch: SheetTabPatch) -> Self {
+        Self::SheetTab(patch)
     }
 
     pub fn into_cell_shift(self) -> Option<CellShiftPatch> {
@@ -807,12 +843,20 @@ impl TxPatch {
         }
     }
 
+    pub fn as_sheet_tab(&self) -> Option<&SheetTabPatch> {
+        match self {
+            Self::SheetTab(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn target_sheet(&self) -> usize {
         match self {
             Self::CellShift(p) => p.target_sheet(),
             Self::DefinedNames(p) => p.target_sheet(),
             Self::AxisPermute(p) => p.target_sheet(),
             Self::ConditionalPaste(p) => p.target_sheet(),
+            Self::SheetTab(p) => p.target_sheet(),
         }
     }
 
@@ -822,6 +866,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.referenced_sheets(),
             Self::AxisPermute(p) => p.referenced_sheets(),
             Self::ConditionalPaste(p) => p.referenced_sheets(),
+            Self::SheetTab(p) => p.referenced_sheets(),
         }
     }
 
@@ -831,6 +876,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.wire_valid(),
             Self::AxisPermute(p) => p.wire_valid(),
             Self::ConditionalPaste(p) => p.wire_valid(),
+            Self::SheetTab(p) => p.wire_valid(),
         }
     }
 
@@ -840,6 +886,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.can_install(wb),
             Self::AxisPermute(p) => p.can_install(wb),
             Self::ConditionalPaste(p) => p.can_install(wb),
+            Self::SheetTab(p) => p.can_install(wb),
         }
     }
 
@@ -849,6 +896,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.canonical_forward(wb).map(Self::DefinedNames),
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
             Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
+            Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
         }
     }
 
@@ -858,6 +906,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.matches(wb, forward),
             Self::AxisPermute(p) => p.matches(wb, forward),
             Self::ConditionalPaste(p) => p.matches(wb, forward),
+            Self::SheetTab(p) => p.matches(wb, forward),
         }
     }
 
@@ -867,6 +916,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.matches_replica(wb, forward),
             Self::AxisPermute(p) => p.matches_replica(wb, forward),
             Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
+            Self::SheetTab(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -876,6 +926,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.apply(wb, forward),
             Self::AxisPermute(p) => p.apply(wb, forward),
             Self::ConditionalPaste(p) => p.apply(wb, forward),
+            Self::SheetTab(p) => p.apply(wb, forward),
         }
     }
 
@@ -885,6 +936,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.apply_committed(wb, forward),
             Self::AxisPermute(p) => p.apply_committed(wb, forward),
             Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
+            Self::SheetTab(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -900,6 +952,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.label(),
             Self::AxisPermute(p) => p.label(),
             Self::ConditionalPaste(p) => p.label(),
+            Self::SheetTab(p) => p.label(),
         }
     }
 
@@ -909,6 +962,7 @@ impl TxPatch {
             Self::DefinedNames(p) => p.is_empty(),
             Self::AxisPermute(p) => p.is_empty(),
             Self::ConditionalPaste(p) => p.is_empty(),
+            Self::SheetTab(p) => p.is_empty(),
         }
     }
 }
@@ -1654,6 +1708,40 @@ impl WorkbookTx {
                     }
                     Ok(())
                 }
+                SheetTabIntent::Duplicate { from, to, name } => {
+                    if *from >= wb.sheets.len() || *to > wb.sheets.len() {
+                        return Err(TxError::InvalidSheet);
+                    }
+                    let trimmed = name.trim();
+                    if !crate::sheet_ops::valid_name(wb, None, trimmed) {
+                        return Err(TxError::InvalidSheetName);
+                    }
+                    Ok(())
+                }
+                SheetTabIntent::Visibility { index, visibility } => {
+                    let Some(sheet) = wb.sheets.get(*index) else {
+                        return Err(TxError::InvalidSheet);
+                    };
+                    if sheet.visibility() == *visibility {
+                        return Err(TxError::NoOp);
+                    }
+                    if *visibility != crate::model::SheetVisibility::Visible
+                        && !wb
+                            .sheets
+                            .iter()
+                            .enumerate()
+                            .any(|(i, s)| i != *index && !s.is_hidden())
+                    {
+                        return Err(TxError::CannotDeleteLastSheet);
+                    }
+                    Ok(())
+                }
+                SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+                    if !patch.matches(wb, *forward) {
+                        return Err(TxError::CollabRejected);
+                    }
+                    Ok(())
+                }
             },
             TxIntent::DefinedNames(names) => match names {
                 DefinedNameIntent::Define { name, scope, .. } => {
@@ -2354,6 +2442,193 @@ impl WorkbookTx {
                         new_focus: None,
                     },
                     delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::Duplicate { from, to, name } => {
+                let trimmed = name.trim();
+                if !crate::sheet_ops::duplicate_sheet_in_workbook(wb, from, to, trimmed) {
+                    return Err(TxError::InvalidSheetName);
+                }
+                let identity = wb.sheets[to].identity;
+                let touched_sheets = (to..wb.sheets.len()).collect();
+                let meta = vec![(
+                    to,
+                    SheetMetaKind::SheetTab(SheetTabSync::Add {
+                        name: trimmed.to_owned(),
+                    }),
+                )];
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index: to,
+                        identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::Insert { removed: None },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
+                    effects: TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: true,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets,
+                        new_focus: Some((to, 0, 0)),
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::Visibility { index, visibility } => {
+                let Some(sheet) = wb.sheets.get(index) else {
+                    return Err(TxError::InvalidSheet);
+                };
+                let before = sheet.visibility();
+                let identity = sheet.identity;
+                let sheet_name = sheet.name.clone();
+                if before == visibility {
+                    return Err(TxError::NoOp);
+                }
+                if !crate::sheet_ops::set_sheet_visibility(wb, index, visibility) {
+                    return Err(TxError::CannotDeleteLastSheet);
+                }
+                let (hidden, very_hidden) = match visibility {
+                    crate::model::SheetVisibility::Visible => (false, false),
+                    crate::model::SheetVisibility::Hidden => (true, false),
+                    crate::model::SheetVisibility::VeryHidden => (true, true),
+                };
+                let new_focus = if focus.0 == index && (hidden || very_hidden) {
+                    wb.sheets
+                        .iter()
+                        .enumerate()
+                        .position(|(k, s)| k != index && !s.is_hidden())
+                        .map(|next| (next, 0, 0))
+                } else {
+                    None
+                };
+                let meta = vec![(
+                    index,
+                    SheetMetaKind::SheetTab(SheetTabSync::Visibility {
+                        name: sheet_name,
+                        hidden,
+                        very_hidden,
+                    }),
+                )];
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index,
+                        identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::Visibility {
+                            before,
+                            after: visibility,
+                        },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
+                    effects: TxEffects {
+                        recalc: RecalcScope::None,
+                        invalidate_deps: false,
+                        invalidate_render_caches: true,
+                        coord_changed: false,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets: vec![index],
+                        new_focus,
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+                let active_id = wb.sheets.get(focus.0).map(|s| s.identity);
+                if !patch.apply_committed(wb, forward) {
+                    return Err(TxError::CollabRejected);
+                }
+                let new_focus = if let Some(id) = active_id
+                    && let Some(pos) = wb.sheets.iter().position(|s| s.identity == id)
+                {
+                    if wb.sheets[pos].is_hidden() {
+                        wb.sheets
+                            .iter()
+                            .enumerate()
+                            .position(|(_, s)| !s.is_hidden())
+                            .map(|next| (next, 0, 0))
+                    } else if pos != focus.0 {
+                        Some((pos, focus.1, focus.2))
+                    } else {
+                        None
+                    }
+                } else {
+                    let fallback = focus.0.min(wb.sheets.len().saturating_sub(1));
+                    let vis = wb
+                        .sheets
+                        .get(fallback)
+                        .filter(|s| !s.is_hidden())
+                        .map(|_| fallback)
+                        .or_else(|| wb.sheets.iter().position(|s| !s.is_hidden()))
+                        .unwrap_or(fallback);
+                    Some((vis, 0, 0))
+                };
+                let topology = patch.changes_sheet_topology();
+                let touched_sheets: Vec<usize> = (0..wb.sheets.len()).collect();
+                let identity = wb
+                    .sheets
+                    .get(patch.target_sheet().min(wb.sheets.len().saturating_sub(1)))
+                    .map_or(0, |s| s.identity);
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index: patch.target_sheet().min(wb.sheets.len().saturating_sub(1)),
+                        identity,
+                        previous_focus: focus,
+                        change: SheetTabChange::Move { from: 0, to: 0 },
+                    },
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
+                    effects: TxEffects {
+                        recalc: if topology {
+                            RecalcScope::Full
+                        } else {
+                            RecalcScope::None
+                        },
+                        invalidate_deps: topology,
+                        invalidate_render_caches: true,
+                        coord_changed: topology,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets,
+                        new_focus,
+                    },
+                    delivery: TxDeliveryState::RemoteApplied,
                     by_site: 0,
                 })
             }

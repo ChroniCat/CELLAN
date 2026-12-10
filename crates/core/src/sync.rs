@@ -726,6 +726,33 @@ impl LockTable {
         }
     }
 
+    /// 检查指定工作表上是否存在其他站点持有的未过期编辑租约（供删表前租约冲突检查）
+    pub fn conflicts_sheet(
+        &self,
+        sheet: usize,
+        site: u32,
+        now_ms: u64,
+    ) -> Option<((u32, u32), &Holder)> {
+        self.map
+            .iter()
+            .find(|((sh, _, _), h)| {
+                *sh == sheet && h.site != site && now_ms.saturating_sub(h.at_ms) < self.ttl_ms
+            })
+            .map(|((_, r, c), h)| ((*r, *c), h))
+    }
+
+    /// 工作表重排（`reorder_sheet(from, to)`）后同步置换租约表中的表索引
+    pub fn reorder_sheet(&mut self, from: usize, to: usize) {
+        if from == to || self.map.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.map);
+        for ((sh, r, c), h) in old {
+            let nsh = remap_sheet_index_reorder(sh, from, to);
+            self.map.insert((nsh, r, c), h);
+        }
+    }
+
     /// 检查整行/整列块移动是否会触及置换带 `[lo, hi)` 内其他站点持有的活跃编辑租约
     pub fn conflicts_axis_permute(
         &self,
@@ -922,15 +949,35 @@ pub struct SnapshotChunkRef<'a> {
 //    严禁随协作协议代际升级受损。
 // ---------------------------------------------------------------------------
 
+/// 将工作表下标按 `sheet_ops::reorder_sheet(from, to)` 同构映射。
+#[inline]
+pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> usize {
+    if from == to {
+        sheet
+    } else if sheet == from {
+        to
+    } else if from < to && sheet > from && sheet <= to {
+        sheet - 1
+    } else if to < from && sheet >= to && sheet < from {
+        sheet + 1
+    } else {
+        sheet
+    }
+}
+
 /// 当前协作协议代际（代际 `N`，与产品版本号解耦）。
 /// - Gen 0：早期明文 / 无 `room_salt` 挑战（已淘汰）；
 /// - Gen 1：加密 v2，尚无整笔记录事务 `reorder_tx`（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 2（`N - 1`）：v1.99 过渡代际，强制具备 `reorder_tx`，保留历史细粒度开关以完成平滑过渡；
-/// - Gen 3（`N`）：代际治理基线代际，代际号本身保证全部 12 项基线能力，仅 `binary_v3`/`compact_v3` 为可选传输协商能力。
-pub const PROTOCOL_GEN_CURRENT: u16 = 3;
+/// - Gen 2：v1.99 过渡代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 3（`N - 1`）：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务；
+/// - Gen 4（`N`）：全员工作表协同事务代际（增删、改名、移动、复制、隐藏/取消隐藏统一走 `RoomTxPatch::SheetTab`）。
+pub const PROTOCOL_GEN_CURRENT: u16 = 4;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 2;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 3;
+
+/// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
+pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1440,6 +1487,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_current_overlay(&self) -> bool {
         self.cell_shifts && self.overlay_unicode_labels
+    }
+
+    #[inline]
+    pub const fn supports_sheet_tab_tx(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_SHEET_TAB_TX
     }
 
     #[inline]
@@ -3509,6 +3561,76 @@ impl BaselineBook {
         let end = at.saturating_add(count).min(self.sheets.len());
         self.sheets.drain(at..end);
     }
+
+    pub fn reorder_sheet(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.sheets.len() || to >= self.sheets.len() {
+            return;
+        }
+        let sh = self.sheets.remove(from);
+        self.sheets.insert(to, sh);
+    }
+
+    pub fn duplicate_sheet(&mut self, from: usize, to: usize, name: &str) {
+        if from >= self.sheets.len() || to > self.sheets.len() {
+            return;
+        }
+        let mut copy = self.sheets[from].clone();
+        copy.name = name.to_owned();
+        copy.hidden = false;
+        copy.very_hidden = false;
+        copy.renew_identity();
+        self.sheets.insert(to, copy);
+    }
+
+    pub fn rename_sheet(&mut self, idx: usize, old_name: &str, new_name: &str) {
+        let Some(target) = self.sheets.get_mut(idx) else {
+            return;
+        };
+        target.name = new_name.to_owned();
+        for sh in &mut self.sheets {
+            let changes: Vec<_> = sh
+                .formula_cells()
+                .filter_map(|(key, cell)| {
+                    let formula = cell.formula.as_deref()?;
+                    if !formula.contains('!') {
+                        return None;
+                    }
+                    let rewritten = crate::refs::rewrite_sheet(formula, old_name, Some(new_name));
+                    (rewritten != formula).then_some((key, rewritten))
+                })
+                .collect();
+            for (key, rewritten) in changes {
+                sh.set_formula_in_place(key.row, key.col, rewritten.into());
+            }
+        }
+    }
+
+    pub fn delete_sheet_with_formulas(&mut self, at: usize, old_name: &str, pre_order: &[String]) {
+        if at >= self.sheets.len() {
+            return;
+        }
+        self.sheets.remove(at);
+        for sh in &mut self.sheets {
+            let changes: Vec<_> = sh
+                .formula_cells()
+                .filter_map(|(key, cell)| {
+                    let formula = cell.formula.as_deref()?;
+                    if !formula.contains('!') {
+                        return None;
+                    }
+                    let rewritten = crate::refs::rewrite_sheet(
+                        &crate::refs::retarget_3d_endpoint(formula, old_name, pre_order),
+                        old_name,
+                        None,
+                    );
+                    (rewritten != formula).then_some((key, rewritten))
+                })
+                .collect();
+            for (key, rewritten) in changes {
+                sh.set_formula_in_place(key.row, key.col, rewritten.into());
+            }
+        }
+    }
 }
 
 /// 一个副本的状态机（与网络无关，便于单元测试）
@@ -3971,6 +4093,168 @@ impl CellOps {
             base.remove_sheets(at, count);
         }
     }
+
+    pub fn reorder_sheet(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let lo = from.min(to);
+        let hi = from.max(to);
+        let moved_overlay: Vec<_> = self
+            .overlay
+            .extract_if((lo, 0, 0)..=(hi, u32::MAX, u32::MAX), |_, _| true)
+            .map(|((s, r, c), mut op)| {
+                let ns = remap_sheet_index_reorder(s, from, to);
+                Arc::make_mut(&mut op).sheet = ns;
+                ((ns, r, c), op)
+            })
+            .collect();
+        self.overlay.extend(moved_overlay);
+
+        let moved_formulas: Vec<_> = self
+            .formula_keys
+            .extract_if((lo, 0, 0)..=(hi, u32::MAX, u32::MAX), |_| true)
+            .map(|(s, r, c)| (remap_sheet_index_reorder(s, from, to), r, c))
+            .collect();
+        self.formula_keys.extend(moved_formulas);
+
+        let moved_removed: Vec<_> = self
+            .removed_baseline
+            .extract_if((lo, 0, 0)..=(hi, u32::MAX, u32::MAX), |_| true)
+            .map(|(s, r, c)| (remap_sheet_index_reorder(s, from, to), r, c))
+            .collect();
+        self.removed_baseline.extend(moved_removed);
+
+        if let Some(base) = &mut self.baseline {
+            base.reorder_sheet(from, to);
+        }
+    }
+
+    pub fn rename_sheet_formulas(&mut self, idx: usize, old_name: &str, new_name: &str) {
+        if let Some(base) = &mut self.baseline {
+            base.rename_sheet(idx, old_name, new_name);
+        }
+        let keys: Vec<_> = self.formula_keys.iter().copied().collect();
+        for key in keys {
+            if let Some(cell) = self.overlay.get_mut(&key)
+                && let Some(formula) = cell.sheet_renamed_formula(old_name, new_name)
+            {
+                Arc::make_mut(cell).formula = Some(Arc::from(formula));
+            }
+        }
+    }
+
+    pub fn delete_sheet_with_formulas(&mut self, at: usize, old_name: &str, pre_order: &[String]) {
+        self.remove_sheets_overlay_only(at, 1);
+        if let Some(base) = &mut self.baseline {
+            base.delete_sheet_with_formulas(at, old_name, pre_order);
+        }
+        let keys: Vec<_> = self.formula_keys.iter().copied().collect();
+        for key in keys {
+            if let Some(cell) = self.overlay.get_mut(&key)
+                && let Some(formula) = cell.sheet_deleted_formula(old_name, pre_order)
+            {
+                Arc::make_mut(cell).formula = Some(Arc::from(formula));
+            }
+        }
+    }
+
+    fn remove_sheets_overlay_only(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = at.saturating_add(count);
+        let moved_overlay: Vec<_> = self
+            .overlay
+            .extract_if((at, 0, 0).., |_, _| true)
+            .filter_map(|((s, r, c), mut op)| {
+                if s < end {
+                    return None;
+                }
+                let ns = s - count;
+                Arc::make_mut(&mut op).sheet = ns;
+                Some(((ns, r, c), op))
+            })
+            .collect();
+        self.overlay.extend(moved_overlay);
+
+        let moved_formulas: Vec<_> = self
+            .formula_keys
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .collect();
+        self.formula_keys.extend(moved_formulas);
+
+        let moved_removed: Vec<_> = self
+            .removed_baseline
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .collect();
+        self.removed_baseline.extend(moved_removed);
+    }
+
+    pub fn duplicate_sheet(&mut self, from: usize, to: usize, name: &str) {
+        // 先克隆原表 `from` 在 overlay / formula_keys / removed_baseline 中的状态，
+        // 再整体平移 `>= to` 下标并插入到 `to`。
+        let cloned_overlay: Vec<_> = self
+            .overlay
+            .range((from, 0, 0)..=(from, u32::MAX, u32::MAX))
+            .map(|(&(_, r, c), op)| {
+                let mut dup = op.clone();
+                Arc::make_mut(&mut dup).sheet = to;
+                ((to, r, c), dup)
+            })
+            .collect();
+        let cloned_formulas: Vec<_> = self
+            .formula_keys
+            .range((from, 0, 0)..=(from, u32::MAX, u32::MAX))
+            .map(|&(_, r, c)| (to, r, c))
+            .collect();
+        let cloned_removed: Vec<_> = self
+            .removed_baseline
+            .range((from, 0, 0)..=(from, u32::MAX, u32::MAX))
+            .map(|&(_, r, c)| (to, r, c))
+            .collect();
+
+        // 平移 >= to 下标（不触碰 baseline，下面统一 duplicate_sheet）
+        let moved_overlay: Vec<_> = self
+            .overlay
+            .extract_if((to, 0, 0).., |_, _| true)
+            .filter_map(|((s, r, c), mut op)| {
+                let ns = s.checked_add(1).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Arc::make_mut(&mut op).sheet = ns;
+                Some(((ns, r, c), op))
+            })
+            .collect();
+        self.overlay.extend(moved_overlay);
+        self.overlay.extend(cloned_overlay);
+
+        let moved_formulas: Vec<_> = self
+            .formula_keys
+            .extract_if((to, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| {
+                let ns = s.checked_add(1).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Some((ns, r, c))
+            })
+            .collect();
+        self.formula_keys.extend(moved_formulas);
+        self.formula_keys.extend(cloned_formulas);
+
+        let moved_removed: Vec<_> = self
+            .removed_baseline
+            .extract_if((to, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| {
+                let ns = s.checked_add(1).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Some((ns, r, c))
+            })
+            .collect();
+        self.removed_baseline.extend(moved_removed);
+        self.removed_baseline.extend(cloned_removed);
+
+        if let Some(base) = &mut self.baseline {
+            base.duplicate_sheet(from, to, name);
+        }
+    }
 }
 
 impl std::ops::Index<&(usize, u32, u32)> for CellOps {
@@ -4018,6 +4302,28 @@ impl Op {
         let own_name = names.get(self.sheet)?;
         let rewritten =
             crate::refs::permute_axis(formula, axis, from, n, at, target_name, own_name);
+        (rewritten != formula).then_some(rewritten)
+    }
+
+    pub fn sheet_renamed_formula(&self, old_name: &str, new_name: &str) -> Option<String> {
+        let formula = self.formula.as_deref()?;
+        if !formula.contains('!') {
+            return None;
+        }
+        let rewritten = crate::refs::rewrite_sheet(formula, old_name, Some(new_name));
+        (rewritten != formula).then_some(rewritten)
+    }
+
+    pub fn sheet_deleted_formula(&self, old_name: &str, pre_order: &[String]) -> Option<String> {
+        let formula = self.formula.as_deref()?;
+        if !formula.contains('!') {
+            return None;
+        }
+        let rewritten = crate::refs::rewrite_sheet(
+            &crate::refs::retarget_3d_endpoint(formula, old_name, pre_order),
+            old_name,
+            None,
+        );
         (rewritten != formula).then_some(rewritten)
     }
 }
@@ -4213,6 +4519,26 @@ impl Peer {
     /// 工作表删除后同步平移副本状态中的所有表索引，并丢弃被删工作表的格状态
     pub fn remove_sheets(&mut self, at: usize, count: usize) {
         self.cells.remove_sheets(at, count);
+    }
+
+    /// 工作表重排后同步置换副本状态中的所有表索引
+    pub fn reorder_sheet(&mut self, from: usize, to: usize) {
+        self.cells.reorder_sheet(from, to);
+    }
+
+    /// 工作表重命名后同步改写副本状态中的跨表公式引用
+    pub fn rename_sheet_formulas(&mut self, idx: usize, old_name: &str, new_name: &str) {
+        self.cells.rename_sheet_formulas(idx, old_name, new_name);
+    }
+
+    /// 工作表删除后同步丢弃被删表状态、平移其余表下标，并改写跨表及三维引用公式
+    pub fn delete_sheet_with_formulas(&mut self, at: usize, old_name: &str, pre_order: &[String]) {
+        self.cells.delete_sheet_with_formulas(at, old_name, pre_order);
+    }
+
+    /// 工作表复制后同步克隆原表状态至目标位置并平移其余表下标
+    pub fn duplicate_sheet(&mut self, from: usize, to: usize, name: &str) {
+        self.cells.duplicate_sheet(from, to, name);
     }
 
     pub fn snapshot(&self) -> Vec<Op> {
@@ -4884,8 +5210,8 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 3);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 2);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 4);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 3);
         assert!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -4904,7 +5230,7 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
         // N <-> N - 1: UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 1);
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 2);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -4916,15 +5242,19 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 2 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 3 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 2 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 3 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
         assert!(next.is_upgrade_recommended() && next.is_allowed());
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
+
+        // N <-> Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen2 = negotiate_with_current(PROTOCOL_GEN_LEGACY_TRANSITION, 2);
+        assert!(gen2.is_rejected() && !gen2.is_allowed());
 
         // N <-> Gen 1 (< N - 1): RejectedTooOld for both Host and Guest.
         let gen1 = negotiate_with_current(PROTOCOL_GEN_LEGACY_PRE_REORDER, 1);
@@ -4947,7 +5277,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 5 requiring min Gen 4 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 6 requiring min Gen 5 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -4962,7 +5292,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=3, min=5): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=4, min=6): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -4970,47 +5300,56 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 3 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen3_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen3Text","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 4 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4 `supports_sheet_tab_tx()`, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen4_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen4Text","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen3_text.effective_protocol_gen(), Some(3));
-        assert_eq!(minimal_gen3_text.effective_min_protocol_gen(), Some(2));
+        assert_eq!(minimal_gen4_text.effective_protocol_gen(), Some(4));
+        assert_eq!(minimal_gen4_text.effective_min_protocol_gen(), Some(3));
         assert_eq!(
-            minimal_gen3_text.negotiate_protocol(),
+            minimal_gen4_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 3,
-                peer_gen: 3,
+                local_gen: 4,
+                peer_gen: 4,
             })
         );
-        let caps = minimal_gen3_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 3);
+        let caps = minimal_gen4_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 4);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
         assert!(caps.sort_permutation && caps.palette_styles);
         assert!(caps.supports_full_reorder_tx() && caps.supports_table_filter_bundle());
+        assert!(caps.supports_sheet_tab_tx());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
 
-        // 2. Gen 2 (N - 1) legacy JSON without explicit protocol_gen but with reorder_tx=true maps to Gen 2
-        //    and preserves fine-grained N - 1 capability flags.
+        // 2. Gen 3 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
+        //    and reports `supports_sheet_tab_tx() == false`.
+        let legacy_gen3: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen3","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen3.effective_protocol_gen(), Some(3));
+        assert!(legacy_gen3.negotiate_protocol().unwrap().is_upgrade_recommended());
+        let caps3 = legacy_gen3.effective_capabilities().unwrap();
+        assert_eq!(caps3.protocol_gen, 3);
+        assert!(caps3.reorder_tx && caps3.cell_shifts && caps3.room_tx && caps3.full_tx_overlay);
+        assert!(!caps3.conditional_paste && !caps3.supports_full_reorder_tx());
+        assert!(!caps3.supports_sheet_tab_tx());
+        assert!(caps3.binary_v3 && !caps3.compact_v3);
+
+        // 3. Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen2: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":3,"name":"Gen2","doc":"d","proof":"p","reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+            r#"{"t":"Hello","site":4,"name":"Gen2","doc":"d","proof":"p","reorder_tx":true,"cell_shifts_v2":true}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen2.effective_protocol_gen(), Some(2));
-        assert!(legacy_gen2.negotiate_protocol().unwrap().is_upgrade_recommended());
-        let caps2 = legacy_gen2.effective_capabilities().unwrap();
-        assert_eq!(caps2.protocol_gen, 2);
-        assert!(caps2.reorder_tx && caps2.cell_shifts && caps2.room_tx && caps2.full_tx_overlay);
-        assert!(!caps2.conditional_paste && !caps2.supports_full_reorder_tx());
-        assert!(caps2.binary_v3 && !caps2.compact_v3);
+        assert!(legacy_gen2.negotiate_protocol().unwrap().is_rejected());
 
-        // 3. Gen 1 (< N - 1) legacy JSON without protocol_gen and without reorder_tx is rejected.
         let legacy_gen1: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":4,"name":"Gen1","doc":"d","proof":"p","cell_shifts_v2":true}"#,
+            r#"{"t":"Hello","site":5,"name":"Gen1","doc":"d","proof":"p","cell_shifts_v2":true}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen1.effective_protocol_gen(), Some(1));
@@ -5032,8 +5371,8 @@ mod tests {
             nonce: 1,
             salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
             room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
-            protocol_gen: 5,
-            min_protocol_gen: 4,
+            protocol_gen: 6,
+            min_protocol_gen: 5,
         };
         assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
 

@@ -555,6 +555,201 @@ impl CollabOutbox {
         self.rebase_coordinates_for_source(doc_uid, session, names, shift, false);
     }
 
+    /// Rebase queued unsubmitted cell/style/merge/meta chunks across a committed
+    /// collaborative `SheetTabPatch` (insert/rename/delete/move/duplicate/visibility).
+    pub(crate) fn remap_sheet_tab(
+        &mut self,
+        doc_uid: u64,
+        session: &str,
+        pre_sheets: &[String],
+        patch: &sheetcore::tx::SheetTabPatch,
+        forward: bool,
+    ) {
+        use sheetcore::tx::SheetTabOp;
+        if self.chunks.is_empty() {
+            return;
+        }
+        let mut names: Vec<String> = pre_sheets.to_vec();
+        let shift_insert = |chunks: &mut VecDeque<OutboxChunk>, at: usize| {
+            for chunk in chunks.iter_mut() {
+                if chunk.doc_uid != doc_uid || chunk.session_id != session {
+                    continue;
+                }
+                match &mut chunk.payload {
+                    OutboxPayload::Cells(ops) => {
+                        for cell in ops.iter_mut() {
+                            if cell.sheet >= at {
+                                Arc::make_mut(cell).sheet += 1;
+                            }
+                        }
+                    }
+                    OutboxPayload::Styles { sheet, .. }
+                    | OutboxPayload::Merge { sheet, .. }
+                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                        if *sheet >= at {
+                            *sheet += 1;
+                        }
+                    }
+                }
+            }
+        };
+        let shift_delete =
+            |chunks: &mut VecDeque<OutboxChunk>, at: usize, old_name: &str, pre_order: &[String]| {
+                chunks.retain_mut(|chunk| {
+                    if chunk.doc_uid != doc_uid || chunk.session_id != session {
+                        return true;
+                    }
+                    match &mut chunk.payload {
+                        OutboxPayload::Cells(ops) => {
+                            ops.retain_mut(|cell| {
+                                if cell.sheet == at {
+                                    return false;
+                                }
+                                if cell.sheet > at {
+                                    Arc::make_mut(cell).sheet -= 1;
+                                }
+                                if !old_name.is_empty()
+                                    && let Some(formula) =
+                                        cell.sheet_deleted_formula(old_name, pre_order)
+                                {
+                                    Arc::make_mut(cell).formula = Some(Arc::from(formula));
+                                }
+                                true
+                            });
+                            !ops.is_empty()
+                        }
+                        OutboxPayload::Styles { sheet, .. }
+                        | OutboxPayload::Merge { sheet, .. }
+                        | OutboxPayload::SheetMeta { sheet, .. } => {
+                            if *sheet == at {
+                                false
+                            } else {
+                                if *sheet > at {
+                                    *sheet -= 1;
+                                }
+                                true
+                            }
+                        }
+                    }
+                });
+            };
+        let shift_rename = |chunks: &mut VecDeque<OutboxChunk>, old_name: &str, new_name: &str| {
+            for chunk in chunks.iter_mut() {
+                if chunk.doc_uid != doc_uid || chunk.session_id != session {
+                    continue;
+                }
+                if let OutboxPayload::Cells(ops) = &mut chunk.payload {
+                    for cell in ops.iter_mut() {
+                        if let Some(formula) = cell.sheet_renamed_formula(old_name, new_name) {
+                            Arc::make_mut(cell).formula = Some(Arc::from(formula));
+                        }
+                    }
+                }
+            }
+        };
+        let shift_reorder = |chunks: &mut VecDeque<OutboxChunk>, from: usize, to: usize| {
+            let map = |s: usize| sheetcore::sync::remap_sheet_index_reorder(s, from, to);
+            for chunk in chunks.iter_mut() {
+                if chunk.doc_uid != doc_uid || chunk.session_id != session {
+                    continue;
+                }
+                match &mut chunk.payload {
+                    OutboxPayload::Cells(ops) => {
+                        for cell in ops.iter_mut() {
+                            let ns = map(cell.sheet);
+                            if ns != cell.sheet {
+                                Arc::make_mut(cell).sheet = ns;
+                            }
+                        }
+                    }
+                    OutboxPayload::Styles { sheet, .. }
+                    | OutboxPayload::Merge { sheet, .. }
+                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                        *sheet = map(*sheet);
+                    }
+                }
+            }
+        };
+
+        if forward {
+            for op in &patch.ops {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        let pos = (*index).min(names.len());
+                        names.insert(pos, sheet.name.clone());
+                        shift_insert(&mut self.chunks, *index);
+                    }
+                    SheetTabOp::Delete { index, .. } => {
+                        let pre_order = names.clone();
+                        let old_name = if *index < names.len() {
+                            names.remove(*index)
+                        } else {
+                            String::new()
+                        };
+                        shift_delete(&mut self.chunks, *index, &old_name, &pre_order);
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        if let Some(slot) = names.get_mut(*index) {
+                            *slot = new_name.clone();
+                        }
+                        shift_rename(&mut self.chunks, old_name, new_name);
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *from < names.len() && *to < names.len() {
+                            let item = names.remove(*from);
+                            names.insert(*to, item);
+                        }
+                        shift_reorder(&mut self.chunks, *from, *to);
+                    }
+                    SheetTabOp::Duplicate { to, new_name, .. } => {
+                        let pos = (*to).min(names.len());
+                        names.insert(pos, new_name.clone());
+                        shift_insert(&mut self.chunks, *to);
+                    }
+                    SheetTabOp::Visibility { .. } => {}
+                }
+            }
+        } else {
+            for op in patch.ops.iter().rev() {
+                match op {
+                    SheetTabOp::Insert { index, .. } => {
+                        let pre_order = names.clone();
+                        let old_name = if *index < names.len() {
+                            names.remove(*index)
+                        } else {
+                            String::new()
+                        };
+                        shift_delete(&mut self.chunks, *index, &old_name, &pre_order);
+                    }
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => {
+                        if let Some(slot) = names.get_mut(*index) {
+                            *slot = old_name.clone();
+                        }
+                        shift_rename(&mut self.chunks, new_name, old_name);
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *to < names.len() && *from < names.len() {
+                            let item = names.remove(*to);
+                            names.insert(*from, item);
+                        }
+                        shift_reorder(&mut self.chunks, *to, *from);
+                    }
+                    SheetTabOp::Visibility { .. }
+                    | SheetTabOp::Delete { .. }
+                    | SheetTabOp::Duplicate { .. } => {}
+                }
+            }
+        }
+    }
+
     fn rebase_coordinates_for_source(
         &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform, biff8: bool,
     ) {

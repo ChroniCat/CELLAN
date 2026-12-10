@@ -257,6 +257,13 @@ pub(crate) trait DocIoHost {
     fn print_to_printer_native(&mut self);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn finish_sheet_change(&mut self);
+    fn submit_room_sheet_tab_ops(
+        &mut self,
+        _ops: Vec<sheetcore::tx::SheetTabOp>,
+        _label: Option<&str>,
+    ) -> Result<(), String> {
+        Err("当前宿主不支持协作工作表批量提交".into())
+    }
     fn open_csv_dialog(&mut self, path: &Path);
     fn confirm_csv(&mut self, dlg: CsvDlg);
     fn import_csv_choice(

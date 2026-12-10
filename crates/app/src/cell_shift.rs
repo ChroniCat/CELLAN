@@ -168,6 +168,8 @@ pub(super) struct ShiftIntro {
     pub(super) next_pivot_sync_id: u64,
     /// Sequential replay queue populated from `rejoin_pivot_outbox` after `SnapshotDone`.
     pub(super) replay_pivot_queue: std::collections::VecDeque<RejoinPivotEntry>,
+    /// True only while applying a host-confirmed `RoomTxPatch::SheetTab` through `execute_local_tx`.
+    pub(crate) applying_room_sheet_tab: bool,
 }
 
 impl ShiftIntro {
@@ -188,6 +190,7 @@ impl ShiftIntro {
         self.last_known_pivots_digest = None;
         self.pending_pivot_sync.clear();
         self.replay_pivot_queue.clear();
+        self.applying_room_sheet_tab = false;
         self.clear_peer_shift_tracking();
     }
 
@@ -1493,6 +1496,87 @@ impl SheetApp {
         Ok(true)
     }
 
+    pub(crate) fn submit_sheet_tab_intent_in_room(
+        &mut self,
+        tab: sheetcore::tx::SheetTabIntent,
+        label: Option<String>,
+    ) -> Result<(u64, TxEffects), TxError> {
+        use sheetcore::tx::{SheetTabIntent, SheetTabPatch};
+        match &tab {
+            SheetTabIntent::Rename { index, name } => {
+                if self
+                    .wb
+                    .sheets
+                    .get(*index)
+                    .is_some_and(|s| s.name == name.trim())
+                {
+                    return Err(TxError::NoOp);
+                }
+            }
+            SheetTabIntent::Visibility { index, visibility } => {
+                if self
+                    .wb
+                    .sheets
+                    .get(*index)
+                    .is_some_and(|s| s.visibility() == *visibility)
+                {
+                    return Err(TxError::NoOp);
+                }
+            }
+            _ => {}
+        }
+        let Some(patch) = SheetTabPatch::prepare_intent(&self.wb, &tab) else {
+            return Err(TxError::InvalidSheetName);
+        };
+        if let Err(reason) = self.submit_room_sheet_tab_patch(patch, label.as_deref()) {
+            self.status = reason;
+            return Err(TxError::CollabRejected);
+        }
+        Ok((0, TxEffects::default()))
+    }
+
+    pub(crate) fn submit_room_sheet_tab_ops(
+        &mut self,
+        ops: Vec<sheetcore::tx::SheetTabOp>,
+        label: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops) else {
+            return Err("工作表操作无效或名称冲突".into());
+        };
+        self.submit_room_sheet_tab_patch(patch, label)
+    }
+
+    fn submit_room_sheet_tab_patch(
+        &mut self,
+        patch: sheetcore::tx::SheetTabPatch,
+        label: Option<&str>,
+    ) -> Result<(), String> {
+        let wait_label = label.unwrap_or_else(|| patch.label());
+        self.request_room_tx(RoomTxPatch::SheetTab(patch))?;
+        self.status = format!("正在等待主持人确认{wait_label}");
+        Ok(())
+    }
+
+    fn apply_room_sheet_tab_locally(
+        &mut self,
+        patch: &sheetcore::tx::SheetTabPatch,
+        forward: bool,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_sheet_tab = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::ApplyRoomPatch {
+                patch: Arc::new(patch.clone()),
+                forward,
+            }),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_sheet_tab = false;
+        res.is_ok()
+    }
+
     fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<(), String> {
         self.flush_before_ordered_change()?;
         let Some(net) = &self.net else {
@@ -1503,6 +1587,12 @@ impl SheetApp {
         }
         if matches!(patch, RoomTxPatch::AxisPermute(_)) && !net.supports_full_tx_overlay() {
             return Err("协作主持人版本较旧，不支持完整元数据快照，请升级主持人后再移动行或列".into());
+        }
+        if matches!(patch, RoomTxPatch::SheetTab(_)) && !net.supports_sheet_tab_tx() {
+            return Err(
+                "协作主持人或房间成员版本较旧，请所有成员升级后再增删、改名、移动、复制或隐藏工作表"
+                    .into(),
+            );
         }
         self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
         let Ok(id) = getrandom::u64() else {
@@ -1531,6 +1621,21 @@ impl SheetApp {
         };
         let Some(net) = &self.net else {
             let label = patch.label();
+            if let RoomTxPatch::SheetTab(st) = &*patch {
+                if !st.matches_replica(&self.wb, redo)
+                    || !self.apply_room_sheet_tab_locally(st, redo, label)
+                {
+                    self.status = "关联工作表已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
             let is_coord = matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_));
             if !patch.matches_replica(&self.wb, redo) || !patch.apply_committed(&mut self.wb, redo)
             {
@@ -1726,6 +1831,30 @@ impl SheetApp {
                 Ok(())
             }
             RoomTxPatch::CellShift(cs) => self.check_room_cell_shift(site, phase, cs),
+            RoomTxPatch::SheetTab(st) => {
+                if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    return Err("工作簿结构已受保护，无法增删、改名、移动、复制或隐藏工作表".into());
+                }
+                if !st.matches(&self.wb, forward) {
+                    return Err("工作表已变更或该步骤已不可撤销，请刷新后重试".into());
+                }
+                for (pre_idx, name) in st.deleted_sheets_pre_tx(forward) {
+                    if let Some(((r, c), holder)) =
+                        self.doc
+                            .collab
+                            .locks
+                            .conflicts_sheet(pre_idx, site, self.lock_now())
+                    {
+                        return Err(format!(
+                            "{} 正在编辑工作表「{}」的 {}，请等其结束编辑后再删除",
+                            holder.name,
+                            name,
+                            sheetcore::cell_name(r, c)
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1924,6 +2053,421 @@ impl SheetApp {
             RoomTxPatch::CellShift(cs) => {
                 self.commit_room_cell_shift(site, id, phase, Arc::new(cs.clone()), 0)
             }
+            RoomTxPatch::SheetTab(st) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let pre_sheets: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let pre_edit_sheet = self.editor.edit_sheet.unwrap_or(self.sheet_idx);
+                if !self.apply_room_sheet_tab_locally(st, forward, label) {
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                self.on_live_sheet_tab_committed(
+                    site,
+                    phase,
+                    st,
+                    &pre_sheets,
+                    pre_edit_sheet,
+                    first_ts,
+                    seq,
+                    old_seq,
+                    pre_clock,
+                );
+                if local && matches!(phase, CellShiftPhase::Forward) {
+                    match st.ops.last() {
+                        Some(
+                            sheetcore::tx::SheetTabOp::Insert { index, .. }
+                            | sheetcore::tx::SheetTabOp::Duplicate { to: index, .. },
+                        ) if self
+                            .wb
+                            .sheets
+                            .get(*index)
+                            .is_some_and(|s| !s.is_hidden()) =>
+                        {
+                            self.switch_sheet_view(*index);
+                        }
+                        _ => {}
+                    }
+                }
+                self.record_post_sheet_tab_coverage(pre_cov);
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    if st.is_reversible() {
+                        self.finish_room_tx_history(
+                            id,
+                            phase,
+                            Arc::new(TxPatch::SheetTab(st.clone())),
+                        );
+                        self.status = match phase {
+                            CellShiftPhase::Forward => format!("已{label}"),
+                            CellShiftPhase::Undo => format!("已撤销{label}"),
+                            CellShiftPhase::Redo => format!("已重做{label}"),
+                        };
+                    } else {
+                        self.undo.clear();
+                        self.status = format!("已{label}（协作期间不支持结构撤销）");
+                    }
+                } else {
+                    let target = st.target_sheet().min(self.wb.sheets.len().saturating_sub(1));
+                    self.record_remote_note_revision(site, "远端工作表变更", target, label.into());
+                    let who = self.peer_display_name(site);
+                    if st.changes_sheet_topology() {
+                        let (u_depth, r_depth) = self.undo.depth();
+                        let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                        self.undo.clear();
+                        if cleared_local_undo {
+                            self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                        } else {
+                            self.set_status_info(format!("{who}：{label}"));
+                        }
+                    } else {
+                        self.set_status_info(format!("{who}：{label}"));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_live_sheet_tab_committed(
+        &mut self,
+        site: u32,
+        phase: CellShiftPhase,
+        patch: &sheetcore::tx::SheetTabPatch,
+        pre_sheets: &[String],
+        pre_edit_sheet: usize,
+        first_ts: u64,
+        seq: u64,
+        old_seq: u64,
+        pre_clock: u64,
+    ) {
+        use sheetcore::sync::remap_sheet_index_reorder;
+        use sheetcore::tx::{SheetTabOp, SheetTabPatch};
+
+        let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+        let forward = !matches!(phase, CellShiftPhase::Undo);
+        let op_count = if forward { patch.cell_op_count() } else { 0 };
+
+        self.doc.collab.shift_intro.record_live_shift(
+            !hosting && site == my_site,
+            first_ts,
+            op_count,
+            seq,
+            old_seq,
+            pre_clock,
+        );
+        if let Some(net) = self.net.as_ref() {
+            net.set_shift_seq(seq);
+        }
+
+        let mut names: Vec<String> = pre_sheets.to_vec();
+        let mut next_ts = first_ts;
+        let mut edit_sheet_opt: Option<usize> = Some(pre_edit_sheet);
+        let mut edit_sheet_hidden = false;
+
+        let map_insert = |slot: &mut Option<(usize, u32, u32)>, at: usize| {
+            if let Some((s, _, _)) = slot
+                && *s >= at
+            {
+                *s += 1;
+            }
+        };
+        let map_delete = |slot: &mut Option<(usize, u32, u32)>, at: usize| {
+            if let Some((s, _, _)) = *slot {
+                if s == at {
+                    *slot = None;
+                } else if s > at {
+                    if let Some((ls, _, _)) = slot {
+                        *ls -= 1;
+                    }
+                }
+            }
+        };
+        let map_reorder = |slot: &mut Option<(usize, u32, u32)>, from: usize, to: usize| {
+            if let Some((s, _, _)) = slot {
+                *s = remap_sheet_index_reorder(*s, from, to);
+            }
+        };
+
+        enum LiveStep<'a> {
+            Insert {
+                idx: usize,
+                sheet: &'a sheetcore::tx::PortableNewSheet,
+            },
+            Delete {
+                idx: usize,
+            },
+            Rename {
+                idx: usize,
+                old: &'a str,
+                new: &'a str,
+            },
+            Move {
+                from: usize,
+                to: usize,
+            },
+            Duplicate {
+                from: usize,
+                to: usize,
+                new_name: &'a str,
+            },
+            Visibility {
+                idx: usize,
+                hidden: bool,
+                very_hidden: bool,
+            },
+        }
+
+        let steps: Vec<LiveStep<'_>> = if forward {
+            patch
+                .ops
+                .iter()
+                .map(|op| match op {
+                    SheetTabOp::Insert { index, sheet } => LiveStep::Insert {
+                        idx: *index,
+                        sheet,
+                    },
+                    SheetTabOp::Delete { index, .. } => LiveStep::Delete { idx: *index },
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => LiveStep::Rename {
+                        idx: *index,
+                        old: old_name,
+                        new: new_name,
+                    },
+                    SheetTabOp::Move { from, to } => LiveStep::Move {
+                        from: *from,
+                        to: *to,
+                    },
+                    SheetTabOp::Duplicate {
+                        from,
+                        to,
+                        new_name,
+                        ..
+                    } => LiveStep::Duplicate {
+                        from: *from,
+                        to: *to,
+                        new_name,
+                    },
+                    SheetTabOp::Visibility {
+                        index,
+                        after_hidden,
+                        after_very_hidden,
+                        ..
+                    } => LiveStep::Visibility {
+                        idx: *index,
+                        hidden: *after_hidden,
+                        very_hidden: *after_very_hidden,
+                    },
+                })
+                .collect()
+        } else {
+            patch
+                .ops
+                .iter()
+                .rev()
+                .filter_map(|op| match op {
+                    SheetTabOp::Insert { index, .. } => Some(LiveStep::Delete { idx: *index }),
+                    SheetTabOp::Rename {
+                        index,
+                        old_name,
+                        new_name,
+                    } => Some(LiveStep::Rename {
+                        idx: *index,
+                        old: new_name,
+                        new: old_name,
+                    }),
+                    SheetTabOp::Move { from, to } => Some(LiveStep::Move {
+                        from: *to,
+                        to: *from,
+                    }),
+                    SheetTabOp::Visibility {
+                        index,
+                        before_hidden,
+                        before_very_hidden,
+                        ..
+                    } => Some(LiveStep::Visibility {
+                        idx: *index,
+                        hidden: *before_hidden,
+                        very_hidden: *before_very_hidden,
+                    }),
+                    SheetTabOp::Delete { .. } | SheetTabOp::Duplicate { .. } => None,
+                })
+                .collect()
+        };
+
+        for step in steps {
+            match step {
+                LiveStep::Insert { idx, sheet } => {
+                    let pos = idx.min(names.len());
+                    names.insert(pos, sheet.name.clone());
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.insert_sheets(idx, 1);
+                        for op in
+                            SheetTabPatch::insert_cell_ops_for_op(site, &mut next_ts, idx, sheet)
+                        {
+                            let _ = peer.apply(op);
+                        }
+                    }
+                    self.doc.collab.locks.shift_sheets_insert(idx, 1);
+                    map_insert(&mut self.doc.collab.my_lock, idx);
+                    map_insert(&mut self.doc.collab.requested_lock, idx);
+                    if let Some(es) = edit_sheet_opt.as_mut()
+                        && *es >= idx
+                    {
+                        *es += 1;
+                    }
+                    for (_, (rsh, ..)) in self.doc.collab.remote.iter_mut() {
+                        if *rsh >= idx {
+                            *rsh += 1;
+                        }
+                    }
+                }
+                LiveStep::Delete { idx } => {
+                    let pre_order = names.clone();
+                    let old_name = if idx < names.len() {
+                        names.remove(idx)
+                    } else {
+                        String::new()
+                    };
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.delete_sheet_with_formulas(idx, &old_name, &pre_order);
+                    }
+                    self.doc.collab.locks.shift_sheets_delete(idx, 1);
+                    map_delete(&mut self.doc.collab.my_lock, idx);
+                    map_delete(&mut self.doc.collab.requested_lock, idx);
+                    if let Some(es) = edit_sheet_opt {
+                        if es == idx {
+                            edit_sheet_opt = None;
+                        } else if es > idx {
+                            edit_sheet_opt = Some(es - 1);
+                        }
+                    }
+                    let clamp_max = names.len().saturating_sub(1);
+                    for (_, (rsh, ..)) in self.doc.collab.remote.iter_mut() {
+                        if *rsh > idx {
+                            *rsh -= 1;
+                        } else if *rsh == idx {
+                            *rsh = idx.min(clamp_max);
+                        }
+                    }
+                }
+                LiveStep::Rename { idx, old, new } => {
+                    if let Some(slot) = names.get_mut(idx) {
+                        *slot = new.to_string();
+                    }
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.rename_sheet_formulas(idx, old, new);
+                    }
+                }
+                LiveStep::Move { from, to } => {
+                    if from < names.len() && to < names.len() {
+                        let item = names.remove(from);
+                        names.insert(to, item);
+                    }
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.reorder_sheet(from, to);
+                    }
+                    self.doc.collab.locks.reorder_sheet(from, to);
+                    map_reorder(&mut self.doc.collab.my_lock, from, to);
+                    map_reorder(&mut self.doc.collab.requested_lock, from, to);
+                    if let Some(es) = edit_sheet_opt.as_mut() {
+                        *es = remap_sheet_index_reorder(*es, from, to);
+                    }
+                    for (_, (rsh, ..)) in self.doc.collab.remote.iter_mut() {
+                        *rsh = remap_sheet_index_reorder(*rsh, from, to);
+                    }
+                }
+                LiveStep::Duplicate { from, to, new_name } => {
+                    let pos = to.min(names.len());
+                    names.insert(pos, new_name.to_string());
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.duplicate_sheet(from, to, new_name);
+                    }
+                    self.doc.collab.locks.shift_sheets_insert(to, 1);
+                    map_insert(&mut self.doc.collab.my_lock, to);
+                    map_insert(&mut self.doc.collab.requested_lock, to);
+                    if let Some(es) = edit_sheet_opt.as_mut()
+                        && *es >= to
+                    {
+                        *es += 1;
+                    }
+                    for (_, (rsh, ..)) in self.doc.collab.remote.iter_mut() {
+                        if *rsh >= to {
+                            *rsh += 1;
+                        }
+                    }
+                }
+                LiveStep::Visibility {
+                    idx,
+                    hidden,
+                    very_hidden,
+                } => {
+                    if (hidden || very_hidden) && edit_sheet_opt == Some(idx) {
+                        edit_sheet_hidden = true;
+                    }
+                }
+            }
+        }
+
+        if self.is_on_edit_origin_doc() {
+            let cancel_active_edit = edit_sheet_opt.is_none()
+                || edit_sheet_hidden
+                || edit_sheet_opt.is_some_and(|s| {
+                    self.wb.sheets.get(s).is_none_or(|sh| sh.is_hidden())
+                });
+            if cancel_active_edit {
+                if let Some((ls, lr, lc)) = self.doc.collab.my_lock.take() {
+                    if let Some(net) = self.net.as_ref() {
+                        net.release_lock(ls, lr, lc);
+                    }
+                    self.doc.collab.locks.release(ls, lr, lc, my_site);
+                }
+                if let Some((ls, lr, lc)) = self.doc.collab.requested_lock.take() {
+                    if let Some(net) = self.net.as_ref() {
+                        net.release_lock(ls, lr, lc);
+                    }
+                    self.doc.collab.locks.release(ls, lr, lc, my_site);
+                }
+                self.editing = None;
+                self.doc.collab.pending_edit = None;
+                self.editor.edit_doc_uid = None;
+                self.editor.edit_sel = None;
+                self.editor.edit_sheet = None;
+            } else if let Some(new_es) = edit_sheet_opt
+                && self.editor.edit_sheet.is_some()
+            {
+                self.editor.edit_sheet = Some(new_es);
+            }
+        }
+
+        if !self.doc.collab.outbox.is_empty()
+            && let Some(net) = &self.net
+        {
+            self.doc.collab.outbox.remap_sheet_tab(
+                self.doc_uid,
+                &net.outbox_session_id(),
+                pre_sheets,
+                patch,
+                forward,
+            );
+        }
+
+        let discarded = self.discard_stale_rejoin_outboxes();
+        if discarded > 0 {
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc
+                .collab
+                .shift_intro
+                .pending_cancelled_edits
+                .saturating_add(discarded);
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
         }
     }
 

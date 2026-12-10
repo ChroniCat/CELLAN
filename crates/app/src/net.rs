@@ -2069,6 +2069,97 @@ impl HostWatermark {
         self.op_log.clear();
         self.style_log.clear();
     }
+
+    fn remap_sheets_reorder(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let map = |s: usize| sheetcore::sync::remap_sheet_index_reorder(s, from, to);
+        self.cached_axis = None;
+        remap_seq_map_sheets_reorder(&mut self.op_seqs, from, to);
+        remap_seq_map_sheets_reorder(&mut self.style_seqs, from, to);
+        for axis_table in [&mut self.axis_rows, &mut self.axis_cols] {
+            if !axis_table.is_empty() {
+                let mut next = HashMap::with_capacity(axis_table.len());
+                for (si, m) in Arc::make_mut(axis_table).drain() {
+                    next.insert(map(si), m);
+                }
+                *Arc::make_mut(axis_table) = next;
+            }
+        }
+        if !self.merges.is_empty() {
+            for (_, msh, ..) in Arc::make_mut(&mut self.merges).iter_mut() {
+                *msh = map(*msh);
+            }
+        }
+        if !self.sheet_meta.is_empty() {
+            for (_, msh, _) in Arc::make_mut(&mut self.sheet_meta).iter_mut() {
+                *msh = map(*msh);
+            }
+        }
+        Arc::make_mut(&mut self.checkpoints).clear();
+        self.op_log.clear();
+        self.style_log.clear();
+    }
+
+    fn remap_sheets_duplicate(&mut self, from: usize, to: usize) {
+        self.cached_axis = None;
+        let cloned_rows = self.axis_rows.get(&from).cloned();
+        let cloned_cols = self.axis_cols.get(&from).cloned();
+        let cloned_merges: Vec<_> = self
+            .merges
+            .iter()
+            .filter(|(_, msh, ..)| *msh == from)
+            .map(|&(seq, _, r1, c1, r2, c2, on)| (seq, to, r1, c1, r2, c2, on))
+            .collect();
+        let cloned_meta: Vec<_> = self
+            .sheet_meta
+            .iter()
+            .filter(|(_, msh, kind)| {
+                *msh == from && !matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_))
+            })
+            .map(|(seq, _, kind)| (*seq, to, kind.clone()))
+            .collect();
+        remap_seq_map_sheets_duplicate(&mut self.op_seqs, from, to);
+        remap_seq_map_sheets_duplicate(&mut self.style_seqs, from, to);
+        for (axis_table, cloned) in [
+            (&mut self.axis_rows, cloned_rows),
+            (&mut self.axis_cols, cloned_cols),
+        ] {
+            if !axis_table.is_empty() || cloned.is_some() {
+                let mut next = HashMap::with_capacity(axis_table.len() + 1);
+                for (si, m) in Arc::make_mut(axis_table).drain() {
+                    let ns = if si >= to { si + 1 } else { si };
+                    next.insert(ns, m);
+                }
+                if let Some(m) = cloned {
+                    next.insert(to, m);
+                }
+                *Arc::make_mut(axis_table) = next;
+            }
+        }
+        if !self.merges.is_empty() || !cloned_merges.is_empty() {
+            let merges = Arc::make_mut(&mut self.merges);
+            for (_, msh, ..) in merges.iter_mut() {
+                if *msh >= to {
+                    *msh += 1;
+                }
+            }
+            merges.extend(cloned_merges);
+        }
+        if !self.sheet_meta.is_empty() || !cloned_meta.is_empty() {
+            let meta = Arc::make_mut(&mut self.sheet_meta);
+            for (_, msh, _) in meta.iter_mut() {
+                if *msh >= to {
+                    *msh += 1;
+                }
+            }
+            meta.extend(cloned_meta);
+        }
+        Arc::make_mut(&mut self.checkpoints).clear();
+        self.op_log.clear();
+        self.style_log.clear();
+    }
 }
 
 fn remap_seq_map_sheets_insert(map: &mut SeqMap, at: usize, count: usize) {
@@ -2104,6 +2195,36 @@ fn remap_seq_map_sheets_remove(map: &mut SeqMap, at: usize, count: usize) {
     }
 }
 
+fn remap_seq_map_sheets_reorder(map: &mut SeqMap, from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    let lo = from.min(to);
+    let hi = from.max(to);
+    let source = map.clone();
+    let mut moved = Vec::new();
+    for (&key, &seq) in source.range((lo, 0, 0)..=(hi, u32::MAX, u32::MAX)) {
+        map.remove_cow(&key);
+        let ns = sheetcore::sync::remap_sheet_index_reorder(key.0, from, to);
+        moved.push(((ns, key.1, key.2), seq));
+    }
+    for (k, seq) in moved {
+        map.insert_cow(k, seq);
+    }
+}
+
+fn remap_seq_map_sheets_duplicate(map: &mut SeqMap, from: usize, to: usize) {
+    let source = map.clone();
+    let cloned: Vec<_> = source
+        .range((from, 0, 0)..=(from, u32::MAX, u32::MAX))
+        .map(|(&(_, r, c), &seq)| ((to, r, c), seq))
+        .collect();
+    remap_seq_map_sheets_insert(map, to, 1);
+    for (k, seq) in cloned {
+        map.insert_cow(k, seq);
+    }
+}
+
 #[cfg(test)]
 #[path = "net_thread_compat_tests.rs"]
 mod thread_compat_tests;
@@ -2114,6 +2235,7 @@ mod cell_shift_transport_tests;
 #[path = "net_cell_shift_fence_tests.rs"]
 mod cell_shift_fence_tests;
 
+#[derive(Clone)]
 enum HostComment {
     Thread(sheetcore::notes::ThreadedComment),
     Note(sheetcore::notes::Note),
@@ -3688,6 +3810,64 @@ fn remap_grid_sheets_remove<T: Clone>(
     }
 }
 
+fn remap_grid_sheets_reorder<T: Clone>(
+    grid: &SharedGrid<T>,
+    from: usize,
+    to: usize,
+    mut relocate: impl FnMut(&mut Arc<T>, usize),
+) {
+    if from == to {
+        return;
+    }
+    let lo = from.min(to);
+    let hi = from.max(to);
+    let mut guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+    let source = guard.clone();
+    let mut moved = Vec::new();
+    let target = Arc::make_mut(&mut guard);
+    for (&key, val) in source.range((lo, 0, 0)..=(hi, u32::MAX, u32::MAX)) {
+        target.remove_cow(&key);
+        let ns = sheetcore::sync::remap_sheet_index_reorder(key.0, from, to);
+        let mut next = val.clone();
+        relocate(&mut next, ns);
+        moved.push(((ns, key.1, key.2), next));
+    }
+    for (k, val) in moved {
+        target.insert_cow(k, val);
+    }
+}
+
+fn remap_grid_sheets_duplicate<T: Clone>(
+    grid: &SharedGrid<T>,
+    from: usize,
+    to: usize,
+    mut relocate: impl FnMut(&mut Arc<T>, usize),
+) {
+    let mut guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+    let source = guard.clone();
+    let mut cloned = Vec::new();
+    for (&(_, r, c), val) in source.range((from, 0, 0)..=(from, u32::MAX, u32::MAX)) {
+        let mut dup = val.clone();
+        relocate(&mut dup, to);
+        cloned.push(((to, r, c), dup));
+    }
+    let mut moved = Vec::new();
+    let target = Arc::make_mut(&mut guard);
+    for (&key, val) in source.range((to, 0, 0)..) {
+        target.remove_cow(&key);
+        let ns = key.0 + 1;
+        let mut next = val.clone();
+        relocate(&mut next, ns);
+        moved.push(((ns, key.1, key.2), next));
+    }
+    for (k, val) in moved {
+        target.insert_cow(k, val);
+    }
+    for (k, val) in cloned {
+        target.insert_cow(k, val);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remap_host_sheets_insert(
     baseline: &SharedBaseline,
@@ -3906,6 +4086,423 @@ fn remap_host_sheets_remove(
                 *s = usize::MAX;
             } else if *s != usize::MAX && *s > at {
                 *s -= 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_rename(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    idx: usize,
+    old_name: &str,
+    new_name: &str,
+) {
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = names.get_mut(idx) {
+            *slot = new_name.to_string();
+        }
+    }
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).rename_sheet(idx, old_name, new_name);
+        }
+    }
+    let keys: Vec<_> = formula_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    for grid in [state, delta_ops] {
+        let mut guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+        let mut updates = Vec::new();
+        for key in &keys {
+            if let Some(op) = guard.get(key)
+                && let Some(formula) = op.sheet_renamed_formula(old_name, new_name)
+            {
+                let mut next = op.clone();
+                Arc::make_mut(&mut next).formula = Some(Arc::from(formula));
+                updates.push((*key, next));
+            }
+        }
+        if !updates.is_empty() {
+            let target = Arc::make_mut(&mut guard);
+            for (k, v) in updates {
+                target.insert_cow(k, v);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_delete_with_formulas(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    threads: &HostThreads,
+    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    at: usize,
+) {
+    let pre_order = sheet_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let old_name = pre_order.get(at).cloned().unwrap_or_default();
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let new_count = {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        if at < names.len() {
+            names.remove(at);
+        }
+        names.len()
+    };
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).delete_sheet_with_formulas(at, &old_name, &pre_order);
+        }
+    }
+    let keys_after: Vec<_> = {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *fk);
+        *fk = old
+            .into_iter()
+            .filter_map(|(s, r, c)| {
+                if s < at {
+                    Some((s, r, c))
+                } else if s > at {
+                    Some((s - 1, r, c))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        fk.iter().copied().collect()
+    };
+    for cells in [state, delta_ops] {
+        remap_grid_sheets_remove(cells, at, 1, |value, ns| {
+            Arc::make_mut(value).sheet = ns;
+        });
+        if !old_name.is_empty() && !keys_after.is_empty() {
+            let mut guard = cells.lock().unwrap_or_else(|e| e.into_inner());
+            let mut updates = Vec::new();
+            for key in &keys_after {
+                if let Some(op) = guard.get(key)
+                    && let Some(formula) = op.sheet_deleted_formula(&old_name, &pre_order)
+                {
+                    let mut next = op.clone();
+                    Arc::make_mut(&mut next).formula = Some(Arc::from(formula));
+                    updates.push((*key, next));
+                }
+            }
+            if !updates.is_empty() {
+                let target = Arc::make_mut(&mut guard);
+                for (k, v) in updates {
+                    target.insert_cow(k, v);
+                }
+            }
+        }
+    }
+    for st in [styles, delta_styles] {
+        remap_grid_sheets_remove(st, at, 1, |_, _| {});
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_sheets_delete(at, 1);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let clamp_max = new_count.saturating_sub(1);
+        for cur in cm.values_mut() {
+            if cur.sheet > at {
+                cur.sheet -= 1;
+            } else if cur.sheet == at {
+                cur.sheet = at.min(clamp_max);
+            }
+        }
+    }
+    {
+        let mut tm = threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !tm.is_empty() {
+            let old = std::mem::take(&mut *tm);
+            *tm = old
+                .into_iter()
+                .filter_map(|((s, r, c), v)| {
+                    if s < at {
+                        Some(((s, r, c), v))
+                    } else if s > at {
+                        Some(((s - 1, r, c), v))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+    }
+    {
+        let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain_mut(|(msh, ..)| {
+            if *msh == at {
+                false
+            } else {
+                if *msh > at {
+                    *msh -= 1;
+                }
+                true
+            }
+        });
+    }
+    {
+        let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.retain_mut(|(msh, _)| {
+            if *msh == at {
+                false
+            } else {
+                if *msh > at {
+                    *msh -= 1;
+                }
+                true
+            }
+        });
+    }
+    {
+        let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, _) in hist.iter_mut() {
+            if *s == at {
+                *s = usize::MAX;
+            } else if *s != usize::MAX && *s > at {
+                *s -= 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_reorder(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    threads: &HostThreads,
+    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    from: usize,
+    to: usize,
+) {
+    if from == to {
+        return;
+    }
+    let map = |s: usize| sheetcore::sync::remap_sheet_index_reorder(s, from, to);
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        if from < names.len() && to < names.len() {
+            let item = names.remove(from);
+            names.insert(to, item);
+        }
+    }
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).reorder_sheet(from, to);
+        }
+    }
+    {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *fk);
+        *fk = old.into_iter().map(|(s, r, c)| (map(s), r, c)).collect();
+    }
+    for cells in [state, delta_ops] {
+        remap_grid_sheets_reorder(cells, from, to, |value, ns| {
+            Arc::make_mut(value).sheet = ns;
+        });
+    }
+    for st in [styles, delta_styles] {
+        remap_grid_sheets_reorder(st, from, to, |_, _| {});
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reorder_sheet(from, to);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        for cur in cm.values_mut() {
+            cur.sheet = map(cur.sheet);
+        }
+    }
+    {
+        let mut tm = threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !tm.is_empty() {
+            let old = std::mem::take(&mut *tm);
+            *tm = old
+                .into_iter()
+                .map(|((s, r, c), v)| ((map(s), r, c), v))
+                .collect();
+        }
+    }
+    {
+        let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
+        for (msh, ..) in m.iter_mut() {
+            *msh = map(*msh);
+        }
+    }
+    {
+        let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
+        for (msh, _) in log.iter_mut() {
+            *msh = map(*msh);
+        }
+    }
+    {
+        let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, _) in hist.iter_mut() {
+            if *s != usize::MAX {
+                *s = map(*s);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_duplicate(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    threads: &HostThreads,
+    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    from: usize,
+    to: usize,
+    new_name: &str,
+) {
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = to.min(names.len());
+        names.insert(pos, new_name.to_string());
+    }
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).duplicate_sheet(from, to, new_name);
+        }
+    }
+    {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let cloned: Vec<_> = fk
+            .range((from, 0, 0)..=(from, u32::MAX, u32::MAX))
+            .map(|&(_, r, c)| (to, r, c))
+            .collect();
+        let old = std::mem::take(&mut *fk);
+        *fk = old
+            .into_iter()
+            .map(|(s, r, c)| (if s >= to { s + 1 } else { s }, r, c))
+            .chain(cloned)
+            .collect();
+    }
+    for cells in [state, delta_ops] {
+        remap_grid_sheets_duplicate(cells, from, to, |value, ns| {
+            Arc::make_mut(value).sheet = ns;
+        });
+    }
+    for st in [styles, delta_styles] {
+        remap_grid_sheets_duplicate(st, from, to, |_, _| {});
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_sheets_insert(to, 1);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        for cur in cm.values_mut() {
+            if cur.sheet >= to {
+                cur.sheet += 1;
+            }
+        }
+    }
+    {
+        let mut tm = threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !tm.is_empty() {
+            let cloned: Vec<_> = tm
+                .iter()
+                .filter(|&(&(s, _, _), _)| s == from)
+                .map(|(&(_, r, c), v)| ((to, r, c), v.clone()))
+                .collect();
+            let old = std::mem::take(&mut *tm);
+            *tm = old
+                .into_iter()
+                .map(|((s, r, c), v)| ((if s >= to { s + 1 } else { s }, r, c), v))
+                .chain(cloned)
+                .collect();
+        }
+    }
+    {
+        let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
+        let cloned: Vec<_> = m
+            .iter()
+            .filter(|&&(msh, ..)| msh == from)
+            .map(|&(_, r1, c1, r2, c2, on)| (to, r1, c1, r2, c2, on))
+            .collect();
+        for (msh, ..) in m.iter_mut() {
+            if *msh >= to {
+                *msh += 1;
+            }
+        }
+        m.extend(cloned);
+    }
+    {
+        let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
+        let cloned: Vec<_> = log
+            .iter()
+            .filter(|(msh, kind)| {
+                *msh == from && !matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_))
+            })
+            .map(|(_, kind)| (to, kind.clone()))
+            .collect();
+        for (msh, _) in log.iter_mut() {
+            if *msh >= to {
+                *msh += 1;
+            }
+        }
+        log.extend(cloned);
+    }
+    {
+        let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, _) in hist.iter_mut() {
+            if *s != usize::MAX && *s >= to {
+                *s += 1;
             }
         }
     }
@@ -5097,6 +5694,19 @@ impl Net {
     }
     pub(crate) fn supports_validation_sync(&self) -> bool {
         self.supports_conditional_paste() && self.validation_sync_cap.load(Ordering::Acquire)
+    }
+    pub(crate) fn supports_sheet_tab_tx(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_sheet_tab_tx())
+            })
+        } else {
+            self.supports_room_tx()
+                && self.supports_full_tx_overlay()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_SHEET_TAB_TX
+                })
+        }
     }
     pub fn protocol_negotiation(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
         *lock_unpoison(&self.protocol_negotiation)
@@ -10853,7 +11463,9 @@ fn join_session(
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
-                                if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
+                                if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_))
+                                    || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
+                                {
                                     shift_seq = shift_seq.max(seq);
                                 }
                                 let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: false });
@@ -13398,8 +14010,12 @@ mod integrity_tests {
                 nonce,
                 salt: sheetcore::wire::b64_encode(&salt),
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
-                protocol_gen: 0,
-                min_protocol_gen: 0,
+                protocol_gen: if record_moves {
+                    sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
+                } else {
+                    0
+                },
+                min_protocol_gen: if record_moves { 1 } else { 0 },
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
 
@@ -13417,7 +14033,11 @@ mod integrity_tests {
 
             // 旧宿主回传不含 binary_v3 字段的传统 Welcome + 空 Snapshot（v2 文本行）
             let mut welcome = serde_json::json!({"t":"Welcome","site":5,"doc":"doc","peers":[[1,"Host",1]],"delta_sync":false,"batch_ops":true,"clock":1});
-            if record_moves { welcome["reorder_tx"] = true.into(); }
+            if record_moves {
+                welcome["reorder_tx"] = true.into();
+                welcome["protocol_gen"] = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED.into();
+                welcome["min_protocol_gen"] = 1u16.into();
+            }
             write_line(&mut w, &host_sess.seal(&welcome.to_string())).unwrap();
             if !record_moves { return; }
             let snap = serde_json::to_string(&Msg::Snapshot { ops: Vec::new() }).unwrap();
@@ -14713,8 +15333,8 @@ mod integrity_tests {
                 host_notice,
                 Some(NetEvent::ProtocolUpgradeNotice {
                     negotiation: sheetcore::sync::ProtocolNegotiation::UpgradeRecommended {
-                        local_gen: 3,
-                        peer_gen: 2,
+                        local_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                        peer_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                         ..
                     },
                     ref message,
@@ -14778,7 +15398,7 @@ mod integrity_tests {
             ));
             let welcome = serde_json::json!({
                 "t": "Welcome", "site": 2, "doc": "doc", "peers": [[1, "Gen2Host", 1]],
-                "protocol_gen": 2, "min_protocol_gen": 1,
+                "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, "min_protocol_gen": 1,
                 "delta_sync": false, "clock": 1, "batch_ops": true, "reorder_tx": true,
                 "binary_v3": false, "compact_v3": false
             });
@@ -14829,7 +15449,12 @@ mod integrity_tests {
         let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
         for (site, pgen, pmin, expect_substr) in [
             (2, 1u16, 1u16, "升级客户端"),
-            (3, 5u16, 4u16, "升级宿主"),
+            (
+                3,
+                sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
+                sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
+                "升级宿主",
+            ),
         ] {
             let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -14884,8 +15509,8 @@ mod integrity_tests {
                     nonce: 12,
                     salt: sheetcore::wire::b64_encode(&[1u8; 16]),
                     room_salt: sheetcore::wire::b64_encode(&[2u8; 16]),
-                    protocol_gen: 5,
-                    min_protocol_gen: 4,
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
                 })
                 .unwrap(),
                 "升级客户端",
@@ -14986,8 +15611,8 @@ mod integrity_tests {
                     nonce: 200,
                     salt: sheetcore::wire::b64_encode(&[8u8; 16]),
                     room_salt: sheetcore::wire::b64_encode(&[9u8; 16]),
-                    protocol_gen: 5,
-                    min_protocol_gen: 4,
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
                 };
                 let _ = write_line(&mut stream, &serde_json::to_string(&ch).unwrap());
                 std::thread::sleep(Duration::from_millis(150));
@@ -15005,8 +15630,9 @@ mod integrity_tests {
         assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
         assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::Disconnected(_))).is_some());
         let reconn_denied = wait_event(&guest, 6000, |e| matches!(e, NetEvent::Denied(_)));
+        let expected_gen_label = format!("第 {} 代", sheetcore::sync::PROTOCOL_GEN_CURRENT + 1);
         assert!(
-            matches!(reconn_denied, Some(NetEvent::Denied(ref r)) if r.contains("升级客户端") && r.contains("第 4 代")),
+            matches!(reconn_denied, Some(NetEvent::Denied(ref r)) if r.contains("升级客户端") && r.contains(&expected_gen_label)),
             "reconnect to incompatible host must emit Denied with upgrade guidance, got {reconn_denied:?}"
         );
         assert!(guest.protocol_negotiation().is_some_and(|n| n.is_rejected()));

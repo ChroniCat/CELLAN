@@ -2174,6 +2174,26 @@ impl TxAction {
                         }
                         focus = (dst, previous_focus.1, previous_focus.2);
                     }
+                    SheetTabChange::Visibility { before, after } => {
+                        let target_vis = if redo { *after } else { *before };
+                        let expected_vis = if redo { *before } else { *after };
+                        let sheet = wb.sheets.get(*index)?;
+                        if sheet.identity != *identity || sheet.visibility() != expected_vis {
+                            return None;
+                        }
+                        if !crate::sheet_ops::set_sheet_visibility(wb, *index, target_vis) {
+                            return None;
+                        }
+                        focus = if target_vis == crate::model::SheetVisibility::Visible {
+                            (*index, previous_focus.1, previous_focus.2)
+                        } else {
+                            wb.sheets
+                                .iter()
+                                .enumerate()
+                                .position(|(k, s)| k != *index && !s.is_hidden())
+                                .map_or(focus, |next| (next, 0, 0))
+                        };
+                    }
                 }
                 wb.dirty = true;
                 Some((
@@ -5035,7 +5055,8 @@ impl UndoStack {
                 }
                 SheetTabChange::Append { .. }
                 | SheetTabChange::Insert { .. }
-                | SheetTabChange::Move { .. } => 0,
+                | SheetTabChange::Move { .. }
+                | SheetTabChange::Visibility { .. } => 0,
             },
             TxDelta::Meta(edit) => {
                 128
@@ -5671,6 +5692,7 @@ impl UndoStack {
             crate::tx::TxPatch::ConditionalPaste(p) => p.cells.iter().find(|c|c.sheet==p.destination)
                 .map_or((p.destination,0,0),|c|(c.sheet,c.row,c.col)),
             crate::tx::TxPatch::DefinedNames(p) => (p.target_sheet(), 0, 0),
+            crate::tx::TxPatch::SheetTab(p) => (p.target_sheet(), 0, 0),
         };
         self.push_tx_delta(
             label,
@@ -5714,6 +5736,7 @@ impl UndoStack {
                 _,
                 TxAction {
                     delta: crate::tx::TxDelta::RoomPatch {
+                        patch,
                         sheet_ids,
                         ownership_conflict,
                         ..
@@ -5721,9 +5744,13 @@ impl UndoStack {
                     ..
                 }
             )) if (!offline || !*ownership_conflict)
-                && sheet_ids
-                    .iter()
-                    .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+                && if matches!(&**patch, crate::tx::TxPatch::SheetTab(_)) {
+                    patch.matches(wb, redo)
+                } else {
+                    sheet_ids
+                        .iter()
+                        .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+                }
         )
     }
 

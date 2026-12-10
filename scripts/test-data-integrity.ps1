@@ -94,7 +94,9 @@ try {
         "general_wide_columns_preserve_tiny_nonzero_values",
         "table_calculated_column_formulas_match_ordered_insertions",
         "subtotal_inserts_keep_cross_sheet_ranges_and_biff8_journal_in_sync",
-        "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols")
+        "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols",
+        "room_tx::sheet_tab_tests::sheet_tab_patch_covers_insert_rename_move_visibility_duplicate_delete_and_cas",
+        "room_tx::sheet_tab_tests::sync_sheet_tab_mirrors_reorder_rename_delete_duplicate_and_sheet_locks")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -523,7 +525,11 @@ try {
         "singleline_and_multiline_inputs_guard_ime_enter_and_expose_context_menu",
         "modal_window_text_input_ime_enter_does_not_blur_or_trigger_primary_button",
         "bare_text_edit_must_use_ui_kit",
-        "legacy_scattered_focus_and_sidebar_fields_must_not_reappear")
+        "legacy_scattered_focus_and_sidebar_fields_must_not_reappear",
+        "collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_delegated_save",
+        "collab_sheet_tab_delete_lock_conflict_lock_structure_and_last_visible_are_atomic_noops",
+        "collab_sheet_tab_undo_redo_and_modified_insert_cas_refusal",
+        "collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

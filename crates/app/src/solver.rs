@@ -998,8 +998,8 @@ impl SheetApp {
     }
 
     fn create_solver_answer_report(&mut self, answer: &Answer) -> R<String> {
-        if self.net.is_some() {
-            return Err("协作会话中暂不支持新建答案报告工作表".into());
+        if !self.can_change_sheets() {
+            return Err(self.status.clone());
         }
         let mut n = 1usize;
         let name = loop {

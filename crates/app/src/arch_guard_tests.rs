@@ -2137,10 +2137,10 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/ribbon/actions.rs", 14),
-    ("crates/app/src/small_dialogs/cell_sheet.rs", 4),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 3),
     ("crates/app/src/small_dialogs/review_security.rs", 12),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 8),
-    ("crates/app/src/structural_ops.rs", 18),
+    ("crates/app/src/structural_ops.rs", 17),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
     ("crates/app/src/wps_tools.rs", 4),
@@ -2190,12 +2190,12 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/recalc_sched.rs", 1),
     ("crates/app/src/ribbon/actions.rs", 11),
-    ("crates/app/src/small_dialogs/cell_sheet.rs", 10),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 9),
     ("crates/app/src/small_dialogs/review_security.rs", 15),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 8), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/spark_edit.rs", 4),
-    ("crates/app/src/structural_ops.rs", 26),
+    ("crates/app/src/structural_ops.rs", 25),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/workbook_views.rs", 1),
     ("crates/app/src/wps_menus.rs", 26),

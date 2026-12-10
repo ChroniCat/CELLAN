@@ -24,7 +24,7 @@ fn spawn_overlay_capture(
     }
 }
 
-struct PreStructSheetCoverage {
+pub(crate) struct PreStructSheetCoverage {
     identity: u64,
     layout_ok: bool,
     tables_ok: bool,
@@ -41,9 +41,13 @@ struct PreStructSheetCoverage {
     pictures_ok: bool,
     textboxes_ok: bool,
     foreign_anchors_ok: bool,
+    visibility_ok: bool,
+    tab_color_ok: bool,
+    protect_ok: bool,
+    outline_pr_ok: bool,
 }
 
-struct PreStructCoverage {
+pub(crate) struct PreStructCoverage {
     was_shared_only: bool,
     was_names_covered: bool,
     was_pivots_covered: bool,
@@ -51,7 +55,7 @@ struct PreStructCoverage {
 }
 
 impl SheetApp {
-    fn capture_pre_structural_coverage(&self) -> PreStructCoverage {
+    pub(crate) fn capture_pre_structural_coverage(&self) -> PreStructCoverage {
         let doc_uid = self.doc_uid;
         let wb = &self.wb;
         let collab = &self.doc.collab;
@@ -99,6 +103,14 @@ impl SheetApp {
                     textboxes_ok: !sh.textboxes_dirty || sm.is_some_and(|m| m.covers_textboxes(sh)),
                     foreign_anchors_ok: !sh.foreign_anchors_dirty
                         || sm.is_some_and(|m| m.covers_foreign_anchors(sh)),
+                    visibility_ok: !sh.hidden_dirty
+                        || sm.is_some_and(|m| m.covers_visibility(sh)),
+                    tab_color_ok: !sh.tab_color_dirty
+                        || sm.is_some_and(|m| m.covers_tab_color(sh)),
+                    protect_ok: !sh.protect_dirty
+                        || sm.is_some_and(|m| m.covers_protection(sh)),
+                    outline_pr_ok: !sh.outline_pr_dirty
+                        || sm.is_some_and(|m| m.covers_outline_pr(sh)),
                 }
             })
             .collect();
@@ -111,6 +123,18 @@ impl SheetApp {
     }
 
     fn record_post_structural_coverage(&mut self, pre: PreStructCoverage) {
+        self.record_post_structural_coverage_impl(pre, false);
+    }
+
+    pub(crate) fn record_post_sheet_tab_coverage(&mut self, pre: PreStructCoverage) {
+        self.record_post_structural_coverage_impl(pre, true);
+    }
+
+    fn record_post_structural_coverage_impl(
+        &mut self,
+        pre: PreStructCoverage,
+        include_new_sheets: bool,
+    ) {
         let doc_uid = self.doc_uid;
         if pre.was_shared_only {
             self.doc.collab.shared_cell_generation = Some((doc_uid, self.doc_gen));
@@ -129,8 +153,32 @@ impl SheetApp {
         }
         for si in 0..self.wb.sheets.len() {
             let id = self.wb.sheets[si].identity;
-            let Some(pre_sh) = pre.sheets.iter().find(|s| s.identity == id) else {
-                continue;
+            let fallback_new = PreStructSheetCoverage {
+                identity: id,
+                layout_ok: true,
+                tables_ok: true,
+                dv_ok: true,
+                cf_ok: true,
+                record_ok: true,
+                row_styles_ok: true,
+                col_styles_ok: true,
+                freeze_ok: true,
+                page_ok: true,
+                ignored_errors_ok: true,
+                charts_ok: true,
+                sparklines_ok: true,
+                pictures_ok: true,
+                textboxes_ok: true,
+                foreign_anchors_ok: true,
+                visibility_ok: true,
+                tab_color_ok: true,
+                protect_ok: true,
+                outline_pr_ok: true,
+            };
+            let pre_sh = match pre.sheets.iter().find(|s| s.identity == id) {
+                Some(found) => found,
+                None if include_new_sheets => &fallback_new,
+                None => continue,
             };
             if pre_sh.layout_ok && self.wb.sheets[si].layout_dirty {
                 self.mark_sheet_layout_synced(si, true);
@@ -164,7 +212,11 @@ impl SheetApp {
                 || (pre_sh.sparklines_ok && sh.sparklines_dirty)
                 || (pre_sh.pictures_ok && sh.pictures_dirty)
                 || (pre_sh.textboxes_ok && sh.textboxes_dirty)
-                || (pre_sh.foreign_anchors_ok && sh.foreign_anchors_dirty);
+                || (pre_sh.foreign_anchors_ok && sh.foreign_anchors_dirty)
+                || (pre_sh.visibility_ok && sh.hidden_dirty)
+                || (pre_sh.tab_color_ok && sh.tab_color_dirty)
+                || (pre_sh.protect_ok && sh.protect_dirty)
+                || (pre_sh.outline_pr_ok && sh.outline_pr_dirty);
             if need_sm {
                 let entry = self
                     .doc
@@ -201,6 +253,22 @@ impl SheetApp {
                 }
                 if pre_sh.foreign_anchors_ok && sh.foreign_anchors_dirty {
                     entry.foreign_anchors = Some(sh.foreign_anchors.clone());
+                }
+                if pre_sh.visibility_ok && sh.hidden_dirty {
+                    entry.visibility = Some(sh.visibility());
+                }
+                if pre_sh.tab_color_ok && sh.tab_color_dirty {
+                    entry.tab_color = Some(sh.tab_color);
+                }
+                if pre_sh.protect_ok && sh.protect_dirty {
+                    entry.protection = Some(sh.protection.clone());
+                }
+                if pre_sh.outline_pr_ok && sh.outline_pr_dirty {
+                    entry.outline_pr = Some((
+                        sh.outline_summary_below,
+                        sh.outline_summary_right,
+                        sh.outline_symbols,
+                    ));
                 }
             }
         }
@@ -504,13 +572,17 @@ impl SheetApp {
                 }
                 net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq, first_ts } => {
                     if snapshot {
-                        if self.net.as_ref().is_some_and(|n| n.site == site)
-                            && let sheetcore::tx::RoomTxPatch::ConditionalPaste(p) = &*patch
-                            && !p.cells.is_empty()
-                        {
-                            self.doc.collab.shift_intro
-                                .committed_shift_ts_ranges
-                                .push((first_ts, first_ts + p.cells.len() as u64 - 1));
+                        if self.net.as_ref().is_some_and(|n| n.site == site) {
+                            let op_count = patch.cell_op_count_for_phase(
+                                !matches!(phase, sheetcore::sync::CellShiftPhase::Undo),
+                            );
+                            if op_count > 0 && first_ts > 0 {
+                                self.doc
+                                    .collab
+                                    .shift_intro
+                                    .committed_shift_ts_ranges
+                                    .push((first_ts, first_ts + op_count as u64 - 1));
+                            }
                         }
                         self.doc.collab.shift_intro.room_tx_receipt = Some((id, phase, patch));
                     } else {
@@ -520,8 +592,11 @@ impl SheetApp {
                             *patch,
                             sheetcore::tx::RoomTxPatch::AxisPermute(_)
                                 | sheetcore::tx::RoomTxPatch::CellShift(_)
+                        ) || matches!(
+                            &*patch,
+                            sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
                         );
-                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock,first_ts)
+                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts)
                             && needs_ack
                         {
                             if let Some(net) = &self.net {

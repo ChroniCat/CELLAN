@@ -371,6 +371,10 @@ pub(crate) struct SharedStructuralMetadata {
     pub(crate) pictures: Option<Vec<sheetcore::pic::Picture>>,
     pub(crate) textboxes: Option<Vec<sheetcore::textbox::TextBox>>,
     pub(crate) foreign_anchors: Option<Vec<sheetcore::textbox::ForeignAnchor>>,
+    pub(crate) visibility: Option<sheetcore::model::SheetVisibility>,
+    pub(crate) tab_color: Option<Option<[u8; 3]>>,
+    pub(crate) protection: Option<Option<sheetcore::protection::SheetProtection>>,
+    pub(crate) outline_pr: Option<(bool, bool, bool)>,
 }
 
 impl SharedStructuralMetadata {
@@ -424,6 +428,29 @@ impl SharedStructuralMetadata {
                 .foreign_anchors
                 .as_ref()
                 .is_some_and(|f| *f == sh.foreign_anchors)
+    }
+
+    pub(crate) fn covers_visibility(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.hidden_dirty || self.visibility.is_some_and(|v| v == sh.visibility())
+    }
+
+    pub(crate) fn covers_tab_color(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.tab_color_dirty || self.tab_color.is_some_and(|c| c == sh.tab_color)
+    }
+
+    pub(crate) fn covers_protection(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.protect_dirty || self.protection.as_ref().is_some_and(|p| *p == sh.protection)
+    }
+
+    pub(crate) fn covers_outline_pr(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.outline_pr_dirty
+            || self.outline_pr.is_some_and(|o| {
+                o == (
+                    sh.outline_summary_below,
+                    sh.outline_summary_right,
+                    sh.outline_symbols,
+                )
+            })
     }
 }
 

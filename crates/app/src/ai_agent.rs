@@ -1916,10 +1916,17 @@ impl SheetApp {
                         sheet: sheetcore::model::Sheet::new(name),
                     },
                 );
-                if self.execute_local_tx(intent, None, previous_focus).is_err() {
-                    return ("新建工作表失败".into(), json!({"ok": false, "error": "名称无效或已存在"}));
+                match self.execute_local_tx(intent, None, previous_focus) {
+                    Ok(_) => (format!("新建工作表「{name}」"), json!({"ok": true, "sheet": name})),
+                    Err(sheetcore::tx::TxError::CollabRejected) => (
+                        "新建工作表失败".into(),
+                        json!({"ok": false, "error": self.status}),
+                    ),
+                    Err(_) => (
+                        "新建工作表失败".into(),
+                        json!({"ok": false, "error": "名称无效或已存在"}),
+                    ),
                 }
-                (format!("新建工作表「{name}」"), json!({"ok": true, "sheet": name}))
             }
             "switch" => {
                 if let Some(i) = self.resolve_sheet_index(Some(name)) {
@@ -1944,13 +1951,20 @@ impl SheetApp {
                         name: new_name.to_string(),
                     },
                 );
-                if self.execute_local_tx(intent, None, focus).is_err() {
-                    return ("重命名失败".into(), json!({"ok": false, "error": "目标名称无效或重名"}));
+                match self.execute_local_tx(intent, None, focus) {
+                    Ok(_) => (
+                        format!("重命名「{name}」→「{new_name}」"),
+                        json!({"ok": true, "sheet": new_name}),
+                    ),
+                    Err(sheetcore::tx::TxError::CollabRejected) => (
+                        "重命名失败".into(),
+                        json!({"ok": false, "error": self.status}),
+                    ),
+                    Err(_) => (
+                        "重命名失败".into(),
+                        json!({"ok": false, "error": "目标名称无效或重名"}),
+                    ),
                 }
-                (
-                    format!("重命名「{name}」→「{new_name}」"),
-                    json!({"ok": true, "sheet": new_name}),
-                )
             }
             _ => ("工作表操作失败".into(), json!({"ok": false, "error": "未知 op"})),
         }

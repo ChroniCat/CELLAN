@@ -3398,8 +3398,8 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
             nonce,
             salt: sheetcore::wire::b64_encode(&salt),
             room_salt: sheetcore::wire::b64_encode(&room_salt),
-            protocol_gen: 0,
-            min_protocol_gen: 0,
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            min_protocol_gen: 1,
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -3423,6 +3423,8 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
         };
         send_json(json!({
             "t": "Welcome",
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "min_protocol_gen": 1,
             "reorder_tx": true,
             "site": 2,
             "doc": "doc",
@@ -4652,8 +4654,8 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
         let net = guest.net.as_ref().unwrap();
         let reason = ProtocolNegotiation::RejectedTooOld {
             local_gen: PROTOCOL_GEN_CURRENT,
-            peer_gen: 5,
-            min_required: 4,
+            peer_gen: PROTOCOL_GEN_CURRENT + 2,
+            min_required: PROTOCOL_GEN_CURRENT + 1,
         }
         .denial_message(sheetcore::sync::ProtocolRole::Guest)
         .unwrap();
@@ -4909,5 +4911,729 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
         Value::Text("单机继续编辑".into())
     );
 
+    host.leave_session();
+}
+
+#[cfg(test)]
+fn poll_peers_until(
+    peers: &mut [&mut SheetApp],
+    timeout_ms: u64,
+    what: &str,
+    mut cond: impl FnMut(&[&mut SheetApp]) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        for p in peers.iter_mut() {
+            p.poll_net();
+        }
+        if cond(peers) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let states: Vec<String> = peers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let names: Vec<String> = p
+                        .wb
+                        .sheets
+                        .iter()
+                        .map(|s| format!("{}({})", s.name, if s.is_hidden() { "H" } else { "V" }))
+                        .collect();
+                    format!(
+                        "peer[{i}]: idx={} sheets={names:?} status={:?} lost={} joined={} snap={}",
+                        p.sheet_idx,
+                        p.status,
+                        p.doc.collab.room_lost,
+                        p.doc.collab.joined_doc,
+                        p.doc.collab.in_snapshot
+                    )
+                })
+                .collect();
+            panic!("timed out waiting for {what}: {}", states.join(" | "));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+fn join_extra_peer(
+    env: &crate::test_env::TestEnv,
+    addr: &str,
+    site: u32,
+    name: &str,
+    baseline: Option<&sheetcore::Workbook>,
+    shared_path: Option<&std::path::Path>,
+) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    if let Some(wb) = baseline {
+        app.wb = wb.clone();
+    }
+    if let Some(path) = shared_path {
+        app.wb.path = Some(path.to_path_buf());
+        app.doc.collab.shared_client_source = Some((app.doc_uid, path.to_path_buf()));
+    } else {
+        app.wb.path = Some(env.path(&format!("peer-{site}.xlsx")));
+    }
+    app.net = Some(crate::net::join(site, name.into(), "doc".into(), addr, "sort".into()).unwrap());
+    app.doc.collab.peer = Some(sheetcore::sync::Peer::new(site));
+    app.undo.set_site(site);
+    app
+}
+
+#[cfg(test)]
+fn sheet_summary(app: &SheetApp) -> Vec<(String, bool)> {
+    app.wb
+        .sheets
+        .iter()
+        .map(|s| (s.name.clone(), s.is_hidden()))
+        .collect()
+}
+
+#[test]
+fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_delegated_save() {
+    use sheetcore::{Cell, Sheet, Value};
+
+    let env = crate::test_env::TestEnv::new("collab-sheet-tab-full-perms");
+    let shared_path = env.path("shared-multi-sheet.xlsx");
+
+    let seed_book = |wb: &mut sheetcore::Workbook| {
+        wb.sheets[0].name = "Alpha".into();
+        wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        let mut beta = Sheet::new("Beta");
+        beta.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Alpha!B1*2".into()),
+            },
+        );
+        wb.sheets.push(beta);
+        let mut gamma = Sheet::new("Gamma");
+        gamma.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SUM(Alpha:Gamma!B1)".into()),
+            },
+        );
+        wb.sheets.push(gamma);
+        sheetcore::formula::recalc_all(wb);
+    };
+
+    let (mut host, mut guest1) = sort_apps_with_baseline(&env, seed_book);
+    sheetcore::xlsx::save_atomic(&shared_path, &host.wb).unwrap();
+    let baseline_copy = sheetcore::xlsx::load(&shared_path).unwrap();
+    guest1.wb.path = Some(shared_path.clone());
+    guest1.doc.collab.shared_client_source = Some((guest1.doc_uid, shared_path.clone()));
+    guest1.wb.dirty = false;
+    guest1.doc.collab.shared_cell_generation = Some((guest1.doc_uid, guest1.doc_gen));
+
+    let addr = guest1.net.as_ref().unwrap().addr.clone();
+    let mut guest2 = join_extra_peer(
+        &env,
+        &addr,
+        3,
+        "Guest2",
+        Some(&baseline_copy),
+        Some(&shared_path),
+    );
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest2 joins room",
+        |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
+    );
+
+    // 1. Both Host and Guest have equal full sheet-tab UI permissions!
+    assert_eq!(host.sheet_structure_unavailable_reason(), None);
+    assert_eq!(guest1.sheet_structure_unavailable_reason(), None);
+    assert!(
+        guest1
+            .tab_ctx_menu_rows(0)
+            .iter()
+            .filter(|r| matches!(
+                r.act,
+                Some(
+                    crate::ctx_menu_ops::CtxAct::InsertSheet
+                        | crate::ctx_menu_ops::CtxAct::RenameSheet
+                        | crate::ctx_menu_ops::CtxAct::DeleteSheet
+                        | crate::ctx_menu_ops::CtxAct::CopySheet
+                        | crate::ctx_menu_ops::CtxAct::MoveSheet
+                        | crate::ctx_menu_ops::CtxAct::HideSheet
+                )
+            ))
+            .all(|r| r.enabled),
+        "guest must have all sheet-tab menu actions enabled"
+    );
+
+    // 2. Guest1 adds a sheet
+    guest1.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest add_sheet converges",
+        |p| {
+            p.iter().all(|a| {
+                sheet_summary(a)
+                    == vec![
+                        ("Alpha".into(), false),
+                        ("Beta".into(), false),
+                        ("Gamma".into(), false),
+                        ("Sheet4".into(), false),
+                    ]
+            })
+        },
+    );
+    assert_eq!(guest1.sheet_idx, 3, "initiator should focus newly added sheet");
+
+    // 3. Guest1 renames Alpha -> Sales 2026 (cross-sheet formula rewrite + recalc!)
+    assert!(guest1.set_sheet_name(0, "Sales 2026"));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest rename converges with formula rewrite",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheets[0].name == "Sales 2026"
+                    && a.wb.sheets[1]
+                        .get(0, 0)
+                        .and_then(|c| c.formula.as_deref().map(str::to_string))
+                        .as_deref()
+                        == Some("='Sales 2026'!B1*2")
+                    && a.wb.sheets[1].value(0, 0) == Value::Number(20.0)
+            })
+        },
+    );
+
+    // 4. Guest1 moves Gamma (idx 2) before Beta (target 1)
+    assert!(guest1.move_sheet_to(2, 1));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest move_sheet_to converges",
+        |p| {
+            p.iter().all(|a| {
+                sheet_summary(a)
+                    == vec![
+                        ("Sales 2026".into(), false),
+                        ("Gamma".into(), false),
+                        ("Beta".into(), false),
+                        ("Sheet4".into(), false),
+                    ]
+            })
+        },
+    );
+
+    // 5. Guest1 duplicates Sales 2026 (idx 0 -> idx 1) preserving cell value
+    guest1.duplicate_sheet(0);
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest duplicate_sheet converges",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheets.len() == 5
+                    && a.wb.sheets[1].name == "Sales 2026 (2)"
+                    && a.wb.sheets[1].value(0, 1) == Value::Number(10.0)
+            })
+        },
+    );
+
+    // 6. Guest1 hides Sheet4 (idx 4) then unhides it
+    guest1.switch_sheet_view(4);
+    guest1.hide_current_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest hide_current_sheet converges",
+        |p| p.iter().all(|a| a.wb.sheets[4].is_hidden()),
+    );
+    assert!(guest1.unhide_sheet(4));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest unhide_sheet converges",
+        |p| p.iter().all(|a| !a.wb.sheets[4].is_hidden()),
+    );
+
+    // 7. Guest1 deletes the duplicate sheet (idx 1)
+    guest1.delete_sheet_immediate(1);
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest delete_sheet converges",
+        |p| {
+            p.iter().all(|a| {
+                sheet_summary(a)
+                    == vec![
+                        ("Sales 2026".into(), false),
+                        ("Gamma".into(), false),
+                        ("Beta".into(), false),
+                        ("Sheet4".into(), false),
+                    ]
+            })
+        },
+    );
+
+    // 8. Reconnected peer: disconnect guest2, host adds & hides a sheet, guest2 reconnects and converges
+    guest2.net.as_ref().unwrap().disconnect_socket_for_test();
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        6000,
+        "guest2 enters room_lost",
+        |p| p[2].doc.collab.room_lost,
+    );
+    host.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest1],
+        8000,
+        "host add_sheet converges to guest1",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 5),
+    );
+    assert!(host.set_sheet_name(4, "HostAdded"));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1],
+        8000,
+        "host rename converges to guest1",
+        |p| p.iter().all(|a| a.wb.sheets[4].name == "HostAdded"),
+    );
+    guest1.switch_sheet_view(3);
+    guest1.hide_current_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest1],
+        8000,
+        "guest1 hide Sheet4 while guest2 offline",
+        |p| p.iter().all(|a| a.wb.sheets[3].is_hidden()),
+    );
+    // Reconnect guest2 and wait for convergence
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        10000,
+        "reconnected guest2 converges to full sheet topology and visibility",
+        |p| {
+            !p[2].doc.collab.room_lost
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+                && sheet_summary(p[2]) == sheet_summary(p[0])
+                && p[2].wb.sheets[2].value(0, 0) == Value::Number(20.0)
+        },
+    );
+
+    // 9. Late joiners (both blank-invite and shared-file baseline) converge identically!
+    let mut late_blank = join_extra_peer(&env, &addr, 4, "LateBlank", None, None);
+    let mut late_shared = join_extra_peer(
+        &env,
+        &addr,
+        5,
+        "LateShared",
+        Some(&baseline_copy),
+        Some(&shared_path),
+    );
+    poll_peers_until(
+        &mut [
+            &mut host,
+            &mut guest1,
+            &mut guest2,
+            &mut late_blank,
+            &mut late_shared,
+        ],
+        10000,
+        "both late joiners converge identically",
+        |p| {
+            let expected = sheet_summary(p[0]);
+            p[3].doc.collab.joined_doc
+                && !p[3].doc.collab.in_snapshot
+                && p[4].doc.collab.joined_doc
+                && !p[4].doc.collab.in_snapshot
+                && sheet_summary(p[3]) == expected
+                && sheet_summary(p[4]) == expected
+                && p[3].wb.sheets[2].value(0, 0) == Value::Number(20.0)
+                && p[4].wb.sheets[2].value(0, 0) == Value::Number(20.0)
+        },
+    );
+
+    // 10. Delegated save coverage & XLSX reopen roundtrip!
+    assert!(
+        guest1.host_receipt_covers_workbook(),
+        "guest1 delegated save coverage must stay true after collaborative sheet-tab mutations"
+    );
+    let saved_path = env.path("collab-sheet-tab-saved.xlsx");
+    sheetcore::xlsx::save_atomic(&saved_path, &host.wb).unwrap();
+    let mut reopened = sheetcore::xlsx::load(&saved_path).unwrap();
+    sheetcore::formula::recalc_all(&mut reopened);
+    let reopened_summary: Vec<(String, bool)> = reopened
+        .sheets
+        .iter()
+        .map(|s| (s.name.clone(), s.is_hidden()))
+        .collect();
+    assert_eq!(reopened_summary, sheet_summary(&host));
+    assert_eq!(reopened.sheets[2].value(0, 0), Value::Number(20.0));
+
+    late_shared.leave_session();
+    late_blank.leave_session();
+    guest2.leave_session();
+    guest1.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_sheet_tab_delete_lock_conflict_lock_structure_and_last_visible_are_atomic_noops() {
+    use sheetcore::{Cell, Sheet, Value};
+
+    let env = crate::test_env::TestEnv::new("collab-sheet-tab-guards");
+    let (mut host, mut guest1) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets[0].name = "Alpha".into();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(5.0),
+                formula: None,
+            },
+        );
+        wb.sheets.push(Sheet::new("Beta"));
+    });
+    let addr = guest1.net.as_ref().unwrap().addr.clone();
+    let mut guest2 = join_extra_peer(&env, &addr, 3, "Guest2", Some(&host.wb), None);
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest2 joins",
+        |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
+    );
+
+    // 1. Guest2 holds an active edit lease on Beta!A1
+    guest2.switch_sheet_view(1);
+    guest2.sel = (0, 0);
+    guest2.sel_end = (0, 0);
+    guest2.begin_edit(Some("editing-beta".into()));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        6000,
+        "guest2 acquires lease on Beta!A1",
+        |p| p[2].doc.collab.my_lock == Some((1, 0, 0)),
+    );
+
+    // Guest1 tries to delete Beta -> must be rejected cleanly with zero mutation!
+    let host_gen_before = host.doc_gen;
+    guest1.delete_sheet_immediate(1);
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        6000,
+        "guest1 delete rejected due to Beta edit lease",
+        |p| p[1].status.contains("正在编辑") && !p[1].net.as_ref().unwrap().pending_structure(),
+    );
+    assert_eq!(host.wb.sheets.len(), 2);
+    assert_eq!(guest1.wb.sheets.len(), 2);
+    assert_eq!(guest2.wb.sheets.len(), 2);
+    assert_eq!(host.doc_gen, host_gen_before);
+    assert!(guest2.editing.is_some());
+
+    // Guest2 commits edit -> releases lease -> now Guest1 can delete Beta!
+    assert!(guest2.commit_edit(None));
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        6000,
+        "guest2 releases Beta lease",
+        |p| {
+            p[2].doc.collab.my_lock.is_none()
+                && p[0].doc.collab.locks.is_empty()
+                && p[1].doc.collab.locks.is_empty()
+        },
+    );
+    guest1.delete_sheet_immediate(1);
+    poll_peers_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        8000,
+        "guest1 deletes Beta after lease release",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 1 && a.wb.sheets[0].name == "Alpha"),
+    );
+
+    // 2. Last remaining sheet cannot be deleted or hidden
+    guest1.delete_sheet_immediate(0);
+    assert_eq!(guest1.wb.sheets.len(), 1);
+    guest1.hide_current_sheet();
+    assert!(!guest1.wb.sheets[0].is_hidden());
+
+    // 3. Workbook lock_structure blocks all sheet-tab operations cleanly
+    let prot = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    host.wb.protection = prot.clone();
+    guest1.wb.protection = prot;
+    assert!(guest1.sheet_structure_unavailable_reason().is_some());
+    guest1.add_sheet();
+    assert!(!guest1.set_sheet_name(0, "Blocked"));
+    assert_eq!(guest1.wb.sheets.len(), 1);
+    assert_eq!(guest1.wb.sheets[0].name, "Alpha");
+
+    guest2.leave_session();
+    guest1.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_sheet_tab_undo_redo_and_modified_insert_cas_refusal() {
+    use sheetcore::{Cell, Value};
+
+    let env = crate::test_env::TestEnv::new("collab-sheet-tab-undo-cas");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets[0].name = "Alpha".into();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(12.0),
+                formula: None,
+            },
+        );
+    });
+
+    // 1. Add -> Undo -> Redo
+    guest.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest adds Sheet2",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 2 && a.wb.sheets[1].name == "Sheet2"),
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undoes add_sheet",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 1),
+    );
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest redoes add_sheet",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 2 && a.wb.sheets[1].name == "Sheet2"),
+    );
+
+    // 2. Rename -> Undo -> Redo
+    assert!(guest.set_sheet_name(1, "Budget"));
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest renames Sheet2 -> Budget",
+        |p| p.iter().all(|a| a.wb.sheets[1].name == "Budget"),
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undoes rename",
+        |p| p.iter().all(|a| a.wb.sheets[1].name == "Sheet2"),
+    );
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest redoes rename",
+        |p| p.iter().all(|a| a.wb.sheets[1].name == "Budget"),
+    );
+
+    // 3. Move -> Undo -> Redo
+    assert!(guest.move_sheet_to(1, 0));
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest moves Budget to index 0",
+        |p| p.iter().all(|a| a.wb.sheets[0].name == "Budget"),
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undoes move",
+        |p| p.iter().all(|a| a.wb.sheets[0].name == "Alpha" && a.wb.sheets[1].name == "Budget"),
+    );
+
+    // 4. Hide -> Undo -> Redo
+    guest.switch_sheet_view(1);
+    guest.hide_current_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest hides Budget",
+        |p| p.iter().all(|a| a.wb.sheets[1].is_hidden()),
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undoes hide",
+        |p| p.iter().all(|a| !a.wb.sheets[1].is_hidden()),
+    );
+
+    // 5. Modified-insert CAS refusal: Guest adds Sheet3, Host writes 777 into Sheet3!A1,
+    //    then Guest tries to undo add_sheet -> CAS must refuse and keep Host's 777 intact!
+    guest.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest adds Sheet3",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 3 && a.wb.sheets[2].name == "Sheet3"),
+    );
+    host.switch_sheet_view(2);
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.begin_edit(Some("777".into()));
+    assert!(host.commit_edit(None));
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host writes 777 into Sheet3!A1",
+        |p| p.iter().all(|a| a.wb.sheets[2].value(0, 0) == Value::Number(777.0)),
+    );
+    assert!(
+        !guest.apply_undo(false),
+        "undoing add_sheet after peer edited the new sheet must be refused by CAS"
+    );
+    assert_eq!(host.wb.sheets.len(), 3);
+    assert_eq!(guest.wb.sheets.len(), 3);
+    assert_eq!(host.wb.sheets[2].value(0, 0), Value::Number(777.0));
+    assert_eq!(guest.wb.sheets[2].value(0, 0), Value::Number(777.0));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+
+    let env = crate::test_env::TestEnv::new("collab-sheet-tab-gen4-gen3");
+    let (mut host, mut guest4) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets[0].name = "Alpha".into();
+    });
+    let port = host.net.as_ref().unwrap().port;
+
+    let handshake_gen3 = move |site: u32| -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive("sort", &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        let hello = json!({
+            "t": "Hello", "site": site, "name": format!("Gen3Peer{site}"), "doc": "doc",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g3-{site}"),
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "min_protocol_gen": 2,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let resp: serde_json::Value =
+            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+        (stream, sess, resp)
+    };
+
+    let spawn_handshake_gen3 = |site: u32| {
+        std::thread::spawn(move || handshake_gen3(site))
+    };
+    let wait_gen3_handshake = |host: &mut SheetApp,
+                               guest4: &mut SheetApp,
+                               jh: std::thread::JoinHandle<(
+        std::net::TcpStream,
+        sheetcore::wire::Session,
+        serde_json::Value,
+    )>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while !jh.is_finished() {
+            host.poll_net();
+            guest4.poll_net();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Gen 3 handshake"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        jh.join().unwrap()
+    };
+
+    // 1. Gen 3 (N - 1) peer joins cleanly before any SheetTab tx
+    let jh = spawn_handshake_gen3(3);
+    let (gen3_stream, _gen3_sess, welcome) = wait_gen3_handshake(&mut host, &mut guest4, jh);
+    assert_eq!(welcome["t"], "Welcome", "Gen 3 peer should be admitted: {welcome}");
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        6000,
+        "host sees Gen 3 peer join and disables sheet-tab tx",
+        |p| !p[0].net.as_ref().unwrap().supports_sheet_tab_tx(),
+    );
+    assert!(
+        host.sheet_structure_unavailable_reason()
+            .is_some_and(|r| r.contains("升级")),
+        "host UI should guide upgrade while Gen 3 peer is online"
+    );
+
+    // Gen 4 guest requesting a SheetTab tx while Gen 3 peer is online is rejected cleanly by host
+    guest4.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        6000,
+        "guest4 sheet-tab tx rejected while Gen 3 peer is online",
+        |p| p[1].status.contains("旧版本客户端") && !p[1].net.as_ref().unwrap().pending_structure(),
+    );
+    assert_eq!(host.wb.sheets.len(), 1);
+
+    // 2. Gen 3 peer leaves -> SheetTab tx becomes enabled -> host commits add_sheet
+    drop(gen3_stream);
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        6000,
+        "host re-enables sheet-tab tx after Gen 3 peer leaves",
+        |p| p[0].net.as_ref().unwrap().supports_sheet_tab_tx(),
+    );
+    host.add_sheet();
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        8000,
+        "host add_sheet commits after Gen 3 peer leaves",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 2),
+    );
+
+    // 3. Gen 3 peer attempting to rejoin AFTER SheetTab tx committed is denied with upgrade message
+    let jh2 = spawn_handshake_gen3(4);
+    let (_, _, refusal) = wait_gen3_handshake(&mut host, &mut guest4, jh2);
+    assert_eq!(refusal["t"], "Denied", "expected Denied, got {refusal}");
+    let reason = refusal["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("工作表") && reason.contains("升级客户端"),
+        "unexpected Gen 3 rejoin denial reason: {reason}"
+    );
+
+    guest4.leave_session();
     host.leave_session();
 }
