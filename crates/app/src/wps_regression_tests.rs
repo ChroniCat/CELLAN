@@ -6337,7 +6337,7 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                 "AI -> Share gap too small for {theme:?}/{lang:?}: {:?}",
                 rects
             );
-            let want_peer_badge = if lang == crate::i18n::AppLang::EnUs { "2" } else { "2人" };
+            let want_peer_suffix = if lang == crate::i18n::AppLang::EnUs { "· 2" } else { "· 2人" };
             let mut share_texts = Vec::new();
             for clipped in &out.shapes {
                 if let egui::Shape::Text(t) = &clipped.shape {
@@ -6347,8 +6347,8 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                 }
             }
             assert!(
-                share_texts.iter().any(|s| s == want_peer_badge),
-                "expected nested peer badge '{want_peer_badge}' inside ShareLive pill, got {share_texts:?}"
+                share_texts.iter().any(|s| s == want_peer_suffix),
+                "expected inline peer suffix '{want_peer_suffix}' inside ShareLive card, got {share_texts:?}"
             );
         }
     }
@@ -6458,7 +6458,7 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
     assert!(ai_rect.left() - cmt_rect.right() >= crate::tokens::space::M - 0.5);
     assert!(share_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
 
-    // 验证批注按钮内嵌去重计数徽章显示 "2" 而非 "3"
+    // 验证批注按钮行内去重计数显示 "· 2" 而非 "· 3"
     let mut cmt_texts = Vec::new();
     for clipped in &out.shapes {
         if let egui::Shape::Text(t) = &clipped.shape {
@@ -6468,11 +6468,11 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
         }
     }
     assert!(
-        cmt_texts.iter().any(|s| s == "2"),
-        "expected deduplicated comment badge '2' inside Comments pill, got {cmt_texts:?}"
+        cmt_texts.iter().any(|s| s == "· 2"),
+        "expected deduplicated comment suffix '· 2' inside Comments card, got {cmt_texts:?}"
     );
     assert!(
-        !cmt_texts.iter().any(|s| s == "3"),
+        !cmt_texts.iter().any(|s| s.contains('3')),
         "must not double-count overlapped Note + ThreadedComment: {cmt_texts:?}"
     );
 

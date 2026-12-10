@@ -1939,22 +1939,22 @@ pub fn labeled_tint(
     }
 }
 
-/// 顶栏右上角动作微胶囊视觉变体（统一 24px 高度、6px Fluent 圆角、表面层级与自适应内容宽度）。
+/// 顶栏右上角三张同高悬浮微卡视觉变体（统一 24px 高度、6px Fluent 圆角、1px 细边与 5px 上下留白）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopBarPillStyle {
-    /// 品牌 AI 悬浮微卡：逐顶点极光渐变双四芒星 + 悬浮白卡/深灰卡表面 + 中性正文。
+    /// 品牌 AI 悬浮微卡：逐顶点极光渐变双四芒星 + 同款悬浮卡表面 + 中性正文。
     AiBrand { active: bool },
-    /// 极简中性幽灵按钮：像素对齐净空圆角气泡 + 中性灰字，展开侧栏时升起为卡片胶囊，可选批注数角标。
+    /// 批注悬浮微卡：像素对齐净空圆角气泡 + 同款悬浮卡表面 + 中性正文（有批注时行内附 `· N`）。
     CommentGhost { active: bool, count: usize },
-    /// 共享主按钮（未开启会话）：品牌绿实心 CTA + 白色双人协作矢量图标。
+    /// 共享悬浮微卡（未开启会话）：翠绿双人协作矢量图标 + 同款悬浮卡表面 + 中性正文（切入共享中 0 跳变）。
     ShareIdle { open: bool },
-    /// 实时共享/协作状态微卡：悬浮卡表面 + 锐利双层翠绿在线点 + 深色状态字 + 内嵌浅绿人数胶囊。
+    /// 实时共享/协作悬浮微卡：同款悬浮卡表面 + 锐利双层翠绿在线点 + 深色状态字 + 翠绿行内 `· N人`。
     ShareLive { open: bool, peers: usize },
-    /// 协作断线/重连警示微卡：柔和警示底 + 空心状态环 + 警示文本。
+    /// 协作断线/重连警示微卡：同款悬浮卡尺寸 + 柔和警示底 + 空心状态环 + 警示文本。
     ShareAlert { open: bool },
 }
 
-/// 现代 6px 微胶囊顶栏动作按钮（表面层级悬浮质感，自适应文字与角标宽度，统一四套主题、无障碍名称与键盘焦点圈）。
+/// 现代 6px 同高悬浮微卡顶栏按钮（三张卡共享统一底板、描边与上下留白，完整适配四套主题与无障碍）。
 pub fn top_bar_action_pill(
     ui: &mut egui::Ui,
     id_salt: &'static str,
@@ -1970,46 +1970,44 @@ pub fn top_bar_action_pill(
     let font = medium_in(ui.ctx(), crate::tokens::text::BODY);
     let text_galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
 
-    let (pad_l, lead_w, gap, mut pad_r) = match style {
-        TopBarPillStyle::AiBrand { .. } => (8.5_f32, 15.0_f32, 5.0_f32, 10.0_f32),
-        TopBarPillStyle::CommentGhost { .. } => (8.0_f32, 14.5_f32, 4.5_f32, 8.5_f32),
-        TopBarPillStyle::ShareIdle { .. } => (9.5_f32, 14.5_f32, 5.0_f32, 10.5_f32),
-        TopBarPillStyle::ShareLive { .. } => (8.5_f32, 10.0_f32, 4.5_f32, 6.5_f32),
-        TopBarPillStyle::ShareAlert { .. } => (9.0_f32, 9.5_f32, 4.5_f32, 10.0_f32),
+    let (pad_l, lead_w, gap, pad_r) = match style {
+        TopBarPillStyle::AiBrand { .. } => (9.0_f32, 15.0_f32, 5.0_f32, 9.5_f32),
+        TopBarPillStyle::CommentGhost { .. } | TopBarPillStyle::ShareIdle { .. } => {
+            (9.0_f32, 14.5_f32, 5.0_f32, 9.5_f32)
+        }
+        TopBarPillStyle::ShareLive { .. } | TopBarPillStyle::ShareAlert { .. } => {
+            (8.5_f32, 10.0_f32, 4.5_f32, 9.5_f32)
+        }
     };
 
-    let trailing_chip_text: Option<String> = match style {
+    let suffix_text: Option<String> = match style {
         TopBarPillStyle::CommentGhost { count, .. } if count > 0 => Some(if count > 99 {
-            "99+".to_owned()
+            "· 99+".to_owned()
         } else {
-            count.to_string()
+            format!("· {count}")
         }),
         TopBarPillStyle::ShareLive { peers, .. } => {
             let n = peers.max(1);
             Some(if crate::i18n::is_en() {
-                n.to_string()
+                format!("· {n}")
             } else {
-                format!("{n}人")
+                format!("· {n}人")
             })
         }
         _ => None,
     };
 
-    let trailing_chip = trailing_chip_text.as_ref().map(|txt| {
-        let bg_font = medium_in(ui.ctx(), 10.5);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(txt.clone(), bg_font, Color32::PLACEHOLDER);
-        let bw = (galley.size().x + 9.0).max(17.0).ceil();
-        pad_r = 6.5;
-        (galley, bw)
+    let suffix_galley = suffix_text.as_ref().map(|txt| {
+        ui.painter()
+            .layout_no_wrap(txt.clone(), font, Color32::PLACEHOLDER)
     });
-
-    let badge_gap = 5.0_f32;
-    let badge_extra = trailing_chip.as_ref().map_or(0.0, |(_, bw)| badge_gap + *bw);
-    let total_w = (pad_l + lead_w + gap + text_galley.size().x + badge_extra + pad_r).ceil();
+    let suffix_gap = 4.0_f32;
+    let suffix_extra = suffix_galley
+        .as_ref()
+        .map_or(0.0, |g| suffix_gap + g.size().x);
+    let total_w = (pad_l + lead_w + gap + text_galley.size().x + suffix_extra + pad_r).ceil();
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::click());
     let toggled = match style {
@@ -2020,8 +2018,8 @@ pub fn top_bar_action_pill(
         | TopBarPillStyle::ShareLive { open, .. }
         | TopBarPillStyle::ShareAlert { open } => open,
     };
-    let a11y_owned = match (style, trailing_chip_text.as_deref()) {
-        (TopBarPillStyle::ShareLive { .. }, Some(chip_txt)) => Some(format!("{label} · {chip_txt}")),
+    let a11y_owned = match (style, suffix_text.as_deref()) {
+        (TopBarPillStyle::ShareLive { .. }, Some(sfx)) => Some(format!("{label} {sfx}")),
         _ => None,
     };
     a11y_name(
@@ -2034,236 +2032,203 @@ pub fn top_bar_action_pill(
     let hov_t = anim_hover(ui.ctx(), resp.id.with(id_salt), resp.hovered());
     let down = resp.is_pointer_button_down_on();
 
-    let elevated_shadow = !dark
-        && !is_hc
-        && matches!(
-            style,
-            TopBarPillStyle::AiBrand { .. }
-                | TopBarPillStyle::ShareLive { .. }
-                | TopBarPillStyle::ShareAlert { .. }
-                | TopBarPillStyle::CommentGhost { active: true, .. }
-        );
+    let elevated_shadow = !dark && !is_hc;
+    let card_idle_bg = if is_hc {
+        Color32::TRANSPARENT
+    } else if dark {
+        pal.card_bg.lerp_to_gamma(pal.hover, 0.35)
+    } else {
+        pal.card_bg
+    };
+    let border_idle = if dark || is_hc {
+        pal.card_border
+    } else {
+        pal.chrome_separator()
+    };
 
-    let (fill, border, text_ink, icon_ink): (Color32, Option<Stroke>, Color32, Color32) =
-        match style {
-            TopBarPillStyle::AiBrand { active } => {
-                let aurora_indigo = if dark {
-                    Color32::from_rgb(129, 140, 248)
-                } else {
-                    Color32::from_rgb(99, 102, 241)
-                };
-                let idle_bg = if is_hc {
-                    Color32::TRANSPARENT
+    let (fill, stroke_col, text_ink, icon_ink, suffix_ink): (
+        Color32,
+        Color32,
+        Color32,
+        Color32,
+        Color32,
+    ) = match style {
+        TopBarPillStyle::AiBrand { active } => {
+            let aurora_indigo = if dark {
+                Color32::from_rgb(129, 140, 248)
+            } else {
+                Color32::from_rgb(99, 102, 241)
+            };
+            let hover_bg = if is_hc {
+                pal.hover_on_page
+            } else if dark {
+                pal.hover
+            } else {
+                pal.card_bg.lerp_to_gamma(pal.info_bg, 0.42)
+            };
+            let fill = if down {
+                if is_hc {
+                    pal.pressed
                 } else if dark {
-                    pal.card_bg.lerp_to_gamma(pal.hover, 0.35)
+                    pal.info_bg
                 } else {
-                    pal.card_bg
-                };
-                let hover_bg = if is_hc {
-                    pal.hover_on_page
+                    pal.card_bg.lerp_to_gamma(pal.info_bg, 0.90)
+                }
+            } else if active {
+                if is_hc {
+                    pal.info_bg
                 } else if dark {
-                    pal.hover
+                    pal.card_bg.lerp_to_gamma(pal.info_bg, 0.72)
                 } else {
-                    pal.card_bg.lerp_to_gamma(pal.info_bg, 0.42)
-                };
-                let fill = if down {
-                    if is_hc {
-                        pal.pressed
-                    } else if dark {
-                        pal.info_bg
-                    } else {
-                        pal.card_bg.lerp_to_gamma(pal.info_bg, 0.90)
-                    }
-                } else if active {
-                    if is_hc {
-                        pal.info_bg
-                    } else if dark {
-                        pal.card_bg.lerp_to_gamma(pal.info_bg, 0.72)
-                    } else {
-                        pal.card_bg.lerp_to_gamma(pal.info_bg, 0.78)
-                    }
+                    pal.card_bg.lerp_to_gamma(pal.info_bg, 0.78)
+                }
+            } else {
+                lerp_color(card_idle_bg, hover_bg, hov_t)
+            };
+            let stroke_col = if is_hc {
+                if active {
+                    pal.brand_ink()
                 } else {
-                    lerp_color(idle_bg, hover_bg, hov_t)
-                };
-                let border_idle = if dark {
                     pal.card_border
-                } else {
-                    pal.chrome_separator()
-                };
-                let stroke_col = if is_hc {
-                    if active {
-                        pal.brand_ink()
-                    } else {
-                        pal.card_border
-                    }
-                } else if active {
-                    pal.card_border.lerp_to_gamma(aurora_indigo, 0.55)
-                } else {
-                    lerp_color(
-                        border_idle,
-                        pal.card_border.lerp_to_gamma(aurora_indigo, 0.42),
-                        hov_t,
-                    )
-                };
-                let text_ink = if active { pal.brand_ink() } else { pal.text };
-                (
-                    fill,
-                    Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)),
-                    text_ink,
-                    pal.brand_ink(),
+                }
+            } else if active {
+                pal.card_border.lerp_to_gamma(aurora_indigo, 0.55)
+            } else {
+                lerp_color(
+                    border_idle,
+                    pal.card_border.lerp_to_gamma(aurora_indigo, 0.42),
+                    hov_t,
                 )
-            }
-            TopBarPillStyle::CommentGhost { active, .. } => {
-                let fill = if down {
-                    pal.pressed
-                } else if active {
-                    let base = if is_hc {
-                        pal.header_sel
-                    } else if dark {
-                        pal.hover
-                    } else {
-                        pal.card_bg
-                    };
-                    lerp_color(base, pal.hover, hov_t * 0.35)
+            };
+            let text_ink = if active { pal.brand_ink() } else { pal.text };
+            (fill, stroke_col, text_ink, pal.brand_ink(), pal.text_weak)
+        }
+        TopBarPillStyle::CommentGhost { active, .. } => {
+            let hover_bg = if is_hc {
+                pal.hover_on_page
+            } else if dark {
+                pal.hover
+            } else {
+                pal.card_bg.lerp_to_gamma(pal.hover, 0.55)
+            };
+            let fill = if down {
+                pal.pressed
+            } else if active {
+                if is_hc {
+                    pal.header_sel
+                } else if dark {
+                    pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.65)
                 } else {
-                    lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t)
-                };
-                let border = if active {
-                    Some(Stroke::new(
-                        crate::tokens::stroke::HAIR,
-                        if is_hc {
-                            pal.accent
-                        } else {
-                            pal.chrome_separator()
-                        },
-                    ))
-                } else if is_hc && hov_t > 0.01 {
-                    Some(Stroke::new(crate::tokens::stroke::HAIR, pal.card_border))
-                } else {
-                    None
-                };
-                let text_ink = if active {
-                    if is_hc { pal.accent } else { pal.text }
-                } else {
-                    lerp_color(pal.text_weak, pal.text, hov_t)
-                };
-                let icon_ink = if active { pal.accent } else { text_ink };
-                (fill, border, text_ink, icon_ink)
-            }
-            TopBarPillStyle::ShareIdle { open } => {
-                let cta_idle = if is_hc {
+                    pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.75)
+                }
+            } else {
+                lerp_color(card_idle_bg, hover_bg, hov_t)
+            };
+            let stroke_col = if is_hc {
+                if active {
                     pal.accent
-                } else if dark {
-                    Color32::from_rgb(20, 132, 84)
                 } else {
-                    pal.accent
-                };
-                let cta_hover = if is_hc {
-                    pal.accent_hover
-                } else if dark {
-                    Color32::from_rgb(25, 152, 97)
-                } else {
-                    pal.accent_hover
-                };
-                let cta_down = if is_hc {
+                    pal.card_border
+                }
+            } else if active {
+                pal.card_border.lerp_to_gamma(BRAND_MINT, 0.48)
+            } else {
+                lerp_color(border_idle, pal.card_border, hov_t)
+            };
+            let text_ink = if active && is_hc {
+                pal.accent
+            } else {
+                pal.text
+            };
+            let icon_ink = if active {
+                pal.accent
+            } else {
+                lerp_color(pal.text_weak, pal.text, hov_t * 0.7)
+            };
+            let suffix_ink = if active { pal.accent } else { pal.text_weak };
+            (fill, stroke_col, text_ink, icon_ink, suffix_ink)
+        }
+        TopBarPillStyle::ShareIdle { open } | TopBarPillStyle::ShareLive { open, .. } => {
+            let hover_bg = if is_hc {
+                pal.hover_on_page
+            } else if dark {
+                pal.hover.lerp_to_gamma(pal.accent_tint, 0.45)
+            } else {
+                pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.45)
+            };
+            let fill = if down {
+                if is_hc {
                     pal.pressed
+                } else {
+                    pal.accent_tint
+                }
+            } else if open {
+                if is_hc {
+                    pal.header_sel
                 } else if dark {
-                    Color32::from_rgb(16, 110, 70)
-                } else {
-                    Color32::from_rgb(19, 88, 53)
-                };
-                let fill = if down || open {
-                    cta_down
-                } else {
-                    lerp_color(cta_idle, cta_hover, hov_t)
-                };
-                let border = is_hc.then(|| Stroke::new(crate::tokens::stroke::HAIR, pal.card_border));
-                let ink = if is_hc {
-                    pal.on_accent()
-                } else {
-                    Color32::WHITE
-                };
-                (fill, border, ink, ink)
-            }
-            TopBarPillStyle::ShareLive { open, .. } => {
-                let idle_bg = if is_hc {
-                    Color32::TRANSPARENT
-                } else if dark {
-                    pal.card_bg.lerp_to_gamma(pal.hover, 0.35)
-                } else {
-                    pal.card_bg
-                };
-                let hover_bg = if is_hc {
-                    pal.hover_on_page
-                } else if dark {
-                    pal.hover.lerp_to_gamma(pal.accent_tint, 0.45)
-                } else {
-                    pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.45)
-                };
-                let fill = if down {
-                    if is_hc {
-                        pal.pressed
-                    } else {
-                        pal.accent_tint.lerp_to_gamma(pal.accent, 0.16)
-                    }
-                } else if open {
                     pal.accent_tint
                 } else {
-                    lerp_color(idle_bg, hover_bg, hov_t)
-                };
-                let border_idle = if dark {
-                    pal.card_border
-                } else {
-                    pal.chrome_separator()
-                };
-                let stroke_col = if is_hc {
+                    pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.78)
+                }
+            } else {
+                lerp_color(card_idle_bg, hover_bg, hov_t)
+            };
+            let stroke_col = if is_hc {
+                if open || matches!(style, TopBarPillStyle::ShareLive { .. }) {
                     pal.accent
-                } else if open {
-                    pal.card_border.lerp_to_gamma(BRAND_MINT, 0.50)
                 } else {
-                    lerp_color(
-                        border_idle,
-                        pal.card_border.lerp_to_gamma(BRAND_MINT, 0.42),
-                        hov_t,
-                    )
-                };
-                let text_ink = if is_hc || open { pal.accent } else { pal.text };
-                (
-                    fill,
-                    Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)),
-                    text_ink,
-                    pal.accent,
+                    pal.card_border
+                }
+            } else if open {
+                pal.card_border.lerp_to_gamma(BRAND_MINT, 0.55)
+            } else {
+                lerp_color(
+                    border_idle,
+                    pal.card_border.lerp_to_gamma(BRAND_MINT, 0.45),
+                    hov_t,
                 )
-            }
-            TopBarPillStyle::ShareAlert { open } => {
-                let idle_bg = if is_hc {
-                    Color32::TRANSPARENT
-                } else if dark {
-                    pal.err_bg
-                } else {
-                    pal.card_bg.lerp_to_gamma(pal.err_bg, 0.72)
-                };
-                let fill = if open {
-                    pal.err_fg
-                } else if down {
-                    pal.err_bg.lerp_to_gamma(pal.err_fg, 0.18)
-                } else {
-                    lerp_color(idle_bg, pal.err_bg, hov_t)
-                };
-                let stroke_col = if is_hc || open {
-                    pal.err_fg
-                } else {
-                    pal.err_border()
-                };
-                let ink = if open { pal.on_err() } else { pal.err_fg };
-                (
-                    fill,
-                    Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)),
-                    ink,
-                    ink,
-                )
-            }
-        };
+            };
+            let text_ink = if open { pal.accent } else { pal.text };
+            let icon_ink = if is_hc {
+                pal.accent
+            } else if dark {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                pal.accent
+            };
+            let suffix_ink = if is_hc {
+                pal.accent
+            } else if dark {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                Color32::from_rgb(21, 128, 61)
+            };
+            (fill, stroke_col, text_ink, icon_ink, suffix_ink)
+        }
+        TopBarPillStyle::ShareAlert { open } => {
+            let idle_bg = if is_hc {
+                Color32::TRANSPARENT
+            } else if dark {
+                pal.err_bg
+            } else {
+                pal.card_bg.lerp_to_gamma(pal.err_bg, 0.72)
+            };
+            let fill = if open {
+                pal.err_fg
+            } else if down {
+                pal.err_bg.lerp_to_gamma(pal.err_fg, 0.18)
+            } else {
+                lerp_color(idle_bg, pal.err_bg, hov_t)
+            };
+            let stroke_col = if is_hc || open {
+                pal.err_fg
+            } else {
+                pal.err_border()
+            };
+            let ink = if open { pal.on_err() } else { pal.err_fg };
+            (fill, stroke_col, ink, ink, ink)
+        }
+    };
 
     if elevated_shadow {
         ui.painter().rect_filled(
@@ -2275,10 +2240,12 @@ pub fn top_bar_action_pill(
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, radius, fill);
     }
-    if let Some(st) = border {
-        ui.painter()
-            .rect_stroke(rect, radius, st, egui::StrokeKind::Inside);
-    }
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(crate::tokens::stroke::HAIR, stroke_col),
+        egui::StrokeKind::Inside,
+    );
 
     let lead_rect = Rect::from_min_size(
         egui::pos2(rect.left() + pad_l, rect.center().y - lead_w * 0.5),
@@ -2334,56 +2301,15 @@ pub fn top_bar_action_pill(
     ui.painter()
         .galley_with_override_text_color(text_pos, text_galley, text_ink);
 
-    if let Some((badge_galley, bw)) = trailing_chip {
-        let chip = Rect::from_min_size(
-            egui::pos2(text_x + text_w + badge_gap, rect.center().y - 8.0),
-            Vec2::new(bw, 16.0),
-        );
-        let (chip_bg, chip_fg) = match style {
-            TopBarPillStyle::ShareLive { .. } => {
-                let bg = if is_hc {
-                    pal.accent_tint
-                } else if dark {
-                    Color32::from_rgb(22, 66, 48)
-                } else {
-                    Color32::from_rgb(228, 248, 238)
-                };
-                let fg = if is_hc {
-                    pal.accent
-                } else if dark {
-                    Color32::from_rgb(110, 231, 183)
-                } else {
-                    Color32::from_rgb(21, 128, 61)
-                };
-                (bg, fg)
-            }
-            TopBarPillStyle::CommentGhost { active, .. } => {
-                let bg = if active {
-                    pal.accent_tint
-                } else if dark {
-                    pal.hover
-                } else {
-                    pal.hover_on_page
-                };
-                let fg = if active { pal.accent } else { pal.text_weak };
-                (bg, fg)
-            }
-            _ => (pal.hover_on_page, pal.text_weak),
-        };
-        ui.painter().rect_filled(chip, 4.5, chip_bg);
-        if is_hc {
-            ui.painter().rect_stroke(
-                chip,
-                4.5,
-                Stroke::new(crate::tokens::stroke::HAIR, pal.card_border),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let bpos = Align2::CENTER_CENTER
-            .anchor_size(chip.center(), badge_galley.size())
+    if let Some(sfx_galley) = suffix_galley {
+        let sfx_pos = Align2::LEFT_CENTER
+            .anchor_size(
+                egui::pos2(text_x + text_w + suffix_gap, rect.center().y),
+                sfx_galley.size(),
+            )
             .min;
         ui.painter()
-            .galley_with_override_text_color(bpos, badge_galley, chip_fg);
+            .galley_with_override_text_color(sfx_pos, sfx_galley, suffix_ink);
     }
 
     focus_ring(ui, &resp, rect, radius);
