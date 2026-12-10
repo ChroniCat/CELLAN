@@ -172,6 +172,10 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let active_width = tabs.iter().position(|(i, _)| *i == app.chrome.ribbon_tab).map_or(0.0, |i| layouts[i].1);
     let mut remaining = available - 28.0 - active_width;
     let mut hidden = Vec::new();
+    let mut active_pill: Option<Rect> = None;
+    let mut table_ctx_rect: Option<Rect> = None;
+    let mut chart_ctx_rect: Option<Rect> = None;
+    let mut spark_ctx_rect: Option<Rect> = None;
     let mut pivot_ctx_rect: Option<Rect> = None;
     let mut draw_ctx_rect: Option<Rect> = None;
     for ((i, tab), layout) in tabs.into_iter().zip(layouts) {
@@ -184,14 +188,26 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         if !active {
             remaining -= width;
         }
-        let resp = ui.push_id(i, |ui| ui_kit::tab_ex(ui, layout, active, !active && i >= 100)).inner;
-        if i == 103 || i == 104 {
-            pivot_ctx_rect = Some(match pivot_ctx_rect {
-                Some(r) => r.union(resp.rect),
-                None => resp.rect,
-            });
-        } else if i == 105 {
-            draw_ctx_rect = Some(resp.rect);
+        let resp = ui
+            .push_id(i, |ui| {
+                ui_kit::tab_ex_with_indicator(ui, layout, active, !active && i >= 100, false)
+            })
+            .inner;
+        if active {
+            active_pill = Some(resp.rect.shrink2(Vec2::new(2.0, 3.0)));
+        }
+        match i {
+            100 => table_ctx_rect = Some(resp.rect),
+            101 => chart_ctx_rect = Some(resp.rect),
+            102 => spark_ctx_rect = Some(resp.rect),
+            103 | 104 => {
+                pivot_ctx_rect = Some(match pivot_ctx_rect {
+                    Some(r) => r.union(resp.rect),
+                    None => resp.rect,
+                });
+            }
+            105 => draw_ctx_rect = Some(resp.rect),
+            _ => {}
         }
         let tab_disp = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
         ui_kit::a11y_role(&resp, tab_disp, egui::accesskit::Role::Tab, Some(active));
@@ -235,14 +251,68 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
             select_tab(app, i, collapse);
         }
     }
-    // 上下文分组顶部细强调条（「透视表分析 + 透视表设计」与「绘图工具」各自带上方强调顶条，不压字）
-    for cr in [pivot_ctx_rect, draw_ctx_rect].into_iter().flatten() {
-        let pal = crate::theme::palette();
-        let bar = Rect::from_min_max(
-            egui::pos2(cr.left() + 4.0, cr.top()),
-            egui::pos2(cr.right() - 4.0, cr.top() + 2.5),
-        );
-        ui.painter().rect_filled(bar, 1.25, pal.accent);
+    // 活动页签底部滑动强调条（阻尼弹簧水平滑行；高对比 / SC_SHOT / 静态单帧测试瞬达；溢出隐藏时清空不误画）
+    #[derive(Clone, Copy, Default)]
+    struct RibbonTabBarAnim {
+        cx: f32,
+        vx: f32,
+        w: f32,
+        vw: f32,
+    }
+    let pal_tabs = crate::theme::palette();
+    let ind_id = ui.make_persistent_id("ribbon_active_tab_indicator");
+    if pal_tabs.theme != crate::theme::AppTheme::HighContrast {
+        if let Some(pill) = active_pill {
+            let target_cx = pill.center().x;
+            let target_w = (pill.width() - 14.0).max(12.0);
+            let mut anim = ui
+                .ctx()
+                .data(|d| d.get_temp::<RibbonTabBarAnim>(ind_id))
+                .unwrap_or(RibbonTabBarAnim {
+                    cx: target_cx,
+                    vx: 0.0,
+                    w: target_w,
+                    vw: 0.0,
+                });
+            if (anim.cx - target_cx).abs() > 1600.0 {
+                anim = RibbonTabBarAnim {
+                    cx: target_cx,
+                    vx: 0.0,
+                    w: target_w,
+                    vw: 0.0,
+                };
+            } else {
+                ui_kit::anim_spring(ui.ctx(), &mut anim.cx, &mut anim.vx, target_cx, 28.0, 0.88);
+                ui_kit::anim_spring(ui.ctx(), &mut anim.w, &mut anim.vw, target_w, 28.0, 0.88);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(ind_id, anim));
+            let bar = Rect::from_center_size(
+                egui::pos2(anim.cx, pill.bottom() - 1.5),
+                Vec2::new(anim.w.max(12.0), 2.0),
+            );
+            ui.painter().rect_filled(bar, 1.0, pal_tabs.accent);
+        } else {
+            ui.ctx().data_mut(|d| d.remove_temp::<RibbonTabBarAnim>(ind_id));
+        }
+        // 全部 6 组上下文页签顶部细强调条（表工具 100 / 图表工具 101 / 迷你图 102 / 透视表分析+设计 103-104 / 绘图工具 105）
+        for cr in [
+            table_ctx_rect,
+            chart_ctx_rect,
+            spark_ctx_rect,
+            pivot_ctx_rect,
+            draw_ctx_rect,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let bar = Rect::from_min_max(
+                egui::pos2(cr.left() + 4.0, cr.top()),
+                egui::pos2(cr.right() - 4.0, cr.top() + 2.5),
+            );
+            ui.painter().rect_filled(bar, 1.25, pal_tabs.accent);
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove_temp::<RibbonTabBarAnim>(ind_id));
     }
     let menu_id = ui.make_persistent_id("tab_overflow");
     if hidden.is_empty() {
@@ -326,6 +396,598 @@ struct RibbonFrameCtx<'a> {
 pub fn body(app: &mut SheetApp, ui: &mut egui::Ui) {
     let commands = egui::UiStackInfo::default().with_tag(crate::ui_icons::RIBBON_COMMANDS);
     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(commands), |ui| command_groups(app, ui));
+}
+
+/// 单行精简功能区所需的窄宿主能力接口（遵循 M6 边界约束，只暴露必要的只读状态与受控动作入口）。
+pub trait CompactRibbonHost {
+    fn compact_current_style(&self) -> sheetcore::style::CellStyle;
+    fn compact_ctl_state(&self, id: &str, cur: &sheetcore::style::CellStyle) -> super::CtlState;
+    fn compact_is_frozen(&self) -> bool;
+    fn compact_is_ai_open(&self) -> bool;
+    fn compact_run_action(&mut self, action: &str, ctx: &egui::Context);
+    fn compact_toggle_ai(&mut self);
+    fn compact_toggle_color_popup(&mut self, want_font: bool, pos: egui::Pos2);
+    fn compact_font_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool);
+    fn compact_size_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool);
+    fn compact_set_font(&mut self, font: String);
+    fn compact_set_font_size(&mut self, size: f32);
+}
+
+/// 单行精简功能区（约 38px 高）：聚合最高频的编辑、字体、对齐、数字格式、数据/分析、视图与 AI 入口，
+/// 供 `UiPrefs::compact_ribbon` 启用时直接接入（`SheetApp` 已实现 `CompactRibbonHost`，可直接传入 `app`）；
+/// 窄视口下自动将放不下的尾部组收敛至「更多」下拉菜单。
+#[allow(dead_code)]
+pub fn draw_compact_ribbon_bar(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui) {
+    let commands = egui::UiStackInfo::default().with_tag(crate::ui_icons::RIBBON_COMMANDS);
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(commands), |ui| {
+        compact_ribbon_bar_inner(host, ui);
+    });
+}
+
+#[allow(dead_code)]
+fn compact_ribbon_sep(ui: &mut egui::Ui, pal: crate::theme::ThemePalette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 24.0), Sense::hover());
+    ui.painter().vline(
+        r.center().x,
+        (r.top() + 3.0)..=(r.bottom() - 3.0),
+        egui::Stroke::new(crate::tokens::stroke::HAIR, pal.chrome_separator()),
+    );
+}
+
+#[allow(dead_code)]
+fn compact_ribbon_icon_btn(
+    host: &mut impl CompactRibbonHost,
+    ui: &mut egui::Ui,
+    rc: RibbonFrameCtx<'_>,
+    state_id: &str,
+    action: &str,
+    icon: Icon,
+    toggle: bool,
+    tip: &str,
+) {
+    let st = host.compact_ctl_state(state_id, rc.cur);
+    let enabled = st.enabled;
+    let on = toggle && st.checked;
+    let resp = ui
+        .add_enabled_ui(enabled, |ui| {
+            let r = ui_kit::small_on(ui, icon, on, tip);
+            ui_kit::focus_ring(ui, &r, r.rect, 3.0);
+            r
+        })
+        .inner;
+    if rc.a11y {
+        ui_kit::a11y_name(&resp, tip, enabled, toggle.then_some(on));
+    }
+    if resp.clicked() && enabled {
+        host.compact_run_action(action, ui.ctx());
+    }
+}
+
+#[allow(dead_code)]
+fn compact_ribbon_color_split(
+    host: &mut impl CompactRibbonHost,
+    ui: &mut egui::Ui,
+    rc: RibbonFrameCtx<'_>,
+    id: &str,
+    icon: Icon,
+    want_font: bool,
+    tip: &str,
+) {
+    let st = host.compact_ctl_state(id, rc.cur);
+    let enabled = st.enabled;
+    let swatch = st.swatch.unwrap_or(Color32::from_rgb(128, 128, 128));
+    let (mr, ar) = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let main = ui
+                .add_enabled_ui(enabled, |ui| ui_kit::color_button(ui, icon, swatch, tip))
+                .inner;
+            let arrow = ui
+                .add_enabled_ui(enabled, |ui| {
+                    let r = ui_kit::arrow_glyph_button(
+                        ui,
+                        Vec2::new(12.0, 24.0),
+                        crate::theme::palette().text_weak,
+                    );
+                    ui_kit::focus_ring(ui, &r, r.rect, 3.0);
+                    r
+                })
+                .inner;
+            if enabled && (main.hovered() || arrow.hovered()) {
+                let pair = main.rect.union(arrow.rect);
+                let pal = crate::theme::palette();
+                ui.painter().rect_stroke(
+                    pair,
+                    4.0,
+                    egui::Stroke::new(1.0_f32, pal.card_border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(arrow.rect.left(), pair.top() + 3.0),
+                        egui::pos2(arrow.rect.left(), pair.bottom() - 3.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, pal.card_border),
+                );
+            }
+            (main, arrow)
+        })
+        .inner;
+    if rc.a11y {
+        ui_kit::a11y_name(&mr, tip, enabled, None);
+        let opt = if crate::i18n::is_en() {
+            format!("{tip} options")
+        } else {
+            format!("{tip} 选项")
+        };
+        ui_kit::a11y_name(&ar, &opt, enabled, None);
+    }
+    if mr.clicked() && enabled {
+        host.compact_run_action(id, ui.ctx());
+    }
+    if ar.clicked() && enabled {
+        host.compact_toggle_color_popup(want_font, ar.rect.left_bottom());
+    }
+}
+
+#[allow(dead_code)]
+fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui) {
+    let cur_style = host.compact_current_style();
+    let a11y_active = ui_kit::is_accesskit_active(ui.ctx());
+    let rc = RibbonFrameCtx {
+        cur: &cur_style,
+        a11y: a11y_active,
+        mid: true,
+    };
+    let pal = crate::theme::palette();
+    let row_w = ui.available_width().max(120.0);
+    let (bar_rect, _) =
+        ui.allocate_exact_size(Vec2::new(row_w, ui_kit::COMPACT_RIBBON_H), Sense::hover());
+    let inner_rect = bar_rect.shrink2(Vec2::new(8.0, 0.0));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+    row.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+
+    let reserve_more = 32.0;
+    let right_limit = inner_rect.right();
+    let mut overflow_groups: Vec<u8> = Vec::new();
+    let can_fit = |cur_ui: &egui::Ui, needed: f32, is_last: bool| -> bool {
+        let rem = right_limit - cur_ui.cursor().left();
+        rem >= needed + if is_last { 0.0 } else { reserve_more }
+    };
+
+    // 1. 剪贴板与撤销/重做（Paste / Undo / Redo）
+    compact_ribbon_icon_btn(
+        host,
+        &mut row,
+        rc,
+        "Paste",
+        "Paste",
+        Icon::Paste,
+        false,
+        crate::i18n::pick("粘贴 (Ctrl+V)", "Paste (Ctrl+V)"),
+    );
+    compact_ribbon_icon_btn(
+        host,
+        &mut row,
+        rc,
+        "Undo",
+        "Undo",
+        Icon::Undo,
+        false,
+        crate::i18n::pick("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"),
+    );
+    compact_ribbon_icon_btn(
+        host,
+        &mut row,
+        rc,
+        "Redo",
+        "Redo",
+        Icon::Redo,
+        false,
+        crate::i18n::pick("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"),
+    );
+
+    // 2. 字体与样式（Font / Size / B / I / U / Fill / TextColor）
+    if can_fit(&row, 314.0, false) {
+        compact_ribbon_sep(&mut row, pal);
+        font_combo_with_host(host, &mut row, rc, 102.0);
+        row.add_space(2.0);
+        size_combo_with_host(host, &mut row, rc, 46.0);
+        row.add_space(2.0);
+        for (id, lbl, strong, italic, underline, tip) in [
+            (
+                "Bold",
+                "B",
+                true,
+                false,
+                false,
+                crate::i18n::pick("加粗 (Ctrl+B)", "Bold (Ctrl+B)"),
+            ),
+            (
+                "Italic",
+                "I",
+                false,
+                true,
+                false,
+                crate::i18n::pick("倾斜 (Ctrl+I)", "Italic (Ctrl+I)"),
+            ),
+            (
+                "Underline",
+                "U",
+                false,
+                false,
+                true,
+                crate::i18n::pick("下划线 (Ctrl+U)", "Underline (Ctrl+U)"),
+            ),
+        ] {
+            let st = host.compact_ctl_state(id, rc.cur);
+            let r = row
+                .add_enabled_ui(st.enabled, |ui| {
+                    ui_kit::text_toggle(ui, lbl, st.checked, tip, strong, italic, underline)
+                })
+                .inner;
+            if rc.a11y {
+                ui_kit::a11y_name(&r, tip, st.enabled, Some(st.checked));
+            }
+            if r.clicked() && st.enabled {
+                host.compact_run_action(id, row.ctx());
+            }
+        }
+        compact_ribbon_color_split(
+            host,
+            &mut row,
+            rc,
+            "FillColor",
+            Icon::Fill,
+            false,
+            crate::i18n::pick("填充颜色", "Fill Color"),
+        );
+        compact_ribbon_color_split(
+            host,
+            &mut row,
+            rc,
+            "FontColor",
+            Icon::FontColor,
+            true,
+            crate::i18n::pick("字体颜色", "Font Color"),
+        );
+    } else {
+        overflow_groups.push(2);
+    }
+
+    // 3. 对齐 / 自动换行 / 合并居中
+    if overflow_groups.is_empty() && can_fit(&row, 138.0, false) {
+        compact_ribbon_sep(&mut row, pal);
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "AlignLeft",
+            "AlignLeft",
+            Icon::AlignL,
+            true,
+            crate::i18n::pick("左对齐", "Align Left"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "AlignCenter",
+            "AlignCenter",
+            Icon::AlignC,
+            true,
+            crate::i18n::pick("水平居中", "Align Center"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "AlignRight",
+            "AlignRight",
+            Icon::AlignR,
+            true,
+            crate::i18n::pick("右对齐", "Align Right"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "WrapText",
+            "WrapText",
+            Icon::Wrap,
+            true,
+            crate::i18n::pick("自动换行", "Wrap Text"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "MergeCenter",
+            "MergeCenter",
+            Icon::Merge,
+            true,
+            crate::i18n::pick("合并后居中", "Merge & Center"),
+        );
+    } else {
+        overflow_groups.push(3);
+    }
+
+    // 4. 数字格式（% / , / 增加小数 / 减少小数）
+    if overflow_groups.is_empty() && can_fit(&row, 112.0, false) {
+        compact_ribbon_sep(&mut row, pal);
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "PercentStyle",
+            "PercentStyle",
+            Icon::Percent,
+            false,
+            crate::i18n::pick("百分比样式", "Percent Style"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "CommaStyle",
+            "CommaStyle",
+            Icon::Comma,
+            false,
+            crate::i18n::pick("千位分隔样式", "Comma Style"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "IncreaseDecimal",
+            "IncreaseDecimal",
+            Icon::DecInc,
+            false,
+            crate::i18n::pick("增加小数位数", "Increase Decimal"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "DecreaseDecimal",
+            "DecreaseDecimal",
+            Icon::DecDec,
+            false,
+            crate::i18n::pick("减少小数位数", "Decrease Decimal"),
+        );
+    } else {
+        overflow_groups.push(4);
+    }
+
+    // 5. 数据与分析（筛选 / 升序 / 降序 / 数据透视表 / 图表）
+    if overflow_groups.is_empty() && can_fit(&row, 138.0, false) {
+        compact_ribbon_sep(&mut row, pal);
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "DataFilter",
+            "Filter",
+            Icon::Filter,
+            true,
+            crate::i18n::pick("筛选 (Ctrl+Shift+L)", "Filter (Ctrl+Shift+L)"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "SortAscending",
+            "SortAscending",
+            Icon::SortAsc,
+            false,
+            crate::i18n::pick("升序排序", "Sort Ascending"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "SortDescending",
+            "SortDescending",
+            Icon::SortDesc,
+            false,
+            crate::i18n::pick("降序排序", "Sort Descending"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "InsertPivot",
+            "InsertPivot",
+            Icon::Pivot,
+            false,
+            crate::i18n::pick("插入数据透视表", "Insert PivotTable"),
+        );
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "ChartWizard",
+            "ChartWizard",
+            Icon::Chart,
+            false,
+            crate::i18n::pick("插入图表", "Insert Chart"),
+        );
+    } else {
+        overflow_groups.push(5);
+    }
+
+    // 6. 视图（聚光灯 / 冻结窗格）
+    let frozen = host.compact_is_frozen();
+    if overflow_groups.is_empty() && can_fit(&row, 62.0, false) {
+        compact_ribbon_sep(&mut row, pal);
+        compact_ribbon_icon_btn(
+            host,
+            &mut row,
+            rc,
+            "ToggleSpotlight",
+            "ToggleSpotlight",
+            Icon::Spotlight,
+            true,
+            crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"),
+        );
+        let freeze_tip = if frozen {
+            crate::i18n::pick("取消冻结窗格", "Unfreeze Panes")
+        } else {
+            crate::i18n::pick("冻结窗格", "Freeze Panes")
+        };
+        let freeze_resp = ui_kit::small_on(&mut row, Icon::Freeze, frozen, freeze_tip);
+        ui_kit::focus_ring(&row, &freeze_resp, freeze_resp.rect, 3.0);
+        if rc.a11y {
+            ui_kit::a11y_name(&freeze_resp, freeze_tip, true, Some(frozen));
+        }
+        if freeze_resp.clicked() {
+            host.compact_run_action(if frozen { "Unfreeze" } else { "FreezePanes" }, row.ctx());
+        }
+    } else {
+        overflow_groups.push(6);
+    }
+
+    // 7. AI 助手快捷入口
+    if overflow_groups.is_empty() && can_fit(&row, 70.0, true) {
+        compact_ribbon_sep(&mut row, pal);
+        let ai_resp = ui_kit::top_bar_action_pill(
+            &mut row,
+            "compact_ribbon_ai",
+            crate::i18n::pick("AI", "AI"),
+            ui_kit::TopBarPillStyle::AiBrand {
+                active: host.compact_is_ai_open(),
+            },
+            crate::i18n::pick("打开/收起 AI 助手", "Toggle AI Assistant"),
+        );
+        if ai_resp.clicked() {
+            host.compact_toggle_ai();
+        }
+    } else {
+        overflow_groups.push(7);
+    }
+
+    // 窄视口尾部溢出菜单
+    let more_id = row.make_persistent_id("compact_ribbon_more");
+    let more_pass = more_id.with("pass");
+    if !overflow_groups.is_empty() {
+        let (btn_r, btn_resp) = row.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+        let is_open = row.memory(|m| m.is_popup_open(more_id));
+        let hov_t = ui_kit::anim_hover(row.ctx(), btn_resp.id.with("hov"), btn_resp.hovered() || is_open);
+        let bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t);
+        if bg != Color32::TRANSPARENT {
+            row.painter().rect_filled(btn_r, 4.0, bg);
+        }
+        for dx in [-4.0_f32, 0.0, 4.0] {
+            row.painter()
+                .circle_filled(btn_r.center() + Vec2::new(dx, 0.0), 1.3, pal.text_weak);
+        }
+        ui_kit::focus_ring(&row, &btn_resp, btn_r, 4.0);
+        let more_lbl = crate::i18n::pick("更多精简工具", "More Compact Commands");
+        if rc.a11y {
+            ui_kit::a11y_name(&btn_resp, more_lbl, true, Some(is_open));
+        }
+        if btn_resp.on_hover_text(more_lbl).clicked() {
+            row.memory_mut(|m| m.toggle_popup(more_id));
+            ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
+        }
+        if row.memory(|m| m.is_popup_open(more_id)) {
+            let screen = row.ctx().screen_rect();
+            let pop_w = 196.0_f32;
+            let px = btn_r
+                .left()
+                .clamp(screen.left() + 6.0, (screen.right() - pop_w - 6.0).max(6.0));
+            let py = (btn_r.bottom() + 4.0).min((screen.bottom() - 220.0).max(6.0));
+            let mut fire_action: Option<&'static str> = None;
+            let mut toggle_ai = false;
+            let area = egui::Area::new(more_id.with("area"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(px, py))
+                .show(row.ctx(), |ui| {
+                    ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                        ui.set_width(pop_w - 12.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut item = |ui: &mut egui::Ui, lbl: &str, act: &'static str, enabled: bool| {
+                            if ui_kit::popup_item(ui, lbl, enabled, pop_w - 16.0).clicked() && enabled {
+                                fire_action = Some(act);
+                            }
+                        };
+                        for &grp in &overflow_groups {
+                            match grp {
+                                2 => {
+                                    item(ui, crate::i18n::pick("加粗", "Bold"), "Bold", true);
+                                    item(ui, crate::i18n::pick("倾斜", "Italic"), "Italic", true);
+                                    item(ui, crate::i18n::pick("下划线", "Underline"), "Underline", true);
+                                }
+                                3 => {
+                                    item(ui, crate::i18n::pick("自动换行", "Wrap Text"), "WrapText", true);
+                                    item(ui, crate::i18n::pick("合并后居中", "Merge & Center"), "MergeCenter", true);
+                                }
+                                4 => {
+                                    item(ui, crate::i18n::pick("百分比样式", "Percent Style"), "PercentStyle", true);
+                                    item(ui, crate::i18n::pick("千位分隔样式", "Comma Style"), "CommaStyle", true);
+                                    item(ui, crate::i18n::pick("增加小数位数", "Increase Decimal"), "IncreaseDecimal", true);
+                                    item(ui, crate::i18n::pick("减少小数位数", "Decrease Decimal"), "DecreaseDecimal", true);
+                                }
+                                5 => {
+                                    item(ui, crate::i18n::pick("筛选", "Filter"), "Filter", true);
+                                    item(ui, crate::i18n::pick("升序排序", "Sort Ascending"), "SortAscending", true);
+                                    item(ui, crate::i18n::pick("降序排序", "Sort Descending"), "SortDescending", true);
+                                    item(ui, crate::i18n::pick("插入数据透视表", "Insert PivotTable"), "InsertPivot", true);
+                                    item(ui, crate::i18n::pick("插入图表", "Insert Chart"), "ChartWizard", true);
+                                }
+                                6 => {
+                                    item(ui, crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"), "ToggleSpotlight", true);
+                                    item(
+                                        ui,
+                                        if frozen {
+                                            crate::i18n::pick("取消冻结窗格", "Unfreeze Panes")
+                                        } else {
+                                            crate::i18n::pick("冻结窗格", "Freeze Panes")
+                                        },
+                                        if frozen { "Unfreeze" } else { "FreezePanes" },
+                                        true,
+                                    );
+                                }
+                                7 => {
+                                    if ui_kit::popup_item(
+                                        ui,
+                                        crate::i18n::pick("AI 助手", "AI Assistant"),
+                                        true,
+                                        pop_w - 16.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_ai = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                });
+            let close_now = fire_action.is_some() || toggle_ai;
+            if let Some(act) = fire_action {
+                host.compact_run_action(act, row.ctx());
+            }
+            if toggle_ai {
+                host.compact_toggle_ai();
+            }
+            if close_now || ui_kit::should_dismiss_popup(row.ctx(), more_pass, &[btn_r, area.response.rect]) {
+                row.memory_mut(|m| m.close_popup());
+                ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
+            }
+        } else {
+            ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
+        }
+    } else if row.memory(|m| m.is_popup_open(more_id)) {
+        row.memory_mut(|m| m.close_popup());
+        ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
+    }
 }
 
 fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
@@ -2842,6 +3504,15 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
 // ---------------------------------------------------------------- 字体/字号框
 
 fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, width: f32) {
+    font_combo_with_host(app, ui, rc, width);
+}
+
+fn font_combo_with_host(
+    host: &mut impl CompactRibbonHost,
+    ui: &mut egui::Ui,
+    rc: RibbonFrameCtx<'_>,
+    width: f32,
+) {
     let cur = rc.cur;
     ui.spacing_mut().interact_size.y = 21.0;
     let fid = egui::Id::new("font_edit");
@@ -2853,18 +3524,21 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         cur.font.as_str()
     };
     let focused = ui.memory(|m| m.has_focus(fid));
-    if !focused && app.chrome.font_buf != shown_font {
-        app.chrome.font_buf.clear();
-        app.chrome.font_buf.push_str(shown_font);
-    }
     let lost;
     let arrow_pos;
     let mut arrow_clicked = false;
+    let font_menu_open;
+    let enter_pick: Option<String>;
     {
+        let (font_buf, font_menu, size_menu) = host.compact_font_combo_state_mut();
+        if !focused && font_buf.as_str() != shown_font {
+            font_buf.clear();
+            font_buf.push_str(shown_font);
+        }
         let pal = crate::theme::palette();
         let (crect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
         let hovered = ui.rect_contains_pointer(crect);
-        let active = focused || app.chrome.font_menu;
+        let active = focused || *font_menu;
         let hov_t = ui_kit::anim_hover(ui.ctx(), fid.with("combo_hov"), hovered && !active);
         let stroke_col = if active {
             pal.accent
@@ -2898,7 +3572,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         );
         let mut fr = child.add_sized(
             Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(&mut app.chrome.font_buf)
+            egui::TextEdit::singleline(font_buf)
                 .id(fid)
                 .frame(false)
                 // 空字体时不再用灰色 hint（Excel 框里永远是具体的字体名）
@@ -2910,7 +3584,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 "Font name, press Enter to apply",
             ));
         }
-        if !focused && app.chrome.font_buf.is_empty() {
+        if !focused && font_buf.is_empty() {
             ui.painter().text(
                 egui::pos2(text_rect.left(), text_rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -2935,17 +3609,20 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         ui_kit::caret(ui, c, crate::theme::palette().text_weak);
         if ar.clicked() {
             arrow_clicked = true;
+            *font_menu = !*font_menu;
+            *size_menu = false;
         }
+        enter_pick = if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            Some(font_buf.trim().to_string())
+        } else {
+            None
+        };
+        font_menu_open = *font_menu;
     }
-    if arrow_clicked {
-        app.chrome.font_menu = !app.chrome.font_menu;
-        app.chrome.size_menu = false;
+    if let Some(pick) = enter_pick {
+        host.compact_set_font(pick);
     }
-    if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let pick = app.chrome.font_buf.trim().to_string();
-        app.apply_style(move |s| s.font = pick.clone());
-    }
-    if app.chrome.font_menu {
+    if font_menu_open {
         let ctx = ui.ctx().clone();
         let mut pick: Option<String> = None;
         let mut close = false;
@@ -2986,7 +3663,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 });
             });
         if let Some(p) = pick {
-            app.apply_style(move |s| s.font = p.clone());
+            host.compact_set_font(p);
         }
         let outside = !arrow_clicked
             && ctx.input(|i| i.pointer.any_click())
@@ -2995,31 +3672,44 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
         if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.chrome.font_menu = false;
+            let (_, font_menu, _) = host.compact_font_combo_state_mut();
+            *font_menu = false;
         }
     }
 }
 
 fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, width: f32) {
+    size_combo_with_host(app, ui, rc, width);
+}
+
+fn size_combo_with_host(
+    host: &mut impl CompactRibbonHost,
+    ui: &mut egui::Ui,
+    rc: RibbonFrameCtx<'_>,
+    width: f32,
+) {
     let cur = rc.cur;
     ui.spacing_mut().interact_size.y = 21.0;
     let sid = egui::Id::new("size_edit");
-    if !ui.memory(|m| m.has_focus(sid)) {
-        let want_i = cur.size.round() as i32;
-        if app.chrome.size_buf.parse::<i32>().ok() != Some(want_i) {
-            app.chrome.size_buf.clear();
-            let _ = std::fmt::Write::write_fmt(&mut app.chrome.size_buf, format_args!("{want_i}"));
-        }
-    }
     let lost;
     let arrow_pos;
     let mut arrow_clicked = false;
+    let size_menu_open;
+    let enter_pick: Option<f32>;
     {
+        let (size_buf, size_menu, font_menu) = host.compact_size_combo_state_mut();
+        if !ui.memory(|m| m.has_focus(sid)) {
+            let want_i = cur.size.round() as i32;
+            if size_buf.parse::<i32>().ok() != Some(want_i) {
+                size_buf.clear();
+                let _ = std::fmt::Write::write_fmt(size_buf, format_args!("{want_i}"));
+            }
+        }
         let pal = crate::theme::palette();
         let (crect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
         let hovered = ui.rect_contains_pointer(crect);
         let size_focused = ui.memory(|m| m.has_focus(sid));
-        let active = size_focused || app.chrome.size_menu;
+        let active = size_focused || *size_menu;
         let hov_t = ui_kit::anim_hover(ui.ctx(), sid.with("combo_hov"), hovered && !active);
         let stroke_col = if active {
             pal.accent
@@ -3053,7 +3743,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         );
         let mut sr = child.add_sized(
             Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(&mut app.chrome.size_buf)
+            egui::TextEdit::singleline(size_buf)
                 .id(sid)
                 .frame(false),
         );
@@ -3078,19 +3768,20 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         ui_kit::caret(ui, c, crate::theme::palette().text_weak);
         if ar.clicked() {
             arrow_clicked = true;
+            *size_menu = !*size_menu;
+            *font_menu = false;
         }
+        enter_pick = if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 72.0))
+        } else {
+            None
+        };
+        size_menu_open = *size_menu;
     }
-    if arrow_clicked {
-        app.chrome.size_menu = !app.chrome.size_menu;
-        app.chrome.font_menu = false;
+    if let Some(v) = enter_pick {
+        host.compact_set_font_size(v);
     }
-    if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if let Ok(v) = app.chrome.size_buf.trim().parse::<f32>() {
-            let v = v.clamp(6.0, 72.0);
-            app.apply_style(move |s| s.size = v);
-        }
-    }
-    if app.chrome.size_menu {
+    if size_menu_open {
         let ctx = ui.ctx().clone();
         let mut pick: Option<f32> = None;
         let mut close = false;
@@ -3126,7 +3817,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 });
             });
         if let Some(p) = pick {
-            app.apply_style(move |s| s.size = p);
+            host.compact_set_font_size(p);
         }
         let outside = !arrow_clicked
             && ctx.input(|i| i.pointer.any_click())
@@ -3135,7 +3826,8 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
         if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.chrome.size_menu = false;
+            let (_, size_menu, _) = host.compact_size_combo_state_mut();
+            *size_menu = false;
         }
     }
 }
@@ -4184,6 +4876,186 @@ mod compact_tests {
                     texts.iter().any(|t| t == expected),
                     "width={width} 下数据页签应展开显示「{expected}」，实际：{texts:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_active_tab_indicator_slides_smoothly_and_snaps_in_high_contrast() {
+        let _env = crate::test_env::TestEnv::new("ribbon-sliding-indicator");
+        let orig = crate::theme::current_theme();
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+        let pal = crate::theme::palette();
+
+        let run_bar = |app: &mut SheetApp, time: f64| -> Option<Rect> {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 100.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| tabs(app, ui));
+                    });
+                },
+            );
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == pal.accent && r.rect.width() >= 12.0 && (r.rect.height() - 2.0).abs() < 0.25 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+        };
+
+        app.chrome.ribbon_tab = 1;
+        let bar_home = run_bar(&mut app, 1.0).expect("home tab indicator");
+        // Switch to tab 5 (Data) — indicator starts gliding smoothly, then converges
+        app.chrome.ribbon_tab = 5;
+        let bar_mid = run_bar(&mut app, 1.016).expect("mid-slide indicator");
+        let mut bar_final = bar_mid;
+        for step in 2..=35 {
+            bar_final = run_bar(&mut app, 1.0 + step as f64 * 0.016).expect("sliding indicator");
+        }
+        assert!(
+            bar_mid.center().x > bar_home.center().x && bar_mid.center().x < bar_final.center().x,
+            "indicator should glide smoothly between tabs: home={:?}, mid={:?}, final={:?}",
+            bar_home.center().x,
+            bar_mid.center().x,
+            bar_final.center().x
+        );
+
+        // In HighContrast no decorative bottom accent bar is drawn
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::HighContrast);
+        app.chrome.ribbon_tab = 2;
+        assert!(run_bar(&mut app, 3.0).is_none());
+
+        crate::theme::apply_app_theme(&ctx, orig);
+    }
+
+    #[test]
+    fn all_six_contextual_tab_sets_render_top_accent_bars() {
+        let _env = crate::test_env::TestEnv::new("ribbon-all-6-ctx-bars");
+        let orig = crate::theme::current_theme();
+        let ctx = egui::Context::default();
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+        let pal = crate::theme::palette();
+
+        let count_top_bars = |app: &mut SheetApp| -> usize {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 100.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| tabs(app, ui));
+                    });
+                },
+            );
+            out.shapes
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        &s.shape,
+                        egui::Shape::Rect(r)
+                            if r.fill == pal.accent
+                                && r.rect.width() >= 14.0
+                                && (r.rect.height() - 2.5).abs() < 0.15
+                    )
+                })
+                .count()
+        };
+
+        // 1) TableTools (100)
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).tables.push(sheetcore::table::Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 2, 1),
+            columns: vec!["A".into(), "B".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            ..Default::default()
+        });
+        assert_eq!(count_top_bars(&mut app), 1, "TableTools (100) must render top accent bar");
+
+        // 2) SparklineTools (102)
+        let mut app_spark = SheetApp::new_with_context(&ctx, None);
+        app_spark.wb.sheet_mut(0).sparklines.push(sheetcore::sparkline::Sparkline {
+            r: 0,
+            c: 0,
+            rect: (0, 1, 0, 3),
+            kind: sheetcore::sparkline::SparkKind::Line,
+            ..Default::default()
+        });
+        assert_eq!(count_top_bars(&mut app_spark), 1, "SparklineTools (102) must render top accent bar");
+
+        // 3) ChartTools (101)
+        let mut app_chart = SheetApp::new_with_context(&ctx, None);
+        app_chart.wb.sheet_mut(0).charts.push(sheetcore::charts::Chart::default());
+        app_chart.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+        assert_eq!(count_top_bars(&mut app_chart), 1, "ChartTools (101) must render top accent bar");
+
+        // 4) DrawingTools (105)
+        let mut app_shape = SheetApp::new_with_context(&ctx, None);
+        app_shape.tb_create_kind(10.0, 10.0, 80.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        assert_eq!(count_top_bars(&mut app_shape), 1, "DrawingTools (105) must render top accent bar");
+
+        // 5) PivotAnalyze (103) + PivotDesign (104)
+        let mut app_piv = SheetApp::new_with_context(&ctx, None);
+        app_piv.seed_pivot_demo_data();
+        app_piv.open_pivot_create_wizard(None);
+        let mut wiz = app_piv.pivot_ui.create_wizard.take().unwrap();
+        wiz.dest_new_sheet = false;
+        wiz.selected_preset = Some(0);
+        app_piv.create_pivot_from_wizard(wiz);
+        let prect = app_piv.wb.pivots[0].rect;
+        app_piv.sel = (prect.0 + 1, prect.1);
+        app_piv.sel_end = app_piv.sel;
+        assert_eq!(count_top_bars(&mut app_piv), 1, "PivotAnalyze+Design (103/104) must render unified top accent bar");
+
+        crate::theme::apply_app_theme(&ctx, orig);
+    }
+
+    #[test]
+    fn compact_ribbon_bar_renders_38px_and_executes_key_commands() {
+        let _env = crate::test_env::TestEnv::new("compact-ribbon-bar");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        let mut bar_h = 0.0;
+
+        for width in [1280.0_f32, 640.0_f32] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 120.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.vertical(|ui| draw_compact_ribbon_bar(&mut app, ui)).response;
+                        bar_h = resp.rect.height();
+                    });
+                },
+            );
+            assert!(
+                (bar_h - ui_kit::COMPACT_RIBBON_H).abs() <= 1.0,
+                "width={width}: compact ribbon height should be ~38px, got {bar_h}"
+            );
+            if width >= 1200.0 {
+                let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+                for expected in ["加粗", "筛选", "AI", "冻结窗格"] {
+                    assert!(
+                        nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.contains(expected))),
+                        "wide compact ribbon must expose {expected}"
+                    );
+                }
             }
         }
     }

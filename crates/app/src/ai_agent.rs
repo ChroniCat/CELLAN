@@ -2258,6 +2258,15 @@ impl SheetApp {
                     },
                 );
 
+                // 1.5 AI 运行/思考中的极光呼吸光带（沿顶帽底边呈现 Indigo->Sky->Emerald 流光，高对比/SC_SHOT 静态化）
+                if self.ai.busy {
+                    let shimmer_rect = Rect::from_min_max(
+                        egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 1.5),
+                        egui::pos2(hdr_rect.right(), hdr_rect.bottom() + 1.0),
+                    );
+                    paint_ai_aurora_shimmer_bar(ui.painter(), shimmer_rect, pal, anim_t);
+                }
+
                 // 2. 卡片流画布主体区（微灰底布托起纯白卡片流与底部悬浮输入卡片）
                 let body_rect = Rect::from_min_max(
                     egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
@@ -2300,7 +2309,7 @@ impl SheetApp {
                                 .fill(pal.warn_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.warn_border()))
                                 .corner_radius(8.0)
-                                .shadow(ai_card_shadow(pal, 4, 1))
+                                .shadow(ui_kit::card_shadow(pal, 4, 1))
                                 .inner_margin(egui::Margin {
                                     left: 12,
                                     right: 10,
@@ -2358,7 +2367,7 @@ impl SheetApp {
                                 .fill(pal.card_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
                                 .corner_radius(10.0)
-                                .shadow(ai_card_shadow(pal, 6, 2))
+                                .shadow(ui_kit::card_shadow(pal, 6, 2))
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
@@ -2930,7 +2939,7 @@ impl SheetApp {
                             let banner = egui::Frame::NONE
                                 .fill(card_bg)
                                 .stroke(Stroke::new(1.0_f32, card_border))
-                                .shadow(ai_card_shadow(pal, 6, 2))
+                                .shadow(ui_kit::card_shadow(pal, 6, 2))
                                 .inner_margin(egui::Margin {
                                     left: 13,
                                     right: 10,
@@ -3483,14 +3492,14 @@ impl SheetApp {
 
                         let te_id = egui::Id::new("wps_ai_draft_input");
                         let had_focus = ui.ctx().memory(|m| m.has_focus(te_id));
-                        let focus_t = ai_anim_bool(
+                        let focus_t = ui_kit::anim_bool(
                             ui.ctx(),
                             egui::Id::new("ai_composer_focus_t"),
                             had_focus,
                             0.12,
                         );
-                        let box_bg = ai_lerp_color(pal.card_bg, pal.grid_bg, focus_t);
-                        let border_col = ai_lerp_color(pal.card_border, pal.accent, focus_t);
+                        let box_bg = ui_kit::lerp_color(pal.card_bg, pal.grid_bg, focus_t);
+                        let border_col = ui_kit::lerp_color(pal.card_border, pal.accent, focus_t);
                         let border_w = 1.0 + 0.5 * focus_t;
 
                         let mut composer_control_clicked = false;
@@ -3498,7 +3507,7 @@ impl SheetApp {
                             .fill(box_bg)
                             .stroke(Stroke::new(border_w, border_col))
                             .corner_radius(12.0)
-                            .shadow(ai_card_shadow(pal, 8, 2))
+                            .shadow(ui_kit::card_shadow(pal, 8, 2))
                             .inner_margin(egui::Margin {
                                 left: 12,
                                 right: 10,
@@ -3754,7 +3763,7 @@ impl SheetApp {
                                         .fill(pal.card_bg)
                                         .stroke(Stroke::new(1.0_f32, pal.card_border))
                                         .corner_radius(10.0)
-                                        .shadow(ai_card_shadow(pal, 6, 1))
+                                        .shadow(ui_kit::card_shadow(pal, 6, 1))
                                         .inner_margin(egui::Margin::symmetric(13, 12))
                                         .show(ui, |ui| {
                                             let hero_w = (avail_msg_w - 28.0).max(80.0);
@@ -4024,7 +4033,7 @@ impl SheetApp {
                                                                     sw: 12,
                                                                     se: 12,
                                                                 })
-                                                                .shadow(ai_card_shadow(pal, 4, 1))
+                                                                .shadow(ui_kit::card_shadow(pal, 4, 1))
                                                                 .inner_margin(
                                                                     egui::Margin::symmetric(12, 8),
                                                                 )
@@ -4156,7 +4165,7 @@ impl SheetApp {
                                                 .fill(pal.card_bg)
                                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
                                                 .corner_radius(10.0)
-                                                .shadow(ai_card_shadow(pal, 5, 1))
+                                                .shadow(ui_kit::card_shadow(pal, 5, 1))
                                                 .inner_margin(egui::Margin {
                                                     left: 11,
                                                     right: 11,
@@ -4224,7 +4233,7 @@ impl SheetApp {
                                                                             Vec2::new(pill_w, 19.0),
                                                                             Sense::click(),
                                                                         );
-                                                                    let hover_t = ai_anim_bool(
+                                                                    let hover_t = ui_kit::anim_bool(
                                                                         ui.ctx(),
                                                                         egui::Id::new((
                                                                             "ai_reason_hdr",
@@ -4233,7 +4242,7 @@ impl SheetApp {
                                                                         hresp.hovered(),
                                                                         0.11,
                                                                     );
-                                                                    let pill_bg = ai_lerp_color(
+                                                                    let pill_bg = ui_kit::lerp_color(
                                                                         pal.surface_subtle(),
                                                                         pal.hover,
                                                                         hover_t,
@@ -4244,7 +4253,7 @@ impl SheetApp {
                                                                         pill_bg,
                                                                         Stroke::new(
                                                                             1.0_f32,
-                                                                            ai_lerp_color(
+                                                                            ui_kit::lerp_color(
                                                                                 pal.chrome_separator(),
                                                                                 pal.card_border,
                                                                                 hover_t,
@@ -4252,7 +4261,7 @@ impl SheetApp {
                                                                         ),
                                                                         egui::StrokeKind::Inside,
                                                                     );
-                                                                    let hdr_fg = ai_lerp_color(
+                                                                    let hdr_fg = ui_kit::lerp_color(
                                                                         pal.text_weak,
                                                                         pal.text,
                                                                         hover_t,
@@ -4392,7 +4401,7 @@ impl SheetApp {
                                                                         Vec2::new(sub_w, 20.0),
                                                                         Sense::click(),
                                                                     );
-                                                                let hover_t = ai_anim_bool(
+                                                                let hover_t = ui_kit::anim_bool(
                                                                     ui.ctx(),
                                                                     egui::Id::new((
                                                                         "ai_tools_hdr",
@@ -4405,7 +4414,7 @@ impl SheetApp {
                                                                     ui.painter().rect_filled(
                                                                         th,
                                                                         5.0,
-                                                                        ai_lerp_color(
+                                                                        ui_kit::lerp_color(
                                                                             Color32::TRANSPARENT,
                                                                             pal.hover,
                                                                             hover_t,
@@ -4496,7 +4505,7 @@ impl SheetApp {
                                                                 } else if any_err {
                                                                     pal.err_fg
                                                                 } else {
-                                                                    ai_lerp_color(
+                                                                    ui_kit::lerp_color(
                                                                         pal.text_weak,
                                                                         pal.text,
                                                                         hover_t,
@@ -5624,15 +5633,88 @@ fn elide_to_width(
     (out, true)
 }
 
-fn ai_lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
-    crate::ui_kit::lerp_color(from, to, t)
+/// 采样 CELLAN 品牌极光色带（Indigo -> Sky -> Emerald 循环过渡，无接缝）。
+fn aurora_spectrum_color(t: f32, dark: bool) -> Color32 {
+    let (indigo, sky, emerald) = if dark {
+        (
+            Color32::from_rgb(129, 140, 248), // #818CF8
+            Color32::from_rgb(56, 189, 248),  // #38BDF8
+            Color32::from_rgb(52, 211, 153),  // #34D399
+        )
+    } else {
+        (
+            Color32::from_rgb(99, 102, 241),  // #6366F1
+            Color32::from_rgb(14, 165, 233),  // #0EA5E9
+            Color32::from_rgb(16, 185, 129),  // #10B981
+        )
+    };
+    let u = t.rem_euclid(1.0);
+    if u < 1.0 / 3.0 {
+        indigo.lerp_to_gamma(sky, u * 3.0)
+    } else if u < 2.0 / 3.0 {
+        sky.lerp_to_gamma(emerald, (u - 1.0 / 3.0) * 3.0)
+    } else {
+        emerald.lerp_to_gamma(indigo, (u - 2.0 / 3.0) * 3.0)
+    }
 }
 
-fn ai_anim_bool(ctx: &egui::Context, id: egui::Id, active: bool, secs: f32) -> f32 {
-    if crate::debug_flags::shot() {
-        return if active { 1.0 } else { 0.0 };
+/// 绘制 AI 运行/思考态顶部极光呼吸流光细条（高对比使用静态 `pal.accent`，`SC_SHOT` 使用静态渐变）。
+fn paint_ai_aurora_shimmer_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    pal: crate::theme::ThemePalette,
+    anim_t: f64,
+) {
+    if rect.width() <= 2.0 || rect.height() <= 0.5 {
+        return;
     }
-    ctx.animate_bool_with_time_and_easing(id, active, secs, egui::emath::easing::cubic_out)
+    if pal.theme == crate::theme::AppTheme::HighContrast {
+        painter.rect_filled(rect, 0.0, pal.accent);
+        return;
+    }
+    let dark = pal.theme.is_dark();
+    let static_mode = crate::debug_flags::shot();
+    let phase = if static_mode {
+        0.0_f32
+    } else {
+        (anim_t * 0.42) as f32
+    };
+    let breath = if static_mode {
+        0.86_f32
+    } else {
+        0.72 + 0.28 * (0.5 + 0.5 * (anim_t * 2.6).sin()) as f32
+    };
+    let crest_pos = (phase * 1.4).rem_euclid(1.0);
+    let highlight = if dark {
+        Color32::from_rgb(224, 242, 254)
+    } else {
+        Color32::from_rgb(240, 249, 255)
+    };
+
+    const SEGMENTS: usize = 20;
+    let mut mesh = egui::epaint::Mesh::default();
+    for k in 0..=SEGMENTS {
+        let frac = k as f32 / SEGMENTS as f32;
+        let x = rect.left() + frac * rect.width();
+        let mut col = aurora_spectrum_color(frac * 0.85 - phase, dark);
+        if !static_mode {
+            let d = (frac - crest_pos).abs();
+            let wrap_d = d.min(1.0 - d);
+            let crest = (1.0 - (wrap_d / 0.22).min(1.0)).powi(2);
+            if crest > 0.01 {
+                col = col.lerp_to_gamma(highlight, 0.24 * crest);
+            }
+        }
+        let final_col = ui_kit::lerp_color(Color32::TRANSPARENT, col, breath);
+        mesh.colored_vertex(egui::pos2(x, rect.top()), final_col);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), final_col);
+    }
+    for k in 0..SEGMENTS as u32 {
+        let base = k * 2;
+        mesh.add_triangle(base, base + 2, base + 3);
+        mesh.add_triangle(base, base + 3, base + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn paint_tiny_check(painter: &egui::Painter, c: egui::Pos2, col: Color32) {
@@ -5673,23 +5755,6 @@ fn paint_streaming_dots(painter: &egui::Painter, rect: Rect, col: Color32, anim_
     }
 }
 
-fn ai_card_shadow(
-    pal: crate::theme::ThemePalette,
-    blur: u8,
-    y_offset: i8,
-) -> egui::epaint::Shadow {
-    if pal.theme == crate::theme::AppTheme::HighContrast {
-        egui::epaint::Shadow::NONE
-    } else {
-        egui::epaint::Shadow {
-            offset: [0, y_offset],
-            blur,
-            spread: 0,
-            color: pal.shadow_color(),
-        }
-    }
-}
-
 fn paint_tiny_warn_triangle(painter: &egui::Painter, center: egui::Pos2, col: Color32) {
     let top = egui::pos2(center.x, center.y - 3.6);
     let bl = egui::pos2(center.x - 3.8, center.y + 3.2);
@@ -5719,7 +5784,7 @@ fn render_turbo_confirm_banner(
         .fill(pal.err_bg)
         .stroke(Stroke::new(1.0_f32, pal.err_border()))
         .corner_radius(8.0)
-        .shadow(ai_card_shadow(pal, 4, 1))
+        .shadow(ui_kit::card_shadow(pal, 4, 1))
         .inner_margin(egui::Margin {
             left: 12,
             right: 10,
@@ -5803,7 +5868,7 @@ fn ai_welcome_prompt_card(
     pal: crate::theme::ThemePalette,
 ) -> egui::Response {
     let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
-    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.12);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.12);
     let lift = if pal.theme == crate::theme::AppTheme::HighContrast {
         0.0
     } else {
@@ -5811,15 +5876,10 @@ fn ai_welcome_prompt_card(
     };
     let card_r = slot.translate(Vec2::new(0.0, lift));
 
-    if pal.theme != crate::theme::AppTheme::HighContrast {
-        let shadow_y = egui::lerp(1.0_f32..=3.0_f32, hover_t).round() as i8;
-        let shadow_blur = egui::lerp(5.0_f32..=10.0_f32, hover_t).round() as u8;
-        let shadow = egui::epaint::Shadow {
-            offset: [0, shadow_y],
-            blur: shadow_blur,
-            spread: 0,
-            color: pal.shadow_color(),
-        };
+    let shadow_y = egui::lerp(1.0_f32..=3.0_f32, hover_t).round() as i8;
+    let shadow_blur = egui::lerp(5.0_f32..=10.0_f32, hover_t).round() as u8;
+    let shadow = ui_kit::card_shadow(pal, shadow_blur, shadow_y);
+    if shadow != egui::epaint::Shadow::NONE {
         ui.painter()
             .add(shadow.as_shape(card_r, egui::CornerRadius::same(10)));
     }
@@ -5832,11 +5892,11 @@ fn ai_welcome_prompt_card(
         } else {
             pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.14)
         };
-        ai_lerp_color(pal.card_bg, hover_tint, hover_t)
+        ui_kit::lerp_color(pal.card_bg, hover_tint, hover_t)
     } else {
         pal.card_bg
     };
-    let border_col = ai_lerp_color(pal.card_border, pal.accent, hover_t);
+    let border_col = ui_kit::lerp_color(pal.card_border, pal.accent, hover_t);
     let border_w = egui::lerp(1.0_f32..=1.25_f32, hover_t);
     ui.painter().rect(
         card_r,
@@ -5896,12 +5956,12 @@ fn ai_welcome_prompt_card(
     ui.painter().rect_filled(
         arrow_r,
         6.0,
-        ai_lerp_color(pal.surface_subtle(), pal.accent_tint, hover_t),
+        ui_kit::lerp_color(pal.surface_subtle(), pal.accent_tint, hover_t),
     );
     ui_kit::caret_right(
         ui,
         egui::pos2(arrow_r.center().x + 1.5 * hover_t, arrow_r.center().y),
-        ai_lerp_color(pal.text_muted, pal.accent, hover_t),
+        ui_kit::lerp_color(pal.text_muted, pal.accent, hover_t),
     );
 
     if resp.hovered() {
@@ -5930,7 +5990,7 @@ fn ai_header_ghost_btn(
     let size = Vec2::new(galley.size().x + 14.0, 24.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let hover_t = ai_anim_bool(
+    let hover_t = ui_kit::anim_bool(
         ui.ctx(),
         ui.id().with(("ai_hdr_ghost", label)),
         enabled && resp.hovered(),
@@ -5943,7 +6003,7 @@ fn ai_header_ghost_btn(
     } else if resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
-        ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t)
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t)
     };
     let border = if !enabled {
         Stroke::NONE
@@ -5952,7 +6012,7 @@ fn ai_header_ghost_btn(
     } else if hover_t > 0.01 {
         Stroke::new(
             1.0_f32,
-            ai_lerp_color(Color32::TRANSPARENT, pal.chrome_separator(), hover_t),
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.chrome_separator(), hover_t),
         )
     } else {
         Stroke::NONE
@@ -5962,7 +6022,7 @@ fn ai_header_ghost_btn(
     } else if active {
         pal.brand_ink()
     } else {
-        ai_lerp_color(pal.text_weak, pal.text, hover_t)
+        ui_kit::lerp_color(pal.text_weak, pal.text, hover_t)
     };
     if bg != Color32::TRANSPARENT || border != Stroke::NONE {
         ui.painter()
@@ -5987,7 +6047,7 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
     let font = ui_kit::medium_in(ui.ctx(), 12.0);
     let size = Vec2::new(56.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ai_anim_bool(
+    let hover_t = ui_kit::anim_bool(
         ui.ctx(),
         egui::Id::new(("ai_send_stop_hover", busy)),
         resp.hovered() && (busy || enabled),
@@ -5995,7 +6055,7 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
     );
     let (bg, border, fg) = if busy {
         (
-            ai_lerp_color(pal.err_bg, pal.err_bg.lerp_to_gamma(pal.err_fg, 0.14), hover_t),
+            ui_kit::lerp_color(pal.err_bg, pal.err_bg.lerp_to_gamma(pal.err_fg, 0.14), hover_t),
             Stroke::new(1.0_f32, pal.err_border()),
             pal.err_fg,
         )
@@ -6003,7 +6063,7 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
         let base = if resp.is_pointer_button_down_on() {
             pal.accent_hover
         } else {
-            ai_lerp_color(pal.accent, pal.accent_hover, hover_t)
+            ui_kit::lerp_color(pal.accent, pal.accent_hover, hover_t)
         };
         (base, Stroke::NONE, pal.on_accent())
     } else {
@@ -6054,25 +6114,25 @@ fn ai_micro_action(
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let size = Vec2::new(galley.size().x + 26.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
     let bg = if resp.is_pointer_button_down_on() {
         pal.pressed
     } else if accent_style {
-        ai_lerp_color(Color32::TRANSPARENT, pal.accent_tint, hover_t)
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.accent_tint, hover_t)
     } else {
-        ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t)
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t)
     };
     let fg = if accent_style {
         pal.accent
     } else {
-        ai_lerp_color(pal.text_weak, pal.text, hover_t)
+        ui_kit::lerp_color(pal.text_weak, pal.text, hover_t)
     };
     let border = if accent_style {
         Stroke::new(1.0_f32, pal.accent_border())
     } else if hover_t > 0.01 {
         Stroke::new(
             1.0_f32,
-            ai_lerp_color(Color32::TRANSPARENT, pal.chrome_separator(), hover_t),
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.chrome_separator(), hover_t),
         )
     } else {
         Stroke::NONE
@@ -6173,7 +6233,7 @@ fn ai_attach_plus_btn(
     let pal = crate::theme::palette();
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), sense);
-    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), enabled && resp.hovered(), 0.11);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), enabled && resp.hovered(), 0.11);
     let bg = if !enabled {
         pal.surface_subtle()
     } else if active {
@@ -6181,21 +6241,21 @@ fn ai_attach_plus_btn(
     } else if resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
-        ai_lerp_color(pal.surface_subtle(), pal.hover, hover_t)
+        ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hover_t)
     };
     let border = if !enabled {
         pal.card_border
     } else if active {
         pal.accent
     } else {
-        ai_lerp_color(pal.card_border, pal.accent_border(), hover_t)
+        ui_kit::lerp_color(pal.card_border, pal.accent_border(), hover_t)
     };
     let icon_fg = if !enabled {
         pal.text_muted
     } else if active {
         pal.accent
     } else {
-        ai_lerp_color(pal.text_weak, pal.text, hover_t)
+        ui_kit::lerp_color(pal.text_weak, pal.text, hover_t)
     };
     ui.painter().rect(
         rect,
@@ -6222,12 +6282,12 @@ fn ai_attach_menu_row(
 ) -> egui::Response {
     let pal = crate::theme::palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.10);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.10);
     if hover_t > 0.01 {
         ui.painter().rect_filled(
             rect,
             5.0,
-            ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
         );
     }
     let ir = Rect::from_center_size(
@@ -6238,7 +6298,7 @@ fn ai_attach_menu_row(
         ui.painter(),
         ir,
         icon,
-        ai_lerp_color(pal.brand_ink(), pal.accent, hover_t),
+        ui_kit::lerp_color(pal.brand_ink(), pal.accent, hover_t),
     );
     ui.painter().text(
         egui::pos2(rect.left() + 26.0, rect.center().y),
@@ -6331,7 +6391,7 @@ fn ai_execution_mode_pill(
             (
                 Color32::TRANSPARENT,
                 None,
-                ai_lerp_color(pal.text_weak, pal.warn_fg, 0.55),
+                ui_kit::lerp_color(pal.text_weak, pal.warn_fg, 0.55),
             )
         } else {
             (Color32::TRANSPARENT, None, pal.text_weak)
@@ -6488,14 +6548,14 @@ fn ai_quick_action_chip(
         .layout_no_wrap(fit_label.clone(), font.clone(), Color32::PLACEHOLDER);
     let size = Vec2::new((galley.size().x + 26.0).min(max_w), 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
     let bg = if resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
-        ai_lerp_color(pal.info_bg, pal.accent_tint, hover_t)
+        ui_kit::lerp_color(pal.info_bg, pal.accent_tint, hover_t)
     };
-    let border = ai_lerp_color(pal.accent_border(), pal.accent, hover_t);
-    let icon_fg = ai_lerp_color(pal.brand_ink(), pal.accent, hover_t);
+    let border = ui_kit::lerp_color(pal.accent_border(), pal.accent, hover_t);
+    let icon_fg = ui_kit::lerp_color(pal.brand_ink(), pal.accent, hover_t);
     ui.painter().rect(
         rect,
         6.0,
@@ -6536,12 +6596,12 @@ fn draw_ai_tool_step(
         egui::pos2(rect.left() + 14.0, rect.top()),
         rect.right_bottom(),
     );
-    let hover_t = ai_anim_bool(ui.ctx(), step_id.with("h"), resp.hovered(), 0.10);
+    let hover_t = ui_kit::anim_bool(ui.ctx(), step_id.with("h"), resp.hovered(), 0.10);
     if hover_t > 0.01 {
         ui.painter().rect_filled(
             row_rect,
             4.0,
-            ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
         );
     }
     let fg = if is_err { pal.err_fg } else { pal.text };
@@ -6623,10 +6683,10 @@ mod grouped_undo_tests {
     #[test]
     fn ai_lerp_color_fades_transparent_without_overbrightening() {
         let pal = crate::theme::palette_for(crate::theme::AppTheme::Light);
-        let mid = ai_lerp_color(Color32::TRANSPARENT, pal.hover, 0.5);
+        let mid = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, 0.5);
         assert!(
             mid.r() <= mid.a() && mid.g() <= mid.a() && mid.b() <= mid.a(),
-            "ai_lerp_color must emit gamma-premultiplied color, got {mid:?}"
+            "ui_kit::lerp_color must emit gamma-premultiplied color, got {mid:?}"
         );
         let comp = pal.card_bg.blend(mid);
         let lo = pal.hover.r().min(pal.card_bg.r()).saturating_sub(1);
@@ -6635,6 +6695,39 @@ mod grouped_undo_tests {
             (lo..=hi).contains(&comp.r()),
             "composited AI hover fade {comp:?} escaped [{lo}, {hi}]"
         );
+    }
+
+    #[test]
+    fn ai_aurora_shimmer_bar_samples_spectrum_and_is_static_in_high_contrast() {
+        // Spectrum samples Indigo -> Sky -> Emerald smoothly
+        let light_start = aurora_spectrum_color(0.0, false);
+        let light_mid = aurora_spectrum_color(1.0 / 3.0, false);
+        let light_end = aurora_spectrum_color(2.0 / 3.0, false);
+        assert_eq!(light_start, Color32::from_rgb(99, 102, 241));
+        assert_eq!(light_mid, Color32::from_rgb(14, 165, 233));
+        assert_eq!(light_end, Color32::from_rgb(16, 185, 129));
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 40.0), Vec2::new(340.0, 2.5));
+        for theme in crate::theme::AppTheme::ALL {
+            let pal = crate::theme::palette_for(theme);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_ai_aurora_shimmer_bar(ui.painter(), rect, pal, 1.25);
+                });
+            });
+            if theme == crate::theme::AppTheme::HighContrast {
+                assert!(
+                    out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == pal.accent && r.rect == rect)),
+                    "HighContrast must emit static solid accent bar"
+                );
+            } else {
+                assert!(
+                    out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.vertices.len() > 4)),
+                    "{theme:?} must emit smooth aurora gradient mesh"
+                );
+            }
+        }
     }
 
     #[test]

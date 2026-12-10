@@ -38,7 +38,21 @@ pub const TABSTRIP_LINE: Color32 = Color32::from_rgb(218, 223, 231);
 /// 灰底上的悬停色：与页面底色拉开明确明度差
 pub const HOVER_ON_PAGE: Color32 = Color32::from_rgb(231, 236, 243);
 /// 卡片圆角：功能区卡片 8px
-pub const CARD_R: u8 = 8;
+pub const CARD_R: u8 = crate::tokens::surface::CARD_R;
+/// 语义表面圆角：控件 4px / 胶囊 6px / 卡片与弹窗 8px
+#[allow(dead_code)]
+pub const SURFACE_RADIUS_CONTROL: u8 = crate::tokens::surface::CONTROL_R;
+#[allow(dead_code)]
+pub const SURFACE_RADIUS_PILL: u8 = crate::tokens::surface::PILL_R;
+#[allow(dead_code)]
+pub const SURFACE_RADIUS_CARD: u8 = crate::tokens::surface::CARD_R;
+#[allow(dead_code)]
+pub const SURFACE_RADIUS_DIALOG: u8 = crate::tokens::surface::DIALOG_R;
+/// 单行精简功能区高度（约 38px）
+#[allow(dead_code)]
+pub const COMPACT_RIBBON_H: f32 = crate::tokens::surface::COMPACT_RIBBON_H;
+/// 统一折线箭头描边宽度（与 Lucide/Fluent-2 12-18px 小图标视觉字重对齐）
+pub const CARET_STROKE_W: f32 = 1.25;
 
 const BRAND_LOGO_C_COLORS: ([f32; 3], [f32; 3], [f32; 3]) = (
     [99.0, 102.0, 241.0],  // #6366F1
@@ -877,39 +891,70 @@ pub fn paint_medium(
     painter.text(pos, align, text, font, col);
 }
 
-/// 统一 1.45px 线性几何图标（0=主页, 1=新建工作簿, 2=打开文件夹），纯单色线条无杂色填充，适配深浅按钮与侧栏。
+/// 统一线性几何图标（0=主页, 1=新建工作簿, 2=打开文件夹），按光学尺寸自动对齐 Lucide/Fluent-2 图集描边权重，纯单色连续折线适配深浅按钮与侧栏。
 pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color32) {
     let s = rect.width().min(rect.height());
     let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
     let px = |u: f32| sq.left() + u * s;
     let py = |v: f32| sq.top() + v * s;
-    let st = Stroke::new(1.45_f32, col);
+    let stroke_w = (s * (1.85 / 24.0)).clamp(CARET_STROKE_W, 1.85);
+    let st = Stroke::new(stroke_w, col);
     match kind {
         0 => {
-            // 主页：对称屋脊 + 墙体 + 门框
-            painter.line_segment([egui::pos2(px(0.14), py(0.48)), egui::pos2(px(0.50), py(0.17))], st);
-            painter.line_segment([egui::pos2(px(0.50), py(0.17)), egui::pos2(px(0.86), py(0.48))], st);
-            painter.line_segment([egui::pos2(px(0.24), py(0.43)), egui::pos2(px(0.24), py(0.84))], st);
-            painter.line_segment([egui::pos2(px(0.76), py(0.43)), egui::pos2(px(0.76), py(0.84))], st);
-            painter.line_segment([egui::pos2(px(0.24), py(0.84)), egui::pos2(px(0.76), py(0.84))], st);
-            painter.line_segment([egui::pos2(px(0.42), py(0.84)), egui::pos2(px(0.42), py(0.58))], st);
-            painter.line_segment([egui::pos2(px(0.42), py(0.58)), egui::pos2(px(0.58), py(0.58))], st);
-            painter.line_segment([egui::pos2(px(0.58), py(0.58)), egui::pos2(px(0.58), py(0.84))], st);
+            // 主页：连续屋脊 + 墙体 + 门框
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(px(0.14), py(0.48)),
+                    egui::pos2(px(0.50), py(0.17)),
+                    egui::pos2(px(0.86), py(0.48)),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(px(0.24), py(0.43)),
+                    egui::pos2(px(0.24), py(0.84)),
+                    egui::pos2(px(0.76), py(0.84)),
+                    egui::pos2(px(0.76), py(0.43)),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(px(0.42), py(0.84)),
+                    egui::pos2(px(0.42), py(0.58)),
+                    egui::pos2(px(0.58), py(0.58)),
+                    egui::pos2(px(0.58), py(0.84)),
+                ],
+                st,
+            ));
         }
         1 => {
-            // 新建工作簿：折角文档 + 居中十字加号
+            // 新建工作簿：折角文档连续外框 + 居中十字加号
             let l = px(0.21);
             let r = px(0.79);
             let t = py(0.12);
             let b = py(0.88);
             let fold = s * 0.21;
-            painter.line_segment([egui::pos2(l, t), egui::pos2(r - fold, t)], st);
-            painter.line_segment([egui::pos2(r - fold, t), egui::pos2(r, t + fold)], st);
-            painter.line_segment([egui::pos2(r, t + fold), egui::pos2(r, b)], st);
-            painter.line_segment([egui::pos2(r, b), egui::pos2(l, b)], st);
-            painter.line_segment([egui::pos2(l, b), egui::pos2(l, t)], st);
-            painter.line_segment([egui::pos2(r - fold, t), egui::pos2(r - fold, t + fold)], st);
-            painter.line_segment([egui::pos2(r - fold, t + fold), egui::pos2(r, t + fold)], st);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(l, t),
+                    egui::pos2(r - fold, t),
+                    egui::pos2(r, t + fold),
+                    egui::pos2(r, b),
+                    egui::pos2(l, b),
+                    egui::pos2(l, t),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r - fold, t),
+                    egui::pos2(r - fold, t + fold),
+                    egui::pos2(r, t + fold),
+                ],
+                st,
+            ));
             let cx = px(0.50);
             let cy = py(0.58);
             let arm = s * 0.14;
@@ -917,21 +962,27 @@ pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color
             painter.line_segment([egui::pos2(cx, cy - arm), egui::pos2(cx, cy + arm)], st);
         }
         _ => {
-            // 打开文件夹：现代平顶耳标文件夹
+            // 打开文件夹：现代平顶耳标文件夹连续轮廓
             let l = px(0.14);
             let r = px(0.86);
             let t = py(0.22);
             let tab_b = py(0.35);
             let b = py(0.82);
-            painter.line_segment([egui::pos2(l, t), egui::pos2(px(0.41), t)], st);
-            painter.line_segment([egui::pos2(px(0.41), t), egui::pos2(px(0.49), tab_b)], st);
-            painter.line_segment([egui::pos2(px(0.49), tab_b), egui::pos2(r, tab_b)], st);
-            painter.line_segment([egui::pos2(r, tab_b), egui::pos2(r, b)], st);
-            painter.line_segment([egui::pos2(r, b), egui::pos2(l, b)], st);
-            painter.line_segment([egui::pos2(l, b), egui::pos2(l, t)], st);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(l, t),
+                    egui::pos2(px(0.41), t),
+                    egui::pos2(px(0.49), tab_b),
+                    egui::pos2(r, tab_b),
+                    egui::pos2(r, b),
+                    egui::pos2(l, b),
+                    egui::pos2(l, t),
+                ],
+                st,
+            ));
             painter.line_segment(
                 [egui::pos2(l, py(0.44)), egui::pos2(r, py(0.44))],
-                Stroke::new(1.0_f32, col.gamma_multiply(0.55)),
+                Stroke::new((stroke_w * 0.78).max(1.0), col.gamma_multiply(0.55)),
             );
         }
     }
@@ -1045,22 +1096,23 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
 
-/// Smooth ~110ms hover ease-out (`0.0..=1.0`). Zero repaints at rest; immediate in HighContrast / `SC_SHOT`.
-pub fn anim_hover(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
-    let dur = motion_duration(HOVER_ANIM_SECS);
+/// Smooth custom-duration boolean ease-out (`0.0..=1.0`). Zero repaints at rest; immediate in HighContrast / `SC_SHOT`.
+pub fn anim_bool(ctx: &egui::Context, id: egui::Id, active: bool, secs: f32) -> f32 {
+    let dur = motion_duration(secs.max(0.0));
     if dur <= 0.0 {
         return if active { 1.0 } else { 0.0 };
     }
     ctx.animate_bool_with_time_and_easing(id, active, dur, egui::emath::easing::cubic_out)
 }
 
+/// Smooth ~110ms hover ease-out (`0.0..=1.0`). Zero repaints at rest; immediate in HighContrast / `SC_SHOT`.
+pub fn anim_hover(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
+    anim_bool(ctx, id, active, HOVER_ANIM_SECS)
+}
+
 /// Smooth ~140ms toggle/active ease-out (`0.0..=1.0`). Zero repaints at rest; immediate in HighContrast / `SC_SHOT`.
 pub fn anim_toggle(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
-    let dur = motion_duration(TOGGLE_ANIM_SECS);
-    if dur <= 0.0 {
-        return if on { 1.0 } else { 0.0 };
-    }
-    ctx.animate_bool_with_time_and_easing(id, on, dur, egui::emath::easing::cubic_out)
+    anim_bool(ctx, id, on, TOGGLE_ANIM_SECS)
 }
 
 /// Smooth ~115ms drag-lift elevation ease-out (`0.0..=1.0`). Immediate in HighContrast / `SC_SHOT`.
@@ -1208,7 +1260,7 @@ pub fn anim_state_bg(
     lerp_color(hover_col, effective.pressed, on_t)
 }
 
-/// Excel 浅色主题；深色沿用原来的深灰配色（Excel 也有深色模式）。
+/// 统一基础排版、间距与浅/深色默认视觉风格（完全从 `theme::palette_for` 派生，与 `theme::apply_app_theme` 零冲突）。
 /// 两套主题都要显式写入：egui 切主题时会用「该主题已保存的样式」，
 /// 只改当前主题会让系统深色模式下功能区变成默认灰。
 pub fn apply_theme(ctx: &egui::Context) {
@@ -1232,105 +1284,68 @@ pub fn apply_theme(ctx: &egui::Context) {
     base.spacing.scroll.handle_min_length = 24.0;
     base.spacing.menu_margin = egui::Margin::same(6);
 
-    let mut light = base.clone();
-    light.visuals = {
-        let mut v = egui::Visuals::light();
-        v.panel_fill = Color32::WHITE;
-        v.window_fill = Color32::WHITE;
-        v.window_corner_radius = egui::CornerRadius::same(8);
-        v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0_f32, CARD_BORDER);
-        v.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(26),
+    let build_visuals = |base_vis: egui::Visuals, pal: crate::theme::ThemePalette| {
+        let mut v = base_vis;
+        let dark = pal.theme.is_dark();
+        v.dark_mode = dark;
+        v.panel_fill = pal.page_bg;
+        v.window_fill = pal.dialog_bg;
+        v.window_corner_radius = egui::CornerRadius::same(SURFACE_RADIUS_DIALOG);
+        v.menu_corner_radius = egui::CornerRadius::same(SURFACE_RADIUS_DIALOG);
+        v.window_stroke = Stroke::new(1.0_f32, pal.card_border);
+        v.popup_shadow = popup_shadow(pal);
+        v.window_shadow = dialog_shadow(pal);
+        v.extreme_bg_color = pal.grid_bg;
+        v.faint_bg_color = pal.hover;
+        v.override_text_color = if dark { Some(pal.text) } else { None };
+        v.widgets.noninteractive.bg_fill = pal.card_bg;
+        v.widgets.noninteractive.weak_bg_fill = pal.card_bg;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        v.widgets.inactive.bg_fill = if dark {
+            pal.card_bg
+        } else {
+            pal.surface_subtle()
         };
-        v.window_shadow = egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 28,
-            spread: 0,
-            color: Color32::from_black_alpha(32),
-        };
-        v.extreme_bg_color = Color32::from_rgb(249, 250, 251);
-        v.faint_bg_color = Color32::from_rgb(246, 247, 249);
-        v.widgets.noninteractive.bg_fill = Color32::WHITE;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(232, 235, 240));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(245, 247, 250);
-        v.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 218, 224));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(238, 241, 246);
-        v.widgets.hovered.weak_bg_fill = HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(180, 186, 196));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.active.bg_fill = Color32::from_rgb(229, 233, 240);
-        v.widgets.active.weak_bg_fill = PRESSED;
-        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, BRAND_NAVY);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
+        v.widgets.inactive.weak_bg_fill = pal.card_bg;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        v.widgets.inactive.corner_radius = egui::CornerRadius::same(SURFACE_RADIUS_PILL);
+        v.widgets.hovered.bg_fill = pal.hover;
+        v.widgets.hovered.weak_bg_fill = pal.hover;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        v.widgets.hovered.corner_radius = egui::CornerRadius::same(SURFACE_RADIUS_PILL);
+        v.widgets.active.bg_fill = pal.pressed;
+        v.widgets.active.weak_bg_fill = pal.pressed;
+        v.widgets.active.bg_stroke = Stroke::new(crate::tokens::stroke::FOCUS, pal.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        v.widgets.active.corner_radius = egui::CornerRadius::same(SURFACE_RADIUS_PILL);
         v.widgets.open = v.widgets.active;
-        v.selection.bg_fill = Color32::from_rgb(204, 228, 215);
-        v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-        v.text_cursor.stroke = Stroke::new(1.25_f32, TEXT);
-        v.hyperlink_color = Color32::from_rgb(5, 99, 193);
+        v.selection.bg_fill = pal.accent_tint;
+        v.selection.stroke = Stroke::new(1.0_f32, if dark { pal.text } else { pal.accent });
+        v.text_cursor.stroke = Stroke::new(1.25_f32, pal.text);
+        v.hyperlink_color = pal.info_fg;
         v
     };
 
+    let light_pal = crate::theme::palette_for(crate::theme::AppTheme::Light);
+    let mut light = base.clone();
+    light.visuals = build_visuals(egui::Visuals::light(), light_pal);
+
+    let dark_pal = crate::theme::palette_for(crate::theme::AppTheme::Dark);
     let mut dark = base;
-    dark.visuals = {
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = Color32::from_rgb(30, 33, 38);
-        v.window_fill = Color32::from_rgb(38, 42, 49);
-        v.window_corner_radius = egui::CornerRadius::same(8);
-        v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(55, 62, 76));
-        v.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(80),
-        };
-        v.window_shadow = egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 28,
-            spread: 0,
-            color: Color32::from_black_alpha(96),
-        };
-        v.extreme_bg_color = Color32::from_rgb(24, 27, 31);
-        v.faint_bg_color = Color32::from_rgb(36, 40, 46);
-        v.widgets.noninteractive.bg_fill = Color32::from_rgb(38, 42, 49);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 64, 74));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(228, 231, 236));
-        v.widgets.inactive.bg_fill = Color32::from_rgb(44, 49, 57);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 49, 57);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 79));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(224, 227, 233));
-        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(55, 62, 72);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 62, 72);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(86, 95, 110));
-        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.active.bg_fill = Color32::from_rgb(62, 72, 86);
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(62, 72, 86);
-        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.open = v.widgets.active;
-        v.selection.bg_fill = Color32::from_rgb(45, 74, 112);
-        v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(147, 197, 253));
-        v.text_cursor.stroke = Stroke::new(1.25_f32, Color32::from_rgb(228, 231, 236));
-        v.hyperlink_color = Color32::from_rgb(96, 165, 250);
-        v
-    };
+    dark.visuals = build_visuals(egui::Visuals::dark(), dark_pal);
 
     ctx.set_style_of(egui::Theme::Dark, dark);
     ctx.set_style_of(egui::Theme::Light, light);
     // 禁用 egui 内置 Ctrl+-/Ctrl+= 整窗缩放，防止与 Excel 删除/插入单元格快捷键冲突
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    // Excel 默认浅色；界面按浅色做像素对齐
-    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.set_theme(if crate::theme::current_theme().is_dark() {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
 }
 
 /// 统一商用下拉菜单 / 气泡浮层外壳（8px 圆角、柔和弥散投影、1px CARD_BORDER；高对比无阴影）
@@ -1340,8 +1355,8 @@ pub fn popup_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::NONE
         .fill(pal.dialog_bg)
         .stroke(Stroke::new(1.0_f32, pal.card_border))
-        .corner_radius(egui::CornerRadius::same(8))
-        .shadow(card_shadow(pal, 18, 6))
+        .corner_radius(egui::CornerRadius::same(SURFACE_RADIUS_DIALOG))
+        .shadow(popup_shadow(pal))
         .inner_margin(egui::Margin::same(6))
 }
 
@@ -2335,43 +2350,58 @@ pub fn top_bar_action_pill(
     }
 }
 
-/// 选项右侧的小三角（下拉菜单按钮用）
+/// 选项右侧的小三角（下拉菜单按钮用），统一 `CARET_STROKE_W` 连续折线描边
 pub fn caret(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    // 细 V 形折线（Excel 下拉箭头），1px 描边
-    let st = Stroke::new(1.0_f32, color);
-    let (w, h) = (2.5, 1.5);
-    ui.painter()
-        .line_segment([center + Vec2::new(-w, -h), center + Vec2::new(0.0, h)], st);
-    ui.painter()
-        .line_segment([center + Vec2::new(0.0, h), center + Vec2::new(w, -h)], st);
+    let st = Stroke::new(CARET_STROKE_W, color);
+    let (w, h) = (2.6, 1.5);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + Vec2::new(-w, -h),
+            center + Vec2::new(0.0, h),
+            center + Vec2::new(w, -h),
+        ],
+        st,
+    ));
 }
 
 /// 右向细折线箭头（子菜单 / 折叠展开）
 pub fn caret_right(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1_f32, color);
-    ui.painter()
-        .line_segment([center + Vec2::new(-1.5, -2.5), center + Vec2::new(1.5, 0.0)], st);
-    ui.painter()
-        .line_segment([center + Vec2::new(1.5, 0.0), center + Vec2::new(-1.5, 2.5)], st);
+    let st = Stroke::new(CARET_STROKE_W, color);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + Vec2::new(-1.5, -2.6),
+            center + Vec2::new(1.5, 0.0),
+            center + Vec2::new(-1.5, 2.6),
+        ],
+        st,
+    ));
 }
 
 /// 左向细折线箭头（翻页 / 左翻子菜单）
 pub fn caret_left(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1_f32, color);
-    ui.painter()
-        .line_segment([center + Vec2::new(1.5, -2.5), center + Vec2::new(-1.5, 0.0)], st);
-    ui.painter()
-        .line_segment([center + Vec2::new(-1.5, 0.0), center + Vec2::new(1.5, 2.5)], st);
+    let st = Stroke::new(CARET_STROKE_W, color);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + Vec2::new(1.5, -2.6),
+            center + Vec2::new(-1.5, 0.0),
+            center + Vec2::new(1.5, 2.6),
+        ],
+        st,
+    ));
 }
 
 /// 向上细折线箭头（收起面板）
 pub fn caret_up(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1_f32, color);
-    let (w, h) = (2.5, 1.5);
-    ui.painter()
-        .line_segment([center + Vec2::new(-w, h), center + Vec2::new(0.0, -h)], st);
-    ui.painter()
-        .line_segment([center + Vec2::new(0.0, -h), center + Vec2::new(w, h)], st);
+    let st = Stroke::new(CARET_STROKE_W, color);
+    let (w, h) = (2.6, 1.5);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + Vec2::new(-w, h),
+            center + Vec2::new(0.0, -h),
+            center + Vec2::new(w, h),
+        ],
+        st,
+    ));
 }
 
 /// 纯矢量对勾（替代易错位且形态像根号的 `√` 字符）
@@ -2643,6 +2673,17 @@ pub fn layout_tab(ui: &egui::Ui, name: &str, emphasized: bool) -> (Arc<egui::Gal
 }
 
 pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool, green: bool) -> Response {
+    tab_ex_with_indicator(ui, layout, active, green, true)
+}
+
+/// 功能区页签渲染：`draw_indicator == false` 时由外层页签条统一绘制平滑横向滑动的活动指示条。
+pub fn tab_ex_with_indicator(
+    ui: &mut egui::Ui,
+    layout: (Arc<egui::Galley>, f32),
+    active: bool,
+    green: bool,
+    draw_indicator: bool,
+) -> Response {
     let (galley, width) = layout;
     let pal = crate::theme::palette();
     let dark = ui.visuals().dark_mode || pal.theme.is_dark();
@@ -2682,12 +2723,14 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
                 Stroke::new(1.0_f32, pal.card_border),
                 egui::StrokeKind::Inside,
             );
-            let bar_w = (pill.width() - 14.0).max(12.0);
-            let bar = Rect::from_center_size(
-                egui::pos2(pill.center().x, pill.bottom() - 1.5),
-                Vec2::new(bar_w, 2.0),
-            );
-            ui.painter().rect_filled(bar, 1.0, pal.accent);
+            if draw_indicator {
+                let bar_w = (pill.width() - 14.0).max(12.0);
+                let bar = Rect::from_center_size(
+                    egui::pos2(pill.center().x, pill.bottom() - 1.5),
+                    Vec2::new(bar_w, 2.0),
+                );
+                ui.painter().rect_filled(bar, 1.0, pal.accent);
+            }
         }
     } else {
         let bg = lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
@@ -4872,19 +4915,22 @@ impl Dlg {
             .fixed_pos(draw_pos)
             .default_size([w, area_h])
             .show(ctx, |ui| {
+                let dlg_alpha = if enter >= 0.999 {
+                    1.0
+                } else {
+                    (0.35 + 0.65 * enter).clamp(0.0, 1.0)
+                };
+                if dlg_alpha < 0.999 {
+                    ui.multiply_opacity(dlg_alpha);
+                }
                 let high_contrast = pal.theme == crate::theme::AppTheme::HighContrast;
                 let hairline = 1.0 / ctx.pixels_per_point();
-                let radius = 8;
+                let radius = SURFACE_RADIUS_DIALOG;
                 let frame = egui::Frame::window(&ctx.style())
                     .fill(pal.dialog_bg)
                     .stroke(Stroke::new(if high_contrast { 1.0 } else { hairline }, pal.card_border))
                     .corner_radius(radius)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 20,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if high_contrast { 0 } else if pal.theme.is_dark() { 76 } else { 32 }),
-                    })
+                    .shadow(dialog_shadow_scaled(pal, dlg_alpha))
                     .inner_margin(egui::Margin::same(0));
                 let fr = frame
                     .show(ui, |ui| {
@@ -5993,22 +6039,276 @@ pub fn left_side_panel_card(
     }
 }
 
+/// 主题感知弥散阴影底层构造器（高对比主题或透明度归零时自动关闭，按比例缩放阴影透明度以同步淡入淡出）。
+pub fn surface_shadow(
+    pal: crate::theme::ThemePalette,
+    blur: u8,
+    y_offset: i8,
+    alpha_scale: f32,
+) -> egui::epaint::Shadow {
+    if pal.theme == crate::theme::AppTheme::HighContrast || !alpha_scale.is_finite() || alpha_scale <= 0.001 {
+        return egui::epaint::Shadow::NONE;
+    }
+    let base = pal.shadow_color();
+    let scaled = if (alpha_scale - 1.0).abs() <= 0.001 {
+        base
+    } else {
+        base.gamma_multiply(alpha_scale.clamp(0.0, 1.0))
+    };
+    if scaled.a() == 0 {
+        return egui::epaint::Shadow::NONE;
+    }
+    egui::epaint::Shadow {
+        offset: [0, y_offset],
+        blur,
+        spread: 0,
+        color: scaled,
+    }
+}
+
 /// 主题感知柔和卡片阴影（高对比主题自动关闭）。
 pub fn card_shadow(
     pal: crate::theme::ThemePalette,
     blur: u8,
     y_offset: i8,
 ) -> egui::epaint::Shadow {
+    surface_shadow(pal, blur, y_offset, 1.0)
+}
+
+/// 标准悬浮卡片/侧边栏柔和弥散阴影（统一读取 `tokens::elevation::CARD`）。
+#[allow(dead_code)]
+pub fn card_shadow_elevated(pal: crate::theme::ThemePalette) -> egui::epaint::Shadow {
+    let (blur, y) = crate::tokens::elevation::CARD;
+    card_shadow(pal, blur, y)
+}
+
+/// 下拉菜单与浮层气泡弥散阴影（统一读取 `tokens::elevation::POPUP`）。
+pub fn popup_shadow(pal: crate::theme::ThemePalette) -> egui::epaint::Shadow {
     if pal.theme == crate::theme::AppTheme::HighContrast {
-        egui::epaint::Shadow::NONE
+        return egui::epaint::Shadow::NONE;
+    }
+    let (blur, y) = crate::tokens::elevation::POPUP;
+    let alpha = if pal.theme.is_dark() { 80 } else { 26 };
+    egui::epaint::Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    }
+}
+
+/// 模态与非模态对话框弥散阴影（支持淡入透明缩放，高对比自动关闭）。
+pub fn dialog_shadow_scaled(pal: crate::theme::ThemePalette, alpha_scale: f32) -> egui::epaint::Shadow {
+    if pal.theme == crate::theme::AppTheme::HighContrast || !alpha_scale.is_finite() || alpha_scale <= 0.001 {
+        return egui::epaint::Shadow::NONE;
+    }
+    let (blur, y) = crate::tokens::elevation::DIALOG;
+    let base_alpha = if pal.theme.is_dark() { 76.0 } else { 32.0 };
+    let alpha = (base_alpha * alpha_scale.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return egui::epaint::Shadow::NONE;
+    }
+    egui::epaint::Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    }
+}
+
+/// 对话框默认满不透明弥散阴影。
+#[allow(dead_code)]
+pub fn dialog_shadow(pal: crate::theme::ThemePalette) -> egui::epaint::Shadow {
+    dialog_shadow_scaled(pal, 1.0)
+}
+
+/// 悬浮通知胶囊弥散阴影（支持 cubic-out 淡入/淡出同步缩放，高对比自动关闭）。
+pub fn toast_shadow(pal: crate::theme::ThemePalette, alpha_scale: f32) -> egui::epaint::Shadow {
+    if pal.theme == crate::theme::AppTheme::HighContrast || !alpha_scale.is_finite() || alpha_scale <= 0.001 {
+        return egui::epaint::Shadow::NONE;
+    }
+    let (blur, y) = crate::tokens::elevation::TOAST;
+    let base_alpha = if pal.theme.is_dark() { 72.0 } else { 24.0 };
+    let alpha = (base_alpha * alpha_scale.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return egui::epaint::Shadow::NONE;
+    }
+    egui::epaint::Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    }
+}
+
+/// 悬浮通知气泡语义等级（供 `draw_floating_toast` 使用）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+/// 悬浮胶囊通知组件：语义边框 + 弥散阴影 + cubic-out 淡入/上滑与退场动画（高对比度与 `SC_SHOT` 下零动画瞬达）。
+///
+/// 返回 `true` 表示当前仍处于可见期；超过 `duration` 或消息为空时返回 `false` 供调用方清理状态。
+#[allow(dead_code)]
+pub fn draw_floating_toast(
+    ctx: &egui::Context,
+    id: egui::Id,
+    message: &str,
+    level: ToastLevel,
+    elapsed: f32,
+    duration: f32,
+) -> bool {
+    let msg = message.trim();
+    if msg.is_empty() || !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0 || elapsed < 0.0 || elapsed >= duration {
+        return false;
+    }
+    let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let instant = motion_duration(1.0) <= 0.0;
+    let enter_secs = 0.16_f32.min(duration * 0.25);
+    let exit_secs = 0.24_f32.min(duration * 0.30);
+
+    let (alpha, slide_y, animating) = if instant {
+        (1.0_f32, 0.0_f32, false)
+    } else if enter_secs > 0.0 && elapsed < enter_secs {
+        let p = egui::emath::easing::cubic_out((elapsed / enter_secs).clamp(0.0, 1.0));
+        (p, (1.0 - p) * 10.0, true)
+    } else if exit_secs > 0.0 && elapsed > duration - exit_secs {
+        let rem = ((duration - elapsed) / exit_secs).clamp(0.0, 1.0);
+        let p = egui::emath::easing::cubic_out(rem);
+        (p, (1.0 - p) * 6.0, true)
     } else {
-        egui::epaint::Shadow {
-            offset: [0, y_offset],
-            blur,
-            spread: 0,
-            color: pal.shadow_color(),
+        (1.0_f32, 0.0_f32, false)
+    };
+
+    if animating {
+        ctx.request_repaint();
+    } else if !crate::debug_flags::shot() {
+        let wake = if instant {
+            (duration - elapsed).max(0.016)
+        } else {
+            (duration - exit_secs - elapsed).max(0.016)
+        };
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(wake));
+    }
+
+    let (base_bg, base_border, base_accent) = match level {
+        ToastLevel::Info => (pal.dialog_bg, pal.info_border(), pal.info_fg),
+        ToastLevel::Success => (pal.dialog_bg, pal.accent_border(), pal.accent),
+        ToastLevel::Warn => (
+            if is_hc { pal.dialog_bg } else { pal.warn_bg },
+            pal.warn_border(),
+            pal.warn_fg,
+        ),
+        ToastLevel::Error => (
+            if is_hc { pal.dialog_bg } else { pal.err_bg },
+            pal.err_border(),
+            pal.err_fg,
+        ),
+    };
+    let bg = lerp_color(Color32::TRANSPARENT, base_bg, alpha);
+    let border = lerp_color(Color32::TRANSPARENT, base_border, alpha);
+    let accent = lerp_color(Color32::TRANSPARENT, base_accent, alpha);
+    let text_col = lerp_color(Color32::TRANSPARENT, pal.text, alpha);
+
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, id));
+    let screen = ctx.screen_rect();
+    let max_pill_w = (screen.width() - 32.0).clamp(160.0, 520.0);
+    let icon_w = 14.0_f32;
+    let icon_gap = 7.0_f32;
+    let pad_l = 12.0_f32;
+    let pad_r = 14.0_f32;
+    let max_text_w = (max_pill_w - pad_l - icon_w - icon_gap - pad_r).max(60.0);
+
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        msg.to_owned(),
+        medium_in(ctx, T_BODY),
+        text_col,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let galley = painter.layout_job(job);
+
+    let pill_w = (pad_l + icon_w + icon_gap + galley.size().x + pad_r).clamp(112.0, max_pill_w);
+    let pill_h = (galley.size().y + 14.0).max(32.0);
+    let corner_r = (pill_h * 0.5).min(crate::tokens::surface::TOAST_R as f32);
+    let base_bottom = (screen.bottom() - 62.0).max(screen.top() + pill_h + 8.0);
+    let cx = screen.center().x;
+    let top = (base_bottom - pill_h + slide_y).clamp(
+        screen.top() + 8.0,
+        (screen.bottom() - pill_h - 4.0).max(screen.top() + 8.0),
+    );
+    let left = (cx - pill_w * 0.5).clamp(
+        screen.left() + 8.0,
+        (screen.right() - pill_w - 8.0).max(screen.left() + 8.0),
+    );
+    let rect = Rect::from_min_size(egui::pos2(left, top), Vec2::new(pill_w, pill_h));
+
+    let shadow = toast_shadow(pal, alpha);
+    if shadow != egui::epaint::Shadow::NONE {
+        painter.add(shadow.as_shape(rect, corner_r));
+    }
+    painter.rect_filled(rect, corner_r, bg);
+    painter.rect_stroke(
+        rect,
+        corner_r,
+        Stroke::new(if is_hc { crate::tokens::stroke::FOCUS } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_c = egui::pos2(rect.left() + pad_l + icon_w * 0.5, rect.center().y);
+    match level {
+        ToastLevel::Success => {
+            painter.circle_filled(icon_c, 6.0, accent);
+            let tick = lerp_color(Color32::TRANSPARENT, pal.on_accent(), alpha);
+            paint_check(&painter, icon_c, 6.5, tick);
+        }
+        ToastLevel::Info => {
+            painter.circle_stroke(icon_c, 5.5, Stroke::new(1.3_f32, accent));
+            painter.circle_filled(icon_c - Vec2::new(0.0, 2.2), 0.9, accent);
+            painter.line_segment(
+                [icon_c + Vec2::new(0.0, -0.3), icon_c + Vec2::new(0.0, 2.8)],
+                Stroke::new(1.35_f32, accent),
+            );
+        }
+        ToastLevel::Warn => {
+            let st = Stroke::new(1.3_f32, accent);
+            let top_p = icon_c + Vec2::new(0.0, -5.2);
+            let bl = icon_c + Vec2::new(-5.4, 4.4);
+            let br = icon_c + Vec2::new(5.4, 4.4);
+            painter.add(egui::Shape::line(vec![top_p, br, bl, top_p], st));
+            painter.line_segment(
+                [icon_c + Vec2::new(0.0, -2.0), icon_c + Vec2::new(0.0, 1.1)],
+                st,
+            );
+            painter.circle_filled(icon_c + Vec2::new(0.0, 2.9), 0.85, accent);
+        }
+        ToastLevel::Error => {
+            painter.circle_stroke(icon_c, 5.5, Stroke::new(1.3_f32, accent));
+            let st = Stroke::new(1.3_f32, accent);
+            painter.line_segment(
+                [icon_c + Vec2::new(-2.2, -2.2), icon_c + Vec2::new(2.2, 2.2)],
+                st,
+            );
+            painter.line_segment(
+                [icon_c + Vec2::new(2.2, -2.2), icon_c + Vec2::new(-2.2, 2.2)],
+                st,
+            );
         }
     }
+
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(
+            egui::pos2(rect.left() + pad_l + icon_w + icon_gap, rect.center().y),
+            galley.size(),
+        )
+        .min;
+    painter.galley(text_pos, galley, text_col);
+    true
 }
 
 /// 悬浮卡片侧边栏通用 42px 顶部卡片帽（纯白顶帽 + 圆角图标徽章 + 标题 + 可选计数胶囊 + 右侧动作区）。
@@ -6229,6 +6529,22 @@ impl SidePanelCard {
         let default_w = self.default_width.clamp(min_w, max_w);
         let clamped_range = min_w..=max_w;
 
+        let enter = anim_enter(ctx, self.id.with("panel_enter"));
+        let panel_alpha = if enter >= 0.999 {
+            1.0
+        } else {
+            (0.35 + 0.65 * enter).clamp(0.0, 1.0)
+        };
+        let slide_x = if enter >= 0.999 {
+            0.0
+        } else {
+            (1.0 - enter)
+                * match self.side {
+                    egui::panel::Side::Right => 10.0,
+                    egui::panel::Side::Left => -10.0,
+                }
+        };
+
         egui::SidePanel::new(self.side, self.id)
             .resizable(true)
             .show_separator_line(false)
@@ -6239,6 +6555,7 @@ impl SidePanelCard {
                 // 严格限制面板外层内容宽度不超过当前拖拽宽度，防止子控件反推造成拖窄回弹。
                 let panel_max_w = ui.available_width();
                 ui.set_max_width(panel_max_w);
+                let panel_clip = ui.clip_rect();
                 if self.framed_card {
                     let hairline = if pal.theme == crate::theme::AppTheme::HighContrast {
                         1.0
@@ -6260,51 +6577,65 @@ impl SidePanelCard {
                         .corner_radius(CARD_R)
                         .inner_margin(self.inner_margin);
                     if self.card_shadow && pal.theme != crate::theme::AppTheme::HighContrast {
-                        card = card.shadow(egui::epaint::Shadow {
-                            offset: [0, 2],
-                            blur: 10,
-                            spread: 0,
-                            color: pal.shadow_color(),
-                        });
+                        let (blur, y) = crate::tokens::elevation::CARD;
+                        card = card.shadow(surface_shadow(pal, blur, y, panel_alpha));
                     }
-                    let card_resp = card.show(ui, |ui| {
-                        // Frame::begin 已扣除 inner_margin + stroke，通过隔离 child Ui + clip_rect
-                        // 彻底阻断内部任何宽控件（如 ui.horizontal 长标签）把 SidePanel min_rect 反推撑宽。
-                        let avail = ui.available_rect_before_wrap();
-                        let inner_w = avail.width().max(min_inner);
-                        let locked_h = if self.lock_height {
-                            ui.max_rect().height().max(avail.height()).max(1.0)
-                        } else {
-                            avail.height().max(1.0)
-                        };
-                        let locked_rect =
-                            egui::Rect::from_min_size(avail.min, Vec2::new(inner_w, locked_h));
-                        ui.advance_cursor_after_rect(locked_rect);
-                        let mut child = ui.new_child(
+                    let paint_card = |host_ui: &mut egui::Ui| {
+                        let card_resp = card.show(host_ui, |ui| {
+                            // Frame::begin 已扣除 inner_margin + stroke，通过隔离 child Ui + clip_rect
+                            // 彻底阻断内部任何宽控件（如 ui.horizontal 长标签）把 SidePanel min_rect 反推撑宽。
+                            let avail = ui.available_rect_before_wrap();
+                            let inner_w = avail.width().max(min_inner);
+                            let locked_h = if self.lock_height {
+                                ui.max_rect().height().max(avail.height()).max(1.0)
+                            } else {
+                                avail.height().max(1.0)
+                            };
+                            let locked_rect =
+                                egui::Rect::from_min_size(avail.min, Vec2::new(inner_w, locked_h));
+                            ui.advance_cursor_after_rect(locked_rect);
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(locked_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                            child.set_min_width(inner_w);
+                            child.set_max_width(inner_w);
+                            child.spacing_mut().scroll.floating = false;
+                            child.spacing_mut().scroll.bar_width = 7.0;
+                            if self.lock_height {
+                                child.set_min_height(locked_h);
+                                child.set_max_height(locked_h);
+                            }
+                            add(&mut child, inner_w)
+                        });
+                        if self.inner_margin == egui::Margin::ZERO {
+                            host_ui.painter().rect_stroke(
+                                card_resp.response.rect,
+                                CARD_R,
+                                Stroke::new(1.0_f32, pal.card_border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        card_resp.inner
+                    };
+                    // 仅在打开瞬间的 120ms 入场动效期间对视觉子层施加轻微位移与透明淡入，
+                    // 外层 SidePanel 几何框保持严格锁定，确保零宽度漂移。
+                    if slide_x.abs() > 0.01 || panel_alpha < 0.999 {
+                        let slot = ui.available_rect_before_wrap();
+                        ui.advance_cursor_after_rect(slot);
+                        let mut anim_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(locked_rect)
+                                .max_rect(slot.translate(Vec2::new(slide_x, 0.0)))
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                         );
-                        child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
-                        child.set_min_width(inner_w);
-                        child.set_max_width(inner_w);
-                        child.spacing_mut().scroll.floating = false;
-                        child.spacing_mut().scroll.bar_width = 7.0;
-                        if self.lock_height {
-                            child.set_min_height(locked_h);
-                            child.set_max_height(locked_h);
-                        }
-                        add(&mut child, inner_w)
-                    });
-                    if self.inner_margin == egui::Margin::ZERO {
-                        ui.painter().rect_stroke(
-                            card_resp.response.rect,
-                            CARD_R,
-                            Stroke::new(1.0_f32, pal.card_border),
-                            egui::StrokeKind::Inside,
-                        );
+                        anim_ui.set_clip_rect(panel_clip);
+                        anim_ui.multiply_opacity(panel_alpha);
+                        paint_card(&mut anim_ui)
+                    } else {
+                        paint_card(ui)
                     }
-                    card_resp.inner
                 } else {
                     let avail = ui.available_rect_before_wrap();
                     let inner_w = avail.width().max(min_inner);
@@ -6316,12 +6647,20 @@ impl SidePanelCard {
                     let locked_rect =
                         egui::Rect::from_min_size(avail.min, Vec2::new(inner_w, locked_h));
                     ui.advance_cursor_after_rect(locked_rect);
+                    let child_rect = if slide_x.abs() > 0.01 {
+                        locked_rect.translate(Vec2::new(slide_x, 0.0))
+                    } else {
+                        locked_rect
+                    };
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(locked_rect)
+                            .max_rect(child_rect)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
-                    child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                    child.set_clip_rect(locked_rect.intersect(panel_clip));
+                    if panel_alpha < 0.999 {
+                        child.multiply_opacity(panel_alpha);
+                    }
                     child.set_min_width(inner_w);
                     child.set_max_width(inner_w);
                     child.spacing_mut().scroll.floating = false;
@@ -8392,5 +8731,154 @@ mod state_tests {
         assert_eq!(title_100.family, fam_ui_medium_hinted());
         assert_eq!(large_100.family, fam_ui_medium());
         assert_eq!(small_150.family, fam_ui_medium());
+    }
+
+    #[test]
+    fn apply_theme_uses_theme_palette_accent_without_hardcoded_brand_navy() {
+        let orig = crate::theme::current_theme();
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        let light_pal = crate::theme::palette_for(crate::theme::AppTheme::Light);
+        let light_style = ctx.style_of(egui::Theme::Light);
+        assert_eq!(light_style.visuals.widgets.active.bg_stroke.color, light_pal.accent);
+        assert_ne!(light_style.visuals.widgets.active.bg_stroke.color, BRAND_NAVY);
+        assert_eq!(light_style.visuals.widgets.hovered.bg_stroke.color, light_pal.accent);
+        assert_eq!(light_style.visuals.selection.bg_fill, light_pal.accent_tint);
+
+        let dark_pal = crate::theme::palette_for(crate::theme::AppTheme::Dark);
+        let dark_style = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(dark_style.visuals.widgets.active.bg_stroke.color, dark_pal.accent);
+        assert_eq!(dark_style.visuals.widgets.hovered.bg_stroke.color, dark_pal.accent);
+        assert_eq!(dark_style.visuals.window_corner_radius, egui::CornerRadius::same(SURFACE_RADIUS_DIALOG));
+
+        crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn floating_toast_animates_cubic_out_and_disables_motion_in_high_contrast() {
+        let orig = crate::theme::current_theme();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 680.0));
+        let toast_id = egui::Id::new("unit_test_floating_toast");
+
+        // All 4 levels render while within duration and stop once expired
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        for level in [ToastLevel::Info, ToastLevel::Success, ToastLevel::Warn, ToastLevel::Error] {
+            let mut active = false;
+            let out = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ctx| {
+                    active = draw_floating_toast(ctx, toast_id.with(level as u8), "已保存工作簿", level, 0.5, 2.0);
+                },
+            );
+            assert!(active, "toast {level:?} must be visible during hold phase");
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "已保存工作簿")),
+                "toast {level:?} must draw its message text"
+            );
+        }
+
+        // Expired or empty returns false and draws nothing
+        let mut expired = true;
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+            |ctx| {
+                expired = draw_floating_toast(ctx, toast_id, "过期消息", ToastLevel::Info, 2.5, 2.0);
+            },
+        );
+        assert!(!expired);
+
+        // Live entrance slide: y at 0.02s sits lower than settled y at 0.5s
+        let toast_y = |elapsed: f32| -> f32 {
+            let out = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), time: Some(3.0 + elapsed as f64), ..Default::default() },
+                |ctx| {
+                    assert!(draw_floating_toast(ctx, toast_id, "复制成功", ToastLevel::Success, elapsed, 2.0));
+                },
+            );
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "复制成功" => Some(t.pos.y),
+                    _ => None,
+                })
+                .expect("toast text")
+        };
+        let y_enter = toast_y(0.02);
+        let y_hold = toast_y(0.60);
+        assert!(y_enter > y_hold + 2.0, "cubic-out entrance should slide upward: enter={y_enter}, hold={y_hold}");
+
+        // HighContrast disables slide & shadow completely
+        crate::theme::set_current_theme(crate::theme::AppTheme::HighContrast);
+        let y_hc_enter = toast_y(0.01);
+        let y_hc_hold = toast_y(0.60);
+        assert!((y_hc_enter - y_hc_hold).abs() < 0.01, "HighContrast must disable toast slide animation");
+        assert_eq!(toast_shadow(crate::theme::palette(), 1.0), egui::epaint::Shadow::NONE);
+
+        crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn side_panel_card_entrance_animation_has_zero_width_drift() {
+        let orig = crate::theme::current_theme();
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        // Boot pass 0 so panel opens cleanly at pass 1 with live advancing time
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |_| {});
+
+        let mut widths = Vec::new();
+        for step in 0..10 {
+            let t = 2.0 + step as f64 * 0.025;
+            let mut panel_w = 0.0;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() },
+                |ctx| {
+                    let resp = side_panel_card("unit_test_panel_entrance_drift", 340.0, 240.0..=500.0)
+                        .show(ctx, |ui, inner_w| {
+                            ui.set_width(inner_w);
+                            ui.label("侧边栏入场无宽度漂移校验内容");
+                        });
+                    panel_w = resp.response.rect.width();
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                },
+            );
+            widths.push(panel_w);
+        }
+        let first = widths[0];
+        for (i, w) in widths.iter().enumerate() {
+            assert!(
+                (*w - first).abs() <= 0.5 && (*w - 340.0).abs() <= 2.0,
+                "panel width drifted during entrance at frame {i}: {widths:?}"
+            );
+        }
+        crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn carets_use_unified_stroke_weight_and_continuous_polylines() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                caret(ui, egui::pos2(20.0, 20.0), Color32::WHITE);
+                caret_up(ui, egui::pos2(40.0, 20.0), Color32::WHITE);
+                caret_left(ui, egui::pos2(60.0, 20.0), Color32::WHITE);
+                caret_right(ui, egui::pos2(80.0, 20.0), Color32::WHITE);
+            });
+        });
+        let caret_paths: Vec<f32> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.points.len() == 3 => Some(p.stroke.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caret_paths.len(), 4, "all 4 carets should render as 3-point polylines");
+        for w in caret_paths {
+            assert!((w - CARET_STROKE_W).abs() < 1e-4, "expected unified caret stroke {CARET_STROKE_W}, got {w}");
+        }
     }
 }

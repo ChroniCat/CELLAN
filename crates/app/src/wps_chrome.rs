@@ -1896,9 +1896,12 @@ impl SheetApp {
                             painter.rect_filled(close.shrink(1.5), 9.0, close_fill);
                         }
                         let cc = ui_kit::lerp_color(pal.text_weak, pal.text, close_hov);
-                        let cc0 = close.center();
-                        painter.line_segment([egui::pos2(cc0.x - 3.2, cc0.y - 3.2), egui::pos2(cc0.x + 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
-                        painter.line_segment([egui::pos2(cc0.x + 3.2, cc0.y - 3.2), egui::pos2(cc0.x - 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
+                        ui_icons::draw_mono(
+                            &painter,
+                            Rect::from_center_size(close.center(), Vec2::splat(13.0)),
+                            Icon::Close,
+                            cc,
+                        );
                         let en = crate::i18n::is_en();
                         let mut tab_tip = if item.dirty {
                             if en {
@@ -2049,10 +2052,13 @@ impl SheetApp {
                         if plus_bg != Color32::TRANSPARENT {
                             painter.rect_filled(plus, 12.0, plus_bg);
                         }
-                        let pc = plus.center();
                         let plus_col = ui_kit::lerp_color(pal.text_weak, pal.text, plus_hov);
-                        painter.line_segment([egui::pos2(pc.x - 4.5, pc.y), egui::pos2(pc.x + 4.5, pc.y)], Stroke::new(1.3_f32, plus_col));
-                        painter.line_segment([egui::pos2(pc.x, pc.y - 4.5), egui::pos2(pc.x, pc.y + 4.5)], Stroke::new(1.3_f32, plus_col));
+                        ui_icons::draw_mono(
+                            &painter,
+                            Rect::from_center_size(plus.center(), Vec2::splat(13.0)),
+                            Icon::Plus,
+                            plus_col,
+                        );
                         ui_kit::focus_ring(ui, &pr, plus, 12.0);
                         if pr
                             .on_hover_text(crate::i18n::pick("新建空白标签页 (Ctrl+N)", "New blank tab (Ctrl+N)"))
@@ -2759,20 +2765,20 @@ impl SheetApp {
                             ctx.request_repaint();
                         }
                         let c = b.center();
-                        let st = Stroke::new(
-                            1.1_f32,
-                            if can {
-                                ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
-                            } else {
-                                pal.text_muted
-                            },
-                        );
+                        let nav_col = if can {
+                            ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
+                        } else {
+                            pal.text_muted
+                        };
                         if can {
                             ui_kit::focus_ring(ui, &resp, b.shrink(3.0), 3.0);
                             resp.on_hover_text(label);
                         }
-                        ui.painter().line_segment([egui::pos2(c.x - d * 2.5, c.y - 4.5), egui::pos2(c.x + d * 2.5, c.y)], st);
-                        ui.painter().line_segment([egui::pos2(c.x + d * 2.5, c.y), egui::pos2(c.x - d * 2.5, c.y + 4.5)], st);
+                        if d < 0.0 {
+                            ui_kit::caret_left(ui, c, nav_col);
+                        } else {
+                            ui_kit::caret_right(ui, c, nav_col);
+                        }
                     }
                     let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                     let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
@@ -2810,17 +2816,17 @@ impl SheetApp {
                 if add_bg != Color32::TRANSPARENT {
                     ui.painter().rect_filled(nb.shrink2(Vec2::new(2.0, 4.0)), 5.0, add_bg);
                 }
-                let c = nb.center();
-                let st = Stroke::new(
-                    1.2_f32,
-                    if can_add {
-                        ui_kit::lerp_color(pal.text_weak, pal.text, add_hov)
-                    } else {
-                        pal.text_muted
-                    },
+                let add_col = if can_add {
+                    ui_kit::lerp_color(pal.text_weak, pal.text, add_hov)
+                } else {
+                    pal.text_muted
+                };
+                ui_icons::draw_mono(
+                    ui.painter(),
+                    Rect::from_center_size(nb.center(), Vec2::splat(13.0)),
+                    Icon::Plus,
+                    add_col,
                 );
-                ui.painter().line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], st);
-                ui.painter().line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)], st);
                 if nresp
                     .on_hover_text(structure_unavailable.unwrap_or_else(|| crate::i18n::pick("新建工作表", "New worksheet")))
                     .clicked()
@@ -2884,5 +2890,70 @@ impl SheetApp {
                     self.dialogs.cell_sheet.rename_sheet = Some((i, n));
                 }
             });
+    }
+}
+
+impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
+    fn compact_current_style(&self) -> sheetcore::style::CellStyle {
+        self.current_style()
+    }
+
+    fn compact_ctl_state(
+        &self,
+        id: &str,
+        cur: &sheetcore::style::CellStyle,
+    ) -> crate::ribbon::CtlState {
+        self.ctl_state_with_style(id, cur)
+    }
+
+    fn compact_is_frozen(&self) -> bool {
+        self.wb.sheet(self.sheet_idx).freeze.is_some()
+    }
+
+    fn compact_is_ai_open(&self) -> bool {
+        self.ai.open
+    }
+
+    fn compact_run_action(&mut self, action: &str, ctx: &egui::Context) {
+        self.ribbon_action(action, ctx);
+    }
+
+    fn compact_toggle_ai(&mut self) {
+        self.toggle_ai_assistant(None);
+    }
+
+    fn compact_toggle_color_popup(&mut self, want_font: bool, pos: egui::Pos2) {
+        self.chrome.ribbon_sub = None;
+        self.chrome.ribbon_popup = None;
+        self.chrome.color_popup_pos = Some(pos);
+        self.chrome.color_popup = if self.chrome.color_popup == Some(want_font) {
+            None
+        } else {
+            Some(want_font)
+        };
+    }
+
+    fn compact_font_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool) {
+        (
+            &mut self.chrome.font_buf,
+            &mut self.chrome.font_menu,
+            &mut self.chrome.size_menu,
+        )
+    }
+
+    fn compact_size_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool) {
+        (
+            &mut self.chrome.size_buf,
+            &mut self.chrome.size_menu,
+            &mut self.chrome.font_menu,
+        )
+    }
+
+    fn compact_set_font(&mut self, font: String) {
+        self.apply_style(move |s| s.font = font.clone());
+    }
+
+    fn compact_set_font_size(&mut self, size: f32) {
+        self.apply_style(move |s| s.size = size);
     }
 }

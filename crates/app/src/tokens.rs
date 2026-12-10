@@ -83,6 +83,27 @@ pub mod icon {
     pub const XL: f32 = 32.0;
 }
 
+/// 语义表面层级圆角与精简功能区高度（构建于 `radius` / `size` 之上，统一全仓控件、胶囊、卡片、弹窗与提示气泡）。
+pub mod surface {
+    use super::radius;
+
+    pub const CONTROL_R: u8 = radius::LG as u8;
+    pub const PILL_R: u8 = radius::PILL as u8;
+    pub const CARD_R: u8 = radius::CARD as u8;
+    pub const DIALOG_R: u8 = radius::CARD as u8;
+    pub const TOAST_R: u8 = 16;
+    /// 单行精简功能区目标高度（逻辑点）
+    pub const COMPACT_RIBBON_H: f32 = 38.0;
+}
+
+/// 弥散阴影光学层级 `(blur, y_offset)`，由 `ui_kit` 结合主题调色板统一生成（高对比自动关闭）。
+pub mod elevation {
+    pub const CARD: (u8, i8) = (10, 2);
+    pub const TOAST: (u8, i8) = (16, 5);
+    pub const POPUP: (u8, i8) = (18, 6);
+    pub const DIALOG: (u8, i8) = (22, 7);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +152,24 @@ mod tests {
         assert_eq!(icon::M, 20.0);
         assert_eq!(icon::L, 24.0);
         assert_eq!(icon::XL, 32.0);
+    }
+
+    #[test]
+    fn surface_and_elevation_tokens_are_consistent() {
+        assert_eq!(surface::CONTROL_R as f32, radius::LG);
+        assert_eq!(surface::PILL_R as f32, radius::PILL);
+        assert_eq!(surface::CARD_R as f32, radius::CARD);
+        assert_eq!(surface::DIALOG_R as f32, radius::CARD);
+        assert_eq!(surface::COMPACT_RIBBON_H, 38.0);
+        for (blur, y_off) in [
+            elevation::CARD,
+            elevation::TOAST,
+            elevation::POPUP,
+            elevation::DIALOG,
+        ] {
+            assert!(blur > 0 && y_off > 0);
+        }
+        assert!(elevation::CARD.0 < elevation::POPUP.0);
+        assert!(elevation::POPUP.0 <= elevation::DIALOG.0);
     }
 }

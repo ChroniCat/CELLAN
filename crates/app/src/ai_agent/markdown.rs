@@ -1191,6 +1191,100 @@ pub(crate) fn render_markdown(
     });
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MarkdownCodePalette {
+    body_bg: Color32,
+    header_bg: Color32,
+    border: Color32,
+    divider: Color32,
+    lang_fg: Color32,
+}
+
+fn markdown_code_palette(pal: ThemePalette) -> MarkdownCodePalette {
+    match pal.theme.resolve() {
+        crate::theme::AppTheme::HighContrast => MarkdownCodePalette {
+            body_bg: pal.grid_bg,
+            header_bg: pal.header_bg,
+            border: pal.card_border,
+            divider: pal.card_border,
+            lang_fg: pal.text_weak,
+        },
+        crate::theme::AppTheme::Dark => MarkdownCodePalette {
+            body_bg: pal.page_bg.lerp_to_gamma(pal.surface_subtle(), 0.55),
+            header_bg: pal.card_bg.lerp_to_gamma(pal.hover, 0.42),
+            border: pal.card_border,
+            divider: pal.chrome_separator(),
+            lang_fg: pal.text_weak,
+        },
+        crate::theme::AppTheme::EyeCare => MarkdownCodePalette {
+            body_bg: pal.surface_subtle(),
+            header_bg: pal.surface_subtle().lerp_to_gamma(pal.hover, 0.55),
+            border: pal.card_border,
+            divider: pal.chrome_separator(),
+            lang_fg: pal.text_weak,
+        },
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => MarkdownCodePalette {
+            body_bg: pal.surface_subtle(),
+            header_bg: pal.surface_subtle().lerp_to_gamma(pal.hover, 0.62),
+            border: pal.card_border,
+            divider: pal.chrome_separator(),
+            lang_fg: pal.text_weak,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MarkdownTablePalette {
+    body_bg: Color32,
+    meta_bg: Color32,
+    header_bg: Color32,
+    zebra_bg: Color32,
+    border: Color32,
+    header_divider: Color32,
+    row_divider: Color32,
+}
+
+fn markdown_table_palette(pal: ThemePalette) -> MarkdownTablePalette {
+    match pal.theme.resolve() {
+        crate::theme::AppTheme::HighContrast => MarkdownTablePalette {
+            body_bg: pal.dialog_bg,
+            meta_bg: pal.surface_subtle(),
+            header_bg: pal.header_bg,
+            zebra_bg: pal.surface_subtle(),
+            border: pal.card_border,
+            header_divider: pal.card_border,
+            row_divider: pal.grid_line,
+        },
+        crate::theme::AppTheme::Dark => MarkdownTablePalette {
+            body_bg: pal.dialog_bg,
+            meta_bg: pal.surface_subtle(),
+            header_bg: pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.45),
+            zebra_bg: pal.dialog_bg.lerp_to_gamma(pal.hover, 0.34),
+            border: pal.card_border,
+            header_divider: pal.card_border,
+            row_divider: pal.chrome_separator(),
+        },
+        crate::theme::AppTheme::EyeCare => MarkdownTablePalette {
+            body_bg: pal.dialog_bg,
+            meta_bg: pal.surface_subtle(),
+            header_bg: pal.surface_subtle().lerp_to_gamma(pal.accent_tint, 0.42),
+            zebra_bg: pal.dialog_bg.lerp_to_gamma(pal.hover, 0.30),
+            border: pal.card_border,
+            header_divider: pal.card_border,
+            row_divider: pal.chrome_separator(),
+        },
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => MarkdownTablePalette {
+            body_bg: pal.dialog_bg,
+            meta_bg: pal.surface_subtle(),
+            header_bg: pal.surface_subtle().lerp_to_gamma(pal.accent_tint, 0.44),
+            zebra_bg: pal.dialog_bg.lerp_to_gamma(pal.surface_subtle(), 0.78),
+            border: pal.card_border,
+            header_divider: pal.card_border,
+            row_divider: pal.chrome_separator(),
+        },
+    }
+}
+
 fn render_code_block(
     ui: &mut egui::Ui,
     block_id: egui::Id,
@@ -1207,20 +1301,33 @@ fn render_code_block(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(180));
     }
+    let cp = markdown_code_palette(pal);
+    let card_r = ui_kit::SURFACE_RADIUS_CARD;
 
     egui::Frame::NONE
-        .fill(pal.surface_subtle())
-        .stroke(Stroke::new(1.0_f32, pal.card_border))
-        .corner_radius(8.0)
+        .fill(cp.body_bg)
+        .stroke(Stroke::new(1.0_f32, cp.border))
+        .corner_radius(card_r)
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width((avail_w - 2.0).max(60.0));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // 顶部细栏：语言标签（超长省略防碰撞） + 一键复制按钮
+            // 顶部独立分层标题条：清晰底色区分语言栏与代码体 + 一键复制胶囊按钮
             let hdr_w = ui.available_width();
             let (hdr_r, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(hdr_w, 24.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(hdr_w, 26.0), Sense::hover());
+            let top_r = card_r.saturating_sub(1);
+            ui.painter().rect_filled(
+                hdr_r,
+                egui::CornerRadius {
+                    nw: top_r,
+                    ne: top_r,
+                    sw: 0,
+                    se: 0,
+                },
+                cp.header_bg,
+            );
             let lang_lbl = if lang.is_empty() {
                 crate::i18n::pick("代码 / 公式", "Code / Formula")
             } else {
@@ -1232,17 +1339,17 @@ fn render_code_block(
                 crate::i18n::pick("复制", "Copy")
             };
             let copy_w = if show_copied {
-                if crate::i18n::is_en() { 58.0 } else { 52.0 }
+                if crate::i18n::is_en() { 60.0 } else { 54.0 }
             } else if crate::i18n::is_en() {
-                42.0
+                44.0
             } else {
-                36.0
+                38.0
             };
             let max_lang_w = (hdr_w - copy_w - 22.0).max(24.0);
             let mut lang_job = LayoutJob::simple_singleline(
                 lang_lbl.to_owned(),
-                FontId::proportional(11.0),
-                pal.text_muted,
+                ui_kit::medium_in(ui.ctx(), 11.0),
+                cp.lang_fg,
             );
             lang_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lang_w);
             let lang_galley = ui.painter().layout_job(lang_job);
@@ -1258,12 +1365,12 @@ fn render_code_block(
                 egui::pos2((hdr_r.right() - copy_w - 10.0).max(hdr_r.left()), hdr_r.bottom()),
             );
             ui.painter_at(lang_clip.intersect(ui.clip_rect()))
-                .galley(lang_pos, lang_galley, pal.text_muted);
+                .galley(lang_pos, lang_galley, cp.lang_fg);
             if lang_elided {
                 hdr_resp.on_hover_text(lang_lbl);
             }
             let copy_rect = Rect::from_min_size(
-                egui::pos2(hdr_r.right() - copy_w - 6.0, hdr_r.top() + 3.0),
+                egui::pos2(hdr_r.right() - copy_w - 6.0, hdr_r.top() + 4.0),
                 Vec2::new(copy_w, 18.0),
             );
             let copy_resp = ui.interact(copy_rect, block_id.with("copy_btn"), Sense::click());
@@ -1272,9 +1379,26 @@ fn render_code_block(
                 block_id.with("copy_hover"),
                 copy_resp.hovered(),
             );
-            let bg = crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t);
-            if bg != Color32::TRANSPARENT {
-                ui.painter().rect_filled(copy_rect, 4.0, bg);
+            let (bg, border_col) = if show_copied {
+                (pal.accent_tint, pal.accent_border())
+            } else {
+                (
+                    crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+                    crate::ui_kit::lerp_color(Color32::TRANSPARENT, cp.border, hover_t),
+                )
+            };
+            if bg != Color32::TRANSPARENT || border_col != Color32::TRANSPARENT {
+                ui.painter().rect(
+                    copy_rect,
+                    4.0,
+                    bg,
+                    if border_col != Color32::TRANSPARENT {
+                        Stroke::new(1.0_f32, border_col)
+                    } else {
+                        Stroke::NONE
+                    },
+                    egui::StrokeKind::Inside,
+                );
             }
             ui.painter().text(
                 copy_rect.center(),
@@ -1301,7 +1425,7 @@ fn render_code_block(
                     egui::pos2(hdr_r.left(), hdr_r.bottom()),
                     egui::pos2(hdr_r.right(), hdr_r.bottom()),
                 ],
-                Stroke::new(1.0_f32, pal.chrome_separator()),
+                Stroke::new(1.0_f32, cp.divider),
             );
 
             // 等宽代码区（双向滚动，限高 260px 防长代码撑爆对话流）
@@ -1402,16 +1526,14 @@ fn render_table(
     } else {
         f32::INFINITY
     });
-    let zebra_bg = if pal.theme == crate::theme::AppTheme::HighContrast {
-        pal.surface_subtle()
-    } else {
-        pal.dialog_bg.lerp_to_gamma(pal.surface_subtle(), 0.72)
-    };
+    let tp = markdown_table_palette(pal);
+    let card_r = ui_kit::SURFACE_RADIUS_CARD;
+    let top_r = card_r.saturating_sub(1);
 
     egui::Frame::NONE
-        .fill(pal.dialog_bg)
-        .stroke(Stroke::new(1.0_f32, pal.card_border))
-        .corner_radius(6.0)
+        .fill(tp.body_bg)
+        .stroke(Stroke::new(1.0_f32, tp.border))
+        .corner_radius(card_r)
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(inner_w);
@@ -1419,16 +1541,16 @@ fn render_table(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
             // 顶部紧凑工具条（行数摘要 + 一键「复制 TSV」直贴表格）
-            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 20.0), Sense::hover());
+            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
             ui.painter().rect_filled(
                 bar_r,
                 egui::CornerRadius {
-                    nw: 6,
-                    ne: 6,
+                    nw: top_r,
+                    ne: top_r,
                     sw: 0,
                     se: 0,
                 },
-                pal.surface_subtle(),
+                tp.meta_bg,
             );
             let table_meta = if crate::i18n::is_en() {
                 format!("Table · {} rows × {} cols", rows.len(), ncols)
@@ -1449,7 +1571,7 @@ fn render_table(
             };
             let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
             let copy_rect = Rect::from_min_size(
-                egui::pos2(bar_r.right() - copy_w - 4.0, bar_r.top() + 2.0),
+                egui::pos2(bar_r.right() - copy_w - 5.0, bar_r.top() + 3.0),
                 Vec2::new(copy_w, 16.0),
             );
             let copy_resp = ui.interact(copy_rect, table_id.with("copy_tsv"), Sense::click());
@@ -1458,9 +1580,26 @@ fn render_table(
                 table_id.with("tsv_hover"),
                 copy_resp.hovered(),
             );
-            let bg = crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t);
-            if bg != Color32::TRANSPARENT {
-                ui.painter().rect_filled(copy_rect, 4.0, bg);
+            let (bg, border_col) = if show_copied {
+                (pal.accent_tint, pal.accent_border())
+            } else {
+                (
+                    crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+                    crate::ui_kit::lerp_color(Color32::TRANSPARENT, tp.border, hover_t),
+                )
+            };
+            if bg != Color32::TRANSPARENT || border_col != Color32::TRANSPARENT {
+                ui.painter().rect(
+                    copy_rect,
+                    4.0,
+                    bg,
+                    if border_col != Color32::TRANSPARENT {
+                        Stroke::new(1.0_f32, border_col)
+                    } else {
+                        Stroke::NONE
+                    },
+                    egui::StrokeKind::Inside,
+                );
             }
             ui.painter().text(
                 copy_rect.center(),
@@ -1493,7 +1632,7 @@ fn render_table(
                     egui::pos2(bar_r.left(), bar_r.bottom()),
                     egui::pos2(bar_r.right(), bar_r.bottom()),
                 ],
-                Stroke::new(1.0_f32, pal.chrome_separator()),
+                Stroke::new(1.0_f32, tp.row_divider),
             );
 
             egui::ScrollArea::horizontal()
@@ -1504,24 +1643,29 @@ fn render_table(
                     ui.set_width(table_w);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // 表头行（支持 **粗体** / `代码` / 链接 等行内格式）
+                    // 表头行（柔和主题调色底纹 + 清晰底部表头分割线，支持 **粗体** / `代码` / 链接）
                     egui::Frame::NONE
-                        .fill(pal.surface_subtle())
-                        .inner_margin(egui::Margin::symmetric(0, 3))
+                        .fill(tp.header_bg)
+                        .inner_margin(egui::Margin::symmetric(0, 4))
                         .show(ui, |ui| {
                             ui.set_width(table_w);
                             paint_table_row(ui, headers, alignments, &col_ws, true, pal);
                         });
 
-                    // 数据行（隔行斑马底色提升长表可读性）
+                    // 数据行（首行采用表头加强分割线，隔行柔和斑马底纹提升可读性）
                     for (ri, row) in rows.iter().enumerate() {
                         let (sep_r, _) =
                             ui.allocate_exact_size(Vec2::new(table_w, 1.0), Sense::hover());
-                        ui.painter().rect_filled(sep_r, 0.0, pal.chrome_separator());
+                        let div_col = if ri == 0 {
+                            tp.header_divider
+                        } else {
+                            tp.row_divider
+                        };
+                        ui.painter().rect_filled(sep_r, 0.0, div_col);
                         let mut row_frame =
-                            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3));
+                            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4));
                         if ri % 2 == 1 {
-                            row_frame = row_frame.fill(zebra_bg);
+                            row_frame = row_frame.fill(tp.zebra_bg);
                         }
                         row_frame.show(ui, |ui| {
                             ui.set_width(table_w);
@@ -1810,5 +1954,49 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn markdown_table_and_code_palettes_have_distinct_surfaces_and_wcag_contrast_across_all_themes() {
+        let rel_lum = |c: Color32| -> f64 {
+            let ch = |v: u8| {
+                let s = v as f64 / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        };
+        let contrast = |a: Color32, b: Color32| -> f64 {
+            let (la, lb) = (rel_lum(a), rel_lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+
+        for theme in AppTheme::ALL {
+            let pal = palette_for(theme);
+            let tp = markdown_table_palette(pal);
+            let cp = markdown_code_palette(pal);
+            assert_ne!(tp.header_bg, tp.body_bg, "{theme:?} table header should be distinct from body");
+            assert_ne!(tp.zebra_bg, tp.body_bg, "{theme:?} table zebra row should be distinct from body");
+            assert_ne!(cp.header_bg, cp.body_bg, "{theme:?} code header should be distinct from body");
+            assert!(
+                contrast(pal.text, tp.header_bg) >= 7.0,
+                "{theme:?} table header text contrast too low"
+            );
+            assert!(
+                contrast(pal.text, tp.zebra_bg) >= 7.0,
+                "{theme:?} table zebra text contrast too low"
+            );
+            assert!(
+                contrast(pal.text, cp.body_bg) >= 7.0,
+                "{theme:?} code block body text contrast too low"
+            );
+            assert!(
+                contrast(cp.lang_fg, cp.header_bg) >= 4.5,
+                "{theme:?} code header label contrast too low"
+            );
+        }
     }
 }
