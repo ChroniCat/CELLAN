@@ -554,7 +554,7 @@ impl SheetApp {
                                         help_url(&w.name)
                                     };
                                     ui.hyperlink_to(tr("官方文档 ↗", "Help ↗"), url).on_hover_text(tr(
-                                        "在浏览器里打开这个函数的官方说明",
+                                        "在浏览器中查看函数说明",
                                         "Open official documentation for this function in your browser",
                                     ));
                                 });
@@ -600,7 +600,7 @@ impl SheetApp {
                             if base_labels.is_empty() && w.args.is_empty() {
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "签名不固定：参数直接在编辑框里输入。",
+                                        "此函数参数数量可变，请直接在编辑栏中输入参数。",
                                         "Variable signature: enter arguments directly in the formula bar.",
                                     ))
                                     .size(ui_kit::T_SMALL)
@@ -650,8 +650,8 @@ impl SheetApp {
                                                     });
                                                     if ui_kit::compact_button(ui, tr("拾取", "Pick"))
                                                         .on_hover_text(tr(
-                                                            "点这里，然后在表格里拖选区域（支持切表）",
-                                                            "Click here, then drag to select a range on the sheet (supports switching sheets)",
+                                                            "在工作表中拖选单元格区域",
+                                                            "Drag to select a range on the sheet (supports switching sheets)",
                                                         ))
                                                         .clicked()
                                                     {
@@ -754,7 +754,7 @@ impl SheetApp {
             self.editor.wiz_pick_armed = false;
             self.editor.wiz_pick_time = ctx.input(|i| i.time);
             self.status = tr(
-                "在表格里拖选区域（可切工作表或工作簿标签），松手后填进参数",
+                "请在工作表中拖选单元格区域，松开鼠标完成拾取",
                 "Drag to select a range on the sheet (switching sheets/workbooks is supported); release to fill the argument",
             )
             .into();
@@ -793,12 +793,8 @@ impl SheetApp {
                 let pal = theme::palette();
                 if self.wb.links.is_empty() {
                     ui.label(tr(
-                        "这个工作簿没有跨工作簿引用。",
+                        "当前工作簿没有外部链接。",
                         "This workbook has no external workbook links.",
-                    ));
-                    ui.weak(tr(
-                        "支持 =[预算.xlsx]Sheet1!A1、=SUM([预算.xlsx]First:Third!A1) 等跨工作簿公式。",
-                        "Supports cross-workbook formulas such as =[Budget.xlsx]Sheet1!A1 and =SUM([Budget.xlsx]First:Third!A1).",
                     ));
                 } else {
                     let hdr = |ui: &mut egui::Ui, text: &str| {
@@ -949,15 +945,17 @@ impl SheetApp {
                                 });
                         });
                 }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(tr(
-                        "已启用全自动同步：源工作簿（原路径 / 同级目录 / 子目录 / 本窗口标签页）修改保存后会自动拉取并重算；断开链接会将公式转为静态数值。",
-                        "Auto-sync enabled: saved changes in source workbooks (original path, same folder, subfolders, or open tabs) refresh automatically. Breaking a link converts formulas to static values.",
-                    ))
-                    .size(11.0)
-                    .color(pal.text_weak),
-                );
+                if !self.wb.links.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "源文件修改保存后将自动同步并重算；断开链接会将关联公式转为静态数值。",
+                            "Saved changes in source workbooks sync automatically. Breaking a link converts formulas to static values.",
+                        ))
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
+                }
                 if self.wb.links.is_empty() {
                     if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                         self.dialogs.formula.xlink_dlg = false;

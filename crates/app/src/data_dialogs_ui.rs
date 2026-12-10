@@ -559,20 +559,10 @@ pub(crate) fn show_data_dialog(
                                 "Sort left to right (use the active row as the sort key)",
                             ),
                         );
-                        if dlg.sort_by_row {
-                            ui.label(
-                                egui::RichText::new(tr(
-                                    "Excel 里关键字行在「选项→按行排序」里选；这里用光标所在行代替",
-                                    "Uses the active row as the key row (equivalent to Excel's Sort Options → Sort left to right).",
-                                ))
-                                .size(ui_kit::T_SMALL)
-                                .color(pal.text_weak),
-                            );
-                        }
                     });
                 ui.label(
                     egui::RichText::new(tr(
-                        "按从上到下的顺序比较，可调级别：",
+                        "排序优先级（从上到下）：",
                         "Sort priority from top to bottom (use arrows to reorder):",
                     ))
                     .size(ui_kit::T_SMALL)
@@ -707,7 +697,7 @@ pub(crate) fn show_data_dialog(
                             });
                             ui.label(
                                 egui::RichText::new(tr(
-                                    "序列里的项按书写顺序排，不在序列里的排在后面",
+                                    "按自定义序列顺序排列，其余项排在末尾",
                                     "Items in the list sort in the entered order; other values follow after.",
                                 ))
                                 .size(ui_kit::T_SMALL)
@@ -897,7 +887,7 @@ pub(crate) fn show_data_dialog(
                         });
                         ui.label(
                             egui::RichText::new(tr(
-                                "从选中列左边开始按字符数切，剩余部分留在最后一列",
+                                "从左起按指定字符宽度拆分，剩余内容保留在最后一列",
                                 "Split from the left by character counts; remaining text stays in the last column.",
                             ))
                             .size(ui_kit::T_SMALL)
@@ -950,14 +940,14 @@ pub(crate) fn show_data_dialog(
                         ui.checkbox(
                             &mut dlg.quote,
                             tr(
-                                "引号内的分隔符不拆（\"\" 表示一个引号）",
+                                "忽略引号内的分隔符（\"\" 表示转义引号）",
                                 "Ignore delimiters inside quotes (\"\" escapes a quote)",
                             ),
                         );
                         ui.checkbox(
                             &mut dlg.merge_consecutive,
                             tr(
-                                "连续分隔符当一个（多个空格不产生空列）",
+                                "连续分隔符视为单个处理",
                                 "Treat consecutive delimiters as one",
                             ),
                         );
@@ -980,7 +970,7 @@ pub(crate) fn show_data_dialog(
                     });
                     ui.label(
                         egui::RichText::new(tr(
-                            "按列从左到右写：常规 / 文本 / 日期 / 跳过（跳过=该列不导入，后面的列左移）",
+                            "按列依次指定格式：常规 / 文本 / 日期 / 跳过（跳过列不导入）",
                             "Left-to-right formats: General / Text / Date / Skip (Skip omits the column).",
                         ))
                         .size(ui_kit::T_SMALL)

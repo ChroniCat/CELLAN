@@ -541,14 +541,6 @@ impl SheetApp {
                     }
                     ui.label("%");
                 });
-                ui.label(
-                    egui::RichText::new(tr(
-                        "采用 Holt-Winters 指数平滑（ETS）模型，自动估计水平/趋势/季节性并输出置信上下界与模型评估指标。",
-                        "Uses Holt-Winters Exponential Triple Smoothing (ETS) to estimate level, trend, and seasonality, outputting confidence bounds and model accuracy metrics.",
-                    ))
-                    .size(11.0)
-                    .weak(),
-                );
                 if !d.msg.is_empty() {
                     ui.label(
                         egui::RichText::new(&d.msg)
@@ -651,8 +643,8 @@ impl SheetApp {
                 );
                 ui.label(
                     egui::RichText::new(tr(
-                        "同值必须相邻（先按分组列排序）；汇总标签写入分组列，明细自动分级",
-                        "Matching values must be adjacent (sort by the group column first); summary labels are written to the group column with automatic outline levels.",
+                        "请先按分组列排序，使相同项连续排列。",
+                        "Sort by the group column first so matching values are adjacent.",
                     ))
                     .size(11.0)
                     .weak(),
@@ -762,14 +754,6 @@ impl SheetApp {
                     let response = ui_kit::singleline_input(ui, &mut d.aux_col, col_input_w, tr("可空", "Optional"));
                     ok |= ui_kit::text_edit_enter_submitted(ui, &response);
                 });
-                ui.label(
-                    egui::RichText::new(tr(
-                        "支持提取、拆分、脱敏、日期重组与多列拼接；相邻列可直接按 Ctrl+E 一键填充",
-                        "Supports extraction, splitting, masking, date reformatting, and combining columns. Press Ctrl+E in an adjacent column for instant Flash Fill.",
-                    ))
-                    .size(11.0)
-                    .weak(),
-                );
                 if !d.msg.is_empty() {
                     ui.label(
                         egui::RichText::new(&d.msg)
@@ -921,7 +905,7 @@ impl SheetApp {
                     egui::RichText::new(if en {
                         format!("Output will be written starting at {}", cell_name(self.sel.0, self.sel.1))
                     } else {
-                        format!("结果写在当前选中格 {}", cell_name(self.sel.0, self.sel.1))
+                        format!("输出起始单元格：{}", cell_name(self.sel.0, self.sel.1))
                     })
                     .size(11.0)
                     .weak(),
@@ -1112,7 +1096,7 @@ impl SheetApp {
                 if en {
                     format!("Invalid Copy To cell \"{}\", e.g. I1", d.copy_to)
                 } else {
-                    format!("目标位置「{}」格式无效，请写成如 I1", d.copy_to)
+                    format!("目标位置「{}」无效（示例：I1）", d.copy_to)
                 }
             })?)
         };

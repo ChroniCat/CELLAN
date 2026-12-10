@@ -105,8 +105,6 @@ pub struct SpecialOption {
 pub struct SpecialGroup {
     pub zh_label: &'static str,
     pub en_label: &'static str,
-    pub desc_zh: &'static str,
-    pub desc_en: &'static str,
     pub default_sub: usize,
     pub options: &'static [SpecialOption],
 }
@@ -117,8 +115,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "邮政编码",
         en_label: "Postal Code",
-        desc_zh: "按 6 位邮政编码补齐前导零，底层仍保留数值。",
-        desc_en: "Zero-pads numbers to 6-digit postal codes while keeping numeric values.",
         default_sub: 0,
         options: &[SpecialOption {
             code: "000000",
@@ -130,8 +126,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "中文小写数字",
         en_label: "Chinese Lowercase",
-        desc_zh: "将数值显示为中文小写汉字（如 一万二千三百四十五）。",
-        desc_en: "Displays numbers in Chinese lowercase numerals.",
         default_sub: 0,
         options: &[
             SpecialOption {
@@ -151,8 +145,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "中文大写数字",
         en_label: "Chinese Uppercase",
-        desc_zh: "将数值显示为带位权的中文财务大写数字（如 壹万贰仟叁佰肆拾伍）。",
-        desc_en: "Displays numbers in traditional Chinese uppercase numerals.",
         default_sub: 0,
         options: &[SpecialOption {
             code: "[DBNum2]G/通用格式",
@@ -164,8 +156,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "中文大写数字2",
         en_label: "Chinese Uppercase 2",
-        desc_zh: "逐位大写汉字（不带拾佰仟万）或大写金额元，适合票据编号与合同大写。",
-        desc_en: "Digit-by-digit Chinese uppercase numerals or uppercase Yuan amounts.",
         default_sub: 0,
         options: &[
             SpecialOption {
@@ -185,8 +175,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "人民币大写",
         en_label: "RMB Uppercase",
-        desc_zh: "按中国财务票据规范自动转换元、角、分与整，不改变底层数值。",
-        desc_en: "Formats numbers in standard Chinese financial RMB uppercase.",
         default_sub: 0,
         options: &[SpecialOption {
             code: "[DBNum2][$¥-804]#,##0.00",
@@ -198,8 +186,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "单位：万元",
         en_label: "Units: 10K / 100M",
-        desc_zh: "只缩放显示单位，不改变单元格真实数值，求和与公式计算保持精确，完全兼容 Excel/WPS。",
-        desc_en: "Scales display to Wan/Million/Yi units without changing underlying numeric values.",
         default_sub: 4, // 万元
         options: &[
             // WPS 原生 8 项（完全一致顺序与标准代码）
@@ -229,8 +215,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "正负号",
         en_label: "Plus / Minus Signs",
-        desc_zh: "为正数显式加上「+」号，可选红涨绿跌 / 绿涨红跌着色，适合同比环比与涨跌幅报表。",
-        desc_en: "Explicitly prefixes positive values with '+', with optional red/green gain-loss colors.",
         default_sub: 0,
         options: &[
             SpecialOption { code: "+0;-0;0", zh_label: "整数正负号 (+12 / -12)", en_label: "Signed Integer (+0;-0;0)", ribbon_zh: "正负号" },
@@ -245,8 +229,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "电话 / 号码",
         en_label: "Phone & Card Masks",
-        desc_zh: "按常见手机号、座机或银行卡位数分段显示，方便核对且不改动原始数字。",
-        desc_en: "Formats numbers with phone, landline, bank card grouping, or full-width digits.",
         default_sub: 0,
         options: &[
             SpecialOption { code: "000-0000-0000", zh_label: "手机号码 (138-0013-8000)", en_label: "Mobile (3-4-4)", ribbon_zh: "手机号码" },
@@ -259,8 +241,6 @@ pub const SPECIAL_GROUPS: &[SpecialGroup] = &[
     SpecialGroup {
         zh_label: "财务快捷",
         en_label: "Finance Shortcuts",
-        desc_zh: "财务报表常用的零值横线、零值隐藏、千分比与完全隐藏单元格显示格式。",
-        desc_en: "Common financial report shortcuts: dash zeros, hide zeros, per-mille, or hide display.",
         default_sub: 0,
         options: &[
             SpecialOption { code: "#,##0.00;-#,##0.00;\"-\"", zh_label: "零值显示横线 (-)", en_label: "Display Zero as Dash (-)", ribbon_zh: "零值横线" },

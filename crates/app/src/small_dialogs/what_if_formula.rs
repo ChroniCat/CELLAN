@@ -135,7 +135,7 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     let si = *ctx.sheet_idx;
     let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
         return Err(t(
-            "可变单元格里必须是一个数字",
+            "可变单元格必须包含数值",
             "Changing cell must contain a number",
         )
         .into());
@@ -228,7 +228,7 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
         Err(if en {
             format!("No solution found (last residual {:.6})", f1)
         } else {
-            format!("没有找到解（最后一次偏差 {:.6}）", f1)
+            format!("未找到可行解（末次偏差 {:.6}）", f1)
         })
     }
 }
@@ -425,7 +425,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     let si = *ctx.sheet_idx;
                     let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
                         ctx.what_if.goal_msg = tr(
-                            "可变单元格里必须是一个数字",
+                            "可变单元格必须包含数值",
                             "Changing cell must contain a number",
                         )
                         .into();
@@ -537,7 +537,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                             } else if en {
                                 Err(format!("No solution found (last residual {f1:.6})"))
                             } else {
-                                Err(format!("没有找到解（最后一次偏差 {f1:.6}）"))
+                                Err(format!("未找到可行解（末次偏差 {f1:.6}）"))
                             }
                         })();
                         let _ = tx.send((uid, si, tr_row, tc, vr, vc, res));
@@ -587,7 +587,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
             }
             _ => {
                 host.ctx_mut().what_if.goal_msg = tr(
-                    "单元格地址或目标值写错了",
+                    "单元格引用或目标值无效",
                     "Invalid cell reference or target value",
                 )
                 .into()
@@ -645,7 +645,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         .show(egui_ctx, |ui| {
             ui.label(
                 egui::RichText::new(tr(
-                    "这张表里保存的方案（点一条可以装载到下面的名称/备注）",
+                    "已保存的方案（单击可载入编辑）：",
                     "Scenarios saved on this sheet (click one to load its name/comment below)",
                 ))
                 .size(11.0)
@@ -658,7 +658,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                 .show(ui, |ui| {
                     if list.is_empty() {
                         ui.label(
-                            egui::RichText::new(tr("还没有方案", "No scenarios defined"))
+                            egui::RichText::new(tr("暂无已保存的方案", "No scenarios defined"))
                                 .size(11.0),
                         );
                     }
@@ -721,7 +721,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                 );
                 ui.label(
                     egui::RichText::new(tr(
-                        "可选；摘要里额外列出这些格子在每个方案下的值",
+                        "可选，在方案摘要中一并列出这些单元格的结果",
                         "Optional: include these cells' values for each scenario in Summary",
                     ))
                     .size(11.0)
@@ -831,7 +831,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
             }
             (None, _) => {
                 ctx.what_if.scen_msg = tr(
-                    "可变单元格地址写错了（例如 A1:C3）",
+                    "可变单元格引用无效（示例：A1:C3）",
                     "Invalid changing cells reference (e.g. A1:C3)",
                 )
                 .into();
@@ -966,7 +966,7 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
         let si = *ctx.sheet_idx;
         let list = &ctx.wb.sheet(si).scenarios;
         if list.is_empty() {
-            return Err(tr("还没有方案，先保存一个", "No scenarios yet. Add a scenario first.").into());
+            return Err(tr("请先添加至少一个方案", "No scenarios yet. Add a scenario first.").into());
         }
         let mut keys: Vec<_> = list
             .iter()
@@ -1694,7 +1694,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         let valid = host.valid_defined_name_and_refers(&name, &refers);
         if !valid {
             host.ctx_mut().formula_dlg.name_err = tr(
-                "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)",
+                "名称须以字母或下划线开头且不能为单元格地址；引用示例：Sheet1!$A$1:$B$3",
                 "Name must start with a letter or underscore and not look like A1/R1C1; reference must be Sheet1!$A$1:$B$3, ={...}, or =SUM(...)",
             )
             .into();
@@ -1940,8 +1940,8 @@ pub(crate) fn macro_run_dialog_with_dirty(
         );
         ui.label(
             egui::RichText::new(tr(
-                "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护），执行完成后可在新标签页打开结果副本查看。",
-                "This app does not include a built-in VBA engine. It delegates execution to local Excel on an isolated copy (60s timeout) so you can inspect the result in a new tab.",
+                "将调用本机 Microsoft Excel 在隔离副本中执行指定宏，完成后可在新标签页查看结果副本。",
+                "Runs the specified macro on an isolated copy using local Microsoft Excel; open the result copy in a new tab when finished.",
             ))
             .size(11.0)
             .weak(),
@@ -1958,8 +1958,8 @@ pub(crate) fn macro_run_dialog_with_dirty(
             );
         }
         ui.label(tr(
-            "填宏名，例如 Module1.MyMacro",
-            "Macro name, e.g. Module1.MyMacro",
+            "宏名称：",
+            "Macro name:",
         ));
         let mut edit_resp = ui.add(
             egui::TextEdit::singleline(&mut text)
@@ -2072,11 +2072,11 @@ pub(crate) fn open_macro_view(
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let Some(path) = wb_path else {
-        *status = tr("先保存文件", "Save the workbook first").into();
+        *status = tr("请先保存工作簿", "Save the workbook first").into();
         return;
     };
     let Some(bytes) = sheetcore::vba::read_vba(path) else {
-        *status = tr("这个文件里没有 VBA 宏", "This file contains no VBA macros").into();
+        *status = tr("当前工作簿不含 VBA 宏", "This file contains no VBA macros").into();
         return;
     };
     match sheetcore::vba_src::read_modules(&bytes) {

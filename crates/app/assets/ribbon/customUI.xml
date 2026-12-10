@@ -276,8 +276,8 @@
                   </menu>
                   <button id="AccCurNone" label="会计格式（无符号）" onAction="AccountingCur:NONE"/>
                   <menuSeparator id="AccSep2"/>
-                  <button id="MoreAccountingItem" label="其他会计格式（160+ 全球币种）…" onAction="MoreAccountingFormats"/>
-                  <button id="MoreCurrencyItem" label="其他货币格式（160+ 全球币种）…" onAction="MoreCurrencyFormats"/>
+                  <button id="MoreAccountingItem" label="其他会计格式…" onAction="MoreAccountingFormats"/>
+                  <button id="MoreCurrencyItem" label="其他货币格式…" onAction="MoreCurrencyFormats"/>
                 </menu>
               </splitButton>
               <button id="PercentStyle" imageMso="Percent" screentip="百分比样式" onAction="PercentStyle"/>
@@ -543,8 +543,8 @@
       <!-- ======================================================== 插入 -->
       <tab id="TabInsert" label="插入" keytip="N">
         <group id="GroupHeaderFooter" label="文本">
-          <button id="InsertTextBox" label="文本框" size="large" imageMso="TextBox" screentip="在当前单元格上放一个文本框" onAction="InsertTextBox" keytip="X"/>
-          <menu id="InsertShapesMenu" label="形状" size="large" imageMso="TextBox" screentip="插入 WPS 52 种矢量形状（线条/矩形/基本形状/箭头总汇/流程图/星与旗帜/标注），支持拖拽绘制与自由变形" keytip="SH">
+          <button id="InsertTextBox" label="文本框" size="large" imageMso="TextBox" screentip="在工作表中插入文本框" onAction="InsertTextBox" keytip="X"/>
+          <menu id="InsertShapesMenu" label="形状" size="large" imageMso="TextBox" screentip="插入线条、矩形、箭头、流程图与标注等形状" keytip="SH">
             <button id="ShapeRect" label="矩形" onAction="InsertShape:Rect"/>
             <button id="ShapeRoundRect" label="圆角矩形" onAction="InsertShape:RoundedRect"/>
             <button id="ShapeRightArrow" label="右箭头" onAction="InsertShape:RightArrow"/>
@@ -554,8 +554,8 @@
             <button id="ShapeCallout" label="标注框" onAction="InsertShape:Callout"/>
           </menu>
           <box boxStyle="vertical">
-            <button id="DrawTextBox" label="绘制横排文本框" imageMso="TextBoxDraw" screentip="在表格上拖出一个横排文本框" onAction="DrawTextBox" sizeString="124"/>
-            <button id="EditTextBox" label="编辑文本框" imageMso="FontColor" screentip="改文字/字号/颜色/填充" onAction="EditTextBox" sizeString="124"/>
+            <button id="DrawTextBox" label="绘制横排文本框" imageMso="TextBoxDraw" screentip="在工作表上绘制横排文本框" onAction="DrawTextBox" sizeString="124"/>
+            <button id="EditTextBox" label="编辑文本框" imageMso="FontColor" screentip="设置所选对象的文字与填充样式" onAction="EditTextBox" sizeString="124"/>
             <button id="DeleteTextBox" label="删除文本框" imageMso="Close" onAction="DeleteTextBox" sizeString="124"/>
           </box>
           <button id="HeaderFooter" label="页眉和页脚" size="large" imageMso="HeaderFooter" onAction="HeaderFooter"/>
@@ -565,7 +565,7 @@
         </group>
         <group id="GroupCharts" label="图表">
           <splitButton id="ChartSplit" size="large" sizeString="48" imageMso="Chart" label="图表">
-            <button id="ColumnChart" label="智能图表" imageMso="Chart" screentip="打开智能图表向导：自动分析数据画像并推荐最佳图型，支持 22 种专业图表与实时预览" onAction="ColumnChart"/>
+            <button id="ColumnChart" label="智能图表" imageMso="Chart" screentip="根据所选数据推荐并创建图表，支持实时预览" onAction="ColumnChart"/>
             <menu id="ChartMenu">
               <button id="ChartWizardItem" label="★ 智能推荐图表向导…" imageMso="Chart" onAction="ChartWizard"/>
               <menuSeparator id="ChartSep0"/>
@@ -647,12 +647,12 @@
           <button id="InsertWorkbookLinks" label="外部链接" size="large" imageMso="WorkbookLinks" screentip="跨工作簿引用：查看、更新缓存" onAction="WorkbookLinks" keytip="ZL"/>
         </group>
         <group id="GroupFilters" label="筛选器">
-          <button id="InsertSlicer" label="切片器" size="large" imageMso="Filter" screentip="给当前透视表加一个可勾选的切片器" onAction="InsertSlicer"/>
+          <button id="InsertSlicer" label="切片器" size="large" imageMso="Filter" screentip="插入切片器以筛选数据透视表" onAction="InsertSlicer"/>
         </group>
         <group id="GroupSparklines" label="迷你图">
-          <button id="SparkLine" label="折线" size="large" imageMso="SparkLine" screentip="在单元格里放一张一排数据的折线（迷你图）" onAction="SparkLine" keytip="SL"/>
-          <button id="SparkColumn" label="柱形" size="large" imageMso="SparkColumn" screentip="在单元格里放一张一排数据的柱形（迷你图）" onAction="SparkColumn" keytip="SO"/>
-          <button id="SparkWinLoss" label="盈亏" size="large" imageMso="SparkLoss" screentip="在单元格里放盈亏迷你图：正负一目了然" onAction="SparkWinLoss" keytip="SW"/>
+          <button id="SparkLine" label="折线" size="large" imageMso="SparkLine" screentip="在单元格内插入折线迷你图" onAction="SparkLine" keytip="SL"/>
+          <button id="SparkColumn" label="柱形" size="large" imageMso="SparkColumn" screentip="在单元格内插入柱形迷你图" onAction="SparkColumn" keytip="SO"/>
+          <button id="SparkWinLoss" label="盈亏" size="large" imageMso="SparkLoss" screentip="在单元格内插入盈亏迷你图" onAction="SparkWinLoss" keytip="SW"/>
         </group>
       </tab>
 
@@ -819,7 +819,7 @@
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <toggleButton id="ShowFormulas" label="显示公式" imageMso="FormulaView" screentip="Ctrl+` 切换公式/结果" onAction="ShowFormulas" sizeString="96" keytip="H"/>
-            <button id="ErrorChecking" label="错误检查" imageMso="ErrorCheck" screentip="扫 #DIV/0! 之类的错误" onAction="ErrorChecking" sizeString="96"/>
+            <button id="ErrorChecking" label="错误检查" imageMso="ErrorCheck" screentip="检查工作表中的常见公式与格式错误" onAction="ErrorChecking" sizeString="96"/>
           </box>
           <box boxStyle="vertical">
             <button id="EvaluateFormula" label="公式求值" imageMso="Calc" screentip="逐步查看公式计算过程" onAction="EvaluateFormula" sizeString="96"/>
@@ -853,7 +853,7 @@
         <group id="GroupGetData" label="获取数据">
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <button id="ImportCsv" label="导入 CSV/TSV" imageMso="ImportCsv" onAction="ImportCsv" sizeString="108"/>
-            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="把另一个 xlsx 的表复制进来" onAction="ImportWorkbook" sizeString="108"/>
+            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="从其他工作簿导入工作表" onAction="ImportWorkbook" sizeString="108"/>
             <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
@@ -1178,9 +1178,9 @@
       <tabSet idMso="TabSetChartTools" label="图表工具">
         <tab id="TabChartTools" label="图表工具">
           <group id="GroupChartStudio" label="设计器">
-            <toggleButton id="ChartStudioToggle" label="设计器面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧 Chart Studio 实时设计器（22 图型/主题/坐标轴/回归趋势/参考线）" onAction="ChartStudioToggle"/>
+            <toggleButton id="ChartStudioToggle" label="设计器面板" size="large" imageMso="ChartEdit" screentip="打开或关闭右侧图表格式面板" onAction="ChartStudioToggle"/>
             <box boxStyle="vertical">
-              <button id="ChartCycleTheme" label="切换配色主题" imageMso="Chart" screentip="轮换 8 套出版级配色主题" onAction="ChartCycleTheme" sizeString="108"/>
+              <button id="ChartCycleTheme" label="切换配色主题" imageMso="Chart" screentip="切换图表配色主题" onAction="ChartCycleTheme" sizeString="108"/>
               <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="108"/>
             </box>
           </group>
@@ -1191,7 +1191,7 @@
             </box>
           </group>
           <group id="GroupChartTools" label="导出与管理">
-            <button id="ChartExportSvg" label="导出 SVG" size="large" imageMso="Image" screentip="导出无损出版级矢量图 SVG 文件" onAction="ChartExportSvg"/>
+            <button id="ChartExportSvg" label="导出 SVG" size="large" imageMso="Image" screentip="将当前图表导出为 SVG 矢量图" onAction="ChartExportSvg"/>
             <box boxStyle="vertical">
               <button id="ChartDuplicate" label="复制图表" imageMso="Chart" screentip="克隆当前图表及全部样式分析配置" onAction="ChartDuplicate" sizeString="92"/>
               <button id="ChartToolsManager" label="图表管理" imageMso="ChartList" screentip="管理本表所有图表" onAction="ChartManager" sizeString="92"/>
@@ -1340,11 +1340,11 @@
       <tabSet idMso="TabSetDrawingTools" label="绘图工具">
         <tab id="TabDrawingTools" label="绘图工具">
           <group id="GroupDrawInsert" label="插入形状">
-            <menu id="DrawInsertShapesMenu" label="插入形状" size="large" imageMso="TextBox" screentip="打开 52 种 WPS 形状图库，拖拽绘制新形状">
+            <menu id="DrawInsertShapesMenu" label="插入形状" size="large" imageMso="TextBox" screentip="打开形状库并在工作表中绘制新形状">
               <button id="DrawQuickRect" label="矩形" onAction="DrawShape:Rect"/>
             </menu>
             <box boxStyle="vertical">
-              <menu id="DrawChangeShapeMenu" label="更改形状" imageMso="TextBoxDraw" screentip="将当前选中形状原地切换为其他 52 种几何图形（保留文字与配色）" sizeString="104">
+              <menu id="DrawChangeShapeMenu" label="更改形状" imageMso="TextBoxDraw" screentip="更改所选形状的几何图形（保留文字与样式）" sizeString="104">
                 <button id="DrawChgRect" label="矩形" onAction="ChangeShape:Rect"/>
               </menu>
               <button id="DrawEditText" label="编辑文字" imageMso="FontColor" screentip="直接在画布形状内原地输入和编辑文字（F2 / 双击）" onAction="DrawEditText" sizeString="104"/>
@@ -1352,7 +1352,7 @@
             </box>
           </group>
           <group id="GroupDrawStyles" label="形状样式">
-            <menu id="DrawShapeStylesMenu" label="快捷样式" size="large" imageMso="Fill" screentip="一键套用 8 套 WPS 商务形状主题样式">
+            <menu id="DrawShapeStylesMenu" label="快捷样式" size="large" imageMso="Fill" screentip="套用预设形状主题样式">
               <button id="DrawPreset0" label="商务蓝" onAction="ShapePreset:0"/>
             </menu>
             <box boxStyle="vertical">

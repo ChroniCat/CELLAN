@@ -295,7 +295,7 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                 )
             } else {
                 format!(
-                    "{} {} 个单元格会被改动（只列有差异的）",
+                    "{}共 {} 个可转换单元格",
                     if ctx.review.zh_preview_all_sheets {
                         "整簿内"
                     } else {
@@ -422,7 +422,7 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
     let (r1, c1, r2, c2) = host.sel_rect();
     if (r2 - r1) as u64 * (c2 - c1) as u64 > 200_000 {
         *host.ctx_mut().status = tr(
-            "选区太大，先选一块再转换",
+            "所选区域过大，请缩小选区范围后再试",
             "Selection is too large; please select a smaller range",
         )
         .into();
@@ -780,7 +780,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     )
                 } else {
                     format!(
-                        "当前表共 {} 处（点一行跳到那个单元格）",
+                        "当前工作表共 {} 处问题（单击定位，双击修正）",
                         ctx.review.proof_list.len()
                     )
                 })
@@ -884,7 +884,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                                 .frame(false),
                                             )
                                             .on_hover_text(tr(
-                                                "双击就地修好这一格",
+                                                "双击定位并修正此单元格",
                                                 "Double-click to fix this cell in place",
                                             ))
                                             .clicked()
@@ -918,7 +918,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                         .response
                                         .interact(egui::Sense::click())
                                         .on_hover_text(tr(
-                                            "双击：跳过去并修好这一格",
+                                            "双击定位并修正此单元格",
                                             "Double-click: jump to and fix this cell",
                                         ));
                                     if sc_proof_rect {
@@ -968,7 +968,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     };
                     if act_btn(ui, tr("修正全部", "Fix All"), has_issues)
                         .on_hover_text(tr(
-                            "按当前规则修掉列表里的所有问题（可撤销）",
+                            "按当前规则修正全部问题（可撤销）",
                             "Fix all listed issues using active rules (undoable)",
                         ))
                         .clicked()
@@ -1082,7 +1082,7 @@ pub(crate) fn open_error_check<H: ReviewSecurityHost>(host: &mut H) {
     ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
     ctx.formula_dlg.error_dlg = true;
     *ctx.status = if ctx.formula_dlg.error_list.is_empty() {
-        tr("这张表没发现错误", "No errors found on this sheet").into()
+        tr("当前工作表未发现错误", "No errors found on this sheet").into()
     } else if en {
         format!("Found {} issue(s)", ctx.formula_dlg.error_list.len())
     } else {
@@ -1258,7 +1258,7 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     )
                 } else {
                     format!(
-                        "当前表共 {} 处（点一行跳到那个单元格）",
+                        "当前工作表共 {} 处问题（单击定位单元格）",
                         ctx.formula_dlg.error_list.len()
                     )
                 })
@@ -1728,7 +1728,7 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
             .checkbox(
                 &mut ctx.ec.background,
                 tr(
-                    "启用背景错误检查（在单元格左上角标出来）",
+                    "启用后台错误检查（在单元格左上角显示标记）",
                     "Enable background error checking (mark top-left corner of cell)",
                 ),
             )
@@ -1891,7 +1891,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             ui.label(
                 egui::RichText::new(if d.unprotect {
                     tr(
-                        "输入保护密码（没有密码直接确定）",
+                        "输入保护密码（未设密码可直接确定）",
                         "Enter password to unprotect sheet (leave blank if none)",
                     )
                 } else {
@@ -2532,19 +2532,19 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
         let ctx = host.ctx_mut();
         let Some(e) = ctx.rev.get(idx).cloned() else {
             ctx.review.rev_msg = tr(
-                "这条记录已经不在列表里了，点「重新读取」再看",
+                "该记录已变更，请点击「重新读取」刷新列表",
                 "This entry is no longer in the list. Click Reload to refresh.",
             )
             .into();
             return;
         };
         let Some(si) = ctx.wb.sheets.iter().position(|s| s.name == e.sheet) else {
-            *ctx.status = tr("那张工作表已经不在了", "That worksheet no longer exists").into();
+            *ctx.status = tr("目标工作表已不存在", "That worksheet no longer exists").into();
             ctx.review.rev_msg = ctx.status.clone();
             return;
         };
         if e.cells.is_empty() {
-            *ctx.status = tr("这条没有可撤回的格子", "This entry has no cells to revert").into();
+            *ctx.status = tr("该记录没有可撤回的单元格", "This entry has no cells to revert").into();
             ctx.review.rev_msg = ctx.status.clone();
             return;
         }
@@ -2578,7 +2578,7 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
             *ctx.status = if en {
                 format!("{conflict} cell(s) have been modified since; cannot revert this entry")
             } else {
-                format!("有 {conflict} 格之后又被改过，不能整条撤回")
+                format!("其中 {conflict} 个单元格已有后续修改，无法整条撤回")
             };
             ctx.review.rev_msg = if en {
                 format!(
@@ -2586,7 +2586,7 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
                 )
             } else {
                 format!(
-                    "这条不能撤回：有 {conflict} 格在它之后又被改过。先撤回更新的记录，或手动改回。"
+                    "无法撤回：其中 {conflict} 个单元格在此之后已被修改，请先撤回较新的记录或手动修改。"
                 )
             };
             return;

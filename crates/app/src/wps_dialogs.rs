@@ -262,7 +262,7 @@ fn special_format_list(
             ui.spacing_mut().item_spacing.y = 1.0;
             egui::ScrollArea::vertical()
                 .id_salt(id)
-                .max_height(206.0)
+                .max_height(248.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     rows(ui);
@@ -515,16 +515,31 @@ mod checkbox_tests {
             out
         };
 
-        // 1. 常规 / 文本页不再堆叠重复的底部说明盒。
-        for cat in [0u8, 9u8] {
+        // 1. 全量数字格式分类（含全部特殊分组）不再渲染底部说明框或宣传文案。
+        let contains_text = |out: &egui::FullOutput, needle: &str| -> bool {
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                _ => false,
+            })
+        };
+        for cat in 0..=11u8 {
             app.dialogs.format.fmt_tab = 0;
             app.dialogs.format.fmt_num_cat = cat;
-            let out = settle(&mut app);
-            let dup = format_category_desc(cat, 0);
-            assert!(
-                dialog_text(&out, dup).is_none(),
-                "分类 {cat} 不应重复渲染底部说明条: {dup}"
-            );
+            let groups = if cat == 10 {
+                sheetcore::number_format_catalog::SPECIAL_GROUPS.len()
+            } else {
+                1
+            };
+            for gi in 0..groups {
+                app.dialogs.format.fmt_num_special_group = gi;
+                let out = settle(&mut app);
+                for forbidden in ["只缩放显示单位", "完全兼容", "160+"] {
+                    assert!(
+                        !contains_text(&out, forbidden),
+                        "分类 {cat} (group={gi}) 不应渲染底部说明框或宣传文案: {forbidden}"
+                    );
+                }
+            }
         }
 
         // 2. 6 个页签在常规桌面视口下保持一致的稳定窗口高度（无上下跳动）。
@@ -841,66 +856,6 @@ fn fmt_checked_pill(ui: &mut egui::Ui, checked: bool, label: &str, tip: &str) ->
     resp.on_hover_text(tip)
 }
 
-fn format_category_desc(cat: u8, special_group: usize) -> &'static str {
-    let tr = crate::i18n::pick;
-    match cat {
-        0 => tr(
-            "常规单元格格式不包含任何特定的数字格式，按输入内容原样显示。",
-            "General format cells have no specific number format and display values as entered.",
-        ),
-        1 => tr(
-            "用于一般数字显示，支持 0–15 位小数、千分位、5 种负数样式及零值显示控制。",
-            "General numbers with 0–15 decimals, thousands separator, 5 negative styles, and zero display.",
-        ),
-        2 => tr(
-            "用于表示一般货币数值，支持 160+ 种全球 ISO 4217 币种、ISO 代码与 5 种负数格式。",
-            "Monetary values supporting 160+ ISO 4217 currencies, ISO codes, and 5 negative formats.",
-        ),
-        3 => tr(
-            "对一列数值的货币符号和小数点自动垂直对齐，适合金额明细与财务报表。",
-            "Lines up currency symbols and decimal points in a column for financial statements.",
-        ),
-        4 => tr(
-            "将日期序列值显示为中文、国际或带星期/时间的日期文本。",
-            "Displays date serial numbers as localized, international, or date-time text.",
-        ),
-        5 => tr(
-            "将小数时间序列值显示为 24 小时制、12 小时制或超 24 小时累计时长文本。",
-            "Displays time serials as 24-hour, 12-hour AM/PM, or cumulative elapsed durations.",
-        ),
-        6 => tr(
-            "将数值乘以 100 并附加百分号 (%)，可选正负号与红涨绿跌着色。",
-            "Multiplies values by 100 with '%', with optional explicit sign and gain/loss colors.",
-        ),
-        7 => tr(
-            "将小数按指定分母位数或固定分母（2/4/8/16/10/100）近似显示为分数。",
-            "Displays decimals as fractions with variable digits or fixed denominators (2–100).",
-        ),
-        8 => tr(
-            "以标准科学记数或工程计数法（指数为 3 的倍数）显示极大或极小数值。",
-            "Displays very large or small numbers in scientific or engineering notation.",
-        ),
-        9 => tr(
-            "在文本单元格格式中，数字也将严格作为纯文本原样保存与显示（@）。",
-            "Text format cells treat even numbers strictly as text, displayed as entered (@).",
-        ),
-        10 => {
-            if let Some(grp) = sheetcore::number_format_catalog::SPECIAL_GROUPS.get(special_group) {
-                tr(grp.desc_zh, grp.desc_en)
-            } else {
-                tr(
-                    "内置邮政编码、中文大小写、人民币大写、万元/亿元缩放、正负号与号码分段等特殊格式。",
-                    "Built-in special formats for postal codes, Chinese numerals, unit scaling, and masks.",
-                )
-            }
-        }
-        _ => tr(
-            "按自定义格式代码（正数;负数;零值;文本）自由定制显示效果，可点选下方模板或令牌快速组合。",
-            "Customize positive;negative;zero;text display using templates or quick token chips.",
-        ),
-    }
-}
-
 /// 可搜索的全球币种下拉选择器（`Ctrl+1` 设置单元格格式与透视表数值格式共用）。
 ///
 /// 顶部固定「无」与常用金融/外贸币种，下方完整列出 ISO 4217 全球现行币种（160+ 种），
@@ -1043,20 +998,15 @@ pub(crate) fn draw_currency_picker(
                         });
 
                         let hits = sheetcore::currency::search_indices(search);
-                        let total_iso = sheetcore::currency::CURRENCIES.len().saturating_sub(1);
-                        let sub_hint = if search.trim().is_empty() {
-                            if en {
-                                format!("{total_iso} world currencies (ISO 4217) · symbols & codes")
+                        if !search.trim().is_empty() {
+                            let sub_hint = if en {
+                                format!("{} match(es)", hits.len())
                             } else {
-                                format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
-                            }
-                        } else if en {
-                            format!("{} match(es)", hits.len())
-                        } else {
-                            format!("匹配 {} 项", hits.len())
-                        };
-                        ui.label(egui::RichText::new(sub_hint).size(ui_kit::T_SMALL).color(pal.text_weak));
-                        ui.separator();
+                                format!("匹配 {} 项", hits.len())
+                            };
+                            ui.label(egui::RichText::new(sub_hint).size(ui_kit::T_SMALL).color(pal.text_weak));
+                            ui.separator();
+                        }
 
                         let row_w = (inner_w - 10.0).max(160.0);
                         let mut draw_row = |ui: &mut egui::Ui, idx: usize| -> bool {
@@ -1900,7 +1850,7 @@ impl SheetApp {
                                                         false,
                                                         22.0,
                                                         tr(
-                                                            "带着当前格式代码跳转到「自定义」精细修改",
+                                                            "跳转到「自定义」编辑格式代码",
                                                             "Jump to Custom with this format code",
                                                         ),
                                                     )
@@ -1969,13 +1919,13 @@ impl SheetApp {
                                                 ui.add_space(4.0);
                                                 let lead = if is_text {
                                                     tr(
-                                                        "数字与长编码均按纯文本原样存储与显示（格式代码 @），不参与数值进位截断。",
-                                                        "Numbers and long IDs are stored and displayed literally as text (@) without numeric rounding.",
+                                                        "将数字与长编码作为纯文本存储和显示。",
+                                                        "Stores and displays numbers and long codes as plain text.",
                                                     )
                                                 } else {
                                                     tr(
-                                                        "常规单元格不包含特定数字格式，按输入内容自动识别并原样显示。",
-                                                        "General cells have no specific number format and display values as entered.",
+                                                        "不包含特定数字格式，按输入内容自动显示。",
+                                                        "Displays values as entered without a specific number format.",
                                                     )
                                                 };
                                                 ui.label(
@@ -2308,7 +2258,7 @@ impl SheetApp {
                                             ui_kit::style_list_scrollbar(ui);
                                             egui::ScrollArea::vertical()
                                                 .id_salt("fmt_date_presets_scroll")
-                                                .max_height(166.0)
+                                                .max_height(210.0)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 1.5;
@@ -2359,7 +2309,7 @@ impl SheetApp {
                                             ui_kit::style_list_scrollbar(ui);
                                             egui::ScrollArea::vertical()
                                                 .id_salt("fmt_time_presets_scroll")
-                                                .max_height(194.0)
+                                                .max_height(238.0)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 1.5;
@@ -2405,7 +2355,7 @@ impl SheetApp {
                                             ui_kit::style_list_scrollbar(ui);
                                             egui::ScrollArea::vertical()
                                                 .id_salt("fmt_fraction_presets_scroll")
-                                                .max_height(194.0)
+                                                .max_height(238.0)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 1.5;
@@ -2617,7 +2567,7 @@ impl SheetApp {
                                             ui_kit::style_list_scrollbar(ui);
                                             egui::ScrollArea::vertical()
                                                 .id_salt("fmt_custom_templates_scroll")
-                                                .max_height(98.0)
+                                                .max_height(140.0)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 1.5;
@@ -2666,24 +2616,6 @@ impl SheetApp {
                                         &self.dialogs.format.fmt_state.format,
                                     );
                                     self.dialogs.format.fmt_touched.format = true;
-                                }
-                                if !matches!(self.dialogs.format.fmt_num_cat, 0 | 9) {
-                                    egui::Frame::NONE
-                                        .fill(pal.surface_subtle())
-                                        .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                        .corner_radius(6.0)
-                                        .inner_margin(egui::Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.label(
-                                                egui::RichText::new(format_category_desc(
-                                                    self.dialogs.format.fmt_num_cat,
-                                                    self.dialogs.format.fmt_num_special_group,
-                                                ))
-                                                .size(ui_kit::T_SMALL)
-                                                .color(pal.text_weak),
-                                            );
-                                        });
                                 }
                             });
                         });
@@ -2789,7 +2721,7 @@ impl SheetApp {
                                                     } else {
                                                         tr("合并单元格", "Merge Cells")
                                                     },
-                                                    tr("点确定后合并所选区域", "Merge selected cells on OK"),
+                                                    tr("确定后合并所选区域", "Merge selected cells on OK"),
                                                 )
                                                 .clicked()
                                                 {
@@ -2805,7 +2737,7 @@ impl SheetApp {
                                                     } else {
                                                         tr("取消合并", "Unmerge")
                                                     },
-                                                    tr("点确定后拆分合并区域", "Unmerge selected cells on OK"),
+                                                    tr("确定后取消合并单元格", "Unmerge selected cells on OK"),
                                                 )
                                                 .clicked()
                                                 {
@@ -3700,8 +3632,8 @@ impl SheetApp {
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(tr(
-                                    "提示：Excel / CELLAN 默认勾选全部单元格的「锁定」状态。若需开放部分填报区给同事输入，请先选中可填写区域取消勾选「锁定」，再前往「审阅 → 保护工作表」开启保护。",
-                                    "Tip: All cells are Locked by default. To keep specific input ranges editable, clear Locked on those ranges first, then enable Review → Protect Sheet.",
+                                    "单元格默认处于锁定状态。如需开放部分区域供编辑，请先取消该区域的「锁定」，再通过「审阅 → 保护工作表」启用保护。",
+                                    "Cells are locked by default. To keep specific ranges editable, clear Locked on those ranges first, then enable Review → Protect Sheet.",
                                 ))
                                 .size(ui_kit::T_SMALL)
                                 .color(pal.text_weak),

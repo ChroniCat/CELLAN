@@ -1156,13 +1156,13 @@ impl SheetApp {
         let ch = self.wb.sheets.get(self.sheet_idx)?.charts.get(idx)?;
         if ch.is_chartex {
             Some(pick(
-                "该图表为 Excel 2016 扩展图表（cx:*），CELLAN 以只读方式无损保留原 XML，避免保存时丢失；请点击「复制为可编辑图表」后再修改",
-                "This is an Excel 2016 extended chart (cx:*). CELLAN preserves the original XML read-only to prevent data loss; click \"Duplicate as Editable Chart\" to edit.",
+                "该图表为 Excel 2016 扩展图表（cx:*），当前以只读方式保留原始图表数据，避免保存时丢失；请点击「复制为可编辑图表」后再修改",
+                "This is an Excel 2016 extended chart (cx:*), preserved read-only to prevent data loss; click \"Duplicate as Editable Chart\" to edit.",
             ))
         } else if matches!(ch.kind, ChartKind::Unknown) {
             Some(pick(
-                "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此修改内容",
-                "This is an external advanced/3D chart part. CELLAN preserves the original XML and styling read-only.",
+                "该图表为外部高级/3D 部件，已按只读方式保留原图表样式，不可在此修改内容",
+                "This is an external advanced/3D chart part, preserved read-only.",
             ))
         } else {
             None
@@ -1929,7 +1929,7 @@ impl SheetApp {
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.add_space(6.0);
-                                ui.label(egui::RichText::new(pick("全部 22 种专业图型", "All 22 Chart Types")).strong().size(14.0));
+                                ui.label(egui::RichText::new(pick("全部图表类型", "All Chart Types")).strong().size(14.0));
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for (ci, (cat_name, _)) in CHART_CATEGORIES.iter().enumerate() {
@@ -2122,7 +2122,7 @@ impl SheetApp {
                 needs_rebuild = true;
             } else {
                 self.status = pick(
-                    "数据区域格式不对，请输入例如 A1:D12",
+                    "数据区域格式无效（示例：A1:D12）",
                     "Invalid range format. Enter a range such as A1:D12.",
                 )
                 .into();
@@ -2271,13 +2271,13 @@ impl SheetApp {
                                     ui.spacing_mut().item_spacing.y = 8.0;
                                     let msg = if chart_snapshot.is_chartex {
                                         pick(
-                                            "该图表为 Excel 2016 扩展图表（瀑布/漏斗/树状/箱线/直方图等），CELLAN 以只读方式无损保留原始 XML 以防止保存时丢失内容。如需编辑，请先复制为可编辑副本。",
-                                            "This is an Excel 2016 extended chart (Waterfall, Funnel, Treemap, Box & Whisker, Histogram, etc.). CELLAN preserves the original XML read-only to prevent data loss. Duplicate it to create an editable copy.",
+                                            "该图表为 Excel 2016 扩展图表（瀑布/漏斗/树状/箱线/直方图等），当前以只读方式保留原始图表数据，避免保存时丢失。如需编辑，请先复制为可编辑副本。",
+                                            "This is an Excel 2016 extended chart (Waterfall, Funnel, Treemap, Box & Whisker, Histogram, etc.), preserved read-only to prevent data loss. Duplicate it to create an editable copy.",
                                         )
                                     } else {
                                         pick(
-                                            "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。",
-                                            "This is an external advanced/3D chart part. CELLAN preserves the original XML and styling read-only.",
+                                            "该图表为外部高级/3D 部件，已按只读方式保留原图表样式，不可在此覆盖结构。",
+                                            "This is an external advanced/3D chart part, preserved read-only.",
                                         )
                                     };
                                     ui.add(
@@ -2610,7 +2610,7 @@ impl SheetApp {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(pick("图型切换（22 种）", "Chart Type (22)")).strong().size(12.0));
+            ui.label(egui::RichText::new(pick("图表类型", "Chart Type")).strong().size(12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if swap_row_col_button(ui, true).clicked() {
                     *trigger_switch_rc = true;
@@ -4428,7 +4428,7 @@ impl SheetApp {
                 if charts.is_empty() {
                     ui.add_space(8.0);
                     ui.label(pick(
-                        "这张表还没有图表，点击右上角「+ 新建智能图表」即可基于当前选区快速生成。",
+                        "当前工作表暂无图表，可点击右上角「+ 新建智能图表」创建。",
                         "No charts on this worksheet yet. Click \"+ Smart Chart\" above to create one from your selection.",
                     ));
                 }

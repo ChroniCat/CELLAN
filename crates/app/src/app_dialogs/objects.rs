@@ -412,7 +412,7 @@ impl SheetApp {
                 };
             } else {
                 self.status = pick(
-                    "数据区域格式不对，写 A1:C10 这样",
+                    "数据区域格式无效（示例：A1:C10）",
                     "Invalid range format. Use a format like A1:C10.",
                 )
                 .into();
@@ -456,7 +456,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 if charts.is_empty() {
                     ui.label(
-                        egui::RichText::new(pick("这张表还没有图表", "No charts on this worksheet"))
+                        egui::RichText::new(pick("当前工作表暂无图表", "No charts on this worksheet"))
                             .size(12.0)
                             .color(pal.text_weak),
                     );

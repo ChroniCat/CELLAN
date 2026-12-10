@@ -1252,7 +1252,7 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     .open(&mut open)
     .show(egui_ctx, |ui| {
         ui.label(tr(
-            "先选中文字，再点下面的按钮；不选表示整格",
+            "选中部分文字可设置局部格式，未选中时应用到整个单元格",
             "Select text first, then click a formatting button (no selection applies to the entire cell)",
         ));
         let text = sheetcore::richtext::runs_text(&d.runs);
@@ -1990,15 +1990,6 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
     ui_kit::window(egui_ctx, tr("符号", "Symbol"), 430.0)
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            ui.label(
-                egui::RichText::new(tr(
-                    "点一个符号就插到当前单元格",
-                    "Click a symbol to insert it into the active cell",
-                ))
-                .size(11.0)
-                .color(theme::palette().text_weak),
-            );
-            ui.add_space(4.0);
             let cats: [(&str, &str, &[(&str, &str, &str)]); 7] = [
                 (
                     "常用",
@@ -2241,15 +2232,15 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
                 let mut r = ui.add(
                     egui::TextEdit::singleline(&mut name)
                         .desired_width(ui.available_width())
-                        .hint_text(tr("例如：看一季度", "e.g. Q1 Review")),
+                        .hint_text(tr("例如：一季度视图", "e.g. Q1 Review")),
                 );
                 ui_kit::text_edit_context_menu(ui, &mut r, &mut name, false, false);
                 ui_kit::autofocus(ui, &r);
             });
             ui.label(
                 egui::RichText::new(tr(
-                    "保存当前缩放、冻结窗格和选区；视图存在本机（不进 xlsx）",
-                    "Saves current zoom, frozen panes, and selection locally (not stored in .xlsx)",
+                    "在本机保存当前缩放比例、冻结窗格与选区位置",
+                    "Saves current zoom, frozen panes, and selection locally",
                 ))
                 .size(11.0)
                 .weak(),
@@ -2313,7 +2304,7 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
         .show(egui_ctx, |ui| {
             if views.is_empty() {
                 ui.label(tr(
-                    "还没有保存的视图：用「视图 → 新建」把当前缩放/冻结/选区存下来。",
+                    "暂无已保存的工作表视图，可通过「视图 → 新建」创建。",
                     "No saved views yet. Use View → New to save the current zoom, freeze panes, and selection.",
                 ));
             } else {

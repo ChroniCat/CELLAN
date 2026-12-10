@@ -56,8 +56,8 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     ui,
                     ui_kit::StateKind::Info,
                     tr(
-                        "原文件已保留（纯 Rust 增量原位保存）",
-                        "Original .xls preserved (pure-Rust incremental save)",
+                        "原文件已保留（支持直接保存）",
+                        "Original .xls preserved (direct save supported)",
                     ),
                     tr(
                         "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。普通工作表的数值、文本、公式、样式、行列布局、合并单元格、批注及未保护表整行增删均可直接原位保存；仅在添加旧版 .xls 不支持的现代特性或特殊结构变更时需另存为 .xlsx 副本。",
@@ -80,12 +80,12 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             } else if seamless_biff8 {
                 let msg = if en {
                     format!(
-                        "{} format compatibility note(s); original .xls preserved with pure-Rust incremental in-place save (values, text, formulas, styles, row/column layout, merges, notes, and unlocked whole-row insert/delete). Use Save As .xlsx only for unsupported modern features or structural changes.",
+                        "{} format compatibility note(s); original .xls preserved with direct in-place save (values, text, formulas, styles, row/column layout, merges, notes, and unlocked whole-row insert/delete). Use Save As .xlsx only for unsupported modern features or structural changes.",
                         diag.problems.len()
                     )
                 } else {
                     format!(
-                        "{} 处格式兼容说明；已保留原 .xls 文件并支持纯 Rust 增量原位保存（涵盖数值、文本、公式、样式、行列布局、合并单元格、批注及未保护表整行增删）。仅在需要旧版 .xls 不支持的现代特性或特殊结构变更时，请使用「另存为」导出 .xlsx 副本。",
+                        "{} 处格式兼容说明；已保留原 .xls 文件并支持直接原位保存（涵盖数值、文本、公式、样式、行列布局、合并单元格、批注及未保护表整行增删）。仅在需要旧版 .xls 不支持的现代特性或特殊结构变更时，请使用「另存为」导出 .xlsx 副本。",
                         diag.problems.len()
                     )
                 };
@@ -93,8 +93,8 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     ui,
                     ui_kit::StateKind::Info,
                     tr(
-                        "原文件已保留（纯 Rust 增量原位保存）",
-                        "Original .xls preserved (pure-Rust incremental save)",
+                        "原文件已保留（支持直接保存）",
+                        "Original .xls preserved (direct save supported)",
                     ),
                     &msg,
                 );
@@ -134,7 +134,7 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Error,
-                    tr("这个工作簿没有完整读入", "This workbook was not loaded completely"),
+                    tr("工作簿未能完整读取", "This workbook was not loaded completely"),
                     &msg,
                 );
             } else {
