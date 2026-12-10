@@ -207,20 +207,33 @@ pub(super) fn candidate_previews(
             .iter()
             .map(|(col, rule)| rule.apply_ctx(&ctx.text(r, *col), ctx, r))
             .collect();
-        let mut financial = false;
+        let mut ambiguous = false;
         for (i, value) in outputs.iter().enumerate() {
-            let Some(n) = amount(value) else { continue };
+            if value.is_empty() {
+                continue;
+            }
+            let n = amount(value);
             for k in 0..i {
-                if competing_amounts(&ranked[i], &ranked[k])
-                    && amount(&outputs[k]).is_some_and(|m| m != n)
+                if outputs[k].is_empty() || outputs[k] == *value {
+                    continue;
+                }
+                // Names can also be ambiguous, e.g. applicant and payee were
+                // identical in the example but differ in a later row.
+                let different_labels = matches!((&ranked[i].1, &ranked[k].1),
+                    (Rule::Context(a), Rule::Context(b))
+                    if a.key().is_some() && b.key().is_some()
+                        && (a.key() != b.key() || ranked[i].0 != ranked[k].0));
+                if different_labels
+                    || (competing_amounts(&ranked[i], &ranked[k])
+                        && n.zip(amount(&outputs[k])).is_some_and(|(n, m)| n != m))
                 {
-                    financial = true;
+                    ambiguous = true;
                 }
             }
         }
-        confirm |= financial;
+        confirm |= ambiguous;
         let differs = outputs.iter().skip(1).any(|other| other != &outputs[0]);
-        samples.push((!financial, !differs, r, outputs));
+        samples.push((!ambiguous, !differs, r, outputs));
     }
     samples.sort_by_key(|(ordinary, same, r, _)| (*ordinary, *same, *r));
     let mut previews = vec![Vec::new(); ranked.len()];

@@ -178,6 +178,9 @@ impl Request {
             return self.plan(wb, si, progress).map(|p| vec![p]);
         }
         let mut out = Vec::with_capacity(self.parts.len());
+        for part in &mut self.parts {
+            part.include_source_totals = self.include_source_totals;
+        }
         for (i, part) in self.parts.iter().enumerate() {
             let report = |done: u32, total: u32| {
                 let unit = 100_000u64;

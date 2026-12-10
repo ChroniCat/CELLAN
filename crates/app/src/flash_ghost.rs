@@ -50,6 +50,7 @@ impl Ghost {
         row: u32,
         col: u32,
     ) -> Option<Self> {
+        let include_source_totals = stamp.include_source_totals;
         let sh = wb.sheets.get(target.sheet)?;
         let (next, selected_col) = target.at;
         if selected_col != col
@@ -143,6 +144,7 @@ impl Ghost {
                     rect: (prev, lo, bottom, hi),
                     anchor: (next, col),
                     examples: Some(vec![prev, row]),
+                    include_source_totals,
                     ..Default::default()
                 };
                 let Ok(plan) = req.plan(&snapshot, 0, Some(&live)) else {
@@ -325,12 +327,15 @@ mod tests {
         let env = TestEnv::new("flash-ghost-enter");
         let path = env.path("settings.ini");
         assert!(!UiPrefs::load_from(&path).flash_fill_preview);
+        assert!(!UiPrefs::load_from(&path).flash_fill_source_totals);
         let prefs = UiPrefs {
             flash_fill_preview: true,
+            flash_fill_source_totals: true,
             ..Default::default()
         };
         prefs.save_to(&path);
         assert!(UiPrefs::load_from(&path).flash_fill_preview);
+        assert!(UiPrefs::load_from(&path).flash_fill_source_totals);
         let ctx = egui::Context::default();
         let mut a = app(&ctx);
         example(&mut a, "研发");
@@ -398,7 +403,7 @@ mod tests {
     fn m6_flash_ghost_escape_ime_edit_and_stale_selection() {
         let _env = TestEnv::new("flash-ghost-cancel");
         for case in [
-            "escape", "ime", "edit", "move", "tab", "stale", "sheet", "disabled",
+            "escape", "ime", "edit", "move", "tab", "stale", "sheet", "disabled", "totals",
         ] {
             let ctx = egui::Context::default();
             let mut a = app(&ctx);
@@ -430,6 +435,7 @@ mod tests {
                     a.switch_sheet_view(1);
                 }
                 "disabled" => a.app.prefs.flash_fill_preview = false,
+                "totals" => a.app.prefs.flash_fill_source_totals = true,
                 _ => unreachable!(),
             }
             let _ = frame(&mut a, &ctx, events);

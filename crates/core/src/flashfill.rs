@@ -19,6 +19,8 @@ use crate::input_parse::parse_cell_input;
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 use crate::style::{format_cell_value_display, is_date_format, StyleTable};
 
+mod contexts;
+pub use contexts::ContextRule;
 mod ranked;
 #[cfg(test)]
 mod ranked_tests;
@@ -96,6 +98,7 @@ pub enum Expr {
 pub enum Rule {
     /// 按输入结构提取字段，遇到缺失或无效字段时跳过该行。
     Field(Field),
+    Context(ContextRule),
     /// 原样
     Whole,
     /// 去首尾空白
@@ -580,6 +583,7 @@ impl Expr {
 impl Rule {
     pub fn label(&self) -> String {
         match self {
+            Rule::Context(rule) => rule.label(),
             Rule::Field(field) => field.label(),
             Rule::Whole => "原样".into(),
             Rule::Trim => "去除首尾空格".into(),
@@ -684,6 +688,7 @@ impl Rule {
 
     fn apply_ctx(&self, src: &str, ctx: &DisplayCtx<'_>, row: u32) -> String {
         match self {
+            Rule::Context(rule) => rule.apply(src, ctx, row).unwrap_or_default(),
             Rule::Field(field) => field.extract(src).unwrap_or_default(),
             Rule::Whole => src.to_string(),
             Rule::Trim => src.trim().to_string(),

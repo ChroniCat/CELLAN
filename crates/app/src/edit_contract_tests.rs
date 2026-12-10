@@ -892,6 +892,43 @@ fn m6_flash_fill_ribbon_shortcut_dialog_protection_history_and_roundtrip() {
 }
 
 #[test]
+fn m6_flash_fill_source_totals_preference_and_target_formulas() {
+    let _env = TestEnv::new("flash-source-totals");
+    for &(name, run) in FLASH_CASES {
+        for include in [false, true] {
+            let mut a = app();
+            seed_flash(&mut a);
+            a.app.prefs.flash_fill_source_totals = include;
+            let sh = a.wb.sheet_mut(0);
+            for (r, n) in [12., 23., 35., 41., 50.].into_iter().enumerate() {
+                sh.set(r as u32, 0, literal(Value::Number(n)));
+            }
+            sh.set(2, 0, Cell {
+                value: Value::Number(35.),
+                formula: Some("=ROUND(SUM(A1:A2),0)".into()),
+            });
+            sh.set(0, 1, literal(Value::Number(12.)));
+            sh.set(3, 1, formula("=40+1"));
+            let protected = sh.get(3, 1).unwrap().formula.clone();
+            run(&mut a);
+            let sh = a.wb.sheet(0);
+            assert_eq!(sh.value(1, 1), Value::Number(23.), "{name}: {}", a.status);
+            assert_eq!(sh.input_state(2, 1).is_empty(), !include, "{name}");
+            if include {
+                assert_eq!(sh.value(2, 1), Value::Number(35.));
+            }
+            assert_eq!(sh.get(3, 1).unwrap().formula, protected);
+            assert_eq!(sh.value(4, 1), Value::Number(50.));
+            assert!(a.apply_undo(false));
+            for r in [1, 2, 4] {
+                assert!(a.wb.sheet(0).input_state(r, 1).is_empty());
+            }
+            assert_eq!(a.wb.sheet(0).get(3, 1).unwrap().formula, protected);
+        }
+    }
+}
+
+#[test]
 fn m6_flash_fill_tcp_lock_commit_undo_redo() {
     let env = TestEnv::new("flash-room");
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});

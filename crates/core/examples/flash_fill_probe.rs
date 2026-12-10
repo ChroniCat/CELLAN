@@ -243,66 +243,128 @@ fn stress(rows: u32, opts: Stress) -> Result<Json> {
     Ok(result)
 }
 
-fn capture(wb: &Workbook, last: u32) -> Json {
+fn capture(wb: &Workbook, last: u32, col: u32) -> Json {
     let sh = wb.sheet(0);
     let mut records = Vec::new();
     for row in 1..=last {
-        let fmt = &wb.styles.get(sh.style_of(row, 1)).format;
-        let (kind, raw) = match sh.value(row, 1) {
+        let fmt = &wb.styles.get(sh.style_of(row, col)).format;
+        let (kind, raw) = match sh.value(row, col) {
             Value::Number(n) => ("number", json!(n)),
             Value::Text(s) => ("text", json!(s.to_string())),
             Value::Empty => ("empty", Json::Null),
             other => ("other", json!(format!("{other:?}"))),
         };
-        records.push(
-            json!({"value":raw,"type":kind,"display":wb.display_cell(0,row,1),
+        let mut record = json!({"value":raw,"type":kind,"display":wb.display_cell(0,row,col),
             "format":if fmt.is_empty() {"General"} else {fmt.as_str()},
-            "formula":sh.input_state(row,1).is_formula(),
-            "hidden":sh.hidden_rows.contains(&row)||sh.hidden_rows_user.contains(&row)}),
-        );
+            "formula":sh.input_state(row,col).is_formula(),
+            "hidden":sh.hidden_rows.contains(&row)||sh.hidden_rows_user.contains(&row)});
+        if let Some(input) = sh.authored_input(row, col)
+            && let Some(formula) = input.formula.as_deref()
+        {
+            record["formula_text"] = json!(formula);
+        }
+        records.push(record);
     }
     json!(records)
 }
 
-fn workbook(input: &Path, output: &Path) -> Result<Json> {
+fn workbook(
+    input: &Path,
+    output: &Path,
+    anchor: Option<&str>,
+    include_source_totals: bool,
+) -> Result<Json> {
     ensure!(!output.exists(), "refusing to replace {}", output.display());
     let mut wb = xlsx::load(input)?;
     let last = wb.sheet(0).used_bounds().context("empty fixture")?.2;
-    let before = capture(&wb, last);
-    let p = plan_auto_flash_fill_in_workbook(&wb, 0, (2, 1, 2, 1), (2, 1), None, None)
-        .map_err(anyhow::Error::msg)?;
+    let row = match anchor {
+        None | Some("B3") => 2,
+        Some("B4") => 3,
+        _ => bail!("only B3 and B4 are supported"),
+    };
+    let before = capture(&wb, last, 1);
+    let source = capture(&wb, last, 0);
+    let rect = (row, 1, row, 1);
+    let plan = if include_source_totals {
+        plan_auto_flash_fill_with_options(
+            &wb,
+            0,
+            rect,
+            (row, 1),
+            None,
+            None,
+            FlashFillOptions {
+                include_source_totals,
+                ..Default::default()
+            },
+        )
+    } else {
+        plan_auto_flash_fill_in_workbook(&wb, 0, rect, (row, 1), None, None)
+    };
+    // The edge suite also records cases where no pattern can be inferred.
+    // Preserve the original command's strict failure on a planning error.
+    if anchor.is_none()
+        && let Err(e) = &plan
+    {
+        bail!("{e}");
+    }
     let mut undo = false;
-    if !p.writes.is_empty() {
-        let mut history = commit(&mut wb, &p, (2, 1), &mut CommitTimes::default())?;
-        let after = capture(&wb, last);
+    if let Ok(p) = &plan
+        && !p.writes.is_empty()
+    {
+        let mut history = commit(&mut wb, p, (row, 1), &mut CommitTimes::default())?;
+        let after = capture(&wb, last, 1);
         replay(&mut wb, &mut history, false)?;
         ensure!(
-            before == capture(&wb, last),
+            before == capture(&wb, last, 1) && source == capture(&wb, last, 0),
             "undo changed values, formats or hidden rows"
         );
         replay(&mut wb, &mut history, true)?;
-        ensure!(after == capture(&wb, last), "redo mismatch");
+        ensure!(after == capture(&wb, last, 1), "redo mismatch");
         undo = true;
     }
-    let after = capture(&wb, last);
+    let after = capture(&wb, last, 1);
+    let source_after = capture(&wb, last, 0);
     xlsx::save_atomic(output, &wb)?;
-    let reopened = capture(&xlsx::load(output)?, last);
-    Ok(
-        json!({"before":before,"after":after,"reopened":reopened,"roundtrip":after==reopened,
-        "undo_redo":undo,"rule":p.rule.label(),"writes":p.writes.len(),"unmatched":p.unmatched,
-        "needs_confirmation":p.needs_confirmation}),
-    )
+    let saved = xlsx::load(output)?;
+    let reopened = capture(&saved, last, 1);
+    let mut report = json!({"before":before,"after":after,"reopened":reopened,"roundtrip":after==reopened,
+        "undo_redo":undo,"changed":after!=before,"source_before":source,"source_after":source_after,
+        "source_reopened":capture(&saved,last,0),"include_source_totals":include_source_totals});
+    match plan {
+        Ok(p) => {
+            report["rule"] = json!(p.rule.label());
+            report["writes"] = json!(p.writes.len());
+            report["unmatched"] = json!(p.unmatched);
+            report["needs_confirmation"] = json!(p.needs_confirmation);
+        }
+        Err(e) => report["command_error"] = json!(e),
+    }
+    Ok(report)
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [mode, n, flags @ ..] if mode == "stress" => stress(n.parse()?, Stress::parse(flags)?)?,
-        [mode, input, output] if mode == "workbook" => {
-            workbook(Path::new(input), Path::new(output))?
+        [mode, input, output, anchor @ ..] if mode == "workbook" && anchor.len() <= 1 => workbook(
+            Path::new(input),
+            Path::new(output),
+            anchor.first().map(String::as_str),
+            false,
+        )?,
+        [mode, input, output, anchor, flag]
+            if mode == "workbook" && flag == "--include-source-totals" =>
+        {
+            workbook(
+                Path::new(input),
+                Path::new(output),
+                Some(anchor.as_str()),
+                true,
+            )?
         }
         _ => bail!(
-            "expected stress ROWS [--single] [--text] [--stages] or workbook INPUT.xlsx OUTPUT.xlsx"
+            "expected stress ROWS [--single] [--text] [--stages] or workbook INPUT.xlsx OUTPUT.xlsx [B3|B4 [--include-source-totals]]"
         ),
     };
     println!("{}", serde_json::to_string(&result)?);

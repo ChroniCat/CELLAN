@@ -5,6 +5,9 @@ use crate::{
     layout::HiddenIndices,
     sync::{MAX_COLS, MAX_ROWS},
 };
+#[path = "summary.rs"]
+mod summary;
+use summary::vertical_summary_formula;
 
 #[derive(Default)]
 pub struct FlashFillOptions<'a> {
@@ -12,6 +15,8 @@ pub struct FlashFillOptions<'a> {
     pub allowed_rows: Option<&'a HashSet<u32>>,
     /// 多列补全时，各个目标列不得拿其他目标列的示例或计算结果作为源数据。
     pub excluded_cols: Option<&'a HashSet<u32>>,
+    /// 允许用源列纵向汇总公式的显示结果作示例和填充。表格合计行、汇总标签和目标保护仍生效。
+    pub include_source_totals: bool,
     /// 两遍扫描的已处理工作量和总工作量，返回 false 取消整份计划。
     pub progress: Option<&'a dyn Fn(u32, u32) -> bool>,
     pub candidate_index: usize,
@@ -506,41 +511,6 @@ fn is_summary_label(text: &str) -> bool {
     false
 }
 
-fn vertical_summary(sheet: &Sheet, r: u32, c: u32) -> bool {
-    sheet
-        .formula_of(r, c)
-        .is_some_and(|raw| vertical_summary_formula(sheet, r, raw))
-}
-
-fn vertical_summary_formula(sheet: &Sheet, r: u32, raw: &str) -> bool {
-    use crate::formula::{self, Node, RefExpr};
-    let expr = raw.trim().trim_start_matches('=').trim();
-    let Some((name, _)) = expr.split_once('(') else {
-        return false;
-    };
-    if !name.trim().eq_ignore_ascii_case("SUM") && !name.trim().eq_ignore_ascii_case("SUBTOTAL") {
-        return false;
-    }
-    let Ok(Node::Func(name, args)) = formula::parse(expr) else {
-        return false;
-    };
-    if !matches!(name.as_str(), "SUM" | "SUBTOTAL") {
-        return false;
-    }
-    let local = |reference: &RefExpr| {
-        reference.book.is_none()
-            && reference.sheet2.is_none()
-            && reference
-                .sheet
-                .as_deref()
-                .is_none_or(|s| s.eq_ignore_ascii_case(&sheet.name))
-    };
-    args.iter().any(|arg| {
-        matches!(arg,Node::Range(a,b) if local(a) && local(b)
-        && a.row!=b.row && a.row.max(b.row)<i64::from(r))
-    })
-}
-
 fn heading_text(text: &str) -> bool {
     let term = |s: &str| {
         matches!(
@@ -624,10 +594,11 @@ struct TargetGuard<'a> {
     dst: u32,
     arrays: HiddenIndices,
     table_boundaries: HashSet<u32>,
+    include_source_totals: bool,
 }
 
 impl<'a> TargetGuard<'a> {
-    fn new(sheet: &'a Sheet, dst: u32, sources: &[u32]) -> Self {
+    fn new(sheet: &'a Sheet, dst: u32, sources: &[u32], include_source_totals: bool) -> Self {
         let arrays = HiddenIndices::from_intervals(sheet.arrays.iter().filter_map(
             |&(_, (top, left, bottom, right))| {
                 (left <= dst && dst <= right).then_some((top, bottom))
@@ -651,7 +622,13 @@ impl<'a> TargetGuard<'a> {
             dst,
             arrays,
             table_boundaries,
+            include_source_totals,
         }
+    }
+
+    fn skip_total(&self, row: u32, formula: Option<&str>) -> bool {
+        !self.include_source_totals
+            && formula.is_some_and(|raw| vertical_summary_formula(self.sheet, row, raw))
     }
 
     // A row can be both empty and protected (merged or array cell).
@@ -691,7 +668,7 @@ impl<'a> TargetGuard<'a> {
             || !sources.iter().any(|&c| {
                 ctx.is_non_empty(r, c)
                     && !is_summary_label(&ctx.text(r, c))
-                    && !vertical_summary(ctx.sheet, r, c)
+                    && !self.skip_total(r, self.sheet.formula_of(r, c))
             })
         {
             return None;
@@ -817,7 +794,7 @@ fn plan_rows(
 ) -> Result<FlashFillPlan, String> {
     let count = r2 - r1 + 1;
     let primary = ordered[0];
-    let guard = TargetGuard::new(ctx.sheet, dst_col, cols);
+    let guard = TargetGuard::new(ctx.sheet, dst_col, cols, options.include_source_totals);
     let mut examples = Vec::new();
     let mut sampling = DiverseRows::default();
     let mut first_src = None;
@@ -899,6 +876,9 @@ fn plan_rows(
         sampling.append(block, r1 + (r2 - r1) / 2);
     }
     let mut sample_rows = sampling.rows();
+    if cols.len() == 1 && !options.include_source_totals {
+        sample_rows.retain(|&r| !guard.skip_total(r, ctx.sheet.formula_of(r, primary)));
+    }
     if refined.is_none() && examples.is_empty() && r1 > 0 {
         if let Some(example) = guard.example(ctx, r1 - 1, primary, cols) {
             examples.push(example);
@@ -1033,7 +1013,24 @@ fn plan_rows(
     } else {
         (r1, r2)
     };
-    let guard = TargetGuard::new(ctx.sheet, dst_col, &source_cols);
+    let guard = TargetGuard::new(
+        ctx.sheet,
+        dst_col,
+        &source_cols,
+        options.include_source_totals,
+    );
+    // Before inference any populated candidate can make an example eligible.
+    // A note beside a total cannot turn that total into a detail example.
+    if cols.len() > 1 && !options.include_source_totals && ctx.sheet.has_formulas() {
+        examples.retain(|&(r, _, _)| {
+            !source_cols
+                .iter()
+                .any(|&c| guard.skip_total(r, ctx.sheet.formula_of(r, c)))
+        });
+        if examples.is_empty() {
+            return Err("请在明细行输入至少 1 个示例，再按 Ctrl+E".into());
+        }
+    }
     let first_data = examples.iter().map(|e| e.0).min().unwrap_or(r1);
     let mut title_values: HashMap<u32, HashSet<String>> = HashMap::new();
     for r in (r1..first_data).take(16).chain(headers.iter().copied()) {
@@ -1069,14 +1066,13 @@ fn plan_rows(
     };
     let summary = |r, src: &str, formula: Option<&str>| {
         is_summary_label(src)
-            || formula.is_some_and(|raw| vertical_summary_formula(ctx.sheet, r, raw))
+            || guard.skip_total(r, formula)
             || source_cols.iter().any(|&c| {
                 if c == source {
                     return false;
                 }
                 let (other, raw) = ctx.source(r, c);
-                is_summary_label(&other)
-                    || raw.is_some_and(|raw| vertical_summary_formula(ctx.sheet, r, raw))
+                is_summary_label(&other) || guard.skip_total(r, raw)
             })
     };
     sample_rows.retain(|&r| {
@@ -1956,6 +1952,148 @@ mod tests {
         let p = plan_auto_flash_fill_in_workbook(&wb, 0, (0, 0, 1, 3), (0, 3), None, None).unwrap();
         assert_eq!(p.source_cols, [0, 1]);
         assert_eq!(p.writes[0].text, "李·四");
+    }
+
+    #[test]
+    fn flash_fill_wrapped_vertical_summary_formulas() {
+        let sh = Sheet::new("明细");
+        for formula in [
+            "=ROUND(SUM($A$2:$A$3),0)",
+            "=iferror(roundup(sum('明细'!A2:A3),-2),0)",
+            r##"=TEXT(ABS(-SUBTOTAL(109,A3:A2)),"#,##0.00")"##,
+            "=SUM(A2:A3)+SUM(C2:C3)-1",
+            "=SUM(A1:A2,A3)",
+            "=SUBTOTAL(9,A1:A2,A3)",
+            "=(SUM(A2:A3)/10000)*1.13",
+            "=SUM(A2:A3)/SUM(B2:B3)",
+            "=100%-SUM(A2:A3)",
+            r#"=SUMIF(A2:A3,">0")"#,
+            r#"=SUMIF(D2:D3,"财务",A2)"#,
+            r#"=SUMIFS(A2:A3,D2:D3,"财务",C2:C3,">0")"#,
+            "=SUMIFS(A2:A3,D2:D3,$G$1)",
+            "=AGGREGATE(9,6,A2:A3)",
+            "=_xlfn.AGGREGATE(9,6,A2:A3,C2:C3)",
+            "=AGGREGATE(14,4,A2:A3,1)",
+        ] {
+            assert!(vertical_summary_formula(&sh, 3, formula), "{formula}");
+        }
+    }
+
+    #[test]
+    fn flash_fill_summary_formulas_preserve_detail_rows() {
+        let sh = Sheet::new("明细");
+        for formula in [
+            "=SUM(C4:D4)",
+            "=SUM(A3:A4)",
+            "=SUM($A$2:A4)",
+            "=SUM(A5:A6)",
+            "=SUM(A:A)",
+            "=SUM('其他表'!A2:A3)",
+            "=SUM([1]明细!A2:A3)",
+            "=SUM(Sheet1:Sheet3!A2:A3)",
+            "=INDEX(A2:A3,2)",
+            "=VLOOKUP(C4,A2:B3,2,0)",
+            "=IFERROR(VLOOKUP(C4,A2:B3,2,0),SUM(A2:A3))",
+            "=ROUND(B4,SUM(C2:C3))",
+            "=IF(SUM(A2:A3)>0,C4,D4)",
+            "=B4/SUM($B$2:$B$3)",
+            "=SUM(A2:A3)+C4",
+            "=SUM(A2:A3,C4)",
+            "=SUM(A1,A2)",
+            r#"=IFERROR(INDEX(A2:A3,2),"SUM(A2:A3)")"#,
+            "=SUBTOTAL(9,C4:D4)",
+            "=SUMIF(A2:A3,D4,C2:C3)",
+            r#"=SUMIF(A2:A3,">0",C3)"#,
+            r#"=SUMIF(A2:A3,">0",'其他表'!C2)"#,
+            r#"=SUMIFS(B4:C4,A2:A3,">0")"#,
+            r#"=SUMIFS(C2:C3,'其他表'!A2:A3,">0")"#,
+            "=SUMIFS(C2:C3,A2:A3,$D4)",
+            "=AGGREGATE(9,6,C4:D4)",
+            "=AGGREGATE(14,6,C4:D4,A2:A3)",
+            "=AGGREGATE(9,6,'其他表'!A2:A3)",
+            "=SUM(A2:A3",
+        ] {
+            assert!(!vertical_summary_formula(&sh, 3, formula), "{formula}");
+        }
+    }
+
+    #[test]
+    fn flash_fill_source_totals_option_preserves_protected_rows() {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        let number = |value, formula: Option<&str>| Cell {
+            value: Value::Number(value),
+            formula: formula.map(Into::into),
+        };
+        for (r, value, formula) in [
+            (1, 12., None),
+            (2, 23., None),
+            (3, 35., Some("=ROUND(SUM(A2:A3),0)")),
+            (4, 41., Some("=SUM(C5:D5)")),
+            (5, 35., Some("=SUBTOTAL(9,A2:A3)")),
+            (6, 35., Some("=AGGREGATE(9,6,A2:A3)")),
+            (7, 35., Some("=SUMIF(A2:A3,\">0\")")),
+            (8, 35., Some("=SUMIFS(A2:A3,A2:A3,\">0\")")),
+            (9, 35., Some("=SUM(A2:A3)")),
+        ] {
+            sh.set(r, 0, number(value, formula));
+        }
+        sh.set(1, 1, number(12., None));
+        sh.set(
+            5,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=\"\"".into()),
+            },
+        );
+        sh.set(10, 0, literal("合计"));
+        sh.tables.push(crate::table::Table {
+            range: (1, 0, 9, 0),
+            header_row: false,
+            totals_row: true,
+            ..Default::default()
+        });
+        let plan = |wb: &Workbook, include_source_totals| {
+            plan_auto_flash_fill_with_options(
+                wb,
+                0,
+                (1, 1, 10, 1),
+                (1, 1),
+                None,
+                None,
+                FlashFillOptions {
+                    include_source_totals,
+                    ..Default::default()
+                },
+            )
+        };
+        let protected = plan(&wb, false).unwrap();
+        assert_eq!(
+            protected.writes.iter().map(|w| w.row).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(
+            (protected.skipped_summary, protected.skipped_protected),
+            (6, 1)
+        );
+        let compatible = plan(&wb, true).unwrap();
+        assert_eq!(
+            compatible.writes.iter().map(|w| w.row).collect::<Vec<_>>(),
+            [2, 3, 4, 6, 7, 8]
+        );
+        assert_eq!(
+            (compatible.skipped_summary, compatible.skipped_protected),
+            (2, 1)
+        );
+        assert_eq!(compatible.writes[1].text, "35");
+        // The same option must govern learning from an example on a total.
+        wb.sheet_mut(0).set(3, 1, number(35., None));
+        assert_eq!(plan(&wb, false).unwrap().example_rows, [1]);
+        assert_eq!(plan(&wb, true).unwrap().example_rows, [1, 3]);
+        wb.sheet_mut(0).set(3, 2, literal("旁列备注"));
+        assert_eq!(plan(&wb, false).unwrap().example_rows, [1]);
+        assert_eq!(plan(&wb, true).unwrap().example_rows, [1, 3]);
     }
 
     #[test]

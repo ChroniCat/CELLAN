@@ -110,7 +110,7 @@ impl Field {
 
 // FormattedNumber consists solely of ASCII characters. The byte boundaries
 // are always UTF-8 boundaries, even when surrounded by full-width punctuation.
-fn number_span(src: &str, index: isize) -> Option<(usize, usize)> {
+pub(super) fn number_span(src: &str, index: isize) -> Option<(usize, usize)> {
     let bytes = src.as_bytes();
     let mut pos = 0;
     let mut spans = std::iter::from_fn(|| {
@@ -156,7 +156,7 @@ pub(super) fn fields(examples: &[(u32, String, String)]) -> Vec<Rule> {
 }
 
 // 只归一化定位用的标点，返回的字段仍保留源文本。
-fn delimiter(c: char) -> char {
+pub(super) fn delimiter(c: char) -> char {
     match c {
         '，' => ',',
         '：' => ':',
@@ -190,6 +190,8 @@ pub(super) fn split_once(src: &str, c: char) -> Option<&str> {
 fn prior(rule: &Rule) -> i32 {
     match rule {
         Rule::Mask { .. } => 160,
+        Rule::Context(rule) if rule.masked() => 170,
+        Rule::Context(_) => 138,
         Rule::Whole => 115,
         Rule::Trim | Rule::Upper | Rule::Lower | Rule::TitleCase => 110,
         Rule::Join(_) | Rule::Concat(_, _) => 105,
@@ -268,7 +270,10 @@ pub(super) fn infer_ranked_candidates(
             .copied()
             .find(|&c| c != col);
         let start = candidates.len();
-        for rule in build_semantic_phase0_candidates(&ex, aux) {
+        for rule in contexts::candidates(&ex, numeric_examples)
+            .into_iter()
+            .chain(build_semantic_phase0_candidates(&ex, aux))
+        {
             // 若数值型示例可直接匹配原精度，写入时会自动成为同一数值，无需重复选项。
             if numeric_examples
                 && let Rule::Field(Field::Number {
@@ -295,11 +300,11 @@ pub(super) fn infer_ranked_candidates(
         }
     }
     // 脱敏列只提供安全候选，不能因短记录缺失而降级到原文或定长切片。
-    if candidates
-        .iter()
-        .any(|(_, rule)| matches!(rule, Rule::Mask { .. }))
-    {
-        candidates.retain(|(_, rule)| matches!(rule, Rule::Mask { .. }));
+    let masked = |(_, rule): &(u32, Rule)| {
+        matches!(rule, Rule::Mask { .. }) || matches!(rule, Rule::Context(c) if c.masked())
+    };
+    if candidates.iter().any(masked) {
+        candidates.retain(masked);
     } else {
         if let Some(rule) = infer_multi_col_template(ctx, examples, neighbor_cols) {
             candidates.push((primary_src, rule));

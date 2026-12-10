@@ -10313,6 +10313,7 @@ impl SheetApp {
             self.doc_gen,
             self.selection_index().key(),
             self.sel,
+            self.app.prefs.flash_fill_source_totals,
         )
     }
 
@@ -10427,6 +10428,7 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         let sh = self.wb.sheet(self.sheet_idx);
+        req.include_source_totals = self.app.prefs.flash_fill_source_totals;
         if background && req.large(sh) {
             let snapshot = original.unwrap_or_else(|| {
                 let mut wb = Workbook::new_blank();

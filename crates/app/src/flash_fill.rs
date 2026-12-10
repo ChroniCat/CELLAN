@@ -18,6 +18,7 @@ pub(super) const ASYNC_ROWS: u32 = 10_000;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Stamp {
+    pub include_source_totals: bool,
     generation: u64,
     cells: sheetcore::store::CellVersion,
     display: u64,
@@ -33,8 +34,10 @@ impl Stamp {
         generation: u64,
         selection: SelectionIndexKey,
         anchor: (u32, u32),
+        include_source_totals: bool,
     ) -> Self {
         Self {
+            include_source_totals,
             generation,
             cells: sheet.cell_version().clone(),
             display: sheet.display_style_revision(),
@@ -69,6 +72,7 @@ pub(super) struct Request {
     pub examples: Option<Vec<u32>>,
     pub allowed: Option<Arc<HashSet<u32>>>,
     pub overwrite: Option<HashSet<u32>>,
+    pub include_source_totals: bool,
     pub candidate: usize,
     pub alternative: Option<String>,
     pub dialog_fallback: bool,
@@ -154,6 +158,7 @@ impl Request {
             excluded_cols: self.excluded.as_deref(),
             progress,
             candidate_index: self.candidate,
+            include_source_totals: self.include_source_totals,
         };
         let examples = self.examples.as_deref();
         let overwrite = self.overwrite.as_ref();

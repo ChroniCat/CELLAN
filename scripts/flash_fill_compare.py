@@ -59,16 +59,18 @@ def fixture(path: Path, case: str) -> None:
         sh.set_selection("B3")
 
 
-def capture(sheet: Any) -> list[dict]:
+def capture(sheet: Any, column: int = 2) -> list[dict]:
     result = []
     for row in range(2, 6):
-        cell = sheet.Cells(row, 2)
+        cell = sheet.Cells(row, column)
         value = cell.Value2
         kind = ("empty" if value is None else "text" if isinstance(value, str)
                 else "number" if type(value) in (float, int) else "other")
         result.append({"value": value, "type": kind, "format": cell.NumberFormat,
                        "display": cell.Text, "formula": bool(cell.HasFormula),
                        "hidden": bool(cell.EntireRow.Hidden)})
+        if result[-1]["formula"]:
+            result[-1]["formula_text"] = cell.Formula
     return result
 
 
@@ -88,19 +90,31 @@ def expected_result(case: str, row: dict, expected: list) -> bool:
     return True
 
 
-def desktop_case(app: Any, path: Path, output: Path) -> dict:
+def desktop_case(app: Any, path: Path, output: Path, anchor: str = "B3") -> dict:
     # Open read-only. SaveCopyAs targets a fresh file in this run only.
     book = app.Workbooks.Open(str(path), 0, True)
     try:
         sheet = book.Worksheets(1)
         before = capture(sheet)
-        target = sheet.Range("B3")
+        source_before = capture(sheet, 1)
+        target = sheet.Range(anchor)
         target.Select()
-        target.FlashFill()
+        command_error = None
+        try:
+            target.FlashFill()
+        except Exception as exc:
+            # Some hosts report an unrecognized pattern as a COM exception.
+            # Capture the actual sheet, never Undo a command that made no edits.
+            command_error = str(exc)
         after = capture(sheet)
+        source_after = capture(sheet, 1)
         changed = before != after
         undo = None
-        if changed:
+        repeated = None
+        # Formula recalc or a format-only change need not belong to Flash Fill.
+        filled = any(old["type"] == "empty" and not old["formula"] and new["type"] != "empty"
+                     for old, new in zip(before, after))
+        if filled and command_error is None and not app.Visible and app.Workbooks.Count == 1:
             try:
                 app.Undo()
                 undone = capture(sheet)
@@ -108,25 +122,27 @@ def desktop_case(app: Any, path: Path, output: Path) -> dict:
                 if undo:
                     target.Select()
                     target.FlashFill()
-                if capture(sheet) != after:
-                    raise RuntimeError("cannot reproduce result after Undo")
+                    repeated = capture(sheet)
+                    undo = repeated == after
             except Exception as exc:
-                if capture(sheet) != after:
-                    raise
                 undo = str(exc)
+        saved = capture(sheet)
         book.SaveCopyAs(str(output))
     finally:
         book.Close(False)
     book = app.Workbooks.Open(str(output), 0, True)
     try:
         reopened = capture(book.Worksheets(1))
+        source_reopened = capture(book.Worksheets(1), 1)
     finally:
         book.Close(False)
-    return {"before": before, "after": after, "reopened": reopened, "roundtrip": after == reopened,
-            "changed": changed, "undo_then_repeat": undo}
+    return {"before": before, "after": after, "repeated": repeated, "saved": saved,
+            "reopened": reopened, "roundtrip": saved == reopened,
+            "source_before": source_before, "source_after": source_after, "source_reopened": source_reopened,
+            "changed": changed, "undo_then_repeat": undo, "command_error": command_error}
 
 
-def desktop(host: str, run: Path) -> dict:
+def desktop(host: str, run: Path, anchors: dict[str, str] | None = None) -> dict:
     before = set(win32process.EnumProcesses())
     app = win32com.client.DispatchEx(HOSTS[host])
     owned = False
@@ -144,11 +160,11 @@ def desktop(host: str, run: Path) -> dict:
             result["file_version"] = ".".join(str(v) for word in words for v in (word >> 16, word & 65535))
         except Exception as exc:
             result["file_version_unavailable"] = str(exc)
-        for case in CASES:
+        for case, anchor in (anchors or dict.fromkeys(CASES, "B3")).items():
             if app.Visible or app.Workbooks.Count:
                 raise RuntimeError("Office process no longer isolated, stopped")
             try:
-                row = desktop_case(app, run / f"{case}.xlsx", run / f"{host}-{case}.xlsx")
+                row = desktop_case(app, run / f"{case}.xlsx", run / f"{host}-{case}.xlsx", anchor)
             except Exception as exc:
                 row = {"error": str(exc)}
             result["cases"][case] = row
