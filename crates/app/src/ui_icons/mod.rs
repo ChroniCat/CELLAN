@@ -12,7 +12,10 @@
 
 mod atlas_meta;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 
@@ -293,6 +296,17 @@ enum AtlasSlot {
 }
 
 impl AtlasSlot {
+    const ALL: [Self; 4] = [Self::Mono64, Self::Mono32, Self::Accent64, Self::Accent32];
+
+    /// Prewarm heaviest 64px atlases first so an immediate Frame 1 drawing small 32px
+    /// titlebar/toolbar icons first decodes disjoint 32px `OnceLock` slots in parallel.
+    const PREWARM_ORDER: [Self; 4] = [
+        Self::Accent64,
+        Self::Mono64,
+        Self::Accent32,
+        Self::Mono32,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Mono64 => "cellan_icons_mono_64",
@@ -302,33 +316,101 @@ impl AtlasSlot {
         }
     }
 
-    fn decoded(self) -> &'static Arc<egui::ColorImage> {
+    fn png_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Mono64 => ATLAS_MONO_64_PNG,
+            Self::Mono32 => ATLAS_MONO_32_PNG,
+            Self::Accent64 => ATLAS_ACCENT_64_PNG,
+            Self::Accent32 => ATLAS_ACCENT_32_PNG,
+        }
+    }
+
+    fn cache_slot(self) -> &'static OnceLock<Arc<egui::ColorImage>> {
         static MONO_64: OnceLock<Arc<egui::ColorImage>> = OnceLock::new();
         static MONO_32: OnceLock<Arc<egui::ColorImage>> = OnceLock::new();
         static ACCENT_64: OnceLock<Arc<egui::ColorImage>> = OnceLock::new();
         static ACCENT_32: OnceLock<Arc<egui::ColorImage>> = OnceLock::new();
 
         match self {
-            Self::Mono64 => MONO_64.get_or_init(|| decode_l8_alpha_atlas(ATLAS_MONO_64_PNG)),
-            Self::Mono32 => MONO_32.get_or_init(|| decode_l8_alpha_atlas(ATLAS_MONO_32_PNG)),
-            Self::Accent64 => ACCENT_64.get_or_init(|| decode_l8_alpha_atlas(ATLAS_ACCENT_64_PNG)),
-            Self::Accent32 => ACCENT_32.get_or_init(|| decode_l8_alpha_atlas(ATLAS_ACCENT_32_PNG)),
+            Self::Mono64 => &MONO_64,
+            Self::Mono32 => &MONO_32,
+            Self::Accent64 => &ACCENT_64,
+            Self::Accent32 => &ACCENT_32,
         }
+    }
+
+    fn all_decoded() -> bool {
+        Self::ALL
+            .iter()
+            .all(|slot| slot.cache_slot().get().is_some())
+    }
+
+    fn decoded(self) -> &'static Arc<egui::ColorImage> {
+        self.cache_slot()
+            .get_or_init(|| decode_l8_alpha_atlas(self.png_bytes()))
+    }
+}
+
+static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Kick off a one-shot background thread to decode the 4 embedded icon atlases into their
+/// process-global `OnceLock` slots before the first Ribbon frame renders.
+///
+/// Non-blocking and idempotent: callers never wait here, repeated calls return immediately via
+/// atomic/OnceLock checks, and if Frame 1 arrives before prewarm finishes, `AtlasSlot::decoded()`
+/// transparently joins the per-slot `OnceLock` with zero blank icons and zero visual pop-in.
+pub(crate) fn prewarm_async() {
+    if AtlasSlot::all_decoded() || PREWARM_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    if PREWARM_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawn_res = std::thread::Builder::new()
+        .name("cellan-icon-atlas-prewarm".to_owned())
+        .spawn(|| {
+            for slot in AtlasSlot::PREWARM_ORDER {
+                let _ = slot.decoded();
+            }
+        });
+    if spawn_res.is_err() {
+        PREWARM_STARTED.store(false, Ordering::Release);
     }
 }
 
 /// Decode a single-channel L8 grayscale alpha atlas into premultiplied white-alpha pixels `(a, a, a, a)`.
 fn decode_l8_alpha_atlas(bytes: &'static [u8]) -> Arc<egui::ColorImage> {
-    let luma = image::load_from_memory(bytes)
-        .expect("embedded modern icon atlas PNG must decode")
-        .to_luma8();
-    let size = [luma.width() as usize, luma.height() as usize];
-    let pixels = luma
-        .as_raw()
+    use image::ImageDecoder as _;
+
+    let (width, height, raw) =
+        match image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)) {
+            Ok(decoder) if decoder.color_type() == image::ColorType::L8 => {
+                let (w, h) = decoder.dimensions();
+                let mut buf = vec![0u8; decoder.total_bytes() as usize];
+                decoder
+                    .read_image(&mut buf)
+                    .expect("embedded modern icon atlas PNG must decode");
+                (w as usize, h as usize, buf)
+            }
+            _ => {
+                let luma = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                    .expect("embedded modern icon atlas PNG must decode")
+                    .into_luma8();
+                let (w, h) = (luma.width() as usize, luma.height() as usize);
+                (w, h, luma.into_raw())
+            }
+        };
+    let pixels = raw
         .iter()
         .map(|&a| Color32::from_rgba_premultiplied(a, a, a, a))
         .collect();
-    Arc::new(egui::ColorImage { size, pixels })
+    Arc::new(egui::ColorImage {
+        size: [width, height],
+        pixels,
+    })
 }
 
 fn atlas_texture_id(ctx: &egui::Context, slot: AtlasSlot) -> egui::TextureId {
@@ -1199,5 +1281,72 @@ mod tests {
             }
         }
         crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn decoded_atlases_match_reference_and_prewarm_async_is_nonblocking_and_idempotent() {
+        let decode_reference = |bytes: &'static [u8]| -> egui::ColorImage {
+            let luma = image::load_from_memory(bytes)
+                .expect("reference PNG decode must succeed")
+                .to_luma8();
+            let size = [luma.width() as usize, luma.height() as usize];
+            let pixels = luma
+                .as_raw()
+                .iter()
+                .map(|&a| Color32::from_rgba_premultiplied(a, a, a, a))
+                .collect();
+            egui::ColorImage { size, pixels }
+        };
+
+        // Non-blocking & idempotent under repeated + concurrent calls.
+        let t0 = std::time::Instant::now();
+        prewarm_async();
+        prewarm_async();
+        let first_calls_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            first_calls_ms < 50.0,
+            "prewarm_async() must not block synchronously (took {first_calls_ms:.2}ms)"
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(prewarm_async))
+            .collect();
+        for h in handles {
+            h.join().expect("concurrent prewarm_async must not panic");
+        }
+
+        // Verify bit-for-bit equivalence of direct L8 PNG decode and cached OnceLock images.
+        for slot in AtlasSlot::ALL {
+            let expected = decode_reference(slot.png_bytes());
+            let direct = decode_l8_alpha_atlas(slot.png_bytes());
+            assert_eq!(direct.size, expected.size, "size mismatch for {}", slot.label());
+            assert_eq!(
+                direct.pixels,
+                expected.pixels,
+                "pixel mismatch for direct decode of {}",
+                slot.label()
+            );
+
+            let cached_a = slot.decoded();
+            let cached_b = slot.decoded();
+            assert!(
+                Arc::ptr_eq(cached_a, cached_b),
+                "cached atlas Arc must stay stable for {}",
+                slot.label()
+            );
+            assert_eq!(cached_a.size, expected.size);
+            assert_eq!(cached_a.pixels, expected.pixels);
+        }
+
+        assert!(AtlasSlot::all_decoded());
+        // Calling prewarm_async again after completion must be a fast no-op.
+        let t1 = std::time::Instant::now();
+        for _ in 0..32 {
+            prewarm_async();
+        }
+        assert!(
+            t1.elapsed().as_secs_f64() * 1000.0 < 10.0,
+            "post-warm prewarm_async() must remain a fast no-op"
+        );
     }
 }

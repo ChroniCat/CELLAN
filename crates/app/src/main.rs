@@ -15299,6 +15299,7 @@ fn install_fonts(ctx: &egui::Context) {
     }
     if !debug_flags::dump() {
         system_fonts::request_default_workbook_fonts_async(ctx);
+        ui_icons::prewarm_async();
     }
 }
 
