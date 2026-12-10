@@ -6243,3 +6243,250 @@ fn polished_dialogs_render_cleanly_across_themes_and_tabs() {
     }
     crate::theme::set_current_theme(prev_theme);
 }
+
+#[test]
+fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
+    use egui::accesskit::{Role, Toggled};
+    let _env = crate::test_env::TestEnv::new("top-right-action-pills");
+    let prev_theme = crate::theme::current_theme();
+    let prev_lang = crate::i18n::current_lang();
+
+    // 1. 四套主题 × 中英文：验证所有微胶囊变体高度、内容自适应宽度与 6px 非重叠间距
+    let pill_ctx = egui::Context::default();
+    let pill_screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(720.0, 80.0));
+    for theme in crate::theme::AppTheme::ALL {
+        crate::theme::set_current_theme(theme);
+        for lang in [crate::i18n::AppLang::ZhCn, crate::i18n::AppLang::EnUs] {
+            crate::i18n::set_current_lang(lang);
+            let mut rects = [Rect::NOTHING; 3];
+            let out = pill_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(pill_screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let share = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_share",
+                                if lang == crate::i18n::AppLang::EnUs {
+                                    "Sharing · 2"
+                                } else {
+                                    "共享中 · 2人"
+                                },
+                                ui_kit::TopBarPillStyle::ShareLive {
+                                    open: false,
+                                    peers: 2,
+                                },
+                                "tip",
+                            );
+                            ui.add_space(crate::tokens::space::M);
+                            let cmt = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_cmt",
+                                crate::i18n::pick("批注", "Comments"),
+                                ui_kit::TopBarPillStyle::CommentGhost {
+                                    active: true,
+                                    count: 12,
+                                },
+                                "tip",
+                            );
+                            ui.add_space(crate::tokens::space::M);
+                            let ai = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_ai",
+                                crate::i18n::pick("AI 助手", "AI Assistant"),
+                                ui_kit::TopBarPillStyle::AiBrand { active: false },
+                                "tip",
+                            );
+                            rects = [ai.rect, cmt.rect, share.rect];
+
+                            // 同时覆盖 ShareIdle / ShareAlert 变体渲染
+                            ui.add_space(crate::tokens::space::M);
+                            let idle = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_share_idle",
+                                crate::i18n::pick("共享", "Share"),
+                                ui_kit::TopBarPillStyle::ShareIdle { open: true },
+                                "tip",
+                            );
+                            ui.add_space(crate::tokens::space::M);
+                            let alert = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_share_alert",
+                                crate::i18n::pick("协作已断开", "Disconnected"),
+                                ui_kit::TopBarPillStyle::ShareAlert { open: false },
+                                "tip",
+                            );
+                            assert_eq!(idle.rect.height(), crate::tokens::size::BTN_H);
+                            assert_eq!(alert.rect.height(), crate::tokens::size::BTN_H);
+                        });
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+            for r in rects {
+                assert_eq!(r.height(), crate::tokens::size::BTN_H);
+                assert!(r.width() > 48.0, "pill width too small: {r:?}");
+            }
+            assert!(
+                rects[1].left() - rects[0].right() >= crate::tokens::space::M - 0.5,
+                "AI -> Comments gap too small for {theme:?}/{lang:?}: {:?}",
+                rects
+            );
+            assert!(
+                rects[2].left() - rects[1].right() >= crate::tokens::space::M - 0.5,
+                "Comments -> Share gap too small for {theme:?}/{lang:?}: {:?}",
+                rects
+            );
+        }
+    }
+
+    // 2. 真实顶栏集成：验证去重批注数（A1 同格兼有 Note+ThreadedComment + B2 传统 Note => 2）与真实点击切换
+    crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = wps_app(&ctx);
+    let a1 = sheetcore::model::CellRef::new(0, 0);
+    let b2 = sheetcore::model::CellRef::new(1, 1);
+    app.wb.sheet_mut(0).notes.insert(
+        a1,
+        sheetcore::notes::Note {
+            r: 0,
+            c: 0,
+            author: "甲".into(),
+            text: "A1 兼容回落".into(),
+        },
+    );
+    app.wb.sheet_mut(0).threads.insert(
+        a1,
+        sheetcore::notes::ThreadedComment {
+            r: 0,
+            c: 0,
+            resolved: false,
+            entries: vec![sheetcore::notes::ThreadEntry {
+                id: sheetcore::notes::new_ooxml_guid(),
+                author: "甲".into(),
+                timestamp: "2026-12-10T10:00:00Z".into(),
+                text: "A1 讨论串".into(),
+            }],
+        },
+    );
+    app.wb.sheet_mut(0).notes.insert(
+        b2,
+        sheetcore::notes::Note {
+            r: 1,
+            c: 1,
+            author: "乙".into(),
+            text: "B2 传统批注".into(),
+        },
+    );
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let run_top = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |c| {
+                let _ = crate::frame_pipeline::update_phase3_top_chrome_and_formula_bar(app, c);
+            },
+        )
+    };
+    let find_top_btn = |out: &egui::FullOutput, label: &str| -> (Rect, Option<Toggled>) {
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = update
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| {
+                n.role() == Role::Button
+                    && n.label() == Some(label)
+                    && n.bounds().is_some_and(|b| b.y0 >= 36.0 && b.y1 <= 74.0)
+            })
+            .unwrap_or_else(|| panic!("未在顶栏找到按钮 {label}"));
+        let b = node.bounds().unwrap();
+        (
+            Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            ),
+            node.toggled(),
+        )
+    };
+    let click_at = |app: &mut SheetApp, rect: Rect| -> egui::FullOutput {
+        let pos = rect.center();
+        for pressed in [true, false] {
+            let _ = run_top(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        run_top(app, vec![])
+    };
+
+    let _ = run_top(&mut app, vec![]);
+    let out = run_top(&mut app, vec![]);
+    let (ai_rect, ai_toggled) = find_top_btn(&out, "AI 助手");
+    let (cmt_rect, cmt_toggled) = find_top_btn(&out, "批注");
+    let (share_rect, share_toggled) = find_top_btn(&out, "共享");
+    assert_eq!(ai_toggled, Some(Toggled::False));
+    assert_eq!(cmt_toggled, Some(Toggled::False));
+    assert_eq!(share_toggled, Some(Toggled::False));
+    assert!(cmt_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
+    assert!(share_rect.left() - cmt_rect.right() >= crate::tokens::space::M - 0.5);
+
+    // 验证批注按钮内嵌去重计数徽章显示 "2" 而非 "3"
+    let mut cmt_texts = Vec::new();
+    for clipped in &out.shapes {
+        if let egui::Shape::Text(t) = &clipped.shape {
+            if cmt_rect.contains(t.pos) {
+                cmt_texts.push(t.galley.text().to_string());
+            }
+        }
+    }
+    assert!(
+        cmt_texts.iter().any(|s| s == "2"),
+        "expected deduplicated comment badge '2' inside Comments pill, got {cmt_texts:?}"
+    );
+    assert!(
+        !cmt_texts.iter().any(|s| s == "3"),
+        "must not double-count overlapped Note + ThreadedComment: {cmt_texts:?}"
+    );
+
+    // 真实点击三枚顶栏微胶囊，验证各状态切换与 AccessKit toggled 同步
+    let out_ai = click_at(&mut app, ai_rect);
+    assert!(app.ai.open, "clicking AI pill should open AI Assistant");
+    assert_eq!(find_top_btn(&out_ai, "AI 助手").1, Some(Toggled::True));
+
+    let out_cmt = click_at(&mut app, cmt_rect);
+    assert!(
+        app.app
+            .is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Comments),
+        "clicking Comments pill should open Comments sidebar"
+    );
+    assert_eq!(find_top_btn(&out_cmt, "批注").1, Some(Toggled::True));
+
+    let out_share = click_at(&mut app, share_rect);
+    assert!(
+        app.dialogs.collab_chart_app.members_open,
+        "clicking Share pill should open collaboration dialog"
+    );
+    assert_eq!(find_top_btn(&out_share, "共享").1, Some(Toggled::True));
+
+    crate::theme::set_current_theme(prev_theme);
+    crate::i18n::set_current_lang(prev_lang);
+}

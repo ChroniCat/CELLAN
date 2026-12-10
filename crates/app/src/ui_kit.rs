@@ -1822,6 +1822,7 @@ pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool, w
 }
 
 /// 固定宽度的图标文字按钮：Excel 的「剪切/复制」是 81×24，「插入」也是 81×24
+#[allow(dead_code)]
 pub fn labeled_w(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -1833,6 +1834,7 @@ pub fn labeled_w(
 }
 
 /// 固定宽度的图标文字按钮，可显示按下状态
+#[allow(dead_code)]
 pub fn labeled_w_on(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -1898,6 +1900,7 @@ pub fn labeled_w_on_galley(
 }
 
 /// 固定宽度的图标+文字按钮，指定文字/图标颜色（Excel 的“共享”是绿色）
+#[allow(dead_code)]
 pub fn labeled_tint(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -1929,6 +1932,300 @@ pub fn labeled_tint(
         FontId::proportional(12.0),
         tint,
     );
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 顶栏右上角动作微胶囊视觉变体（统一 24px 高度、6px Fluent 圆角、自适应内容宽度）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopBarPillStyle {
+    /// 品牌 AI 轻胶囊：双四芒星矢量图标 + 柔和蓝紫微底与细描边。
+    AiBrand { active: bool },
+    /// 极简中性幽灵按钮：单色圆角气泡图标 + 中性灰字，展开侧栏时升起为卡片胶囊，可选批注数角标。
+    CommentGhost { active: bool, count: usize },
+    /// 共享入口（未开启会话）：双人协作矢量图标 + 品牌绿轻胶囊。
+    ShareIdle { open: bool },
+    /// 实时共享/协作在线胶囊：浅绿状态胶囊 + 呼吸感实心在线绿点光晕 + 在线人数。
+    ShareLive { open: bool, peers: usize },
+    /// 协作断线/重连警示胶囊：柔和警示底 + 空心状态环 + 断线文本。
+    ShareAlert { open: bool },
+}
+
+/// 现代 6px 微胶囊顶栏动作按钮（自适应文字与角标宽度，统一四套主题、无障碍名称与键盘焦点圈）。
+pub fn top_bar_action_pill(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    label: &str,
+    style: TopBarPillStyle,
+    tip: &str,
+) -> Response {
+    let pal = crate::theme::palette();
+    let dark = pal.theme.is_dark();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let h = crate::tokens::size::BTN_H;
+    let radius = crate::tokens::radius::PILL;
+    let font = medium_in(ui.ctx(), crate::tokens::text::BODY);
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+
+    let (pad_l, lead_w, gap, mut pad_r) = match style {
+        TopBarPillStyle::AiBrand { .. }
+        | TopBarPillStyle::CommentGhost { .. }
+        | TopBarPillStyle::ShareIdle { .. } => (8.5_f32, 14.5_f32, 5.0_f32, 9.5_f32),
+        TopBarPillStyle::ShareLive { .. } | TopBarPillStyle::ShareAlert { .. } => {
+            (9.0_f32, 9.0_f32, 4.5_f32, 10.0_f32)
+        }
+    };
+
+    let count_badge = match style {
+        TopBarPillStyle::CommentGhost { count, .. } if count > 0 => {
+            let txt = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            let bg_font = medium_in(ui.ctx(), 10.5);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(txt, bg_font, Color32::PLACEHOLDER);
+            let bw = (galley.size().x + 8.0).max(16.0).ceil();
+            pad_r = 7.0;
+            Some((galley, bw))
+        }
+        _ => None,
+    };
+    let badge_gap = 5.0_f32;
+    let badge_extra = count_badge.as_ref().map_or(0.0, |(_, bw)| badge_gap + *bw);
+    let total_w = (pad_l + lead_w + gap + text_galley.size().x + badge_extra + pad_r).ceil();
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::click());
+    let toggled = match style {
+        TopBarPillStyle::AiBrand { active } | TopBarPillStyle::CommentGhost { active, .. } => {
+            active
+        }
+        TopBarPillStyle::ShareIdle { open }
+        | TopBarPillStyle::ShareLive { open, .. }
+        | TopBarPillStyle::ShareAlert { open } => open,
+    };
+    a11y_name(&resp, label, ui.is_enabled(), Some(toggled));
+
+    let hov_t = anim_hover(ui.ctx(), resp.id.with(id_salt), resp.hovered());
+    let down = resp.is_pointer_button_down_on();
+
+    let (fill, border, ink): (Color32, Option<Stroke>, Color32) = match style {
+        TopBarPillStyle::AiBrand { active } => {
+            let ink = pal.brand_ink();
+            let idle_bg = if is_hc {
+                Color32::TRANSPARENT
+            } else if dark {
+                pal.page_bg.lerp_to_gamma(pal.info_bg, 0.58)
+            } else {
+                pal.card_bg.lerp_to_gamma(pal.info_bg, 0.72)
+            };
+            let hover_bg = if is_hc {
+                pal.hover_on_page
+            } else {
+                pal.info_bg.lerp_to_gamma(ink, if dark { 0.14 } else { 0.08 })
+            };
+            let fill = if down {
+                pal.info_bg.lerp_to_gamma(ink, if dark { 0.24 } else { 0.15 })
+            } else if active {
+                if is_hc {
+                    pal.info_bg
+                } else {
+                    pal.info_bg.lerp_to_gamma(ink, if dark { 0.20 } else { 0.11 })
+                }
+            } else {
+                lerp_color(idle_bg, hover_bg, hov_t)
+            };
+            let stroke_col = if is_hc {
+                if active { ink } else { pal.card_border }
+            } else if active {
+                pal.card_border.lerp_to_gamma(ink, 0.55)
+            } else {
+                lerp_color(
+                    pal.card_border.lerp_to_gamma(ink, 0.24),
+                    pal.card_border.lerp_to_gamma(ink, 0.44),
+                    hov_t,
+                )
+            };
+            (fill, Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)), ink)
+        }
+        TopBarPillStyle::CommentGhost { active, .. } => {
+            let fill = if down {
+                pal.pressed
+            } else if active {
+                let base = if is_hc {
+                    pal.header_sel
+                } else if dark {
+                    pal.hover
+                } else {
+                    pal.card_bg
+                };
+                lerp_color(base, pal.hover, hov_t * 0.35)
+            } else {
+                lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t)
+            };
+            let border = if active {
+                Some(Stroke::new(
+                    crate::tokens::stroke::HAIR,
+                    if is_hc { pal.accent } else { pal.card_border },
+                ))
+            } else if is_hc && hov_t > 0.01 {
+                Some(Stroke::new(crate::tokens::stroke::HAIR, pal.card_border))
+            } else {
+                None
+            };
+            let ink = if active {
+                if is_hc { pal.accent } else { pal.text }
+            } else {
+                lerp_color(pal.text_weak, pal.text, hov_t)
+            };
+            (fill, border, ink)
+        }
+        TopBarPillStyle::ShareIdle { open } | TopBarPillStyle::ShareLive { open, .. } => {
+            let is_live = matches!(style, TopBarPillStyle::ShareLive { .. });
+            let fill = if open {
+                pal.accent
+            } else if down {
+                pal.accent_tint.lerp_to_gamma(pal.accent, 0.24)
+            } else {
+                lerp_color(
+                    pal.accent_tint,
+                    pal.accent_tint
+                        .lerp_to_gamma(pal.accent, if dark { 0.18 } else { 0.12 }),
+                    hov_t,
+                )
+            };
+            let stroke_col = if is_hc || open {
+                pal.accent
+            } else if is_live {
+                pal.accent_border()
+            } else {
+                lerp_color(
+                    pal.card_border.lerp_to_gamma(pal.accent, 0.34),
+                    pal.accent_border(),
+                    hov_t,
+                )
+            };
+            let ink = if open { pal.on_accent() } else { pal.accent };
+            (fill, Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)), ink)
+        }
+        TopBarPillStyle::ShareAlert { open } => {
+            let fill = if open {
+                pal.err_fg
+            } else if down {
+                pal.err_bg.lerp_to_gamma(pal.err_fg, 0.20)
+            } else {
+                lerp_color(
+                    pal.err_bg,
+                    pal.err_bg.lerp_to_gamma(pal.err_fg, 0.12),
+                    hov_t,
+                )
+            };
+            let stroke_col = if is_hc || open {
+                pal.err_fg
+            } else {
+                pal.err_border()
+            };
+            let ink = if open { pal.on_err() } else { pal.err_fg };
+            (fill, Some(Stroke::new(crate::tokens::stroke::HAIR, stroke_col)), ink)
+        }
+    };
+
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, radius, fill);
+    }
+    if let Some(st) = border {
+        ui.painter()
+            .rect_stroke(rect, radius, st, egui::StrokeKind::Inside);
+    }
+
+    let lead_rect = Rect::from_min_size(
+        egui::pos2(rect.left() + pad_l, rect.center().y - lead_w * 0.5),
+        Vec2::splat(lead_w),
+    );
+    match style {
+        TopBarPillStyle::AiBrand { .. } => {
+            ui_icons::draw_ai_sparkle_vector(ui.painter(), lead_rect, ink);
+        }
+        TopBarPillStyle::CommentGhost { .. } => {
+            ui_icons::draw_comment_bubble_vector(ui.painter(), lead_rect, ink);
+        }
+        TopBarPillStyle::ShareIdle { .. } => {
+            ui_icons::draw_collab_users_vector(ui.painter(), lead_rect, ink);
+        }
+        TopBarPillStyle::ShareLive { open, peers } => {
+            let dot_c = lead_rect.center();
+            let dot_col = if open {
+                pal.on_accent()
+            } else if is_hc {
+                pal.accent
+            } else if dark {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                BRAND_MINT
+            };
+            if !is_hc {
+                ui.painter().circle_filled(
+                    dot_c,
+                    if peers > 1 { 4.8 } else { 4.3 },
+                    dot_col.gamma_multiply(if open { 0.30 } else { 0.22 }),
+                );
+            }
+            ui.painter().circle_filled(dot_c, 2.8, dot_col);
+        }
+        TopBarPillStyle::ShareAlert { .. } => {
+            let dot_c = lead_rect.center();
+            ui.painter()
+                .circle_stroke(dot_c, 3.1, Stroke::new(1.35_f32, ink));
+            ui.painter().circle_filled(dot_c, 1.0, ink);
+        }
+    }
+
+    let text_x = rect.left() + pad_l + lead_w + gap;
+    let text_w = text_galley.size().x;
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(text_x, rect.center().y), text_galley.size())
+        .min;
+    ui.painter()
+        .galley_with_override_text_color(text_pos, text_galley, ink);
+
+    if let Some((badge_galley, bw)) = count_badge {
+        let active = matches!(style, TopBarPillStyle::CommentGhost { active: true, .. });
+        let chip = Rect::from_min_size(
+            egui::pos2(text_x + text_w + badge_gap, rect.center().y - 7.5),
+            Vec2::new(bw, 15.0),
+        );
+        let chip_bg = if active {
+            pal.accent_tint
+        } else if dark {
+            pal.hover
+        } else {
+            pal.card_border.gamma_multiply(0.55)
+        };
+        let chip_fg = if active { pal.accent } else { pal.text_weak };
+        ui.painter().rect_filled(chip, 4.5, chip_bg);
+        if is_hc {
+            ui.painter().rect_stroke(
+                chip,
+                4.5,
+                Stroke::new(crate::tokens::stroke::HAIR, pal.card_border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let bpos = Align2::CENTER_CENTER
+            .anchor_size(chip.center(), badge_galley.size())
+            .min;
+        ui.painter()
+            .galley_with_override_text_color(bpos, badge_galley, chip_fg);
+    }
+
+    focus_ring(ui, &resp, rect, radius);
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
         resp.on_hover_text(tip)
     } else {

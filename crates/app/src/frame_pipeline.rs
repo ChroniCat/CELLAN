@@ -1874,7 +1874,10 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ui.add_space(4.0);
                         // 显式折叠 / 展开功能区按钮 (^ / v)
                         let collapsed = host.ctx().chrome.ribbon_collapsed;
-                        let (cb, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+                        let (cb, cresp) = ui.allocate_exact_size(
+                            Vec2::splat(crate::tokens::size::BTN_H),
+                            Sense::click(),
+                        );
                         ui_kit::a11y_name(
                             &cresp,
                             if collapsed {
@@ -1892,7 +1895,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             ui_kit::lerp_color(Color32::TRANSPARENT, ribbon_pal.hover_on_page, c_hov)
                         };
                         if c_bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(cb, 4.0, c_bg);
+                            ui.painter().rect_filled(cb, crate::tokens::radius::PILL, c_bg);
                         }
                         let cc = cb.center();
                         let st = Stroke::new(
@@ -1918,6 +1921,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 st,
                             );
                         }
+                        ui_kit::focus_ring(ui, &cresp, cb, crate::tokens::radius::PILL);
                         if cresp
                             .on_hover_text(if collapsed {
                                 crate::i18n::pick("展开功能区", "Expand Ribbon")
@@ -1931,11 +1935,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             st.chrome.ribbon_popup = None;
                             st.chrome.ribbon_sub = None;
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(crate::tokens::space::M);
                         let (sep_right, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-                        ui.painter().rect_filled(sep_right, 0.0, ribbon_pal.card_border);
-                        ui.add_space(4.0);
+                        ui.painter()
+                            .rect_filled(sep_right, 0.0, ribbon_pal.chrome_separator());
+                        ui.add_space(crate::tokens::space::M);
+                        let members_open = host.ctx_mut().dialogs.collab_chart_app.members_open;
                         let net_state = {
                             let r = host.ctx();
                             r.net.as_ref().map(|net| {
@@ -1960,12 +1966,14 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 } else {
                                     format!("协作中 · {}人", peer_count)
                                 };
-                                if ui_kit::labeled_tint(
+                                if ui_kit::top_bar_action_pill(
                                     ui,
-                                    Icon::Share,
+                                    "top_share_live",
                                     &live_label,
-                                    if crate::i18n::is_en() { 108.0 } else { 100.0 },
-                                    ribbon_pal.accent,
+                                    ui_kit::TopBarPillStyle::ShareLive {
+                                        open: members_open,
+                                        peers: peer_count,
+                                    },
                                     if hosting {
                                         crate::i18n::pick(
                                             "正在共享当前表格（仅此文件，不共享本地文件夹）；点击复制邀请或管理成员",
@@ -1984,16 +1992,15 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     st.dialogs.collab_chart_app.members_open =
                                         !st.dialogs.collab_chart_app.members_open;
                                 }
-                            } else if ui_kit::labeled_tint(
+                            } else if ui_kit::top_bar_action_pill(
                                 ui,
-                                Icon::Share,
+                                "top_share_alert",
                                 if room_lost {
                                     crate::i18n::pick("协作已断开", "Disconnected")
                                 } else {
                                     crate::i18n::pick("连接中断", "Reconnecting")
                                 },
-                                if crate::i18n::is_en() { 112.0 } else { 96.0 },
-                                ribbon_pal.err_fg,
+                                ui_kit::TopBarPillStyle::ShareAlert { open: members_open },
                                 crate::i18n::pick(
                                     "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
                                     "Collaboration disconnected; edits are saved locally. Click to reconnect or take over host.",
@@ -2003,12 +2010,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             {
                                 host.ctx_mut().dialogs.collab_chart_app.members_open = true;
                             }
-                        } else if ui_kit::labeled_tint(
+                        } else if ui_kit::top_bar_action_pill(
                             ui,
-                            Icon::Share,
+                            "top_share_idle",
                             crate::i18n::pick("共享", "Share"),
-                            64.0,
-                            ribbon_pal.accent,
+                            ui_kit::TopBarPillStyle::ShareIdle { open: members_open },
                             crate::i18n::pick(
                                 "仅共享当前这一个表格到局域网（不共享文件夹，一键发邀请给其他用户实时协作）",
                                 "Share this workbook over LAN for real-time collaboration (single file only).",
@@ -2020,61 +2026,59 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             st.dialogs.collab_chart_app.members_open =
                                 !st.dialogs.collab_chart_app.members_open;
                         }
-                        let cmt_bg = ui.painter().add(egui::Shape::Noop);
-                        let cmt_resp = ui_kit::labeled_w(
+                        ui.add_space(crate::tokens::space::M);
+                        let (comments_open, comment_count) = {
+                            let r = host.ctx();
+                            let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments);
+                            let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, |sh| {
+                                if sh.threads.is_empty() {
+                                    sh.notes.len()
+                                } else {
+                                    let overlap = sh
+                                        .threads
+                                        .keys()
+                                        .filter(|k| sh.notes.contains_key(k))
+                                        .count();
+                                    sh.notes.len().saturating_sub(overlap) + sh.threads.len()
+                                }
+                            });
+                            (open, cnt)
+                        };
+                        if ui_kit::top_bar_action_pill(
                             ui,
-                            Icon::Comment,
+                            "top_comments",
                             crate::i18n::pick("批注", "Comments"),
-                            if crate::i18n::is_en() { 86.0 } else { 54.0 },
+                            ui_kit::TopBarPillStyle::CommentGhost {
+                                active: comments_open,
+                                count: comment_count,
+                            },
                             crate::i18n::pick(
                                 "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
                                 "Toggle Comments panel (Shift+F2 to edit active cell comment)",
                             ),
-                        );
-                        if host.ctx().app.is_non_ai_sidebar_open(RightSidebarSlot::Comments) {
-                            ui.painter().set(
-                                cmt_bg,
-                                egui::Shape::rect_filled(
-                                    cmt_resp.rect,
-                                    4.0,
-                                    if ribbon_dark {
-                                        ribbon_pal.info_bg
-                                    } else {
-                                        ribbon_pal.accent_tint
-                                    },
-                                ),
-                            );
-                        }
-                        if cmt_resp.clicked() {
+                        )
+                        .clicked()
+                        {
                             host.toggle_comments_panel();
                         }
-                        let ai_tint = ribbon_pal.brand_ink();
-                        let ai_bg = ui.painter().add(egui::Shape::Noop);
-                        let ai_resp = ui_kit::labeled_tint(
+                        ui.add_space(crate::tokens::space::M);
+                        let ai_open = host.ctx().ai.open;
+                        if ui_kit::top_bar_action_pill(
                             ui,
-                            Icon::AiSparkle,
+                            "top_ai",
                             crate::i18n::pick("AI 助手", "AI Assistant"),
-                            if crate::i18n::is_en() { 96.0 } else { 74.0 },
-                            ai_tint,
+                            ui_kit::TopBarPillStyle::AiBrand { active: ai_open },
                             crate::i18n::pick(
                                 "打开内置 AI 助手（Ctrl+Shift+A）",
                                 "Open built-in AI Assistant (Ctrl+Shift+A)",
                             ),
-                        );
-                        if host.ctx().ai.open {
-                            ui.painter().set(
-                                ai_bg,
-                                egui::Shape::rect_filled(
-                                    ai_resp.rect,
-                                    4.0,
-                                    ribbon_pal.info_bg,
-                                ),
-                            );
-                        }
-                        if ai_resp.clicked() {
+                        )
+                        .clicked()
+                        {
                             host.toggle_ai_assistant(None);
                         }
                         if host.ctx().wb.has_vba {
+                            ui.add_space(crate::tokens::space::M);
                             ui.label(
                                 egui::RichText::new(crate::i18n::pick(
                                     "含宏（保留不执行）",
