@@ -405,188 +405,285 @@ impl SheetApp {
         let mut cancel = false;
         // 在画控件之前读回车：单行 TextEdit 拿到焦点后会消费这个按键事件
         let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let pal = theme::palette();
         let dlg_out = ui_kit::window(
             ctx,
             tr("插入函数", "Insert Function"),
-            if en { 660.0_f32 } else { 620.0_f32 },
+            if en { 680.0_f32 } else { 640.0_f32 },
         )
             .open(&mut open)
             .resizable(true)
+            .collapsible(false)
             .block_background(self.editor.wiz_pick.is_none())
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let cur_cat = if w.cat.is_empty() {
-                        tr("全部", "All").to_string()
-                    } else {
-                        fn_category_label(&w.cat).to_string()
-                    };
-                    let cat_w = if en { 164.0_f32 } else { 140.0_f32 };
-                    let cat_row_w = if en { 152.0_f32 } else { 120.0_f32 };
-                    ui_kit::combo_box_custom(ui, "fn_wizard_cat", &cur_cat, cat_w, |ui, close| {
-                        if ui_kit::combo_option_row(ui, tr("全部", "All"), w.cat.is_empty(), cat_row_w).clicked() {
-                            w.cat.clear();
-                            *close = true;
-                        }
-                        for c in sheetcore::formula::fncat::CATEGORIES {
-                            if ui_kit::combo_option_row(ui, fn_category_label(c), w.cat == *c, cat_row_w).clicked() {
-                                w.cat = (*c).to_string();
-                                *close = true;
-                            }
-                        }
-                    });
-                    ui.label(tr("搜索函数", "Search"));
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut w.query)
-                            .desired_width(220.0)
-                            .hint_text(tr("输入函数名或首字母", "Type function name or prefix")),
-                    );
-                    ui_kit::autofocus(ui, &search);
-                    ui.weak(if en {
-                        format!("{} functions", list.len())
-                    } else {
-                        format!("{} 个", list.len())
-                    });
-                });
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 330.0),
-                    egui::Layout::left_to_right(egui::Align::TOP),
-                    |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_width(250.0)
-                        .id_salt("fn_wizard_list")
-                        .max_height(300.0)
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(300.0)
-                        .show(ui, |ui| {
-                            ui.set_min_width(244.0);
-                            // 关键：ScrollArea 会继承外层 horizontal 的布局，
-                            // 不显式 vertical 的话数百行会被排成一行（窗口宽 4 万像素）
-                            ui.vertical(|ui| {
-                                for name in &list {
-                                    let label = if en {
-                                        format!(
-                                            "{name:<16} {}",
-                                            fn_category_label(sheetcore::formula::fncat::category(name))
-                                        )
-                                    } else {
-                                        format!("{name:<14} {}", function_desc(name))
-                                    };
-                                    let resp = ui.selectable_label(w.name == **name, label);
-                                    if w.name == **name && !w.scrolled {
-                                        // 打开时把当前函数滚进视野（和 Excel 的对话框一致）
-                                        resp.scroll_to_me(Some(egui::Align::Center));
-                                        w.scrolled = true;
-                                    }
-                                    if resp.clicked() {
-                                        w.name = (*name).to_string();
-                                        w.args.clear();
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // 顶部筛选与搜索条卡片
+                ui_kit::dialog_card_frame(pal)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let cur_cat = if w.cat.is_empty() {
+                                tr("全部", "All").to_string()
+                            } else {
+                                fn_category_label(&w.cat).to_string()
+                            };
+                            let cat_w = if en { 164.0_f32 } else { 140.0_f32 };
+                            let cat_row_w = if en { 152.0_f32 } else { 120.0_f32 };
+                            ui_kit::combo_box_custom(ui, "fn_wizard_cat", &cur_cat, cat_w, |ui, close| {
+                                if ui_kit::combo_option_row(ui, tr("全部", "All"), w.cat.is_empty(), cat_row_w).clicked() {
+                                    w.cat.clear();
+                                    *close = true;
+                                }
+                                for c in sheetcore::formula::fncat::CATEGORIES {
+                                    if ui_kit::combo_option_row(ui, fn_category_label(c), w.cat == *c, cat_row_w).clicked() {
+                                        w.cat = (*c).to_string();
+                                        *close = true;
                                     }
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(tr("搜索函数", "Search"))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let search = ui_kit::singleline_edit(ui, &mut w.query, |te| {
+                                te.desired_width(220.0)
+                                    .hint_text(tr("输入函数名或首字母", "Type function name or prefix"))
+                            });
+                            ui_kit::autofocus(ui, &search);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let count_txt = if en {
+                                    format!("{} functions", list.len())
+                                } else {
+                                    format!("{} 个函数", list.len())
+                                };
+                                egui::Frame::NONE
+                                    .fill(pal.card_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(count_txt)
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_weak),
+                                        );
+                                    });
+                            });
                         });
-                    ui.separator();
+                    });
+
+                // 主体双栏：左侧函数列表 + 右侧签名与参数详情卡片
+                let total_w = ui.available_width();
+                let left_w = 256.0_f32;
+                let right_w = (total_w - left_w - 8.0).max(280.0);
+                ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_min_width(if en { 316.0_f32 } else { 280.0_f32 });
-                        ui.set_max_width(if en { 340.0_f32 } else { 300.0_f32 });
-                        ui.horizontal(|ui| {
-                            ui.heading(&w.name);
-                            let url = if en {
+                        ui.set_width(left_w);
+                        ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("fn_wizard_list")
+                                .max_height(316.0)
+                                .auto_shrink([false, false])
+                                .min_scrolled_height(316.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                    for name in &list {
+                                        let selected = w.name == **name;
+                                        let sec = if en {
+                                            fn_category_label(sheetcore::formula::fncat::category(name))
+                                        } else {
+                                            function_desc(name)
+                                        };
+                                        let font = if selected {
+                                            ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                        } else {
+                                            egui::FontId::proportional(ui_kit::T_BODY)
+                                        };
+                                        let ink = if selected && !pal.theme.is_dark() {
+                                            pal.accent_hover
+                                        } else {
+                                            pal.text
+                                        };
+                                        let resp = ui_kit::dialog_option_row(
+                                            ui,
+                                            23.0,
+                                            selected,
+                                            name,
+                                            ink,
+                                            font,
+                                            Some((sec, pal.text_weak, false)),
+                                        );
+                                        if selected && !w.scrolled {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                            w.scrolled = true;
+                                        }
+                                        if resp.clicked() {
+                                            w.name = (*name).to_string();
+                                            w.args.clear();
+                                        }
+                                    }
+                                });
+                        });
+                    });
+
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(304.0);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&w.name)
+                                        .font(ui_kit::bold(15.0))
+                                        .color(pal.text),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let url = if en {
+                                        format!(
+                                            "https://support.microsoft.com/en-us/search/results?query={}%20function",
+                                            w.name
+                                        )
+                                    } else {
+                                        help_url(&w.name)
+                                    };
+                                    ui.hyperlink_to(tr("官方文档 ↗", "Help ↗"), url).on_hover_text(tr(
+                                        "在浏览器里打开这个函数的官方说明",
+                                        "Open official documentation for this function in your browser",
+                                    ));
+                                });
+                            });
+                            let desc_txt = if en {
                                 format!(
-                                    "https://support.microsoft.com/en-us/search/results?query={}%20function",
-                                    w.name
+                                    "Category: {}",
+                                    fn_category_label(sheetcore::formula::fncat::category(&w.name))
                                 )
                             } else {
-                                help_url(&w.name)
+                                function_desc(&w.name).to_string()
                             };
-                            ui.hyperlink_to(tr("帮助", "Help"), url).on_hover_text(tr(
-                                "在浏览器里打开这个函数的官方说明",
-                                "Open official documentation for this function in your browser",
-                            ));
-                        });
-                        if en {
-                            ui.label(format!(
-                                "Category: {}",
-                                fn_category_label(sheetcore::formula::fncat::category(&w.name))
-                            ));
-                        } else {
-                            ui.label(function_desc(&w.name));
-                        }
-                        ui.add_space(4.0);
-                        let sig = formula_signature(&w.name);
-                        let sig_disp = if en {
-                            sig.replace("(参数…)", "(args…)")
-                        } else {
-                            sig
-                        };
-                        ui.label(egui::RichText::new(sig_disp).monospace());
-                        ui.add_space(6.0);
-                        let base_labels = fn_arg_names(&w.name);
-                        if base_labels.is_empty() && w.args.is_empty() {
-                            ui.weak(tr(
-                                "签名不固定：参数直接在编辑框里输入。",
-                                "Variable signature: enter arguments directly in the formula bar.",
-                            ));
-                        } else {
-                            // 绝不截断已有参数（例如 4 参 SUM 或 5 参 SUMIFS）；
-                            // 可变长函数在末尾槽位非空时自动追加下一组可选输入槽。
-                            if w.args.len() < base_labels.len() {
-                                w.args.resize(base_labels.len(), String::new());
-                            }
-                            if fn_is_variadic(&w.name)
-                                && w.args.len() < 255
-                                && w.args.last().is_some_and(|s| !s.trim().is_empty())
-                            {
-                                let step = fn_variadic_step(&w.name);
-                                let target = (w.args.len() + step).min(255);
-                                w.args.resize(target, String::new());
-                            }
-                            let labels = fn_arg_labels_for(&w.name, w.args.len());
-                            egui::ScrollArea::vertical()
-                                .id_salt("fn_wizard_args_scroll")
-                                .max_height(190.0)
-                                .auto_shrink([false, true])
+                            ui.label(
+                                egui::RichText::new(desc_txt)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let sig = formula_signature(&w.name);
+                            let sig_disp = if en {
+                                sig.replace("(参数…)", "(args…)")
+                            } else {
+                                sig
+                            };
+                            egui::Frame::NONE
+                                .fill(pal.page_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
-                                    egui::Grid::new("fn_wizard_args")
-                                        .num_columns(3)
-                                        .spacing([8.0, 6.0])
-                                        .show(ui, |ui| {
-                                            for i in 0..w.args.len() {
-                                                let label = labels
-                                                    .get(i)
-                                                    .map(|s| s.as_str())
-                                                    .unwrap_or("arg（可选）");
-                                                ui.label(fn_arg_plain(label));
-                                                ui.add_sized(
-                                                    [if en { 160.0_f32 } else { 140.0_f32 }, 22.0_f32],
-                                                    egui::TextEdit::singleline(&mut w.args[i])
-                                                        .hint_text(if label.ends_with("（可选）") {
-                                                            tr("可空", "Optional")
-                                                        } else {
-                                                            ""
-                                                        }),
-                                                );
-                                                if ui
-                                                    .small_button(tr("拾取", "Pick"))
-                                                    .on_hover_text(tr(
-                                                        "点这里，然后在表格里拖选区域（支持切表）",
-                                                        "Click here, then drag to select a range on the sheet (supports switching sheets)",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    pick_req = Some(i);
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(sig_disp)
+                                                .monospace()
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
-                        }
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(fn_formula_from_args(&w.name, &w.args))
-                                .monospace()
-                                .color(theme::palette().accent),
-                        );
+
+                            let base_labels = fn_arg_names(&w.name);
+                            if base_labels.is_empty() && w.args.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "签名不固定：参数直接在编辑框里输入。",
+                                        "Variable signature: enter arguments directly in the formula bar.",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                            } else {
+                                if w.args.len() < base_labels.len() {
+                                    w.args.resize(base_labels.len(), String::new());
+                                }
+                                if fn_is_variadic(&w.name)
+                                    && w.args.len() < 255
+                                    && w.args.last().is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    let step = fn_variadic_step(&w.name);
+                                    let target = (w.args.len() + step).min(255);
+                                    w.args.resize(target, String::new());
+                                }
+                                let labels = fn_arg_labels_for(&w.name, w.args.len());
+                                let arg_w = if en { 164.0_f32 } else { 150.0_f32 };
+                                ui_kit::style_list_scrollbar(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("fn_wizard_args_scroll")
+                                    .max_height(172.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("fn_wizard_args")
+                                            .num_columns(3)
+                                            .spacing([8.0, 6.0])
+                                            .show(ui, |ui| {
+                                                for i in 0..w.args.len() {
+                                                    let label = labels
+                                                        .get(i)
+                                                        .map(|s| s.as_str())
+                                                        .unwrap_or("arg（可选）");
+                                                    ui.label(
+                                                        egui::RichText::new(fn_arg_plain(label))
+                                                            .size(ui_kit::T_SMALL)
+                                                            .color(pal.text_weak),
+                                                    );
+                                                    let hint = if label.ends_with("（可选）") {
+                                                        tr("可空", "Optional")
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    let _ = ui_kit::singleline_edit(ui, &mut w.args[i], |te| {
+                                                        te.desired_width(arg_w).hint_text(hint)
+                                                    });
+                                                    if ui_kit::compact_button(ui, tr("拾取", "Pick"))
+                                                        .on_hover_text(tr(
+                                                            "点这里，然后在表格里拖选区域（支持切表）",
+                                                            "Click here, then drag to select a range on the sheet (supports switching sheets)",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pick_req = Some(i);
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            }
+                            egui::Frame::NONE
+                                .fill(pal.accent_tint)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.accent_border()))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(fn_formula_from_args(&w.name, &w.args))
+                                                .monospace()
+                                                .size(ui_kit::T_SMALL)
+                                                .color(if pal.theme.is_dark() {
+                                                    pal.text
+                                                } else {
+                                                    pal.accent
+                                                }),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
                     });
                 });
                 // Enter = 确定（Excel 里在向导里回车就是确定）

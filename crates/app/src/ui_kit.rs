@@ -5048,6 +5048,378 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
     ui.add_space(4.0);
 }
 
+/// 统一对话框分组卡片容器（Fluent 柔和次表面 + 1px 边框 + 6px 圆角）。
+pub fn dialog_card_frame(pal: crate::theme::ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface_subtle())
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+/// 统一对话框内嵌列表框容器（凹陷 `page_bg` 表面 + 1px 边框 + 6px 圆角）。
+pub fn dialog_list_frame(pal: crate::theme::ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(4))
+}
+
+/// 统一对话框卡片小节标题（Medium 字重，单独绘制 galley 保持精确标签匹配）。
+pub fn dialog_section_title(ui: &mut egui::Ui, title: &str) {
+    let pal = crate::theme::palette();
+    ui.label(
+        RichText::new(title)
+            .font(medium_in(ui.ctx(), T_BODY))
+            .color(pal.text),
+    );
+}
+
+/// 绘制 Fluent 风格选中项背景与左侧主题强调条。
+pub fn paint_dialog_row_bg(
+    ui: &egui::Ui,
+    rect: Rect,
+    resp: &Response,
+    selected: bool,
+    pal: crate::theme::ThemePalette,
+) {
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("dlg_row_hov"), !selected && resp.hovered());
+    if selected {
+        let stroke_col = if is_hc { pal.accent } else { pal.accent_border() };
+        ui.painter().rect(
+            rect,
+            5.0,
+            pal.accent_tint,
+            Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let bar_h = (rect.height() - 10.0).clamp(10.0, 16.0);
+        let bar = Rect::from_center_size(
+            egui::pos2(rect.left() + 4.5, rect.center().y),
+            Vec2::new(3.0, bar_h),
+        );
+        ui.painter().rect_filled(bar, 1.5, pal.accent);
+    } else {
+        let bg = lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 5.0, bg);
+        }
+    }
+}
+
+/// 单列导航/选项行：整行点击、柔绿高亮 + 左侧主题强调竖条 + Medium 字重。
+pub fn dialog_nav_row(ui: &mut egui::Ui, width: f32, height: f32, selected: bool, label: &str) -> Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(40.0), height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_dialog_row_bg(ui, rect, &resp, selected, pal);
+    let font = if selected {
+        medium_in(ui.ctx(), T_BODY)
+    } else {
+        FontId::proportional(T_BODY)
+    };
+    let ink = if selected && !pal.theme.is_dark() {
+        pal.accent_hover
+    } else {
+        pal.text
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 11.0, rect.center().y), galley.size())
+        .min;
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)))
+        .galley_with_override_text_color(text_pos, galley, ink);
+    focus_ring(ui, &resp, rect, 5.0);
+    a11y_name(&resp, label, ui.is_enabled(), Some(selected));
+    resp
+}
+
+/// 全宽双栏可选项行：整行统一高亮与点击，左右独立绘制 galley（不重叠省略 + 溢出提示）。
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_option_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    primary: &str,
+    primary_col: Color32,
+    primary_font: FontId,
+    secondary: Option<(&str, Color32, bool)>,
+) -> Response {
+    let pal = crate::theme::palette();
+    let row_w = ui.available_width().max(60.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_dialog_row_bg(ui, rect, &resp, selected, pal);
+
+    let p_galley = ui
+        .painter()
+        .layout_no_wrap(primary.to_owned(), primary_font, Color32::PLACEHOLDER);
+    let p_w = p_galley.size().x;
+    let p_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 11.0, rect.center().y), p_galley.size())
+        .min;
+    let p_clip = Rect::from_min_max(
+        rect.min,
+        egui::pos2((rect.right() - 8.0).max(rect.left() + 12.0), rect.bottom()),
+    );
+    ui.painter()
+        .with_clip_rect(p_clip)
+        .galley_with_override_text_color(p_pos, p_galley, primary_col);
+
+    let mut sec_elided = false;
+    if let Some((sec_txt, sec_col, sec_mono)) = secondary {
+        let sec_max_w = (rect.width() - 26.0 - p_w).max(0.0);
+        if sec_max_w >= 16.0 && !sec_txt.is_empty() {
+            let sec_font = if sec_mono {
+                FontId::monospace(T_SMALL)
+            } else {
+                FontId::proportional(T_SMALL)
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(sec_txt.to_owned(), sec_font, sec_col);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(sec_max_w);
+            let s_galley = ui.painter().layout_job(job);
+            sec_elided = s_galley.elided;
+            let s_pos = Align2::RIGHT_CENTER
+                .anchor_size(egui::pos2(rect.right() - 8.0, rect.center().y), s_galley.size())
+                .min;
+            let s_clip = Rect::from_min_max(
+                egui::pos2((rect.left() + 14.0 + p_w).min(rect.right() - 8.0), rect.top()),
+                rect.max,
+            );
+            ui.painter()
+                .with_clip_rect(s_clip)
+                .galley(s_pos, s_galley, sec_col);
+        }
+    }
+
+    focus_ring(ui, &resp, rect, 5.0);
+    a11y_name(&resp, primary, ui.is_enabled(), Some(selected));
+    if sec_elided {
+        if let Some((sec_txt, _, _)) = secondary {
+            return resp.on_hover_text(sec_txt);
+        }
+    }
+    resp
+}
+
+/// Fluent 紧凑芯片/快捷胶囊按钮（替代裸 `small_button` / `selectable_label` / `radio`）。
+pub fn dialog_chip(
+    ui: &mut egui::Ui,
+    active: bool,
+    label: &str,
+    mono: bool,
+    height: f32,
+    tip: &str,
+) -> Response {
+    let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
+    let font = if mono {
+        FontId::monospace(T_SMALL)
+    } else if active {
+        medium_in(ui.ctx(), T_BODY)
+    } else {
+        FontId::proportional(T_BODY)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let pad_x = if mono {
+        7.0
+    } else if height <= 21.5 {
+        6.5
+    } else {
+        9.0
+    };
+    let w = (galley.size().x + pad_x * 2.0).max(if mono {
+        26.0
+    } else if height <= 21.5 {
+        30.0
+    } else {
+        36.0
+    });
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(w, height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("dlg_chip_hov"), enabled && !active && resp.hovered());
+    let bg = if !enabled {
+        pal.surface_subtle()
+    } else if active {
+        pal.accent_tint
+    } else if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        lerp_color(pal.card_bg, pal.hover, hov_t)
+    };
+    let border = if !enabled {
+        pal.card_border
+    } else if active || resp.has_focus() {
+        pal.accent
+    } else {
+        lerp_color(pal.card_border, pal.text_muted, hov_t)
+    };
+    ui.painter().rect(
+        rect,
+        4.0,
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if !enabled {
+        disabled_color(pal)
+    } else if active {
+        if pal.theme.is_dark() { pal.text } else { pal.accent }
+    } else {
+        pal.text
+    };
+    let pos = Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley_with_override_text_color(pos, galley, ink);
+    focus_ring(ui, &resp, rect, 4.0);
+    a11y_name(&resp, label, enabled, Some(active));
+    if !tip.is_empty() {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 内联分段选择器（用于 2–5 个互斥枚举项：方向、页序、运算、布局、分隔模式等）。
+pub fn dialog_segmented_pills<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: Option<T>,
+    items: &[(T, &str)],
+) -> Option<T> {
+    let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let mut picked = None;
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                for &(val, label) in items {
+                    let active = current == Some(val);
+                    let font = if active {
+                        medium_in(ui.ctx(), T_SMALL)
+                    } else {
+                        FontId::proportional(T_SMALL)
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+                    let w = (galley.size().x + 16.0).max(40.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let hov_t = anim_hover(ui.ctx(), resp.id.with("dlg_seg_hov"), !active && resp.hovered());
+                    if active {
+                        let (fill, ink) = if is_hc {
+                            active_tab_colors(pal)
+                        } else {
+                            (pal.card_bg, if pal.theme.is_dark() { pal.text } else { pal.accent })
+                        };
+                        let border = if is_hc { pal.page_bg } else { pal.accent_border() };
+                        ui.painter().rect(
+                            rect,
+                            4.0,
+                            fill,
+                            Stroke::new(1.0_f32, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+                        ui.painter().galley_with_override_text_color(pos, galley, ink);
+                    } else {
+                        let bg = lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, 4.0, bg);
+                        }
+                        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+                        ui.painter().galley_with_override_text_color(
+                            pos,
+                            galley,
+                            lerp_color(pal.text_weak, pal.text, hov_t),
+                        );
+                    }
+                    focus_ring(ui, &resp, rect, 4.0);
+                    a11y_name(&resp, label, ui.is_enabled(), Some(active));
+                    if resp.clicked() {
+                        picked = Some(val);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+fn compact_button_impl(ui: &mut egui::Ui, label: &str, danger: bool) -> Response {
+    let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
+    let hover_border = if danger { pal.err_fg } else { pal.accent };
+    let text_col = if !enabled {
+        pal.text_weak
+    } else if danger {
+        pal.err_fg
+    } else {
+        pal.text
+    };
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = pal.card_bg;
+            w.inactive.bg_fill = pal.card_bg;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
+            w.hovered.weak_bg_fill = if danger { pal.err_bg } else { pal.hover };
+            w.hovered.bg_fill = if danger { pal.err_bg } else { pal.hover };
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, hover_border);
+            w.active.weak_bg_fill = if danger { pal.err_bg } else { pal.pressed };
+            w.active.bg_fill = if danger { pal.err_bg } else { pal.pressed };
+            w.active.bg_stroke = Stroke::new(1.0_f32, hover_border);
+            let btn = egui::Button::new(
+                RichText::new(label)
+                    .color(text_col)
+                    .size(crate::tokens::text::SMALL),
+            )
+            .corner_radius(5.0)
+            .min_size(Vec2::new(0.0, 24.0));
+            let btn = if enabled {
+                btn
+            } else {
+                btn.fill(pal.page_bg).stroke(Stroke::new(1.0_f32, pal.card_border))
+            };
+            ui.add(btn)
+        })
+        .inner;
+    button_focus_ring(ui, &resp);
+    resp
+}
+
+/// 紧凑型 Fluent 次级操作按钮（24pt 高，保留原生 `Role::Button` 与禁用可访问态）。
+pub fn compact_button(ui: &mut egui::Ui, label: &str) -> Response {
+    compact_button_impl(ui, label, false)
+}
+
+/// 紧凑型 Fluent 危险操作按钮（如删除规则，24pt 高，悬停提示红框）。
+pub fn compact_danger_button(ui: &mut egui::Ui, label: &str) -> Response {
+    compact_button_impl(ui, label, true)
+}
+
 /// 表单的一行：定宽字段名 + 内容
 pub fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     let label_w = if crate::i18n::is_en() {

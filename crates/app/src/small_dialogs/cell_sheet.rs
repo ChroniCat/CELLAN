@@ -795,228 +795,257 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                 ],
             );
             egui_ctx.data_mut(|d| d.insert_temp(tab_id, tab));
-            ui.vertical(|ui| {
-                ui.set_min_height(176.0);
-                match tab {
-                    0 => {
-                        use sheetcore::dv::{DvKind, DvOp};
-                        if ctx.data_dlg.dv_edit_meta.extend_notice {
-                            ui.colored_label(
-                                theme::palette().accent,
-                                tr(
-                                    "选区包含已有验证规则，点击「确定」将扩展到整个选区",
-                                    "Selection contains existing validation. Click OK to extend it to the entire selection.",
-                                ),
-                            );
-                        }
-                        dv_choice(
-                            ui,
-                            tr("允许", "Allow"),
-                            &mut draft.kind,
-                            &[
-                                DvKind::Any,
-                                DvKind::Whole,
-                                DvKind::Decimal,
-                                DvKind::List,
-                                DvKind::Date,
-                                DvKind::Time,
-                                DvKind::TextLength,
-                                DvKind::Custom,
-                            ],
-                            dv_kind_label,
-                        );
-                        ui.push_id(("dv_tab_0", draft.kind as u8, draft.op as u8), |ui| {
-                            match draft.kind {
-                                DvKind::Whole
-                                | DvKind::Decimal
-                                | DvKind::Date
-                                | DvKind::Time
-                                | DvKind::TextLength => {
-                                    dv_choice(
-                                        ui,
-                                        tr("数据", "Data"),
-                                        &mut draft.op,
-                                        &[
-                                            DvOp::Between,
-                                            DvOp::NotBetween,
-                                            DvOp::Equal,
-                                            DvOp::NotEqual,
-                                            DvOp::Greater,
-                                            DvOp::Less,
-                                            DvOp::GreaterEq,
-                                            DvOp::LessEq,
-                                        ],
-                                        dv_op_label,
-                                    );
-                                    let paired = draft.op.needs_pair();
-                                    ui.push_id("dv_f1", |ui| {
-                                        dv_text(
-                                            ui,
-                                            if paired {
-                                                tr("最小值", "Minimum")
-                                            } else {
-                                                tr("值", "Value")
-                                            },
-                                            &mut draft.f1,
-                                            "",
+            let pal = theme::palette();
+            ui_kit::dialog_card_frame(pal)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(152.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    match tab {
+                        0 => {
+                            use sheetcore::dv::{DvKind, DvOp};
+                            if ctx.data_dlg.dv_edit_meta.extend_notice {
+                                egui::Frame::NONE
+                                    .fill(pal.accent_tint)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.accent_border()))
+                                    .corner_radius(5.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tr(
+                                                    "选区包含已有验证规则，点击「确定」将扩展到整个选区",
+                                                    "Selection contains existing validation. Click OK to extend it to the entire selection.",
+                                                ))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(if pal.theme.is_dark() {
+                                                    pal.text
+                                                } else {
+                                                    pal.accent
+                                                }),
+                                            )
+                                            .wrap(),
                                         );
                                     });
-                                    ui.push_id("dv_f2", |ui| {
-                                        ui.add_enabled_ui(paired, |ui| {
+                            }
+                            dv_choice(
+                                ui,
+                                tr("允许", "Allow"),
+                                &mut draft.kind,
+                                &[
+                                    DvKind::Any,
+                                    DvKind::Whole,
+                                    DvKind::Decimal,
+                                    DvKind::List,
+                                    DvKind::Date,
+                                    DvKind::Time,
+                                    DvKind::TextLength,
+                                    DvKind::Custom,
+                                ],
+                                dv_kind_label,
+                            );
+                            ui.push_id(("dv_tab_0", draft.kind as u8, draft.op as u8), |ui| {
+                                match draft.kind {
+                                    DvKind::Whole
+                                    | DvKind::Decimal
+                                    | DvKind::Date
+                                    | DvKind::Time
+                                    | DvKind::TextLength => {
+                                        dv_choice(
+                                            ui,
+                                            tr("数据", "Data"),
+                                            &mut draft.op,
+                                            &[
+                                                DvOp::Between,
+                                                DvOp::NotBetween,
+                                                DvOp::Equal,
+                                                DvOp::NotEqual,
+                                                DvOp::Greater,
+                                                DvOp::Less,
+                                                DvOp::GreaterEq,
+                                                DvOp::LessEq,
+                                            ],
+                                            dv_op_label,
+                                        );
+                                        let paired = draft.op.needs_pair();
+                                        ui.push_id("dv_f1", |ui| {
                                             dv_text(
                                                 ui,
-                                                tr("最大值", "Maximum"),
-                                                &mut draft.f2,
                                                 if paired {
-                                                    ""
+                                                    tr("最小值", "Minimum")
                                                 } else {
-                                                    tr(
-                                                        "仅介于/不介于时使用",
-                                                        "Only used for between / not between",
-                                                    )
+                                                    tr("值", "Value")
                                                 },
+                                                &mut draft.f1,
+                                                "",
                                             );
                                         });
-                                    });
-                                }
-                                DvKind::List => {
-                                    ui.push_id("dv_list_src", |ui| {
-                                        dv_text(
-                                            ui,
-                                            tr("来源", "Source"),
-                                            &mut draft.f1,
-                                            tr(
-                                                "甲,乙,丙 或 $A$1:$A$5",
-                                                "Yes,No,Maybe or $A$1:$A$5",
-                                            ),
-                                        );
-                                    });
-                                    ui.checkbox(
-                                        &mut draft.show_dropdown,
-                                        tr("显示下拉箭头", "In-cell dropdown"),
-                                    );
-                                    ui.checkbox(
-                                        &mut draft.multi_select,
-                                        tr("允许多选", "Allow multiple selections"),
-                                    );
-                                    if draft.multi_select {
-                                        export_copy = ui
-                                            .button(tr(
-                                                "确定并导出免加载项 Excel 副本…",
-                                                "OK & Export Add-in-Free Excel Copy...",
-                                            ))
-                                            .on_hover_text(tr(
-                                                "在副本的下拉框中选择下一步的完整结果，追加或移除一项",
-                                                "Pick the next combined value from the copy's dropdown to add or remove an item",
-                                            ))
-                                            .clicked();
+                                        ui.push_id("dv_f2", |ui| {
+                                            ui.add_enabled_ui(paired, |ui| {
+                                                dv_text(
+                                                    ui,
+                                                    tr("最大值", "Maximum"),
+                                                    &mut draft.f2,
+                                                    if paired {
+                                                        ""
+                                                    } else {
+                                                        tr(
+                                                            "仅介于/不介于时使用",
+                                                            "Only used for between / not between",
+                                                        )
+                                                    },
+                                                );
+                                            });
+                                        });
                                     }
-                                    if draft.multi_select
-                                        && ui
-                                            .button(tr(
-                                                "导出 Windows Excel 多选加载项…",
-                                                "Export Windows Excel Multi-Select Add-in...",
-                                            ))
-                                            .on_hover_text(tr(
-                                                "安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项",
-                                                "Once installed, selecting an item again in desktop Excel's dropdown toggles it",
-                                            ))
-                                            .clicked()
-                                    {
-                                        match excel_multiselect_addin::export() {
-                                            Ok(Some(dir)) => {
-                                                *ctx.status = if en {
-                                                    format!(
-                                                        "Exported Excel multi-select add-in: {}",
-                                                        dir.display()
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "已导出 Excel 多选加载项：{}",
-                                                        dir.display()
-                                                    )
-                                                };
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => *ctx.status = e.to_string(),
+                                    DvKind::List => {
+                                        ui.push_id("dv_list_src", |ui| {
+                                            dv_text(
+                                                ui,
+                                                tr("来源", "Source"),
+                                                &mut draft.f1,
+                                                tr(
+                                                    "甲,乙,丙 或 $A$1:$A$5",
+                                                    "Yes,No,Maybe or $A$1:$A$5",
+                                                ),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(
+                                                &mut draft.show_dropdown,
+                                                tr("显示下拉箭头", "In-cell dropdown"),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.checkbox(
+                                                &mut draft.multi_select,
+                                                tr("允许多选", "Allow multiple selections"),
+                                            );
+                                        });
+                                        if draft.multi_select {
+                                            ui.horizontal_wrapped(|ui| {
+                                                export_copy = ui_kit::compact_button(
+                                                    ui,
+                                                    tr(
+                                                        "确定并导出免加载项 Excel 副本…",
+                                                        "OK & Export Add-in-Free Excel Copy...",
+                                                    ),
+                                                )
+                                                .on_hover_text(tr(
+                                                    "在副本的下拉框中选择下一步的完整结果，追加或移除一项",
+                                                    "Pick the next combined value from the copy's dropdown to add or remove an item",
+                                                ))
+                                                .clicked();
+                                                if ui_kit::compact_button(
+                                                    ui,
+                                                    tr(
+                                                        "导出 Windows Excel 多选加载项…",
+                                                        "Export Windows Excel Multi-Select Add-in...",
+                                                    ),
+                                                )
+                                                .on_hover_text(tr(
+                                                    "安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项",
+                                                    "Once installed, selecting an item again in desktop Excel's dropdown toggles it",
+                                                ))
+                                                .clicked()
+                                                {
+                                                    match excel_multiselect_addin::export() {
+                                                        Ok(Some(dir)) => {
+                                                            *ctx.status = if en {
+                                                                format!(
+                                                                    "Exported Excel multi-select add-in: {}",
+                                                                    dir.display()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "已导出 Excel 多选加载项：{}",
+                                                                    dir.display()
+                                                                )
+                                                            };
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(e) => *ctx.status = e.to_string(),
+                                                    }
+                                                }
+                                            });
                                         }
                                     }
+                                    DvKind::Custom => {
+                                        ui.push_id("dv_custom_formula", |ui| {
+                                            dv_text(
+                                                ui,
+                                                tr("公式", "Formula"),
+                                                &mut draft.f1,
+                                                tr("例如 MOD(A1,2)=0", "e.g. =MOD(A1,2)=0"),
+                                            );
+                                        });
+                                    }
+                                    DvKind::Any => {}
                                 }
-                                DvKind::Custom => {
-                                    ui.push_id("dv_custom_formula", |ui| {
-                                        dv_text(
-                                            ui,
-                                            tr("公式", "Formula"),
-                                            &mut draft.f1,
-                                            tr("例如 MOD(A1,2)=0", "e.g. =MOD(A1,2)=0"),
-                                        );
-                                    });
-                                }
-                                DvKind::Any => {}
-                            }
-                        });
-                        ui.add_enabled(
-                            draft.kind != DvKind::Any,
-                            egui::Checkbox::new(
-                                &mut draft.allow_blank,
-                                tr("忽略空值", "Ignore blank"),
-                            ),
-                        );
-                        if ctx.data_dlg.dv_edit_meta.has_other_same {
-                            ui.checkbox(
-                                &mut ctx.data_dlg.dv_edit_meta.apply_to_same,
-                                tr(
-                                    "对有同样设置的其它所有单元格应用这些更改",
-                                    "Apply these changes to all other cells with the same settings",
+                            });
+                            ui.add_enabled(
+                                draft.kind != DvKind::Any,
+                                egui::Checkbox::new(
+                                    &mut draft.allow_blank,
+                                    tr("忽略空值", "Ignore blank"),
                                 ),
                             );
+                            if ctx.data_dlg.dv_edit_meta.has_other_same {
+                                ui.checkbox(
+                                    &mut ctx.data_dlg.dv_edit_meta.apply_to_same,
+                                    tr(
+                                        "对有同样设置的其它所有单元格应用这些更改",
+                                        "Apply these changes to all other cells with the same settings",
+                                    ),
+                                );
+                            }
+                        }
+                        1 => {
+                            ui.push_id("dv_tab_1", |ui| {
+                                ui.checkbox(
+                                    &mut draft.show_prompt,
+                                    tr("显示输入提示", "Show input message when cell is selected"),
+                                );
+                                ui.add_enabled_ui(draft.show_prompt, |ui| {
+                                    ui.push_id("dv_prompt_title", |ui| {
+                                        dv_text(ui, tr("提示标题", "Title"), &mut draft.prompt_title, "");
+                                    });
+                                    ui.push_id("dv_prompt_msg", |ui| {
+                                        dv_text(ui, tr("提示内容", "Message"), &mut draft.prompt_msg, "");
+                                    });
+                                });
+                            });
+                        }
+                        _ => {
+                            use sheetcore::dv::DvStyle;
+                            ui.push_id("dv_tab_2", |ui| {
+                                ui.checkbox(
+                                    &mut draft.show_error,
+                                    tr(
+                                        "显示错误警告",
+                                        "Show error alert after invalid data is entered",
+                                    ),
+                                );
+                                ui.add_enabled_ui(draft.show_error, |ui| {
+                                    dv_choice(
+                                        ui,
+                                        tr("样式", "Style"),
+                                        &mut draft.error_style,
+                                        &[DvStyle::Stop, DvStyle::Warning, DvStyle::Information],
+                                        dv_style_label,
+                                    );
+                                    ui.push_id("dv_err_title", |ui| {
+                                        dv_text(ui, tr("出错标题", "Title"), &mut draft.error_title, "");
+                                    });
+                                    ui.push_id("dv_err_msg", |ui| {
+                                        dv_text(ui, tr("出错说明", "Message"), &mut draft.error_msg, "");
+                                    });
+                                });
+                            });
                         }
                     }
-                    1 => {
-                        ui.push_id("dv_tab_1", |ui| {
-                            ui.checkbox(
-                                &mut draft.show_prompt,
-                                tr("显示输入提示", "Show input message when cell is selected"),
-                            );
-                            ui.add_enabled_ui(draft.show_prompt, |ui| {
-                                ui.push_id("dv_prompt_title", |ui| {
-                                    dv_text(ui, tr("提示标题", "Title"), &mut draft.prompt_title, "");
-                                });
-                                ui.push_id("dv_prompt_msg", |ui| {
-                                    dv_text(ui, tr("提示内容", "Message"), &mut draft.prompt_msg, "");
-                                });
-                            });
-                        });
-                    }
-                    _ => {
-                        use sheetcore::dv::DvStyle;
-                        ui.push_id("dv_tab_2", |ui| {
-                            ui.checkbox(
-                                &mut draft.show_error,
-                                tr(
-                                    "显示错误警告",
-                                    "Show error alert after invalid data is entered",
-                                ),
-                            );
-                            ui.add_enabled_ui(draft.show_error, |ui| {
-                                dv_choice(
-                                    ui,
-                                    tr("样式", "Style"),
-                                    &mut draft.error_style,
-                                    &[DvStyle::Stop, DvStyle::Warning, DvStyle::Information],
-                                    dv_style_label,
-                                );
-                                ui.push_id("dv_err_title", |ui| {
-                                    dv_text(ui, tr("出错标题", "Title"), &mut draft.error_title, "");
-                                });
-                                ui.push_id("dv_err_msg", |ui| {
-                                    dv_text(ui, tr("出错说明", "Message"), &mut draft.error_msg, "");
-                                });
-                            });
-                        });
-                    }
-                }
-            });
+                });
             ui_kit::footer_split(
                 ui,
                 |ui| {
@@ -1663,37 +1692,38 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         )
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            dlg_section(ui, tr("链接", "Link"));
-            hyperlink_field(ui, en, tr("地址", "Address"), |ui| {
-                let mut r = ui.add(
-                    egui::TextEdit::singleline(&mut url)
-                        .desired_width(ui.available_width())
-                        .hint_text(tr(
+            let pal = theme::palette();
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_kit::dialog_section_title(ui, tr("链接属性", "Link"));
+                hyperlink_field(ui, en, tr("地址", "Address"), |ui| {
+                    let w = ui.available_width();
+                    let r = ui_kit::singleline_edit(ui, &mut url, |te| {
+                        te.desired_width(w).hint_text(tr(
                             "https://... 或 #Sheet2!A1 或 #A10",
                             "https://... or #Sheet2!A1 or #A10",
-                        )),
-                );
-                ui_kit::text_edit_context_menu(ui, &mut r, &mut url, false, false);
-                ui_kit::autofocus(ui, &r);
-            });
-            hyperlink_field(ui, en, tr("显示文字", "Text to display"), |ui| {
-                let mut r =
-                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width()));
-                ui_kit::text_edit_context_menu(ui, &mut r, &mut text, false, false);
-            });
-            hyperlink_field(ui, en, tr("屏幕提示", "ScreenTip"), |ui| {
-                let mut r = ui.add(
-                    egui::TextEdit::singleline(&mut tooltip)
-                        .desired_width(ui.available_width())
-                        .hint_text(tr(
+                        ))
+                    });
+                    ui_kit::autofocus(ui, &r);
+                });
+                hyperlink_field(ui, en, tr("显示文字", "Text to display"), |ui| {
+                    let w = ui.available_width();
+                    let _ = ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w));
+                });
+                hyperlink_field(ui, en, tr("屏幕提示", "ScreenTip"), |ui| {
+                    let w = ui.available_width();
+                    let _ = ui_kit::singleline_edit(ui, &mut tooltip, |te| {
+                        te.desired_width(w).hint_text(tr(
                             "可选：悬停时显示的提示文字",
                             "Optional: text shown on hover",
-                        )),
-                );
-                ui_kit::text_edit_context_menu(ui, &mut r, &mut tooltip, false, false);
+                        ))
+                    });
+                });
             });
             if !ctx.formula_dlg.link_err.is_empty() {
-                ui.colored_label(theme::palette().err_fg, &ctx.formula_dlg.link_err);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, &ctx.formula_dlg.link_err, "");
             }
             ui_kit::footer_split(
                 ui,

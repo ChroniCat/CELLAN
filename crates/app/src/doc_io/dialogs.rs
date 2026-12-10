@@ -618,42 +618,55 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
     let mut cancel_export = false;
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    ui_kit::window(ctx, tr("导出 CSV / 文本", "Export CSV / Text"), 380.0)
+    let pal = theme::palette();
+    ui_kit::window(ctx, tr("导出 CSV / 文本", "Export CSV / Text"), if en { 448.0 } else { 420.0 })
         .open(&mut open_win)
         .resizable(false)
+        .collapsible(false)
         .show(ctx, |ui| {
-            crate::dlg_section(ui, tr("文件编码", "File Encoding"));
-            ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("文件编码", "File Encoding"));
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
                 for (code, zh, en_lbl) in [
-                    (0u8, "UTF-8 (带 BOM，Excel 默认)", "UTF-8 (with BOM, Excel default)"),
-                    (1, "UTF-8 (无 BOM)", "UTF-8 (no BOM)"),
+                    (0u8, "UTF-8（带 BOM，Excel 默认推荐）", "UTF-8 (with BOM, Excel default)"),
+                    (1, "UTF-8（无 BOM）", "UTF-8 (no BOM)"),
                     (2, "GB18030 / GBK", "GB18030 / GBK"),
                     (3, "UTF-16 LE", "UTF-16 LE"),
                 ] {
                     ui.radio_value(&mut d.encoding, code, tr(zh, en_lbl));
                 }
             });
-            crate::dlg_section(ui, tr("字段分隔符", "Delimiter"));
-            ui.horizontal_wrapped(|ui| {
-                for (code, zh, en_lbl) in [
-                    (0u8, "逗号 (,)", "Comma (,)"),
-                    (1, "分号 (;)", "Semicolon (;)"),
-                    (2, "制表符 (Tab)", "Tab"),
-                    (3, "竖线 (|)", "Pipe (|)"),
-                    (4, "自定义", "Custom"),
-                ] {
-                    ui.radio_value(&mut d.delim, code, tr(zh, en_lbl));
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("字段分隔符", "Delimiter"));
+                ui.add_space(4.0);
+                if let Some(picked) = ui_kit::dialog_segmented_pills(
+                    ui,
+                    Some(d.delim),
+                    &[
+                        (0u8, tr("逗号 (,)", "Comma (,)")),
+                        (1, tr("分号 (;)", "Semicolon (;)")),
+                        (2, tr("制表符 (Tab)", "Tab")),
+                        (3, tr("竖线 (|)", "Pipe (|)")),
+                        (4, tr("自定义", "Custom")),
+                    ],
+                ) {
+                    d.delim = picked;
+                }
+                if d.delim == 4 {
+                    ui.add_space(6.0);
+                    ui_kit::field(ui, tr("分隔字符", "Character"), |ui| {
+                        let _ = ui_kit::singleline_edit(ui, &mut d.custom_delim, |te| {
+                            te.desired_width(64.0)
+                        });
+                    });
                 }
             });
-            if d.delim == 4 {
-                ui_kit::field(ui, tr("分隔字符", "Character"), |ui| {
-                    let mut r =
-                        ui.add(egui::TextEdit::singleline(&mut d.custom_delim).desired_width(60.0));
-                    ui_kit::text_edit_context_menu(ui, &mut r, &mut d.custom_delim, false, false);
-                });
-            }
             if !d.msg.is_empty() {
-                ui.colored_label(theme::palette().err_fg, &d.msg);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.msg, "");
             }
             let (ok, cancel) = ui_kit::footer_ok_cancel(
                 ui,
@@ -779,113 +792,270 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let mut changed = false;
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 600.0)
+    let pal = theme::palette();
+    ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 620.0)
         .open(&mut win_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(600.0)
+        .default_width(620.0)
         .show(ctx, |ui| {
-            ui.label(if en {
-                format!("File: {}", dlg.path.display())
-            } else {
-                format!("文件：{}", dlg.path.display())
-            });
-            if loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        egui::RichText::new(tr("正在读取 CSV…", "Reading CSV…"))
-                            .size(12.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-            }
-            ui.add_enabled_ui(!loading, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tr("编码", "Encoding"));
-                    let label = match dlg.enc {
-                        None => tr("自动", "Auto").to_string(),
-                        Some(e) => e.id().to_string(),
-                    };
-                    ui_kit::combo_box_custom(ui, "csv_enc", &label, 148.0, |ui, close| {
-                        if ui_kit::combo_option_row(
-                            ui,
-                            tr("自动（BOM/UTF-8/GB18030）", "Auto (BOM/UTF-8/GB18030)"),
-                            dlg.enc.is_none(),
-                            184.0,
-                        )
-                        .clicked()
-                        {
-                            dlg.enc = None;
-                            changed = true;
-                            *close = true;
-                        }
-                        for e in [
-                            sheetcore::csv::Encoding::Utf8,
-                            sheetcore::csv::Encoding::Utf16Le,
-                            sheetcore::csv::Encoding::Gb18030,
-                        ] {
-                            if ui_kit::combo_option_row(ui, e.id(), dlg.enc == Some(e), 184.0)
-                                .clicked()
-                            {
-                                dlg.enc = Some(e);
-                                changed = true;
-                                *close = true;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.label(tr("引号", "Quote"));
-                    let mut q = dlg.quote.to_string();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut q).desired_width(28.0))
-                        .changed()
-                    {
-                        if let Some(c) = q.chars().next() {
-                            dlg.quote = c;
-                            changed = true;
-                        }
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut dlg.header, tr("首行是表头", "First row is header"));
-                })
-            });
-            ui.label(tr(
-                "勾选下面的列按文本导入（保留 00123、18 位账号这类前导零）：",
-                "Check columns to import as text (preserves leading zeros like 00123 or 18-digit IDs):",
-            ));
-            egui::ScrollArea::both()
-                .max_height(260.0)
-                .auto_shrink([false, true])
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // 顶部文件信息卡（单行中间省略 + 悬停完整路径 + 右侧预览统计/加载态）
+            let full_path = dlg.path.display().to_string();
+            let short_path = crate::small_dialogs::elide_middle(&full_path, 56);
+            let preview_rows = dlg.preview().len();
+            let cols = dlg.cols;
+            ui_kit::dialog_card_frame(pal)
+                .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    egui::Grid::new("csv_preview").striped(true).show(ui, |ui| {
-                        let cols = dlg.cols;
-                        for c in 0..cols {
-                            let mut on = dlg.text_cols.contains(&(c as u32));
-                            let col_lbl = if en {
-                                format!("Col {}", c + 1)
-                            } else {
-                                format!("第 {} 列", c + 1)
-                            };
-                            if ui.checkbox(&mut on, col_lbl).changed() {
-                                if on {
-                                    dlg.text_cols.insert(c as u32);
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        egui::Frame::NONE
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.card_border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr("文件", "File"))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                );
+                            });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&short_path)
+                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
+                                    .color(pal.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&full_path);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if loading {
+                                ui.label(
+                                    egui::RichText::new(tr("正在读取 CSV…", "Reading CSV…"))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                );
+                                ui.spinner();
+                            } else if cols > 0 {
+                                let summary = if en {
+                                    format!("{preview_rows} rows × {cols} cols")
                                 } else {
-                                    dlg.text_cols.remove(&(c as u32));
+                                    format!("预览 {preview_rows} 行 × {cols} 列")
+                                };
+                                egui::Frame::NONE
+                                    .fill(pal.accent_tint)
+                                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(summary)
+                                                .size(ui_kit::T_SMALL)
+                                                .color(if pal.theme.is_dark() {
+                                                    pal.text
+                                                } else {
+                                                    pal.accent
+                                                }),
+                                        );
+                                    });
+                            }
+                        });
+                    });
+                });
+
+            // 解析参数卡（编码 / 引号 / 首行表头）
+            ui.add_enabled_ui(!loading, |ui| {
+                ui_kit::dialog_card_frame(pal)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(tr("编码", "Encoding"))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let label = match dlg.enc {
+                                None => tr("自动", "Auto").to_string(),
+                                Some(e) => e.id().to_string(),
+                            };
+                            ui_kit::combo_box_custom(ui, "csv_enc", &label, 148.0, |ui, close| {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    tr("自动（BOM/UTF-8/GB18030）", "Auto (BOM/UTF-8/GB18030)"),
+                                    dlg.enc.is_none(),
+                                    184.0,
+                                )
+                                .clicked()
+                                {
+                                    dlg.enc = None;
+                                    changed = true;
+                                    *close = true;
+                                }
+                                for e in [
+                                    sheetcore::csv::Encoding::Utf8,
+                                    sheetcore::csv::Encoding::Utf16Le,
+                                    sheetcore::csv::Encoding::Gb18030,
+                                ] {
+                                    if ui_kit::combo_option_row(
+                                        ui,
+                                        e.id(),
+                                        dlg.enc == Some(e),
+                                        184.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        dlg.enc = Some(e);
+                                        changed = true;
+                                        *close = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(tr("引号", "Quote"))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let mut q = dlg.quote.to_string();
+                            if ui_kit::singleline_edit(ui, &mut q, |te| te.desired_width(32.0))
+                                .changed()
+                            {
+                                if let Some(c) = q.chars().next() {
+                                    dlg.quote = c;
+                                    changed = true;
                                 }
                             }
-                        }
-                        ui.end_row();
-                        for row in dlg.preview() {
-                            for c in 0..cols {
-                                ui.label(row.get(c).map_or("", String::as_str));
-                            }
-                            ui.end_row();
-                        }
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut dlg.header, tr("首行是表头", "First row is header"));
+                        });
                     });
+            });
+
+            // 全宽带边框数据预览表格
+            ui.label(
+                egui::RichText::new(tr(
+                    "勾选下方列标题将按「文本」导入（完整保留 00123、18 位账号等前导零与精度）：",
+                    "Check column headers to import as text (preserves leading zeros like 00123 or 18-digit IDs):",
+                ))
+                .size(ui_kit::T_SMALL)
+                .color(pal.text_weak),
+            );
+            ui_kit::dialog_list_frame(pal)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    let table_avail = ui.available_width().max(240.0);
+                    ui.set_width(table_avail);
+                    ui_kit::style_list_scrollbar(ui);
+                    let col_min_w = if cols > 0 {
+                        ((table_avail - 42.0 - (cols as f32) * 12.0) / cols as f32).clamp(108.0, 260.0)
+                    } else {
+                        120.0
+                    };
+                    egui::ScrollArea::both()
+                        .id_salt("csv_preview_scroll")
+                        .max_height(250.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(table_avail - 4.0);
+                            if cols == 0 {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "暂无可预览的数据列。",
+                                        "No columns available to preview.",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_muted),
+                                );
+                            } else {
+                                egui::Grid::new("csv_preview")
+                                    .striped(true)
+                                    .min_col_width(24.0)
+                                    .spacing([10.0, 5.0])
+                                    .show(ui, |ui| {
+                                        // 表头行：行号列 + 每列「按文本导入」勾选头
+                                        ui.label(
+                                            egui::RichText::new("#")
+                                                .monospace()
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_muted),
+                                        );
+                                        for c in 0..cols {
+                                            let mut on = dlg.text_cols.contains(&(c as u32));
+                                            let col_lbl = if en {
+                                                format!("Col {}", c + 1)
+                                            } else {
+                                                format!("第 {} 列", c + 1)
+                                            };
+                                            egui::Frame::NONE
+                                                .fill(if on { pal.accent_tint } else { pal.card_bg })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if on { pal.accent_border() } else { pal.card_border },
+                                                ))
+                                                .corner_radius(4.0)
+                                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(col_min_w);
+                                                    ui.horizontal(|ui| {
+                                                        if ui.checkbox(&mut on, col_lbl).changed() {
+                                                            if on {
+                                                                dlg.text_cols.insert(c as u32);
+                                                            } else {
+                                                                dlg.text_cols.remove(&(c as u32));
+                                                            }
+                                                        }
+                                                        if on {
+                                                            ui.label(
+                                                                egui::RichText::new(tr("文本", "Text"))
+                                                                    .size(10.0)
+                                                                    .color(if pal.theme.is_dark() {
+                                                                        pal.text
+                                                                    } else {
+                                                                        pal.accent
+                                                                    }),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                        ui.end_row();
+                                        for (ri, row) in dlg.preview().iter().enumerate() {
+                                            ui.label(
+                                                egui::RichText::new(format!("{}", ri + 1))
+                                                    .monospace()
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.text_muted),
+                                            );
+                                            let is_hdr = dlg.header && ri == 0;
+                                            for c in 0..cols {
+                                                let val = row.get(c).map_or("", String::as_str);
+                                                let rt = if is_hdr {
+                                                    egui::RichText::new(val)
+                                                        .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
+                                                        .color(pal.text)
+                                                } else {
+                                                    egui::RichText::new(val).color(pal.text)
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.set_min_width(col_min_w);
+                                                    ui.add(egui::Label::new(rt).truncate())
+                                                        .on_hover_text(val);
+                                                });
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
                 });
             if let Some(e) = &dlg.err {
-                ui.colored_label(theme::palette().err_fg, e);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, e, "");
             }
             let can_import = !loading && !changed && dlg.err.is_none();
             let (ok, cancel) = ui_kit::footer_ok_cancel(

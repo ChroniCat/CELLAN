@@ -143,67 +143,84 @@ pub(crate) fn show_cf_manager(
     let mut want_clear_all = false;
     let win_w = if en { 620.0_f32 } else { 560.0_f32 };
 
+    let pal = theme::palette();
     ui_kit::window(ctx, tr("条件格式规则管理器", "Conditional Formatting Rules Manager"), win_w)
         .open(&mut open)
         .default_width(win_w)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = 32.0;
                 if ui_kit::primary_button(ui, tr("新建规则", "New Rule")).clicked() {
                     want_new = true;
                 }
-                if ui
-                    .add_enabled(
-                        !state.blocks.is_empty(),
-                        egui::Button::new(tr("清除选区规则", "Clear Rules from Selection")),
+                ui.add_enabled_ui(!state.blocks.is_empty(), |ui| {
+                    if ui_kit::secondary_button(
+                        ui,
+                        tr("清除选区规则", "Clear Rules from Selection"),
                     )
                     .clicked()
-                {
-                    want_clear_sel = true;
-                }
-                if ui
-                    .add_enabled(
-                        !state.blocks.is_empty(),
-                        egui::Button::new(tr("清除整表规则", "Clear Rules from Sheet")),
+                    {
+                        want_clear_sel = true;
+                    }
+                    if ui_kit::secondary_button(
+                        ui,
+                        tr("清除整表规则", "Clear Rules from Sheet"),
                     )
                     .clicked()
-                {
-                    want_clear_all = true;
-                }
+                    {
+                        want_clear_all = true;
+                    }
+                });
             });
-            ui.separator();
             if state.dxf_unsupported {
-                ui.label(
-                    egui::RichText::new(tr(
-                        "注意：差异格式含未建模的边框方向（对角/内部/起止边），保存会丢掉这些边，无法无损编辑。",
-                        "Note: Differential formatting contains unmodeled border sides (diagonal/inside/start-end). Saving may drop those borders.",
-                    ))
-                    .color(theme::palette().warn_fg),
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    tr(
+                        "差异格式含未建模的边框方向（对角/内部/起止边）",
+                        "Differential formatting contains unmodeled border sides",
+                    ),
+                    tr(
+                        "保存可能会丢掉这些特殊边框，请谨慎编辑。",
+                        "Saving may drop diagonal/inside/start-end borders.",
+                    ),
                 );
-                ui.separator();
             }
             if state.unknown_ext {
-                ui.label(
-                    egui::RichText::new(tr(
-                        "注意：此表含高级扩展条件格式，保存时可能无法完整保留，请谨慎编辑。",
-                        "Note: This sheet contains advanced conditional formatting extensions that may not be fully preserved on save. Edit with caution.",
-                    ))
-                    .color(theme::palette().warn_fg),
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    tr(
+                        "此表含高级扩展条件格式",
+                        "This sheet contains advanced conditional formatting extensions",
+                    ),
+                    tr(
+                        "保存时可能无法完整保留扩展规则，请谨慎编辑。",
+                        "Extended rules may not be fully preserved on save. Edit with caution.",
+                    ),
                 );
-                ui.separator();
             }
             if state.blocks.is_empty() {
-                ui.label(tr(
-                    "当前工作表没有条件格式规则。",
-                    "No conditional formatting rules on this worksheet.",
-                ));
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "当前工作表没有条件格式规则，点击左上角「新建规则」开始添加。",
+                            "No conditional formatting rules on this worksheet. Click New Rule to add one.",
+                        ))
+                        .color(pal.text_weak),
+                    );
+                });
             }
             ui_kit::style_list_scrollbar(ui);
+            let scroll_max_h = (ui.ctx().screen_rect().height() - 160.0).clamp(160.0, 420.0);
             egui::ScrollArea::vertical()
                 .id_salt("cf_mgr_scroll")
-                .max_height(420.0)
+                .max_height(scroll_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     for (bi, blk) in state.blocks.iter().enumerate() {
                         let range_text = format_cf_block_ranges(&blk.ranges);
                         let mem_id = egui::Id::new(("cf_mgr_sqref", state.sheet_id, bi, &range_text));
@@ -212,71 +229,71 @@ pub(crate) fn show_cf_manager(
                                 .get_temp_mut_or_insert_with(mem_id, || range_text.clone())
                                 .clone()
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            let label = ui.label(
-                                egui::RichText::new(tr("应用于", "Applies to"))
-                                    .color(theme::palette().text_weak),
-                            );
-                            let resp = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut edit_sqref)
-                                        .desired_width(170.0),
-                                )
-                                .labelled_by(label.id);
-                            if resp.changed() {
-                                ui.memory_mut(|m| m.data.insert_temp(mem_id, edit_sqref.clone()));
-                            }
-                            if edit_sqref.trim() != range_text
-                                && ui.button(tr("应用区域", "Apply Range")).clicked()
-                            {
-                                range_apply = Some((bi, edit_sqref.clone()));
-                            }
-                            if ui.button(tr("定位", "Go To")).clicked() {
-                                if let Some(r) = blk.ranges.first() {
-                                    goto = Some(*r);
-                                }
-                            }
-                            if ui
-                                .add_enabled(bi > 0, egui::Button::new(tr("上移", "Move Up")))
-                                .clicked()
-                            {
-                                up = Some(bi);
-                            }
-                            if ui
-                                .add_enabled(
-                                    bi + 1 < state.blocks.len(),
-                                    egui::Button::new(tr("下移", "Move Down")),
-                                )
-                                .clicked()
-                            {
-                                down = Some(bi);
-                            }
-                        });
-                        for (ri, rule) in blk.rules.iter().enumerate() {
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "[{}] {}",
-                                    rule.priority,
-                                    describe_cf_kind(&rule.kind)
-                                ))
-                                .wrap(),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                let mut stop_v = rule.stop;
-                                if ui.checkbox(&mut stop_v, tr("命中即停", "Stop If True")).changed() {
-                                    toggle_stop = Some((bi, ri, stop_v));
-                                }
-                                if ui.button(tr("编辑", "Edit Rule")).clicked() {
-                                    edit_req = Some((bi, ri));
-                                }
-                                if ui.button(tr("删除", "Delete Rule")).clicked() {
-                                    del = Some((bi, ri));
+                        ui_kit::dialog_card_frame(pal)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = ui.label(
+                                        egui::RichText::new(tr("应用于", "Applies to"))
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text_weak),
+                                    );
+                                    let resp = ui_kit::singleline_edit(ui, &mut edit_sqref, |te| {
+                                        te.desired_width(146.0)
+                                    })
+                                    .labelled_by(label.id);
+                                    if resp.changed() {
+                                        ui.memory_mut(|m| m.data.insert_temp(mem_id, edit_sqref.clone()));
+                                    }
+                                    if edit_sqref.trim() != range_text
+                                        && ui_kit::compact_button(ui, tr("应用区域", "Apply Range")).clicked()
+                                    {
+                                        range_apply = Some((bi, edit_sqref.clone()));
+                                    }
+                                    if ui_kit::compact_button(ui, tr("定位", "Go To")).clicked() {
+                                        if let Some(r) = blk.ranges.first() {
+                                            goto = Some(*r);
+                                        }
+                                    }
+                                    ui.add_enabled_ui(bi > 0, |ui| {
+                                        if ui_kit::compact_button(ui, tr("上移", "Move Up")).clicked() {
+                                            up = Some(bi);
+                                        }
+                                    });
+                                    ui.add_enabled_ui(bi + 1 < state.blocks.len(), |ui| {
+                                        if ui_kit::compact_button(ui, tr("下移", "Move Down")).clicked() {
+                                            down = Some(bi);
+                                        }
+                                    });
+                                });
+                                for (ri, rule) in blk.rules.iter().enumerate() {
+                                    if ri > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.add(
+                                        egui::Label::new(format!(
+                                            "[{}] {}",
+                                            rule.priority,
+                                            describe_cf_kind(&rule.kind)
+                                        ))
+                                        .wrap(),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut stop_v = rule.stop;
+                                        if ui.checkbox(&mut stop_v, tr("命中即停", "Stop If True")).changed() {
+                                            toggle_stop = Some((bi, ri, stop_v));
+                                        }
+                                        if ui_kit::compact_button(ui, tr("编辑", "Edit Rule")).clicked() {
+                                            edit_req = Some((bi, ri));
+                                        }
+                                        if ui_kit::compact_danger_button(ui, tr("删除", "Delete Rule")).clicked() {
+                                            del = Some((bi, ri));
+                                        }
+                                    });
                                 }
                             });
-                        }
-                        if bi + 1 < state.blocks.len() {
-                            ui.separator();
-                        }
                     }
                 });
             if ui_kit::footer_close(ui, tr("关闭", "Close")) {
@@ -355,36 +372,45 @@ pub(crate) fn show_sort_warn_dialog(
     } else {
         tr("排序", "Sort")
     };
-    let win_w = if en { 460.0_f32 } else { 420.0_f32 };
+    let win_w = if en { 476.0_f32 } else { 440.0_f32 };
+    let pal = theme::palette();
     ui_kit::window(ctx, tr("排序提醒", "Sort Warning"), win_w)
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.label(tr(
-                "在所选区域周围发现相邻数据。由于未选定这些数据，它们不会随当前选区一起重排。您希望如何操作？",
-                "Data next to your selection was found. Since you have not selected this data, it will not be sorted. What do you want to do?",
-            ));
-            ui.add_space(6.0);
-            ui.radio_value(
-                &mut dlg.expand,
-                true,
-                if en {
-                    format!("Expand the selection ({expand_range}, recommended)")
-                } else {
-                    format!("扩展选定区域（{expand_range}，推荐：整行联动）")
-                },
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                tr("发现相邻数据列", "Adjacent data detected"),
+                tr(
+                    "在所选区域周围发现相邻数据。由于未选定这些数据，它们不会随当前选区一起重排。您希望如何操作？",
+                    "Data next to your selection was found. Since you have not selected this data, it will not be sorted. What do you want to do?",
+                ),
             );
-            ui.radio_value(
-                &mut dlg.expand,
-                false,
-                if en {
-                    format!("Continue with the current selection ({cur_range} only)")
-                } else {
-                    format!("以当前选定区域排序（仅 {cur_range}）")
-                },
-            );
-            ui.add_space(4.0);
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.radio_value(
+                    &mut dlg.expand,
+                    true,
+                    if en {
+                        format!("Expand the selection ({expand_range}, recommended)")
+                    } else {
+                        format!("扩展选定区域（{expand_range}，推荐：整行联动）")
+                    },
+                );
+                ui.radio_value(
+                    &mut dlg.expand,
+                    false,
+                    if en {
+                        format!("Continue with the current selection ({cur_range} only)")
+                    } else {
+                        format!("以当前选定区域排序（仅 {cur_range}）")
+                    },
+                );
+            });
             let (ok, cancel) = ui_kit::footer_ok_cancel(ui, primary_lbl, true, tr("取消", "Cancel"));
             if ok {
                 run = true;
@@ -511,85 +537,106 @@ pub(crate) fn show_data_dialog(
         None
     };
 
-    let win_w = if en { 480.0_f32 } else { 420.0_f32 };
+    let win_w = if en { 504.0_f32 } else { 456.0_f32 };
+    let pal = theme::palette();
     ui_kit::window(ctx, title, win_w)
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             let dlg = &mut *state.dlg;
             if dlg.tab == 0 {
-                ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
-                ui.checkbox(
-                    &mut dlg.sort_by_row,
-                    tr(
-                        "按行排序（以光标所在行为关键字，重排各列）",
-                        "Sort left to right (use the active row as the sort key)",
-                    ),
+                ui_kit::dialog_card_frame(pal)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
+                        ui.checkbox(
+                            &mut dlg.sort_by_row,
+                            tr(
+                                "按行排序（以光标所在行为关键字，重排各列）",
+                                "Sort left to right (use the active row as the sort key)",
+                            ),
+                        );
+                        if dlg.sort_by_row {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "Excel 里关键字行在「选项→按行排序」里选；这里用光标所在行代替",
+                                    "Uses the active row as the key row (equivalent to Excel's Sort Options → Sort left to right).",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        }
+                    });
+                ui.label(
+                    egui::RichText::new(tr(
+                        "按从上到下的顺序比较，可调级别：",
+                        "Sort priority from top to bottom (use arrows to reorder):",
+                    ))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
                 );
-                if dlg.sort_by_row {
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "Excel 里关键字行在「选项→按行排序」里选；这里用光标所在行代替",
-                            "Uses the active row as the key row (equivalent to Excel's Sort Options → Sort left to right).",
-                        ))
-                        .weak(),
-                    );
-                }
-                ui.separator();
-                ui.label(tr(
-                    "按从上到下的顺序比较，可调级别：",
-                    "Sort priority from top to bottom (use arrows to reorder):",
-                ));
                 let mut up: Option<usize> = None;
                 let mut down: Option<usize> = None;
                 let ord_w = if en { 104.0_f32 } else { 76.0_f32 };
-                egui::ScrollArea::vertical()
-                    .id_salt("sort_keys_scroll")
-                    .max_height(240.0)
-                    .auto_shrink([false, true])
+                ui_kit::dialog_list_frame(pal)
+                    .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
-                        for i in 0..dlg.keys.len() {
-                            let (c, asc, on) = &mut dlg.keys[i];
-                            let cid = *c;
-                            let mut is_on = *on;
-                            let mut is_asc = *asc;
-                            let col_text = sort_column_label(
-                                state.wb,
-                                state.sheet_idx,
-                                header_label_row,
-                                cid,
-                            );
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut is_on, col_text);
-                                ui_kit::combo_box(
-                                    ui,
-                                    ("ord", cid),
-                                    &mut is_asc,
-                                    &[
-                                        (true, tr("升序", "Ascending")),
-                                        (false, tr("降序", "Descending")),
-                                    ],
-                                    ord_w,
-                                );
-                                if ui
-                                    .add_enabled(is_on && i > 0, egui::Button::new("↑").small())
-                                    .clicked()
-                                {
-                                    up = Some(i);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        is_on && i + 1 < dlg.keys.len(),
-                                        egui::Button::new("↓").small(),
-                                    )
-                                    .clicked()
-                                {
-                                    down = Some(i);
+                        ui.set_width(ui.available_width());
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sort_keys_scroll")
+                            .max_height(210.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for i in 0..dlg.keys.len() {
+                                    let (c, asc, on) = &mut dlg.keys[i];
+                                    let cid = *c;
+                                    let mut is_on = *on;
+                                    let mut is_asc = *asc;
+                                    let col_text = sort_column_label(
+                                        state.wb,
+                                        state.sheet_idx,
+                                        header_label_row,
+                                        cid,
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut is_on, col_text);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_enabled_ui(
+                                                    is_on && i + 1 < dlg.keys.len(),
+                                                    |ui| {
+                                                        if ui_kit::compact_button(ui, "↓").clicked() {
+                                                            down = Some(i);
+                                                        }
+                                                    },
+                                                );
+                                                ui.add_enabled_ui(is_on && i > 0, |ui| {
+                                                    if ui_kit::compact_button(ui, "↑").clicked() {
+                                                        up = Some(i);
+                                                    }
+                                                });
+                                                ui_kit::combo_box(
+                                                    ui,
+                                                    ("ord", cid),
+                                                    &mut is_asc,
+                                                    &[
+                                                        (true, tr("升序", "Ascending")),
+                                                        (false, tr("降序", "Descending")),
+                                                    ],
+                                                    ord_w,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    dlg.keys[i] = (cid, is_asc, is_on);
                                 }
                             });
-                            dlg.keys[i] = (cid, is_asc, is_on);
-                        }
                     });
                 if let Some(i) = up {
                     dlg.keys.swap(i, i - 1);
@@ -597,347 +644,365 @@ pub(crate) fn show_data_dialog(
                 if let Some(i) = down {
                     dlg.keys.swap(i, i + 1);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(tr("排序依据", "Sort On"));
-                    let sort_mode_label = match dlg.sort_mode {
-                        1 => tr("中文拼音", "Chinese Pinyin"),
-                        2 => tr("自定义序列", "Custom List"),
-                        3 => tr("中文笔画", "Chinese Stroke"),
-                        4 => tr("按填充色", "Cell Color"),
-                        5 => tr("按字体色", "Font Color"),
-                        6 => tr("按单元格图标", "Cell Icon"),
-                        _ => tr("字典序", "Values (A-Z)"),
-                    };
-                    let mode_w = if en { 142.0_f32 } else { 112.0_f32 };
-                    let mode_row_w = if en { 130.0_f32 } else { 100.0_f32 };
-                    let _ = ui_kit::combo_box_custom(ui, "sortmode", sort_mode_label, mode_w, |ui, close| {
-                        for (val, lbl, tip) in [
-                            (0u8, tr("字典序", "Values (A-Z)"), None),
-                            (1, tr("中文拼音", "Chinese Pinyin"), None),
-                            (2, tr("自定义序列", "Custom List"), None),
-                            (
-                                3,
-                                tr("中文笔画", "Chinese Stroke"),
-                                Some(tr(
-                                    "按汉字笔画数顺序排列；未收录字符自动按拼音排序",
-                                    "Sort by Chinese character stroke count; unlisted characters fall back to Pinyin.",
-                                )),
-                            ),
-                            (4, tr("按填充色", "Cell Color"), None),
-                            (5, tr("按字体色", "Font Color"), None),
-                            (6, tr("按单元格图标", "Cell Icon"), None),
-                        ] {
-                            let mut row = ui_kit::combo_option_row(ui, lbl, dlg.sort_mode == val, mode_row_w);
-                            if let Some(t) = tip {
-                                row = row.on_hover_text(t);
+                ui_kit::dialog_card_frame(pal)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr("排序依据", "Sort On"))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let sort_mode_label = match dlg.sort_mode {
+                                1 => tr("中文拼音", "Chinese Pinyin"),
+                                2 => tr("自定义序列", "Custom List"),
+                                3 => tr("中文笔画", "Chinese Stroke"),
+                                4 => tr("按填充色", "Cell Color"),
+                                5 => tr("按字体色", "Font Color"),
+                                6 => tr("按单元格图标", "Cell Icon"),
+                                _ => tr("字典序", "Values (A-Z)"),
+                            };
+                            let mode_w = if en { 142.0_f32 } else { 116.0_f32 };
+                            let mode_row_w = if en { 130.0_f32 } else { 104.0_f32 };
+                            let _ = ui_kit::combo_box_custom(ui, "sortmode", sort_mode_label, mode_w, |ui, close| {
+                                for (val, lbl, tip) in [
+                                    (0u8, tr("字典序", "Values (A-Z)"), None),
+                                    (1, tr("中文拼音", "Chinese Pinyin"), None),
+                                    (2, tr("自定义序列", "Custom List"), None),
+                                    (
+                                        3,
+                                        tr("中文笔画", "Chinese Stroke"),
+                                        Some(tr(
+                                            "按汉字笔画数顺序排列；未收录字符自动按拼音排序",
+                                            "Sort by Chinese character stroke count; unlisted characters fall back to Pinyin.",
+                                        )),
+                                    ),
+                                    (4, tr("按填充色", "Cell Color"), None),
+                                    (5, tr("按字体色", "Font Color"), None),
+                                    (6, tr("按单元格图标", "Cell Icon"), None),
+                                ] {
+                                    let mut row = ui_kit::combo_option_row(ui, lbl, dlg.sort_mode == val, mode_row_w);
+                                    if let Some(t) = tip {
+                                        row = row.on_hover_text(t);
+                                    }
+                                    if row.clicked() {
+                                        dlg.sort_mode = val;
+                                        *close = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut dlg.case_sensitive, tr("区分大小写", "Case sensitive"));
+                        });
+                        if dlg.sort_mode == 2 {
+                            ui.horizontal(|ui| {
+                                ui.label(tr("序列", "Order"));
+                                let r = ui_kit::singleline_edit(ui, &mut dlg.custom, |te| {
+                                    te.desired_width(220.0)
+                                        .hint_text(tr("高,中,低", "High,Medium,Low"))
+                                });
+                                ui_kit::autofocus(ui, &r);
+                            });
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "序列里的项按书写顺序排，不在序列里的排在后面",
+                                    "Items in the list sort in the entered order; other values follow after.",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        } else if dlg.sort_mode == 6 {
+                            let rect = state.sel_rect;
+                            let mut choices = BTreeSet::new();
+                            let cf = &state.wb.sheet(state.sheet_idx).cf;
+                            for block in &cf.blocks {
+                                if !block.ranges.iter().any(|&(r1, c1, r2, c2)| {
+                                    r1 <= rect.2 && r2 >= rect.0 && c1 <= rect.3 && c2 >= rect.1
+                                }) {
+                                    continue;
+                                }
+                                for rule in &block.rules {
+                                    if let sheetcore::cf::CfKind::IconSet { set, .. } = &rule.kind
+                                        && let Some((_, levels)) = sheetcore::cf::IconMark::from_set(set)
+                                    {
+                                        choices.extend((0..levels).map(|i| (set.clone(), i)));
+                                    }
+                                }
                             }
-                            if row.clicked() {
-                                dlg.sort_mode = val;
-                                *close = true;
+                            if choices.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "选区没有条件格式图标",
+                                        "No conditional formatting icons in the selection.",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                            } else {
+                                if dlg.sort_icon.as_ref().is_none_or(|v| !choices.contains(v)) {
+                                    dlg.sort_icon = choices.first().cloned();
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (set, level) in choices {
+                                        let (style, levels) =
+                                            sheetcore::cf::IconMark::from_set(&set).unwrap();
+                                        let mark = sheetcore::cf::IconMark {
+                                            style,
+                                            levels,
+                                            idx: level,
+                                            show_value: true,
+                                            rule: (0, 0),
+                                        };
+                                        let active = dlg.sort_icon.as_ref() == Some(&(set.clone(), level));
+                                        let tip = if en {
+                                            format!(
+                                                "{} · Level {}",
+                                                crate::wps_menus::cf_icon_set_label(&set),
+                                                level + 1
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} · 第 {} 档",
+                                                crate::wps_menus::cf_icon_set_label(&set),
+                                                level + 1
+                                            )
+                                        };
+                                        let button = ui
+                                            .add_sized([27., 25.], egui::Button::new("").selected(active))
+                                            .on_hover_text(tip);
+                                        icons::draw_icon(ui.painter(), button.rect, &mark);
+                                        if button.clicked() {
+                                            dlg.sort_icon = Some((set, level));
+                                        }
+                                    }
+                                });
                             }
-                        }
-                    });
-                    ui.checkbox(&mut dlg.case_sensitive, tr("区分大小写", "Case sensitive"));
-                });
-                if dlg.sort_mode == 2 {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("序列", "Order"));
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut dlg.custom)
-                                .desired_width(220.0)
-                                .hint_text(tr("高,中,低", "High,Medium,Low")),
-                        );
-                        ui_kit::autofocus(ui, &r);
-                    });
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "序列里的项按书写顺序排，不在序列里的排在后面",
-                            "Items in the list sort in the entered order; other values follow after.",
-                        ))
-                        .weak(),
-                    );
-                } else if dlg.sort_mode == 6 {
-                    let rect = state.sel_rect;
-                    let mut choices = BTreeSet::new();
-                    let cf = &state.wb.sheet(state.sheet_idx).cf;
-                    for block in &cf.blocks {
-                        if !block.ranges.iter().any(|&(r1, c1, r2, c2)| {
-                            r1 <= rect.2 && r2 >= rect.0 && c1 <= rect.3 && c2 >= rect.1
-                        }) {
-                            continue;
-                        }
-                        for rule in &block.rules {
-                            if let sheetcore::cf::CfKind::IconSet { set, .. } = &rule.kind
-                                && let Some((_, levels)) = sheetcore::cf::IconMark::from_set(set)
-                            {
-                                choices.extend((0..levels).map(|i| (set.clone(), i)));
+                        } else if matches!(dlg.sort_mode, 4 | 5) {
+                            let primary_col = dlg
+                                .keys
+                                .iter()
+                                .find(|(_, _, on)| *on)
+                                .map(|(c, _, _)| *c)
+                                .unwrap_or(state.sel.1);
+                            let (r1, _, r2, _) = state.sel_rect;
+                            let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                                state.wb.sheet(state.sheet_idx),
+                                &state.wb.styles,
+                                state.wb.date_system,
+                                (r1, primary_col, r2.min(r1 + 5_000), primary_col),
+                                primary_col,
+                            );
+                            let cf = &state.wb.sheet(state.sheet_idx).cf;
+                            for dxf in &cf.dxfs {
+                                if let Some(fill) = dxf.fill && !meta.fill_colors.contains(&Some(fill)) {
+                                    meta.fill_colors.push(Some(fill));
+                                }
+                                if let Some(color) = dxf.color && !meta.font_colors.contains(&color) {
+                                    meta.font_colors.push(color);
+                                }
                             }
-                        }
-                    }
-                    if choices.is_empty() {
-                        ui.label(tr(
-                            "选区没有条件格式图标",
-                            "No conditional formatting icons in the selection.",
-                        ));
-                    } else {
-                        if dlg.sort_icon.as_ref().is_none_or(|v| !choices.contains(v)) {
-                            dlg.sort_icon = choices.first().cloned();
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            for (set, level) in choices {
-                                let (style, levels) =
-                                    sheetcore::cf::IconMark::from_set(&set).unwrap();
-                                let mark = sheetcore::cf::IconMark {
-                                    style,
-                                    levels,
-                                    idx: level,
-                                    show_value: true,
-                                    rule: (0, 0),
-                                };
-                                let active = dlg.sort_icon.as_ref() == Some(&(set.clone(), level));
-                                let tip = if en {
-                                    format!(
-                                        "{} · Level {}",
-                                        crate::wps_menus::cf_icon_set_label(&set),
-                                        level + 1
-                                    )
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(if dlg.sort_mode == 4 {
+                                    tr("排序填充色", "Sort Fill Color")
                                 } else {
-                                    format!(
-                                        "{} · 第 {} 档",
-                                        crate::wps_menus::cf_icon_set_label(&set),
-                                        level + 1
-                                    )
-                                };
-                                let button = ui
-                                    .add_sized([27., 25.], egui::Button::new("").selected(active))
-                                    .on_hover_text(tip);
-                                icons::draw_icon(ui.painter(), button.rect, &mark);
-                                if button.clicked() {
-                                    dlg.sort_icon = Some((set, level));
+                                    tr("排序字体色", "Sort Font Color")
+                                });
+                                let mut custom = dlg.sort_color_rgb.unwrap_or([255; 3]);
+                                if ui
+                                    .color_edit_button_srgb(&mut custom)
+                                    .on_hover_text(tr("指定颜色", "Pick color"))
+                                    .changed()
+                                {
+                                    dlg.sort_color_rgb = Some(custom);
                                 }
-                            }
-                        });
-                    }
-                } else if matches!(dlg.sort_mode, 4 | 5) {
-                    // 收集当前主排序列出现过的唯一填充色/字体色供点选置顶
-                    let primary_col = dlg
-                        .keys
-                        .iter()
-                        .find(|(_, _, on)| *on)
-                        .map(|(c, _, _)| *c)
-                        .unwrap_or(state.sel.1);
-                    let (r1, _, r2, _) = state.sel_rect;
-                    let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors(
-                        state.wb.sheet(state.sheet_idx),
-                        &state.wb.styles,
-                        state.wb.date_system,
-                        (r1, primary_col, r2.min(r1 + 5_000), primary_col),
-                        primary_col,
-                    );
-                    let cf = &state.wb.sheet(state.sheet_idx).cf;
-                    for dxf in &cf.dxfs {
-                        if let Some(fill) = dxf.fill && !meta.fill_colors.contains(&Some(fill)) {
-                            meta.fill_colors.push(Some(fill));
-                        }
-                        if let Some(color) = dxf.color && !meta.font_colors.contains(&color) {
-                            meta.font_colors.push(color);
-                        }
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(if dlg.sort_mode == 4 {
-                            tr("排序填充色", "Sort Fill Color")
-                        } else {
-                            tr("排序字体色", "Sort Font Color")
-                        });
-                        let mut custom = dlg.sort_color_rgb.unwrap_or([255; 3]);
-                        if ui
-                            .color_edit_button_srgb(&mut custom)
-                            .on_hover_text(tr("指定颜色", "Pick color"))
-                            .changed()
-                        {
-                            dlg.sort_color_rgb = Some(custom);
-                        }
-                        if dlg.sort_mode == 4 {
-                            for &fill in &meta.fill_colors {
-                                let active = dlg.sort_color_rgb == fill;
-                                let (sw, resp) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 18.0),
-                                    egui::Sense::click(),
-                                );
-                                let bg = fill
-                                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                    .unwrap_or(Color32::WHITE);
-                                ui.painter().rect_filled(sw, 2.0, bg);
-                                ui.painter().rect_stroke(
-                                    sw,
-                                    2.0,
-                                    Stroke::new(
-                                        if active { 2.0_f32 } else { 1.0_f32 },
-                                        if active {
-                                            theme::palette().accent
-                                        } else {
-                                            theme::palette().card_border
-                                        },
-                                    ),
-                                    egui::StrokeKind::Inside,
-                                );
-                                if resp.clicked() {
-                                    dlg.sort_color_rgb = fill;
+                                if dlg.sort_mode == 4 {
+                                    for &fill in &meta.fill_colors {
+                                        let active = dlg.sort_color_rgb == fill;
+                                        let (sw, resp) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let bg = fill
+                                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                            .unwrap_or(pal.card_bg);
+                                        ui.painter().rect_filled(sw, 2.0, bg);
+                                        ui.painter().rect_stroke(
+                                            sw,
+                                            2.0,
+                                            Stroke::new(
+                                                if active { 2.0_f32 } else { 1.0_f32 },
+                                                if active { pal.accent } else { pal.card_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if resp.clicked() {
+                                            dlg.sort_color_rgb = fill;
+                                        }
+                                    }
+                                } else {
+                                    for &fc in &meta.font_colors {
+                                        let active = dlg.sort_color_rgb == Some(fc);
+                                        let (sw, resp) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(sw, 2.0, pal.card_bg);
+                                        ui.painter().text(
+                                            sw.center(),
+                                            Align2::CENTER_CENTER,
+                                            "A",
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgb(fc[0], fc[1], fc[2]),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            sw,
+                                            2.0,
+                                            Stroke::new(
+                                                if active { 2.0_f32 } else { 1.0_f32 },
+                                                if active { pal.accent } else { pal.card_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if resp.clicked() {
+                                            dlg.sort_color_rgb = Some(fc);
+                                        }
+                                    }
                                 }
-                            }
-                        } else {
-                            for &fc in &meta.font_colors {
-                                let active = dlg.sort_color_rgb == Some(fc);
-                                let (sw, resp) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 18.0),
-                                    egui::Sense::click(),
-                                );
-                                ui.painter().rect_filled(sw, 2.0, Color32::WHITE);
-                                ui.painter().text(
-                                    sw.center(),
-                                    Align2::CENTER_CENTER,
-                                    "A",
-                                    FontId::proportional(11.0),
-                                    Color32::from_rgb(fc[0], fc[1], fc[2]),
-                                );
-                                ui.painter().rect_stroke(
-                                    sw,
-                                    2.0,
-                                    Stroke::new(
-                                        if active { 2.0_f32 } else { 1.0_f32 },
-                                        if active {
-                                            theme::palette().accent
-                                        } else {
-                                            theme::palette().card_border
-                                        },
-                                    ),
-                                    egui::StrokeKind::Inside,
-                                );
-                                if resp.clicked() {
-                                    dlg.sort_color_rgb = Some(fc);
-                                }
-                            }
+                            });
                         }
                     });
-                }
             } else {
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut dlg.split_fixed, false, tr("按分隔符", "Delimited"));
-                    ui.radio_value(&mut dlg.split_fixed, true, tr("按固定宽度", "Fixed width"));
-                });
-                if dlg.split_fixed {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("每列字符数", "Column widths"));
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut dlg.widths)
-                                .desired_width(140.0)
-                                .hint_text("10,20,15"),
+                if let Some(fixed) = ui_kit::dialog_segmented_pills(
+                    ui,
+                    Some(dlg.split_fixed),
+                    &[
+                        (false, tr("按分隔符", "Delimited")),
+                        (true, tr("按固定宽度", "Fixed width")),
+                    ],
+                ) {
+                    dlg.split_fixed = fixed;
+                }
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if dlg.split_fixed {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("每列字符数", "Column widths"));
+                            let r = ui_kit::singleline_edit(ui, &mut dlg.widths, |te| {
+                                te.desired_width(160.0).hint_text("10,20,15")
+                            });
+                            ui_kit::autofocus(ui, &r);
+                        });
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "从选中列左边开始按字符数切，剩余部分留在最后一列",
+                                "Split from the left by character counts; remaining text stays in the last column.",
+                            ))
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.text_weak),
                         );
-                        ui_kit::autofocus(ui, &r);
-                    });
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "从选中列左边开始按字符数切，剩余部分留在最后一列",
-                            "Split from the left by character counts; remaining text stays in the last column.",
-                        ))
-                        .weak(),
-                    );
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("主分隔符", "Delimiter"));
-                        let r = ui.add(egui::TextEdit::singleline(&mut dlg.delim).desired_width(48.0));
-                        ui_kit::autofocus(ui, &r);
-                        ui.label(tr("附加分隔符", "Extra delimiters"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.extra_delims)
-                                .desired_width(if en { 104.0_f32 } else { 90.0_f32 })
-                                .hint_text(tr("如 ;|空格", "e.g. ;| or space")),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        for (lbl, ch) in [
-                            (tr("制表符", "Tab"), '\t'),
-                            (tr("分号", "Semicolon"), ';'),
-                            (tr("逗号", "Comma"), ','),
-                            (tr("空格", "Space"), ' '),
-                        ] {
-                            let mut on =
-                                dlg.delim.contains(ch) || dlg.extra_delims.contains(ch);
-                            if ui.checkbox(&mut on, lbl).changed() {
-                                if on {
-                                    if !dlg.delim.contains(ch) && !dlg.extra_delims.contains(ch) {
-                                        if dlg.delim.is_empty() {
-                                            dlg.delim.push(ch);
-                                        } else {
-                                            dlg.extra_delims.push(ch);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("主分隔符", "Delimiter"));
+                            let r = ui_kit::singleline_edit(ui, &mut dlg.delim, |te| {
+                                te.desired_width(48.0)
+                            });
+                            ui_kit::autofocus(ui, &r);
+                            ui.label(tr("附加分隔符", "Extra delimiters"));
+                            let _ = ui_kit::singleline_edit(ui, &mut dlg.extra_delims, |te| {
+                                te.desired_width(if en { 104.0_f32 } else { 90.0_f32 })
+                                    .hint_text(tr("如 ;|空格", "e.g. ;| or space"))
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for (lbl, ch) in [
+                                (tr("制表符", "Tab"), '\t'),
+                                (tr("分号", "Semicolon"), ';'),
+                                (tr("逗号", "Comma"), ','),
+                                (tr("空格", "Space"), ' '),
+                            ] {
+                                let mut on =
+                                    dlg.delim.contains(ch) || dlg.extra_delims.contains(ch);
+                                if ui.checkbox(&mut on, lbl).changed() {
+                                    if on {
+                                        if !dlg.delim.contains(ch) && !dlg.extra_delims.contains(ch) {
+                                            if dlg.delim.is_empty() {
+                                                dlg.delim.push(ch);
+                                            } else {
+                                                dlg.extra_delims.push(ch);
+                                            }
                                         }
-                                    }
-                                } else {
-                                    dlg.delim.retain(|c| c != ch);
-                                    dlg.extra_delims.retain(|c| c != ch);
-                                    if dlg.delim.is_empty() {
-                                        if let Some(first) = dlg.extra_delims.chars().next() {
-                                            dlg.delim.push(first);
-                                            dlg.extra_delims.remove(0);
+                                    } else {
+                                        dlg.delim.retain(|c| c != ch);
+                                        dlg.extra_delims.retain(|c| c != ch);
+                                        if dlg.delim.is_empty() {
+                                            if let Some(first) = dlg.extra_delims.chars().next() {
+                                                dlg.delim.push(first);
+                                                dlg.extra_delims.remove(0);
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
+                        });
+                        ui.checkbox(
+                            &mut dlg.quote,
+                            tr(
+                                "引号内的分隔符不拆（\"\" 表示一个引号）",
+                                "Ignore delimiters inside quotes (\"\" escapes a quote)",
+                            ),
+                        );
+                        ui.checkbox(
+                            &mut dlg.merge_consecutive,
+                            tr(
+                                "连续分隔符当一个（多个空格不产生空列）",
+                                "Treat consecutive delimiters as one",
+                            ),
+                        );
+                    }
+                });
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("目标区域", "Destination"));
+                        let _ = ui_kit::singleline_edit(ui, &mut dlg.destination, |te| {
+                            te.desired_width(if en { 104.0_f32 } else { 90.0_f32 })
+                                .hint_text(tr("留空=原位", "Blank = in place"))
+                        });
+                        ui.label(tr("列格式", "Column formats"));
+                        let _ = ui_kit::singleline_edit(ui, &mut dlg.col_modes, |te| {
+                            te.desired_width(if en { 154.0_f32 } else { 140.0_f32 })
+                                .hint_text(tr("常规,文本,日期,跳过", "General,Text,Date,Skip"))
+                        });
                     });
-                    ui.checkbox(
-                        &mut dlg.quote,
-                        tr(
-                            "引号内的分隔符不拆（\"\" 表示一个引号）",
-                            "Ignore delimiters inside quotes (\"\" escapes a quote)",
-                        ),
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "按列从左到右写：常规 / 文本 / 日期 / 跳过（跳过=该列不导入，后面的列左移）",
+                            "Left-to-right formats: General / Text / Date / Skip (Skip omits the column).",
+                        ))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
                     );
                     ui.checkbox(
-                        &mut dlg.merge_consecutive,
+                        &mut dlg.detect_types,
                         tr(
-                            "连续分隔符当一个（多个空格不产生空列）",
-                            "Treat consecutive delimiters as one",
+                            "识别数字/日期（前导零保留为文本）",
+                            "Detect numbers & dates (preserve leading zeros as text)",
                         ),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    ui.label(tr("目标区域", "Destination"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.destination)
-                            .desired_width(if en { 104.0_f32 } else { 90.0_f32 })
-                            .hint_text(tr("留空=原位", "Blank = in place")),
-                    );
-                    ui.label(tr("列格式", "Column formats"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.col_modes)
-                            .desired_width(if en { 154.0_f32 } else { 140.0_f32 })
-                            .hint_text(tr("常规,文本,日期,跳过", "General,Text,Date,Skip")),
                     );
                 });
-                ui.label(
-                    egui::RichText::new(tr(
-                        "按列从左到右写：常规 / 文本 / 日期 / 跳过（跳过=该列不导入，后面的列左移）",
-                        "Left-to-right formats: General / Text / Date / Skip (Skip omits the column).",
-                    ))
-                    .weak(),
-                );
-                ui.checkbox(
-                    &mut dlg.detect_types,
-                    tr(
-                        "识别数字/日期（前导零保留为文本）",
-                        "Detect numbers & dates (preserve leading zeros as text)",
-                    ),
-                );
                 let (r1, c1, _, _) = state.sel_rect;
                 let sample = state.wb.display_cell(state.sheet_idx, r1, c1);
                 let has_delim = !dlg.delim.is_empty() || !dlg.extra_delims.is_empty();
                 if !dlg.split_fixed && !has_delim {
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "请至少勾选或输入一个分隔符。",
-                            "Select or enter at least one delimiter.",
-                        ))
-                        .color(theme::palette().warn_fg),
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Warn,
+                        tr("请至少勾选或输入一个分隔符。", "Select or enter at least one delimiter."),
+                        "",
                     );
                 } else if !sample.is_empty() {
                     let fixed = if dlg.split_fixed {
@@ -957,14 +1022,26 @@ pub(crate) fn show_data_dialog(
                         col_modes: parse_col_modes_preview(&dlg.col_modes),
                     };
                     let fields = sheetcore::data_tools::split_fields(&sample, &opts);
-                    ui.label(
-                        egui::RichText::new(if en {
-                            format!("Preview: {} → {}", sample, fields.join(" | "))
-                        } else {
-                            format!("预览：{} → {}", sample, fields.join(" | "))
-                        })
-                        .weak(),
-                    );
+                    egui::Frame::NONE
+                        .fill(pal.page_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(if en {
+                                        format!("Preview: {} → {}", sample, fields.join(" | "))
+                                    } else {
+                                        format!("分列预览：{} → {}", sample, fields.join(" | "))
+                                    })
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                )
+                                .wrap(),
+                            );
+                        });
                 }
             }
             let can_run = dlg.tab == 0

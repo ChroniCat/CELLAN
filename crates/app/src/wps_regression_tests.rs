@@ -6068,3 +6068,174 @@ fn goto_blanks_11738_post_locate_ctrl_enter_style_delete_and_predicates() {
     assert_eq!(app.wb.sheet(0).value(11_737, 0), Value::Empty);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0), "non-blank even rows preserved");
 }
+
+#[test]
+fn polished_dialogs_render_cleanly_across_themes_and_tabs() {
+    let env = crate::test_env::TestEnv::new("polished-dialogs-ui");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let csv_path = env.path("sample_accounts.csv");
+    std::fs::write(&csv_path, "账号,客户名称,金额\n001234567890123456,华东分部,1280.50\n").unwrap();
+
+    // 预置数据供分列预览、条件格式、透视表选项使用
+    app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("甲,乙,丙".into()), formula: None });
+    app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+    app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Text("华东".into()), formula: None });
+    app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+    let pivot = sheetcore::pivot_engine::PivotTableModel {
+        id: 1,
+        name: "数据透视表1".into(),
+        source_sheet: "Sheet1".into(),
+        source_sheet_id: Some(app.wb.sheet(0).identity),
+        target_sheet: 0,
+        anchor: (4, 0),
+        rect: (4, 0, 5, 1),
+        spec: sheetcore::pivot_multi::PivotSpec2 {
+            source: (0, 0, 1, 1),
+            rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: sheetcore::pivot_multi::PivotLayout::default(),
+        },
+        options: sheetcore::pivot_engine::PivotTableOptions::default(),
+        last_source_rev: 0,
+        imported_part: None,
+        imported_cache: None,
+        source_name: None,
+        modified: false,
+        preserved_formats_xml: None,
+        preserved_cf_xml: None,
+        preserved_chart_formats_xml: None,
+        last_meta: sheetcore::pivot_engine::PivotGridMeta::default(),
+    };
+    app.wb.pivots.push(pivot);
+
+    let run_once = |ctx: &egui::Context, f: &mut dyn FnMut(&egui::Context)| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| f(ctx));
+        assert!(!out.shapes.is_empty(), "dialog should paint shapes");
+    };
+
+    let prev_theme = crate::theme::current_theme();
+    for th in [
+        crate::theme::AppTheme::Light,
+        crate::theme::AppTheme::Dark,
+        crate::theme::AppTheme::HighContrast,
+    ] {
+        crate::theme::set_current_theme(th);
+
+        // 1. 导入 CSV 文本向导
+        app.open_csv_dialog(&csv_path);
+        app.dialogs.data.csv_dlg.as_mut().unwrap().wait_preview();
+        run_once(&ctx, &mut |c| app.csv_dlg_ui(c));
+        app.dialogs.data.csv_dlg = None;
+
+        // 2. 导出 CSV / 文本
+        app.dialogs.data.csv_export_dlg = Some(CsvExportDlg::default());
+        run_once(&ctx, &mut |c| crate::doc_io::dialogs::csv_export_dialog(&mut app, c));
+        app.dialogs.data.csv_export_dlg = None;
+
+        // 3. 页面设置 4 页签（且未拖动页边距时不改变 float 相等性）
+        let orig_page = app.wb.sheet(0).page.clone();
+        app.open_page_setup();
+        for tab in 0u8..4 {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("page_setup_active_tab"), tab));
+            run_once(&ctx, &mut |c| app.page_setup_dialog(c));
+        }
+        assert_eq!(
+            app.dialogs.page_setup.page_setup_draft, orig_page,
+            "未改动页边距时不应因毫米/英寸换算产生漂移"
+        );
+        app.cancel_page_setup();
+
+        // 4. 选择性粘贴
+        app.dialogs.cell_sheet.paste_special = true;
+        run_once(&ctx, &mut |c| app.draw_paste_special_wps(c));
+        app.dialogs.cell_sheet.paste_special = false;
+
+        // 5. 条件格式规则管理器
+        app.dialogs.cell_sheet.cf_mgr = true;
+        run_once(&ctx, &mut |c| app.cf_manager(c));
+        app.dialogs.cell_sheet.cf_mgr = false;
+
+        // 6. 排序提醒 + 多级排序 + 分列
+        let mut warn = SortWarnDlg {
+            owner: (1, 1),
+            current_rect: (0, 0, 1, 0),
+            expanded_rect: (0, 0, 1, 1),
+            expand: true,
+            action: SortWarnAction::Quick { col: 0, asc: true },
+        };
+        run_once(&ctx, &mut |c| {
+            let _ = crate::data_dialogs_ui::show_sort_warn_dialog(c, &mut warn);
+        });
+        for tab in [0u8, 1u8] {
+            let mut data_dlg = DataDlg {
+                tab,
+                keys: vec![(0, true, true), (1, false, false)],
+                header: true,
+                case_sensitive: false,
+                sort_mode: 0,
+                custom: String::new(),
+                sort_by_row: false,
+                sort_color_rgb: None,
+                sort_icon: None,
+                delim: ",".into(),
+                extra_delims: String::new(),
+                quote: true,
+                merge_consecutive: false,
+                detect_types: true,
+                split_fixed: false,
+                widths: String::new(),
+                destination: String::new(),
+                col_modes: String::new(),
+            };
+            run_once(&ctx, &mut |c| {
+                let _ = crate::data_dialogs_ui::show_data_dialog(
+                    c,
+                    &mut crate::data_dialogs_ui::DataDialogCtx {
+                        dlg: &mut data_dlg,
+                        wb: &app.wb,
+                        sheet_idx: 0,
+                        sel: (0, 0),
+                        sel_rect: (0, 0, 1, 1),
+                    },
+                );
+            });
+        }
+
+        // 7. 数据验证 + 超链接
+        app.open_dv_dialog();
+        run_once(&ctx, &mut |c| app.dv_dialog(c));
+        app.dialogs.data.dv_edit = None;
+
+        app.open_hyperlink_dialog();
+        run_once(&ctx, &mut |c| app.hyperlink_dialog(c));
+        app.dialogs.cell_sheet.hyper_dlg = None;
+
+        // 8. 数据透视表选项 6 页签
+        app.pivot_ui.options_pivot_id = Some(1);
+        for tab in 0usize..6 {
+            if let Some(d) = app.pivot_ui.options_draft.as_mut() {
+                d.tab = tab;
+            }
+            run_once(&ctx, &mut |c| app.draw_pivot_options_dialog(c));
+            if let Some(d) = app.pivot_ui.options_draft.as_mut() {
+                d.tab = (tab + 1).min(5);
+            }
+        }
+        app.pivot_ui.options_pivot_id = None;
+        app.pivot_ui.options_draft = None;
+
+        // 9. 插入函数
+        app.open_fn_wizard();
+        run_once(&ctx, &mut |c| app.fn_wizard_dialog(c));
+        app.dialogs.formula.fn_wizard = None;
+    }
+    crate::theme::set_current_theme(prev_theme);
+}

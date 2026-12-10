@@ -1814,6 +1814,7 @@ impl SheetApp {
         }
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
+        let pal = crate::theme::palette();
         let mut open = true;
         let mut apply = false;
         let mut link = false;
@@ -1821,60 +1822,86 @@ impl SheetApp {
         ui_kit::window(
             ctx,
             tr("选择性粘贴", "Paste Special"),
-            if en { 470.0_f32 } else { 420.0_f32 },
+            if en { 496.0_f32 } else { 448.0_f32 },
         )
         .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
         .show(ctx, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(tr("粘贴", "Paste")).font(ui_kit::bold(ui_kit::T_BODY)));
-            ui.add_space(2.0);
-            ui.columns(2, |cols| {
-                for &(v, lbl) in &[
-                    (0u8, tr("全部", "All")),
-                    (1, tr("数值", "Values")),
-                    (2, tr("公式", "Formulas")),
-                    (3, tr("格式", "Formats")),
-                    (8, tr("批注", "Comments")),
-                ] {
-                    cols[0].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
-                }
-                for &(v, lbl) in &[
-                    (9u8, tr("数据验证", "Validation")),
-                    (4, tr("除边框外全部", "All except borders")),
-                    (5, tr("列宽", "Column widths")),
-                    (6, tr("值和数字格式", "Values and number formats")),
-                    (7, tr("公式和数字格式", "Formulas and number formats")),
-                ] {
-                    cols[1].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("粘贴内容", "Paste"));
+                ui.add_space(4.0);
+                ui.columns(2, |cols| {
+                    let left_w = cols[0].available_width();
+                    cols[0].spacing_mut().item_spacing.y = 2.0;
+                    for &(v, lbl) in &[
+                        (0u8, tr("全部", "All")),
+                        (1, tr("数值", "Values")),
+                        (2, tr("公式", "Formulas")),
+                        (3, tr("格式", "Formats")),
+                        (8, tr("批注", "Comments")),
+                    ] {
+                        let sel = self.dialogs.cell_sheet.ps_kind == v;
+                        if ui_kit::dialog_nav_row(&mut cols[0], left_w, 24.0, sel, lbl).clicked() {
+                            self.dialogs.cell_sheet.ps_kind = v;
+                        }
+                    }
+                    let right_w = cols[1].available_width();
+                    cols[1].spacing_mut().item_spacing.y = 2.0;
+                    for &(v, lbl) in &[
+                        (9u8, tr("数据验证", "Validation")),
+                        (4, tr("除边框外全部", "All except borders")),
+                        (5, tr("列宽", "Column widths")),
+                        (6, tr("值和数字格式", "Values and number formats")),
+                        (7, tr("公式和数字格式", "Formulas and number formats")),
+                    ] {
+                        let sel = self.dialogs.cell_sheet.ps_kind == v;
+                        if ui_kit::dialog_nav_row(&mut cols[1], right_w, 24.0, sel, lbl).clicked() {
+                            self.dialogs.cell_sheet.ps_kind = v;
+                        }
+                    }
+                });
+            });
+
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("数值运算", "Operation"));
+                ui.add_space(4.0);
+                if let Some(op) = ui_kit::dialog_segmented_pills(
+                    ui,
+                    Some(self.dialogs.cell_sheet.ps_op),
+                    &[
+                        (0u8, tr("无", "None")),
+                        (1, tr("加", "Add")),
+                        (2, tr("减", "Subtract")),
+                        (3, tr("乘", "Multiply")),
+                        (4, tr("除", "Divide")),
+                    ],
+                ) {
+                    self.dialogs.cell_sheet.ps_op = op;
                 }
             });
 
-            ui.separator();
-            ui.label(RichText::new(tr("运算", "Operation")).font(ui_kit::bold(ui_kit::T_BODY)));
-            ui.horizontal_wrapped(|ui| {
-                for &(v, lbl) in &[
-                    (0u8, tr("无", "None")),
-                    (1, tr("加", "Add")),
-                    (2, tr("减", "Subtract")),
-                    (3, tr("乘", "Multiply")),
-                    (4, tr("除", "Divide")),
-                ] {
-                    ui.radio_value(&mut self.dialogs.cell_sheet.ps_op, v, lbl);
-                }
-            });
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut self.dialogs.cell_sheet.ps_skip_blanks,
-                    tr("跳过空单元格", "Skip blanks"),
-                );
-                ui.add_space(16.0);
-                ui.checkbox(
-                    &mut self.dialogs.cell_sheet.ps_transpose,
-                    tr("转置（行列互换）", "Transpose"),
-                );
-            });
+            ui_kit::dialog_card_frame(pal)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.dialogs.cell_sheet.ps_skip_blanks,
+                            tr("跳过空单元格", "Skip blanks"),
+                        );
+                        ui.add_space(16.0);
+                        ui.checkbox(
+                            &mut self.dialogs.cell_sheet.ps_transpose,
+                            tr("转置（行列互换）", "Transpose"),
+                        );
+                    });
+                });
 
             ui_kit::footer_split(
                 ui,
