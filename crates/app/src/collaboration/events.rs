@@ -730,7 +730,9 @@ impl SheetApp {
                 crate::net::NetEvent::StructuralRejected(reason) => {
                     if !self.workspace.polling_parked_collab {
                         self.ai_structural_reply(None, Some(&reason));
+                        self.reject_ai_room_sheet(&reason);
                     }
+                    self.doc.collab.shift_intro.sheet_ai_undo = None;
                     self.reject_queued_paste(&reason);
                     if let Some(net) = &self.net { net.finish_structure(); }
                     self.set_status_warn(reason);

@@ -93,6 +93,165 @@ fn tool_event(name: &str, args: JsonValue) -> JsonValue {
         "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
 }
 
+fn pending_sheet_request(
+    change: JsonValue,
+    next: &str,
+    args: JsonValue,
+) -> (Conversation, SheetApp) {
+    let mut chat = Conversation::new();
+    let (host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&chat._env, |wb| {
+        wb.sheets[0].name = "原表".into();
+    });
+    guest.ai.cfg = chat.app.ai.cfg.clone();
+    guest.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app = guest;
+    chat.app
+        .start_ai_prompt("先调整工作表，再继续下一步".into());
+    let (first, _) = chat.request();
+    let mut event = tool_event("manage_sheet", change);
+    event["choices"][0]["delta"]["content"] = json!("工作表已操作成功");
+    event["choices"][0]["delta"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"index":1,"id":"after_sheet","type":"function",
+            "function":{"name":next,"arguments":args.to_string()}}));
+    respond(first, event);
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    chat.poll_until(|app| app.net.as_ref().unwrap().pending_structure());
+
+    // Do not pump either peer's network queue. Local consent is not the
+    // authoritative receipt even if the AI gets several frames to continue.
+    for _ in 0..3 {
+        chat.app.poll_ai(&chat.ctx);
+        assert!(chat.app.ai.busy);
+        assert!(chat.app.ai.confirmation_label.is_none());
+        let message = chat.app.ai.messages.last().unwrap();
+        assert!(message.tool_logs.is_empty(), "{message:?}");
+        assert!(!message.content.contains("已操作成功"));
+        assert!(message.undo_ids.is_empty());
+        assert!(
+            matches!(chat.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+    assert_eq!(chat.app.wb.sheets.len(), 1);
+    assert_eq!(chat.app.wb.sheet(0).name, "原表");
+    assert!(!chat.app.undo.can_undo());
+    (chat, host)
+}
+
+fn sheet_observation(body: &JsonValue, id: &str) -> JsonValue {
+    let mut observations = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool" && m["tool_call_id"] == id);
+    let message = observations.next().expect("missing sheet tool result");
+    assert!(
+        observations.next().is_none(),
+        "duplicate tool result for {id}"
+    );
+    let result: JsonValue = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert!(result.get("pending_room_tx").is_none());
+    result
+}
+
+#[test]
+fn ai_sheet_create_waits_for_host_before_followup_and_undo() {
+    use crate::data_reorder::until;
+    let (mut chat, mut host) = pending_sheet_request(
+        json!({"op":"create","name":"审核表"}),
+        "inspect_workbook",
+        json!({}),
+    );
+    until(&mut host, &mut chat.app, |h, g| {
+        h.wb.sheets.len() == 2 && g.wb.sheets.len() == 2
+    });
+    let (second, body) = chat.request();
+    let created = sheet_observation(&body, "call_unit");
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["sheet"], "审核表");
+    let overview = sheet_observation(&body, "after_sheet");
+    assert!(overview["overview"].as_str().unwrap().contains("审核表"));
+    assert_eq!(chat.app.wb.sheet(chat.app.sheet_idx).name, "审核表");
+    assert_eq!(host.wb.sheet(1).name, "审核表");
+    respond(
+        second,
+        json!({"choices":[{"delta":{"content":"已确认新建审核表"}}]}),
+    );
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(
+        chat.app.ai.messages.last().unwrap().undo_ids,
+        vec![chat.app.undo.top_undo_id().unwrap()]
+    );
+    chat.app.undo_last_ai_change();
+    until(&mut host, &mut chat.app, |h, g| {
+        h.wb.sheets.len() == 1 && g.wb.sheets.len() == 1
+    });
+    assert_eq!(chat.app.wb.sheet(0).name, "原表");
+    assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
+#[test]
+fn ai_sheet_stop_waits_for_receipt_without_running_followup() {
+    let (mut chat, mut host) = pending_sheet_request(
+        json!({"op":"create","name":"已提交"}),
+        "set_cells",
+        json!({"edits":[{"cell":"B3","value":99}]}),
+    );
+    chat.app.stop_ai_generation();
+    chat.app.poll_ai(&chat.ctx);
+    assert!(chat.app.ai.busy);
+    assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+    crate::data_reorder::until(&mut host, &mut chat.app, |h, g| {
+        h.wb.sheets.len() == 2 && g.wb.sheets.len() == 2
+    });
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(
+        chat.app.ai.messages.last().unwrap().undo_ids,
+        vec![chat.app.undo.top_undo_id().unwrap()]
+    );
+    assert!(chat.app.ai.confirmation_label.is_none());
+    assert_eq!(chat.app.wb.sheet(1).value(2, 1), Value::Empty);
+    assert!(matches!(chat.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn ai_sheet_rename_rejection_never_reports_success() {
+    let (mut chat, mut host) = pending_sheet_request(
+        json!({"op":"rename","name":"原表","new_name":"审核表"}),
+        "set_cells",
+        json!({"edits":[{"cell":"B3","value":99}]}),
+    );
+    // The host changed its structure policy after the guest's local approval.
+    host.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    crate::data_reorder::until(&mut host, &mut chat.app, |_, g| {
+        !g.net.as_ref().unwrap().pending_structure()
+    });
+    let (second, body) = chat.request();
+    let rejected = sheet_observation(&body, "call_unit");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["error_code"], "room_rejected");
+    assert!(!rejected["error"].as_str().unwrap().is_empty());
+    let skipped = sheet_observation(&body, "after_sheet");
+    assert_eq!(skipped["ok"], false, "{skipped}");
+    assert_eq!(skipped["executed"], false);
+    respond(
+        second,
+        json!({"choices":[{"delta":{"content":"重命名未生效"}}]}),
+    );
+    chat.poll_until(|app| !app.ai.busy);
+    for app in [&host, &chat.app] {
+        assert_eq!(app.wb.sheet(0).name, "原表");
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Empty);
+        assert!(!app.undo.can_undo());
+    }
+    assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
 #[test]
 fn ai_keyless_local_model_profiles_all_rows_after_sample() {
     let mut chat = Conversation::new();

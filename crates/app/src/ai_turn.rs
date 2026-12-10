@@ -602,6 +602,9 @@ pub(super) mod schedule;
 mod schedule_tests;
 #[path = "ai_agent/python_run.rs"]
 mod python_run;
+#[path = "ai_agent/room_receipt.rs"]
+mod room_receipt;
+use room_receipt::RoomEdit;
 pub(super) use python_run::{PythonExports, PythonReport};
 use python_run::{PythonSnapshot, SnapshotRequest};
 
@@ -919,13 +922,13 @@ enum PendingCalculation {
         undo_checkpoint: u64,
         before_gen: u64,
     },
-    PythonRoom {
-        report: PythonReport,
+    Room {
+        report: Option<PythonReport>,
         call: WireToolCall,
         label: String,
         result: JsonValue,
         transaction: u64,
-        switch_sheet: Option<u64>,
+        edit: RoomEdit,
         stop_after_receipt: bool,
     },
     PythonSandbox {
@@ -1037,7 +1040,7 @@ impl ActiveTurn {
     }
 
     pub(super) fn is_sandbox_running(&self) -> bool {
-        matches!(self.calculation, Some(PendingCalculation::PythonSandbox { .. } | PendingCalculation::PythonRoom { .. }))
+        matches!(self.calculation, Some(PendingCalculation::PythonSandbox { .. } | PendingCalculation::Room { .. }))
     }
 
     #[cfg(test)]
@@ -1768,11 +1771,11 @@ impl SheetApp {
             p.stage = "已停止".into();
         }
         if self.ai.bound_doc_uid == Some(self.doc_uid)
-            && let Some(PendingCalculation::PythonRoom { stop_after_receipt, .. }) =
+            && let Some(PendingCalculation::Room { stop_after_receipt, .. }) =
                 self.ai.active_round.as_mut().and_then(|turn| turn.calculation.as_mut())
         {
             *stop_after_receipt = true;
-            self.ai.status_hint = "已停止后续生成，正在核对已提交的协作图片".into();
+            self.ai.status_hint = "已停止后续生成，正在核对已提交的协作操作".into();
             return;
         }
         if self.ai.bound_doc_uid == Some(self.doc_uid)
@@ -2031,74 +2034,8 @@ impl SheetApp {
                 }
                 return;
             }
-            if let PendingCalculation::PythonRoom {
-                report, call, mut label, mut result, transaction, switch_sheet, stop_after_receipt,
-            } = calculation
-            {
-                match self.poll_sandbox_image_receipt(transaction) {
-                    None => {
-                        self.ai.active_round.as_mut().unwrap().calculation = Some(PendingCalculation::PythonRoom {
-                            report, call, label, result, transaction, switch_sheet, stop_after_receipt,
-                        });
-                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                        return;
-                    }
-                    Some(Ok(undo_id)) => {
-                        if let Some(message) = self.ai.messages.last_mut() {
-                            message.undo_ids.push(undo_id);
-                        }
-                        if let Some(id) = switch_sheet {
-                            let switched = self.ai_sheet_by_identity(id).is_some_and(|si| {
-                                !self.wb.sheet(si).is_hidden()
-                                    && self.editing.is_none() && self.editor.dv_alert.is_none()
-                                    && self.switch_sheet_view(si)
-                            });
-                            result["active_sheet"] = json!(self.wb.sheet(self.sheet_idx).name);
-                            if !switched {
-                                // The shared edit is already authoritative. Keep its undo ID and
-                                // stop before subsequent commands can bind to an unintended tab.
-                                let reason = "协作图片已提交，但无法切换目标工作表。已保留当前输入并停止后续操作，可撤销本轮修改。";
-                                self.ai.calc_base = None;
-                                result["mutated_workbook"] = json!(true);
-                                result["warning"] = json!(reason);
-                                self.record_ai_tool_result(&call, reason.into(), result);
-                                self.stop_ai_generation();
-                                self.ai.status_hint = reason.into();
-                                return;
-                            }
-                        }
-                        self.ai.calc_base = None;
-                        let view = self.ai_view_now();
-                        if let Some(turn) = self.ai.active_round.as_mut() {
-                            turn.python_snapshot = None;
-                            if switch_sheet.is_some() { turn.view = view; }
-                        }
-                        result["mutated_workbook"] = json!(true);
-                    }
-                    Some(Err(reason)) => {
-                        let session = self.ai.active_round.as_mut().and_then(|turn| turn.sandbox_session.as_mut());
-                        result["session_restored"] = json!(session.is_some());
-                        if let Some(session) = session { session.reject_last_exec(); }
-                        label = format!("Python 沙箱协作提交失败：{reason}");
-                        result["ok"] = json!(false);
-                        result["error"] = json!(reason);
-                        result["error_code"] = json!("room_rejected");
-                        result["mutated_workbook"] = json!(false);
-                    }
-                }
-                report.annotate(&mut self.ai, &self.wb, &mut label, &mut result);
-                let ambiguous = self.ai.active_round.as_ref().is_some_and(|t|
-                    t.plan.as_ref().is_some_and(|p| result["ok"]==true &&
-                        (p.rev.1.wrapping_add(1)!=self.doc_gen || !t.gate.matches_workbook(self.doc_uid,&self.wb))));
-                self.record_ai_tool_result(&call, label, result);
-                if ambiguous {
-                    self.fail_ai_round("已保留协作回执，期间另有工作簿变更，已停止后续批次。".into(),false);
-                } else if stop_after_receipt {
-                    self.stop_ai_generation();
-                    self.ai.status_hint = "已核对本次协作图片，已停止生成".into();
-                } else {
-                    self.continue_ai_tools(ctx, false);
-                }
+            if matches!(calculation, PendingCalculation::Room { .. }) {
+                self.poll_ai_room(ctx, calculation);
                 return;
             }
             if let PendingCalculation::Structure {
@@ -2370,7 +2307,7 @@ impl SheetApp {
                             result["error_code"] = json!("file_mismatch");
                             result["error"] = json!("文件核对有差异且未写入或导出，请修正后重新执行本批");
                         }
-                        if result["ok"] != true {
+                        if result["ok"] == false {
                             if let Some(sess) = session.as_mut() {
                                 sess.reject_last_exec();
                             }
@@ -2380,7 +2317,7 @@ impl SheetApp {
                             turn.sandbox_session = session;
                         }
                         if let Some(transaction) = result.get("pending_room_tx").and_then(JsonValue::as_u64) {
-                            self.wait_ai_python_room(call, label, result, transaction, report);
+                            self.wait_ai_room(call, label, result, transaction, Some(report));
                             return;
                         }
                         report.annotate(&mut self.ai, &self.wb, &mut label, &mut result);
@@ -2410,7 +2347,7 @@ impl SheetApp {
                 | PendingCalculation::PrepareObject { job } => job,
                 PendingCalculation::Reorder { .. }
                 | PendingCalculation::Structure { .. }
-                | PendingCalculation::Preflight { .. } | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                | PendingCalculation::Preflight { .. } | PendingCalculation::Room { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
             };
             match self.poll_ai_calculation(job, ctx) {
                 CalcPoll::Pending(progress) => {
@@ -2458,7 +2395,7 @@ impl SheetApp {
                     }
                     PendingCalculation::Reorder { .. }
                     | PendingCalculation::Structure { .. }
-                    | PendingCalculation::Preflight { .. } | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                    | PendingCalculation::Preflight { .. } | PendingCalculation::Room { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
                 },
             }
             return;
@@ -2471,7 +2408,12 @@ impl SheetApp {
                     }
                 }
                 Ok(StreamMsg::ContentDelta(text)) => {
-                    if let Some(last) = self.ai.messages.last_mut() {
+                    // A tool call can follow prose claiming completion. In a room,
+                    // show the final answer only after RoundDone identifies a tool-free
+                    // response. Reasoning, tool progress and approvals still stream.
+                    if self.net.is_none() && !self.doc.collab.room_lost
+                        && let Some(last) = self.ai.messages.last_mut()
+                    {
                         last.content.push_str(&text);
                     }
                 }
@@ -3168,6 +3110,12 @@ impl SheetApp {
             }
             match output {
                 AiToolOutput::Ready(label, result) => {
+                    if call.spec.name == "manage_sheet"
+                        && let Some(id) = result.get("pending_room_tx").and_then(JsonValue::as_u64)
+                    {
+                        self.wait_ai_room(call, label, result, id, None);
+                        return;
+                    }
                     if result["pending_structure"] == true && call.spec.name == "edit_structure" {
                         let Some(receipt) = self.ai.structure_receipt.clone() else {
                             self.fail_ai_round("无法核对本次结构操作的协作回执".into(), false);
@@ -4037,7 +3985,10 @@ impl SheetApp {
                     if result["ok"] == true {"完成"} else {"暂停"},result["schedule"]["completed"],result["schedule"]["total"]);
             }
             turn.execution.note_result(&call.spec, sheet, &mut label, &mut result);
-            if call.spec.name == "run_python" && turn.execution.recovery.observe(&mut result) {
+            if (call.spec.name == "run_python" && turn.execution.recovery.observe(&mut result))
+                || matches!(result["error_code"].as_str(), Some("room_rejected" | "room_unconfirmed" | "commit_rejected"))
+                || (call.spec.name == "manage_sheet" && result["ok"] == false)
+            {
                 // Later calls in this response were planned before the failure.
                 // Return paired tool observations without executing stale steps.
                 dependent_calls = std::mem::take(&mut turn.pending_calls);
@@ -4260,7 +4211,7 @@ impl SheetApp {
         let output = self.effective_ai_output_dir().map(|(p, _)| p);
         let room_pending =
             self.ai.active_round.as_ref().is_some_and(|t| {
-                matches!(t.calculation, Some(PendingCalculation::PythonRoom { .. }))
+                matches!(t.calculation, Some(PendingCalculation::Room { .. }))
             });
         // An already-sent room transaction must first return its authoritative receipt.
         if room_pending {
@@ -4582,24 +4533,225 @@ impl SheetApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
 
-    fn wait_ai_python_room(
+    fn wait_ai_room(
         &mut self,
         call: WireToolCall,
         label: String,
         mut result: JsonValue,
         transaction: u64,
-        report: PythonReport,
+        report: Option<PythonReport>,
     ) {
-        let Some(turn) = self.ai.active_round.as_mut() else { return };
-        let switch_sheet = result.get("pending_room_sheet").and_then(JsonValue::as_u64);
-        if let Some(map) = result.as_object_mut() {
-            map.remove("pending_room_tx");
-            map.remove("pending_room_sheet");
-        }
-        turn.calculation = Some(PendingCalculation::PythonRoom {
-            report, call, label, result, transaction, switch_sheet, stop_after_receipt: false,
+        let Some(turn) = self.ai.active_round.as_mut() else {
+            return;
+        };
+        let fields = result.as_object_mut().unwrap();
+        fields.remove("pending_room_tx");
+        let sheet = fields.remove("pending_room_sheet").and_then(|v| v.as_u64());
+        let edit = if report.is_none() || fields.remove("pending_sheet_tab").is_some() {
+            let Some(net) = &self.net else {
+                self.fail_ai_round("协作会话已结束，无法确认工作表操作".into(), false);
+                return;
+            };
+            let switch_to = if report.is_none() && call.spec.arguments["op"] == "create" {
+                fields
+                    .get("sheet")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned)
+            } else {
+                fields
+                    .remove("pending_tab_target")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+            };
+            RoomEdit::SheetTab {
+                doc: self.doc_uid,
+                room: net.outbox_session_id(),
+                switch_to,
+                rejection: None,
+            }
+        } else {
+            RoomEdit::Image { switch_to: sheet }
+        };
+        turn.calculation = Some(PendingCalculation::Room {
+            report,
+            call,
+            label,
+            result,
+            transaction,
+            edit,
+            stop_after_receipt: false,
         });
-        self.ai.status_hint = "正在等待协作图片提交确认".into();
+        self.ai.status_hint = "正在等待协作主持人确认操作".into();
+    }
+
+    // The transport validates the transaction and phase before emitting a
+    // rejection. Only one structural request can be outstanding per room.
+    pub(crate) fn reject_ai_room_sheet(&mut self, reason: &str) {
+        if let Some(PendingCalculation::Room {
+            edit:
+                RoomEdit::SheetTab {
+                    doc,
+                    room,
+                    rejection,
+                    ..
+                },
+            ..
+        }) = self
+            .ai
+            .active_round
+            .as_mut()
+            .and_then(|t| t.calculation.as_mut())
+            && *doc == self.doc_uid
+            && self
+                .net
+                .as_ref()
+                .is_some_and(|n| n.outbox_session_id() == *room)
+        {
+            *rejection = Some(reason.to_owned());
+        }
+    }
+
+    fn poll_ai_sheet_receipt(&self, edit: &RoomEdit, id: u64) -> Option<Result<u64, String>> {
+        let net = self.net.as_ref();
+        let connection = net.map(|n| n.outbox_session_id());
+        let pending = !self.doc.collab.room_lost && !self.doc.collab.in_snapshot
+            && net.is_some_and(|n| n.is_live() && n.pending_structure());
+        edit.poll_sheet(self.doc_uid, connection.as_deref(), self.undo.room_tx_undo_id(id), pending)
+    }
+
+    fn poll_ai_room(&mut self, ctx: &egui::Context, calculation: PendingCalculation) {
+        let PendingCalculation::Room {
+            report,
+            call,
+            mut label,
+            mut result,
+            transaction,
+            edit,
+            stop_after_receipt,
+        } = calculation
+        else {
+            unreachable!()
+        };
+        let mut stop_reason = None;
+        let response = match &edit {
+            RoomEdit::Image { .. } => self.poll_sandbox_image_receipt(transaction),
+            RoomEdit::SheetTab { .. } => self.poll_ai_sheet_receipt(&edit, transaction),
+        };
+        match response {
+            None => {
+                self.ai.active_round.as_mut().unwrap().calculation =
+                    Some(PendingCalculation::Room {
+                        report,
+                        call,
+                        label,
+                        result,
+                        transaction,
+                        edit,
+                        stop_after_receipt,
+                    });
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Some(Ok(undo_id)) => {
+                if let Some(message) = self.ai.messages.last_mut() {
+                    message.undo_ids.push(undo_id);
+                }
+                let switch = match &edit {
+                    RoomEdit::Image { switch_to } => {
+                        switch_to.map(|id| self.ai_sheet_by_identity(id))
+                    }
+                    RoomEdit::SheetTab { switch_to, .. } => switch_to
+                        .as_ref()
+                        .map(|name| self.wb.sheets.iter().position(|s| s.name == *name)),
+                };
+                if let Some(target) = switch {
+                    if !target.is_some_and(|si| {
+                        !self.wb.sheet(si).is_hidden()
+                            && self.editing.is_none()
+                            && self.editor.dv_alert.is_none()
+                            && self.switch_sheet_view(si)
+                    }) {
+                        let reason = "协作操作已提交，但无法切换目标工作表。已保留当前输入并停止后续操作，可撤销本轮修改。";
+                        result["warning"] = json!(reason);
+                        stop_reason = Some(reason);
+                    }
+                    result["active_sheet"] = json!(self.wb.sheet(self.sheet_idx).name);
+                } else if report.is_some()
+                    && let Some(si) = self.python_target_sheet()
+                {
+                    result["active_sheet"] = json!(self.wb.sheet(si).name);
+                }
+                self.ai.calc_base = None;
+                let view = self.ai_view_now();
+                if let Some(turn) = self.ai.active_round.as_mut() {
+                    turn.python_snapshot = None;
+                    if switch.is_some() {
+                        turn.view = view;
+                    }
+                    if matches!(edit, RoomEdit::SheetTab { .. }) && report.is_some() {
+                        turn.invalidate_reads();
+                    }
+                }
+                result["ok"] = json!(true);
+                result["mutated_workbook"] = json!(true);
+            }
+            Some(Err(reason)) => {
+                let unconfirmed = matches!(
+                    edit,
+                    RoomEdit::SheetTab {
+                        rejection: None,
+                        ..
+                    }
+                );
+                let code = if unconfirmed {
+                    "room_unconfirmed"
+                } else {
+                    "room_rejected"
+                };
+                // Discard speculative sheets, script output and counters. The report
+                // independently restores evidence of files already exported.
+                result = json!({"ok":false, "error":reason, "error_code":code, "mutated_workbook":false});
+                if report.is_some() {
+                    let session = self
+                        .ai
+                        .active_round
+                        .as_mut()
+                        .and_then(|t| t.sandbox_session.as_mut());
+                    result["session_restored"] = json!(session.is_some());
+                    if let Some(session) = session {
+                        session.reject_last_exec();
+                    }
+                }
+                label = format!("协作操作未确认：{reason}");
+                if unconfirmed {
+                    stop_reason = Some("未收到匹配的协作回执，已停止后续操作，请先核对工作簿。");
+                }
+            }
+        }
+        if let Some(report) = report {
+            report.annotate(&mut self.ai, &self.wb, &mut label, &mut result);
+        }
+        let ambiguous = self.ai.active_round.as_ref().is_some_and(|t| {
+            t.plan.as_ref().is_some_and(|p| {
+                result["ok"] == true
+                    && (p.rev.1.wrapping_add(1) != self.doc_gen
+                        || !t.gate.matches_workbook(self.doc_uid, &self.wb))
+            })
+        });
+        self.record_ai_tool_result(&call, label, result);
+        if let Some(reason) = stop_reason {
+            self.stop_ai_generation();
+            self.ai.status_hint = reason.into();
+        } else if ambiguous {
+            self.fail_ai_round(
+                "已保留协作回执，期间另有工作簿变更，已停止后续批次。".into(),
+                false,
+            );
+        } else if stop_after_receipt {
+            self.stop_ai_generation();
+            self.ai.status_hint = "已核对本次协作回执，已停止生成".into();
+        } else {
+            self.continue_ai_tools(ctx, false);
+        }
     }
 
     pub(super) fn commit_ai_python_patch(
@@ -4688,6 +4840,13 @@ impl SheetApp {
                     },
                 });
                 if let Some(id) = receipt.pending_room_tx {
+                    result.as_object_mut().unwrap().remove("ok");
+                    if !receipt.created_sheets.is_empty() || !receipt.renamed_sheets.is_empty() {
+                        result["pending_sheet_tab"] = json!(true);
+                        if switched {
+                            result["pending_tab_target"] = json!(receipt.active_sheet);
+                        }
+                    }
                     result["pending_room_tx"] = json!(id);
                     result["pending_room_sheet"] = json!(receipt.pending_room_sheet);
                 }

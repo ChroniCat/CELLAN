@@ -96,6 +96,7 @@ try {
         "table_calculated_column_formulas_match_ordered_insertions",
         "subtotal_inserts_keep_cross_sheet_ranges_and_biff8_journal_in_sync",
         "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols",
+        "room_tx::sheet_tab_tests::sheet_tab_undo_uses_simulated_name_but_checks_live_content_after_rename",
         "room_tx::sheet_tab_tests::sheet_tab_patch_covers_insert_rename_move_visibility_duplicate_delete_and_cas",
         "room_tx::sheet_tab_tests::sync_sheet_tab_mirrors_reorder_rename_delete_duplicate_and_sheet_locks")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
@@ -514,6 +515,14 @@ try {
         "ai_agent::turn::python_run::tests::python_failed_retry_and_rejected_commit_restore_variables_and_exports",
         "ai_agent::turn::python_run::tests::python_snapshot_is_lazy_reused_and_never_recycles_staged_writes",
         "ai_agent::turn::python_run::tests::python_loop_guard_ignores_timing_but_hashes_nested_business_values",
+        "ai_agent::workflow_tests::ai_sheet_create_waits_for_host_before_followup_and_undo",
+        "ai_agent::workflow_tests::ai_sheet_stop_waits_for_receipt_without_running_followup",
+        "ai_agent::workflow_tests::ai_sheet_rename_rejection_never_reports_success",
+        "ai_agent::turn::room_receipt::tests::sheet_receipt_requires_exact_transaction_document_and_connection",
+        "ai_agent::turn::room_receipt::tests::sheet_switch_refusal_keeps_view_and_reports_failure",
+        "ai_agent::turn::python_run::tests::python_room_sheet_local_rejection_skips_dependent_write",
+        "ai_agent::turn::python_run::tests::python_room_sheet_tabs_wait_for_acceptance_and_bind_created_target",
+        "ai_agent::turn::python_run::tests::python_room_sheet_tabs_rejection_restores_session_and_target",
         "ai_agent::turn::python_run::tests::python_room_waits_for_receipt_before_recording_success",
         "ai_agent::turn::python_run::tests::python_late_exports_and_large_results_keep_original_receipt",
         "ai_agent::turn::python_run::tests::python_snapshot_tracks_live_layout_and_same_script_source_changes",

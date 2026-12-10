@@ -463,7 +463,9 @@ impl SheetApp {
             TxIntent::SheetTab(tab)
                 if self.net.is_some() && !self.doc.collab.shift_intro.applying_room_sheet_tab =>
             {
-                return self.submit_sheet_tab_intent_in_room(tab, label);
+                // The request ID is not an undo entry. History is installed on acknowledgement.
+                return self.submit_sheet_tab_intent_in_room(tab, label)
+                    .map(|_| (0, TxEffects::default()));
             }
             other => other,
         };

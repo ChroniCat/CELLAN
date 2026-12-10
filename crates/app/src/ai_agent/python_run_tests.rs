@@ -265,60 +265,83 @@ fn python_loop_guard_ignores_timing_but_hashes_nested_business_values() {
     }
 }
 
+struct PythonRoom {
+    app: SheetApp,
+}
+
+impl PythonRoom {
+    fn new(mut app: SheetApp, ctx: &egui::Context) -> Self {
+        let mut fixture = pending_app(ctx);
+        std::mem::swap(&mut app.ai, &mut fixture.ai);
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        let view = app.ai_view_now();
+        app.ai.active_round.as_mut().unwrap().view = view;
+        app.refresh_ai_baseline();
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        Self { app }
+    }
+
+    #[track_caller]
+    fn start(&mut self, ctx: &egui::Context, id: &str, summary: &str, code: &str) -> u64 {
+        use std::time::{Duration, Instant};
+        let app = &mut self.app;
+        let log_count = app.ai.messages.last().unwrap().tool_logs.len();
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                id,
+                "run_python",
+                json!({"code":code,"summary":summary}),
+            )]),
+            ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(
+            app.ai
+                .active_round
+                .as_ref()
+                .and_then(|t| t.calculation.as_ref()),
+            Some(PendingCalculation::Preflight { .. } | PendingCalculation::PythonSandbox { .. })
+        ) {
+            assert!(Instant::now() < deadline);
+            app.poll_ai(ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Keep the host event loop paused while the assistant polls again.
+        app.poll_ai(ctx);
+        let turn = app.ai.active_round.as_ref().unwrap();
+        let Some(PendingCalculation::Room { transaction, .. }) = turn.calculation.as_ref() else {
+            panic!(
+                "expected a pending room transaction: {:?}",
+                app.ai.messages.last()
+            );
+        };
+        assert!(!turn.messages.iter().any(|m| m["tool_call_id"] == id));
+        let message = app.ai.messages.last().unwrap();
+        assert_eq!(message.tool_logs.len(), log_count);
+        assert!(message.undo_ids.is_empty());
+        assert!(app.undo.room_tx_undo_id(*transaction).is_none());
+        *transaction
+    }
+}
+
 #[test]
 fn python_room_waits_for_receipt_before_recording_success() {
     use crate::data_reorder::{sort_apps_with_baseline, until};
-    use std::time::{Duration, Instant};
     let env = TestEnv::new("python-room-receipt");
     let ctx = egui::Context::default();
-    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
-    let mut fixture = pending_app(&ctx);
-    std::mem::swap(&mut host.ai, &mut fixture.ai);
-    host.ai.bound_doc_uid = Some(host.doc_uid);
-    let view = host.ai_view_now();
-    host.ai.active_round.as_mut().unwrap().view = view;
-    host.refresh_ai_baseline();
-    host.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let (host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    let mut client = PythonRoom::new(host, &ctx);
     let dir = env.path("photos");
     std::fs::create_dir_all(&dir).unwrap();
     image::RgbaImage::from_pixel(2, 2, image::Rgba([5, 10, 25, 255]))
         .save(dir.join("pic.png"))
         .unwrap();
-    host.ai.add_sandbox_mount(host.doc_uid, dir);
+    client.app.ai.add_sandbox_mount(client.app.doc_uid, dir);
     let code = "v=wb_read_range('A1:A1')['values'][0][0]\nwb_insert_image(1,2,'/input/pic.png',fit='embed')";
-    host.finish_ai_round(
-        String::new(),
-        None,
-        Ok(vec![call(
-            "img",
-            "run_python",
-            json!({"code":code,"summary":"插入图片"}),
-        )]),
-        &ctx,
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while matches!(
-        host.ai
-            .active_round
-            .as_ref()
-            .and_then(|t| t.calculation.as_ref()),
-        Some(PendingCalculation::Preflight { .. } | PendingCalculation::PythonSandbox { .. })
-    ) {
-        assert!(Instant::now() < deadline);
-        host.poll_ai(&ctx);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        matches!(
-            host.ai
-                .active_round
-                .as_ref()
-                .and_then(|t| t.calculation.as_ref()),
-            Some(PendingCalculation::PythonRoom { .. })
-        ),
-        "{:?}",
-        host.ai.messages.last()
-    );
+    client.start(&ctx, "img", "插入图片", code);
+    let mut host = client.app;
     assert!(host.ai.messages.last().unwrap().undo_ids.is_empty());
     assert!(host.ai.messages.last().unwrap().tool_logs.is_empty());
     assert!(
@@ -345,6 +368,146 @@ fn python_room_waits_for_receipt_before_recording_success() {
         h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
     });
     assert!(host.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
+#[test]
+fn python_room_sheet_tabs_wait_for_acceptance_and_bind_created_target() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("python-room-tab-accept");
+    let ctx = egui::Context::default();
+    let (mut host, guest) = sort_apps_with_baseline(&env, |_| {});
+    let index = guest.wb.sheets.len();
+    let mut client = PythonRoom::new(guest, &ctx);
+    let transaction = client.start(
+        &ctx,
+        "tabs",
+        "新建并重命名工作表",
+        "wb_manage_sheet('create','Draft')\nwb_manage_sheet('rename','Draft','Approved')",
+    );
+    let mut guest = client.app;
+    assert_eq!(guest.wb.sheets.len(), index);
+    assert_eq!(guest.python_target_sheet(), Some(0));
+    assert!(!guest.undo.can_undo());
+
+    until(&mut host, &mut guest, |h, g| {
+        [h, g]
+            .iter()
+            .all(|a| a.wb.sheets.len() == index + 1 && a.wb.sheet(index).name == "Approved")
+    });
+    guest.poll_ai(&ctx);
+    let result = observation(&guest, "tabs");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["mutated_workbook"], true);
+    assert_eq!(result["created_sheets"], json!(["Draft"]));
+    assert_eq!(result["renamed_sheets"], json!([["Draft", "Approved"]]));
+    assert_eq!(result["active_sheet"], "Approved");
+    assert!(result.get("pending_room_tx").is_none());
+    assert_eq!(guest.python_target_sheet(), Some(index));
+    assert_eq!(guest.sheet_idx, index);
+    let undo = guest.undo.room_tx_undo_id(transaction).unwrap();
+    assert_eq!(guest.undo.top_undo_id(), Some(undo));
+    assert_eq!(guest.ai.messages.last().unwrap().undo_ids, vec![undo]);
+    guest.stop_ai_generation();
+    guest.undo_last_ai_change();
+    assert_eq!(
+        guest.ai.messages.last().unwrap().undo_ids,
+        vec![undo],
+        "undo is still awaiting host confirmation"
+    );
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheets.len() == index && g.wb.sheets.len() == index
+    });
+    assert!(guest.ai.messages.last().unwrap().undo_ids.is_empty());
+    assert!(guest.undo.room_tx_undo_id(transaction).is_none());
+}
+
+#[test]
+fn python_room_sheet_local_rejection_skips_dependent_write() {
+    let env = TestEnv::new("python-room-local-rejection");
+    let ctx = egui::Context::default();
+    let (_host, guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+    let mut guest = PythonRoom::new(guest, &ctx).app;
+    let original = guest.wb.sheet(0).value(0, 0);
+    guest.finish_ai_round(
+        String::new(),
+        None,
+        Ok(vec![
+            call(
+                "mixed",
+                "run_python",
+                json!({
+                    "summary":"新建并写入",
+                    "code":"wb_manage_sheet('create','NewTab')\nwb_set_cell(1,1,15)"
+                }),
+            ),
+            call(
+                "later",
+                "run_python",
+                json!({"summary":"继续写入","code":"wb_set_cell(1,1,99)"}),
+            ),
+        ]),
+        &ctx,
+    );
+    finish_calculations(&mut guest, &ctx);
+    let rejected = observation(&guest, "mixed");
+    assert_eq!(rejected["error_code"], "commit_rejected", "{rejected}");
+    assert_eq!(observation(&guest, "later")["executed"], false);
+    assert_eq!(guest.wb.sheets.len(), 1);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), original);
+    assert!(!guest.net.as_ref().unwrap().pending_structure());
+    assert!(!guest.undo.can_undo());
+    guest.stop_ai_generation();
+}
+
+#[test]
+fn python_room_sheet_tabs_rejection_restores_session_and_target() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("python-room-tab-reject");
+    let ctx = egui::Context::default();
+    let (mut host, guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets[0].name = "Original".into();
+    });
+    let mut client = PythonRoom::new(guest, &ctx);
+    run(&mut client.app, &ctx, "init", "amount=7");
+    assert_eq!(observation(&client.app, "init")["ok"], true);
+    let transaction = client.start(
+        &ctx,
+        "rename",
+        "重命名工作表",
+        "amount=99\nwb_manage_sheet('rename','Original','Rejected')",
+    );
+    let mut guest = client.app;
+    assert!(guest.net.as_ref().unwrap().pending_structure());
+    // The guest passed preflight, but the host locks the structure before validation.
+    host.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    until(&mut host, &mut guest, |_, g| {
+        !g.net.as_ref().unwrap().pending_structure()
+    });
+    guest.poll_ai(&ctx);
+    let result = observation(&guest, "rename");
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error_code"], "room_rejected");
+    assert!(result.get("created_sheets").is_none());
+    assert!(result.get("renamed_sheets").is_none());
+    assert!(result.get("value").is_none());
+    assert_eq!(result["mutated_workbook"], false);
+    assert_eq!(result["session_restored"], true);
+    assert_eq!(guest.wb.sheet(0).name, "Original");
+    assert_eq!(host.wb.sheet(0).name, "Original");
+    assert_eq!(guest.python_target_sheet(), Some(0));
+    assert!(guest.ai.messages.last().unwrap().undo_ids.is_empty());
+    assert!(guest.undo.room_tx_undo_id(transaction).is_none());
+    assert!(!guest.undo.can_undo());
+    if let Some(cancel) = guest.ai.cancel.take() {
+        cancel.cancel();
+    }
+    guest.ai.rx = None;
+    run(&mut guest, &ctx, "check", "amount");
+    assert_eq!(observation(&guest, "check")["value"], 7);
+    guest.stop_ai_generation();
 }
 
 #[test]

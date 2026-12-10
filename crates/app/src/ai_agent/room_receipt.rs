@@ -1,0 +1,123 @@
+/// Image edits use the conditional paste queue. Sheet edits are sent directly
+/// and only acquire a history entry when the local replica applies the host echo.
+pub(super) enum RoomEdit {
+    Image {
+        switch_to: Option<u64>,
+    },
+    SheetTab {
+        doc: u64,
+        room: String,
+        switch_to: Option<String>,
+        rejection: Option<String>,
+    },
+}
+
+impl RoomEdit {
+    pub(super) fn poll_sheet(
+        &self,
+        document: u64,
+        connection: Option<&str>,
+        undo_id: Option<u64>,
+        pending: bool,
+    ) -> Option<Result<u64, String>> {
+        let Self::SheetTab {
+            doc,
+            room,
+            rejection,
+            ..
+        } = self
+        else {
+            unreachable!("images use the conditional paste queue");
+        };
+        if *doc != document || connection != Some(room.as_str()) {
+            return Some(Err(
+                "协作会话已变更，无法核实工作表操作，请先核对工作簿".into()
+            ));
+        }
+        if let Some(entry) = undo_id {
+            return Some(Ok(entry));
+        }
+        if let Some(reason) = rejection {
+            return Some(Err(reason.clone()));
+        }
+        if !pending {
+            return Some(Err(
+                "未获得本次工作表操作的确认，请重新核对工作簿后再操作".into()
+            ));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RoomEdit;
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use crate::test_env::TestEnv;
+    use serde_json::json;
+
+    #[test]
+    fn sheet_switch_refusal_keeps_view_and_reports_failure() {
+        let _env = TestEnv::new("ai-sheet-hidden");
+        let mut app = super::super::tests::pending_app(&eframe::egui::Context::default());
+        let mut hidden = sheetcore::model::Sheet::new("Hidden");
+        hidden.hidden = true;
+        app.wb.sheets.push(hidden);
+        let (_, result) = app.tool_manage_sheet(&json!({"op":"switch","name":"Hidden"}));
+        assert_eq!(result["ok"], false);
+        assert_eq!(app.sheet_idx, 0);
+        app.editing = Some(crate::EditState::new("未提交的输入".into()));
+        let (_, refused) = app.tool_manage_sheet(&json!({"op":"create","name":"Next"}));
+        assert_eq!(refused["ok"], false);
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "未提交的输入");
+        assert!(!app.undo.can_undo());
+    }
+
+    #[test]
+    fn sheet_receipt_requires_exact_transaction_document_and_connection() {
+        let env = TestEnv::new("ai-sheet-id");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let (_, pending) = guest.tool_manage_sheet(&json!({"op":"create","name":"NewTab"}));
+        assert!(pending.get("ok").is_none());
+        let id = pending["pending_room_tx"].as_u64().unwrap();
+        let room = guest.net.as_ref().unwrap().outbox_session_id();
+        let mut edit = RoomEdit::SheetTab {
+            doc: guest.doc_uid,
+            room,
+            switch_to: None,
+            rejection: None,
+        };
+        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), None);
+        guest.doc.collab.room_lost = true;
+        assert!(matches!(
+            guest.poll_ai_sheet_receipt(&edit, id),
+            Some(Err(_))
+        ));
+        guest.doc.collab.room_lost = false;
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets.len() == 2 && g.wb.sheets.len() == 2
+        });
+        let entry = guest.undo.room_tx_undo_id(id).unwrap();
+        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), Some(Ok(entry)));
+        assert!(matches!(
+            guest.poll_ai_sheet_receipt(&edit, id ^ 1),
+            Some(Err(_))
+        ));
+        if let RoomEdit::SheetTab { doc, .. } = &mut edit {
+            *doc ^= 1;
+        }
+        assert!(matches!(
+            guest.poll_ai_sheet_receipt(&edit, id),
+            Some(Err(_))
+        ));
+        if let RoomEdit::SheetTab { doc, room, .. } = &mut edit {
+            *doc = guest.doc_uid;
+            room.push_str("-reconnected");
+        }
+        assert!(matches!(
+            guest.poll_ai_sheet_receipt(&edit, id),
+            Some(Err(_))
+        ));
+    }
+}

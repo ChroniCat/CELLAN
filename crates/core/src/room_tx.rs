@@ -822,8 +822,11 @@ impl PortableNewSheet {
 
     /// 校验当前工作表是否仍与本新建快照匹配（撤销新建前防误删他人已写入的数据）。
     pub fn matches_sheet(&self, wb: &Workbook, sh: &Sheet) -> bool {
-        if sh.name != self.name
-            || sh.hidden != self.hidden
+        sh.name == self.name && self.matches_sheet_contents(wb, sh)
+    }
+
+    fn matches_sheet_contents(&self, wb: &Workbook, sh: &Sheet) -> bool {
+        if sh.hidden != self.hidden
             || sh.very_hidden != self.very_hidden
             || !sh.charts.is_empty()
             || !sh.pictures.is_empty()
@@ -833,11 +836,34 @@ impl PortableNewSheet {
             || !sh.cf.blocks.is_empty()
             || !sh.sparklines.is_empty()
             || sh.merges != self.merges
+            || sh.protection.is_some()
+            || !sh.protected_ranges.is_empty()
+            || sh.freeze != self.freeze
+            || sh.tab_color != self.tab_color
+            || sh.filter.as_ref().map(OverlayFilter::capture) != self.filter
+            || !sh.row_styles.is_empty()
+            || !sh.col_styles.is_empty()
+            || !sh.hidden_rows_user.is_empty()
+            || !sh.hidden_cols.is_empty()
+            || !sh.row_levels.is_empty()
+            || !sh.col_levels.is_empty()
+            || !sh.cols.spans().iter()
+                .flat_map(|span| (span.start..=span.end).map(|i| (i, span.size)))
+                .eq(self.col_widths.iter().copied())
+            || !sh.rows.spans().iter()
+                .flat_map(|span| (span.start..=span.end).map(|i| (i, span.size)))
+                .eq(self.row_heights.iter().copied())
         {
             return false;
         }
         let expected: HashMap<(u32, u32), &PortableSheetCell> =
             self.cells.iter().map(|c| ((c.row, c.col), c)).collect();
+        // A collaborator may have formatted a blank cell without authoring a value.
+        if sh.styles.iter().any(|(k, &id)| {
+            id != 0 && expected.get(&(k.row, k.col)).and_then(|cell| cell.style_idx).is_none()
+        }) {
+            return false;
+        }
         for (k, _) in sh.iter() {
             let st_state = sh.input_state(k.row, k.col);
             if st_state.origin == InputOrigin::SpillTail {
@@ -1423,8 +1449,10 @@ impl SheetTabPatch {
                         if *name != sheet.name {
                             return false;
                         }
+                        // The live names matched after_sheets above. A later Rename in this
+                        // same patch was already reversed in sim, but not in the live workbook.
                         if let Some(orig_si) = *live_idx
-                            && !sheet.matches_sheet(wb, &wb.sheets[orig_si])
+                            && !sheet.matches_sheet_contents(wb, &wb.sheets[orig_si])
                         {
                             return false;
                         }
@@ -1941,6 +1969,51 @@ mod sheet_tab_tests {
         );
         wb.sheets.push(s3);
         wb
+    }
+
+    #[test]
+    fn sheet_tab_undo_uses_simulated_name_but_checks_live_content_after_rename() {
+        let mut wb = make_wb();
+        let index = wb.sheets.len();
+        let patch = SheetTabPatch::prepare_ops(&wb, vec![
+            SheetTabOp::Insert {
+                index,
+                sheet: Box::new(PortableNewSheet::blank("Draft")),
+            },
+            SheetTabOp::Rename { index, old_name: "Draft".into(), new_name: "Approved".into() },
+        ]).unwrap();
+        assert!(patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets[index].name, "Approved");
+        wb.sheets[index].name = "Changed".into();
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].name = "Approved".into();
+        wb.sheets[index].set(0, 0, Cell { value: Value::Number(17.0), formula: None });
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].remove(0, 0);
+        let style = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+        wb.sheets[index].set_style(2, 1, style);
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].set_style(2, 1, 0);
+        wb.sheets[index].freeze = Some((1, 0));
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].freeze = None;
+        wb.sheets[index].protection = Some(crate::protection::SheetProtection {
+            sheet: true, ..Default::default()
+        });
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].protection = None;
+        let old_cols = wb.sheets[index].cols.clone();
+        wb.sheets[index].cols.set(1, 173.0);
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].cols = old_cols;
+        wb.sheets[index].row_levels.insert(1, 1);
+        assert!(!patch.matches(&wb, false));
+        wb.sheets[index].row_levels.clear();
+        assert!(patch.matches(&wb, false));
+        assert!(patch.apply_committed(&mut wb, false));
+        assert_eq!(wb.sheets.len(), index);
+        assert!(patch.apply_committed(&mut wb, true));
+        assert_eq!(wb.sheets[index].name, "Approved");
     }
 
     #[test]

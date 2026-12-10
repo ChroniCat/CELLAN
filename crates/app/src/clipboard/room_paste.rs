@@ -219,7 +219,11 @@ impl SheetApp {
     /// Mark only the explicitly requested AI undo. Ordinary Ctrl+Z must never
     /// start a chain of additional undo requests when its acknowledgement arrives.
     pub(crate) fn bind_queued_ai_undo(&mut self, message: usize, entry: u64) {
-        let Some((tx, _)) = self.undo.next_room_tx_patch(false) else { return };
+        let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else { return };
+        if matches!(&*patch, sheetcore::tx::TxPatch::SheetTab(_)) {
+            self.doc.collab.shift_intro.sheet_ai_undo = Some((tx, message, entry));
+            return;
+        }
         if let Some(q) = self.doc.collab.shift_intro.conditional_queue.iter_mut()
             .find(|q| q.id == tx && q.phase == CellShiftPhase::Undo)
         {

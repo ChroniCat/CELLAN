@@ -71,7 +71,7 @@ pub struct HostBridgeStats {
 #[derive(Clone, Debug)]
 pub struct CommitReceipt {
     pub undo_ids: Vec<u64>,
-    /// A shared image patch is authoritative only after the matching room receipt.
+    /// Shared image and sheet edits are authoritative only after the matching room receipt.
     pub pending_room_tx: Option<u64>,
     pub pending_room_sheet: Option<u64>,
     pub stats: HostBridgeStats,
@@ -198,8 +198,8 @@ impl StagedWorkbookPatch {
         &self.exported_files
     }
 
-    pub(crate) fn requires_image_receipt(&self) -> bool {
-        self.cell_edits.values().any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
+    pub(crate) fn requires_room_receipt(&self) -> bool {
+        !self.sheet_ops.is_empty() || self.cell_edits.values().any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
     }
 
     pub(crate) fn discard_sheet_switch(&mut self) {
@@ -553,21 +553,25 @@ impl StagedWorkbookPatch {
                     }
                 }
             }
-            if !ops.is_empty() {
-                app.submit_room_sheet_tab_ops(ops, Some("AI 工作表操作"))?;
-            }
-            let mutated_workbook = !created_sheets.is_empty() || !renamed_sheets.is_empty();
+            // An appended sheet has no local identity yet. Keep its final name (including
+            // any subsequent rename) until the matching transaction is installed.
+            let active_sheet = sim_names[self.final_active_sheet.unwrap_or(app.sheet_idx)].clone();
+            let pending_room_tx = if ops.is_empty() {
+                None
+            } else {
+                Some(app.submit_room_sheet_tab_ops_tracked(ops, Some("AI 工作表操作"))?)
+            };
             return Ok(CommitReceipt {
                 undo_ids: Vec::new(),
-                pending_room_tx: None,
+                pending_room_tx,
                 pending_room_sheet: None,
                 stats: self.stats,
-                active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                active_sheet,
                 created_sheets,
                 renamed_sheets,
                 exported_files: self.exported_files,
                 output_root: self.output_root,
-                mutated_workbook,
+                mutated_workbook: false,
             });
         }
 

@@ -158,6 +158,8 @@ pub(super) struct ShiftIntro {
     pub(super) conditional_queue: std::collections::VecDeque<crate::clipboard::QueuedPaste>,
     /// Message index and exact next history entry after an acknowledged AI undo.
     pub(super) resume_ai_undo: Option<(usize, u64)>,
+    /// Explicit AI undo of a sheet transaction (transaction, message, history entry).
+    pub(super) sheet_ai_undo: Option<(u64, usize, u64)>,
     /// Deterministic `pivots_digest(&self.wb)` last confirmed in sync with host.
     pub(super) synced_pivots_digest: Option<[u8; 32]>,
     /// Causal chain head of `pivots_digest(&self.wb)` across confirmed & in-flight pivot ops.
@@ -1500,7 +1502,7 @@ impl SheetApp {
         &mut self,
         tab: sheetcore::tx::SheetTabIntent,
         label: Option<String>,
-    ) -> Result<(u64, TxEffects), TxError> {
+    ) -> Result<u64, TxError> {
         use sheetcore::tx::{SheetTabIntent, SheetTabPatch};
         match &tab {
             SheetTabIntent::Rename { index, name } => {
@@ -1528,11 +1530,10 @@ impl SheetApp {
         let Some(patch) = SheetTabPatch::prepare_intent(&self.wb, &tab) else {
             return Err(TxError::InvalidSheetName);
         };
-        if let Err(reason) = self.submit_room_sheet_tab_patch(patch, label.as_deref()) {
+        self.submit_room_sheet_tab_patch(patch, label.as_deref()).map_err(|reason| {
             self.status = reason;
-            return Err(TxError::CollabRejected);
-        }
-        Ok((0, TxEffects::default()))
+            TxError::CollabRejected
+        })
     }
 
     pub(crate) fn submit_room_sheet_tab_ops(
@@ -1540,6 +1541,14 @@ impl SheetApp {
         ops: Vec<sheetcore::tx::SheetTabOp>,
         label: Option<&str>,
     ) -> Result<(), String> {
+        self.submit_room_sheet_tab_ops_tracked(ops, label).map(|_| ())
+    }
+
+    pub(crate) fn submit_room_sheet_tab_ops_tracked(
+        &mut self,
+        ops: Vec<sheetcore::tx::SheetTabOp>,
+        label: Option<&str>,
+    ) -> Result<u64, String> {
         let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops) else {
             return Err("工作表操作无效或名称冲突".into());
         };
@@ -1550,11 +1559,11 @@ impl SheetApp {
         &mut self,
         patch: sheetcore::tx::SheetTabPatch,
         label: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let wait_label = label.unwrap_or_else(|| patch.label());
-        self.request_room_tx(RoomTxPatch::SheetTab(patch))?;
+        let transaction = self.request_room_tx(RoomTxPatch::SheetTab(patch))?;
         self.status = format!("正在等待主持人确认{wait_label}");
-        Ok(())
+        Ok(transaction)
     }
 
     fn apply_room_sheet_tab_locally(
@@ -1577,7 +1586,7 @@ impl SheetApp {
         res.is_ok()
     }
 
-    fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<(), String> {
+    fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<u64, String> {
         self.flush_before_ordered_change()?;
         let Some(net) = &self.net else {
             return Err("当前未处于协作会话".into());
@@ -1598,7 +1607,8 @@ impl SheetApp {
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
         };
-        net.request_room_tx(id, CellShiftPhase::Forward, Arc::new(patch))
+        net.request_room_tx(id, CellShiftPhase::Forward, Arc::new(patch))?;
+        Ok(id)
     }
 
     pub(super) fn request_room_tx_replay(
@@ -1672,6 +1682,8 @@ impl SheetApp {
             self.status = reason;
             return false;
         }
+        // A manual retry must never inherit a previous AI undo chain.
+        self.doc.collab.shift_intro.sheet_ai_undo = None;
         self.status = "正在等待主持人确认协作事务".into();
         true
     }
@@ -2078,11 +2090,9 @@ impl SheetApp {
                         Some(
                             sheetcore::tx::SheetTabOp::Insert { index, .. }
                             | sheetcore::tx::SheetTabOp::Duplicate { to: index, .. },
-                        ) if self
-                            .wb
-                            .sheets
-                            .get(*index)
-                            .is_some_and(|s| !s.is_hidden()) =>
+                        ) if self.editing.is_none()
+                            && self.editor.dv_alert.is_none()
+                            && self.wb.sheets.get(*index).is_some_and(|s| !s.is_hidden()) =>
                         {
                             self.switch_sheet_view(*index);
                         }
@@ -2560,7 +2570,13 @@ impl SheetApp {
         patch: Arc<TxPatch>,
     ) {
         let image_redo = self.queued_local_image_redo(id);
-        let ai_undo = self.queued_ai_undo(id, phase);
+        let ai_undo = if phase == CellShiftPhase::Undo && matches!(&*patch, TxPatch::SheetTab(_)) {
+            self.doc.collab.shift_intro.sheet_ai_undo.take()
+                .filter(|(tx, _, _)| *tx == id)
+                .map(|(_, message, entry)| (message, entry))
+        } else {
+            self.queued_ai_undo(id, phase)
+        };
         self.finish_queued_paste(id,phase);
         if matches!(phase, CellShiftPhase::Forward) {
             if let Some(entry) = image_redo

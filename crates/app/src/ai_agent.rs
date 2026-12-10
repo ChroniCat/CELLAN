@@ -1321,8 +1321,8 @@ impl SheetApp {
         let (mut label, mut result) = match outcome {
             Ok(sbx_res) => {
                 let patch = bridge.into_patch();
-                if (self.net.is_some() || self.doc.collab.room_lost) && patch.requires_image_receipt() {
-                    let err = "协作图片需要等待房间确认，请在 AI 对话中执行。";
+                if (self.net.is_some() || self.doc.collab.room_lost) && patch.requires_room_receipt() {
+                    let err = "协作图片和工作表操作需要等待主持人确认，请在 AI 对话中执行。";
                     (err.into(), json!({"ok":false,"error":err}))
                 } else {
                     self.commit_ai_python_patch(&summary, sbx_res, patch, false)
@@ -1918,7 +1918,41 @@ impl SheetApp {
         )
     }
 
+    fn ai_submit_sheet_tab(
+        &mut self,
+        tab: sheetcore::tx::SheetTabIntent,
+        name: &str,
+        label: String,
+        error: &str,
+    ) -> (String, JsonValue) {
+        let submitted = if self.net.is_some() {
+            self.submit_sheet_tab_intent_in_room(tab, None).map(Some)
+        } else {
+            let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+            self.execute_local_tx(sheetcore::tx::TxIntent::from_sheet_tab(tab), None, focus)
+                .map(|_| None)
+        };
+        match submitted {
+            Ok(Some(id)) => (label, json!({"pending_room_tx":id, "sheet":name})),
+            Ok(None) => (label, json!({"ok":true, "sheet":name})),
+            Err(err) => {
+                let reason = if matches!(err, sheetcore::tx::TxError::CollabRejected) {
+                    self.status.as_str()
+                } else {
+                    error
+                };
+                ("工作表操作失败".into(), json!({"ok":false,"error":reason}))
+            }
+        }
+    }
+
     fn tool_manage_sheet(&mut self, args: &JsonValue) -> (String, JsonValue) {
+        // Neither the permission check nor switching sheets may commit a user's
+        // draft inside the AI tool's undo checkpoint.
+        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+            let reason = "正在编辑单元格，已保留当前输入，工作表操作未执行";
+            return (reason.into(), json!({"ok":false,"error":reason}));
+        }
         let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
         let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
         if name.is_empty() {
@@ -1929,27 +1963,16 @@ impl SheetApp {
                 if !self.can_change_sheets() {
                     return ("工作簿结构受保护".into(), json!({"ok": false, "error": self.status}));
                 }
-                let previous_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-                let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-                    sheetcore::tx::SheetTabIntent::Append {
-                        sheet: sheetcore::model::Sheet::new(name),
-                    },
-                );
-                match self.execute_local_tx(intent, None, previous_focus) {
-                    Ok(_) => (format!("新建工作表「{name}」"), json!({"ok": true, "sheet": name})),
-                    Err(sheetcore::tx::TxError::CollabRejected) => (
-                        "新建工作表失败".into(),
-                        json!({"ok": false, "error": self.status}),
-                    ),
-                    Err(_) => (
-                        "新建工作表失败".into(),
-                        json!({"ok": false, "error": "名称无效或已存在"}),
-                    ),
-                }
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Append { sheet: sheetcore::model::Sheet::new(name) },
+                    name, format!("新建工作表「{name}」"), "名称无效或已存在",
+                )
             }
             "switch" => {
                 if let Some(i) = self.resolve_sheet_index(Some(name)) {
-                    self.switch_sheet_view(i);
+                    if !self.switch_sheet_view(i) {
+                        return ("切换工作表失败".into(), json!({"ok":false,"error":"目标工作表已隐藏或当前编辑未完成"}));
+                    }
                     (format!("切换至「{name}」"), json!({"ok": true, "sheet": name}))
                 } else {
                     ("切换工作表失败".into(), json!({"ok": false, "error": "未找到工作表"}))
@@ -1963,27 +1986,10 @@ impl SheetApp {
                 let Some(i) = self.resolve_sheet_index(Some(name)) else {
                     return ("重命名失败".into(), json!({"ok": false, "error": "未找到工作表"}));
                 };
-                let focus = (self.sheet_idx, self.sel.0, self.sel.1);
-                let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-                    sheetcore::tx::SheetTabIntent::Rename {
-                        index: i,
-                        name: new_name.to_string(),
-                    },
-                );
-                match self.execute_local_tx(intent, None, focus) {
-                    Ok(_) => (
-                        format!("重命名「{name}」→「{new_name}」"),
-                        json!({"ok": true, "sheet": new_name}),
-                    ),
-                    Err(sheetcore::tx::TxError::CollabRejected) => (
-                        "重命名失败".into(),
-                        json!({"ok": false, "error": self.status}),
-                    ),
-                    Err(_) => (
-                        "重命名失败".into(),
-                        json!({"ok": false, "error": "目标名称无效或重名"}),
-                    ),
-                }
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Rename { index: i, name: new_name.to_string() },
+                    new_name, format!("重命名「{name}」→「{new_name}」"), "目标名称无效或重名",
+                )
             }
             _ => ("工作表操作失败".into(), json!({"ok": false, "error": "未知 op"})),
         }
