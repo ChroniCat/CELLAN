@@ -1052,3 +1052,77 @@ fn python_business_rejects_aliased_sources_and_unselected_sheets() {
     let r = observation(&app, "stale");
     assert_eq!(r["ledger_check"]["stale"], true, "{r}");
 }
+
+#[test]
+fn python_business_failed_delivery_is_not_replayed_with_rewritten_arguments() {
+    let env = TestEnv::new("replay-biz");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let dir = env.path("files");
+    let out = env.path("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(
+            dir.join(format!("{name}.csv")),
+            format!("\u{feff}订单号,金额\n{name},10\n"),
+        )
+        .unwrap();
+    }
+    app.ai.add_sandbox_mount(app.doc_uid, dir);
+    app.ai.sandbox_output_dir = Some(out.clone());
+    run(
+        &mut app,
+        &ctx,
+        "post",
+        "combine_tables({'folder':'/input'},report='done.xlsx')\n1/0",
+    );
+    let r = observation(&app, "post");
+    assert_eq!(r["ok"], false);
+    assert_eq!(
+        r["recovery"]["action"], "inspect_and_repair_missing_only",
+        "{r}"
+    );
+    run(
+        &mut app,
+        &ctx,
+        "retry",
+        "combine_tables([{'path':'/input/a.csv'},{'path':'/input/b.csv'}],report='second.xlsx')",
+    );
+    let r = observation(&app, "retry");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["combine_check"]["repair"], "keep_delivery");
+    assert!(out.join("done.xlsx").exists() && !out.join("second.xlsx").exists());
+    run(
+        &mut app,
+        &ctx,
+        "read",
+        "combine_tables({'folder':'/input'})",
+    );
+    assert_eq!(observation(&app, "read")["ok"], true);
+
+    // A second, independent report succeeds. A later preflight fails without
+    // a PythonReport, and must still protect this delivery against renaming.
+    let exec = &mut app.ai.active_round.as_mut().unwrap().execution;
+    exec.business_plan = business::plan::Plan::from_prompt("合并文件夹并导出");
+    run(
+        &mut app,
+        &ctx,
+        "one",
+        "combine_tables([{'path':'/input/b.csv'},{'path':'/input/a.csv'}],report='one.xlsx')",
+    );
+    assert_eq!(observation(&app, "one")["ok"], true);
+    run(&mut app, &ctx, "invalid", "if :");
+    assert_eq!(observation(&app, "invalid")["ok"], false);
+    run(
+        &mut app,
+        &ctx,
+        "again",
+        "combine_tables([{'path':'/input/b.csv'},{'path':'/input/a.csv'}],report='again.xlsx')",
+    );
+    assert_eq!(
+        observation(&app, "again")["combine_check"]["repair"],
+        "keep_delivery"
+    );
+    assert!(out.join("one.xlsx").exists() && !out.join("again.xlsx").exists());
+}

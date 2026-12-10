@@ -3,6 +3,7 @@ pub(crate) mod combine;
 mod layout;
 pub(crate) mod ledger;
 pub(crate) mod plan;
+pub(crate) mod repair;
 mod reconcile;
 mod settlement;
 
@@ -326,8 +327,9 @@ fn compare(
         r.amount_col.as_ref(),
     )?
     .ok_or("缺少金额列")?;
-    check_amount_unit(&left.layout.fields[amount.0])?;
-    check_amount_unit(&right.layout.fields[amount.1])?;
+    let mut basis = ledger::semantics::Basis::default();
+    basis.check(left, amount.0)?;
+    basis.check(right, amount.1)?;
     let currency = pair(
         left,
         right,
@@ -349,6 +351,7 @@ fn compare(
     let a = left.side(key.0, amount.0, currency.map(|c| c.0))?;
     let b = right.side(key.1, amount.1, currency.map(|c| c.1))?;
     let mut report = reconcile::reconcile(a, b, limit)?;
+    basis.annotate(&mut report);
     report["columns"] = json!({
         "key":[left.first+key.0,right.first+key.1],
         "amount":[left.first+amount.0,right.first+amount.1],

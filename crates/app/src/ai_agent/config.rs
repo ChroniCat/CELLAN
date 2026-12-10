@@ -158,11 +158,20 @@ impl AiConfig {
         Self::read_config(path).0
     }
 
-    fn read_config(path: &Path) -> (Self, String) {
-        let mut cfg = Self::default();
-        let Ok(txt) = std::fs::read_to_string(path) else {
-            return (cfg, String::new());
-        };
+    #[cfg(test)]
+    pub(super) fn evaluation_config(path: &Path) -> Result<Self, String> {
+        // Evaluation is read-only, even when an older profile would be migrated on launch.
+        let txt = std::fs::read_to_string(path).map_err(|_| "无法读取模型设置")?;
+        let (cfg, _) = Self::parse_config(&txt, Self {
+            base_url: String::new(),
+            model: String::new(),
+            ..Self::default()
+        });
+        cfg.endpoint()?;
+        Ok(cfg)
+    }
+
+    fn parse_config(txt: &str, mut cfg: Self) -> (Self, bool) {
         let mut legacy_key = false;
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else {
@@ -209,6 +218,14 @@ impl AiConfig {
                 _ => {}
             }
         }
+        (cfg, legacy_key)
+    }
+
+    fn read_config(path: &Path) -> (Self, String) {
+        let Ok(txt) = std::fs::read_to_string(path) else {
+            return (Self::default(), String::new());
+        };
+        let (cfg, legacy_key) = Self::parse_config(&txt, Self::default());
         if legacy_key && let Err(error) = cfg.save_if_current(path, Some(&txt), cfg.execution_mode) {
             // A failed migration leaves the original file readable for the next launch.
             return (cfg, format!("旧配置的密钥尚未加密保存：{error}"));

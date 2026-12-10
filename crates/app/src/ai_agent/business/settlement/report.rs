@@ -93,6 +93,7 @@ impl Page {
 }
 
 pub(super) struct Report {
+    payable: bool,
     due: Page,
     differences: Page,
     unmatched: Page,
@@ -102,17 +103,25 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(payable: bool) -> Self {
         let due = Page::new(
-            "未收齐",
+            if payable { "未付清" } else { "未收齐" },
             &[
                 "组号",
                 "业务编号",
                 "往来方",
                 "币种",
-                "应收绝对额",
+                if payable {
+                    "应付绝对额"
+                } else {
+                    "应收绝对额"
+                },
                 "已核销绝对额",
-                "待收绝对额",
+                if payable {
+                    "待付绝对额"
+                } else {
+                    "待收绝对额"
+                },
                 "状态",
             ],
             &[76, 170, 180, 110, 150, 150, 150, 120],
@@ -174,6 +183,7 @@ impl Report {
             &[76, 90, 105, 105, 170, 180, 110, 155, 255],
         );
         Self {
+            payable,
             due,
             differences,
             unmatched,
@@ -264,6 +274,7 @@ impl Report {
                 .push(json!([id, key, party, code, l, r, desc]));
         }
         let action = match status {
+            "partial" | "unpaid" if self.payable => "按原始编号和往来方确认待付余额",
             "partial" | "unpaid" => "按原始编号和往来方确认待收余额",
             "overpaid" => "核实超付金额及归属",
             "right_only" => "核查流水对应的原始单据",
@@ -321,7 +332,7 @@ impl Report {
             "右侧净额",
             "差额（左减右）",
             "已核销",
-            "未收齐",
+            self.due.name,
             "超额支付",
             "未分配流水",
             "左侧待核",
@@ -351,7 +362,9 @@ impl Report {
             "组号贯穿各表。受阻组不核销，待核仅计可识别的金额。合并付款未按单据擅自分摊。",
             "明细来源序号对应来源清单。仅核对明细，不验证原表合计。未收齐、金额差异、未匹配可能包含相同组。",
         ] {
-            cover.rows.push(json!([note]));
+            cover
+                .rows
+                .push(json!([note.replace("未收齐", self.due.name)]));
         }
         let pages = [
             cover,

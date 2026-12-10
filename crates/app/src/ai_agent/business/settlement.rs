@@ -4,10 +4,13 @@
 use super::reconcile::{cents, currency, identifier};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+
+mod partition;
 
 mod report;
 
+#[derive(Clone, Copy)]
 pub(super) struct Entry<'a> {
     pub(super) source: usize,
     pub(super) row: usize,
@@ -35,6 +38,7 @@ struct Group<'a> {
     lines: Vec<Line<'a>>,
     counts: [usize; 2],
     net: [i128; 2],
+    gross: [i128; 2],
     party: Option<Cow<'a, str>>,
     bad_party: bool,
     party_mismatch: bool,
@@ -44,7 +48,7 @@ struct Group<'a> {
 }
 
 impl<'a> Group<'a> {
-    fn add(&mut self, entry: Entry<'a>, side: usize) {
+    fn add(&mut self, entry: Entry<'a>, side: usize, export: bool) {
         if let Some(raw) = entry.party {
             match identifier(raw) {
                 None => self.bad_party = true,
@@ -58,16 +62,21 @@ impl<'a> Group<'a> {
         let amount = cents(entry.amount);
         if let Some(n) = amount {
             self.net[side] += i128::from(n);
+            self.gross[side] += i128::from(n).abs();
             self.positive |= n > 0;
             self.negative |= n < 0;
         } else {
             self.bad_amount = true;
         }
-        self.lines.push(Line {
-            entry,
-            side,
-            amount,
-        });
+        // Even a single key can span every input. A preview needs just
+        // the first original coordinate on each side, never every payment.
+        if export || self.counts[side] == 1 {
+            self.lines.push(Line {
+                entry,
+                side,
+                amount,
+            });
+        }
     }
 
     fn classify(
@@ -153,10 +162,8 @@ impl Totals {
             }
             "right_only" => self.unallocated += paid,
             _ => {
-                for line in &group.lines {
-                    if let Some(n) = line.amount {
-                        self.held[line.side] += i128::from(n).abs()
-                    }
+                for side in 0..2 {
+                    self.held[side] += group.gross[side];
                 }
             }
         }
@@ -204,12 +211,25 @@ impl ResultGroup<'_, '_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn settle<'a>(
     left: Vec<Entry<'a>>,
     right: Vec<Entry<'a>>,
     mode: &str,
     limit: usize,
     export: bool,
+) -> Result<(Value, Option<Vec<Value>>), String> {
+    settle_with_progress(left, right, mode, limit, export, false, &mut || true)
+}
+
+pub(super) fn settle_with_progress<'a>(
+    left: Vec<Entry<'a>>,
+    right: Vec<Entry<'a>>,
+    mode: &str,
+    limit: usize,
+    export: bool,
+    payable: bool,
+    keep_going: &mut impl FnMut() -> bool,
 ) -> Result<(Value, Option<Vec<Value>>), String> {
     if !matches!(mode, "strict" | "one_to_many" | "many_to_one" | "auto") {
         return Err("核销方式应为 strict、one_to_many、many_to_one 或 auto".into());
@@ -218,87 +238,86 @@ pub(super) fn settle<'a>(
     if counts == [0, 0] {
         return Err("没有可核销的明细".into());
     }
-    let mut seen = HashSet::new();
-    let mut index = BTreeMap::<Key<'a>, BTreeMap<Option<&'static str>, Group<'a>>>::new();
-    let uses_currency = left.iter().chain(&right).any(|e| e.currency.is_some());
-    for (side, entries) in [left, right].into_iter().enumerate() {
-        for e in entries {
-            if e.row == 0 || e.source == 0 || !seen.insert((e.source, e.row)) {
-                return Err("来源序号或原始行号无效，或同一行重复参与核销".into());
-            }
-            if e.currency.is_some() != uses_currency {
-                return Err("核销须为所有来源指定币种列，或全部按同一币种核对".into());
-            }
-            let key = identifier(e.key)
-                .map(Key::Valid)
-                .unwrap_or(Key::Invalid(e.source, e.row));
-            let code = e.currency.map_or(Some("unspecified"), currency);
-            index
-                .entry(key)
-                .or_default()
-                .entry(code)
-                .or_default()
-                .add(e, side);
-        }
+    if export && left.len() + right.len() > crate::ai_sandbox::io_helpers::MAX_XLSX_EXPORT_CELLS / 9
+    {
+        return Err("核销明细已超过导出格数上限，可先核对全量数据，再按完整业务键分区导出".into());
     }
-
-    let mut reports = export.then(report::Report::new);
-    let mut totals = BTreeMap::<&str, Totals>::new();
-    let mut issues = BTreeMap::<&str, usize>::new();
+    let mut reports = export.then(|| report::Report::new(payable));
     let mut examples = vec![];
-    let mut group_count = 0;
-    let mut matched_groups = 0;
-    let mut blocked_groups = 0;
-    let mut complete = true;
-    for (key, buckets) in index {
+    let mut combined = partition::Summary::default();
+    let mut batch = partition::Summary::default();
+    // Segments are sorted independently. Close a partition *only* between
+    // complete keys after merging every segment, including unknown currencies.
+    let runs = partition::ordered(&left, &right, keep_going)?;
+    let mut ordered = partition::merge(&runs).peekable();
+    let mut visited = 0;
+    while let Some((key, mut index)) = ordered.next() {
+        let mut buckets = BTreeMap::<Option<&'static str>, Group<'a>>::new();
+        loop {
+            let (side, entry) = if index < left.len() {
+                (0, left[index])
+            } else {
+                (1, right[index - left.len()])
+            };
+            let code = entry.currency.map_or(Some("unspecified"), currency);
+            buckets.entry(code).or_default().add(entry, side, export);
+            visited += 1;
+            if visited % 4096 == 0 {
+                partition::check(keep_going)?;
+            }
+            let Some((_, next)) = ordered.next_if(|(next, _)| *next == key) else {
+                break;
+            };
+            index = next;
+        }
         let invalid_currency = buckets.contains_key(&None);
         let present = [0, 1].map(|s| buckets.values().any(|g| g.counts[s] > 0));
         for (code, g) in buckets {
-            group_count += 1;
-            complete &= code.is_some() && !g.bad_amount;
             let status = g.classify(
                 mode,
                 matches!(key, Key::Invalid(..)),
                 invalid_currency,
                 present == [true, true],
             );
+            batch.record(&g, code, status);
             let outcome = ResultGroup {
-                id: group_count,
+                id: combined.groups + batch.groups,
                 code,
                 status,
                 group: &g,
             };
-            if status == "matched" {
-                matched_groups += 1;
-            } else {
-                *issues.entry(status).or_default() += 1;
-                if !matches!(status, "partial" | "unpaid" | "overpaid" | "right_only") {
-                    blocked_groups += 1
-                }
-                if examples.len() < limit.min(20) {
-                    examples.push(outcome.example()?);
-                }
-            }
-            if let Some(code) = code {
-                totals.entry(code).or_default().add(&g, status)
+            if status != "matched" && examples.len() < limit.min(20) {
+                examples.push(outcome.example()?);
             }
             if let Some(r) = reports.as_mut() {
                 r.add(&outcome)?;
             }
         }
+        if batch.row_count() >= partition::TARGET_ROWS {
+            combined.absorb(std::mem::take(&mut batch));
+        }
     }
-    let issue_count = group_count - matched_groups;
+    combined.absorb(batch);
+    partition::check(keep_going)?;
+    if combined.rows != counts {
+        return Err("核销分区归并行数不一致，未生成汇总".into());
+    }
     let mut by_currency = BTreeMap::new();
-    for (&code, t) in &totals {
+    for (&code, t) in &combined.totals {
         by_currency.insert(code, t.summary()?);
     }
+    let issue_count = combined.groups - combined.matched;
+    let outstanding = if payable { "未付清" } else { "未收齐" };
     let summary = json!({"mode":mode, "left_rows":counts[0],"right_rows":counts[1],
-        "group_count":group_count, "matched_groups":matched_groups,"blocked_groups":blocked_groups,
-        "matched":issue_count==0 && matched_groups>0,"issue_count":issue_count,
-        "issue_counts":issues,"examples":examples,"examples_truncated":issue_count>examples.len(),
-        "totals_by_currency":by_currency,"totals_complete":complete,
-        "scope":"按编号和币种分组。净额差为左减右，已核销、未收齐、多收、未分配及待核均为绝对金额，单位为分。受阻组不参与分摊。"});
-    let sheets = reports.map(|r| r.finish(&summary, &totals)).transpose()?;
+        "partitions":combined.partitions,"partitioned_rows":combined.row_count(),
+        "group_count":combined.groups, "matched_groups":combined.matched,"blocked_groups":combined.blocked,
+        "matched":issue_count==0 && combined.matched>0,"issue_count":issue_count,
+        "issue_counts":combined.issues,"examples":examples,"examples_truncated":issue_count>examples.len(),
+        "totals_by_currency":by_currency,"totals_complete":!combined.incomplete,
+        "scope":format!("按编号和币种分组。净额差为左减右，已核销、{outstanding}、超额、未分配及待核均为绝对金额，单位为分。受阻组不参与分摊。")});
+    let sheets = reports
+        .map(|r| r.finish(&summary, &combined.totals))
+        .transpose()?;
     Ok((summary, sheets))
 }
 

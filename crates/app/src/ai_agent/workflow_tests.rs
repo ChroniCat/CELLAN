@@ -1480,6 +1480,7 @@ fn ai_business_folder_settlement_delivers_checked_excel_in_one_tool_call() {
             .unwrap()
             .contains("\"complete\":true")
     );
+    assert!(body["messages"][0]["content"].as_str().unwrap().contains("已由程序重开并逐格核验"));
     let book = sheetcore::xlsx::load(&out.join("check.xlsx")).unwrap();
     assert_eq!(
         book.sheets
@@ -1539,4 +1540,127 @@ fn ai_business_claim_without_execution_keeps_missing_steps_visible() {
         m.content
     );
     assert!(m.exported_files.is_empty() && m.undo_ids.is_empty());
+}
+
+#[test]
+fn ai_business_recovers_bad_mapping_once_and_skips_dependent_writes() {
+    let mut chat = Conversation::new();
+    let dir = chat._env.path("inputs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.csv"), "\u{feff}订单号,金额\n001,100\n").unwrap();
+    std::fs::write(dir.join("b.csv"), "\u{feff}金额,单号,备注\n20,002,样本\n").unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
+    chat.app.ai.sandbox_output_dir = Some(chat._env.path("out"));
+    chat.app.start_ai_prompt(
+        "合并所有附件，只要订单号与金额两列，单号对应订单号，导出 result.xlsx".into(),
+    );
+    let (first, _) = chat.request();
+    let mut evt = tool_event(
+        "run_python",
+        json!({"summary":"合并","code":"combine_tables({'folder':'/input'},'result.xlsx',True)"}),
+    );
+    evt["choices"][0]["delta"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+        "index":1,"id":"dependent","type":"function","function":{"name":"run_python",
+        "arguments":json!({"summary":"写入","code":"wb_set_cell(1,1,99)"}).to_string()}}));
+    respond(first, evt);
+    let (second, body) = chat.request();
+    let obs: Vec<JsonValue> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["role"] == "tool")
+        .map(|r| serde_json::from_str(r["content"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(obs.len(), 2);
+    assert_eq!(obs[0]["recovery"]["action"], "remap_fields", "{obs:?}");
+    assert_eq!(obs[0]["recovery"]["source_index"], 2);
+    assert_eq!(obs[1]["executed"], false);
+    assert!(!chat.app.undo.can_undo());
+    respond(second, json!({"choices":[{"delta":{"content":"已完成"}}]}));
+    let (third, body) = chat.request();
+    assert!(
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("仅修复失败项")
+    );
+    respond(
+        third,
+        tool_event(
+            "run_python",
+            json!({"summary":"修正单号字段",
+        "code":"combine_tables([{'path':'/input/a.csv','columns':{'订单号':1,'金额':2}},{'path':'/input/b.csv','columns':{'订单号':2,'金额':1}}],report='result.xlsx',verify_all=True)"}),
+        ),
+    );
+    let (last, body) = chat.request();
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"business_repair\":null")
+    );
+    respond(last, json!({"choices":[{"delta":{"content":"已完成"}}]}));
+    chat.poll_until(|a| !a.ai.busy);
+    let m = chat.app.ai.messages.last().unwrap();
+    assert_eq!(m.exported_files.len(), 1, "{}", m.content);
+    assert!(!m.content.contains("仍需") && !chat.app.undo.can_undo());
+}
+
+#[test]
+fn ai_business_reuses_only_confirmed_rules_and_rechecks_new_inputs() {
+    let mut chat = Conversation::new();
+    let dir = chat._env.path("rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("L.csv"), "\u{feff}订单号,含税应收金额\n001,100\n").unwrap();
+    std::fs::write(
+        dir.join("R.csv"),
+        "\u{feff}订单号,含税实收金额\n001,20\n001,80\n",
+    )
+    .unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
+    chat.app
+        .start_ai_prompt("按含税应收和实收对账，考虑分次付款，先预览".into());
+    let (first, _) = chat.request();
+    respond(
+        first,
+        tool_event(
+            "run_python",
+            json!({"summary":"核对",
+        "code":"reconcile_ledgers({'path':'/input/L.csv','key_col':'A','amount_col':'B'},{'path':'/input/R.csv','key_col':1,'amount_col':2},mode='one_to_many')"}),
+        ),
+    );
+    let (end, body) = chat.request();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    let r: JsonValue = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+    assert_eq!(r["ledger_check"]["matched"], true, "{r}");
+    respond(end, json!({"choices":[{"delta":{"content":"核对完毕"}}]}));
+    chat.poll_until(|a| !a.ai.busy);
+    assert!(chat.app.ai.business_rules.is_some());
+    chat.app.ai.wire_history.clear(); // independent of natural language history
+    chat.app
+        .start_ai_prompt("按刚才的规则再处理这几份，只预览".into());
+    let (next, body) = chat.request();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("上次列映射")
+            && system.contains("\"amount_col\":2")
+            && system.contains("mode='one_to_many'")
+    );
+    assert!(system.contains("\"completed_steps\":0") && !system.contains("L.csv"));
+    respond(next, json!({"choices":[{"delta":{"content":"完成"}}]}));
+    chat.poll_until(|a| !a.ai.busy);
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("仍需确认来源清单")
+    );
+    chat.app.ai.clear_conversation();
+    assert!(chat.app.ai.business_rules.is_none());
 }

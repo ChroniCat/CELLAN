@@ -725,6 +725,8 @@ impl StagedWorkbookPatch {
 
 mod business;
 mod ledgers;
+mod job_rules;
+pub(crate) use job_rules::JobPolicy;
 mod file_workflow;
 
 #[cfg(test)]
@@ -758,6 +760,7 @@ pub struct WorkbookBridge {
     business: crate::ai_agent::business::Receipt,
     analyzed_workbook: bool,
     jobs: ledgers::Jobs,
+    job_policy: JobPolicy,
     list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
@@ -866,12 +869,18 @@ impl WorkbookBridge {
             business: Default::default(),
             analyzed_workbook: false,
             jobs: Default::default(),
+            job_policy: Default::default(),
             list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
             progress: None,
             cancel: None,
         })
+    }
+
+    pub(crate) fn with_job_policy(mut self, policy: JobPolicy) -> Self {
+        self.job_policy = policy;
+        self
     }
 
     pub(crate) fn with_export_events(mut self, tx: std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>) -> Self {
@@ -2523,6 +2532,15 @@ impl SandboxHost for WorkbookBridge {
         self.touch_progress();
         if self.is_cancelled() {
             return HostResponse::runtime_error("operation cancelled");
+        }
+        #[cfg(test)]
+        if !self.job_policy.allows_evaluation_call(&req) {
+            return HostResponse::permission_error("调用超出业务评测范围");
+        }
+        if matches!(req.name.as_str(), "export_new_xlsx" | "export_filtered_xlsx" | "export_sheet_image")
+            && let Err(reason) = self.job_policy.requirements.allow_export()
+        {
+            return HostResponse::permission_error(reason);
         }
         if (req.name.starts_with("wb_")
             || matches!(req.name.as_str(), "export_filtered_xlsx" | "export_sheet_image"))

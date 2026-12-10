@@ -10,6 +10,8 @@ mod checkpoint;
 pub(crate) mod native_plan;
 #[cfg(test)]
 mod business_bench;
+#[cfg(test)]
+mod model_eval;
 mod cell_edits;
 use cell_edits::ParsedEdit;
 mod config;
@@ -304,6 +306,7 @@ pub struct AiState {
     pub draft: String,
     pub messages: Vec<AiMessage>,
     wire_history: VecDeque<(String, String)>,
+    business_rules: Option<business::plan::Rules>,
     active_round: Option<ActiveTurn>,
     schedule_board: turn::schedule::Board,
     // Export completion can follow cancellation of the Python job.
@@ -474,6 +477,7 @@ impl Default for AiState {
             draft: String::new(),
             messages: if demo { demo_ai_messages() } else { Vec::new() },
             wire_history: VecDeque::new(),
+            business_rules: None,
             active_round: None,
             schedule_board: Default::default(),
             pending_python_exports: Vec::new(),
@@ -646,6 +650,7 @@ impl AiState {
         self.messages.clear();
         self.pending_python_exports.clear();
         self.wire_history.clear();
+        self.business_rules = None;
         self.active_round = None;
         self.calc_base = None;
         self.confirmation_label = None;
@@ -869,6 +874,8 @@ fn spawn_completion_round(
             }
         };
         let req_json = protocol::completion_request(&ep, &cfg.model, wire, cfg.native_tools);
+        #[cfg(test)]
+        let req_json = model_eval::meter_request(&cfg, req_json);
         let body = req_json.to_string();
         let res = transport::stream_post(
             &ep,
@@ -2788,6 +2795,7 @@ impl SheetApp {
                                                                 != next.base_url.trim()
                                                             {
                                                                 self.ai.wire_history.clear();
+                                                                self.ai.business_rules = None;
                                                                 self.ai.active_round = None;
                                                             }
                                                             self.ai

@@ -15,6 +15,7 @@ pub(crate) struct Combine {
     explicit: bool,
     sources: usize,
     rows: usize,
+    processed_rows: usize,
     mappings: Vec<Value>,
     truncated: bool,
     export: Option<Export>,
@@ -229,6 +230,7 @@ impl Combine {
             explicit: false,
             sources: 0,
             rows: 0,
+            processed_rows: 0,
             mappings: vec![],
             truncated: false,
             export: export.then(Export::new),
@@ -316,6 +318,7 @@ impl Combine {
             if let Some(out) = &mut self.export {
                 out.detail.push(Value::Array(row));
             }
+            self.processed_rows += 1;
         }
         self.sources += 1;
         self.rows += table.details.len();
@@ -349,6 +352,9 @@ impl Combine {
         if self.failed || self.sources < 2 {
             return Err("至少需要两份全部通过检查的来源才能汇总".into());
         }
+        if self.processed_rows != self.rows {
+            return Err("合并明细行数与来源清单不符，未生成汇总".into());
+        }
         self.truncated |= self.fields.len() > SHOW_FIELDS;
         let fields = self
             .fields
@@ -360,6 +366,7 @@ impl Combine {
             })
             .collect::<Vec<_>>();
         let summary = json!({"sources":self.sources,"rows":self.rows,"mapped":true,
+            "partitions":self.sources,"partitioned_rows":self.processed_rows,
             "explicit":self.explicit,"fields":fields,"field_count":self.fields.len(),
             "mappings":self.mappings,"truncated":self.truncated});
         Ok((summary, self.export.map(Export::sheets)))
@@ -567,5 +574,41 @@ mod tests {
             out.add(&table, 2, &table.layout.fields, &[0, 1], false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn combine_partition_counts_cover_large_sources_and_reject_partial_results() {
+        let mut combined = Combine::new(false);
+        for index in 0..3 {
+            let mut rows = vec![json!(["订单编号", "金额"])];
+            rows.extend((0..34_000).map(|i| json!([i, 100])));
+            combined
+                .push(
+                    source(&format!("/input/{index}.csv"), 1, 1, Value::Array(rows)),
+                    None,
+                )
+                .unwrap();
+        }
+        let (summary, export) = combined.finish().unwrap();
+        assert!(export.is_none());
+        assert_eq!(summary["rows"], 102000);
+        assert_eq!(summary["partitioned_rows"], 102000);
+        assert_eq!(summary["partitions"], 3);
+        let mut combined = Combine::new(false);
+        for i in 0..2 {
+            combined
+                .push(
+                    source(
+                        &format!("/input/{i}.csv"),
+                        1,
+                        1,
+                        json!([["编号", "金额"], ["001", 10]]),
+                    ),
+                    None,
+                )
+                .unwrap();
+        }
+        combined.processed_rows -= 1;
+        assert!(combined.finish().is_err());
     }
 }

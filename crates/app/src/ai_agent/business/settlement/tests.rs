@@ -191,3 +191,120 @@ fn settlement_report_keeps_literal_text_exact_amounts_and_export_limits() {
     let overflow = vec![json!(["K", "9999999999999.99"]); 9224];
     assert!(settle(entries(1, &overflow), vec![], "many_to_one", 1, false).is_err());
 }
+
+#[test]
+fn partitioned_settlement_merges_large_interleaved_sources_and_currencies() {
+    // 108,001 detail rows across four sources. The final malformed line
+    // invalidates a key which otherwise balanced across three sorted runs.
+    const N: usize = 36_000;
+    let keys: Vec<Value> = (0..N).map(|k| json!(k)).collect();
+    let cny = json!("CNY");
+    let usd = json!("USD");
+    let unknown = json!("?");
+    let due = json!(100);
+    let part = json!(30);
+    let rest = json!(70);
+    let short = json!(60);
+    let extra = json!(80);
+    let left: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(k, key)| Entry {
+            source: 1,
+            row: k + 2,
+            key,
+            amount: &due,
+            currency: Some(if k % 2 == 0 { &cny } else { &usd }),
+            party: None,
+        })
+        .collect();
+    let mut right = Vec::with_capacity(N * 2 + 1);
+    for (i, k) in (0..N).rev().enumerate() {
+        right.push(Entry {
+            source: 2,
+            row: i + 2,
+            amount: &part,
+            ..left[k]
+        });
+    }
+    for i in 0..N {
+        let k = (i + N / 2) % N;
+        let amount = match k {
+            0 => &short,
+            1 => &extra,
+            _ => &rest,
+        };
+        right.push(Entry {
+            source: 3,
+            row: i + 2,
+            amount,
+            ..left[k]
+        });
+    }
+    right.push(Entry {
+        source: 4,
+        row: 2,
+        currency: Some(&unknown),
+        ..left[2]
+    });
+    let (report, specs) = settle(left, right, "one_to_many", 2, false).unwrap();
+    assert!(specs.is_none());
+    assert_eq!(report["partitioned_rows"], 108001);
+    assert!(report["partitions"].as_u64().unwrap() > 1);
+    assert_eq!(report["group_count"], N + 1);
+    assert_eq!(report["matched_groups"], N - 3);
+    assert_eq!(report["blocked_groups"], 2);
+    assert_eq!(
+        report["issue_counts"],
+        json!({"partial":1,"overpaid":1,"invalid_currency":2})
+    );
+    assert_eq!(report["examples_truncated"], true);
+    assert_eq!(report["examples"][0]["left_row"], 2);
+    assert_eq!(report["examples"][0]["right_source"], 2);
+    assert_eq!(report["examples"][0]["right_row"], N + 1);
+    assert_eq!(report["totals_complete"], false);
+    let totals = &report["totals_by_currency"];
+    assert_eq!(totals["CNY"]["applied_cents"], 179989000);
+    assert_eq!(totals["CNY"]["held_left_cents"], 10000);
+    assert_eq!(totals["CNY"]["held_right_cents"], 10000);
+    assert_eq!(totals["CNY"]["outstanding_cents"], 1000);
+    assert_eq!(totals["USD"]["applied_cents"], 180000000);
+    assert_eq!(totals["USD"]["overpaid_cents"], 1000);
+}
+
+#[test]
+fn partitioned_settlement_never_splits_a_hot_key_or_returns_cancelled_prefix() {
+    let n = partition::TARGET_ROWS + 8;
+    let a = [json!(["K", n])];
+    let b = vec![json!(["K", 1]); n];
+    let result = run(&a, &b, "one_to_many");
+    assert_eq!(result["partitions"], 1);
+    assert_eq!(result["matched"], true);
+    let mut visits = 0;
+    let error = settle_with_progress(
+        entries(1, &a),
+        entries(2, &b),
+        "one_to_many",
+        8,
+        false,
+        false,
+        &mut || {
+            visits += 1;
+            // Abort after both sort runs are ready, during the merge itself.
+            visits < 4
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("取消"));
+    let mut invalid = b;
+    invalid[n - 1] = json!(["K", -1]);
+    let result = run(&a, &invalid, "one_to_many");
+    assert_eq!(result["issue_counts"]["mixed_sign"], 1);
+    assert_eq!(
+        result["totals_by_currency"]["unspecified"]["held_right_cents"],
+        n * 100
+    );
+    let mut duplicate = entries(2, &invalid);
+    duplicate[n - 1].row = 2;
+    assert!(settle(entries(1, &a), duplicate, "auto", 1, false).is_err());
+}

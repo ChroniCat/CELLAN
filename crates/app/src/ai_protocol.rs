@@ -198,7 +198,8 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少不必要的往返。",
                 "os 仅支持获授权的只读查询。yield、del 和 os.path.relpath 等用法请先查阅运行时能力。",
                 "可用语法及库以系统消息中的运行时探测结果为准。若收到 python_preflight 错误，按提示修正后重试，原脚本未执行。",
-                "批量业务优先一次调用 combine_tables(sources, report=None, verify_all=False) 对齐并合并明细，或 reconcile_ledgers(left, right, mode='strict', report=None, limit=8, verify_all=False) 核销左侧订单和右侧回款。来源为 analyze_tables 字典或字典列表，也可用 {'folder':'/input/订单'} 递归取目录内表格，多工作表附件明确指定 sheet。汇总可逐份指定 columns={'订单号':'B','金额':'D'}。核销可加 party_col，strict 逐笔，one_to_many 分次，many_to_one 合并，auto 同时允许两种。按同键同币种处理，双方多笔或往来方冲突须复核。最多 128 份、10 万行、100 万格。",
+                "批量业务优先一次调用 combine_tables(sources, report=None, verify_all=False) 对齐并合并明细，或 reconcile_ledgers(left, right, mode='strict', report=None, limit=8, verify_all=False) 核销左侧订单和右侧回款。来源为 analyze_tables 字典或字典列表，也可用 {'folder':'/input/订单'} 递归取目录内表格，多工作表附件明确指定 sheet。汇总可逐份指定 columns={'订单号':'B','金额':'D'}。核销可加 party_col，strict 逐笔，one_to_many 分次，many_to_one 合并，auto 同时允许两种。按同键同币种处理，双方多笔或往来方冲突须复核。最多 128 份、25 万原始行、200 万格，跨分区自动按完整业务键归并。核实 partitions 和 partitioned_rows。",
+                "明确应收实收、应付实付、含税或未税时用 reconcile_ledgers，检查 amount_flow、tax_basis。不能将税额、退款、冲销列当作普通金额。失败看 recovery.action 和 source_index，读取指定来源的字段后仅修正错误映射，不重做已交付报告。用户明确要求沿用规则时核对本轮来源和实际列号。",
                 "要求所有挂载表格时用 verify_all=True 对照全部文件，folder 只证明选定目录。仅在明确要求新建文件时传 report='核对.xlsx'，全报告最多 20 万格，包含来源和原行号。检查 ledger_check 或 combine_check 的 complete、issues、stale、report_verified。预览和样本不能证明已导出，已创建的文件不可重复导出。",
                 "只读 analyze_tables(left, right=None, reconcile=False, limit=8) 一次识别表头、合计行和字段对应。每侧为字典，当前工作簿用 {'sheet':'销售','range':'used'} 或 A1 区域，附件用 {'path':'/input/回款.xlsx','sheet':'明细'}。可指定原表 header_row、header_depth(1或2)、key_col、amount_col、currency_col（列为原表字母或1起序号）。附件每表上限5万行、500列、50万格，当前区域5万格。逐笔对账传 reconcile=True，两侧明确指定或自动匹配唯一列，limit=1至20。只核对明细，币种未指定且无币种列时须说明按同币种假设。根据 status、compared、reconciliation.issue_counts 和 examples 汇报，差额为左减右的分。needs_review 或 business_check.stale 时先确认原因或重新核对，不得宣称一致。",
                 "只读编号匹配 match_keys(keys, candidates) 接受两个最多 50000 项的一维数组，文本保留前导零且区分大小写。indices 按 keys 顺序给出双侧唯一匹配的 candidates 零基下标，否则为 None。missing、ambiguous、duplicate_keys、blank 为目标零基下标，duplicate_candidates、blank_candidates 为来源零基下标。",
@@ -453,6 +454,10 @@ impl StreamAssembler {
         // this read so an actual marker or error after the final choice is still observed.
         // A tool result can change the workbook. Keep reading until [DONE] or clean EOF
         // in that case, so a later service error can still discard the whole tool batch.
+        #[cfg(test)]
+        if self.finish_reason.is_some() && super::model_eval::awaiting_usage() {
+            return Ok(false);
+        }
         Ok(self.finish_reason.is_some()
             && !self.has_tool_call()
             && self.line_pos == self.line_buf.len()
@@ -561,6 +566,8 @@ impl StreamAssembler {
             return Ok(());
         }
         let value: JsonValue = serde_json::from_str(&data).map_err(|_| "模型流返回了无效 JSON")?;
+        #[cfg(test)]
+        super::model_eval::meter_response(&value);
         if value["type"].as_str() == Some("error") {
             return Err(format!(
                 "模型服务在生成过程中返回错误：{}",

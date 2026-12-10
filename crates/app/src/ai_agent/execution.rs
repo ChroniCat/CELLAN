@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Execution {
+    pub(super) recovery: business::repair::Recovery,
+    pub(super) job_policy: crate::ai_sandbox::host_ops::JobPolicy,
     pub(super) business_plan: business::plan::Plan,
     // Each group stores a contiguous, confirmed prefix. No need to retain Python
     // sources, entire file lists or a record per row for a long-running job.
@@ -194,7 +196,7 @@ impl Execution {
         for key in ["ledger_check", "combine_check"] {
             if let Some(check) = result.get(key) {
                 self.business_review |= check["issues"].as_u64().unwrap_or(0) > 0
-                    || check["stale"] == true || check["failed"] == true || check["multiple"] == true;
+                    || check["stale"] == true || check["multiple"] == true;
             }
         }
         if let Some(check) = result.get("business_check") {
@@ -245,6 +247,10 @@ impl Execution {
         self.exported = exports;
         self.writes = writes;
         if failed {
+            // Failures before Python starts or in sibling tools have no PythonReport.
+            if self.business_plan.needs_ledger() || self.business_plan.needs_combine() {
+                self.job_policy.observe(&[], true, true);
+            }
             self.failed += 1;
         } else {
             self.completed += 1;
@@ -304,8 +310,14 @@ impl Execution {
             };
             let code = code.to_owned();
             result["error_code"] = json!(code);
-            result["recovery"] = json!({"action":action, "completed_steps":self.completed,
-                "undo_entries":writes,"files_created":exports, "preserve_existing_exports":exports > 0});
+            if !result["recovery"].is_object() {
+                result["recovery"] = json!({"action":action});
+            }
+            let recovery = &mut result["recovery"];
+            recovery["completed_steps"] = json!(self.completed);
+            recovery["undo_entries"] = json!(writes);
+            recovery["files_created"] = json!(exports);
+            recovery["preserve_existing_exports"] = json!(exports > 0);
             if result["schedule"]["check_partial_effects"] == true {
                 result["recovery"]["action"] = json!("inspect_and_repair_missing_only");
                 result["recovery"]["replay_entire_batch"] = json!(false);
@@ -331,6 +343,7 @@ impl Execution {
 
     pub(super) fn completion_note(&self) -> Option<String> {
         let mut warnings = Vec::new();
+        if let Some(hint) = self.recovery.hint() { warnings.push(hint); }
         if self.schedule_interrupted {
             warnings.push("连续计划中断，请先核对已提交内容及遗漏项");
         }
@@ -403,6 +416,7 @@ impl Execution {
             json!({"completed_steps":self.completed,"failed_attempts":self.failed,
             "undo_entries":self.writes,"files_created":self.exported,"batches":groups,
             "python_session":self.session(warm),
+            "business_repair":self.recovery.context(),
             "recent_steps":self.recent, "verification_mismatch":!self.verify_mismatch.is_empty(),
             "verification_stale":!self.stale_checks.is_empty(),"business_review":self.business_review,"file_discrepancies":self.mismatch_count}),
         )

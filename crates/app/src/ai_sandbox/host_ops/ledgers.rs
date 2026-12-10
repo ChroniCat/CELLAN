@@ -6,8 +6,8 @@ use crate::ai_sandbox::fs_guard::VirtualFileEntry;
 use same_file::Handle;
 
 const MAX_SOURCES: usize = 128;
-const MAX_CELLS: usize = 1_000_000;
-const MAX_ROWS: usize = 100_000;
+const MAX_CELLS: usize = 2_000_000;
+const MAX_ROWS: usize = 250_000;
 const EXTENSIONS: &[&str] = &["xls", "xlsx", "xlsb", "xlsm", "ods", "csv", "tsv", "txt"];
 type ResultOf<T> = Result<T, HostResponse>;
 type Manifest = BTreeMap<String, VirtualFileEntry>;
@@ -363,7 +363,7 @@ impl WorkbookBridge {
             rows += height;
             if cells > MAX_CELLS || rows > MAX_ROWS {
                 return Err(HostResponse::value_error(
-                    "来源合计超过 10 万行或 100 万格，请按完整业务组分区处理",
+                    "来源合计超过 25 万行或 200 万格，请按完整业务组分区处理",
                 ));
             }
             let result = if ledger {
@@ -377,11 +377,23 @@ impl WorkbookBridge {
             return Err(HostResponse::runtime_error("已取消业务任务"));
         }
         let (mut summary, sheets) = if ledger {
-            book.finish(mode, limit, report.is_some())
+            book.finish_with_progress(mode, limit, report.is_some(), || {
+                self.touch_progress();
+                !self.is_cancelled()
+            })
         } else {
             union.finish()
         }
         .map_err(HostResponse::value_error)?;
+        if summary["partitions"].as_u64().unwrap_or_default() == 0
+            || summary["partitioned_rows"].as_u64().is_none()
+            || summary["partitioned_rows"] != summary["rows"]
+            || summary["sources"] != regions.len()
+        {
+            return Err(HostResponse::runtime_error(
+                "分区归并数量与输入不一致，未生成汇总",
+            ));
+        }
         for (path, old) in &manifest {
             if self.mounts.stat(path).map_err(HostResponse::from)? != *old {
                 return Err(HostResponse::value_error(
@@ -419,6 +431,10 @@ impl WorkbookBridge {
             "sources",
             "rows",
             "mapped",
+            "amount_flow",
+            "tax_basis",
+            "partitions",
+            "partitioned_rows",
             "left_sources",
             "right_sources",
             "party",
@@ -456,8 +472,12 @@ impl WorkbookBridge {
         receipt["files"] = json!(manifest.len());
         summary["coverage_verified"] = json!(coverage);
         summary["files"] = json!(manifest.len());
+        if self.is_cancelled() {
+            return Err(HostResponse::runtime_error("已取消业务任务，未交付报告"));
+        }
         if let Some(path) = report {
             let specs = sheets.ok_or_else(|| HostResponse::runtime_error("报告内容未生成"))?;
+            let report_id = self.job_policy.validate_report(req, &summary, &specs)?;
             let output = self
                 .output_dir
                 .as_mut()
@@ -476,6 +496,7 @@ impl WorkbookBridge {
             }
             receipt["report_created"] = json!(true);
             receipt["report_verified"] = json!(true);
+            self.job_policy.delivered(report_id);
             summary["report"] = json!({"path":file.virtual_path,"bytes":file.bytes_written,"sheets":names,"verified":true});
         }
         Ok(summary)
@@ -488,6 +509,7 @@ impl WorkbookBridge {
             "coverage_verified":false,"report_created":false,"report_verified":false,
             "stale":false,"multiple":false,"failed":false,"complete":false});
         let result = self.run_job(req, ledger, &mut receipt);
+        super::job_rules::annotate(req, &result, &mut receipt);
         receipt["complete"] = json!(result.is_ok());
         receipt["failed"] = json!(result.is_err());
         let slot = if ledger {
@@ -503,5 +525,57 @@ impl WorkbookBridge {
             Ok(report) => HostResponse::ok(report),
             Err(e) => e,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_sandbox::fs_guard::mount_specs_from_paths;
+    use crate::test_env::TestEnv;
+    use std::fmt::Write;
+
+    #[test]
+    fn ledger_host_partitions_all_rows_across_large_folder_inputs() {
+        let env = TestEnv::new("ledger-large-folder");
+        let root = env.path("fixtures");
+        for (path, amount) in [
+            ("orders/a.csv", 100),
+            ("paid/b.csv", 30),
+            ("paid/c.csv", 70),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut csv = String::from("\u{feff}订单号,金额\n");
+            for i in 0..40_001 {
+                writeln!(csv, "A{i},{amount}").unwrap();
+            }
+            std::fs::write(path, csv).unwrap();
+        }
+        let mounts = mount_specs_from_paths(&[root]);
+        let mut bridge =
+            WorkbookBridge::from_workbook(&Workbook::new_blank(), 0, &mounts, None).unwrap();
+        let response = bridge.handle_call(HostRequest {
+            name: "reconcile_ledgers".into(),
+            args: vec![
+                json!({"folder":"/input/orders"}),
+                json!({"folder":"/input/paid"}),
+            ],
+            kwargs: [
+                ("verify_all".into(), json!(true)),
+                ("mode".into(), json!("one_to_many")),
+            ]
+            .into(),
+        });
+        let HostResponse::Ok { value } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(value["coverage_verified"], true);
+        assert_eq!(value["files"], 3);
+        assert_eq!(value["rows"], 120_003);
+        assert_eq!(value["partitioned_rows"], value["rows"]);
+        assert!(value["partitions"].as_u64().unwrap() > 1);
+        assert_eq!(value["matched_groups"], 40_001);
+        assert_eq!(value["issue_count"], 0);
     }
 }

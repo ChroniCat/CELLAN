@@ -978,6 +978,11 @@ pub(super) struct ActiveTurn {
 }
 
 impl ActiveTurn {
+    #[cfg(test)]
+    pub(super) fn restrict_to_business_evaluation(&mut self) {
+        self.execution.job_policy.evaluation_only = true;
+    }
+
     pub(super) fn start_recalculation(&mut self) { self.execution.time.start_calc(); }
     pub(super) fn end_recalculation(&mut self) { self.execution.time.end_calc(); }
 
@@ -1014,7 +1019,12 @@ impl ActiveTurn {
             if let Some(state) = self.execution.business_plan.context()
                 && let Some(text) = system["content"].as_str()
             {
-                system["content"] = json!(format!("{text}\n业务任务清单与进度（程序记录）{state}"));
+                let delivery = if state["complete"] == true && state["report_verified"] == true {
+                    "\n本次报告已由程序重开并逐格核验。请直接依据回执概括结果、差异和待复核项，不再读取 /output、调用 verify_files 或重复导出该报告。若用户另有独立要求，仅补做未完成部分。"
+                } else {
+                    ""
+                };
+                system["content"] = json!(format!("{text}\n业务任务清单与进度（程序记录）{state}{delivery}"));
             }
             if let Some(state) = self.execution.context(warm)
                 && let Some(text) = system["content"].as_str()
@@ -1414,6 +1424,7 @@ impl SheetApp {
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         if self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.ai.wire_history.clear();
+            self.ai.business_rules = None;
         }
         self.ai.bound_doc_uid = Some(self.doc_uid);
         self.ai.calc_base = None;
@@ -1429,9 +1440,11 @@ impl SheetApp {
 
     fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String) {
         self.ai.schedule_board.progress = None;
+        if business::plan::Plan::forget_requested(&wire_prompt) { self.ai.business_rules = None; }
         let messages = self.ai_prompt_messages(&wire_prompt);
         let mut execution = execution::Execution::default();
-        execution.business_plan = business::plan::Plan::from_prompt(&wire_prompt);
+        execution.business_plan = business::plan::Plan::with_rules(&wire_prompt, self.ai.business_rules.as_ref());
+        execution.job_policy.requirements = execution.business_plan.requirements();
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
             prompt: wire_prompt,
@@ -1503,7 +1516,8 @@ impl SheetApp {
             range_label((r1, c1), (r2, c2)),
             self.ai.sandbox_context_prompt(),
         );
-        if let Some(steps) = native_plan::guidance(prompt) {
+        let plan = business::plan::Plan::with_rules(prompt, self.ai.business_rules.as_ref());
+        if let Some(steps) = plan.prior_guidance().or_else(|| native_plan::guidance(prompt)) {
             system.push('\n');
             system.push_str(&steps);
         }
@@ -1527,7 +1541,7 @@ impl SheetApp {
         let si = self.wb.sheets.iter().position(|sh| sh.identity == view.sheet).unwrap_or(self.sheet_idx);
         let mut context = self.ai.sandbox_context_prompt();
         if let Some(turn) = self.ai.active_round.as_mut() {
-            if let Some(steps) = native_plan::guidance(&turn.prompt) {
+            if let Some(steps) = turn.execution.business_plan.prior_guidance().or_else(|| native_plan::guidance(&turn.prompt)) {
                 context.push('\n');
                 context.push_str(&steps);
             }
@@ -2518,6 +2532,15 @@ impl SheetApp {
                 self.next_ai_round();
                 return;
             }
+            if let Some(turn) = self.ai.active_round.as_mut()
+                && !turn.local_recovery
+                && let Some(hint) = turn.execution.recovery.reminder(&visible)
+            {
+                turn.messages.push(json!({"role":"assistant","content":visible}));
+                turn.messages.push(json!({"role":"user","content":format!("[程序核验] 上次业务步骤没有成功。{hint} 仅修复失败项。依据不足时说明缺口并结束，不要重复原调用。")}));
+                self.next_ai_round();
+                return;
+            }
             let mut visible = visible;
             let mut status = "已完成";
             if let Some(mut turn) = self.ai.active_round.take() {
@@ -2531,6 +2554,11 @@ impl SheetApp {
                 if let Some(last) = self.ai.messages.last_mut() {
                     last.content = visible.clone();
                     turn.execution.finish_log(last);
+                }
+                if !business::plan::Plan::forget_requested(&turn.prompt)
+                    && let Some(rules) = turn.execution.business_plan.confirmed_rules()
+                {
+                    self.ai.business_rules = Some(rules);
                 }
                 self.ai.remember(turn.prompt, visible);
             }
@@ -3842,6 +3870,7 @@ impl SheetApp {
 
     fn record_ai_tool_result(&mut self, call: &WireToolCall, label: String, mut result: JsonValue) {
         let mut displaced_calls = VecDeque::new();
+        let mut dependent_calls = VecDeque::new();
         if call.spec.name == "edit_structure" && result["ok"] == true {
             let current = self.ai_view_now();
             if let Some(turn) = self.ai.active_round.as_mut() {
@@ -3958,6 +3987,11 @@ impl SheetApp {
                     if result["ok"] == true {"完成"} else {"暂停"},result["schedule"]["completed"],result["schedule"]["total"]);
             }
             turn.execution.note_result(&call.spec, sheet, &mut label, &mut result);
+            if call.spec.name == "run_python" && turn.execution.recovery.observe(&mut result) {
+                // Later calls in this response were planned before the failure.
+                // Return paired tool observations without executing stale steps.
+                dependent_calls = std::mem::take(&mut turn.pending_calls);
+            }
             if let Some(batch) = result.get("batch") {
                 let progress = self.ai.schedule_board.progress.get_or_insert_with(Default::default);
                 progress.unit = "批".into();
@@ -3969,6 +4003,11 @@ impl SheetApp {
             }
         }
         self.record_ai_tool_observation(&call.spec.name, call.id.clone(), label, result);
+        for skipped in dependent_calls {
+            self.record_ai_observation(skipped.id, "业务步骤失败，等待重新计划".into(),
+                json!({"ok":false,"executed":false,"error_code":"business_dependency_failed",
+                    "error":"前置业务步骤失败，本调用未执行。修正前置步骤后仅补做遗漏项。"}));
+        }
         for skipped in displaced_calls {
             self.record_ai_observation(skipped.id, "行列变更后需重新计划".into(),
                 json!({"ok":false,"error":"同批次坐标已失效，请核对新区域后重新调用"}));
@@ -4010,10 +4049,15 @@ impl SheetApp {
                 for key in ["ok", "mutated_workbook", "session_reset", "session_hint",
                     "session_restored", "warnings", "error", "hint", "elapsed_ms",
                     "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared", "business_check", "business_hint", "ledger_check", "combine_check"] {
-                    if let Some(value) = result.get(key)
-                        && value.to_string().len() <= 1024
-                    {
-                        stub[key] = value.clone();
+                    if let Some(value) = result.get(key) {
+                        let mut compact = value.clone();
+                        if matches!(key, "ledger_check" | "combine_check") && compact.to_string().len() > 1024
+                            && let Some(map) = compact.as_object_mut()
+                        {
+                            map.remove("selectors");
+                            map.remove("balances");
+                        }
+                        if compact.to_string().len() <= 1024 { stub[key] = compact; }
                     }
                 }
                 if let Some(files) = result.get("exported_files").and_then(JsonValue::as_array) {
@@ -4276,6 +4320,7 @@ impl SheetApp {
                 self.ai.schedule_board.notice.clear();
                 if self.ai.bound_doc_uid != Some(self.doc_uid) {
                     self.ai.wire_history.clear();
+                    self.ai.business_rules = None;
                 }
                 self.ai.bound_doc_uid = Some(self.doc_uid);
                 self.ai.calc_base = None;
@@ -4376,6 +4421,7 @@ impl SheetApp {
         let bridge = bridge
             .with_progress(progress.clone())
             .with_cancel(worker_cancel.clone())
+            .with_job_policy(self.ai.active_round.as_ref().map(|t|t.execution.job_policy.for_attempt()).unwrap_or_default())
             .with_export_events(export_tx);
         let mut config = crate::ai_sandbox::SandboxConfig::new(code);
         config.input_mounts = input_mounts;

@@ -2,7 +2,10 @@
 //! host receipts are evidence. In particular a Python return value is not one.
 use serde_json::{Value, json};
 
-#[derive(Default, PartialEq, Eq)]
+mod rules;
+pub(crate) use rules::{Requirements, Rules};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Task {
     #[default]
     None,
@@ -23,11 +26,20 @@ struct Evidence {
     stale: bool,
     issues: u64,
     summary: Option<String>,
+    native_job: bool,
+    selectors: Option<Value>,
+    flow: Option<&'static str>,
+    tax: Option<&'static str>,
 }
 
 #[derive(Default)]
 pub(crate) struct Plan {
     task: Task,
+    requirements: Requirements,
+    reuse_requested: bool,
+    reused: bool,
+    needs_rule: bool,
+    prior_selectors: Option<Value>,
     mode: &'static str,
     all: bool,
     folder: bool,
@@ -85,8 +97,13 @@ fn receipt_summary(r: &Value, ledger: bool) -> String {
             } else {
                 code
             };
+            let (balance, unallocated_label) = if r["amount_flow"] == "payable" {
+                ("未付清", "未分配付款")
+            } else {
+                ("未收齐", "未分配回款")
+            };
             out.push_str(&format!(
-                "{unit} 未收齐 {}，未分配回款 {}。",
+                "{unit} {balance} {}，{unallocated_label} {}。",
                 amount(due),
                 amount(unallocated)
             ));
@@ -124,6 +141,7 @@ impl Plan {
                     .any(|v| c.match_indices(v).any(|(pos, _)| !negated(&c[..pos])))
             })
         };
+        let reuse_requested = rules::reuse(&text);
         let files = has(
             "所有挂载|全部挂载|文件夹|目录|多份|多个文件|多文件|多张表|多表|多个表|两份|多本|多个工作簿|所有工作簿|附件|所有文件|全部文件|files|workbooks|folder",
         ) || (has(
@@ -144,8 +162,9 @@ impl Plan {
         });
         let ledger = audit_action
             || asks("核销|逐笔核对|勾稽|reconcile|reconciliation")
-            || (has("订单|回款|收款|付款|流水|应收|应付|销售单|发票|凭证|收齐|未结清")
-                && (outstanding || exceptions || asks("核对|勾对|冲销"))
+            || (has(
+                "订单|回款|收款|付款|流水|应收|应付|实收|实付|退款|冲销|红冲|销售单|发票|凭证|收齐|未结清",
+            ) && (outstanding || exceptions || asks("核对|勾对|冲销"))
                 && !has("不对账|不核销|不要核销|不要对账|无需对账|不要核对|无需核销"));
         let merge = files
             && asks("汇总|汇集|整合|合并|归并|combine|consolidate|merge")
@@ -160,6 +179,8 @@ impl Plan {
             Task::Combine
         } else if clean {
             Task::Clean
+        } else if reuse_requested {
+            Task::None
         } else {
             return Self::default();
         };
@@ -209,6 +230,8 @@ impl Plan {
                 }));
         Self {
             task,
+            requirements: Requirements::parse(&text, mode, no_export),
+            reuse_requested,
             mode,
             all,
             folder,
@@ -244,6 +267,8 @@ impl Plan {
         self.needs_combine()
             || (self.needs_ledger()
                 && (self.mode != "strict"
+                    || self.reused
+                    || self.requirements.specific()
                     || self.all
                     || self.folder
                     || self.wants_summary
@@ -258,21 +283,22 @@ impl Plan {
             "按用户要求依次核实来源、字段、处理结果和交付。能合在一次 run_python 的步骤合并执行，缺少来源或口径时先说明缺口，禁止猜配。",
         );
         if self.task != Task::Clean && self.task != Task::None {
-            out.push_str("先核实各表的 header_row 和 header_depth，按来源指定列。");
+            out.push_str("目录和字段要求明确时，直接用业务函数自动核实表头、映射和覆盖范围，无需单独列文件、逐表读取或试跑。只有来源不明确或自动识别失败时才查看清单或指定 header_row、header_depth。");
         }
         match self.task {
             Task::None => return None,
             Task::Ledger => {
                 out.push_str(&format!(
-                    "用 reconcile_ledgers(left, right, mode='{}')，每侧可传来源列表或目录。",
+                    "用 reconcile_ledgers(left, right, mode='{}')，每侧可传来源列表或单个目录字典，如 {{'folder':'/input/订单'}}。",
                     self.mode
                 ));
+                out.push_str(&self.requirements.hint());
                 out.push_str("核实 key_col、amount_col 和 currency_col，按同一业务键、币种核销，不凭金额相等猜测归属。");
                 if self.party {
-                    out.push_str("指定 party_col 并检查往来方冲突。");
+                    out.push_str("往来方字段可自动识别，仅有歧义时指定 party_col，不能给无此列的来源指定该列。");
                 }
                 if self.outstanding {
-                    out.push_str("分别列出未收齐、未付款及剩余金额。");
+                    out.push_str("分别列出未结清单据及剩余金额。");
                 }
                 if self.exceptions {
                     out.push_str("区分金额差异、单边、歧义和无效行，给出来源和原行号。");
@@ -281,7 +307,7 @@ impl Plan {
             }
             Task::Combine => {
                 out.push_str(
-                    "用 combine_tables(sources)，按首表对齐列，必要时逐个来源指定 columns。",
+                    "用 combine_tables(sources)，全部挂载文件可直接用 {'folder':'/input'}。按首表对齐列，明确指定了映射时用文件字典列表，在每个字典中传 columns={目标字段名:原表列字母}。",
                 );
                 out.push_str("核对每份明细数、合计与未对应的字段，不凭预览宣称已交付文件。");
             }
@@ -311,7 +337,7 @@ impl Plan {
             && !self.clean
             && !self.dedup
         {
-            out.push_str("明确要求 Excel 时传 report 指定新的 .xlsx 文件，须收到 report_verified 才能确认交付。");
+            out.push_str("同一次调用传 report 指定新的 .xlsx 相对文件名，无需 /output/ 前缀。直接返回函数结果，不用导入库或转成 JSON。须收到 report_verified 才能确认交付。");
         } else if !self.export {
             out.push_str("不创建导出文件。");
         }
@@ -396,7 +422,8 @@ impl Plan {
                 }
             }
             let checked = if self.needs_ledger() {
-                r["mode"] == self.mode
+                self.requirements.matches(r).is_ok()
+                    && r["mode"] == self.mode
                     && r["compared"] == true
                     && r["issues"]
                         .as_u64()
@@ -407,6 +434,14 @@ impl Plan {
             self.proof = Evidence {
                 sources: n,
                 rows,
+                native_job: true,
+                selectors: r.get("selectors").cloned(),
+                flow: ["receivable", "payable"]
+                    .into_iter()
+                    .find(|v| r["amount_flow"] == *v),
+                tax: ["inclusive", "exclusive"]
+                    .into_iter()
+                    .find(|v| r["tax_basis"] == *v),
                 summary: (self.wants_summary && checked && r["mapped"] == true)
                     .then(|| receipt_summary(r, self.needs_ledger())),
                 scope: r["coverage_verified"] == true
@@ -453,6 +488,9 @@ impl Plan {
     // the first gap, even when a later step produced an output file.
     fn steps(&self) -> Vec<(&'static str, bool)> {
         let p = &self.proof;
+        if self.needs_rule {
+            return vec![("确认上次业务规则，当前没有有效记录", false)];
+        }
         if self.task == Task::None {
             return vec![];
         }
@@ -477,6 +515,9 @@ impl Plan {
             steps.push(("确认客户或往来方字段", p.party));
         }
         if self.needs_ledger() {
+            if self.requirements.specific() {
+                steps.push(("核实收付方向、税额和调整口径", p.checked));
+            }
             steps.push((
                 match self.mode {
                     "one_to_many" => "按一对多核销分次回款",
@@ -486,8 +527,18 @@ impl Plan {
                 },
                 p.checked,
             ));
+            if self.requirements.review_adjustments {
+                steps.push(("单独核实退款或冲销与原单的对应关系", false));
+            }
             if self.outstanding {
-                steps.push(("核对未收齐余额", p.checked));
+                steps.push((
+                    if self.requirements.flow == Some("payable") {
+                        "核对未付清余额"
+                    } else {
+                        "核对未收齐余额"
+                    },
+                    p.checked,
+                ));
             }
             if self.exceptions {
                 steps.push(("核对差异与异常记录", p.checked));
@@ -525,7 +576,8 @@ impl Plan {
             "complete":next.is_none() && !self.unexpected_export && !self.unexpected_write,
             "issues":self.proof.issues,"sources":self.proof.sources,"rows":self.proof.rows,
             "stale":self.proof.stale,"unexpected_write":self.unexpected_write,"unexpected_export":self.unexpected_export,
-            "do_not_replay":self.effects,
+            "do_not_replay":self.effects, "reused_rules":self.reused,
+            "report_verified":self.proof.delivered && !self.proof.stale,
         }))
     }
 

@@ -1,5 +1,7 @@
 //! Project heterogeneous sources onto a common ledger, retaining original coordinates.
-use super::{Table, check_amount_unit, layout, settlement};
+pub(super) mod semantics;
+
+use super::{Table, layout, settlement};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -34,16 +36,12 @@ pub(crate) struct Ledger {
     party: [Option<bool>; 2],
     currency: Option<bool>,
     party_code: Option<bool>,
+    amounts: semantics::Basis,
     text_bytes: usize,
     left_sources: usize,
 }
 
-fn detect(
-    table: &Table,
-    role: &str,
-    explicit: Option<&Value>,
-    side: usize,
-) -> Result<Option<usize>, String> {
+fn detect(table: &Table, role: &str, explicit: Option<&Value>) -> Result<Option<usize>, String> {
     if let Some(v) = explicit {
         return table.column(v).map(Some);
     }
@@ -53,27 +51,19 @@ fn detect(
         let matches = match role {
             "party" => matches!(
                 key.as_str(),
-                "客户名称" | "客户" | "往来单位" | "往来方" | "付款单位" | "客户编号" | "付款人"
+                "客户名称"
+                    | "客户"
+                    | "往来单位"
+                    | "往来方"
+                    | "付款单位"
+                    | "客户编号"
+                    | "付款人"
+                    | "供应商编号"
+                    | "供应商名称"
+                    | "供应商"
+                    | "收款单位"
+                    | "收款人"
             ),
-            "amount" => {
-                layout::role(field) == Some(role)
-                    || match side {
-                        0 => matches!(
-                            key.as_str(),
-                            "应收金额" | "应收金额(元)" | "应收款" | "应收"
-                        ),
-                        _ => matches!(
-                            key.as_str(),
-                            "回款金额"
-                                | "到账金额"
-                                | "收款金额"
-                                | "实收金额"
-                                | "付款金额"
-                                | "实收"
-                                | "回款金额(元)"
-                        ),
-                    }
-            }
             "key" => {
                 matches!(
                     key.as_str(),
@@ -95,9 +85,20 @@ fn detect(
             candidates.push(i)
         }
     }
-    // A customer name is descriptive, a customer code may itself be the join key.
-    if role == "party" && candidates.len() > 1 {
-        candidates.retain(|&i| layout::canonical(&table.layout.fields[i]) != "客户编号");
+    // Prefer a name only over its own code, never over another party.
+    if role == "party" && candidates.len() == 2 {
+        for (code, names) in [
+            ("客户编号", ["客户名称", "客户"]),
+            ("供应商编号", ["供应商名称", "供应商"]),
+        ] {
+            let field = |i: usize| layout::canonical(&table.layout.fields[i]);
+            if candidates
+                .iter()
+                .any(|&i| names.contains(&field(i).as_str()))
+            {
+                candidates.retain(|&i| field(i) != code);
+            }
+        }
     }
     match candidates.as_slice() {
         [] if matches!(role, "currency" | "party") => Ok(None),
@@ -128,11 +129,10 @@ impl Ledger {
         {
             return Err("表头不明确，请指定 header_row、key_col 和 amount_col".into());
         }
-        let key = detect(&table, "key", src.key_col.as_ref(), s)?.ok_or("缺少业务编号")?;
-        let amount = detect(&table, "amount", src.amount_col.as_ref(), s)?.ok_or("缺少金额列")?;
-        check_amount_unit(&table.layout.fields[amount])?;
-        let currency = detect(&table, "currency", src.currency_col.as_ref(), s)?;
-        let mut party = detect(&table, "party", party_col.as_ref(), s)?;
+        let key = detect(&table, "key", src.key_col.as_ref())?.ok_or("缺少业务编号")?;
+        let (amount, role) = self.amounts.select(&table, right)?;
+        let currency = detect(&table, "currency", src.currency_col.as_ref())?;
+        let mut party = detect(&table, "party", party_col.as_ref())?;
         if party == Some(key) && party_col.is_none() {
             party = None
         }
@@ -142,9 +142,15 @@ impl Ledger {
         if let Some(i) = party
             && party_col.is_none()
         {
-            let code = layout::canonical(&table.layout.fields[i]) == "客户编号";
+            let code = matches!(
+                layout::canonical(&table.layout.fields[i]).as_str(),
+                "客户编号" | "供应商编号"
+            );
             if self.party_code.replace(code).is_some_and(|old| old != code) {
-                return Err("客户名称和客户编号不能直接对应，请明确指定可比的 party_col".into());
+                return Err(
+                    "往来方名称和客户编号、供应商编号不能直接对应，请明确指定可比的 party_col"
+                        .into(),
+                );
             }
         }
         let side = table.side(key, amount, currency)?;
@@ -186,6 +192,7 @@ impl Ledger {
             "path":src.path,"range":src.range,"sheet":table.sheet,"header_row":table.start+table.layout.header,
             "header_depth":table.layout.depth,"rows":side.indices.len(),"skipped_totals":table.layout.totals.len(),
             "skipped_headers":table.layout.repeated.len(),"key":col(key),"amount":col(amount),
+            "amount_role":role, "tax_basis":self.amounts.tax_basis(),
             "currency":currency.map(col),"party":party.map(col)}));
         for &i in side.indices {
             let row = &side.rows[i];
@@ -216,11 +223,40 @@ impl Ledger {
         limit: usize,
         export: bool,
     ) -> Result<(Value, Option<Vec<Value>>), String> {
+        self.finish_with_progress(mode, limit, export, || true)
+    }
+
+    pub(crate) fn finish_with_progress(
+        mut self,
+        mode: &str,
+        limit: usize,
+        export: bool,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> Result<(Value, Option<Vec<Value>>), String> {
+        let payable = self.amounts.flow() == "payable";
+        if payable {
+            for source in &mut self.sources {
+                source["side"] = json!(if source["side"] == "订单" {
+                    "应付"
+                } else {
+                    "付款"
+                });
+            }
+        }
         let [left, right] = self
             .sides
             .each_ref()
             .map(|rows| rows.iter().map(Row::entry).collect());
-        let (mut report, sheets) = settlement::settle(left, right, mode, limit, export)?;
+        let (mut report, sheets) = settlement::settle_with_progress(
+            left,
+            right,
+            mode,
+            limit,
+            export,
+            payable,
+            &mut keep_going,
+        )?;
+        self.amounts.annotate(&mut report);
         let fields = |v: &Value| {
             if v.is_null() {
                 String::new()
@@ -352,5 +388,145 @@ mod tests {
         let (v, _) = ledger.finish("strict", 8, false).unwrap();
         assert_eq!(v["matched"], true);
         assert_eq!(v["source_sample"][0]["key"]["col"], 2);
+    }
+
+    #[test]
+    fn ledger_semantics_selects_directional_columns_and_reports_payable_balances() {
+        let mut book = Ledger::default();
+        let table = |expected: i32, paid: i32| {
+            sample(
+                json!([
+                    "单据号",
+                    "供应商名称",
+                    "应付/金额（不含税）",
+                    "未税实付金额"
+                ]),
+                json!(["001", "甲", expected, paid]),
+            )
+        };
+        book.push(table(100, 0), false, None).unwrap();
+        book.push(table(200, 75), true, None).unwrap();
+        let (report, sheets) = book.finish("strict", 8, true).unwrap();
+        assert_eq!(report["tax_basis"], "exclusive");
+        assert_eq!(report["amount_flow"], "payable");
+        assert_eq!(
+            report["totals_by_currency"]["unspecified"]["outstanding_cents"],
+            2500
+        );
+        assert_eq!(report["source_sample"][0]["amount"]["col"], 3);
+        assert_eq!(report["source_sample"][1]["amount"]["col"], 4);
+        assert_eq!(report["source_sample"][1]["amount_role"], "实付");
+        let sheets = sheets.unwrap();
+        assert_eq!(sheets[1]["name"], "未付清");
+        assert_eq!(sheets[1]["rows"][1][2], "甲");
+        assert_eq!(sheets[6]["rows"][1][1], "应付");
+        assert_eq!(sheets[6]["rows"][2][1], "付款");
+        assert!(!json!(sheets).to_string().contains("未收齐"));
+        let mut book = Ledger::default();
+        book.push(
+            sample(json!(["订单号", "含税应收金额"]), json!(["001", 100])),
+            false,
+            None,
+        )
+        .unwrap();
+        book.push(
+            sample(json!(["实收金额（含税）", "订单编号"]), json!([100, "001"])),
+            true,
+            None,
+        )
+        .unwrap();
+        let (report, _) = book.finish("strict", 8, false).unwrap();
+        assert_eq!(report["matched"], true);
+        assert_eq!(report["amount_flow"], "receivable");
+        assert_eq!(report["tax_basis"], "inclusive");
+    }
+
+    #[test]
+    fn ledger_semantics_never_bypasses_tax_or_direction_conflicts_with_explicit_columns() {
+        let explicit = |field: &str| {
+            let mut t = sample(json!(["订单号", field]), json!(["001", 100]));
+            t.source.amount_col = Some(json!(2));
+            t.source.key_col = Some(json!(1));
+            t
+        };
+        for (a, b, reason) in [
+            ("应收金额", "实付金额", "方向"),
+            ("应付金额", "实收金额", "方向"),
+            ("应收金额(含税)", "实收金额(不含税)", "口径"),
+            ("价税合计", "未税金额", "口径"),
+            ("含税金额", "金额", "口径"),
+            ("金额", "冲销金额", "冲销"),
+            ("金额", "退款金额", "退款"),
+            ("金额", "税额", "税额"),
+            ("金额", "是否含税", "税额"),
+            ("应收金额", "本币实付金额", "口径"),
+        ] {
+            let mut book = Ledger::default();
+            book.push(explicit(a), false, None).unwrap();
+            let error = book.push(explicit(b), true, None).unwrap_err();
+            assert!(error.contains(reason), "{a}/{b}: {error}");
+            let mut right = explicit(b);
+            right.source.path = Some("/input/b.csv".into());
+            let report = super::super::analyze(explicit(a), Some(right), true, 2, false).unwrap();
+            assert_eq!(report["compared"], false, "{a}/{b}: {report}");
+            assert!(report["reason"].as_str().unwrap().contains(reason));
+        }
+        let mut book = Ledger::default();
+        let wrong = book.push(explicit("实收金额"), false, None).unwrap_err();
+        assert!(wrong.contains("左右来源"));
+        let ambiguous = sample(
+            json!(["订单号", "含税金额", "不含税金额"]),
+            json!(["001", 113, 100]),
+        );
+        let error = book.push(ambiguous, false, None).unwrap_err();
+        assert!(error.contains("2、3") && error.contains("amount_col"));
+    }
+
+    #[test]
+    fn ledger_semantics_flags_positive_refunds_reversals_and_cached_adjustments() {
+        for (field, value) in [
+            ("交易类型", json!("原单退款")),
+            ("业务类型", json!("红字冲销")),
+            ("是否冲正", json!(true)),
+            ("退款金额", json!(2)),
+            ("冲销金额", json!("-2.00")),
+        ] {
+            let mut book = Ledger::default();
+            let mut t = sample(
+                json!(["订单号", "实收金额", field]),
+                json!(["001", 100, value]),
+            );
+            t.start = 21;
+            t.first = 3;
+            let message = book.push(t, true, None).unwrap_err();
+            assert!(
+                message.contains("第 22 行第 5 列") && message.contains("退款"),
+                "{message}"
+            );
+        }
+        let mut book = Ledger::default();
+        let base = || {
+            sample(
+                json!(["订单号", "实收金额", "退款金额", "业务类型", "是否冲销"]),
+                json!(["001", 100, "0.00", "正常收款", "否"]),
+            )
+        };
+        book.push(base(), true, None).unwrap();
+        let wrong_direction = sample(
+            json!(["订单号", "金额", "流水/收支方向"]),
+            json!(["001", 100, "支出"]),
+        );
+        assert!(
+            book.push(wrong_direction, true, None)
+                .unwrap_err()
+                .contains("方向口径")
+        );
+        let mut cached = base();
+        cached.cached.push(json!([1, 2]));
+        assert!(
+            book.push(cached, true, None)
+                .unwrap_err()
+                .contains("公式缓存")
+        );
     }
 }

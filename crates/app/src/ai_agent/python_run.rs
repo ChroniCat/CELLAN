@@ -25,6 +25,7 @@ pub(crate) struct PythonReport {
     file_check: Option<JsonValue>,
     business_check: Option<JsonValue>,
     jobs: [Option<JsonValue>; 2],
+    deliveries: Vec<u64>,
     files_read: usize,
     root: Option<PathBuf>,
     warning: Option<&'static str>,
@@ -39,6 +40,7 @@ impl PythonReport {
             file_check: bridge.file_verification(),
             business_check: bridge.business_receipt(),
             jobs: bridge.job_receipts(),
+            deliveries: bridge.delivered_jobs(),
             files_read: bridge.successful_file_reads(),
             root: bridge.output_root().map(Path::to_owned),
             warning: bridge.list_files_warning(),
@@ -58,6 +60,11 @@ impl PythonReport {
         label: &mut String,
         result: &mut JsonValue,
     ) {
+        if let Some(turn) = ai.active_round.as_mut() {
+            let failed = result["ok"] != true || self.jobs.iter().flatten().any(|r| r["failed"] == true);
+            let plan = &turn.execution.business_plan;
+            turn.execution.job_policy.observe(&self.deliveries, failed, plan.needs_ledger() || plan.needs_combine());
+        }
         if self.files_read != 0 && result["stats"].is_object() {
             result["stats"]["files_read"] = json!(self.files_read);
         }
