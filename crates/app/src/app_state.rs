@@ -1385,23 +1385,25 @@ pub(crate) struct RenderCacheState {
 
 impl RenderCacheState {
     pub(crate) fn invalidate_on_doc_switch(&mut self) {
+        self.cf_inputs.on_doc_switch(
+            &mut self.cf_stats,
+            &mut self.cf_cache,
+            self.cf_stats_gen,
+        );
         self.cf_stats_gen = u64::MAX;
-        self.cf_stats = sheetcore::cf::CfStats::default();
-        self.cf_cache = None;
-        self.cf_inputs = grid_render_cache::Rules::default();
         self.paint_merges = Default::default();
         *self.view_axes_cache.borrow_mut() = None;
-        self.normal_page_breaks.invalidate_layout_and_pivot_caches();
-        self.normal_page_breaks.reset_compare_cache();
+        self.normal_page_breaks.on_doc_switch();
         self.outline_cache = None;
         self.page_geometry = None;
         self.stat_cache = None;
         *self.name_box_match_cache.borrow_mut() = None;
         *self.page_scale_cache.borrow_mut() = None;
-        self.diagnostics = Default::default();
-        self.error_marks.clear();
-        self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
-        self.cycles.clear();
+        self.diagnostics.on_doc_switch(
+            &mut self.error_marks,
+            &mut self.error_marks_rev,
+            &mut self.cycles,
+        );
         self.dv_cache.clear();
         self.dv_source = None;
         self.dv_filtered = None;

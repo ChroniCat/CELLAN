@@ -834,12 +834,38 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
     }
 }
 
-fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [BookFilter]) {
+#[inline]
+fn resolve_book_tracking(wb: &Workbook, name: &str, depends_on_full_path: &mut bool) -> Option<usize> {
+    let n = name.trim();
+    if let Ok(i) = n.parse::<usize>() {
+        if i >= 1 && i <= wb.links.len() {
+            return Some(i - 1);
+        }
+    }
+    if !n.as_bytes().iter().any(|&b| b == b'/' || b == b'\\' || b == b':') {
+        if let Some(pos) = wb
+            .links
+            .iter()
+            .position(|l| link_file_name_matches_ci(l, n, n))
+        {
+            return Some(pos);
+        }
+    }
+    *depends_on_full_path = true;
+    resolve_book(wb, n)
+}
+
+fn walk_wb_ext_node(
+    wb: &Workbook,
+    node: &crate::formula::Node,
+    filters: &mut [BookFilter],
+    depends_on_full_path: &mut bool,
+) {
     use crate::formula::Node;
     match node {
         Node::Ref(re) => {
             if let Some(bk) = re.book.as_deref() {
-                if let Some(li) = resolve_book(wb, bk) {
+                if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                     if re.row >= 0 && re.col >= 0 {
                         let (r, c) = (re.row as u32, re.col as u32);
                         if let (Some(s1), Some(s2)) = (&re.sheet, &re.sheet2) {
@@ -853,7 +879,7 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
         }
         Node::Spill(re) => {
             if let Some(bk) = re.book.as_deref() {
-                if let Some(li) = resolve_book(wb, bk) {
+                if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                     let r = re.row.max(0) as u32;
                     let c = re.col.max(0) as u32;
                     filters[li].add_sheet_rect(re.sheet.as_deref(), (r, c, 1_048_575, 16_383));
@@ -862,7 +888,7 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
         }
         Node::Range(a, b) => {
             if let Some(bk) = a.book.as_deref().or(b.book.as_deref()) {
-                if let Some(li) = resolve_book(wb, bk) {
+                if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                     let rect = (
                         a.row.min(b.row).max(0) as u32,
                         a.col.min(b.col).max(0) as u32,
@@ -880,7 +906,7 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
             }
         }
         Node::ScopedName { book: Some(bk), sheet, name } => {
-            if let Some(li) = resolve_book(wb, bk) {
+            if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                 filters[li].add_name(sheet.as_deref(), name);
             }
         }
@@ -893,7 +919,7 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
             if name == "OFFSET" {
                 if let Some(Node::Ref(re) | Node::Range(re, _)) = args.first() {
                     if let Some(bk) = re.book.as_deref() {
-                        if let Some(li) = resolve_book(wb, bk) {
+                        if let Some(li) = resolve_book_tracking(wb, bk, depends_on_full_path) {
                             filters[li].add_sheet_rect(re.sheet.as_deref(), (0, 0, 1_048_575, 16_383));
                         }
                     }
@@ -901,13 +927,15 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
             }
             for (i, a) in args.iter().enumerate() {
                 let r = if i == 2 { amounts.as_ref().unwrap_or(a) } else { a };
-                walk_wb_ext_node(wb, r, filters);
+                walk_wb_ext_node(wb, r, filters, depends_on_full_path);
             }
         }
-        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => walk_wb_ext_node(wb, x, filters),
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
+            walk_wb_ext_node(wb, x, filters, depends_on_full_path)
+        }
         Node::Binary(_, l, r) => {
-            walk_wb_ext_node(wb, l, filters);
-            walk_wb_ext_node(wb, r, filters);
+            walk_wb_ext_node(wb, l, filters, depends_on_full_path);
+            walk_wb_ext_node(wb, r, filters, depends_on_full_path);
         }
         _ => {}
     }
@@ -933,23 +961,137 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+struct LinkNameMatcher {
+    lower: String,
+    is_ascii: bool,
+    /// Longest contiguous substring of caseless non-ASCII chars (e.g. CJK ideographs)
+    /// allowing zero-allocation pre-filtering of local cross-sheet formulas.
+    caseless_anchor: Option<String>,
+}
+
+impl LinkNameMatcher {
+    fn new(lower: String) -> Self {
+        let is_ascii = lower.is_ascii();
+        let caseless_anchor = if is_ascii {
+            None
+        } else {
+            let mut best: Option<&str> = None;
+            let mut run_start: Option<usize> = None;
+            for (idx, ch) in lower.char_indices() {
+                // Only select code points from CJK/Kana/Hangul blocks that are strictly caseless
+                // and can never be emitted by Unicode lowercasing/case-folding of another char.
+                let is_caseless_non_ascii = matches!(
+                    ch,
+                    '\u{3040}'..='\u{30FF}'
+                        | '\u{3400}'..='\u{4DBF}'
+                        | '\u{4E00}'..='\u{9FFF}'
+                        | '\u{AC00}'..='\u{D7AF}'
+                        | '\u{F900}'..='\u{FAFF}'
+                );
+                if is_caseless_non_ascii {
+                    run_start.get_or_insert(idx);
+                } else if let Some(st) = run_start.take() {
+                    let cand = &lower[st..idx];
+                    if best.is_none_or(|b| cand.len() > b.len()) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(st) = run_start {
+                let cand = &lower[st..];
+                if best.is_none_or(|b| cand.len() > b.len()) {
+                    best = Some(cand);
+                }
+            }
+            best.map(str::to_owned)
+        };
+        Self {
+            lower,
+            is_ascii,
+            caseless_anchor,
+        }
+    }
+}
+
+fn build_link_matchers(wb: &Workbook) -> Vec<LinkNameMatcher> {
+    wb.links
+        .iter()
+        .map(|l| l.file_name().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(LinkNameMatcher::new)
+        .collect()
+}
+
 #[inline]
-fn formula_mentions_any_link_name(f: &str, link_names_lower: &[String]) -> bool {
-    if link_names_lower.is_empty() {
+fn formula_mentions_any_link_name(prefix: &str, matchers: &[LinkNameMatcher]) -> bool {
+    if matchers.is_empty() {
         return false;
     }
-    let f_bytes = f.as_bytes();
+    let f_bytes = prefix.as_bytes();
     let mut non_ascii_lower: Option<String> = None;
-    for fnm in link_names_lower {
-        if fnm.is_ascii() {
-            if contains_ascii_ci(f_bytes, fnm.as_bytes()) {
+    for m in matchers {
+        if m.is_ascii {
+            if contains_ascii_ci(f_bytes, m.lower.as_bytes()) {
                 return true;
             }
         } else {
-            let lowered = non_ascii_lower.get_or_insert_with(|| f.to_lowercase());
-            if lowered.contains(fnm.as_str()) {
+            if let Some(anchor) = m.caseless_anchor.as_deref() {
+                if !prefix.contains(anchor) {
+                    continue;
+                }
+            }
+            let lowered = non_ascii_lower.get_or_insert_with(|| prefix.to_lowercase());
+            if lowered.contains(m.lower.as_str()) {
                 return true;
             }
+        }
+    }
+    false
+}
+
+/// Zero-allocation fast detector matching `book_tokens(f).iter().any(|t| t.bracketed)`.
+fn has_bracketed_book_token(formula: &str) -> bool {
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = crate::refs::quoted_end(bytes, i, b'"'),
+            b'\'' => {
+                let end = crate::refs::quoted_end(bytes, i, b'\'');
+                if let Some(after_bang) =
+                    crate::refs::consume_quoted_ext_qualifier(bytes, formula, i)
+                {
+                    if let Some(open) = formula[i..end].find('[')
+                        && formula[i + open + 1..end].contains(']')
+                    {
+                        return true;
+                    }
+                    i = after_bang;
+                } else if bytes.get(end) == Some(&b'!') {
+                    i = end + 1;
+                } else {
+                    i = end;
+                }
+            }
+            b'[' => {
+                if let Some(after_bang) = crate::refs::consume_ext_qualifier(bytes, i)
+                    && formula[i + 1..after_bang].contains(']')
+                {
+                    return true;
+                }
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth != 0 {
+                    match bytes[i] {
+                        b'\'' if i + 1 < bytes.len() => i += 1,
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
         }
     }
     false
@@ -960,8 +1102,9 @@ fn scan_formula_for_links(
     row: u32,
     col: u32,
     f: &str,
-    link_names_lower: &[String],
+    matchers: &[LinkNameMatcher],
     filters: &mut [BookFilter],
+    depends_on_full_path: &mut bool,
 ) {
     // All external workbook references (refs, ranges, spills, scoped names) contain `!`.
     // Rejecting formulas without `!` up front avoids scanning local formulas and Excel Table refs like `=Table1[Amount]`.
@@ -969,27 +1112,23 @@ fn scan_formula_for_links(
     let Some(last_bang) = bytes.iter().rposition(|&b| b == b'!') else {
         return;
     };
+    let prefix = &f[..last_bang];
     let has_bracket_before_bang = bytes[..last_bang].contains(&b'[');
     if !has_bracket_before_bang {
-        if !formula_mentions_any_link_name(f, link_names_lower) {
+        if !formula_mentions_any_link_name(prefix, matchers) {
             return;
         }
-    } else if !formula_mentions_any_link_name(f, link_names_lower) {
-        // Formula has `[` before `!` (could be `[1]Sheet!A1`, `'[Book]Sheet'!A1`, or `Table1[Col]+Sheet2!A1`).
-        // Fast zero-alloc check via `book_tokens` to skip formulas with only table brackets + local sheet `!`.
-        let tokens = book_tokens(f);
-        if !tokens.iter().any(|tok| tok.bracketed) {
-            return;
-        }
+    } else if !has_bracketed_book_token(f) && !formula_mentions_any_link_name(prefix, matchers) {
+        return;
     }
     let raw = f.strip_prefix('=').unwrap_or(f);
     if crate::formula::with_compiled_node(raw, row, col, |node| {
-        walk_wb_ext_node(wb, node, filters);
+        walk_wb_ext_node(wb, node, filters, depends_on_full_path);
     })
     .is_err()
     {
         for tok in books_in_formula(f) {
-            if let Some(li) = resolve_book(wb, &tok) {
+            if let Some(li) = resolve_book_tracking(wb, &tok, depends_on_full_path) {
                 filters[li].any_ref = true;
                 filters[li].fallback_all = true;
             }
@@ -997,7 +1136,7 @@ fn scan_formula_for_links(
     }
 }
 
-fn links_signature(wb: &Workbook) -> u64 {
+fn links_full_signature(wb: &Workbook) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     wb.links.len().hash(&mut h);
@@ -1008,17 +1147,117 @@ fn links_signature(wb: &Workbook) -> u64 {
     h.finish()
 }
 
+/// Stable signature over link count and case-insensitive link filenames so resolving
+/// `link.abs` against an open tab does not needlessly bust per-sheet formula filter caches
+/// when no formula in that sheet depended on full target/abs paths. If duplicate link
+/// filenames exist, falls back to the full `(target, abs)` signature.
+fn links_signature(wb: &Workbook) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<String> = Vec::with_capacity(wb.links.len());
+    let mut has_dup = false;
+    for l in &wb.links {
+        let nm = l.file_name().to_lowercase();
+        if nm.is_empty() || names.iter().any(|prev| prev == &nm) {
+            has_dup = true;
+        }
+        names.push(nm);
+    }
+    if has_dup {
+        return links_full_signature(wb);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    wb.links.len().hash(&mut h);
+    for nm in &names {
+        nm.hash(&mut h);
+    }
+    h.finish()
+}
+
+const SHEET_LINK_FILTER_CACHE_CAP: usize = 1024;
+const AUX_LINK_FILTER_CACHE_CAP: usize = 512;
+
 type SheetLinkFilterKey = (u64, u64, u64);
-type SheetLinkFilterCache = std::collections::VecDeque<(SheetLinkFilterKey, Option<Vec<BookFilter>>)>;
+
+struct SheetLinkFilterEntry {
+    full_sig: u64,
+    depends_on_full_path: bool,
+    tick: u64,
+    filters: Option<Vec<BookFilter>>,
+}
+
+struct SheetLinkFilterCache {
+    next_tick: u64,
+    entries: HashMap<SheetLinkFilterKey, SheetLinkFilterEntry>,
+}
+
+impl SheetLinkFilterCache {
+    fn new() -> Self {
+        Self {
+            next_tick: 1,
+            entries: HashMap::with_capacity(128),
+        }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&SheetLinkFilterKey, &SheetLinkFilterEntry)> {
+        self.entries.iter()
+    }
+
+    fn get_hit(
+        &mut self,
+        key: &SheetLinkFilterKey,
+        full_sig: u64,
+    ) -> Option<&Option<Vec<BookFilter>>> {
+        let tick = self.next_tick;
+        let entry = self.entries.get_mut(key)?;
+        if entry.depends_on_full_path && entry.full_sig != full_sig {
+            return None;
+        }
+        self.next_tick = tick.wrapping_add(1);
+        entry.tick = tick;
+        Some(&entry.filters)
+    }
+
+    fn insert(
+        &mut self,
+        key: SheetLinkFilterKey,
+        full_sig: u64,
+        depends_on_full_path: bool,
+        filters: Option<Vec<BookFilter>>,
+    ) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= SHEET_LINK_FILTER_CACHE_CAP {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        let tick = self.next_tick;
+        self.next_tick = tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            SheetLinkFilterEntry {
+                full_sig,
+                depends_on_full_path,
+                tick,
+                filters,
+            },
+        );
+    }
+}
 
 fn sheet_link_filter_cache() -> &'static std::sync::Mutex<SheetLinkFilterCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<SheetLinkFilterCache>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)))
+    CACHE.get_or_init(|| std::sync::Mutex::new(SheetLinkFilterCache::new()))
 }
 
 type AuxLinkFilterKey = (u64, u64, u64);
-type AuxLinkFilterCache = std::collections::VecDeque<(AuxLinkFilterKey, Option<Vec<BookFilter>>)>;
+type AuxLinkFilterCache =
+    std::collections::VecDeque<(AuxLinkFilterKey, u64, bool, Option<Vec<BookFilter>>)>;
 
 fn aux_link_filter_cache() -> &'static std::sync::Mutex<AuxLinkFilterCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<AuxLinkFilterCache>> =
@@ -1107,14 +1346,17 @@ fn aux_formula_key<'a>(lsig: u64, mut for_each: impl FnMut(&mut dyn FnMut(&'a st
 fn merge_cached_aux_formulas(
     wb: &Workbook,
     key: AuxLinkFilterKey,
-    link_names_lower: &mut Option<Vec<String>>,
+    full_sig: u64,
+    link_matchers: &mut Option<Vec<LinkNameMatcher>>,
     filters: &mut [BookFilter],
-    scan: impl FnOnce(&[String], &mut [BookFilter]),
+    scan: impl FnOnce(&[LinkNameMatcher], &mut [BookFilter], &mut bool),
 ) {
     let cached = if let Ok(mut guard) = aux_link_filter_cache().lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        if let Some(pos) = guard.iter().position(|(k, fs, dep, _)| {
+            *k == key && (!*dep || *fs == full_sig)
+        }) {
             let entry = guard.remove(pos).unwrap();
-            let val = entry.1.clone();
+            let val = entry.3.clone();
             guard.push_back(entry);
             Some(val)
         } else {
@@ -1131,15 +1373,10 @@ fn merge_cached_aux_formulas(
         }
         return;
     }
-    let names = link_names_lower.get_or_insert_with(|| {
-        wb.links
-            .iter()
-            .map(|l| l.file_name().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
+    let matchers = link_matchers.get_or_insert_with(|| build_link_matchers(wb));
     let mut aux_filters = vec![BookFilter::default(); wb.links.len()];
-    scan(names, &mut aux_filters);
+    let mut depends_on_full_path = false;
+    scan(matchers, &mut aux_filters, &mut depends_on_full_path);
     let any = aux_filters.iter().any(|bf| bf.any_ref);
     if any {
         for (dst, src) in filters.iter_mut().zip(&aux_filters) {
@@ -1147,10 +1384,13 @@ fn merge_cached_aux_formulas(
         }
     }
     if let Ok(mut guard) = aux_link_filter_cache().lock() {
-        if guard.len() >= 128 {
+        if let Some(pos) = guard.iter().position(|(k, _, _, _)| *k == key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= AUX_LINK_FILTER_CACHE_CAP {
             guard.pop_front();
         }
-        guard.push_back((key, any.then_some(aux_filters)));
+        guard.push_back((key, full_sig, depends_on_full_path, any.then_some(aux_filters)));
     }
 }
 
@@ -1161,10 +1401,11 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
         return filters;
     }
     let lsig = links_signature(wb);
-    let mut link_names_lower: Option<Vec<String>> = None;
+    let full_sig = links_full_signature(wb);
+    let mut link_matchers: Option<Vec<LinkNameMatcher>> = None;
 
-    // 1. Batch-probe per-sheet formula cache under a single lock acquisition (keyed by formula_revision,
-    //    so plain-cell edits are guaranteed cache hits without scanning formula_cells()).
+    // 1. Batch-probe per-sheet formula cache under a single lock acquisition (O(1) hash lookup
+    //    keyed by `(sheet.identity, formula_revision, links_signature)`).
     let mut missed_sheets: Vec<(usize, SheetLinkFilterKey)> = Vec::new();
     {
         let mut guard_opt = sheet_link_filter_cache().lock().ok();
@@ -1174,14 +1415,12 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
             }
             let cache_key = (sheet.identity, sheet.formula_revision(), lsig);
             let hit = if let Some(guard) = guard_opt.as_mut() {
-                if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
-                    let entry = guard.remove(pos).unwrap();
-                    if let Some(sheet_filters) = entry.1.as_ref() {
+                if let Some(cached_opt) = guard.get_hit(&cache_key, full_sig) {
+                    if let Some(sheet_filters) = cached_opt.as_ref() {
                         for (dst, src) in filters.iter_mut().zip(sheet_filters) {
                             dst.merge_from(src);
                         }
                     }
-                    guard.push_back(entry);
                     true
                 } else {
                     false
@@ -1197,20 +1436,15 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
 
     // 2. Scan only missed sheets without holding the global cache lock.
     if !missed_sheets.is_empty() {
-        let names = link_names_lower.get_or_insert_with(|| {
-            wb.links
-                .iter()
-                .map(|l| l.file_name().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-        let mut computed: Vec<(SheetLinkFilterKey, Option<Vec<BookFilter>>)> =
+        let matchers = link_matchers.get_or_insert_with(|| build_link_matchers(wb));
+        let mut computed: Vec<(SheetLinkFilterKey, bool, Option<Vec<BookFilter>>)> =
             Vec::with_capacity(missed_sheets.len());
         for (si, cache_key) in missed_sheets {
             let sheet = &wb.sheets[si];
             #[cfg(test)]
             SHEET_FORMULA_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut sheet_filters = vec![BookFilter::default(); wb.links.len()];
+            let mut depends_on_full_path = false;
             for (cref, cell) in sheet.formula_cells() {
                 if let Some(f) = cell.formula.as_deref() {
                     scan_formula_for_links(
@@ -1218,8 +1452,9 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
                         cref.row,
                         cref.col,
                         f,
-                        names,
+                        matchers,
                         &mut sheet_filters,
+                        &mut depends_on_full_path,
                     );
                 }
             }
@@ -1229,17 +1464,11 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
                     dst.merge_from(src);
                 }
             }
-            computed.push((cache_key, any.then_some(sheet_filters)));
+            computed.push((cache_key, depends_on_full_path, any.then_some(sheet_filters)));
         }
         if let Ok(mut guard) = sheet_link_filter_cache().lock() {
-            for item in computed {
-                if let Some(pos) = guard.iter().position(|(k, _)| *k == item.0) {
-                    guard.remove(pos);
-                }
-                while guard.len() >= 128 {
-                    guard.pop_front();
-                }
-                guard.push_back(item);
+            for (key, depends_on_full_path, item_filters) in computed {
+                guard.insert(key, full_sig, depends_on_full_path, item_filters);
             }
         }
     }
@@ -1253,11 +1482,12 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
             merge_cached_aux_formulas(
                 wb,
                 aux_key,
-                &mut link_names_lower,
+                full_sig,
+                &mut link_matchers,
                 &mut filters,
-                |names, out| {
+                |matchers, out, dep| {
                     for_each_dv_cf_bang_formula(sheet, |f| {
-                        scan_formula_for_links(wb, 0, 0, f, names, out);
+                        scan_formula_for_links(wb, 0, 0, f, matchers, out, dep);
                     });
                 },
             );
@@ -1277,12 +1507,13 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
         merge_cached_aux_formulas(
             wb,
             aux_key,
-            &mut link_names_lower,
+            full_sig,
+            &mut link_matchers,
             &mut filters,
-            |names, out| {
+            |matchers, out, dep| {
                 for (_, _, refers) in &wb.names {
                     if refers.as_bytes().contains(&b'!') {
-                        scan_formula_for_links(wb, 0, 0, refers, names, out);
+                        scan_formula_for_links(wb, 0, 0, refers, matchers, out, dep);
                     }
                 }
             },
@@ -2205,6 +2436,86 @@ pub fn sync_link_from_workbook(link: &mut ExternalBook, src_wb: &Workbook) -> bo
     sync_link_from_workbook_filtered(link, src_wb, None)
 }
 
+#[inline]
+fn cell_view_is_empty(view: crate::store::CellView<'_>) -> bool {
+    use crate::store::CellView;
+    match view {
+        CellView::Number(_) => false,
+        CellView::Value(v) => v.is_empty(),
+        CellView::Cell(c) => c.value.is_empty(),
+    }
+}
+
+#[inline]
+fn cell_view_eq_value(view: crate::store::CellView<'_>, cached: Option<&Value>) -> bool {
+    use crate::store::CellView;
+    match (view, cached) {
+        (CellView::Number(n), Some(Value::Number(m))) => n == *m,
+        (CellView::Value(v), Some(c)) => v == c,
+        (CellView::Cell(cell), Some(c)) => cell.value == *c,
+        _ => false,
+    }
+}
+
+fn rects_have_overlap(rects: &[(u32, u32, u32, u32)]) -> bool {
+    for i in 0..rects.len() {
+        let (r1, c1, r2, c2) = rects[i];
+        for &(a1, b1, a2, b2) in &rects[i + 1..] {
+            if r1 <= a2 && a1 <= r2 && c1 <= b2 && b1 <= c2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Visit every non-empty cell in `sh` covered by `rects_opt` (`None` = whole sheet) without
+/// duplicates even if rectangles overlap, using zero-allocation `iter_rect_views` / `iter_views`.
+fn for_each_filtered_sheet_cell(
+    sh: &crate::model::Sheet,
+    rects_opt: Option<&[(u32, u32, u32, u32)]>,
+    mut visit: impl FnMut(u32, u32, crate::store::CellView<'_>) -> bool,
+) -> bool {
+    match rects_opt {
+        Some(rects) => {
+            if rects.is_empty() {
+                return true;
+            }
+            if rects.len() == 1 || !rects_have_overlap(rects) {
+                for &rect in rects {
+                    for (cref, view) in sh.iter_rect_views(rect) {
+                        if !cell_view_is_empty(view) && !visit(cref.row, cref.col, view) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let mut seen: std::collections::HashSet<(u32, u32)> =
+                    std::collections::HashSet::new();
+                for &rect in rects {
+                    for (cref, view) in sh.iter_rect_views(rect) {
+                        if !cell_view_is_empty(view)
+                            && seen.insert((cref.row, cref.col))
+                            && !visit(cref.row, cref.col, view)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        None => {
+            for (cref, view) in sh.iter_views() {
+                if !cell_view_is_empty(view) && !visit(cref.row, cref.col, view) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 /// 按当前工作簿实际引用的范围，从同进程已打开的内存 `Workbook` 同步外部链接缓存。
 pub fn sync_link_from_workbook_filtered(
     link: &mut ExternalBook,
@@ -2227,30 +2538,30 @@ pub fn sync_link_from_workbook_filtered(
     };
     let resolved = filter.map(|bf| bf.resolve(&live_sheets, effective_dnames));
 
+    let rects_for_sheet = |sid: usize| -> Option<Option<&[(u32, u32, u32, u32)]>> {
+        match &resolved {
+            Some(rf) if rf.fallback_all => Some(None),
+            Some(rf) => rf.by_slot.get(&sid).map(|v| Some(v.as_slice())),
+            None => Some(None),
+        }
+    };
+
     let sheets_same = link.sheets == live_sheets;
     let dnames_diff = !src_wb.names.is_empty() && link.defined_names != src_wb.names;
     if sheets_same && !dnames_diff {
         let mut non_empty = 0usize;
         let mut all_match = true;
-        'scan: for (sid, sh) in src_wb.sheets.iter().enumerate() {
-            if let Some(ref rf) = resolved {
-                if !rf.includes_sheet(sid) {
-                    continue;
-                }
-            }
-            for (cref, cell) in sh.iter() {
-                if !cell.value.is_empty() {
-                    if let Some(ref rf) = resolved {
-                        if !rf.includes_cell(sid, cref.row, cref.col) {
-                            continue;
-                        }
-                    }
-                    non_empty += 1;
-                    if link.cache.get(&(sid, cref.row, cref.col)) != Some(&cell.value) {
-                        all_match = false;
-                        break 'scan;
-                    }
-                }
+        for (sid, sh) in src_wb.sheets.iter().enumerate() {
+            let Some(rects_opt) = rects_for_sheet(sid) else {
+                continue;
+            };
+            let ok = for_each_filtered_sheet_cell(sh, rects_opt, |row, col, view| {
+                non_empty += 1;
+                cell_view_eq_value(view, link.cache.get(&(sid, row, col)))
+            });
+            if !ok {
+                all_match = false;
+                break;
             }
         }
         let expected_existing = match &resolved {
@@ -2262,7 +2573,10 @@ pub fn sync_link_from_workbook_filtered(
             None => link.cache.len(),
         };
         if all_match && non_empty == expected_existing {
-            if !link.refreshed {
+            // Only an empty unrefreshed link needs marking `refreshed = true` so formula eval
+            // distinguishes a verified-empty open workbook (#N/A) from an unloaded link (#REF!).
+            // If `link.cache` already holds matching values, skip spurious dirtying/recalc.
+            if !link.refreshed && link.cache.is_empty() {
                 link.refreshed = true;
                 return true;
             }
@@ -2271,21 +2585,13 @@ pub fn sync_link_from_workbook_filtered(
     }
     let mut live_cache: BTreeMap<(usize, u32, u32), Value> = BTreeMap::new();
     for (sid, sh) in src_wb.sheets.iter().enumerate() {
-        if let Some(ref rf) = resolved {
-            if !rf.includes_sheet(sid) {
-                continue;
-            }
-        }
-        for (cref, cell) in sh.iter() {
-            if !cell.value.is_empty() {
-                if let Some(ref rf) = resolved {
-                    if !rf.includes_cell(sid, cref.row, cref.col) {
-                        continue;
-                    }
-                }
-                live_cache.insert((sid, cref.row, cref.col), cell.value.clone());
-            }
-        }
+        let Some(rects_opt) = rects_for_sheet(sid) else {
+            continue;
+        };
+        let _ = for_each_filtered_sheet_cell(sh, rects_opt, |row, col, view| {
+            live_cache.insert((sid, row, col), view.value().into_owned());
+            true
+        });
     }
     link.sheets = live_sheets;
     link.cache = ExternalCache::from_map(live_cache);
@@ -2997,5 +3303,202 @@ mod tests {
         wb.names.clear();
         let f4 = build_book_filters(&wb);
         assert_eq!(f4[0].fingerprint(), f2[0].fingerprint());
+    }
+
+    #[test]
+    fn build_book_filters_survives_abs_resolution_and_invalidates_on_full_path_dependency() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(crate::model::Sheet::new("Sheet2"));
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "预算表.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        // Sheet 0 references the link by numeric index and unique filename (plus local/table formulas).
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("=[1]Sheet1!A1:B5+SUM(Table1[Amount])".into()),
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("=[预算表.xlsx]Sheet1!C3".into()),
+            },
+        );
+        // Sheet 1 references a full-path external book token that is initially unresolved until `abs` is set.
+        wb.sheets[1].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Empty,
+                formula: Some("='[C:\\finance\\alias_budget.xlsx]Sheet1'!D4".into()),
+            },
+        );
+
+        let f_before = build_book_filters(&wb);
+        assert!(f_before[0].any_ref);
+        assert!(
+            !f_before[0]
+                .by_sheet
+                .get("sheet1")
+                .is_some_and(|rects| rects.iter().any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&3) && (c1..=c2).contains(&3))),
+            "D4 should not be resolved before link.abs matches the full-path token"
+        );
+        let sig_before = links_signature(&wb);
+        let full_before = links_full_signature(&wb);
+        let k0 = (wb.sheets[0].identity, wb.sheets[0].formula_revision(), sig_before);
+        let k1 = (wb.sheets[1].identity, wb.sheets[1].formula_revision(), sig_before);
+        let (dep0, dep1) = {
+            let guard = sheet_link_filter_cache().lock().unwrap();
+            (
+                guard.entries.get(&k0).map(|e| e.depends_on_full_path),
+                guard.entries.get(&k1).map(|e| e.depends_on_full_path),
+            )
+        };
+        assert_eq!(
+            dep0,
+            Some(false),
+            "index/unique-filename refs must not depend on full abs path"
+        );
+        assert_eq!(
+            dep1,
+            Some(true),
+            "full-path/unresolved external book refs must track full_sig dependency"
+        );
+
+        // Resolving `link.abs` against an open tab keeps `links_signature` stable while advancing `full_sig`.
+        wb.links[0].abs = Some(r"C:\finance\alias_budget.xlsx".into());
+        assert_eq!(links_signature(&wb), sig_before);
+        let full_after = links_full_signature(&wb);
+        assert_ne!(full_after, full_before);
+
+        let f_after = build_book_filters(&wb);
+        assert!(f_after[0].any_ref);
+        let (full0_after, full1_after) = {
+            let guard = sheet_link_filter_cache().lock().unwrap();
+            (
+                guard.entries.get(&k0).map(|e| e.full_sig),
+                guard.entries.get(&k1).map(|e| e.full_sig),
+            )
+        };
+        assert_eq!(
+            full0_after,
+            Some(full_before),
+            "sheet 0 must hit cache without rescanning when link.abs is populated"
+        );
+        assert_eq!(
+            full1_after,
+            Some(full_after),
+            "sheet 1 with full-path token must rescan when link.abs changes"
+        );
+        // D4 (row 3, col 3) must now be present in the filter rects after resolving `abs`.
+        let rects = f_after[0].by_sheet.get("sheet1").expect("Sheet1 rects");
+        assert!(
+            rects.iter().any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&3) && (c1..=c2).contains(&3)),
+            "resolving link.abs must include D4 from sheet 1"
+        );
+
+        // Duplicate link filenames must fall back to full signature so path disambiguation never aliases.
+        wb.links.push(ExternalBook {
+            index: 2,
+            target: "预算表.xlsx".into(),
+            abs: Some(r"D:\other\预算表.xlsx".into()),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        assert_eq!(links_signature(&wb), links_full_signature(&wb));
+    }
+
+    #[test]
+    fn sync_link_from_workbook_filtered_uses_rect_views_and_skips_noop_refreshed_on_matching_cache() {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "Data".into();
+        // Populate a large sheet (60k rows) to ensure filtered rect iteration stays exact & sparse.
+        for r in 0..60_000u32 {
+            src.sheets[0].set(
+                r,
+                0,
+                crate::model::Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        src.sheets[0].set(
+            5,
+            1,
+            crate::model::Cell {
+                value: Value::Text("overlap".into()),
+                formula: None,
+            },
+        );
+
+        let mut filter = BookFilter {
+            any_ref: true,
+            ..Default::default()
+        };
+        // Overlapping rects on rows 0..=5 and 3..=8 plus a distant tail cell at row 59_999.
+        filter.add_sheet_rect(Some("Data"), (0, 0, 5, 1));
+        filter.add_sheet_rect(Some("Data"), (3, 0, 8, 1));
+        filter.add_sheet_rect(Some("Data"), (59_999, 0, 59_999, 0));
+
+        let mut link = ExternalBook {
+            index: 1,
+            target: "source.xlsx".into(),
+            sheets: vec!["Data".into()],
+            ..Default::default()
+        };
+
+        // 1. Initial sync into empty link populates only referenced cells (deduped) and sets refreshed=true.
+        assert!(sync_link_from_workbook_filtered(&mut link, &src, Some(&filter)));
+        assert!(link.refreshed);
+        assert_eq!(link.cache.len(), 11, "9 rows in col 0 (0..=8) + (5,1) + (59999,0)");
+        assert_eq!(link.cache.get(&(0, 0, 0)), Some(&Value::Number(0.0)));
+        assert_eq!(link.cache.get(&(0, 5, 1)), Some(&Value::Text("overlap".into())));
+        assert_eq!(link.cache.get(&(0, 59_999, 0)), Some(&Value::Number(59_999.0)));
+        assert!(!link.cache.contains_key(&(0, 100, 0)));
+
+        // 2. Simulating post-open loaded OOXML cache (`refreshed = false`, non-empty matching cache):
+        //    no-op sync must return `false` and NOT flip `refreshed` (avoids spurious recalc).
+        link.refreshed = false;
+        assert!(
+            !sync_link_from_workbook_filtered(&mut link, &src, Some(&filter)),
+            "matching non-empty link cache must not trigger spurious recalc"
+        );
+        assert!(!link.refreshed);
+
+        // 3. Mutating a referenced cell in the source workbook MUST return `true` and update cache.
+        src.sheets[0].set(
+            59_999,
+            0,
+            crate::model::Cell {
+                value: Value::Number(777.0),
+                formula: None,
+            },
+        );
+        assert!(sync_link_from_workbook_filtered(&mut link, &src, Some(&filter)));
+        assert!(link.refreshed);
+        assert_eq!(link.cache.get(&(0, 59_999, 0)), Some(&Value::Number(777.0)));
+
+        // 4. Empty source sheet with an empty unrefreshed link MUST still flip `refreshed = true`
+        //    so formula evaluation distinguishes an empty live source from an unloaded `#REF!`.
+        let mut empty_src = Workbook::new_blank();
+        empty_src.sheets[0].name = "Data".into();
+        let mut empty_link = ExternalBook {
+            index: 1,
+            target: "empty.xlsx".into(),
+            sheets: vec!["Data".into()],
+            ..Default::default()
+        };
+        assert!(sync_link_from_workbook_filtered(&mut empty_link, &empty_src, Some(&filter)));
+        assert!(empty_link.refreshed);
+        assert!(empty_link.cache.is_empty());
     }
 }

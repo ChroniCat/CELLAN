@@ -238,7 +238,9 @@ pub(crate) fn sync_xlinks_from_open_tabs_inline_with_filters(
         }
         let filter_fp = bf.fingerprint();
         let src_stamp = (src_doc.core.doc_uid, src_doc.core.doc_gen, filter_fp);
-        if a.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp) && c.wb.links[li].refreshed {
+        if a.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
+            && (c.wb.links[li].refreshed || !c.wb.links[li].cache.is_empty())
+        {
             continue;
         }
         a.xlink_tab_gens.insert((uid, link_idx), src_stamp);

@@ -546,15 +546,19 @@ impl SheetApp {
         let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
         let mut sy = self.doc.view.scroll.y;
         let total_h = {
-            let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
-            self.caches.cf_inputs.activate_sheet(
-                cur_sheet_id,
+            let sh = self.wb.sheet(self.sheet_idx);
+            self.caches.cf_inputs.activate_sheet_for_doc(
+                sh.identity,
                 self.workspace.wb_epoch,
+                self.doc_uid,
+                self.doc_gen,
+                self.wb.coord_epoch(),
+                sh.cell_version(),
+                self.wb.date_system,
                 &mut self.caches.cf_stats,
                 &mut self.caches.cf_cache,
                 &mut self.caches.cf_stats_gen,
             );
-            let sh = self.wb.sheet(self.sheet_idx);
             self.caches.cf_inputs.merges.ensure(sh, self.doc_gen, self.workspace.wb_epoch);
             let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
             let merge_r2 = self.caches.cf_inputs.merges.max_row();
@@ -623,48 +627,67 @@ impl SheetApp {
         // 二级基础轴缓存（`z = 1.0`）：
         // 1) 连续滚轮缩放时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
         // 2) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
-        let (base_cols, base_rows) = {
-            let mut slot = self.caches.normal_page_breaks.base_axes.borrow_mut();
+        let (cols, rows) = {
+            let cached = self.caches.normal_page_breaks.stash_and_take_base_axes(s.identity);
             let hid_r_rev = (s.hidden_rows.revision(), s.hidden_rows_user.revision());
             let hid_c_rev = s.hidden_cols.revision();
             let cols_rev = s.cols.revision();
             let rows_rev = s.rows.revision();
-            let same_sheet = slot.as_ref().is_some_and(|b| b.sheet_id == s.identity);
-            let base_cols = match slot.as_ref().filter(|b| same_sheet && b.hidden_cols_rev == hid_c_rev) {
-                Some(b) if b.cols_rev == cols_rev => b.base_cols.clone(),
-                _ => {
-                    let mut c_axis = s.cols.clone();
-                    c_axis.hide_hidden(&s.hidden_cols);
-                    std::sync::Arc::new(c_axis)
-                }
+            let cols_hit = cached
+                .as_ref()
+                .is_some_and(|b| b.hidden_cols_rev == hid_c_rev && b.cols_rev == cols_rev);
+            let rows_hit = cached
+                .as_ref()
+                .is_some_and(|b| b.hidden_rows_rev == hid_r_rev && b.rows_rev == rows_rev);
+            let base_cols = if cols_hit {
+                cached.as_ref().unwrap().base_cols.clone()
+            } else {
+                let mut c_axis = s.cols.clone();
+                c_axis.hide_hidden(&s.hidden_cols);
+                std::sync::Arc::new(c_axis)
             };
-            let base_rows = match slot.as_ref().filter(|b| same_sheet && b.hidden_rows_rev == hid_r_rev) {
-                Some(b) if b.rows_rev == rows_rev => b.base_rows.clone(),
-                _ => {
-                    let mut r_axis = s.rows.clone();
-                    r_axis.hide_hidden(&s.hidden_rows);
-                    r_axis.hide_hidden(&s.hidden_rows_user);
-                    std::sync::Arc::new(r_axis)
-                }
+            let base_rows = if rows_hit {
+                cached.as_ref().unwrap().base_rows.clone()
+            } else {
+                let mut r_axis = s.rows.clone();
+                r_axis.hide_hidden(&s.hidden_rows);
+                r_axis.hide_hidden(&s.hidden_rows_user);
+                std::sync::Arc::new(r_axis)
             };
-            *slot = Some(grid_render_cache::BaseAxesCache {
-                sheet_id: s.identity,
-                cols_rev,
-                rows_rev,
-                hidden_cols_rev: hid_c_rev,
-                hidden_rows_rev: hid_r_rev,
-                base_cols: base_cols.clone(),
-                base_rows: base_rows.clone(),
-            });
-            (base_cols, base_rows)
-        };
-        let (cols, rows) = if (z - 1.0).abs() < 1e-6 {
-            (base_cols, base_rows)
-        } else {
-            (
-                std::sync::Arc::new(base_cols.scaled(z)),
-                std::sync::Arc::new(base_rows.scaled(z)),
-            )
+            let z_bits = z.to_bits();
+            let (cols, rows, scaled) = if (z - 1.0).abs() < 1e-6 {
+                let kept_scaled = if cols_hit && rows_hit {
+                    cached.and_then(|b| b.scaled)
+                } else {
+                    None
+                };
+                (base_cols.clone(), base_rows.clone(), kept_scaled)
+            } else if cols_hit
+                && rows_hit
+                && let Some((sc, sr)) = cached
+                    .as_ref()
+                    .and_then(|b| b.scaled.as_ref())
+                    .filter(|(zb, _, _)| *zb == z_bits)
+                    .map(|(_, sc, sr)| (sc.clone(), sr.clone()))
+            {
+                (sc.clone(), sr.clone(), Some((z_bits, sc, sr)))
+            } else {
+                let sc = std::sync::Arc::new(base_cols.scaled(z));
+                let sr = std::sync::Arc::new(base_rows.scaled(z));
+                (sc.clone(), sr.clone(), Some((z_bits, sc, sr)))
+            };
+            *self.caches.normal_page_breaks.base_axes.borrow_mut() =
+                Some(grid_render_cache::BaseAxesCache {
+                    sheet_id: s.identity,
+                    cols_rev,
+                    rows_rev,
+                    hidden_cols_rev: hid_c_rev,
+                    hidden_rows_rev: hid_r_rev,
+                    base_cols,
+                    base_rows,
+                    scaled,
+                });
+            (cols, rows)
         };
         *self.caches.view_axes_cache.borrow_mut() = Some(ViewAxesCache {
             revisions,
@@ -1135,10 +1158,15 @@ impl SheetApp {
         let grid_stroke = if self.doc.view.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
-        let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
-        self.caches.cf_inputs.activate_sheet(
-            cur_sheet_id,
+        let cur_sh = self.wb.sheet(self.sheet_idx);
+        self.caches.cf_inputs.activate_sheet_for_doc(
+            cur_sh.identity,
             self.workspace.wb_epoch,
+            self.doc_uid,
+            self.doc_gen,
+            self.wb.coord_epoch(),
+            cur_sh.cell_version(),
+            self.wb.date_system,
             &mut self.caches.cf_stats,
             &mut self.caches.cf_cache,
             &mut self.caches.cf_stats_gen,
@@ -1153,7 +1181,7 @@ impl SheetApp {
             match self.caches.cf_inputs.refresh_responsive(
                 self.wb.sheet(si),
                 self.wb.date_system,
-                (self.doc_gen, self.workspace.wb_epoch),
+                (self.doc_gen, self.wb.coord_epoch()),
                 self.caches.cf_stats_gen == u64::MAX,
                 has_wb_names,
                 dumping,
@@ -1447,20 +1475,23 @@ impl SheetApp {
         } else {
             None
         };
+        let doc_coord_epoch = self.wb.coord_epoch();
         let pivots_fp = self.caches.cf_inputs.pivots_fp_cached(
             &self.wb.pivots,
             si,
             self.doc_gen,
-            self.workspace.wb_epoch,
+            self.doc_uid ^ doc_coord_epoch.rotate_left(17),
         );
         let cell_epoch = {
             let sh = self.wb.sheet(si);
             grid_render_cache::CellCacheEpoch {
                 sheet_id: sh.identity,
+                doc_uid: self.doc_uid,
+                coord_epoch: doc_coord_epoch,
                 doc_gen: self.doc_gen,
-                wb_epoch: self.workspace.wb_epoch,
                 cells: sh.cell_version().clone(),
                 style_rev: sh.display_style_revision(),
+                styles_len: self.wb.styles.len(),
                 cf_gen: self.caches.cf_inputs.generation,
                 cols_rev: cols.revision(),
                 rows_rev: rows.revision(),
@@ -1504,7 +1535,7 @@ impl SheetApp {
                 show_gridlines: self.doc.view.show_gridlines,
                 ec_background: self.app.ec.background,
                 ec_color: self.app.ec.color,
-                error_marks_fp: if self.app.ec.background {
+                error_marks_fp: if self.app.ec.background && !self.caches.error_marks.is_empty() {
                     (self.caches.error_marks.len(), self.caches.error_marks_rev)
                 } else {
                     (0, 0)

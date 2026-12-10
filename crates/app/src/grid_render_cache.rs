@@ -42,6 +42,10 @@ pub(crate) struct BaseAxesCache {
     pub hidden_rows_rev: (u64, u64),
     pub base_cols: Arc<sheetcore::layout::Axis>,
     pub base_rows: Arc<sheetcore::layout::Axis>,
+    /// Cached scaled axes `(zoom_bits, cols, rows)` derived from `(base_cols, base_rows)` so
+    /// switching tabs or sheets back to a zoomed sheet reuses the exact scaled `Arc<Axis>`
+    /// (preserving `cols.revision()` / `rows.revision()` for Tier-2 viewport cache hits).
+    pub scaled: Option<(u32, Arc<sheetcore::layout::Axis>, Arc<sheetcore::layout::Axis>)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -75,6 +79,8 @@ pub(crate) struct PrintPreviewCache {
     pub page_ops: HashMap<usize, Arc<sheetcore::print::Out>>,
 }
 
+const BASE_AXES_LRU_CAP: usize = 16;
+
 pub(super) struct PageBreaks {
     source: Option<(u64, Option<(u32, u32, u32, u32)>, u64, u64, PageSetup)>,
     lines: Arc<(Vec<f32>, Vec<f32>)>,
@@ -84,6 +90,8 @@ pub(super) struct PageBreaks {
     pub(crate) wheel_zoom_until: Option<std::time::Instant>,
     /// 未缩放基础坐标轴缓存（供 `&self` 的 `view_axes()` 内部可变复用）。
     pub(crate) base_axes: std::cell::RefCell<Option<BaseAxesCache>>,
+    /// 跨工作簿标签/工作表保留的未缩放基础坐标轴 LRU（按 `sheet_id` + 轴/隐藏修订号严格校验）。
+    pub(crate) base_axes_lru: std::cell::RefCell<Vec<BaseAxesCache>>,
     /// 空闲态公式栏文本缓存（消除空闲/悬停帧重复 `display_formula` 与 `Value::display` 分配）。
     pub(crate) formula_bar: Option<(FormulaBarKey, Arc<str>)>,
     /// 打印预览分页与当前页绘制指令缓存（按表修订号与页面设置失效，避免每帧重算 `paginate` / `page_ops`）。
@@ -104,6 +112,7 @@ impl Default for PageBreaks {
             last_font_scan: None,
             wheel_zoom_until: None,
             base_axes: std::cell::RefCell::new(None),
+            base_axes_lru: std::cell::RefCell::new(Vec::new()),
             formula_bar: None,
             print_preview: None,
             compare_cf_inputs: None,
@@ -118,8 +127,49 @@ impl PageBreaks {
     pub(crate) fn invalidate_layout_and_pivot_caches(&mut self) {
         self.source = None;
         *self.base_axes.borrow_mut() = None;
+        self.base_axes_lru.borrow_mut().clear();
         self.print_preview = None;
         self.formula_bar = None;
+    }
+
+    /// On document/tab switch, stash the active `BaseAxesCache` into the bounded cross-tab LRU
+    /// (every entry is strictly keyed by globally unique `sheet_id` + axis/hidden revisions)
+    /// while resetting active single-doc layout caches.
+    pub(crate) fn on_doc_switch(&mut self) {
+        self.source = None;
+        if let Some(prev) = self.base_axes.borrow_mut().take() {
+            let mut lru = self.base_axes_lru.borrow_mut();
+            if let Some(pos) = lru.iter().position(|b| b.sheet_id == prev.sheet_id) {
+                lru.remove(pos);
+            }
+            lru.push(prev);
+            while lru.len() > BASE_AXES_LRU_CAP {
+                lru.remove(0);
+            }
+        }
+        self.print_preview = None;
+        self.formula_bar = None;
+        self.reset_compare_cache();
+    }
+
+    pub(crate) fn stash_and_take_base_axes(&self, sheet_id: u64) -> Option<BaseAxesCache> {
+        let mut active = self.base_axes.borrow_mut();
+        if active.as_ref().is_some_and(|b| b.sheet_id == sheet_id) {
+            return active.take();
+        }
+        let mut lru = self.base_axes_lru.borrow_mut();
+        if let Some(prev) = active.take() {
+            if let Some(pos) = lru.iter().position(|b| b.sheet_id == prev.sheet_id) {
+                lru.remove(pos);
+            }
+            lru.push(prev);
+            while lru.len() > BASE_AXES_LRU_CAP {
+                lru.remove(0);
+            }
+        }
+        lru.iter()
+            .position(|b| b.sheet_id == sheet_id)
+            .map(|pos| lru.remove(pos))
     }
 
     pub(crate) fn reset_compare_cache(&mut self) {
@@ -423,10 +473,12 @@ impl PartialEq for FontAtlasId {
 #[derive(Clone, PartialEq)]
 pub(crate) struct CellCacheEpoch {
     pub sheet_id: u64,
+    pub doc_uid: u64,
+    pub coord_epoch: u64,
     pub doc_gen: u64,
-    pub wb_epoch: u64,
     pub cells: CellVersion,
     pub style_rev: u64,
+    pub styles_len: usize,
     pub cf_gen: u64,
     pub cols_rev: u64,
     pub rows_rev: u64,
@@ -454,7 +506,8 @@ impl CellCacheEpoch {
     #[inline]
     pub fn same_layout(&self, other: &Self) -> bool {
         self.sheet_id == other.sheet_id
-            && self.wb_epoch == other.wb_epoch
+            && self.doc_uid == other.doc_uid
+            && self.coord_epoch == other.coord_epoch
             && self.cols_rev == other.cols_rev
             && self.hidden_cols_rev == other.hidden_cols_rev
             && self.font_zoom_bits == other.font_zoom_bits
@@ -1379,11 +1432,65 @@ fn cf_sheet_expression_flags(cf_sheet: &cf::CfSheet) -> (bool, bool) {
     (expressions, cross_expressions)
 }
 
-const SHEET_RENDER_LRU_CAP: usize = 6;
+const SHEET_RENDER_LRU_CAP: usize = 16;
 const SHEET_STASH_MAX_CELLS: usize = 4_096;
+const CELL_GALLEY_CACHE_CAP: usize = 2_048;
+
+type ChartsEpochKey = (u64, u64, DateSystem, FontAtlasId);
+
+struct CellGalleyEntry {
+    text: Box<str>,
+    family: egui::FontFamily,
+    size_bits: u32,
+    color_bits: u32,
+    italic: bool,
+    vert_align: u8,
+    galley: Arc<egui::Galley>,
+}
+
+#[inline]
+pub(crate) fn layout_cell_galley_direct(
+    painter: &egui::Painter,
+    text: String,
+    mut font: egui::FontId,
+    color: Color32,
+    italic: bool,
+    vert_align: u8,
+    max_w: Option<f32>,
+    halign: egui::Align,
+) -> Arc<egui::Galley> {
+    if !italic && vert_align == 0 && max_w.is_none() {
+        return painter.layout_no_wrap(text, font, color);
+    }
+    if vert_align != 0 {
+        font.size = (font.size * 0.70).max(5.0);
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.halign = halign;
+    job.wrap.max_width = max_w.unwrap_or(f32::INFINITY);
+    job.append(
+        &text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            italics: italic,
+            valign: match vert_align {
+                1 => egui::Align::TOP,
+                2 => egui::Align::BOTTOM,
+                _ => egui::Align::Center,
+            },
+            ..Default::default()
+        },
+    );
+    painter.layout_job(job)
+}
 
 struct SheetRenderStash {
     sheet_id: u64,
+    doc_uid: u64,
+    coord_epoch: u64,
+    doc_gen: u64,
     sheet: Option<(u64, CellVersion, DateSystem)>,
     observed: (u64, u64),
     generation: u64,
@@ -1394,9 +1501,12 @@ struct SheetRenderStash {
     cross_expressions: bool,
     stat_area: u64,
     cf_stats: cf::CfStats,
+    cf_stats_valid: bool,
     cf_cache: Option<CfViewportCache>,
     merges: MergeCache,
     grid: RetainedGridCache,
+    charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
+    charts_epoch: Option<ChartsEpochKey>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1464,15 +1574,23 @@ pub(super) struct Rules {
     pub(crate) grid: RetainedGridCache,
     /// 图表局部坐标系 `(0, 0, w, h)` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`，存 `(single_chart_fp, Arc<[Shape]>)`。
     pub(crate) charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
-    pub(crate) charts_epoch: Option<(u64, u64, u64, DateSystem, FontAtlasId)>,
-    /// Bounded per-sheet render LRU keyed by `sheet.identity` so switching tabs back and forth
-    /// reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, and `RetainedGridCache` in O(1).
+    pub(crate) charts_epoch: Option<ChartsEpochKey>,
+    /// Bounded per-sheet render LRU keyed by globally unique `sheet.identity` so switching sheets
+    /// and workbook tabs reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, `RetainedGridCache`,
+    /// and `charts` in O(1) while strictly rejecting any mutation via `(doc_uid, coord_epoch, doc_gen, CellVersion)`.
     active_sheet_id: Option<u64>,
+    active_doc_uid: u64,
+    active_coord_epoch: u64,
+    active_doc_gen: u64,
+    stash_restorable: bool,
     lru_wb_epoch: u64,
     sheet_lru: Vec<SheetRenderStash>,
     /// Per-context row/column header text galley cache (keyed by `(is_col, index, color_u32)`).
     header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
     header_galleys: HashMap<(bool, u32, u32), Arc<egui::Galley>>,
+    /// Per-atlas single-line cell text galley deduplication cache (keyed by exact text+font+color+italic+vert_align).
+    cell_galley_epoch: Option<(u32, u64, FontAtlasId)>,
+    cell_galleys: HashMap<u64, CellGalleyEntry>,
     /// Per-header AccessKit label cache `(is_col, idx, selected) -> label` avoiding per-frame
     /// `format!` / `col_label` churn across ~65 visible row/column headers when UIA is active.
     header_a11y_labels: HashMap<(bool, u32, bool), Box<str>>,
@@ -1507,10 +1625,107 @@ impl Rules {
     #[inline]
     pub fn clear_sheet_lru(&mut self) {
         self.sheet_lru.clear();
+        self.charts.clear();
+        self.charts_epoch = None;
+        self.cell_galleys.clear();
+        self.cell_galley_epoch = None;
+        self.stash_restorable = false;
+    }
+
+    fn stash_active_sheet(
+        &mut self,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+        cf_stats_gen: u64,
+    ) {
+        let Some(old_id) = self.active_sheet_id.take() else {
+            return;
+        };
+        let mut old_grid = std::mem::take(&mut self.grid);
+        if old_grid.cells.len() > SHEET_STASH_MAX_CELLS {
+            old_grid.cells.clear();
+            old_grid.rich_fps.clear();
+            old_grid.row_occupied_cols.clear();
+            old_grid.row_dirty_rev.clear();
+            old_grid.last_observed_sheet = None;
+            old_grid.invalidate_viewport();
+        }
+        let stash = SheetRenderStash {
+            sheet_id: old_id,
+            doc_uid: self.active_doc_uid,
+            coord_epoch: self.active_coord_epoch,
+            doc_gen: self.active_doc_gen,
+            sheet: self.sheet.take(),
+            observed: self.observed,
+            generation: self.generation,
+            definitions: std::mem::take(&mut self.definitions),
+            index: std::mem::take(&mut self.index),
+            cf_rule_formulas: std::mem::take(&mut self.cf_rule_formulas),
+            expressions: self.expressions,
+            cross_expressions: self.cross_expressions,
+            stat_area: self.stat_area,
+            cf_stats: std::mem::take(cf_stats),
+            cf_stats_valid: cf_stats_gen == self.generation,
+            cf_cache: cf_cache.take(),
+            merges: std::mem::take(&mut self.merges),
+            grid: old_grid,
+            charts: std::mem::take(&mut self.charts),
+            charts_epoch: self.charts_epoch.take(),
+        };
+        if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == old_id) {
+            self.sheet_lru.remove(pos);
+        }
+        self.sheet_lru.push(stash);
+        while self.sheet_lru.len() > SHEET_RENDER_LRU_CAP {
+            self.sheet_lru.remove(0);
+        }
+    }
+
+    fn reset_active_slots(
+        &mut self,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+    ) {
+        self.sheet = None;
+        self.observed = (0, 0);
+        self.generation = self.generation.wrapping_add(1);
+        self.definitions = Default::default();
+        self.index = Default::default();
+        self.cf_rule_formulas = Default::default();
+        self.expressions = false;
+        self.cross_expressions = false;
+        self.stat_area = 0;
+        *cf_stats = Default::default();
+        *cf_cache = None;
+        self.merges = MergeCache::default();
+        self.grid = RetainedGridCache::default();
+        self.charts.clear();
+        self.charts_epoch = None;
+    }
+
+    /// Stash outgoing sheet render state into the cross-tab bounded LRU while keeping the
+    /// background CF stats worker, header/cell galley caches, and parked sheets' stashes alive.
+    pub(crate) fn on_doc_switch(
+        &mut self,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+        cf_stats_gen: u64,
+    ) {
+        self.stash_active_sheet(cf_stats, cf_cache, cf_stats_gen);
+        self.reset_active_slots(cf_stats, cf_cache);
+        self.pivots_fp_cache = None;
+        self.sparks = SparkCache::default();
+        self.cell_a11y_cache = None;
+        self.grid_a11y_cache = None;
+        *self.selection_index.borrow_mut() = None;
+        *self.selection_preds.borrow_mut() = Default::default();
+        *self.dv_index.borrow_mut() = None;
+        self.stats_drag_last_submit = None;
+        self.stash_restorable = true;
     }
 
     /// Stash the outgoing sheet's CF/merge/retained-grid caches into the bounded per-sheet LRU
-    /// and restore the incoming sheet's caches (if cached for the same `wb_epoch`).
+    /// and restore the incoming sheet's caches (legacy intra-doc entry point kept for tests).
     pub fn activate_sheet(
         &mut self,
         sheet_id: u64,
@@ -1523,44 +1738,79 @@ impl Rules {
             self.sheet_lru.clear();
             self.lru_wb_epoch = wb_epoch;
         }
+        self.activate_sheet_inner(sheet_id, wb_epoch, None, cf_stats, cf_cache, cf_stats_gen);
+    }
+
+    /// Stash the outgoing sheet and restore the incoming sheet across both sheet switches and
+    /// multi-tab workbook switches, strictly validating `(doc_uid, coord_epoch, doc_gen, cells, date_system)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_sheet_for_doc(
+        &mut self,
+        sheet_id: u64,
+        wb_epoch: u64,
+        doc_uid: u64,
+        doc_gen: u64,
+        coord_epoch: u64,
+        cells: &CellVersion,
+        date_system: DateSystem,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+        cf_stats_gen: &mut u64,
+    ) {
+        self.activate_sheet_inner(
+            sheet_id,
+            wb_epoch,
+            Some((doc_uid, doc_gen, coord_epoch, cells, date_system)),
+            cf_stats,
+            cf_cache,
+            cf_stats_gen,
+        );
+    }
+
+    fn activate_sheet_inner(
+        &mut self,
+        sheet_id: u64,
+        wb_epoch: u64,
+        doc_meta: Option<(u64, u64, u64, &CellVersion, DateSystem)>,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+        cf_stats_gen: &mut u64,
+    ) {
+        self.lru_wb_epoch = wb_epoch;
         if self.active_sheet_id == Some(sheet_id) {
+            if let Some((doc_uid, doc_gen, coord_epoch, _, _)) = doc_meta {
+                self.active_doc_uid = doc_uid;
+                self.active_doc_gen = doc_gen;
+                self.active_coord_epoch = coord_epoch;
+            }
+            self.stash_restorable = false;
             return;
         }
-        if let Some(old_id) = self.active_sheet_id {
-            let mut old_grid = std::mem::take(&mut self.grid);
-            if old_grid.cells.len() > SHEET_STASH_MAX_CELLS {
-                old_grid.cells.clear();
-                old_grid.rich_fps.clear();
-                old_grid.row_occupied_cols.clear();
-                old_grid.row_dirty_rev.clear();
-                old_grid.last_observed_sheet = None;
-            }
-            let stash = SheetRenderStash {
-                sheet_id: old_id,
-                sheet: self.sheet.take(),
-                observed: self.observed,
-                generation: self.generation,
-                definitions: std::mem::take(&mut self.definitions),
-                index: std::mem::take(&mut self.index),
-                cf_rule_formulas: std::mem::take(&mut self.cf_rule_formulas),
-                expressions: self.expressions,
-                cross_expressions: self.cross_expressions,
-                stat_area: self.stat_area,
-                cf_stats: std::mem::take(cf_stats),
-                cf_cache: cf_cache.take(),
-                merges: std::mem::take(&mut self.merges),
-                grid: old_grid,
+        self.stash_active_sheet(cf_stats, cf_cache, *cf_stats_gen);
+        let can_restore_forced = std::mem::replace(&mut self.stash_restorable, false);
+        let restored_opt = self
+            .sheet_lru
+            .iter()
+            .position(|s| s.sheet_id == sheet_id)
+            .map(|pos| self.sheet_lru.remove(pos))
+            .filter(|stash| match doc_meta {
+                Some((doc_uid, _, coord_epoch, _, _)) => {
+                    stash.doc_uid == doc_uid && stash.coord_epoch == coord_epoch
+                }
+                None => true,
+            });
+        if let Some(restored) = restored_opt {
+            let doc_meta_exact = match doc_meta {
+                Some((doc_uid, doc_gen, coord_epoch, cells, date_system)) => {
+                    restored.doc_uid == doc_uid
+                        && restored.coord_epoch == coord_epoch
+                        && restored.doc_gen == doc_gen
+                        && restored.sheet.as_ref().is_some_and(|(id, cv, ds)| {
+                            *id == sheet_id && cv == cells && *ds == date_system
+                        })
+                }
+                None => false,
             };
-            if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == old_id) {
-                self.sheet_lru.remove(pos);
-            }
-            self.sheet_lru.push(stash);
-            while self.sheet_lru.len() > SHEET_RENDER_LRU_CAP {
-                self.sheet_lru.remove(0);
-            }
-        }
-        if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == sheet_id) {
-            let restored = self.sheet_lru.remove(pos);
             self.sheet = restored.sheet;
             self.observed = restored.observed;
             self.generation = restored.generation;
@@ -1574,25 +1824,129 @@ impl Rules {
             *cf_cache = restored.cf_cache;
             self.merges = restored.merges;
             self.grid = restored.grid;
-            if *cf_stats_gen != u64::MAX {
+            self.charts = restored.charts;
+            self.charts_epoch = restored.charts_epoch;
+            if restored.cf_stats_valid
+                && (*cf_stats_gen != u64::MAX || (can_restore_forced && doc_meta_exact))
+            {
                 *cf_stats_gen = self.generation;
+            } else if !restored.cf_stats_valid {
+                *cf_stats_gen = u64::MAX;
             }
         } else {
-            self.sheet = None;
-            self.observed = (0, 0);
-            self.generation = self.generation.wrapping_add(1);
-            self.definitions = Default::default();
-            self.index = Default::default();
-            self.cf_rule_formulas = Default::default();
-            self.expressions = false;
-            self.cross_expressions = false;
-            self.stat_area = 0;
-            *cf_stats = Default::default();
-            *cf_cache = None;
-            self.merges = MergeCache::default();
-            self.grid = RetainedGridCache::default();
+            self.reset_active_slots(cf_stats, cf_cache);
         }
         self.active_sheet_id = Some(sheet_id);
+        if let Some((doc_uid, doc_gen, coord_epoch, _, _)) = doc_meta {
+            self.active_doc_uid = doc_uid;
+            self.active_doc_gen = doc_gen;
+            self.active_coord_epoch = coord_epoch;
+        }
+    }
+
+    /// Convenience wrapper reading `(fonts_gen, font_atlas)` from the active `grid.epoch`
+    /// so hot cell loops never lock `ctx.fonts` per cell.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn cell_galley(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font: &egui::FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+    ) -> Arc<egui::Galley> {
+        let (fonts_gen, font_atlas) = match self.grid.epoch.as_ref() {
+            Some(ep) => (ep.fonts_gen, ep.font_atlas.clone()),
+            None => (crate::system_fonts::generation(), FontAtlasId::current(painter.ctx())),
+        };
+        self.cell_galley_with_atlas(painter, fonts_gen, &font_atlas, text, font, color, italic, vert_align)
+    }
+
+    /// Deduplicated single-line cell text galley lookup (`max_w = None`, `halign = Min`),
+    /// strictly epoch-gated by `(pixels_per_point, fonts_gen, FontAtlasId)` so DPI or font-atlas
+    /// changes never serve stale texture coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cell_galley_with_atlas(
+        &mut self,
+        painter: &egui::Painter,
+        fonts_gen: u64,
+        font_atlas: &FontAtlasId,
+        text: &str,
+        font: &egui::FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+    ) -> Arc<egui::Galley> {
+        let ppp_bits = painter.pixels_per_point().to_bits();
+        let epoch_ok = self.cell_galley_epoch.as_ref().is_some_and(|e| {
+            e.0 == ppp_bits && e.1 == fonts_gen && e.2 == *font_atlas
+        });
+        if !epoch_ok {
+            self.cell_galleys.clear();
+            self.cell_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
+        }
+        if text.len() > 96 {
+            return layout_cell_galley_direct(
+                painter,
+                text.to_owned(),
+                font.clone(),
+                color,
+                italic,
+                vert_align,
+                None,
+                egui::Align::Min,
+            );
+        }
+        use std::hash::{Hash, Hasher};
+        let size_bits = font.size.to_bits();
+        let color_bits = u32::from_le_bytes(color.to_array());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        font.family.hash(&mut h);
+        size_bits.hash(&mut h);
+        color_bits.hash(&mut h);
+        italic.hash(&mut h);
+        vert_align.hash(&mut h);
+        let key_hash = h.finish();
+        if let Some(entry) = self.cell_galleys.get(&key_hash) {
+            if entry.size_bits == size_bits
+                && entry.color_bits == color_bits
+                && entry.italic == italic
+                && entry.vert_align == vert_align
+                && &*entry.text == text
+                && entry.family == font.family
+            {
+                return entry.galley.clone();
+            }
+        }
+        let g = layout_cell_galley_direct(
+            painter,
+            text.to_owned(),
+            font.clone(),
+            color,
+            italic,
+            vert_align,
+            None,
+            egui::Align::Min,
+        );
+        if self.cell_galleys.len() >= CELL_GALLEY_CACHE_CAP {
+            self.cell_galleys.clear();
+        }
+        self.cell_galleys.insert(
+            key_hash,
+            CellGalleyEntry {
+                text: text.into(),
+                family: font.family.clone(),
+                size_bits,
+                color_bits,
+                italic,
+                vert_align,
+                galley: g.clone(),
+            },
+        );
+        g
     }
 
     /// Cached header label galley (`A..XFD` / `1..1048576`) avoiding per-frame `String`
@@ -1852,14 +2206,14 @@ impl Rules {
         painter: &egui::Painter,
         sh: &Sheet,
         _doc_gen: u64,
-        wb_epoch: u64,
+        _wb_epoch: u64,
         fonts_gen: u64,
         ci: usize,
         rect: Rect,
         ch: &sheetcore::charts::Chart,
         date_system: DateSystem,
     ) -> Arc<[Shape]> {
-        let epoch = (sh.identity, wb_epoch, fonts_gen, date_system, FontAtlasId::current(painter.ctx()));
+        let epoch = (sh.identity, fonts_gen, date_system, FontAtlasId::current(painter.ctx()));
         if self.charts_epoch.as_ref() != Some(&epoch) {
             self.charts.clear();
             self.charts_epoch = Some(epoch);
@@ -3224,10 +3578,12 @@ mod tests {
         let mut cache = RetainedGridCache::default();
         let epoch1 = CellCacheEpoch {
             sheet_id: sh.identity,
+            doc_uid: 1,
+            coord_epoch: 0,
             doc_gen: 1,
-            wb_epoch: 0,
             cells: v1,
             style_rev: 0,
+            styles_len: 1,
             cf_gen: 0,
             cols_rev: 0,
             rows_rev: 0,
@@ -3708,6 +4064,327 @@ mod tests {
             app.caches.cf_inputs.grid.viewport.body_batches.len(),
             1,
             "all 5 fitting accounting cells must batch into a single quadrant clip instead of splitting per cell"
+        );
+    }
+
+    #[test]
+    fn doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations() {
+        use sheetcore::cf::{CfBlock, CfKind, CfRule, Cfvo};
+        use sheetcore::structural::{Structural, apply_structural_wb};
+
+        let _env = crate::test_env::TestEnv::new("doc-switch-render-stash");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        // Tab 0: non-1.0 zoom (0.85), merged header, CF rule, and text cells.
+        app.set_zoom(0.85);
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("跨标签缓存标题".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(120.0),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).merges.push((0, 0, 0, 1));
+        app.wb.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(1, 0, 5, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+            }],
+            pivot: false,
+        });
+
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 560.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.grid_scrollbars(ui);
+                    app.draw_grid_pane(ui, ctx, false);
+                });
+            });
+        };
+
+        run_frame(&mut app);
+        let vp_key_0 = app
+            .caches
+            .cf_inputs
+            .grid
+            .viewport
+            .key
+            .clone()
+            .expect("Tab 0 viewport key cached");
+        let a1_ptr_0 = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley for Tab 0 A1"),
+        };
+        let cf_gen_0 = app.caches.cf_inputs.generation;
+        let scaled_revs_0 = app
+            .caches
+            .normal_page_breaks
+            .base_axes
+            .borrow()
+            .as_ref()
+            .and_then(|b| b.scaled.as_ref())
+            .map(|(zb, c, r)| (*zb, c.revision(), r.revision()))
+            .expect("zoomed Tab 0 must cache scaled axes");
+
+        // Open Tab 1 (calls invalidate_on_doc_switch) and render a distinct workbook.
+        app.create_from_template(0);
+        assert!(app.caches.cf_cache.is_none());
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("第二个标签".into()),
+                formula: None,
+            },
+        );
+        run_frame(&mut app);
+
+        // Switch back to Tab 0: immediate contract clears active slots while keeping cross-tab LRU.
+        app.switch_tab(0);
+        assert!(app.caches.cf_cache.is_none());
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+        assert!(app.caches.cf_inputs.grid.cells.is_empty());
+
+        // First frame back on Tab 0 MUST restore stashed grid, CF stats, scaled zoomed axes,
+        // and hit the exact Tier-2 `ViewportCacheKey` without re-shaping A1!
+        run_frame(&mut app);
+        assert!(
+            app.caches.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key_0),
+            "returning to unchanged zoomed Tab 0 must preserve exact ViewportCacheKey for Tier-2 hit"
+        );
+        assert_eq!(app.caches.cf_inputs.generation, cf_gen_0);
+        let a1_ptr_after_return = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley for Tab 0 A1 after tab return"),
+        };
+        assert_eq!(
+            a1_ptr_0, a1_ptr_after_return,
+            "returning to unchanged Tab 0 must reuse stashed Arc<Galley> without re-shaping"
+        );
+        let scaled_revs_after = app
+            .caches
+            .normal_page_breaks
+            .base_axes
+            .borrow()
+            .as_ref()
+            .and_then(|b| b.scaled.as_ref())
+            .map(|(zb, c, r)| (*zb, c.revision(), r.revision()))
+            .expect("zoomed Tab 0 scaled axes restored from base_axes_lru");
+        assert_eq!(scaled_revs_0, scaled_revs_after);
+
+        // Mutating Tab 0 while parked (cell edit + structural row insert bumping coord_epoch)
+        // must immediately reject stale stash on return!
+        app.switch_tab(1);
+        if let crate::doc_session::TabSlot::Parked(doc) = &mut app.workspace.tabs[0] {
+            doc.core.wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Text("已修改标题".into()),
+                    formula: None,
+                },
+            );
+            apply_structural_wb(&mut doc.core.wb, 0, &Structural::InsertRows { at: 0, n: 1 });
+            doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+        } else {
+            panic!("expected Tab 0 to be parked");
+        }
+        app.switch_tab(0);
+        run_frame(&mut app);
+        assert!(
+            app.caches.cf_inputs.grid.viewport.key.as_ref() != Some(&vp_key_0),
+            "mutated parked tab must reject stale ViewportCacheKey"
+        );
+        let shifted_a2_ptr = match &app.caches.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley at shifted (1, 0)"),
+        };
+        assert_ne!(shifted_a2_ptr, a1_ptr_0);
+
+        // Unsettled/invalidated `cf_stats_gen == u64::MAX` when leaving a tab MUST stay
+        // `u64::MAX` on return (never falsely promote an incomplete `cf_stats` stash).
+        app.caches.cf_stats_gen = u64::MAX;
+        app.switch_tab(1);
+        app.switch_tab(0);
+        {
+            let sh = app.wb.sheet(app.sheet_idx);
+            app.caches.cf_inputs.activate_sheet_for_doc(
+                sh.identity,
+                app.workspace.wb_epoch,
+                app.doc_uid,
+                app.doc_gen,
+                app.wb.coord_epoch(),
+                sh.cell_version(),
+                app.wb.date_system,
+                &mut app.caches.cf_stats,
+                &mut app.caches.cf_cache,
+                &mut app.caches.cf_stats_gen,
+            );
+        }
+        assert_eq!(
+            app.caches.cf_stats_gen,
+            u64::MAX,
+            "stashing an unsettled cf_stats_gen=u64::MAX sheet must NOT falsely mark cf_stats valid on return"
+        );
+
+        // Explicit full cache invalidation must clear all cross-tab LRUs and dedup caches.
+        app.invalidate_render_and_layout_caches();
+        assert!(app.caches.cf_inputs.sheet_lru.is_empty());
+        assert!(app.caches.cf_inputs.cell_galleys.is_empty());
+        assert!(app.caches.normal_page_breaks.base_axes.borrow().is_none());
+        assert!(app.caches.normal_page_breaks.base_axes_lru.borrow().is_empty());
+    }
+
+    #[test]
+    fn cell_galley_dedup_reuses_arc_for_identical_cells_and_invalidates_on_font_atlas_or_dpi() {
+        let _env = crate::test_env::TestEnv::new("cell-galley-dedup-zoom");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.set_zoom(0.75);
+
+        let mut red_st = app.wb.styles.get(0).clone();
+        red_st.color = [200, 20, 20];
+        let red_sid = app.wb.styles.intern(red_st);
+
+        let mut italic_st = app.wb.styles.get(0).clone();
+        italic_st.italic = true;
+        let italic_sid = app.wb.styles.intern(italic_st);
+
+        // 12 identical cells + distinct color + italic + distinct text at 0.75x zoom.
+        for r in 0..12u32 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text("合计".into()),
+                    formula: None,
+                },
+            );
+        }
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("合计".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(0, 1, red_sid);
+        app.wb.sheet_mut(0).set(
+            1,
+            1,
+            Cell {
+                value: Value::Text("合计".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(1, 1, italic_sid);
+        app.wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell {
+                value: Value::Text("明细".into()),
+                formula: None,
+            },
+        );
+
+        let run_frame = |app: &mut crate::SheetApp, ppp: f32| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 560.0),
+                )),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        run_frame(&mut app, 1.0);
+        let first_galley = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (0, 0)"),
+        };
+        for r in 1..12u32 {
+            let g = match &app.caches.cf_inputs.grid.cells.get(&(r, 0)).unwrap().text {
+                PreparedText::Single { galley, .. } => galley.clone(),
+                _ => panic!("expected Single galley at ({r}, 0)"),
+            };
+            assert!(
+                Arc::ptr_eq(&first_galley, &g),
+                "identical cell ({r}, 0) at 0.75x zoom must share Arc<Galley> with (0, 0)"
+            );
+        }
+        let red_galley = match &app.caches.cf_inputs.grid.cells.get(&(0, 1)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (0, 1)"),
+        };
+        let italic_galley = match &app.caches.cf_inputs.grid.cells.get(&(1, 1)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (1, 1)"),
+        };
+        let other_galley = match &app.caches.cf_inputs.grid.cells.get(&(2, 1)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (2, 1)"),
+        };
+        assert!(!Arc::ptr_eq(&first_galley, &red_galley), "distinct text color must not alias");
+        assert!(!Arc::ptr_eq(&first_galley, &italic_galley), "italic cell must not alias non-italic");
+        assert!(!Arc::ptr_eq(&first_galley, &other_galley), "distinct text must not alias");
+
+        // Changing DPI (`pixels_per_point`) must invalidate the dedup cache and produce a new Galley.
+        run_frame(&mut app, 2.0);
+        let dpi_galley = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (0, 0) after DPI change"),
+        };
+        assert!(
+            !Arc::ptr_eq(&first_galley, &dpi_galley),
+            "DPI change must invalidate cell_galleys dedup cache"
+        );
+
+        // Replacing font definitions (new FontAtlasId) must also invalidate the dedup cache.
+        let mut definitions = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let family = definitions.families[&egui::FontFamily::Proportional].clone();
+        definitions
+            .families
+            .insert(egui::FontFamily::Name("dedup-test-alias".into()), family);
+        ctx.set_fonts(definitions);
+        run_frame(&mut app, 2.0);
+        let atlas_galley = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => galley.clone(),
+            _ => panic!("expected Single galley at (0, 0) after set_fonts"),
+        };
+        assert!(
+            !Arc::ptr_eq(&dpi_galley, &atlas_galley),
+            "FontAtlasId change must invalidate cell_galleys dedup cache"
         );
     }
 }

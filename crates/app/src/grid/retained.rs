@@ -138,6 +138,9 @@ pub(crate) fn has_filter_button_at(
     r: u32,
     c: u32,
 ) -> bool {
+    if sh.filter.is_none() && sh.tables.is_empty() {
+        return false;
+    }
     let merge_bottom = merges.at(r, c).map_or(r, |(_, _, mr2, _)| mr2);
     sh.filters().any(|f| {
         (f.range.0 == r || (r < f.range.0 && f.range.0 <= merge_bottom))
@@ -380,38 +383,16 @@ impl SheetApp {
     pub(crate) fn layout_cell_galley(
         painter: &egui::Painter,
         text: String,
-        mut font: FontId,
+        font: FontId,
         color: Color32,
         italic: bool,
         vert_align: u8,
         max_w: Option<f32>,
         halign: egui::Align,
     ) -> std::sync::Arc<egui::Galley> {
-        if !italic && vert_align == 0 && max_w.is_none() {
-            return painter.layout_no_wrap(text, font, color);
-        }
-        if vert_align != 0 {
-            font.size = (font.size * 0.70).max(5.0);
-        }
-        let mut job = egui::text::LayoutJob::default();
-        job.halign = halign;
-        job.wrap.max_width = max_w.unwrap_or(f32::INFINITY);
-        job.append(
-            &text,
-            0.0,
-            egui::TextFormat {
-                font_id: font,
-                color,
-                italics: italic,
-                valign: match vert_align {
-                    1 => egui::Align::TOP,
-                    2 => egui::Align::BOTTOM,
-                    _ => egui::Align::Center,
-                },
-                ..Default::default()
-            },
-        );
-        painter.layout_job(job)
+        grid_render_cache::layout_cell_galley_direct(
+            painter, text, font, color, italic, vert_align, max_w, halign,
+        )
     }
 
     /// 估算单元格当前宽度能容纳的「常规」格式字符上限（综合逻辑缩放、`paint_scale` 与字号）。
@@ -498,6 +479,68 @@ impl SheetApp {
         Self::layout_cell_galley(
             painter, "#".repeat(count), font, color, italic, vert_align, None, egui::Align::Min,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fit_general_number_galley_cached(
+        caches: &mut grid_render_cache::Rules,
+        painter: &egui::Painter,
+        date_system: sheetcore::model::DateSystem,
+        val: &Value,
+        fmt: &str,
+        initial_cap: usize,
+        available: f32,
+        font: &FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+        txt: &mut String,
+        g: &mut std::sync::Arc<egui::Galley>,
+    ) {
+        let Value::Number(n) = *val else {
+            return;
+        };
+        if !n.is_finite() || !sheetcore::style::format_uses_general_for_number(fmt, n) {
+            return;
+        }
+        let cur_chars = txt.chars().count();
+        let mut try_cap = initial_cap.min(cur_chars).saturating_sub(1);
+        let mut steps = 0u8;
+        while try_cap >= 1 && g.size().x > available && steps < 12 {
+            steps += 1;
+            let shrunk = sheetcore::style::format_value_in_fit(date_system, val, fmt, try_cap);
+            if shrunk != *txt {
+                *txt = shrunk;
+                *g = caches.cell_galley(painter, txt, font, color, italic, vert_align);
+            }
+            if g.size().x <= available {
+                break;
+            }
+            let est = ((try_cap as f32) * (available / g.size().x.max(1.0))).floor() as usize;
+            let next_cap = est.min(try_cap.saturating_sub(1));
+            if next_cap == try_cap {
+                break;
+            }
+            try_cap = next_cap;
+        }
+    }
+
+    pub(crate) fn overflow_hashes_cached(
+        caches: &mut grid_render_cache::Rules,
+        painter: &egui::Painter,
+        available: f32,
+        font: &FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+    ) -> std::sync::Arc<egui::Galley> {
+        let hash = caches.cell_galley(painter, "#", font, color, italic, vert_align);
+        let count = (available / hash.size().x.max(1.0)).floor() as usize;
+        if count <= 1 {
+            return hash;
+        }
+        let repeated = "#".repeat(count);
+        caches.cell_galley(painter, &repeated, font, color, italic, vert_align)
     }
 
     pub(crate) fn append_pattern_to_mesh(
@@ -833,7 +876,7 @@ impl SheetApp {
                     && !st.vertical_text
                     && st.rotation == 0
                     && rich_runs.is_none()
-                    && st.format.contains('*')
+                    && st.format.as_bytes().contains(&b'*')
                 {
                     sheetcore::style::format_accounting_split(
                         rc.wb.date_system,
@@ -930,27 +973,30 @@ impl SheetApp {
                     }
                 } else if let Some((left_txt, rep_ch, right_txt)) = acct_split {
                     let mut eff_font = font.clone();
-                    let layout_parts = |font: &FontId| {
-                        let part = |text: &str| (!text.is_empty()).then(|| Self::layout_cell_galley(
-                            rc.painter, text.to_owned(), font.clone(), color, italic,
-                            st.vert_align, None, egui::Align::Min,
-                        ));
-                        (part(&left_txt), part(&right_txt))
-                    };
                     let left_x = usable_left + indent_px;
                     let available = (w_rect - left_x - right_pad).max(0.0);
-                    let (mut left_g, mut right_g) = layout_parts(&eff_font);
+                    let mut left_g = (!left_txt.is_empty()).then(|| {
+                        caches.cell_galley(rc.painter, &left_txt, &eff_font, color, italic, st.vert_align)
+                    });
+                    let mut right_g = (!right_txt.is_empty()).then(|| {
+                        caches.cell_galley(rc.painter, &right_txt, &eff_font, color, italic, st.vert_align)
+                    });
                     let width = |g: &Option<std::sync::Arc<egui::Galley>>| g.as_ref().map_or(0.0, |g| g.size().x);
                     let required = width(&left_g) + width(&right_g);
                     if st.shrink_to_fit && required > available {
                         eff_font.size = (font.size * available / required).max(5.0);
-                        (left_g, right_g) = layout_parts(&eff_font);
+                        left_g = (!left_txt.is_empty()).then(|| {
+                            caches.cell_galley(rc.painter, &left_txt, &eff_font, color, italic, st.vert_align)
+                        });
+                        right_g = (!right_txt.is_empty()).then(|| {
+                            caches.cell_galley(rc.painter, &right_txt, &eff_font, color, italic, st.vert_align)
+                        });
                     }
                     let overflow = is_num_display && width(&left_g) + width(&right_g) > available;
                     if overflow {
                         left_g = None;
-                        right_g = Some(Self::overflow_hashes(
-                            rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                        right_g = Some(Self::overflow_hashes_cached(
+                            caches, rc.painter, available, &eff_font, color, italic, st.vert_align,
                         ));
                     }
                     let lw = width(&left_g);
@@ -962,34 +1008,19 @@ impl SheetApp {
                     let right_x = (w_rect - right_pad - rw).max(left_x + lw);
                     let fill_g = if !overflow && rep_ch != ' ' {
                         let gap = (right_x - (left_x + lw)).max(0.0);
-                        let rep_w = Self::layout_cell_galley(
-                            rc.painter,
-                            rep_ch.to_string(),
-                            eff_font.clone(),
-                            color,
-                            italic,
-                            st.vert_align,
-                            None,
-                            egui::Align::Min,
-                        )
-                        .size()
-                        .x
-                        .max(2.0);
+                        let mut rep_buf = [0u8; 4];
+                        let rep_str = rep_ch.encode_utf8(&mut rep_buf);
+                        let rep_w = caches
+                            .cell_galley(rc.painter, rep_str, &eff_font, color, italic, st.vert_align)
+                            .size()
+                            .x
+                            .max(2.0);
                         let cnt = (gap / rep_w).floor() as usize;
                         (cnt > 0).then(|| {
                             let s: String = std::iter::repeat_n(rep_ch, cnt.min(256)).collect();
                             (
                                 left_x + lw,
-                                Self::layout_cell_galley(
-                                    rc.painter,
-                                    s,
-                                    eff_font.clone(),
-                                    color,
-                                    italic,
-                                    st.vert_align,
-                                    None,
-                                    egui::Align::Min,
-                                ),
+                                caches.cell_galley(rc.painter, &s, &eff_font, color, italic, st.vert_align),
                             )
                         })
                     } else {
@@ -1106,16 +1137,14 @@ impl SheetApp {
                         strikethrough: st.strikethrough,
                     }
                 } else {
-                    let mut eff_font = font.clone();
-                    let mut g = Self::layout_cell_galley(
+                    let mut eff_font = font;
+                    let mut g = caches.cell_galley(
                         rc.painter,
-                        txt.clone(),
-                        eff_font.clone(),
+                        &txt,
+                        &eff_font,
                         color,
                         italic,
                         st.vert_align,
-                        None,
-                        egui::Align::Min,
                     );
                     if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && w_rect > 8.0 {
                         let avail_w = if icon_shift > 0.0 || right_pad > 6.0 {
@@ -1125,22 +1154,21 @@ impl SheetApp {
                         };
                         if g.size().x > avail_w && g.size().x > 1.0 {
                             eff_font.size = (eff_font.size * avail_w / g.size().x).max(5.0);
-                            g = Self::layout_cell_galley(
+                            g = caches.cell_galley(
                                 rc.painter,
-                                txt.clone(),
-                                eff_font.clone(),
+                                &txt,
+                                &eff_font,
                                 color,
                                 italic,
                                 st.vert_align,
-                                None,
-                                egui::Align::Min,
                             );
                         }
                     }
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = (w_rect - right_pad - icon_shift - indent_px).max(0.0);
                         if g.size().x > available {
-                            Self::fit_general_number_galley(
+                            Self::fit_general_number_galley_cached(
+                                caches,
                                 rc.painter,
                                 rc.wb.date_system,
                                 &cell.value,
@@ -1156,8 +1184,8 @@ impl SheetApp {
                             );
                         }
                         if g.size().x > available {
-                            g = Self::overflow_hashes(
-                                rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                            g = Self::overflow_hashes_cached(
+                                caches, rc.painter, available, &eff_font, color, italic, st.vert_align,
                             );
                         }
                     }
@@ -1210,9 +1238,8 @@ impl SheetApp {
                         let mut out_chars = Vec::with_capacity(char_count);
                         for (idx, ch) in txt.char_indices() {
                             let slice = &txt[idx..idx + ch.len_utf8()];
-                            let cg = Self::layout_cell_galley(
-                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
-                                st.vert_align, None, egui::Align::Min,
+                            let cg = caches.cell_galley(
+                                rc.painter, slice, &eff_font, color, italic, st.vert_align,
                             );
                             let xx = center_anchor - cg.size().x * 0.5;
                             out_chars.push((xx, yy, cg));
@@ -1234,9 +1261,8 @@ impl SheetApp {
                         let mut sum_w = 0.0f32;
                         for (idx, ch) in g.job.text.char_indices() {
                             let slice = &g.job.text[idx..idx + ch.len_utf8()];
-                            let cg = Self::layout_cell_galley(
-                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
-                                st.vert_align, None, egui::Align::Min,
+                            let cg = caches.cell_galley(
+                                rc.painter, slice, &eff_font, color, italic, st.vert_align,
                             );
                             sum_w += cg.size().x;
                             cg_list.push(cg);
