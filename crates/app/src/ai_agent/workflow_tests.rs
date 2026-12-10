@@ -1404,3 +1404,139 @@ fn ai_business_reconciliation_one_tool_round_trip_and_no_silent_success() {
     assert!(m.undo_ids.is_empty() && !chat.app.undo.can_undo());
     assert!(matches!(chat.listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
+
+#[test]
+fn ai_business_folder_settlement_delivers_checked_excel_in_one_tool_call() {
+    let mut chat = Conversation::new();
+    let root = chat._env.path("batch");
+    let out = chat._env.path("out");
+    for (path, text) in [
+        (
+            "orders/a.csv",
+            "订单号,客户名称,金额,币种\n001,甲,100,CNY\n002,乙,90,CNY\n",
+        ),
+        (
+            "payments/a.csv",
+            "金额,订单编号,币种\n30,001,CNY\n20,002,CNY\n",
+        ),
+        (
+            "payments/other/b.csv",
+            "订单号,币种,金额\n001,CNY,70\n999,CNY,5\n",
+        ),
+    ] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("\u{feff}{text}")).unwrap();
+    }
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
+    chat.app.ai.sandbox_output_dir = Some(out.clone());
+    chat.app.start_ai_prompt("核对文件夹里所有销售订单和银行回款，考虑分次付款，把没有收齐款的客户、金额不一致的订单和无法匹配的流水整理成一份 Excel，最后给我一份汇总说明。".into());
+    let (first, body) = chat.request();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("mode='one_to_many'") && system.contains("核实交付的 Excel 报告"));
+    respond(
+        first,
+        tool_event(
+            "run_python",
+            json!({"summary":"按订单核销并导出",
+        "code":"reconcile_ledgers({'folder':'/input/orders'}, {'folder':'/input/payments'}, mode='one_to_many', report='check.xlsx', verify_all=True)"}),
+        ),
+    );
+    chat.poll_until(|a| a.ai.confirmation_label.is_some());
+    assert!(!out.join("check.xlsx").exists());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (last, body) = chat.request();
+    let tools: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 1);
+    let r: JsonValue = serde_json::from_str(tools[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let proof = &r["ledger_check"];
+    assert_eq!(proof["sources"], 3, "{r}");
+    assert_eq!(proof["rows"], 6);
+    assert_eq!(proof["issues"], 2);
+    assert!(proof.to_string().len() <= 1024);
+    for field in [
+        "coverage_verified",
+        "folder_verified",
+        "report_verified",
+        "complete",
+        "party",
+    ] {
+        assert_eq!(proof[field], true, "{r}");
+    }
+    assert_eq!(
+        r["value"]["totals_by_currency"]["CNY"]["outstanding_cents"],
+        7000
+    );
+    assert_eq!(r["stats"]["files_exported"], 1);
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"complete\":true")
+    );
+    let book = sheetcore::xlsx::load(&out.join("check.xlsx")).unwrap();
+    assert_eq!(
+        book.sheets
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "核销汇总",
+            "未收齐",
+            "金额差异",
+            "未匹配",
+            "异常清单",
+            "核销明细",
+            "来源清单"
+        ]
+    );
+    assert_eq!(book.sheet(1).value(1, 1), Value::Text("002".into()));
+    assert_eq!(book.sheet(1).value(1, 2), Value::Text("乙".into()));
+    assert_eq!(book.sheet(1).value(1, 6), Value::Number(70.0));
+    assert_eq!(book.sheet(3).value(1, 1), Value::Text("999".into()));
+    assert_eq!(
+        book.sheet(6).value(3, 2),
+        Value::Text("/input/payments/other/b.csv".into())
+    );
+    respond(
+        last,
+        json!({"choices":[{"delta":{"content":"报告已生成"}}]}),
+    );
+    chat.poll_until(|a| !a.ai.busy);
+    let m = chat.app.ai.messages.last().unwrap();
+    assert!(
+        m.content.contains("2 项差异") && !m.content.contains("仍需"),
+        "{}",
+        m.content
+    );
+    assert!(m.tool_logs.last().unwrap().contains("2 次请求"));
+    assert_eq!(m.exported_files.len(), 1);
+    assert!(m.content.contains("CNY 未收齐 70.00，未分配回款 5.00"), "{}", m.content);
+    assert!(!chat.app.undo.can_undo() && m.undo_ids.is_empty());
+}
+
+#[test]
+fn ai_business_claim_without_execution_keeps_missing_steps_visible() {
+    let mut chat = Conversation::new();
+    chat.app
+        .start_ai_prompt("把所有附件合并成一个 Excel 文件".into());
+    let (first, _) = chat.request();
+    respond(
+        first,
+        json!({"choices":[{"delta":{"content":"全部处理完毕"}}]}),
+    );
+    chat.poll_until(|a| !a.ai.busy);
+    let m = chat.app.ai.messages.last().unwrap();
+    assert!(
+        m.content.contains("仍需确认来源清单") && m.content.contains("尚未确认 Excel 报告交付"),
+        "{}",
+        m.content
+    );
+    assert!(m.exported_files.is_empty() && m.undo_ids.is_empty());
+}

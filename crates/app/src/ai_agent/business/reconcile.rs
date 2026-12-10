@@ -19,7 +19,7 @@ fn blank(v: &Value) -> bool {
     v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
 }
 
-fn identifier(v: &Value) -> Option<Cow<'_, str>> {
+pub(super) fn identifier(v: &Value) -> Option<Cow<'_, str>> {
     if let Some(s) = v.as_str() {
         let s = s.trim();
         return (!s.is_empty()
@@ -30,7 +30,7 @@ fn identifier(v: &Value) -> Option<Cow<'_, str>> {
     (n.fract() == 0.0 && n.abs() < (1_u64 << 53) as f64).then(|| Cow::Owned((n as i64).to_string()))
 }
 
-fn cents(v: &Value) -> Option<i64> {
+pub(super) fn cents(v: &Value) -> Option<i64> {
     if v.is_number() {
         if let Ok(n) = expected_cents(v) {
             return i64::try_from(n).ok();
@@ -70,7 +70,7 @@ fn cents(v: &Value) -> Option<i64> {
 }
 
 // Do not assume an ambiguous sign such as ¥ or $ uniquely identifies a currency.
-fn currency(v: &Value) -> Option<&'static str> {
+pub(super) fn currency(v: &Value) -> Option<&'static str> {
     let raw = v.as_str()?.trim();
     if raw.len() > 24 {
         return None;

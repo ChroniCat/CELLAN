@@ -24,6 +24,7 @@ pub(crate) struct PythonReport {
     files: Vec<CreatedOutputFile>,
     file_check: Option<JsonValue>,
     business_check: Option<JsonValue>,
+    jobs: [Option<JsonValue>; 2],
     files_read: usize,
     root: Option<PathBuf>,
     warning: Option<&'static str>,
@@ -37,6 +38,7 @@ impl PythonReport {
             files: bridge.exported_files().to_vec(),
             file_check: bridge.file_verification(),
             business_check: bridge.business_receipt(),
+            jobs: bridge.job_receipts(),
             files_read: bridge.successful_file_reads(),
             root: bridge.output_root().map(Path::to_owned),
             warning: bridge.list_files_warning(),
@@ -69,6 +71,26 @@ impl PythonReport {
                 result["business_hint"] = json!("核对后工作簿有修改，原结论只适用于写入前，请重算后重新核对");
             }
             result["business_check"] = check;
+        }
+        for ((key, job), check) in [("ledger_check", "核销"), ("combine_check", "汇总")]
+            .into_iter()
+            .zip(self.jobs)
+        {
+            let Some(check) = check else { continue };
+            label.push_str(&format!(
+                "（{job}来源 {} 份，明细 {} 行，待复核 {} 项）",
+                check["sources"], check["rows"], check["issues"]
+            ));
+            if check["failed"] == true {
+                label.push_str("（任务未完成）");
+            }
+            if check["stale"] == true {
+                label.push_str("（来源已修改，需复核）");
+            }
+            if check["report_verified"] == true {
+                label.push_str("（已重开核对报告）");
+            }
+            result[key] = check;
         }
         if let Some(warning) = self.warning {
             result["warnings"] = json!([warning]);

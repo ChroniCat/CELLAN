@@ -724,6 +724,7 @@ impl StagedWorkbookPatch {
 }
 
 mod business;
+mod ledgers;
 mod file_workflow;
 
 #[cfg(test)]
@@ -756,6 +757,7 @@ pub struct WorkbookBridge {
     file_usage: file_workflow::FileUsage,
     business: crate::ai_agent::business::Receipt,
     analyzed_workbook: bool,
+    jobs: ledgers::Jobs,
     list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
@@ -863,6 +865,7 @@ impl WorkbookBridge {
             file_usage: Default::default(),
             business: Default::default(),
             analyzed_workbook: false,
+            jobs: Default::default(),
             list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
@@ -2532,6 +2535,7 @@ impl SandboxHost for WorkbookBridge {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
             "analyze_tables" => self.op_analyze_tables(&req),
+            "reconcile_ledgers" | "combine_tables" => self.op_business_job(&req),
             "match_keys" => match (req.param(0, "keys"), req.param(1, "candidates")) {
                 (Some(keys), Some(candidates)) if req.args.len() + req.kwargs.len() == 2 => {
                     match crate::ai_agent::native_plan::match_keys(keys, candidates) {
@@ -2563,6 +2567,7 @@ impl SandboxHost for WorkbookBridge {
         };
         if self.analyzed_workbook && (!self.cell_edits.is_empty() || !self.sheet_ops.is_empty()) {
             self.business.invalidate();
+            self.jobs.invalidate();
         }
         if matches!(req.name.as_str(), "read_text" | "read_table")
             && matches!(&response, HostResponse::Ok { .. })

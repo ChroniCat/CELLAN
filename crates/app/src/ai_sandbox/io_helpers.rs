@@ -1393,15 +1393,25 @@ pub fn export_new_xlsx_file(
     export_new_xlsx_file_with_progress(output_dir, rel_path, sheets_data, None)
 }
 
+pub(super) fn export_business_report(
+    output_dir: &mut CreateOnlyOutputDir,
+    rel_path: &str,
+    sheets_data: &JsonValue,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(CreatedOutputFile, Vec<String>), GuardError> {
+    output_dir.report_check = Some(cancel.cloned().unwrap_or_default());
+    export_new_xlsx_file_with_progress(output_dir, rel_path, sheets_data, progress)
+}
+
 pub(crate) fn export_new_xlsx_file_with_progress(
     output_dir: &mut CreateOnlyOutputDir,
     rel_path: &str,
     sheets_data: &JsonValue,
     progress: Option<&SandboxProgress>,
 ) -> Result<(CreatedOutputFile, Vec<String>), GuardError> {
-    if let Some(p) = progress {
-        p.touch_activity();
-    }
+    let report_check = output_dir.report_check.take();
+    touch_progress(progress);
     // Run full path security & create-only validation first before building the workbook.
     let norm_rel = output_dir.validate_new_path(rel_path)?;
     if virtual_ext_lower(&norm_rel) != "xlsx" {
@@ -1518,7 +1528,46 @@ pub(crate) fn export_new_xlsx_file_with_progress(
             format!("failed to read generated xlsx: {}", e.kind()),
         )
     })?;
-    let created = output_dir.write_new_file(rel_path, &bytes)?;
+    let created = if let Some(cancel) = report_check {
+        if cancel.is_cancelled() {
+            return Err(cancelled_guard_error());
+        }
+        let reopened = sheetcore::xlsx::load(tmp.path())
+            .map_err(|_| guard_err(HostExcType::RuntimeError, "报告重开失败，未导出"))?;
+        if reopened.load_incomplete || reopened.sheets.len() != wb.sheets.len() {
+            return Err(guard_err(
+                HostExcType::RuntimeError,
+                "报告工作表不完整，未导出",
+            ));
+        }
+        for (expected, actual) in wb.sheets.iter().zip(&reopened.sheets) {
+            touch_progress(progress);
+            if expected.name != actual.name || expected.iter().count() != actual.iter().count() {
+                return Err(guard_err(
+                    HostExcType::RuntimeError,
+                    "报告表名或记录数不一致，未导出",
+                ));
+            }
+            for (pos, cell) in expected.iter() {
+                if cell.formula.is_some()
+                    || !actual
+                        .get(pos.row, pos.col)
+                        .is_some_and(|c| c.formula.is_none() && c.value == cell.value)
+                {
+                    return Err(guard_err(
+                        HostExcType::RuntimeError,
+                        "报告单元格回读不一致，未导出",
+                    ));
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled_guard_error());
+        }
+        output_dir.write_verified_file(rel_path, &bytes)?
+    } else {
+        output_dir.write_new_file(rel_path, &bytes)?
+    };
     Ok((created, sheet_names))
 }
 

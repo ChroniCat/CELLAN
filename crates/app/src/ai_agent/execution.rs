@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Execution {
+    pub(super) business_plan: business::plan::Plan,
     // Each group stores a contiguous, confirmed prefix. No need to retain Python
     // sources, entire file lists or a record per row for a long-running job.
     groups: BTreeMap<String, (u64, u64)>,
@@ -100,6 +101,7 @@ impl Execution {
         }
         let changed = self.mounts.replace(paths.to_vec()).is_some();
         if changed {
+            self.business_plan.invalidate();
             self.blocked_groups.extend(self.groups.keys().cloned());
         }
         changed
@@ -167,6 +169,15 @@ impl Execution {
         result: &mut JsonValue,
     ) {
         let ok = result["ok"] == true && result.get("error").is_none();
+        // A schedule returns the last slice. It cannot prove the entire job.
+        if result["schedule"].is_object() {
+            for key in ["ledger_check", "combine_check"] {
+                if result[key].is_object() {
+                    result[key]["multiple"] = json!(true);
+                }
+            }
+        }
+        self.business_plan.observe(&call.name, result);
         if ok && call.name == "verify_workbook_result" {
             let key = Self::check_key(sheet, &call.arguments);
             self.stale_checks.remove(&key);
@@ -180,6 +191,12 @@ impl Execution {
             return;
         }
         self.python_used = true;
+        for key in ["ledger_check", "combine_check"] {
+            if let Some(check) = result.get(key) {
+                self.business_review |= check["issues"].as_u64().unwrap_or(0) > 0
+                    || check["stale"] == true || check["failed"] == true || check["multiple"] == true;
+            }
+        }
         if let Some(check) = result.get("business_check") {
             self.business_review |= ["issues","needs_review"].iter()
                 .any(|&k| check[k].as_u64().unwrap_or(0)>0);
@@ -335,7 +352,11 @@ impl Execution {
         if self.file_mismatch {
             warnings.push("文件核对曾发现差异，请核实遗漏项");
         }
-        (!warnings.is_empty()).then(|| format!("程序核对提示：{}。", warnings.join("，")))
+        let existing = (!warnings.is_empty()).then(|| format!("程序核对提示：{}。", warnings.join("，")));
+        match (existing, self.business_plan.completion_note()) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     fn check_key(sheet: Option<u64>, args: &JsonValue) -> u64 {

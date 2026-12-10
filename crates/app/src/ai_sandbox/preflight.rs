@@ -40,6 +40,8 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
         "image_info" => (&["virtual_path"], 1),
         "verify_files" => (&["paths", "kind"], 1),
         "plan_image_batches" => (&["paths", "batch_size", "max_dim_px"], 1),
+        "reconcile_ledgers" => (&["left", "right", "mode", "report", "limit", "verify_all"], 2),
+        "combine_tables" => (&["sources", "report", "verify_all"], 1),
         "analyze_tables" => (&["left", "right", "reconcile", "limit"], 1),
         "match_keys" => (&["keys", "candidates"], 2),
         "wb_sheets" => (&[], 0),
@@ -281,6 +283,21 @@ impl Report {
             return Err(format!("缺少参数 {}，请核对 {}", params[i], hint()));
         }
         let arg = |k: &str| params.iter().position(|&p| p == k).and_then(|i| values[i]);
+        if matches!(name, "reconcile_ledgers" | "combine_tables") {
+            if let Some(mode) = arg("mode").and_then(text)
+                && !matches!(mode.as_str(), "strict" | "auto" | "one_to_many" | "many_to_one")
+            {
+                return Err("核销 mode 需要 strict、one_to_many、many_to_one 或 auto".into());
+            }
+            if let Some(n) = arg("limit").and_then(integer) && !(1..=20).contains(&n) {
+                return Err("异常样本 limit 应为 1 到 20".into());
+            }
+            if let Some(path) = arg("report").and_then(text)
+                && !path.to_ascii_lowercase().ends_with(".xlsx")
+            {
+                return Err("业务报告须指定新的 .xlsx 文件".into());
+            }
+        }
         if name == "analyze_tables" {
             if let Some(n) = arg("limit").and_then(integer)
                 && !(1..=20).contains(&n)
@@ -553,6 +570,9 @@ mod tests {
             "wb_set_cells(editz=[])",
             "wb_insert_image(1, 1)",
             "wb_read_range('A1:XFD10')",
+            "reconcile_ledgers(a,b,mode='guess')",
+            "reconcile_ledgers(a,b,limit=21)",
+            "combine_tables(tables,report='wrong.csv')",
             "analyze_tables({'range':'A1:XFD10'})",
             "analyze_tables({'range':'A1:B2','key_col':'XFE'})",
             "analyze_tables({'range':'A1:B2'},limit=0)",

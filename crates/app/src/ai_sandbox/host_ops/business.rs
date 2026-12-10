@@ -7,7 +7,7 @@ impl WorkbookBridge {
         self.business.summary()
     }
 
-    fn business_source(&mut self, source: Source) -> Result<Table, HostResponse> {
+    pub(super) fn business_source(&mut self, source: Source, batch: bool) -> Result<Table, HostResponse> {
         if self.is_cancelled() {
             return Err(HostResponse::runtime_error("operation cancelled"));
         }
@@ -20,6 +20,9 @@ impl WorkbookBridge {
                 self.cancel.as_ref(),
             )
             .map_err(HostResponse::from)?;
+            if batch && source.sheet.is_none() && table["sheets"].as_array().is_some_and(|v| v.len() > 1) {
+                return Err(HostResponse::value_error("附件含多张工作表，请为各目标表明确指定 sheet，不能默认只核对第一张"));
+            }
             self.file_usage.record_read(path);
             table
         } else {
@@ -100,8 +103,8 @@ impl WorkbookBridge {
         } else {
             false
         };
-        let left = self.business_source(left)?;
-        let right = right.map(|s| self.business_source(s)).transpose()?;
+        let left = self.business_source(left, false)?;
+        let right = right.map(|s| self.business_source(s, false)).transpose()?;
         business::analyze(left, right, reconcile, limit, same_file)
             .map_err(HostResponse::value_error)
     }

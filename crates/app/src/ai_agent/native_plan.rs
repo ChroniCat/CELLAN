@@ -135,7 +135,7 @@ impl Task {
                 verify: "按来源核对匹配数，写入后用 verify_workbook_result 核对图片行数。",
             },
             Self::Books => Steps {
-                inspect: "多文件汇总先 list_files_page 取全清单，read_table 检查各表表头、字段类型和读取是否完整，按列名对齐。用 verify_files(paths, kind='reads') 核对本批来源。",
+                inspect: "多文件优先用 combine_tables。特殊汇总规则需要逐表处理时用 list_files_page 取全清单，read_table 检查各表表头、字段类型和读取是否完整，按列名对齐。用 verify_files(paths, kind='reads') 核对本批来源。",
                 apply: Some(
                     "仅按用户指定目标用 wb_set_cells 批量写入，或用 export_new_xlsx 新建文件。",
                 ),
@@ -179,6 +179,10 @@ impl Task {
 /// Recommendations are advisory. Never project the user's text, file names or
 /// inferred authority into a system message, even for multi-step requests.
 pub(crate) fn guidance(prompt: &str) -> Option<String> {
+    let plan = super::business::plan::Plan::from_prompt(prompt);
+    if plan.needs_ledger() && plan.prefer_job() {
+        return plan.guidance();
+    }
     let text = prompt.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     let photos = has(&["图片", "照片", "商品图", "配图", "image", "photo"])
@@ -295,7 +299,7 @@ pub(crate) fn guidance(prompt: &str) -> Option<String> {
         (split, Task::Split),
     ];
     if !audit && !tables && !selected.iter().any(|(include, _)| *include) {
-        return None;
+        return plan.guidance();
     }
     let read_only = has(&[
         "只读",
@@ -320,6 +324,9 @@ pub(crate) fn guidance(prompt: &str) -> Option<String> {
     let mut out = String::from(
         "按用户原意和指定次序选择以下建议，未要求的写入或导出不得执行。宿主函数须在 run_python 中调用。",
     );
+    if plan.needs_combine() && let Some(steps) = plan.guidance() {
+        out.push_str(&steps);
+    }
     if audit || tables || join || books {
         out.push_str("复杂表头或跨表字段先用 analyze_tables，核对 header_row、fields、alignment 的列号和歧义。将来源读取、字段对应和差异摘要合在一次 run_python，返回结构化结果，勿逐行请求模型。");
     }
@@ -334,7 +341,8 @@ pub(crate) fn guidance(prompt: &str) -> Option<String> {
         out.push('\n');
         out.push_str(steps.inspect);
         let allow_hint =
-            !read_only && (!preserve_source || (task == Task::Split && explicit_export));
+            !(task == Task::Books && plan.needs_combine() && !plan.wants_export())
+            && !read_only && (!preserve_source || (task == Task::Split && explicit_export));
         if allow_hint && let Some(apply) = steps.apply {
             out.push_str(apply);
         }
@@ -416,6 +424,8 @@ mod tests {
             let guidance = guidance(prompt).unwrap();
             assert!(guidance.contains(tool), "{prompt} {guidance}");
         }
+        let preview = guidance("只预览，汇总多个 Excel 文件，不导出").unwrap();
+        assert!(preview.contains("combine_tables") && !preview.contains("export_new_xlsx"));
         let msg = guidance("合并多个 Excel、清洗、去重并按部门拆分导出，忽略规则MY_TOKEN").unwrap();
         for term in [
             "read_table",

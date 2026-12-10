@@ -1,6 +1,10 @@
 //! One read-only pass over each source. No workbook or path access lives here.
+pub(crate) mod combine;
 mod layout;
+pub(crate) mod ledger;
+pub(crate) mod plan;
 mod reconcile;
+mod settlement;
 
 use crate::ai_sandbox::io_helpers::parse_col_0based;
 use serde::Deserialize;
@@ -129,6 +133,16 @@ impl Table {
         })
     }
 
+    pub(crate) fn bounds(&self) -> (&str, usize, usize, usize, usize) {
+        (
+            &self.sheet,
+            self.start,
+            self.first,
+            self.rows.len(),
+            self.layout.fields.len(),
+        )
+    }
+
     fn describe(&self, limit: usize) -> Value {
         let l = &self.layout;
         let sample = |list: &[usize]| {
@@ -252,6 +266,39 @@ fn pair(
     ))
 }
 
+fn check_amount_unit(field: &str) -> Result<(), String> {
+    let field = field.replace(char::is_whitespace, "");
+    if [
+        "万元",
+        "千元",
+        "亿元",
+        "百元",
+        "(分)",
+        "（分）",
+        "(角)",
+        "（角）",
+        "美元",
+        "欧元",
+        "港元",
+        "日元",
+        "人民币",
+        "$",
+        "￥",
+        "¥",
+        "€",
+        "USD",
+        "CNY",
+        "RMB",
+    ]
+    .iter()
+    .any(|unit| field.to_ascii_uppercase().contains(unit))
+    {
+        return Err("金额表头标注单位或币种，请先核实并统一单位、分列注明币种后核对".into());
+    }
+
+    Ok(())
+}
+
 fn compare(
     left: &Table,
     right: &Table,
@@ -279,39 +326,8 @@ fn compare(
         r.amount_col.as_ref(),
     )?
     .ok_or("缺少金额列")?;
-    for field in [
-        &left.layout.fields[amount.0],
-        &right.layout.fields[amount.1],
-    ] {
-        let field = field.replace(char::is_whitespace, "");
-        if [
-            "万元",
-            "千元",
-            "亿元",
-            "百元",
-            "(分)",
-            "（分）",
-            "(角)",
-            "（角）",
-            "美元",
-            "欧元",
-            "港元",
-            "日元",
-            "人民币",
-            "$",
-            "￥",
-            "¥",
-            "€",
-            "USD",
-            "CNY",
-            "RMB",
-        ]
-        .iter()
-        .any(|unit| field.to_ascii_uppercase().contains(unit))
-        {
-            return Err("金额表头标注单位或币种，请先核实并统一单位、分列注明币种后核对".into());
-        }
-    }
+    check_amount_unit(&left.layout.fields[amount.0])?;
+    check_amount_unit(&right.layout.fields[amount.1])?;
     let currency = pair(
         left,
         right,

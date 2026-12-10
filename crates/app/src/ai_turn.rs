@@ -312,6 +312,12 @@ fn compact_tool_observation_content(raw: &str) -> Option<String> {
             if let Some(check) = map.get("business_check") {
                 stub.insert("business_check".into(), json!({"issues":check["issues"],"needs_review":check["needs_review"]}));
             }
+            for key in ["ledger_check", "combine_check"] {
+                if let Some(v) = map.get(key) {
+                    stub.insert(key.into(), json!({"rows":v["rows"],"issues":v["issues"],
+                        "report_verified":v["report_verified"],"stale":v["stale"],"failed":v["failed"]}));
+                }
+            }
             if stub.len() <= 1 {
                 stub.insert("preview".into(), json!(bounded(raw.to_owned(), 200)));
             }
@@ -776,7 +782,7 @@ pub(crate) fn sandbox_error_steering_hint(err_msg: &str) -> Option<&'static str>
         && (err_msg.contains("/files") || err_msg.contains("/output"))
     {
         return Some(
-            "虚拟路径说明：/files 仅在用户附带了单个文件时包含对应文件（附带的文件夹挂载在 /input、/input_2…）；/output 为仅新建导出目录，只能通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 写入，不能通过 os/pathlib 直接读写或列举。",
+            "虚拟路径说明：/files 仅在用户附带了单个文件时包含对应文件（附带的文件夹挂载在 /input、/input_2…）；/output 为仅新建导出目录，只能通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 或业务函数的 report 参数写入，不能通过 os/pathlib 直接读写或列举。",
         );
     }
 
@@ -1004,6 +1010,11 @@ impl ActiveTurn {
         if let Some(system) = messages.first_mut().filter(|m| m["role"] == "system") {
             if let Some(updated) = &self.execution.refreshed_system {
                 system["content"] = json!(updated);
+            }
+            if let Some(state) = self.execution.business_plan.context()
+                && let Some(text) = system["content"].as_str()
+            {
+                system["content"] = json!(format!("{text}\n业务任务清单与进度（程序记录）{state}"));
             }
             if let Some(state) = self.execution.context(warm)
                 && let Some(text) = system["content"].as_str()
@@ -1419,6 +1430,8 @@ impl SheetApp {
     fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String) {
         self.ai.schedule_board.progress = None;
         let messages = self.ai_prompt_messages(&wire_prompt);
+        let mut execution = execution::Execution::default();
+        execution.business_plan = business::plan::Plan::from_prompt(&wire_prompt);
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
             prompt: wire_prompt,
@@ -1429,7 +1442,7 @@ impl SheetApp {
             folded_tool_counts: std::collections::BTreeMap::new(),
             overflow_compactions: 0,
             guard: TurnGuard::default(),
-            execution: Default::default(),
+            execution,
             plan: None,
             local_recovery: false,
             pending_calls: VecDeque::new(),
@@ -2508,6 +2521,9 @@ impl SheetApp {
             let mut visible = visible;
             let mut status = "已完成";
             if let Some(mut turn) = self.ai.active_round.take() {
+                if let Some(summary) = turn.execution.business_plan.summary() {
+                    visible.push_str(&format!("\n\n{summary}"));
+                }
                 if let Some(note) = turn.execution.completion_note() {
                     status = "本轮已结束，仍有待核对事项";
                     visible.push_str(&format!("\n\n{note}"));
@@ -3714,6 +3730,7 @@ impl SheetApp {
         }).collect();
         if let Some(turn) = self.ai.active_round.as_mut() {
             if stale_session {
+                turn.execution.business_plan.invalidate();
                 turn.python_reset_pending |= turn.sandbox_session.is_some();
                 turn.sandbox_session = None;
                 turn.python_tabs = None;
@@ -3992,7 +4009,7 @@ impl SheetApp {
                 let mut stub = json!({"truncated":true});
                 for key in ["ok", "mutated_workbook", "session_reset", "session_hint",
                     "session_restored", "warnings", "error", "hint", "elapsed_ms",
-                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared", "business_check", "business_hint"] {
+                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared", "business_check", "business_hint", "ledger_check", "combine_check"] {
                     if let Some(value) = result.get(key)
                         && value.to_string().len() <= 1024
                     {

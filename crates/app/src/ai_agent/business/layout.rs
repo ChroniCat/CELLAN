@@ -27,7 +27,7 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 
-fn canonical(field: &str) -> String {
+pub(super) fn canonical(field: &str) -> String {
     let name = normalize(field);
     let alias = match name.as_str() {
         "订单号"

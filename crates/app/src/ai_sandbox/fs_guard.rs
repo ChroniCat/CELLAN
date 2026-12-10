@@ -1599,6 +1599,8 @@ pub struct CreateOnlyOutputDir {
     max_files: usize,
     total_bytes_written: usize,
     created: Vec<CreatedOutputFile>,
+    // Consumed at the start of the next XLSX export, including failed attempts.
+    pub(super) report_check: Option<SandboxCancel>,
 }
 
 impl CreateOnlyOutputDir {
@@ -1665,6 +1667,7 @@ impl CreateOnlyOutputDir {
             max_files: spec.max_files.max(1),
             total_bytes_written: 0,
             created: Vec::new(),
+            report_check: None,
         })
     }
 
@@ -1803,6 +1806,24 @@ impl CreateOnlyOutputDir {
         rel_path: &str,
         bytes: &[u8],
     ) -> Result<CreatedOutputFile, GuardError> {
+        self.write_impl(rel_path, bytes, false)
+    }
+
+    // Only read back a file created by this request, on its original handle.
+    pub(super) fn write_verified_file(
+        &mut self,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<CreatedOutputFile, GuardError> {
+        self.write_impl(rel_path, bytes, true)
+    }
+
+    fn write_impl(
+        &mut self,
+        rel_path: &str,
+        bytes: &[u8],
+        verify: bool,
+    ) -> Result<CreatedOutputFile, GuardError> {
         let norm_rel = self.validate_new_path(rel_path)?;
         let vpath = format!("/output/{norm_rel}");
 
@@ -1868,9 +1889,7 @@ impl CreateOnlyOutputDir {
                     if is_symlink_or_junction(&cur, &meta) || !meta.is_dir() {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
-                            format!(
-                                "created output subdirectory failed symlink check: '{vpath}'"
-                            ),
+                            format!("created output subdirectory failed symlink check: '{vpath}'"),
                         ));
                     }
                 }
@@ -1907,6 +1926,7 @@ impl CreateOnlyOutputDir {
 
         let mut file = OpenOptions::new()
             .write(true)
+            .read(verify)
             .create_new(true)
             .open(&target)
             .map_err(|err| match err.kind() {
@@ -1929,7 +1949,27 @@ impl CreateOnlyOutputDir {
                 ),
             })?;
 
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| {
+                if verify {
+                    use std::io::Seek;
+                    file.rewind()?;
+                    let mut buf = [0u8; 16384];
+                    for part in bytes.chunks(buf.len()) {
+                        file.read_exact(&mut buf[..part.len()])?;
+                        if &buf[..part.len()] != part {
+                            return Err(io::Error::other("report readback mismatch"));
+                        }
+                    }
+                    if file.metadata()?.len() != bytes.len() as u64 {
+                        return Err(io::Error::other("report length mismatch"));
+                    }
+                }
+                Ok(())
+            });
+        if let Err(err) = written {
             drop(file);
             // Only remove the brand-new partial file we just created via create_new(true).
             let _ = fs::remove_file(&target);

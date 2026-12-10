@@ -38,6 +38,8 @@ pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "verify_files",
     "match_keys",
     "analyze_tables",
+    "reconcile_ledgers",
+    "combine_tables",
     "plan_image_batches",
     "read_text",
     "read_table",
