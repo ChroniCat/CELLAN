@@ -95,6 +95,7 @@ fn multi_area_copy_refuses_a_gap_inside_a_merge_before_replacing_clipboard() {
     app.wb.sheet_mut(0).set(0, 0, number(42.));
     app.clip_copy(false, &ctx);
     let stamp = app.clipboard.clip_stamp.clone();
+    let generation = app.clipboard.clip_generation;
     app.wb.sheet_mut(0).merge_range(1, 1, 3, 2);
     app.doc.view.extra_sel = vec![(1, 1, 1, 2)];
     app.doc.view.bump_extra_sel_rev();
@@ -103,6 +104,7 @@ fn multi_area_copy_refuses_a_gap_inside_a_merge_before_replacing_clipboard() {
     app.clip_copy(false, &ctx);
     assert!(app.status.contains("部分合并"), "{}", app.status);
     assert_eq!(app.clipboard.clip_stamp, stamp);
+    assert_eq!(app.clipboard.clip_generation, generation);
     assert_eq!(app.clipboard.clip.as_ref().unwrap().rect, (0, 0, 0, 0));
 }
 

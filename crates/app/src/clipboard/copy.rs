@@ -324,7 +324,6 @@ impl SheetApp {
             self.status = "不能剪切数据透视表区域（可复制数值，或右键「删除透视表」）".into();
             return;
         }
-        self.clipboard.clip_generation=self.clipboard.clip_generation.wrapping_add(1);
         // 多区域复制（Excel / WPS 语义：同行、同列或行列同时隐藏形成的笛卡尔网格可见块，均自动压紧为连续矩形复制）
         if !self.doc.view.extra_sel.is_empty() {
             if cut {
@@ -416,6 +415,7 @@ impl SheetApp {
                 return;
             };
             let source_cols = (col_bands.len() > 1).then_some(cols_list);
+            self.clipboard.clip_generation = self.clipboard.clip_generation.wrapping_add(1);
             ctx.copy_text(tsv.clone());
             self.retire_previous_clipboard();
             self.clipboard.clip_stamp = Some(tsv);
@@ -444,6 +444,7 @@ impl SheetApp {
             self.status = format!("已合并复制 {} 个区域（{h} 行 × {w} 列）", rects.len());
             return;
         }
+        self.clipboard.clip_generation = self.clipboard.clip_generation.wrapping_add(1);
         let (r1, c1, r2, c2) = self.expand_single_merge_rect(self.sel_rect());
         let rect = (r1, c1, r2, c2);
         let full_columns = !cut && office_clipboard::delayed::is_full_columns(rect);
