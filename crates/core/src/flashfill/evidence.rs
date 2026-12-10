@@ -57,6 +57,31 @@ fn shape(text: &str) -> u64 {
     key.rotate_left(9) ^ length
 }
 
+// A worker records row numbers and the first occurrence of each shape.
+// The first 32 distinct shapes per block suffice for the global first 32.
+#[derive(Default)]
+pub(super) struct SampleBlock {
+    shapes: HashSet<u64>,
+    distinct: Vec<(u64, u32)>,
+    pub(super) rows: Vec<u32>,
+}
+
+impl SampleBlock {
+    pub(super) fn observe(&mut self, ctx: &DisplayCtx<'_>, row: u32, ordered: &[u32], first: &str) {
+        self.rows.push(row);
+        if self.distinct.len() < 32 {
+            let mut key = shape(first);
+            for &c in ordered.iter().skip(1).take(7) {
+                let other = ctx.source(row, c).0;
+                key = key.rotate_left(9) ^ shape(&other) ^ u64::from(first == other);
+            }
+            if self.shapes.insert(key) {
+                self.distinct.push((key, row));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DiverseRows {
     shapes: HashSet<u64>,
@@ -68,38 +93,33 @@ pub(super) struct DiverseRows {
 }
 
 impl DiverseRows {
-    pub(super) fn observe(
-        &mut self,
-        ctx: &DisplayCtx<'_>,
-        row: u32,
-        ordered: &[u32],
-        midpoint: u32,
-    ) {
-        if self
-            .middle
-            .is_none_or(|r| r.abs_diff(midpoint) > row.abs_diff(midpoint))
-        {
-            self.middle = Some(row);
-        }
-        self.last = Some(row);
-        self.seen += 1;
-        if self.distinct.len() < 32 {
-            let first = ctx.text(row, ordered[0]);
-            let mut key = shape(&first);
-            for &c in ordered.iter().skip(1).take(7) {
-                let other = ctx.text(row, c);
-                key = key.rotate_left(9) ^ shape(&other) ^ u64::from(first == other);
+    // Replay row numbers in worksheet order so the midpoint, reservoir and
+    // candidate order are independent of CPU count and scheduling.
+    pub(super) fn append(&mut self, block: SampleBlock, midpoint: u32) {
+        for (key, row) in block.distinct {
+            if self.distinct.len() == 32 {
+                break;
             }
             if self.shapes.insert(key) {
                 self.distinct.push(row);
             }
         }
-        if self.reservoir.len() < 48 {
-            self.reservoir.push(row);
-        } else {
-            let slot = (self.seen.wrapping_mul(0x9e3779b97f4a7c15) >> 32) % self.seen;
-            if slot < 48 {
-                self.reservoir[slot as usize] = row;
+        for row in block.rows {
+            if self
+                .middle
+                .is_none_or(|r| r.abs_diff(midpoint) > row.abs_diff(midpoint))
+            {
+                self.middle = Some(row);
+            }
+            self.last = Some(row);
+            self.seen += 1;
+            if self.reservoir.len() < 48 {
+                self.reservoir.push(row);
+            } else {
+                let slot = (self.seen.wrapping_mul(0x9e3779b97f4a7c15) >> 32) % self.seen;
+                if slot < 48 {
+                    self.reservoir[slot as usize] = row;
+                }
             }
         }
     }

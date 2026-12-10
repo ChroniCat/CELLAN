@@ -4,7 +4,7 @@ use crate::sheet_edit_target::SheetEditTarget;
 use eframe::egui;
 use sheetcore::flashfill::{self, FlashFillOptions, FlashFillPlan};
 use sheetcore::{Cell, InputOrigin, Sheet, Workbook};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -211,7 +211,8 @@ pub(super) struct FlashFillSession {
     examples: Vec<(u32, Cell)>,
     // Keep the actual typed input and format. Equal display text alone never
     // authorizes replacing a formula, a spill, or a differently typed value.
-    filled: HashMap<u32, (Cell, u16)>,
+    // Kept in planner row order so initial fills need neither hashing nor sorting.
+    filled: Vec<(u32, Cell, u16)>,
     pub first_unmatched: Option<u32>,
     pub unmatched: Vec<u32>,
     pub siblings: Vec<FlashFillSession>,
@@ -273,7 +274,7 @@ impl FlashFillSession {
         let mut cells = vec![];
         for s in self.columns() {
             if results {
-                cells.extend(s.filled.keys().map(|&r| (r, s.dst_col)));
+                cells.extend(s.filled.iter().map(|v| (v.0, s.dst_col)));
             } else {
                 cells.extend(s.unmatched.iter().map(|&r| (r, s.dst_col)));
             }
@@ -328,7 +329,7 @@ impl FlashFillSession {
         stamp: Stamp,
         undo_id: Option<u64>,
         sheet: &Sheet,
-        p: &FlashFillPlan,
+        p: FlashFillPlan,
         req: &Request,
         previous: Option<Self>,
     ) -> Self {
@@ -341,22 +342,30 @@ impl FlashFillSession {
         } else {
             req.allowed.clone()
         };
-        let mut filled = if req.overwrite.is_some() {
-            previous.map(|old| old.filled).unwrap_or_default()
-        } else {
-            HashMap::new()
+        let summary = summary(&p, req.overwrite.is_some());
+        let last_row = p.writes.last().map_or(p.r2, |w| w.row);
+        let previous = previous.filter(|_| req.overwrite.is_some());
+        let old = previous.map(|s| s.filled).unwrap_or_default();
+        let mut filled = Vec::with_capacity(p.writes.len().max(old.len()));
+        // Corrections can leave unchanged rows out of the write set. Merge
+        // those rows once, keeping only cells we still own in this selection.
+        let keep = |r: u32| {
+            (req.retry_only
+                || ((p.r1..=p.r2).contains(&r)
+                    && req.allowed.as_ref().is_none_or(|a| a.contains(&r))))
+                && p.example_rows.binary_search(&r).is_err()
         };
-        for &r in &p.example_rows {
-            filled.remove(&r);
+        let mut old = old.into_iter().filter(|v| keep(v.0)).peekable();
+        for w in p.writes {
+            while old.peek().is_some_and(|v| v.0 < w.row) {
+                filled.push(old.next().unwrap());
+            }
+            if old.peek().is_some_and(|v| v.0 == w.row) {
+                old.next();
+            }
+            filled.push((w.row, w.cell, sheet.style_of(w.row, w.col)));
         }
-        for w in &p.writes {
-            filled.insert(w.row, (w.cell.clone(), sheet.style_of(w.row, w.col)));
-        }
-        if !req.retry_only {
-            filled.retain(|r, _| {
-                (p.r1..=p.r2).contains(r) && req.allowed.as_ref().is_none_or(|a| a.contains(r))
-            });
-        }
+        filled.extend(old);
         let mut rect = req.rect;
         rect.0 = p.r1;
         rect.2 = p.r2;
@@ -366,7 +375,7 @@ impl FlashFillSession {
             undo_id,
             owner_id,
             dst_col: p.dst_col,
-            last_row: p.writes.last().map_or(p.r2, |w| w.row),
+            last_row,
             rect,
             origin: if req.origin == Origin::Drag {
                 Origin::Auto
@@ -385,15 +394,15 @@ impl FlashFillSession {
                 .collect(),
             filled,
             first_unmatched: p.first_unmatched,
-            unmatched: p.unmatched_rows.clone(),
+            unmatched: p.unmatched_rows,
             siblings: vec![],
             excluded: req.excluded.clone(),
             cursor: None,
-            previews: p.previews.clone(),
-            summary: summary(p, req.overwrite.is_some()),
-            candidates: p.candidates.clone(),
+            previews: p.previews,
+            summary,
+            candidates: p.candidates,
             active: p.candidate_index,
-            active_rule: (p.rule.clone(), p.source_cols.clone()),
+            active_rule: (p.rule, p.source_cols),
             dismissed: false,
         }
     }
@@ -406,38 +415,11 @@ impl FlashFillSession {
         if self.unmatched.is_empty() {
             return None;
         }
-        let c = self.dst_col;
         let select = Request {
-            anchor: (self.target.at.0, c),
+            anchor: (self.rect.0, self.dst_col),
             ..Default::default()
         };
-        // A manual correction is new evidence. With only a source repair,
-        // keep the chosen rule even if the candidate ranking has changed.
-        let mut req = if let Some(corrected) = self.retry(sh, &select, None, local) {
-            corrected
-        } else {
-            let mut same = self.retry(sh, &select, Some(self.active), local)?;
-            same.expected_rule = Some(self.active_rule.clone());
-            same
-        };
-        let rows: HashSet<_> = self
-            .unmatched
-            .iter()
-            .copied()
-            .filter(|&r| {
-                !sh.hidden_rows.contains(&r)
-                    && !sh.hidden_rows_user.contains(&r)
-                    && local(r, c)
-                    && sh.input_state(r, c).is_empty()
-            })
-            .collect();
-        if rows.is_empty() {
-            return None;
-        }
-        req.allowed = Some(Arc::new(rows));
-        req.overwrite = Some(HashSet::new());
-        req.retry_only = true;
-        Some(req)
+        self.make_retry(sh, &select, None, local, true)
     }
 
     // An explicit new selection always bounds writes. Outside it the original
@@ -448,6 +430,17 @@ impl FlashFillSession {
         selected: &Request,
         choice: Option<usize>,
         local: impl Fn(u32, u32) -> bool,
+    ) -> Option<Request> {
+        self.make_retry(sh, selected, choice, local, false)
+    }
+
+    fn make_retry(
+        &self,
+        sh: &Sheet,
+        selected: &Request,
+        choice: Option<usize>,
+        local: impl Fn(u32, u32) -> bool,
+        retry_only: bool,
     ) -> Option<Request> {
         let c = self.dst_col;
         let (r, col) = selected.anchor;
@@ -486,7 +479,15 @@ impl FlashFillSession {
             }
         }
         let mut overwrite = HashSet::new();
-        for (&row, (cell, sid)) in &self.filled {
+        // A retry only needs user corrections. When the sheet has not
+        // changed none of the previous results need to be read again.
+        let inspect = !retry_only || self.stamp.cells != *sh.cell_version();
+        for (row, cell, sid) in self
+            .filled
+            .iter()
+            .take(if inspect { self.filled.len() } else { 0 })
+        {
+            let row = *row;
             if row < rect.0
                 || row > rect.2
                 || allowed.as_ref().is_some_and(|a| !a.contains(&row))
@@ -501,9 +502,11 @@ impl FlashFillSession {
             if state.origin != InputOrigin::Literal {
                 continue;
             }
-            if state.input.as_deref() == Some(cell) && sh.style_of(row, c) == *sid {
-                overwrite.insert(row);
-            } else if state.input.as_deref() != Some(cell) {
+            if state.input.as_deref() == Some(cell) {
+                if !retry_only && sh.style_of(row, c) == *sid {
+                    overwrite.insert(row);
+                }
+            } else {
                 changed = true;
                 examples.push(row);
             }
@@ -523,9 +526,11 @@ impl FlashFillSession {
                 }
             }
         }
-        if choice.is_none() && !changed {
+        if !retry_only && choice.is_none() && !changed {
             return None;
         }
+        let keep_rule = retry_only && !changed;
+        let choice = if keep_rule { Some(self.active) } else { choice };
         examples.sort_unstable();
         examples.dedup();
         // Never silently restore a deliberately cleared result or expand into gaps.
@@ -533,9 +538,14 @@ impl FlashFillSession {
         eligible.extend(self.unmatched.iter().copied().filter(|row| {
             (rect.0..=rect.2).contains(row)
                 && allowed.as_ref().is_none_or(|a| a.contains(row))
+                && (!retry_only
+                    || (!sh.hidden_rows.contains(row) && !sh.hidden_rows_user.contains(row)))
                 && local(*row, c)
                 && sh.input_state(*row, c).is_empty()
         }));
+        if retry_only && eligible.is_empty() {
+            return None;
+        }
         allowed = Some(eligible.into());
         Some(Request {
             rect,
@@ -546,6 +556,8 @@ impl FlashFillSession {
             overwrite: Some(overwrite),
             candidate: choice.unwrap_or(0),
             alternative: choice.and_then(|idx| self.candidates.get(idx).cloned()),
+            retry_only,
+            expected_rule: keep_rule.then(|| self.active_rule.clone()),
             dialog_fallback: false,
             excluded: self.excluded.clone(),
             ..Default::default()
@@ -650,6 +662,11 @@ impl Job {
             });
         if cancel {
             return Err("智能填充已取消，未写入数据".into());
+        }
+        // Keep the same Cancel widget alive from press through release,
+        // even if a worker finishes between those two input events.
+        if ctx.input(|i| i.pointer.primary_down()) {
+            return Ok(None);
         }
         match self.rx.try_recv() {
             Ok(value) => Ok(Some(value)),

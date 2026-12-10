@@ -2362,12 +2362,16 @@ impl WorkbookTx {
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
         let sheet_idx = batch.sheet;
-        let mut seen = std::collections::HashSet::with_capacity(batch.writes.len());
-        let mut keys = Vec::with_capacity(batch.writes.len());
-        for w in &batch.writes {
-            if seen.insert((w.row, w.col)) {
-                keys.push((w.row, w.col));
-            }
+        // Flash fill produces one strictly increasing run per column. A
+        // strictly ordered batch is already unique, so avoid a hash table
+        // proportional to the sheet size. Preserve first-touch order for
+        // mixed or repeated writes, including content + style on one cell.
+        let ordered = batch.writes.is_sorted_by(|a, b| (a.col, a.row) < (b.col, b.row))
+            || batch.writes.is_sorted_by(|a, b| (a.row, a.col) < (b.row, b.col));
+        let mut keys: Vec<_> = batch.writes.iter().map(|w| (w.row, w.col)).collect();
+        if !ordered {
+            let mut seen = std::collections::HashSet::with_capacity(keys.len());
+            keys.retain(|&key| seen.insert(key));
         }
         let sh = &wb.sheets[sheet_idx];
         let mut was_spilled = Vec::new();
@@ -3012,6 +3016,41 @@ fn structure_touched_sheets(
 mod tests {
     use super::*;
     use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn ordered_and_repeated_cell_batches_preserve_first_touch_and_history() {
+        for coords in [
+            vec![(0, 0), (1, 0), (0, 1), (1, 1)],
+            vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+            vec![(0, 0), (0, 0), (1, 0), (1, 0)],
+            vec![(2, 1), (0, 1), (2, 1), (1, 0)],
+        ] {
+            let mut wb = Workbook::new_blank();
+            let mut expected = Vec::new();
+            let mut writes = Vec::new();
+            for (i, &(r, c)) in coords.iter().enumerate() {
+                if !expected.contains(&(0, r, c)) {
+                    expected.push((0, r, c));
+                }
+                let cell = Cell { value: Value::Number(i as f64), formula: None };
+                writes.push(CellWrite::cell(r, c, cell));
+            }
+            let commit = WorkbookTx::execute(
+                &mut wb, TxIntent::from_cell_batch(0, writes), (0, 0, 0),
+            ).unwrap();
+            assert_eq!(commit.collab_sync.cells, expected);
+            assert_eq!(commit.changes.data.len(), expected.len());
+            let mut history = UndoStack::new();
+            history.push_tx(commit);
+            assert_eq!(history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+            assert!(coords.iter().all(|&(r, c)| wb.sheet(0).input_state(r, c).is_empty()));
+            assert_eq!(history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+            for (_, r, c) in expected {
+                let last = coords.iter().rposition(|&pos| pos == (r, c)).unwrap();
+                assert_eq!(wb.sheet(0).value(r, c), Value::Number(last as f64));
+            }
+        }
+    }
 
     #[test]
     fn retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order() {

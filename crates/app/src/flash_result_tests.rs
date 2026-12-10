@@ -39,6 +39,10 @@ fn frame(app: &mut SheetApp, ctx: &Context, events: Vec<Event>) -> egui::FullOut
 }
 
 fn click(app: &mut SheetApp, ctx: &Context, label: &str) {
+    click_when_ready(app, ctx, label, || {});
+}
+
+fn click_when_ready(app: &mut SheetApp, ctx: &Context, label: &str, before_press: impl FnOnce()) {
     // Allow the newly opened area to finish its sizing pass before hit testing.
     let _ = frame(app, ctx, vec![]);
     let output = frame(app, ctx, vec![]);
@@ -68,6 +72,7 @@ fn click(app: &mut SheetApp, ctx: &Context, label: &str) {
         ((bounds.x0 + bounds.x1) / 2.) as f32,
         ((bounds.y0 + bounds.y1) / 2.) as f32,
     );
+    before_press();
     for pressed in [true, false] {
         let _ = frame(
             app,
@@ -169,34 +174,44 @@ fn m6_flash_badge_locate_unmatched_without_mutation() {
 #[test]
 fn m6_flash_badge_cancel_pending_job_without_mutation() {
     let _env = TestEnv::new("flash-badge-cancel");
-    let ctx = Context::default();
-    let mut app = fixture(&ctx, &["张三-研发", "李四-销售"], "研发");
-    let before = (
-        app.doc_gen,
-        app.undo.top_undo_id(),
-        app.wb.sheet(0).cell_version().clone(),
-    );
-    // Keep the receiving channel open without racing a worker or a wall-clock delay.
-    let (job, _sender) =
-        Job::pending_for_test(SheetEditTarget::current(&app, app.sel), app.flash_stamp());
-    app.editor.flash_job = Some(job);
-    click(&mut app, &ctx, "取消");
-    assert!(app.editor.flash_job.is_none(), "{}", app.status);
-    assert!(
-        app.status.contains("已取消") && app.status.contains("未写入"),
-        "{}",
-        app.status
-    );
-    assert!(app.editor.last_flash_fill.is_none());
-    assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
-    assert_eq!(
-        before,
-        (
+    for finish_on_press in [false, true] {
+        let ctx = Context::default();
+        let mut app = fixture(&ctx, &["张三-研发", "李四-销售"], "研发");
+        let before = (
             app.doc_gen,
             app.undo.top_undo_id(),
-            app.wb.sheet(0).cell_version().clone()
-        )
-    );
+            app.wb.sheet(0).cell_version().clone(),
+        );
+        // Keep the receiving channel open without racing a worker or a wall-clock delay.
+        let (job, sender) =
+            Job::pending_for_test(SheetEditTarget::current(&app, app.sel), app.flash_stamp());
+        app.editor.flash_job = Some(job);
+        let req = crate::flash_fill::Request::selected(&[(0, 1, 1, 1)], app.sel, 1).unwrap();
+        let plan = req.plan(&app.wb, 0, None).unwrap();
+        // The worker completes on the exact frame when Cancel is pressed.
+        click_when_ready(&mut app, &ctx, "取消", || {
+            if finish_on_press {
+                assert!(sender.send((req, Ok(vec![plan]))).is_ok());
+            }
+        });
+        assert!(app.editor.flash_pending.is_none());
+        assert!(app.editor.flash_job.is_none(), "{}", app.status);
+        assert!(
+            app.status.contains("已取消") && app.status.contains("未写入"),
+            "{}",
+            app.status
+        );
+        assert!(app.editor.last_flash_fill.is_none());
+        assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
+        assert_eq!(
+            before,
+            (
+                app.doc_gen,
+                app.undo.top_undo_id(),
+                app.wb.sheet(0).cell_version().clone()
+            )
+        );
+    }
 }
 
 fn num(n: f64) -> Cell {
@@ -481,4 +496,56 @@ fn m6_flash_cancel_after_validation_before_commit() {
     assert!(app.status.contains("已取消"), "{}", app.status);
     assert_eq!(before, app.undo.top_undo_id());
     assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
+}
+
+#[test]
+fn m6_flash_dense_auto_fill_finishes_without_fixed_wait() {
+    use std::time::{Duration, Instant};
+    let _env = TestEnv::new("flash-dense-frames");
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, &["1元"], "1");
+    let last = crate::flash_fill::ASYNC_ROWS;
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 1, num(1.));
+    for r in 1..=last {
+        sh.set(r, 0, text(&format!("{}元", r + 1)));
+    }
+    let initial = app.undo.depth();
+    let start = Instant::now();
+    app.flash_fill_from_shortcut();
+    assert!(app.editor.flash_job.is_some());
+    while app.editor.flash_job.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15), "{}", app.status);
+        let _ = frame(&mut app, &ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ready = start.elapsed();
+    // Drive the actual deferred validation / submit flow with no wall-clock delay.
+    for _ in 0..4 {
+        if app.editor.flash_pending.is_none() {
+            break;
+        }
+        let _ = frame(&mut app, &ctx, vec![]);
+    }
+    assert!(app.editor.flash_pending.is_none(), "{}", app.status);
+    eprintln!(
+        "Ctrl+E {last} writes, plan {ready:?}, through commit {:?}",
+        start.elapsed()
+    );
+    assert_eq!(app.undo.depth(), (initial.0 + 1, 0), "{}", app.status);
+    assert_eq!(
+        app.wb.sheet(0).value(last, 1),
+        Value::Number((last + 1) as f64)
+    );
+    assert_eq!(
+        app.editor
+            .last_flash_fill
+            .as_ref()
+            .unwrap()
+            .coordinates(true)
+            .len(),
+        last as usize
+    );
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).input_state(last, 1).is_empty());
 }

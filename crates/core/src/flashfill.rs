@@ -172,18 +172,39 @@ impl<'a> DisplayCtx<'a> {
     }
 
     fn text(&self, r: u32, c: u32) -> String {
+        self.source(r, c).0.into_owned()
+    }
+
+    // Keep simple text borrowed across the row checks. Dates, numbers and
+    // custom text sections must follow the workbook's display formatter.
+    fn source(&self, r: u32, c: u32) -> (std::borrow::Cow<'a, str>, Option<&'a str>) {
+        use std::borrow::Cow;
         let Some(view) = self.sheet.get_view(r, c) else {
-            return String::new();
+            return (Cow::Borrowed(""), None);
         };
+        let formula = view.formula();
+        if let Some(raw) = view.as_str() {
+            if self.styles.is_none_or(|styles| {
+                let fmt = &styles.get(self.sheet.style_of(r, c)).format;
+                fmt.is_empty() || fmt == "@" || fmt.eq_ignore_ascii_case("General")
+            }) {
+                return (Cow::Borrowed(raw), formula);
+            }
+        }
         let val = view.value();
-        if matches!(val.as_ref(), Value::Empty) {
-            return String::new();
-        }
-        if let Some(styles) = self.styles {
-            format_cell_value_display(val.as_ref(), self.sheet.style_of(r, c), styles, self.date_system)
+        let text = if matches!(val.as_ref(), Value::Empty) {
+            Cow::Borrowed("")
+        } else if let Some(styles) = self.styles {
+            Cow::Owned(format_cell_value_display(
+                val.as_ref(),
+                self.sheet.style_of(r, c),
+                styles,
+                self.date_system,
+            ))
         } else {
-            val.display()
-        }
+            Cow::Owned(val.display())
+        };
+        (text, formula)
     }
 
     fn is_non_empty(&self, r: u32, c: u32) -> bool {
@@ -316,6 +337,28 @@ fn is_cjk_struct_anchor(ch: char) -> bool {
     )
 }
 
+// Shared by character-indexed programs and byte-indexed number extraction.
+fn formatted_number_end<T: Copy + Into<char>>(input: &[T], mut i: usize) -> usize {
+    let digit = |i: usize| input.get(i).is_some_and(|v| (*v).into().is_ascii_digit());
+    while digit(i) {
+        i += 1;
+    }
+    while i + 3 < input.len()
+        && input[i].into() == ','
+        && digit(i + 1)
+        && digit(i + 2)
+        && digit(i + 3)
+    {
+        i += 4;
+    }
+    if i < input.len() && input[i].into() == '.' && digit(i + 1) {
+        i += 1;
+        while digit(i) {
+            i += 1;
+        }
+    }
+    i
+}
 fn find_token_spans(chars: &[char], cls: TokenClass) -> Vec<(usize, usize)> {
     let n = chars.len();
     let mut out = Vec::new();
@@ -359,23 +402,7 @@ fn find_token_spans(chars: &[char], cls: TokenClass) -> Vec<(usize, usize)> {
             while i < n {
                 if chars[i].is_ascii_digit() {
                     let s = i;
-                    while i < n && chars[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    while i + 3 < n
-                        && chars[i] == ','
-                        && chars[i + 1].is_ascii_digit()
-                        && chars[i + 2].is_ascii_digit()
-                        && chars[i + 3].is_ascii_digit()
-                    {
-                        i += 4;
-                    }
-                    if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
-                        i += 1;
-                        while i < n && chars[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                    }
+                    i = formatted_number_end(chars, i);
                     out.push((s, i));
                 } else {
                     i += 1;
@@ -471,7 +498,7 @@ impl Pos {
         let len = chars.len();
         match self {
             Pos::AbsFromStart(i) => (i <= len).then_some(i),
-            Pos::AbsFromEnd(i) => (i <= len).then_some(len - i),
+            Pos::AbsFromEnd(i) => len.checked_sub(i),
             Pos::TokenStart(cls, k) => {
                 let spans = find_token_spans(chars, cls);
                 pick_signed(&spans, k).map(|(s, _)| s)

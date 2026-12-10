@@ -77,16 +77,18 @@ impl Field {
                 canonical,
                 percent,
             } => {
-                let chars: Vec<_> = src.chars().collect();
-                let spans = find_token_spans(&chars, TokenClass::FormattedNumber);
-                let (start, end) = pick_signed(&spans, index)?;
-                let suffix = chars[end..].iter().find(|c| !c.is_whitespace());
-                if percent && !matches!(suffix, Some('%' | '％')) {
+                let (start, end) = number_span(src, index)?;
+                if percent && !src[end..].trim_start().starts_with(['%', '％']) {
                     return None;
                 }
-                let mut value: String = chars[start..end].iter().filter(|&&c| c != ',').collect();
+                let field = &src[start..end];
+                let mut value = if field.contains(',') {
+                    field.replace(',', "")
+                } else {
+                    field.to_owned()
+                };
                 // 编号 A-123、日期 2025-03 的连字符不是负号。货币符号可位于负号任一侧。
-                let mut before = chars[..start].iter().rev().copied().skip_while(|c| {
+                let mut before = src[..start].chars().rev().skip_while(|c| {
                     c.is_whitespace() || matches!(*c, '¥' | '￥' | '$' | '€' | '£')
                 });
                 if matches!(before.next(), Some('-' | '−' | '－'))
@@ -103,6 +105,25 @@ impl Field {
                 Some(value)
             }
         }
+    }
+}
+
+// FormattedNumber consists solely of ASCII characters. The byte boundaries
+// are always UTF-8 boundaries, even when surrounded by full-width punctuation.
+fn number_span(src: &str, index: isize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut pos = 0;
+    let mut spans = std::iter::from_fn(|| {
+        pos += bytes[pos..].iter().position(u8::is_ascii_digit)?;
+        let start = pos;
+        pos = formatted_number_end(bytes, pos);
+        Some((start, pos))
+    });
+    match index {
+        1.. => spans.nth(index as usize - 1),
+        -1 => spans.last(),
+        0 | isize::MIN => None,
+        _ => pick_signed(&spans.collect::<Vec<_>>(), index),
     }
 }
 

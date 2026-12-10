@@ -256,7 +256,7 @@ pub(super) enum Step {
     Choose(Vec<(usize, usize)>),
     Validate,
     Warning(Notices),
-    Apply(Option<Notices>, std::time::Instant),
+    Apply(Option<Notices>, u8),
 }
 
 pub(crate) struct Pending {
@@ -345,12 +345,15 @@ impl Pending {
             if cancel {
                 return Decision::Cancel;
             }
-            if let Step::Apply(_, ready_at) = &self.step {
-                // Keep the cancel button alive across press and release. Once
-                // the atomic transaction starts it cannot be interrupted.
-                let remaining = ready_at.saturating_duration_since(std::time::Instant::now());
-                if !remaining.is_zero() || ctx.input(|i| i.pointer.primary_down()) {
-                    ctx.request_repaint_after(remaining.max(std::time::Duration::from_millis(16)));
+            if ctx.input(|i| i.pointer.primary_down()) {
+                return Decision::Wait;
+            }
+            if let Step::Apply(_, frames) = &mut self.step {
+                // Leave the sizing and hit-test frames available to Cancel.
+                // Never cross the commit boundary during a pointer press.
+                if *frames > 0 {
+                    *frames = frames.saturating_sub(1);
+                    ctx.request_repaint();
                     return Decision::Wait;
                 }
                 return Decision::Apply;
@@ -450,7 +453,6 @@ impl Pending {
         }
     }
     pub fn apply_later(&mut self, accepted: Option<Notices>) {
-        let ready_at = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        self.step = Step::Apply(accepted, ready_at);
+        self.step = Step::Apply(accepted, 2);
     }
 }

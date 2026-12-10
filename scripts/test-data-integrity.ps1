@@ -39,6 +39,9 @@ try {
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
         "flashfill::planning::tests::flash_fill_source_scope_and_grouped_summaries",
         "flashfill::planning::tests::flash_fill_vertical_totals_and_unrelated_notes",
+        "flashfill::planning::tests::flash_fill_parallel_order_sparse_retry_and_cancellation",
+        "flashfill::planning::tests::flash_fill_display_text_and_unrelated_column_survive_fast_path",
+        "tx::tests::ordered_and_repeated_cell_batches_preserve_first_touch_and_history",
         "flashfill::planning::tests::flash_fill_sparse_remote_sources_exclude_sibling_targets",
         "flashfill::planning::tests::flash_fill_repeated_headers_and_bold_data",
         "flashfill::planning::tests::flash_fill_previews_and_financial_ambiguity",
@@ -289,6 +292,8 @@ try {
         "flash_result_tests::m6_flash_navigate_select_and_retry_only_unmatched",
         "flash_result_tests::m6_flash_split_choice_keeps_siblings_and_selected_sources",
         "flash_result_tests::m6_flash_cancel_after_validation_before_commit",
+        "flash_result_tests::m6_flash_dense_auto_fill_finishes_without_fixed_wait",
+        "tx_exec::tests::m6_flash_indexed_validation_preserves_priority_and_batch_references",
         "edit_contract_tests::m6_flash_multi_target_range_protection_history_and_roundtrip",
         "edit_contract_tests::m6_flash_multi_target_failure_is_atomic_and_tcp_replays_as_one",
         "flash_ghost::tests::m6_flash_ghost_opt_in_enter_undo_and_persist",

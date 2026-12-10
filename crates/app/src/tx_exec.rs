@@ -1355,10 +1355,13 @@ impl SheetApp {
         }
         let wb = preview.as_ref().unwrap_or(&self.wb);
         let mut notices = crate::flash_fill::Notices::default();
-        for (w, _) in targets {
-            if let Err((msg, alert)) = Self::check_dv_for_cell_in(
+        // DvIndex resolves overlapping ranges to the lowest original rule
+        // index, exactly as the single-cell validator's linear lookup does.
+        for (w, dv) in targets {
+            if let Err((msg, alert)) = Self::check_matched_dv_for_cell_in(
                 wb,
                 si,
+                dv,
                 w.row,
                 w.col,
                 &w.text,
@@ -1395,7 +1398,7 @@ impl SheetApp {
         let mut palette = self.wb.styles.clone();
         let mut writes = Vec::with_capacity(plans.iter().map(|p| p.writes.len()).sum());
         for w in plans.iter().flat_map(|p| &p.writes) {
-            if w.text.encode_utf16().count() > 32_767 {
+            if w.text.len() > 32_767 && w.text.encode_utf16().count() > 32_767 {
                 return Err("智能填充结果超过单元格长度限制，未写入数据".into());
             }
             let write = if let Some(fmt) = &w.auto_format {
@@ -2369,6 +2372,84 @@ impl SelectionEditHost for SheetApp {
 #[cfg(test)]
 mod tests {
     use crate::arch_guard_tests;
+
+    #[test]
+    fn m6_flash_indexed_validation_preserves_priority_and_batch_references() {
+        use sheetcore::dv::{DataValidation, DvKind, DvStyle};
+        use sheetcore::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("flash-indexed-validation");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let sh = app.wb.sheet_mut(0);
+        for (r, amount) in ["5元", "20元", "30元", "30元"].iter().enumerate() {
+            sh.set(
+                r as u32,
+                0,
+                Cell {
+                    value: Value::text(*amount),
+                    formula: None,
+                },
+            );
+        }
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(5.),
+                formula: None,
+            },
+        );
+        let bound = DataValidation {
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "10".into(),
+            ..Default::default()
+        };
+        sh.dv = vec![
+            DataValidation {
+                ranges: vec![(1, 1, 1, 1)],
+                kind: DvKind::Custom,
+                f1: "=B2+10=B3".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(2, 1, 2, 1)],
+                kind: DvKind::List,
+                f1: "=$B$4:$B$4".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(3, 1, 3, 1)],
+                error_style: DvStyle::Warning,
+                ..bound.clone()
+            },
+            // Starts earlier than all other ranges but has lower precedence.
+            DataValidation {
+                ranges: vec![(0, 1, 3, 1)],
+                ..bound
+            },
+        ];
+        let plans =
+            [
+                sheetcore::flashfill::plan_flash_fill_in_workbook(&app.wb, 0, 0, 1, 0, 3, None)
+                    .unwrap(),
+            ];
+        assert_eq!(plans[0].writes.len(), 3);
+        let before = (app.doc_gen, app.undo.depth());
+        let notices = app.validate_flash_fill(&plans, false).unwrap();
+        assert_eq!(notices.cells, [(3, 1)]);
+        assert_eq!(notices.warnings, 1);
+
+        app.wb.sheet_mut(0).dv[1].f1 = "=$B$2:$B$2".into();
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B3")));
+        app.wb.sheet_mut(0).dv[0].f1 = "=B2+11=B3".into();
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B2")));
+        app.wb.sheet_mut(0).dv[0].f1 = "=B2+10=B3".into();
+        app.wb.sheet_mut(0).dv.swap(0, 3);
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B2")));
+        assert_eq!(before, (app.doc_gen, app.undo.depth()));
+        assert!((1..=3).all(|r| app.wb.sheet(0).input_state(r, 1).is_empty()));
+    }
 
     #[test]
     fn canvas_drafts_follow_sheet_moves_and_are_discarded_on_last_tab_delete() {

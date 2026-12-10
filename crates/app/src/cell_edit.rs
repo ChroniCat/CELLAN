@@ -296,12 +296,31 @@ impl SheetApp {
         let Some(dv) = sheetcore::dv::find(&sheet.dv, r, c) else {
             return Ok(());
         };
-        let existing_fmt = &wb.styles.get(sheet.style_of(r, c)).format;
+        Self::check_matched_dv_for_cell_in(
+            wb, sheet_idx, dv, r, c, buf, fill_selection, precomputed_probe, status_note,
+        )
+    }
+
+    /// A batch may have already located the first matching rule via DvIndex.
+    /// Keep single-cell and indexed checks on the same validation path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_matched_dv_for_cell_in(
+        wb: &Workbook,
+        sheet_idx: usize,
+        dv: &sheetcore::dv::DataValidation,
+        r: u32,
+        c: u32,
+        buf: &str,
+        fill_selection: bool,
+        precomputed_probe: Option<Value>,
+        status_note: &mut Option<String>,
+    ) -> Result<(), (Option<String>, Option<DvAlert>)> {
+        let existing_fmt = || &wb.styles.get(wb.sheet(sheet_idx).style_of(r, c)).format;
         let has_precomputed_probe = precomputed_probe.is_some();
         let mut candidate_formula: Option<&str> = None;
         let probe = if let Some(val) = precomputed_probe {
             val
-        } else if buf.starts_with('=') && existing_fmt.trim() != "@" {
+        } else if buf.starts_with('=') && existing_fmt().trim() != "@" {
             let expr = buf.trim_start_matches('=');
             match sheetcore::formula::parse(expr) {
                 Ok(node) => {
@@ -328,7 +347,7 @@ impl SheetApp {
                 Err(_) => Value::Text(buf.into()),
             }
         } else {
-            sheetcore::input_parse::parse_cell_input(buf, existing_fmt, wb.date_system).value
+            sheetcore::input_parse::parse_cell_input(buf, existing_fmt(), wb.date_system).value
         };
         let mut config_err: Option<String> = None;
         let ok = if dv.kind == sheetcore::dv::DvKind::List {
@@ -344,22 +363,25 @@ impl SheetApp {
                 && !matches!(probe, Value::Empty)
                 && dv.needs_formula_eval(wb.date_system)
             {
+                use sheetcore::tx::{CellWrite, TxIntent, WorkbookTx};
                 let mut cloned = wb.clone();
-                cloned.sheet_mut(sheet_idx).set(
-                    r,
-                    c,
-                    Cell {
-                        value: probe.clone(),
-                        formula: candidate_formula.map(Into::into),
-                    },
-                );
+                let cell = Cell {
+                    value: probe.clone(),
+                    formula: candidate_formula.map(Into::into),
+                };
+                let intent = TxIntent::from_cell_batch(sheet_idx, vec![CellWrite::cell(r, c, cell)]);
+                WorkbookTx::execute(&mut cloned, intent, (sheet_idx, r, c))
+                    .map_err(|e| (Some(e.message().to_owned()), None))?;
                 Some(cloned)
             } else {
                 None
             };
             let eval_wb = preview_wb.as_ref().unwrap_or(wb);
-            let mut calc = sheetcore::formula::Calc::new(eval_wb);
+            // Most validation rules have constant bounds and never call the
+            // evaluator. For formula bounds, share one evaluator per candidate.
+            let mut calc = None;
             let valid = sheetcore::dv::validate_wb(eval_wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
+                let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(eval_wb));
                 let (ar, ac) = sheetcore::dv::range_anchor(dv, rr, cc);
                 let shifted = sheetcore::cf::shift_formula(
                     f.trim_start_matches('='),

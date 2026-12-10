@@ -10677,7 +10677,7 @@ impl SheetApp {
             previous.push(old);
         }
         let mut sessions = Vec::with_capacity(plans.len());
-        for (i, plan) in plans.iter().enumerate() {
+        for (i, plan) in pending.plans.into_iter().enumerate() {
             let part = req.part(i);
             let target =
                 sheet_edit_target::SheetEditTarget::current(self, (part.anchor.0, plan.dst_col));

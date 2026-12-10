@@ -1,5 +1,5 @@
 //! 共用的只读规划。自动、手选源列与拖拽提供相同的目标保护和逐行反馈。
-use super::evidence::{DiverseRows, candidate_previews, rule_sources};
+use super::evidence::{DiverseRows, SampleBlock, candidate_previews, rule_sources};
 use super::*;
 use crate::{
     layout::HiddenIndices,
@@ -23,10 +23,6 @@ impl FlashFillOptions<'_> {
             return Err("已取消智能填充".into());
         }
         Ok(())
-    }
-
-    fn includes(&self, row: u32) -> bool {
-        self.allowed_rows.is_none_or(|rows| rows.contains(&row))
     }
 }
 
@@ -418,6 +414,15 @@ pub(super) fn plan_auto_flash_fill_ctx(
 }
 
 fn is_summary_label(text: &str) -> bool {
+    // Most business rows contain none of the summary markers. Avoid five
+    // reverse substring searches and an ASCII lowercase allocation on each.
+    if !text.contains('计')
+        && !text.contains('总')
+        && !text.contains('页')
+        && !text.contains(['t', 'T'])
+    {
+        return false;
+    }
     let label = text.trim().trim_end_matches(['：', ':']).trim();
     if matches!(
         label,
@@ -502,10 +507,13 @@ fn is_summary_label(text: &str) -> bool {
 }
 
 fn vertical_summary(sheet: &Sheet, r: u32, c: u32) -> bool {
+    sheet
+        .formula_of(r, c)
+        .is_some_and(|raw| vertical_summary_formula(sheet, r, raw))
+}
+
+fn vertical_summary_formula(sheet: &Sheet, r: u32, raw: &str) -> bool {
     use crate::formula::{self, Node, RefExpr};
-    let Some(raw) = sheet.formula_of(r, c) else {
-        return false;
-    };
     let expr = raw.trim().trim_start_matches('=').trim();
     let Some((name, _)) = expr.split_once('(') else {
         return false;
@@ -646,23 +654,21 @@ impl<'a> TargetGuard<'a> {
         }
     }
 
-    fn protected(&self, r: u32) -> bool {
-        let input = self.sheet.input_state(r, self.dst);
-        input.is_formula()
-            || input.is_spill_tail()
-            || self.arrays.contains(&r)
-            || self.sheet.merge_at(r, self.dst).is_some()
-    }
-
-    fn empty(&self, ctx: &DisplayCtx<'_>, row: u32) -> bool {
+    // A row can be both empty and protected (merged or array cell).
+    fn state(&self, ctx: &DisplayCtx<'_>, row: u32) -> (bool, bool) {
         let input = self.sheet.input_state(row, self.dst);
+        let protected = input.is_formula()
+            || input.is_spill_tail()
+            || self.arrays.contains(&row)
+            || self.sheet.merge_at(row, self.dst).is_some();
         // 无工作簿的旧 API 以空文本作为空位。真实工作簿中保留所有已有输入。
-        input.is_empty()
+        let empty = input.is_empty()
             || (ctx.styles.is_none()
                 && input.is_literal()
                 && input
                     .input
-                    .is_some_and(|cell| matches!(&cell.value, Value::Text(t) if t.is_empty())))
+                    .is_some_and(|cell| matches!(&cell.value, Value::Text(t) if t.is_empty())));
+        (empty, protected)
     }
 
     fn example(
@@ -675,7 +681,7 @@ impl<'a> TargetGuard<'a> {
         if r >= MAX_ROWS
             || hidden(self.sheet, r)
             || self.table_boundaries.contains(&r)
-            || self.protected(r)
+            || self.state(ctx, r).1
             || !self.sheet.input_state(r, self.dst).is_literal()
         {
             return None;
@@ -692,6 +698,109 @@ impl<'a> TargetGuard<'a> {
         }
         Some((r, ctx.text(r, primary), dst))
     }
+}
+
+const PARALLEL_ROWS: usize = 32_768;
+
+#[derive(Default)]
+struct Generated {
+    writes: Vec<FlashFillWrite>,
+    unmatched_rows: Vec<u32>,
+    skipped_hidden: usize,
+    skipped_protected: usize,
+    skipped_summary: usize,
+}
+
+// Workers only read the snapshot. Progress is delivered on the caller's
+// thread and blocks are joined in worksheet order before the one transaction.
+fn map_blocks<T: Send>(
+    first: u32,
+    last: u32,
+    work: usize,
+    base: u32,
+    count: u32,
+    options: &FlashFillOptions<'_>,
+    generate: impl Fn(u32, u32, &dyn Fn(u32) -> Result<(), String>) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let workers = if work < PARALLEL_ROWS {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(6)
+            .min(work.div_ceil(PARALLEL_ROWS / 2))
+    };
+    if workers < 2 {
+        return Ok(vec![generate(first, last, &|offset| {
+            if options
+                .progress
+                .is_some_and(|p| !p(base + offset, 2 * count))
+            {
+                return Err("已取消智能填充".into());
+            }
+            Ok(())
+        })?]);
+    }
+    if let Some(callback) = options.progress
+        && !callback(base, 2 * count)
+    {
+        return Err("已取消智能填充".into());
+    }
+    let stride = (last - first + 1).div_ceil(workers as u32);
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel();
+    let report = options.progress.is_some();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for lo in (first..=last).step_by(stride as usize) {
+            let hi = last.min(lo + stride - 1);
+            let tx = tx.clone();
+            let cancelled = &cancelled;
+            let generate = &generate;
+            let handle = std::thread::Builder::new()
+                .name("flash-fill-rows".into())
+                .spawn_scoped(scope, move || {
+                    generate(lo, hi, &|offset| {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err("已取消智能填充".into());
+                        }
+                        if report && offset != 0 {
+                            let _ = tx.send(());
+                        }
+                        Ok(())
+                    })
+                })
+                .map_err(|e| format!("无法启动填充任务，未写入数据。{e}"))?;
+            handles.push(handle);
+        }
+        drop(tx);
+        let mut aborted = false;
+        if let Some(callback) = options.progress {
+            let mut done = base;
+            for () in rx {
+                done += 256;
+                if !callback(done, 2 * count) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        // Join every worker even on cancellation or an error. Scope's
+        // implicit join would propagate a second worker panic to the UI.
+        let parts: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        if aborted {
+            return Err("已取消智能填充".into());
+        }
+        parts
+            .into_iter()
+            .map(|part| part.map_err(|_| "智能填充未完成，未写入数据".to_owned())?)
+            .collect()
+    })
 }
 
 fn plan_rows(
@@ -714,8 +823,31 @@ fn plan_rows(
     let mut first_src = None;
     let has_src = |r| cols.iter().any(|&c| ctx.is_non_empty(r, c));
     let can_overwrite = |r| overwrite.is_some_and(|rows| rows.contains(&r));
-    // 此时还不知道实际源列，不能因旁边某个备注恰好为“合计”排除业务行。
-    let summary_sample = |r| cols.len() == 1 && is_summary_label(&ctx.text(r, primary));
+    // A sparse retry or disjoint selection need not rescan every intervening
+    // row. Keep the order deterministic for sampling, progress and writes.
+    let sparse = options
+        .allowed_rows
+        .filter(|set| set.len() < count as usize / 4)
+        .map(|set| {
+            let mut selected: Vec<_> = set
+                .iter()
+                .copied()
+                .filter(|r| (r1..=r2).contains(r))
+                .collect();
+            selected.sort_unstable();
+            selected
+        });
+    let rows = |lo, hi| {
+        let selected = sparse.as_deref().unwrap_or_default();
+        let dense = if sparse.is_some() { 0..0 } else { lo..hi + 1 };
+        dense.chain(
+            selected
+                .iter()
+                .copied()
+                .filter(move |r| (lo..=hi).contains(r)),
+        )
+    };
+    let mut eligible_count = 0usize;
     if let Some(rows) = refined {
         for (i, &r) in rows.iter().enumerate() {
             if i % 256 == 0 {
@@ -726,26 +858,45 @@ fn plan_rows(
             }
         }
     }
-    for r in r1..=r2 {
-        options.poll(r - r1, 2 * count)?;
-        if !options.includes(r) || hidden(ctx.sheet, r) || guard.table_boundaries.contains(&r) {
-            continue;
-        }
-        if first_src.is_none() && has_src(r) {
-            first_src = Some(r);
-        }
-        let empty = guard.empty(ctx, r);
-        if refined.is_none() && !empty && !can_overwrite(r) {
-            if let Some(example) = guard.example(ctx, r, primary, cols) {
-                examples.push(example);
+    let allowed = options.allowed_rows;
+    let scan = |lo, hi, progress: &dyn Fn(u32) -> Result<(), String>| {
+        let mut samples = SampleBlock::default();
+        let mut local_examples = Vec::new();
+        let mut first = None;
+        for (i, r) in rows(lo, hi).enumerate() {
+            if i % 256 == 0 {
+                progress(i as u32)?;
             }
-        } else if (empty || can_overwrite(r))
-            && !guard.protected(r)
-            && has_src(r)
-            && !summary_sample(r)
-        {
-            sampling.observe(ctx, r, ordered, r1 + (r2 - r1) / 2);
+            if (sparse.is_none() && allowed.is_some_and(|a| !a.contains(&r)))
+                || hidden(ctx.sheet, r)
+                || guard.table_boundaries.contains(&r)
+            {
+                continue;
+            }
+            if first.is_none() && has_src(r) {
+                first = Some(r);
+            }
+            let (empty, protected) = guard.state(ctx, r);
+            if refined.is_none() && !empty && !can_overwrite(r) {
+                if let Some(example) = guard.example(ctx, r, primary, cols) {
+                    local_examples.push(example);
+                }
+            } else if (empty || can_overwrite(r)) && !protected && has_src(r) {
+                let text = ctx.source(r, primary).0;
+                // A note in a different column must not exclude a business row.
+                if cols.len() != 1 || !is_summary_label(&text) {
+                    samples.observe(ctx, r, ordered, &text);
+                }
+            }
         }
+        Ok((first, local_examples, samples))
+    };
+    let work = if sparse.is_none() { count as usize } else { 0 };
+    for (first, local_examples, block) in map_blocks(r1, r2, work, 0, count, &options, scan)? {
+        first_src = first_src.or(first);
+        examples.extend(local_examples);
+        eligible_count += block.rows.len();
+        sampling.append(block, r1 + (r2 - r1) / 2);
     }
     let mut sample_rows = sampling.rows();
     if refined.is_none() && examples.is_empty() && r1 > 0 {
@@ -775,7 +926,7 @@ fn plan_rows(
         let data = examples.iter().find(|e| e.0 > top);
         if let Some((row, _, _)) = data {
             if (refined.is_none() || !examples.iter().any(|e| e.0 == top))
-                && (looks_like_heading(ctx, top, *row, primary, guard.empty(ctx, top))
+                && (looks_like_heading(ctx, top, *row, primary, guard.state(ctx, top).0)
                     || (examples.first().is_some_and(|e| e.0 == top)
                         && looks_like_heading(ctx, top, *row, dst_col, false)))
             {
@@ -856,7 +1007,7 @@ fn plan_rows(
         return Err("所选规则已失效，请重新执行智能填充".into());
     };
     let source_cols = rule_sources(source, &rule);
-    let source = if matches!(rule, Rule::Program(_)) {
+    let source = if matches!(rule, Rule::Program(_)) || !source_cols.contains(&source) {
         source_cols[0]
     } else {
         source
@@ -869,7 +1020,11 @@ fn plan_rows(
             .iter()
             .min_by_key(|e| e.0.abs_diff(anchor))
             .ok_or("当前数据段内没有可用示例")?;
-        let (lo, hi) = bounds(anchor, nearest.0, &source_cols)?;
+        let (lo, hi) = if source_cols == cols && has_actual_source(anchor) {
+            (r1, r2)
+        } else {
+            bounds(anchor, nearest.0, &source_cols)?
+        };
         examples.retain(|e| (lo..=hi).contains(&e.0));
         if examples.is_empty() {
             return Err("当前数据段内没有可用示例，请在空行之后再输入一个示例".into());
@@ -879,131 +1034,185 @@ fn plan_rows(
         (r1, r2)
     };
     let guard = TargetGuard::new(ctx.sheet, dst_col, &source_cols);
-    let summary = |r| {
-        source_cols
-            .iter()
-            .any(|&c| is_summary_label(&ctx.text(r, c)) || vertical_summary(ctx.sheet, r, c))
-    };
     let first_data = examples.iter().map(|e| e.0).min().unwrap_or(r1);
-    let mut title_values = HashSet::new();
+    let mut title_values: HashMap<u32, HashSet<String>> = HashMap::new();
     for r in (r1..first_data).take(16).chain(headers.iter().copied()) {
         for &c in &source_cols {
             let text = ctx.text(r, c);
             if heading_text(&text) {
-                title_values.insert((c, text));
+                title_values.entry(c).or_default().insert(text);
             }
         }
     }
-    let heading = |r| {
+    let heading = |r, empty: bool, src: &str| {
         headers.contains(&r)
             || source_cols.iter().any(|&c| {
-                (r < first_data && looks_like_heading(ctx, r, first_data, c, guard.empty(ctx, r)))
-                    || (guard.empty(ctx, r) && {
-                        let text = ctx.text(r, c);
-                        (text.chars().any(is_punct_delim) && heading_text(&text))
-                            || title_values.contains(&(c, text))
-                    })
+                if r < first_data && looks_like_heading(ctx, r, first_data, c, empty) {
+                    return true;
+                }
+                if !empty {
+                    return false;
+                }
+                let other;
+                let text = if c == source {
+                    src
+                } else {
+                    other = ctx.source(r, c).0;
+                    &other
+                };
+                // Every recognised heading consists entirely of named fields
+                // and separators. A digit rules it out without Unicode tokenisation.
+                !text.as_bytes().iter().any(u8::is_ascii_digit)
+                    && ((text.chars().any(is_punct_delim) && heading_text(text))
+                        || title_values.get(&c).is_some_and(|set| set.contains(text)))
+            })
+    };
+    let summary = |r, src: &str, formula: Option<&str>| {
+        is_summary_label(src)
+            || formula.is_some_and(|raw| vertical_summary_formula(ctx.sheet, r, raw))
+            || source_cols.iter().any(|&c| {
+                if c == source {
+                    return false;
+                }
+                let (other, raw) = ctx.source(r, c);
+                is_summary_label(&other)
+                    || raw.is_some_and(|raw| vertical_summary_formula(ctx.sheet, r, raw))
             })
     };
     sample_rows.retain(|&r| {
-        (r1..=r2).contains(&r) && !heading(r) && !summary(r) && !guard.table_boundaries.contains(&r)
+        if !(r1..=r2).contains(&r) || guard.table_boundaries.contains(&r) {
+            return false;
+        }
+        let (src, formula) = ctx.source(r, source);
+        !heading(r, guard.state(ctx, r).0, &src) && !summary(r, &src, formula)
     });
     let (previews, needs_confirmation) = candidate_previews(ctx, &ranked, &sample_rows);
     let mut example_rows: Vec<_> = examples.iter().map(|e| e.0).collect();
     example_rows.sort_unstable();
     example_rows.dedup();
     let (numeric, date_fmt) = inspect_example_typing(ctx, dst_col, &example_rows);
-    let mut plan = FlashFillPlan {
+    let multi = rule.uses_multiple_cols();
+    let generate = |lo: u32, hi: u32, progress: &dyn Fn(u32) -> Result<(), String>| {
+        let mut part = Generated::default();
+        part.writes
+            .reserve(eligible_count.min((hi - lo + 1) as usize));
+        for (i, r) in rows(lo, hi).enumerate() {
+            if i % 256 == 0 {
+                progress(i as u32)?;
+            }
+            if sparse.is_none() && allowed.is_some_and(|set| !set.contains(&r)) {
+                continue;
+            }
+            if hidden(ctx.sheet, r) {
+                part.skipped_hidden += 1;
+                continue;
+            }
+            let (empty, protected) = guard.state(ctx, r);
+            let (src, formula) = ctx.source(r, source);
+            if heading(r, empty, &src) || guard.table_boundaries.contains(&r) {
+                part.skipped_summary += 1;
+                continue;
+            }
+            if protected {
+                part.skipped_protected += 1;
+                continue;
+            }
+            let replace = can_overwrite(r);
+            if !replace && !empty {
+                if !ctx.is_non_empty(r, dst_col) {
+                    part.skipped_protected += 1;
+                }
+                continue;
+            }
+            if replace && example_rows.binary_search(&r).is_ok() {
+                continue;
+            }
+            if src.trim().is_empty() && !has_actual_source(r) {
+                continue;
+            }
+            if summary(r, &src, formula) {
+                part.skipped_summary += 1;
+                continue;
+            }
+            let out = if !multi && src.trim().is_empty() {
+                String::new()
+            } else {
+                rule.apply_ctx(&src, ctx, r)
+            };
+            if out.trim().is_empty() {
+                part.unmatched_rows.push(r);
+                continue;
+            }
+            if out.len() > 32_767 && out.encode_utf16().count() > 32_767 {
+                return Err(format!(
+                    "第 {} 行的智能填充结果超过单元格长度限制，未写入任何内容",
+                    r + 1
+                ));
+            }
+            let (cell, auto_format) =
+                build_typed_cell(&out, ctx, dst_col, r, numeric, date_fmt.as_deref());
+            if replace
+                && ctx.sheet.authored_input(r, dst_col).as_deref() == Some(&cell)
+                && auto_format.as_ref().is_none_or(|fmt| {
+                    ctx.styles.is_some_and(|styles| {
+                        styles.get(ctx.sheet.style_of(r, dst_col)).format == *fmt
+                    })
+                })
+            {
+                continue;
+            }
+            part.writes.push(FlashFillWrite {
+                row: r,
+                col: dst_col,
+                text: out,
+                cell,
+                auto_format,
+            });
+        }
+
+        Ok(part)
+    };
+    let mut parts = map_blocks(
+        r1,
+        r2,
+        work.min(eligible_count),
+        count,
+        count,
+        &options,
+        generate,
+    )?
+    .into_iter();
+    let mut generated = parts.next().expect("each range has at least one block");
+    if !parts.as_slice().is_empty() {
+        let remaining = parts.as_slice().iter().map(|p| p.writes.len()).sum();
+        generated.writes.reserve_exact(remaining);
+        for part in parts {
+            generated.writes.extend(part.writes);
+            generated.unmatched_rows.extend(part.unmatched_rows);
+            generated.skipped_hidden += part.skipped_hidden;
+            generated.skipped_protected += part.skipped_protected;
+            generated.skipped_summary += part.skipped_summary;
+        }
+    }
+    let plan = FlashFillPlan {
         rule,
         dst_col,
         r1,
         r2,
         example_rows,
-        writes: Vec::new(),
+        writes: generated.writes,
         candidates,
         candidate_index: options.candidate_index,
         previews,
         needs_confirmation,
-        source_cols: source_cols.clone(),
-        skipped_hidden: 0,
-        skipped_protected: 0,
-        skipped_summary: 0,
-        unmatched: 0,
-        first_unmatched: None,
-        unmatched_rows: Vec::new(),
+        source_cols,
+        skipped_hidden: generated.skipped_hidden,
+        skipped_protected: generated.skipped_protected,
+        skipped_summary: generated.skipped_summary,
+        unmatched: generated.unmatched_rows.len(),
+        first_unmatched: generated.unmatched_rows.first().copied(),
+        unmatched_rows: generated.unmatched_rows,
     };
-    let multi = plan.rule.uses_multiple_cols();
-    for r in r1..=r2 {
-        options.poll(count + (r - r1), 2 * count)?;
-        if !options.includes(r) {
-            continue;
-        }
-        if hidden(ctx.sheet, r) {
-            plan.skipped_hidden += 1;
-            continue;
-        }
-        if heading(r) || guard.table_boundaries.contains(&r) {
-            plan.skipped_summary += 1;
-            continue;
-        }
-        if guard.protected(r) {
-            plan.skipped_protected += 1;
-            continue;
-        }
-        let replace = can_overwrite(r);
-        if !replace && !guard.empty(ctx, r) {
-            if !ctx.is_non_empty(r, dst_col) {
-                plan.skipped_protected += 1;
-            }
-            continue;
-        }
-        if replace && plan.example_rows.binary_search(&r).is_ok() {
-            continue;
-        }
-        let src = ctx.text(r, source);
-        if src.trim().is_empty() && !has_actual_source(r) {
-            continue;
-        }
-        if summary(r) {
-            plan.skipped_summary += 1;
-            continue;
-        }
-        let out = if !multi && src.trim().is_empty() {
-            String::new()
-        } else {
-            plan.rule.apply_ctx(&src, ctx, r)
-        };
-        if out.trim().is_empty() {
-            plan.unmatched += 1;
-            plan.unmatched_rows.push(r);
-            plan.first_unmatched.get_or_insert(r);
-            continue;
-        }
-        if out.encode_utf16().count() > 32_767 {
-            return Err(format!(
-                "第 {} 行的智能填充结果超过单元格长度限制，未写入任何内容",
-                r + 1
-            ));
-        }
-        let (cell, auto_format) =
-            build_typed_cell(&out, ctx, dst_col, r, numeric, date_fmt.as_deref());
-        if replace
-            && ctx.sheet.authored_input(r, dst_col).as_deref() == Some(&cell)
-            && auto_format.as_ref().is_none_or(|fmt| {
-                ctx.styles
-                    .is_some_and(|styles| styles.get(ctx.sheet.style_of(r, dst_col)).format == *fmt)
-            })
-        {
-            continue;
-        }
-        plan.writes.push(FlashFillWrite {
-            row: r,
-            col: dst_col,
-            text: out,
-            cell,
-            auto_format,
-        });
-    }
     options.poll(2 * count, 2 * count)?;
     Ok(plan)
 }
@@ -1577,11 +1786,19 @@ mod tests {
                     .set(r, 0, literal(&"甲".repeat((r % variants + 1) as usize)));
             }
             let ctx = DisplayCtx::from_workbook(&wb, 0);
-            let mut sample = DiverseRows::default();
-            for r in 0..120 {
-                sample.observe(&ctx, r, &[0], 60);
-            }
-            let rows = sample.rows();
+            let sampled = |size: u32| {
+                let mut sample = DiverseRows::default();
+                for start in (0..120).step_by(size as usize) {
+                    let mut block = SampleBlock::default();
+                    for r in start..(start + size).min(120) {
+                        block.observe(&ctx, r, &[0], &ctx.source(r, 0).0);
+                    }
+                    sample.append(block, 60);
+                }
+                sample.rows()
+            };
+            let rows = sampled(120);
+            assert_eq!(rows, sampled(17));
             assert_eq!(rows.len(), limit);
             assert!([0, 60, 119].iter().all(|r| rows.contains(r)));
         }
@@ -1615,9 +1832,138 @@ mod tests {
     }
 
     #[test]
+    fn flash_fill_parallel_order_sparse_retry_and_cancellation() {
+        let mut wb = Workbook::new_blank();
+        let n = PARALLEL_ROWS as u32 + 259;
+        let sh = wb.sheet_mut(0);
+        for r in 0..n {
+            sh.set(r, 0, literal("13812345678"));
+        }
+        sh.set(0, 1, literal("138****5678"));
+        let missed = [1, n / 2, n - 2];
+        for r in missed {
+            sh.set(r, 0, literal("123"));
+        }
+        sh.set(2, 0, literal("合计"));
+        sh.hidden_rows_user.insert(n - 3);
+        sh.set(
+            3,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=1".into()),
+            },
+        );
+        let rect = (0, 1, n - 1, 1);
+        let p = plan_auto_flash_fill_in_workbook(&wb, 0, rect, (0, 1), None, None).unwrap();
+        assert_eq!(p.unmatched_rows, missed);
+        assert_eq!(p.first_unmatched, Some(1));
+        assert_eq!(
+            (p.skipped_summary, p.skipped_hidden, p.skipped_protected),
+            (1, 1, 1)
+        );
+        assert_eq!(p.writes.len(), n as usize - 7);
+        assert!(p.writes.windows(2).all(|w| w[0].row < w[1].row));
+        assert!(p.writes.iter().all(|w| w.text == "138****5678"));
+        let allowed = HashSet::from([n - 1, 10, 11, 1, 2, 3, n - 3]);
+        let retry = plan_auto_flash_fill_with_options(
+            &wb,
+            0,
+            rect,
+            (0, 1),
+            Some(&[0]),
+            None,
+            FlashFillOptions {
+                allowed_rows: Some(&allowed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            retry.writes.iter().map(|w| w.row).collect::<Vec<_>>(),
+            [10, 11, n - 1]
+        );
+        assert_eq!(retry.unmatched_rows, [1]);
+        assert_eq!(
+            (
+                retry.skipped_summary,
+                retry.skipped_hidden,
+                retry.skipped_protected
+            ),
+            (1, 1, 1)
+        );
+        // Serial generation also reports progress for lengths not divisible by 256.
+        let serial = plan_auto_flash_fill_with_options(
+            &wb,
+            0,
+            (0, 1, 10_000, 1),
+            (0, 1),
+            None,
+            None,
+            FlashFillOptions {
+                progress: Some(&|done, total| !(done > total / 2 && done < total)),
+                ..Default::default()
+            },
+        );
+        assert!(serial.unwrap_err().contains("取消"));
+        for limit in [256, n + 256] {
+            let caller = std::thread::current().id();
+            let progress = |done, total| {
+                assert_eq!(caller, std::thread::current().id());
+                total != 2 * n || done < limit
+            };
+            let err = plan_auto_flash_fill_with_options(
+                &wb,
+                0,
+                rect,
+                (0, 1),
+                None,
+                None,
+                FlashFillOptions {
+                    progress: Some(&progress),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("取消"));
+            assert!(wb.sheet(0).input_state(n - 1, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn flash_fill_display_text_and_unrelated_column_survive_fast_path() {
+        assert_eq!(Pos::AbsFromEnd(3).resolve(&['甲']), None);
+        assert_eq!(Pos::AbsFromEnd(1).resolve(&['甲']), Some(0));
+        let mut wb = Workbook::new_blank();
+        let mut style = wb.styles.get(0).clone();
+        style.format = r#"0;0;0;"部门："@"#.into();
+        let sid = wb.styles.intern(style);
+        let sh = wb.sheet_mut(0);
+        for (r, values) in [["张", "三", "备注"], ["李", "四", "合计"]]
+            .into_iter()
+            .enumerate()
+        {
+            for (c, v) in values.into_iter().enumerate() {
+                sh.set(r as u32, c as u32, literal(v));
+            }
+        }
+        sh.set(0, 3, literal("张·三"));
+        sh.set(0, 4, literal("研发"));
+        sh.set_style(0, 4, sid);
+        let ctx = DisplayCtx::from_workbook(&wb, 0);
+        assert_eq!(ctx.text(0, 4), wb.display_cell(0, 0, 4));
+        assert_eq!(ctx.text(0, 4), "部门：研发");
+        let p = plan_auto_flash_fill_in_workbook(&wb, 0, (0, 0, 1, 3), (0, 3), None, None).unwrap();
+        assert_eq!(p.source_cols, [0, 1]);
+        assert_eq!(p.writes[0].text, "李·四");
+    }
+
+    #[test]
     fn flash_fill_vertical_totals_and_unrelated_notes() {
         for s in [
             "合计（人民币）",
+            "　Total　",
+            "TOTAL：",
             "合计（含税）：150元",
             "累计发生额",
             "承前页",
