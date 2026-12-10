@@ -3140,11 +3140,11 @@ mod perf_budget_tests {
             )),
             ..Default::default()
         };
-        let mut out = ctx.run(input.clone(), |ctx| {
+        let _ = ctx.run(input.clone(), |ctx| {
             app.draw_pivot_more_sort_dialog(ctx);
         });
         // Second settled frame so ScrollArea viewport height is finalized
-        out = ctx.run(input, |ctx| {
+        let out = ctx.run(input, |ctx| {
             app.draw_pivot_more_sort_dialog(ctx);
         });
         assert!(app.pivot_ui.more_sort.is_some());

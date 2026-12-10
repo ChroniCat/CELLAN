@@ -682,6 +682,7 @@ impl GridFilterField {
                     .map(|it| item_date_ymd(it, date_system))
                     .collect();
                 self.has_date_items = self.item_dates.iter().any(Option::is_some);
+                self.date_system = Some(date_system);
             }
             let mut tree: std::collections::BTreeMap<
                 i32,
@@ -1031,6 +1032,7 @@ impl GridFilterField {
                     .map(|it| item_date_ymd(it, date_system))
                     .collect();
                 self.has_date_items = self.item_dates.iter().any(Option::is_some);
+                self.date_system = Some(date_system);
             }
             if !self.has_date_items {
                 return (false, false);

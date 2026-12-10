@@ -1999,3 +1999,110 @@ fn pivot_chart_excludes_subtotal_and_group_header_rows() {
     );
     assert_eq!(ch.series[0].vals, vec![100.0, 50.0, 80.0]);
 }
+
+#[test]
+fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions() {
+    let _env = TestEnv::new("pivot-coalesced-bg-undo");
+    for add_third_pivot in [false, true] {
+        let mut app = report_app(false);
+        let ctx = egui::Context::default();
+        // Add a second pivot P2 on the same target sheet
+        let mut p2 = app.wb.pivots[0].clone();
+        p2.id = next_pivot_id();
+        p2.name = "P2_v0".into();
+        p2.anchor = (0, 3);
+        p2.rect = (0, 3, 0, 3);
+        let p1_id = app.wb.pivots[0].id;
+        let p2_id = p2.id;
+        app.wb.pivots.push(p2);
+        app.recompute_pivot_by_id(p2_id, "init p2", false);
+
+        // Snapshot P1_v0 and [P1_v0, P2_v0] before in-flight bg edit #1 on P1
+        app.wb.pivots[0].options.grand_total_caption = Some("GT_v0".into());
+        let p1_v0 = app.wb.pivots[0].clone();
+        let pivots_before_v0 = app.wb.pivots.clone();
+
+        // Edit #1 on P1 starts bg job #1 (simulated via bg_rx)
+        app.wb.pivots[0].options.grand_total_caption = Some("GT_v1".into());
+        let p1_v1 = app.wb.pivots[0].clone();
+        let bg_done = BgModelPivotDone {
+            doc_uid: app.doc_uid,
+            coord_epoch: app.wb.coord_epoch(),
+            source_id: app.wb.sheets[0].identity,
+            target_id: app.wb.sheets[1].identity,
+            pivot_id: p1_id,
+            source_rev: app.wb.sheet(0).cell_revision(),
+            source_rect: p1_v1.spec.source,
+            computed: compute_table(app.wb.sheet(0), &p1_v1),
+            label: "edit p1 v1".into(),
+            record_undo: true,
+            pivots_before: pivots_before_v0,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pivot_ui.bg_rx = Some(rx);
+
+        // Concurrent modification to P2 while P1's bg job #1 is still in flight
+        let p2_mut = app.wb.pivots.iter_mut().find(|p| p.id == p2_id).unwrap();
+        p2_mut.name = "P2_v1".into();
+        p2_mut.options.grand_total_caption = Some("P2_GT_v1".into());
+
+        // Optionally add P3 while P1's bg job #1 is in flight (changes wb.pivots.len())
+        let mut p3_id = None;
+        if add_third_pivot {
+            let mut p3 = app.wb.pivots[0].clone();
+            p3.id = next_pivot_id();
+            p3.name = "P3_new".into();
+            p3.anchor = (0, 6);
+            p3.rect = (0, 6, 0, 6);
+            p3_id = Some(p3.id);
+            app.wb.pivots.push(p3);
+        }
+
+        // Edit #2 on P1 queues while bg_rx is active (captures P1_v1 as its before snapshot)
+        app.pivot_ui.pending_undo_pivots_before = Some(app.wb.pivots.clone());
+        app.wb.pivots[0].options.grand_total_caption = Some("GT_v2".into());
+        assert!(app.recompute_pivot_by_id_checked(p1_id, "edit p1 v2", true));
+        assert_eq!(app.pivot_ui.queued_refreshes.len(), 1);
+
+        // Deliver bg job #1 -> poll_running_pivot coalesces with queued edit #2 and recomputes P1_v2
+        let depth_before = app.undo.depth();
+        tx.send(bg_done).unwrap();
+        app.poll_pivot_model_bg();
+
+        assert!(app.pivot_ui.bg_rx.is_none());
+        assert!(app.pivot_ui.queued_refreshes.is_empty());
+        assert_eq!(app.undo.depth().0, depth_before.0 + 1);
+        assert_eq!(
+            app.wb.pivots.iter().find(|p| p.id == p1_id).unwrap().options.grand_total_caption.as_deref(),
+            Some("GT_v2")
+        );
+        assert_eq!(
+            app.wb.pivots.iter().find(|p| p.id == p2_id).unwrap().name,
+            "P2_v1"
+        );
+
+        // Undo the coalesced P1 edit: must restore earliest P1_v0 (NOT P1_v1) AND must NOT clobber P2_v1 or P3!
+        app.ribbon_action("Undo", &ctx);
+        let p1_after_undo = app.wb.pivots.iter().find(|p| p.id == p1_id).unwrap();
+        assert_eq!(
+            p1_after_undo.options.grand_total_caption,
+            p1_v0.options.grand_total_caption,
+            "undo must restore earliest pre-edit P1_v0 (add_third_pivot={add_third_pivot})"
+        );
+        let p2_after_undo = app.wb.pivots.iter().find(|p| p.id == p2_id).unwrap();
+        assert_eq!(
+            p2_after_undo.name, "P2_v1",
+            "undoing coalesced P1 must not clobber concurrent P2_v1 edit (add_third_pivot={add_third_pivot})"
+        );
+        assert_eq!(
+            p2_after_undo.options.grand_total_caption.as_deref(),
+            Some("P2_GT_v1")
+        );
+        if let Some(id3) = p3_id {
+            assert!(
+                app.wb.pivots.iter().any(|p| p.id == id3 && p.name == "P3_new"),
+                "undoing coalesced P1 must preserve concurrently added P3"
+            );
+        }
+    }
+}

@@ -1796,11 +1796,12 @@ impl SheetApp {
                         .map(|q| q.label.as_str())
                         .unwrap_or(&done.label);
                     if same_location {
-                        if done.pivots_before.len() == self.wb.pivots.len() {
-                            self.pivot_ui.pending_undo_pivots_before = Some(done.pivots_before);
-                        } else if let Some(before) =
-                            superseded.as_ref().and_then(|q| q.before.clone())
-                        {
+                        let before = done
+                            .pivots_before
+                            .into_iter()
+                            .find(|p| p.id == done.pivot_id)
+                            .or_else(|| superseded.as_ref().and_then(|q| q.before.clone()));
+                        if let Some(before) = before {
                             let mut models = self.wb.pivots.clone();
                             if let Some(m) = models.iter_mut().find(|p| p.id == done.pivot_id) {
                                 *m = before;
