@@ -680,6 +680,28 @@ impl DirtyFinanceSheetFixture {
         )
     }
 
+    fn row_header_center(&self, r: u32) -> Pos2 {
+        let (rect_min, header, cell_origin) = self.grid_hit_origin();
+        let (_, rows) = self.app.view_axes();
+        let (fr, _) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll_y = if r >= fr { self.app.doc.view.scroll.y } else { 0.0 };
+        egui::pos2(
+            rect_min.x + header.x * 0.5,
+            cell_origin.y + rows.pos(r) + rows.size(r) * 0.5 - scroll_y,
+        )
+    }
+
+    fn row_header_divider_pt(&self, r: u32, dy: f32) -> Pos2 {
+        let (rect_min, header, cell_origin) = self.grid_hit_origin();
+        let (_, rows) = self.app.view_axes();
+        let (fr, _) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll_y = if r >= fr { self.app.doc.view.scroll.y } else { 0.0 };
+        egui::pos2(
+            rect_min.x + header.x * 0.5,
+            cell_origin.y + rows.pos(r) + rows.size(r) - scroll_y + dy,
+        )
+    }
+
     fn chart_rect(&self, idx: usize) -> Rect {
         let (_, _, cell_origin) = self.grid_hit_origin();
         let (cols, rows) = self.app.view_axes();
@@ -1573,6 +1595,398 @@ fn interaction_contract_dirty_sheet_zoom_divider_autofit_and_general_display() {
         (fx.app.wb.sheet(0).cols.size(4) - w_e_before).abs() < 0.2,
         "未选中的中间列 E 宽度必须保持不变: before={w_e_before}, after={}",
         fx.app.wb.sheet(0).cols.size(4)
+    );
+}
+
+#[test]
+fn interaction_contract_row_divider_double_click_autofits_squeezed_wrapped_and_multiselect() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-row-divider-autofit", 1.0);
+    let si = fx.app.wb.sheets.len();
+    fx.app.wb.sheets.push(sheetcore::Sheet::new("行高自适应验收"));
+    fx.app.switch_sheet_view(si);
+
+    let st_bottom_9 = fx.app.wb.styles.intern(CellStyle {
+        font: "宋体".into(),
+        size: 9.0,
+        valign: 3,
+        ..Default::default()
+    }) as u16;
+    let st_bottom_11_red = fx.app.wb.styles.intern(CellStyle {
+        font: "宋体".into(),
+        size: 11.0,
+        color: [220, 0, 0],
+        valign: 3,
+        ..Default::default()
+    }) as u16;
+    let st_top_10 = fx.app.wb.styles.intern(CellStyle {
+        font: "宋体".into(),
+        size: 10.0,
+        valign: 1,
+        ..Default::default()
+    }) as u16;
+    let st_center_10 = fx.app.wb.styles.intern(CellStyle {
+        font: "宋体".into(),
+        size: 10.0,
+        valign: 2,
+        ..Default::default()
+    }) as u16;
+    let st_wrap_11 = fx.app.wb.styles.intern(CellStyle {
+        size: 11.0,
+        wrap: true,
+        valign: 2,
+        ..Default::default()
+    }) as u16;
+
+    {
+        let sh = &mut fx.app.wb.sheets[si];
+        sh.freeze = Some((0, 2)); // 列冻结 A:B，复现用户截图结构
+        sh.cols.set(0, 148.0);
+        sh.cols.set(1, 114.0);
+        sh.cols.set(2, 92.0);
+        sh.cols.set(7, 20.0);
+        sh.hidden_cols.insert(7);
+
+        // Row 0 (16px): 9pt 宋体底对齐
+        sh.rows.set(0, 16.0);
+        sh.set(0, 0, Cell { value: Value::Text("预收款".into()), formula: None });
+        sh.set_style(0, 0, st_bottom_9);
+        sh.set(0, 1, Cell { value: Value::Text("0.0万元".into()), formula: None });
+        sh.set_style(0, 1, st_bottom_9);
+
+        // Row 1 (32px): 空行；Row 2 (12px): 紧缩空行（双击应恢复默认行高 18px）
+        sh.rows.set(1, 32.0);
+        sh.rows.set(2, 12.0);
+
+        // Row 3 (13px): 11pt 红色底对齐紧缩行
+        sh.rows.set(3, 13.0);
+        sh.set(
+            3,
+            0,
+            Cell {
+                value: Value::Text("货柜整行红字表示缺少销售折扣单据等".into()),
+                formula: None,
+            },
+        );
+        sh.set_style(3, 0, st_bottom_11_red);
+
+        // Row 4 (16px, 顶对齐) 与紧邻极窄 Row 5 (10px, 居中)
+        sh.rows.set(4, 16.0);
+        sh.set(4, 2, Cell { value: Value::Text("1月结转".into()), formula: None });
+        sh.set_style(4, 2, st_top_10);
+
+        sh.rows.set(5, 10.0);
+        sh.set(5, 2, Cell { value: Value::Text("2月结转".into()), formula: None });
+        sh.set_style(5, 2, st_center_10);
+
+        // Row 6 (12px) 与 Row 7 (12px)：用于 Ctrl 非连续多行选中测试
+        sh.rows.set(6, 12.0);
+        sh.set(6, 2, Cell { value: Value::Text("3月结转".into()), formula: None });
+        sh.set_style(6, 2, st_bottom_11_red);
+
+        sh.rows.set(7, 12.0);
+        sh.set(7, 2, Cell { value: Value::Text("4月结转".into()), formula: None });
+        sh.set_style(7, 2, st_bottom_11_red);
+
+        // Row 8 (13px): 单行横向合并 A9:C9 自动换行，应按合并总宽折行（约 2 行），而非按单列 A 折成 4+ 行
+        sh.rows.set(8, 13.0);
+        sh.merges.push((8, 0, 8, 2));
+        sh.set(
+            8,
+            0,
+            Cell {
+                value: Value::Text(
+                    "合并单元格自动换行说明文本用于验证按合并总宽度而非单列宽度计算行高并且内容清晰完整显示"
+                        .into(),
+                ),
+                formula: None,
+            },
+        );
+        sh.set_style(8, 0, st_wrap_11);
+
+        // Rows 9..=11: 跨多行纵向合并 A10:A12（双击第 10 行应跳过跨行合并，不把多行高度压到首行）
+        sh.merges.push((9, 0, 11, 0));
+        sh.set(
+            9,
+            0,
+            Cell {
+                value: Value::Text("第一行\n第二行\n第三行\n第四行".into()),
+                formula: None,
+            },
+        );
+        sh.set_style(9, 0, st_wrap_11);
+
+        // Row 12 (12px): 富文本含 16pt 片段 + 隐藏列 H 的长自动换行文本（隐藏列不得撑爆行高）
+        sh.rows.set(12, 12.0);
+        sh.set(12, 0, Cell { value: Value::Text("普通放大字".into()), formula: None });
+        sh.rich.insert(
+            (12, 0),
+            vec![
+                sheetcore::richtext::RichRun {
+                    size: Some(10.0),
+                    ..sheetcore::richtext::RichRun::plain("普通")
+                },
+                sheetcore::richtext::RichRun {
+                    size: Some(16.0),
+                    bold: true,
+                    ..sheetcore::richtext::RichRun::plain("放大字")
+                },
+            ],
+        );
+        sh.set(
+            12,
+            7,
+            Cell {
+                value: Value::Text("隐藏列极长自动换行文本".repeat(12).into()),
+                formula: None,
+            },
+        );
+        sh.set_style(12, 7, st_wrap_11);
+        sh.layout_dirty = true;
+    }
+    fx.app.sel = (0, 0);
+    fx.app.sel_end = (0, 0);
+    fx.app.undo.clear();
+    let _ = fx.settle(2);
+
+    // 1) 100% 缩放：悬停第 4 行分隔线（±3.5px）显示上下双箭头，双击后自动撑开且文字严格落在单元格上下边界内
+    for dy in [-3.5_f32, 3.5_f32] {
+        let div_pt = fx.row_header_divider_pt(3, dy);
+        let out_hover = fx.run_full_frame(vec![egui::Event::PointerMoved(div_pt)], Modifiers::NONE);
+        assert_eq!(
+            out_hover.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeVertical,
+            "悬停第 4 行分隔线 dy={dy} 必须显示上下双箭头"
+        );
+    }
+    let div_r3_top = fx.row_header_divider_pt(3, -3.5);
+    let _ = fx.double_click_pos(div_r3_top, Modifiers::NONE);
+    let h_r3_fit = fx.app.wb.sheet(si).rows.size(3);
+    assert!(
+        h_r3_fit >= 20.0,
+        "双击紧缩的 11pt 中文行应撑开到足够高度而非停在 15px: {h_r3_fit}"
+    );
+    let out_r3 = fx.settle(1);
+    let (_, _, cell_origin) = fx.grid_hit_origin();
+    let (_, rows_after) = fx.app.view_axes();
+    let r3_top = cell_origin.y + rows_after.pos(3);
+    let r3_bot = r3_top + rows_after.size(3);
+    let r3_text_rect = collect_text_rects(&out_r3.shapes)
+        .into_iter()
+        .find(|(t, _)| t.contains("货柜整行红字"))
+        .map(|(_, r)| r)
+        .expect("第 4 行红字必须成功渲染");
+    assert!(
+        r3_text_rect.top() >= r3_top + 0.5 && r3_text_rect.bottom() <= r3_bot - 0.5,
+        "自适应后第 4 行底对齐文字应完整落在单元格上下边界内: text={r3_text_rect:?}, row=[{r3_top:.1}, {r3_bot:.1}]"
+    );
+
+    // 撤销恢复 13px，再在 125% 缩放下双击分隔线下方 +3.5px，必须对称生效
+    assert!(fx.app.apply_undo(false));
+    assert!((fx.app.wb.sheet(si).rows.size(3) - 13.0).abs() < 0.1);
+    fx.app.set_zoom(1.25);
+    let _ = fx.settle(2);
+    let div_r3_below = fx.row_header_divider_pt(3, 3.5);
+    let _ = fx.double_click_pos(div_r3_below, Modifiers::NONE);
+    let h_r3_below = fx.app.wb.sheet(si).rows.size(3);
+    assert!(
+        (h_r3_below - h_r3_fit).abs() < 0.5,
+        "125% 缩放下双击分隔线下方 +3.5px 应与上方 -3.5px 对称: top={h_r3_fit}, below={h_r3_below}"
+    );
+    // 再次重复双击（无变化）不得新增撤销栈或推进版本
+    let undo_before_noop = fx.app.undo.depth();
+    let gen_before_noop = fx.app.doc_gen;
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(3, -2.0), Modifiers::NONE);
+    assert_eq!(fx.app.undo.depth(), undo_before_noop, "重复双击无变化不得压入重复历史");
+    assert_eq!(fx.app.doc_gen, gen_before_noop, "重复双击无变化不得推进 doc_gen");
+
+    // 切回 100% 缩放验证相邻极窄行（Row 5 = 10px）下方 +2.5px 命中 Row 4 而非串行命中 Row 5
+    fx.app.set_zoom(1.0);
+    let _ = fx.settle(2);
+    let div_r4_below = fx.row_header_divider_pt(4, 2.5);
+    let _ = fx.double_click_pos(div_r4_below, Modifiers::NONE);
+    assert!(
+        fx.app.wb.sheet(si).rows.size(4) >= 19.0,
+        "紧邻 10px 窄行时双击 Row 4 分隔线下方 +2.5px 应自适应 Row 4: {}",
+        fx.app.wb.sheet(si).rows.size(4)
+    );
+    assert!(
+        (fx.app.wb.sheet(si).rows.size(5) - 10.0).abs() < 0.1,
+        "不应误改紧邻的 Row 5: {}",
+        fx.app.wb.sheet(si).rows.size(5)
+    );
+
+    // 2) 空紧缩行（Row 2 = 12px）双击恢复默认行高 DEFAULT_ROW_H (18px)
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(2, -2.0), Modifiers::NONE);
+    assert!(
+        (fx.app.wb.sheet(si).rows.size(2) - sheetcore::layout::DEFAULT_ROW_H).abs() < 0.1,
+        "空紧缩行双击应恢复默认行高 18px: {}",
+        fx.app.wb.sheet(si).rows.size(2)
+    );
+
+    // 3) Ctrl+点击非连续整行 {Row 5, Row 7}，双击 Row 5 分隔线 -> 两行同步自适应，中间未选 Row 6 不变，单步撤销/重做
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let h_r6_before = fx.app.wb.sheet(si).rows.size(6);
+    let _ = fx.click_pos(fx.row_header_center(5), Modifiers::NONE);
+    let _ = fx.click_pos(fx.row_header_center(7), ctrl);
+    let mut sel_rows: Vec<u32> = fx
+        .app
+        .sel_rects()
+        .into_iter()
+        .filter(|&(_, c1, _, c2)| c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1)
+        .map(|(r1, _, _, _)| r1)
+        .collect();
+    sel_rows.sort_unstable();
+    assert_eq!(sel_rows, vec![5, 7], "Ctrl+点行号应选中非连续整行 6 与 8");
+
+    let undo_before_multi = fx.app.undo.depth().0;
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(5, 2.5), Modifiers::NONE);
+    let h_r5_fit = fx.app.wb.sheet(si).rows.size(5);
+    let h_r7_fit = fx.app.wb.sheet(si).rows.size(7);
+    assert!(h_r5_fit >= 19.0, "非连续多行自适应应撑开 Row 5: {h_r5_fit}");
+    assert!(h_r7_fit >= 20.0, "非连续多行自适应应撑开 Row 7: {h_r7_fit}");
+    assert!(
+        (fx.app.wb.sheet(si).rows.size(6) - h_r6_before).abs() < 0.1,
+        "未选中的中间行 Row 6 必须保持不变"
+    );
+    assert_eq!(fx.app.undo.depth().0, undo_before_multi + 1, "多行自适应应合并为单步撤销");
+    assert!(fx.app.apply_undo(false));
+    assert!((fx.app.wb.sheet(si).rows.size(5) - 10.0).abs() < 0.1);
+    assert!((fx.app.wb.sheet(si).rows.size(7) - 12.0).abs() < 0.1);
+    assert!(fx.app.apply_undo(true));
+    assert!((fx.app.wb.sheet(si).rows.size(5) - h_r5_fit).abs() < 0.1);
+    assert!((fx.app.wb.sheet(si).rows.size(7) - h_r7_fit).abs() < 0.1);
+
+    // 4) 单行横向合并折行（Row 8）、跨多行纵向合并跳过（Row 9）、富文本 16pt + 隐藏列不撑爆（Row 12）
+    let _ = fx.settle(1);
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(8, -2.0), Modifiers::NONE);
+    let h_r8_fit = fx.app.wb.sheet(si).rows.size(8);
+    assert!(
+        h_r8_fit > 30.0 && h_r8_fit < 75.0,
+        "横向合并 A9:C9 自动换行应按合并总宽折成约 2–3 行而非单列窄宽: {h_r8_fit}"
+    );
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(9, -2.0), Modifiers::NONE);
+    assert!(
+        (fx.app.wb.sheet(si).rows.size(9) - sheetcore::layout::DEFAULT_ROW_H).abs() < 0.1,
+        "跨多行纵向合并 A10:A12 应跳过且不把 4 行高度压到首行: {}",
+        fx.app.wb.sheet(si).rows.size(9)
+    );
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(12, -2.0), Modifiers::NONE);
+    let h_r12_fit = fx.app.wb.sheet(si).rows.size(12);
+    assert!(
+        h_r12_fit >= 26.0 && h_r12_fit < 80.0,
+        "富文本 16pt 应撑开行高且隐藏列 H 长文本不得撑爆行高: {h_r12_fit}"
+    );
+
+    // 5) 保护拒写（禁止调整行高时保留重做分支与行高不变）
+    assert!(fx.app.apply_undo(false)); // 制造可重做分支
+    let undo_prot = fx.app.undo.depth();
+    fx.app.wb.sheets[si].protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        ..Default::default()
+    });
+    let _ = fx.settle(1);
+    let _ = fx.double_click_pos(fx.row_header_divider_pt(6, -2.0), Modifiers::NONE);
+    assert!(
+        (fx.app.wb.sheet(si).rows.size(6) - h_r6_before).abs() < 0.1,
+        "工作表保护禁止调整行高时不得修改 Row 6"
+    );
+    assert_eq!(fx.app.undo.depth(), undo_prot, "保护拒写应保留原撤销/重做分支");
+    fx.app.wb.sheets[si].protection = None;
+    assert!(fx.app.apply_undo(true));
+
+    // 6) .xlsx 保存重开往返校验
+    let save_path = fx._env.path("row_autofit_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&save_path, &fx.app.wb).expect("save xlsx");
+    let reloaded = sheetcore::xlsx::load(&save_path).expect("reload xlsx");
+    let rsh = reloaded.sheet(si);
+    assert!((rsh.rows.size(3) - h_r3_fit).abs() <= 1.0, "Row 3 往返行高应保持一致");
+    assert!((rsh.rows.size(5) - h_r5_fit).abs() <= 1.0, "Row 5 往返行高应保持一致");
+    assert!((rsh.rows.size(8) - h_r8_fit).abs() <= 1.0, "Row 8 往返行高应保持一致");
+    assert!((rsh.rows.size(12) - h_r12_fit).abs() <= 1.0, "Row 12 往返行高应保持一致");
+
+    // 7) 真实 TCP 局域网协作对端同步校验（SheetMetaKind::RowHeights）
+    let collab_path = fx._env.path("row_autofit_collab.xlsx");
+    let mut base_wb = Workbook::new_blank();
+    base_wb.sheets[0].rows.set(0, 12.0);
+    base_wb.sheets[0].set(0, 0, Cell { value: Value::Text("预收款".into()), formula: None });
+    base_wb.sheets[0].rows.set(2, 13.0);
+    base_wb.sheets[0].set(2, 0, Cell { value: Value::Text("货柜整行红字".into()), formula: None });
+    sheetcore::xlsx::save_atomic(&collab_path, &base_wb).expect("save collab base");
+
+    let (host_net, port) = crate::net::host_for_test(1, "Host", "row_autofit_collab.xlsx", "pw");
+    let host_ctx = egui::Context::default();
+    let mut host = SheetApp::new_with_context(&host_ctx, None);
+    host.wb = sheetcore::xlsx::load(&collab_path).expect("load host");
+    let mut host_peer = sheetcore::sync::Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+
+    let guest_net = crate::net::join(
+        2,
+        "Guest".into(),
+        "row_autofit_collab.xlsx".into(),
+        &format!("127.0.0.1:{port}"),
+        "pw".into(),
+    )
+    .expect("guest join");
+    let guest_ctx = egui::Context::default();
+    let mut guest = SheetApp::new_with_context(&guest_ctx, None);
+    guest.wb = sheetcore::xlsx::load(&collab_path).expect("load guest");
+    guest.net = Some(guest_net);
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+    let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !guest.doc.collab.joined_doc && std::time::Instant::now() < join_deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(guest.doc.collab.joined_doc, "访客应成功加入协作房间");
+
+    host.sel = (0, 0);
+    host.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+    host.doc.view.extra_sel = vec![(2, 0, 2, sheetcore::sync::MAX_COLS - 1)];
+    host.doc.view.bump_extra_sel_rev();
+    let _ = host_ctx.run(Default::default(), |ctx| host.autofit_sel_rows(ctx));
+    let expected_h0 = host.wb.sheet(0).rows.size(0);
+    let expected_h2 = host.wb.sheet(0).rows.size(2);
+    assert!(expected_h0 >= 20.0 && expected_h2 >= 20.0);
+
+    let sync_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ((guest.wb.sheet(0).rows.size(0) - expected_h0).abs() > 0.1
+        || (guest.wb.sheet(0).rows.size(2) - expected_h2).abs() > 0.1)
+        && std::time::Instant::now() < sync_deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        (guest.wb.sheet(0).rows.size(0) - expected_h0).abs() <= 0.1
+            && (guest.wb.sheet(0).rows.size(2) - expected_h2).abs() <= 0.1,
+        "TCP 协作对端应同步接收到自适应行高: host=({expected_h0}, {expected_h2}), guest=({}, {})",
+        guest.wb.sheet(0).rows.size(0),
+        guest.wb.sheet(0).rows.size(2)
     );
 }
 

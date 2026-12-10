@@ -88,33 +88,80 @@ impl SheetApp {
         }
     }
 
-    /// 选中行自动调整行高（批量：单遍稀疏区域扫描 + 字号单行缓存 + 单次 `rows.set_many` 重建 + Undo）
+    /// 选中行自动调整行高（批量：支持 Ctrl 非连续多选合并 + 单遍稀疏区域扫描 + 字号单行缓存 + 单次 `rows.set_many` 重建 + Undo）
     pub(super) fn autofit_sel_rows(&mut self, ctx: &egui::Context) {
         if self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高") {
             return;
         }
-        let (r1, _, mut r2, _) = self.sel_rect();
-        if r2 - r1 > 2_000 {
-            if let Some((_, _, ur2, _)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                if ur2 >= r1 {
-                    r2 = r2.min(ur2);
-                } else {
-                    r2 = r1;
+        let used_r2 = self
+            .wb
+            .sheet(self.sheet_idx)
+            .used_bounds()
+            .map(|(_, _, ur2, _)| ur2);
+        let mut ranges: Vec<(u32, u32)> = self
+            .sel_rects()
+            .into_iter()
+            .map(|(r1, _, r2, _)| {
+                let lo = r1.min(r2);
+                let mut hi = r1.max(r2);
+                if hi - lo > 2_000 {
+                    if let Some(ur2) = used_r2 {
+                        if ur2 >= lo {
+                            hi = hi.min(ur2);
+                        } else {
+                            hi = lo;
+                        }
+                    } else {
+                        hi = lo;
+                    }
                 }
+                (lo, hi.min(1_048_575))
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (r1, r2) in ranges {
+            if let Some(last) = merged.last_mut()
+                && r1 <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(r2);
             } else {
-                r2 = r1;
+                merged.push((r1, r2));
             }
         }
-        if r2 - r1 > 50_000 {
+        let total_rows: u64 = merged
+            .iter()
+            .map(|&(r1, r2)| u64::from(r2.saturating_sub(r1)) + 1)
+            .sum();
+        if total_rows > 50_000 {
             self.status = "选中非空行数过多，请缩小范围后再自适应行高".into();
             return;
         }
-        if r1 == r2 {
-            self.autofit_row(ctx, r1);
+        if merged.len() == 1 && merged[0].0 == merged[0].1 {
+            let r = merged[0].0;
+            if !self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
+                self.autofit_row(ctx, r);
+            }
             return;
         }
-        let updates = self.compute_autofit_rows(ctx, r1, r2);
-        let msg = format!("第 {}–{} 行行高已自适应", r1 + 1, r2 + 1);
+        let mut updates = Vec::new();
+        for &(r1, r2) in &merged {
+            updates.extend(self.compute_autofit_rows(ctx, r1, r2));
+        }
+        {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if !sh.hidden_rows.is_empty() {
+                updates.retain(|&(row, _)| !sh.hidden_rows.contains(&row));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let msg = if merged.len() == 1 {
+            format!("第 {}–{} 行行高已自适应", merged[0].0 + 1, merged[0].1 + 1)
+        } else {
+            format!("已自适应 {} 行行高", updates.len())
+        };
         self.apply_row_heights_undoable(updates, msg);
     }
 
@@ -561,62 +608,128 @@ impl SheetApp {
         self.apply_col_widths_undoable(vec![(col, width)], msg);
     }
 
-    /// 批量计算行区间自适应高度（单遍稀疏扫描 + `(sid, has_non_ascii)` 单行字形高度全量缓存，消除逐格格式化与排版）。
+    /// 批量计算行区间自适应高度（单遍稀疏扫描 + 合并格/隐藏列/内边距/富文本/旋转对齐渲染语义 + `(sid, has_non_ascii)` 单行缓存）。
     fn compute_autofit_rows(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         r1: u32,
         r2: u32,
     ) -> Vec<(u32, f32)> {
+        const ROW_AUTOFIT_PAD_Y: f32 = 6.0;
         let r2 = r2.min(1_048_575);
         if r1 > r2 {
             return Vec::new();
         }
-        let mut best = vec![15.0f32; (r2 - r1 + 1) as usize];
-        let sh = self.wb.sheet(self.sheet_idx);
+        self.caches
+            .cf_inputs
+            .merges
+            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
+        let sh = &self.wb.sheets[self.sheet_idx];
+        let styles = &self.wb.styles;
+        let merges = &self.caches.cf_inputs.merges;
+        let date_system = self.wb.date_system;
+        let show_formulas = self.doc.view.show_formulas;
+        let empty_row_h = sh
+            .rows
+            .default_size()
+            .max(sheetcore::layout::DEFAULT_ROW_H)
+            .clamp(sheetcore::layout::DEFAULT_ROW_H, 409.0);
+        let count = (r2 - r1 + 1) as usize;
+        let mut best = vec![0.0f32; count];
+        let mut saw_content = vec![false; count];
         if let Some((ur1, uc1, ur2, uc2)) = sh.used_bounds() {
             let scan_r1 = r1.max(ur1);
             let scan_r2 = r2.min(ur2);
             if scan_r1 <= scan_r2 {
                 let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
+                let has_merges = !sh.merges.is_empty();
+                let has_filters = sh.filter.is_some() || !sh.tables.is_empty();
+                let has_rich_any = !sh.rich.is_empty();
                 let mut single_line_h: HashMap<(u16, bool), f32> = HashMap::new();
-                let mut wrap_cache: HashMap<(u16, u32, usize), (f32, usize)> = HashMap::new();
+                let mut wrap_cache: HashMap<(u16, u32, usize), f32> = HashMap::new();
                 for (key, cell) in sh.iter_rect_views((scan_r1, uc1, scan_r2, uc2)) {
                     if cell.is_blank() {
                         continue;
                     }
                     let (row, c) = (key.row, key.col);
                     let idx = (row - r1) as usize;
+                    let merge = has_merges.then(|| merges.at(row, c)).flatten();
+                    // 与列宽自适应跳过跨列合并（mc2 > mc1）对称：跳过跨多行纵向合并，避免把多行高度压到首行。
+                    if let Some((mr1, _, mr2, _)) = merge
+                        && mr2 > mr1
+                    {
+                        continue;
+                    }
+                    let cell_w = match merge {
+                        Some((_, mc1, _, mc2)) if mc2 > mc1 => (mc1..=mc2)
+                            .filter(|mc| !sh.hidden_cols.contains(mc))
+                            .map(|mc| sh.cols.size(mc).max(0.0))
+                            .sum::<f32>(),
+                        _ => {
+                            if sh.hidden_cols.contains(&c) {
+                                0.0
+                            } else {
+                                sh.cols.size(c).max(0.0)
+                            }
+                        }
+                    };
+                    if cell_w <= 0.0 {
+                        continue;
+                    }
                     let sid = sh.style_of(row, c);
-                    let st = self.wb.styles.get(sid);
+                    let st = styles.get(sid);
                     let val = cell.value();
-                    let col_w = sh.cols.size(c);
                     let font_size = if st.size > 0.0 { st.size } else { 11.0 };
-                    let single_line_candidate = if st.rotation == 0
+                    let base_px = (font_size * 4.0 / 3.0).max(5.0);
+                    let eff_px = if st.vert_align != 0 {
+                        (base_px * 0.70).max(5.0)
+                    } else {
+                        base_px
+                    };
+                    let has_rich = has_rich_any && sh.rich.contains_key(&(row, c));
+                    let formula_hidden = sh.protection.is_some() && st.hidden;
+                    let showing_formula =
+                        show_formulas && !formula_hidden && cell.formula().is_some();
+                    let right_pad = if has_filters
+                        && crate::grid::has_filter_button_at(sh, merges, row, c)
+                    {
+                        20.0
+                    } else {
+                        6.0
+                    };
+                    let indent_px = st.indent as f32 * font_size * (4.0 / 3.0) * 2.0;
+                    let wrap_max_w = (cell_w - 6.0 - right_pad - indent_px).max(8.0);
+                    let single_line_candidate = if !has_rich
+                        && !showing_formula
+                        && st.rotation == 0
                         && !st.vertical_text
+                        && st.vert_align == 0
                         && !st.format.as_bytes().contains(&b'\n')
                         && !sc_log
                     {
                         if !st.wrap {
                             match val.as_ref() {
-                                Value::Number(n) => n.is_finite().then_some(!st.format.is_ascii()),
+                                Value::Number(n) => {
+                                    n.is_finite().then_some(!st.format.is_ascii())
+                                }
                                 Value::Bool(_) | Value::Error(_) => Some(!st.format.is_ascii()),
                                 Value::Text(s) => (!s.is_empty())
                                     .then_some(!s.is_ascii() || !st.format.is_ascii()),
                                 _ => None,
                             }
+                        } else if matches!(val.as_ref(), Value::Number(n) if n.is_finite()) {
+                            // 与 retained.rs 渲染一致：数值开启自动换行但格式不含换行符时不折行。
+                            Some(!st.format.is_ascii())
                         } else if st.format.is_empty() || st.format == "@" {
                             // 自动换行但肯定单行放得下的短文本，直接复用单行字形高度免 galley 排版。
                             match val.as_ref() {
                                 Value::Text(s) if !s.is_empty() && !s.as_bytes().contains(&b'\n') => {
-                                    let max_w = (col_w - 8.0).max(0.0);
-                                    let font_px = font_size * 4.0 / 3.0;
                                     let est_ub = if s.is_ascii() {
-                                        s.len() as f32 * font_px * 0.72
+                                        s.len() as f32 * eff_px * 0.72
                                     } else {
-                                        s.chars().count() as f32 * font_px * 1.15
+                                        s.chars().count() as f32 * eff_px * 1.15
                                     };
-                                    (est_ub < max_w).then_some(!s.is_ascii())
+                                    (est_ub < wrap_max_w).then_some(!s.is_ascii())
                                 }
                                 _ => None,
                             }
@@ -630,16 +743,19 @@ impl SheetApp {
                         let line_h = *single_line_h
                             .entry((sid, has_non_ascii))
                             .or_insert_with(|| {
-                                let size = font_size * 4.0 / 3.0;
-                                let fname = if st.font.is_empty() { "默认" } else { &st.font };
+                                let fname = if st.font.trim().is_empty() {
+                                    ""
+                                } else {
+                                    st.font.as_str()
+                                };
                                 let font = if st.bold {
-                                    let (fam, sz, _) = bold_font(fname, size);
+                                    let (fam, sz, _) = bold_font(fname, eff_px);
                                     egui::FontId::new(sz, fam)
                                 } else {
-                                    egui::FontId::new(size, cell_family(fname))
+                                    egui::FontId::new(eff_px, cell_family(fname))
                                 };
                                 let sample = if has_non_ascii { "国0g" } else { "0g" };
-                                ctx.fonts(|f| {
+                                let gh = ctx.fonts(|f| {
                                     f.layout_no_wrap(
                                         sample.into(),
                                         font,
@@ -647,62 +763,159 @@ impl SheetApp {
                                     )
                                     .size()
                                     .y
-                                        + 1.0
-                                })
+                                });
+                                (gh.max(eff_px) + ROW_AUTOFIT_PAD_Y).ceil()
                             });
+                        saw_content[idx] = true;
                         best[idx] = best[idx].max(line_h);
                         continue;
                     }
-                    if st.wrap
-                        && !sc_log
-                        && (st.format.is_empty() || st.format == "@")
-                        && let Value::Text(s) = val.as_ref()
-                        && let Some(&(h, lines)) = wrap_cache.get(&(
-                            sid,
-                            col_w.to_bits(),
-                            std::sync::Arc::as_ptr(s) as *const () as usize,
-                        ))
+                    if has_rich
+                        && !st.vertical_text
+                        && st.rotation == 0
+                        && !showing_formula
+                        && let Some(runs) = sh.rich.get(&(row, c))
                     {
-                        best[idx] = best[idx].max(h + lines as f32);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = if st.wrap { wrap_max_w } else { f32::INFINITY };
+                        let mut max_run_px = eff_px;
+                        let base_fname = if st.font.trim().is_empty() {
+                            ""
+                        } else {
+                            st.font.as_str()
+                        };
+                        for run in runs {
+                            let base_rsz =
+                                (run.size.unwrap_or(font_size) * 4.0 / 3.0).max(5.0);
+                            let rsz = if run.vert_align != 0 {
+                                (base_rsz * 0.70).max(5.0)
+                            } else {
+                                base_rsz
+                            };
+                            max_run_px = max_run_px.max(rsz);
+                            let run_name = run.font.as_deref().unwrap_or(base_fname);
+                            let rb = run.bold || st.bold;
+                            let ri = run.italic || st.italic;
+                            let (rfam, rfsz, _) = if rb {
+                                bold_font(run_name, rsz)
+                            } else {
+                                (cell_family(run_name), rsz, false)
+                            };
+                            job.append(
+                                &run.text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::new(rfsz, rfam),
+                                    color: egui::Color32::BLACK,
+                                    italics: ri,
+                                    valign: match run.vert_align {
+                                        1 => egui::Align::TOP,
+                                        2 => egui::Align::BOTTOM,
+                                        _ => egui::Align::Center,
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        sheetcore::display::normalize_cell_line_breaks(&mut job.text, st.wrap);
+                        if !job.text.is_empty() {
+                            let gh = ctx.fonts(|f| f.layout_job(job).size().y);
+                            saw_content[idx] = true;
+                            best[idx] = best[idx].max((gh.max(max_run_px) + ROW_AUTOFIT_PAD_Y).ceil());
+                        }
                         continue;
                     }
-                    let mut txt = sheetcore::style::format_value_in(
-                        self.wb.date_system,
-                        val.as_ref(),
-                        &st.format,
-                    );
+                    let mut txt = if showing_formula {
+                        match cell.formula() {
+                            Some(f) if f.starts_with('=') => f.to_string(),
+                            Some(f) => format!("={f}"),
+                            None => sheetcore::style::format_value_in(
+                                date_system,
+                                val.as_ref(),
+                                &st.format,
+                            ),
+                        }
+                    } else {
+                        sheetcore::style::format_value_in(date_system, val.as_ref(), &st.format)
+                    };
                     sheetcore::display::normalize_cell_line_breaks(&mut txt, st.wrap);
                     if txt.is_empty() {
                         continue;
                     }
-                    let size = font_size * 4.0 / 3.0;
-                    let fname = if st.font.is_empty() { "默认" } else { &st.font };
+                    let is_num_display =
+                        matches!(val.as_ref(), Value::Number(_)) && !showing_formula;
+                    let multiline = st.wrap && (!is_num_display || txt.contains('\n'));
+                    if multiline
+                        && !sc_log
+                        && !showing_formula
+                        && !st.vertical_text
+                        && st.rotation == 0
+                        && (st.format.is_empty() || st.format == "@")
+                        && let Value::Text(s) = val.as_ref()
+                        && let Some(&cached_h) = wrap_cache.get(&(
+                            sid,
+                            wrap_max_w.to_bits(),
+                            std::sync::Arc::as_ptr(s) as *const () as usize,
+                        ))
+                    {
+                        saw_content[idx] = true;
+                        best[idx] = best[idx].max((cached_h.max(eff_px) + ROW_AUTOFIT_PAD_Y).ceil());
+                        continue;
+                    }
+                    let fname = if st.font.trim().is_empty() {
+                        ""
+                    } else {
+                        st.font.as_str()
+                    };
                     let font = if st.bold {
-                        let (fam, sz, _) = bold_font(fname, size);
+                        let (fam, sz, _) = bold_font(fname, eff_px);
                         egui::FontId::new(sz, fam)
                     } else {
-                        egui::FontId::new(size, cell_family(fname))
+                        egui::FontId::new(eff_px, cell_family(fname))
                     };
-                    let (h, lines) = if st.wrap {
+                    let content_h = if st.vertical_text {
+                        eff_px * 1.35 * (txt.chars().count() as f32)
+                    } else if st.rotation != 0 {
+                        let sz = ctx.fonts(|f| {
+                            f.layout_no_wrap(txt, font, egui::Color32::BLACK).size()
+                        });
+                        let rad = (st.rotation as f32).to_radians().abs();
+                        sz.x * rad.sin() + sz.y * rad.cos()
+                    } else if st.italic || st.vert_align != 0 {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = if multiline { wrap_max_w } else { f32::INFINITY };
+                        job.append(
+                            &txt,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: font,
+                                color: egui::Color32::BLACK,
+                                italics: st.italic,
+                                valign: match st.vert_align {
+                                    1 => egui::Align::TOP,
+                                    2 => egui::Align::BOTTOM,
+                                    _ => egui::Align::Center,
+                                },
+                                ..Default::default()
+                            },
+                        );
+                        ctx.fonts(|f| f.layout_job(job).size().y)
+                    } else if multiline {
                         ctx.fonts(|f| {
-                            let g = f.layout(
-                                txt,
-                                font,
-                                egui::Color32::BLACK,
-                                (col_w - 6.0).max(8.0),
-                            );
-                            (g.size().y, g.rows.len().max(1))
+                            f.layout(txt, font, egui::Color32::BLACK, wrap_max_w)
+                                .size()
+                                .y
                         })
                     } else {
-                        (
-                            ctx.fonts(|f| {
-                                f.layout_no_wrap(txt, font, egui::Color32::BLACK).size().y
-                            }),
-                            1,
-                        )
+                        ctx.fonts(|f| {
+                            f.layout_no_wrap(txt, font, egui::Color32::BLACK).size().y
+                        })
                     };
-                    if st.wrap
+                    if multiline
                         && !sc_log
+                        && !showing_formula
+                        && !st.vertical_text
+                        && st.rotation == 0
                         && (st.format.is_empty() || st.format == "@")
                         && wrap_cache.len() < 4096
                         && let Value::Text(s) = val.as_ref()
@@ -710,25 +923,33 @@ impl SheetApp {
                         wrap_cache.insert(
                             (
                                 sid,
-                                col_w.to_bits(),
+                                wrap_max_w.to_bits(),
                                 std::sync::Arc::as_ptr(s) as *const () as usize,
                             ),
-                            (h, lines),
+                            content_h,
                         );
                     }
                     if sc_log {
                         eprintln!(
-                            "[autofit] 行{row} c{c} galley={h:.1} lines={lines} wrap={}",
+                            "[autofit] 行{row} c{c} content_h={content_h:.1} wrap={} multiline={multiline}",
                             st.wrap
                         );
                     }
-                    best[idx] = best[idx].max(h + lines as f32);
+                    saw_content[idx] = true;
+                    best[idx] = best[idx].max((content_h.max(eff_px) + ROW_AUTOFIT_PAD_Y).ceil());
                 }
             }
         }
         (r1..=r2)
             .enumerate()
-            .map(|(i, row)| (row, best[i].clamp(15.0, 409.0)))
+            .map(|(i, row)| {
+                let h = if saw_content[i] {
+                    best[i].clamp(15.0, 409.0)
+                } else {
+                    empty_row_h
+                };
+                (row, h)
+            })
             .collect()
     }
 
@@ -738,7 +959,7 @@ impl SheetApp {
             .compute_autofit_rows(ctx, row, row)
             .first()
             .map(|&(_, h)| h)
-            .unwrap_or(15.0);
+            .unwrap_or(sheetcore::layout::DEFAULT_ROW_H);
         let msg = format!("第 {} 行行高已自适应：{:.0}px", row + 1, h);
         self.apply_row_heights_undoable(vec![(row, h)], msg);
     }

@@ -995,10 +995,11 @@ impl SheetApp {
                     } else {
                         None
                     };
+                    let vpad = ((h_rect - gh) * 0.5).clamp(1.0, 4.0);
                     let y = if st.valign == 1 {
-                        4.0
+                        vpad
                     } else if st.valign == 3 {
-                        h_rect - 4.0 - gh
+                        h_rect - vpad - gh
                     } else {
                         h_rect * 0.5 - gh * 0.5
                     };
@@ -1193,10 +1194,11 @@ impl SheetApp {
                         2 => eff_font.size * 0.16,
                         _ => 0.0,
                     };
+                    let vpad = ((h_rect - gh) * 0.5).clamp(1.0, 4.0);
                     let y0 = (if st.valign == 1 {
-                        4.0
+                        vpad
                     } else if st.valign == 3 {
-                        h_rect - 4.0 - gh
+                        h_rect - vpad - gh
                     } else {
                         h_rect * 0.5 - gh * 0.5
                     }) + dy_va;
