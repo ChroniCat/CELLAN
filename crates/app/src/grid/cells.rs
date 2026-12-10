@@ -48,7 +48,7 @@ impl SheetApp {
         dump: &mut Vec<String>,
     ) {
 
-        let pal = theme::palette();
+        let pal = self.effective_grid_palette();
         let sh = self.wb.sheet(self.sheet_idx);
         let sid = sh.style_of(r, c);
         let st = self.wb.styles.get(sid);
@@ -163,7 +163,7 @@ impl SheetApp {
             }
         }
         if let Some(d) = &st.diagonal {
-            let color = border_lines::resolve_border_color(d.color);
+            let color = border_lines::resolve_border_color_for_theme(d.color, pal);
             let kind = sheetcore::style::Border::from_ooxml_name(&d.style);
             if d.up { border_lines::paint(painter, rect.left_bottom(), rect.right_top(), kind, color, 1.0); }
             if d.down { border_lines::paint(painter, rect.left_top(), rect.right_bottom(), kind, color, 1.0); }
@@ -788,7 +788,7 @@ impl SheetApp {
                 dump.push(format!("border ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) 左{:?} 右{:?} 上{:?} 下{:?}", r, c, l, t, rr, bb, bd[0].style, bd[1].style, bd[2].style, bd[3].style));
             }
             let resolve = |b: sheetcore::style::Border| {
-                let c = border_lines::resolve_border_color(b.color);
+                let c = border_lines::resolve_border_color_for_theme(b.color, pal);
                 sheetcore::style::Border { style: b.style, color: [c.r(), c.g(), c.b()] }
             };
             let (b0, b1, b2, b3) = (resolve(bd[0]), resolve(bd[1]), resolve(bd[2]), resolve(bd[3]));

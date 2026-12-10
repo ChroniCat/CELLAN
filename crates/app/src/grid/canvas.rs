@@ -31,7 +31,7 @@ impl SheetApp {
         let view = surface.view;
         let resp = surface.response;
         let painter = surface.painter;
-        let grid_pal = theme::palette();
+        let grid_pal = self.effective_grid_palette();
         // 文本框/矢量形状：画在格子与表格框之上、图表之下（严格裁剪到网格正文区，滚动时绝不溢出列标/行号）
         let grid_body_clip = Rect::from_min_max(
             egui::pos2(view.rect.min.x + view.header.x, view.rect.min.y + view.header.y),
@@ -268,7 +268,7 @@ impl SheetApp {
         let hh = surface.view.header.y;
         let avail = surface.view.rect.size();
         let readonly = surface.readonly;
-        let grid_pal = theme::palette();
+        let grid_pal = self.effective_grid_palette();
         let (base_x, base_y) = (view.x.body(0), view.y.body(0));
         let VisibleCells {body_rows, body_cols, frozen_rows, frozen_cols} = visible;
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）

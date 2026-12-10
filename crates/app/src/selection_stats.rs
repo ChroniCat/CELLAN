@@ -1621,6 +1621,13 @@ pub(crate) fn draw_status_stats_popup(
         egui::Order::Tooltip,
         popup_id.with("measure"),
     ));
+    let value_font = |val: &str| -> egui::FontId {
+        if !val.is_empty() && val.is_ascii() {
+            egui::FontId::monospace(12.0)
+        } else {
+            font.clone()
+        }
+    };
     let mut max_content_w = 0.0_f32;
     for (idx, &(_, zh, en_lbl, _, _)) in POPUP_STAT_ROWS.iter().enumerate() {
         let lbl = if en { en_lbl } else { zh };
@@ -1629,7 +1636,7 @@ pub(crate) fn draw_status_stats_popup(
             .size()
             .x;
         let vw = measure_painter
-            .layout_no_wrap(row_values[idx].clone(), font.clone(), pal.text)
+            .layout_no_wrap(row_values[idx].clone(), value_font(&row_values[idx]), pal.text)
             .size()
             .x;
         max_content_w = max_content_w.max(lw + 28.0 + vw);
@@ -1705,7 +1712,7 @@ pub(crate) fn draw_status_stats_popup(
                 egui::pos2(rect.right() - right_pad, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 val,
-                font.clone(),
+                value_font(val),
                 pal.text,
             );
         }

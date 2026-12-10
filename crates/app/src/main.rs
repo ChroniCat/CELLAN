@@ -14397,6 +14397,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn draw_ribbon_tab_file(&mut self, ui: &mut egui::Ui) { ribbon::ui::tab_file(self, ui); }
     fn draw_ribbon_tabs(&mut self, ui: &mut egui::Ui) { ribbon::ui::tabs(self, ui); }
     fn draw_ribbon_body(&mut self, ui: &mut egui::Ui) { ribbon::ui::body(self, ui); }
+    fn draw_compact_ribbon_bar(&mut self, ui: &mut egui::Ui) { ribbon::ui::draw_compact_ribbon_bar(self, ui); }
     fn is_delegated_collab_client(&self) -> bool { SheetApp::is_delegated_collab_client(self) }
     fn command_enabled(&self, action: &str) -> bool { SheetApp::command_enabled(self, action) }
     fn command_exec(&mut self, action: &str, ctx: &egui::Context) { SheetApp::command_exec(self, action, ctx); }
@@ -14470,7 +14471,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn save(&mut self, force_dialog: bool) { SheetApp::save(self, force_dialog); }
 }
 
-/// 一条 Excel 风格滚动条：17px 厚，两端有三角箭头，中间是灰色滑块
+/// 现代极简胶囊滚动条：默认纤细胶囊，悬停时平滑舒展并浮现微弱折线箭头，保留拖拽锁存、窄窗防崩溃与高对比度强可见性。
 fn scrollbar(
     ui: &mut egui::Ui,
     id: &str,
@@ -14487,13 +14488,21 @@ fn scrollbar(
     let latch_id = sb_id.with("latch");
     let resp = ui.interact(rect, sb_id, Sense::click_and_drag());
     let pal = theme::palette();
-    let track_bg = if pal.theme == theme::AppTheme::HighContrast { pal.header_bg } else { pal.page_bg };
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let hov_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_hov"), resp.hovered() || resp.dragged());
+    let drag_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_drag"), resp.dragged());
+    let base_track = if is_hc { pal.header_bg } else { pal.page_bg };
+    let track_bg = if is_hc {
+        base_track
+    } else {
+        ui_kit::lerp_color(base_track, pal.hover_on_page, hov_t * 0.45)
+    };
     let p = ui.painter();
     p.rect_filled(rect, if horizontal { 6.0 } else { 0.0 }, track_bg);
-    if !horizontal && pal.theme == theme::AppTheme::HighContrast {
+    if !horizontal && is_hc {
         p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, pal.card_border));
     }
-    // 两端箭头按钮（细线 V 形，替代生硬的实心黑三角）
+    // 两端微折线箭头：高对比度常亮；常态下低扰弱显，悬停/拖拽时平滑浮现，与 ui_kit::caret 统一 1.25px 折线字重
     let arrow = if horizontal { 14.0 } else { 15.0 };
     let (a1, a2) = if horizontal {
         (
@@ -14512,17 +14521,38 @@ fn scrollbar(
             ),
         )
     };
-    let arrow_st = Stroke::new(1.15_f32, pal.text_weak);
+    let hover_pt = resp.hover_pos();
     for (i, ar) in [a1, a2].iter().enumerate() {
+        let btn_hot = !resp.dragged() && hover_pt.is_some_and(|pt| ar.contains(pt));
+        let btn_t = ui_kit::anim_hover(ui.ctx(), sb_id.with(("sb_arr", i as u8)), btn_hot);
+        if btn_t > 0.01 {
+            let pill_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, btn_t);
+            p.rect_filled(ar.shrink(1.5), 3.5, pill_bg);
+        }
+        let arrow_col = if is_hc {
+            if btn_hot { pal.accent } else { pal.text }
+        } else {
+            let vis_alpha = 0.24 + 0.76 * hov_t;
+            let base_fg = ui_kit::lerp_color(track_bg, pal.text_weak, vis_alpha);
+            ui_kit::lerp_color(base_fg, pal.text, btn_t)
+        };
+        let arrow_st = Stroke::new(ui_kit::CARET_STROKE_W, arrow_col);
         let c = ar.center();
         let dir = if i == 0 { -1.0 } else { 1.0 };
-        if horizontal {
-            p.line_segment([egui::pos2(c.x - dir * 1.4, c.y - 2.8), egui::pos2(c.x + dir * 1.6, c.y)], arrow_st);
-            p.line_segment([egui::pos2(c.x + dir * 1.6, c.y), egui::pos2(c.x - dir * 1.4, c.y + 2.8)], arrow_st);
+        let pts = if horizontal {
+            vec![
+                egui::pos2(c.x - dir * 1.4, c.y - 2.8),
+                egui::pos2(c.x + dir * 1.6, c.y),
+                egui::pos2(c.x - dir * 1.4, c.y + 2.8),
+            ]
         } else {
-            p.line_segment([egui::pos2(c.x - 2.8, c.y - dir * 1.4), egui::pos2(c.x, c.y + dir * 1.6)], arrow_st);
-            p.line_segment([egui::pos2(c.x, c.y + dir * 1.6), egui::pos2(c.x + 2.8, c.y - dir * 1.4)], arrow_st);
-        }
+            vec![
+                egui::pos2(c.x - 2.8, c.y - dir * 1.4),
+                egui::pos2(c.x, c.y + dir * 1.6),
+                egui::pos2(c.x + 2.8, c.y - dir * 1.4),
+            ]
+        };
+        p.add(egui::Shape::line(pts, arrow_st));
     }
     let inner = if horizontal {
         Rect::from_min_max(
@@ -14561,10 +14591,9 @@ fn scrollbar(
     } else {
         0.0
     };
-    let hov_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_hov"), resp.hovered() || resp.dragged());
-    let drag_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_drag"), resp.dragged());
-    let thick = egui::lerp(5.0_f32..=8.0_f32, hov_t)
-        .min(if horizontal { inner.height() } else { inner.width() }.max(4.0));
+    let cross_max = (if horizontal { inner.height() } else { inner.width() } - 2.0).max(4.0);
+    let (rest_thick, hov_thick) = if is_hc { (7.0_f32, 9.0_f32) } else { (4.5_f32, 8.0_f32) };
+    let thick = egui::lerp(rest_thick..=hov_thick, hov_t).min(cross_max);
     let base = if horizontal { inner.left() } else { inner.top() };
     let pos = base + t * (span - thumb_len);
     let thumb = if horizontal {
@@ -14578,9 +14607,32 @@ fn scrollbar(
             Vec2::new(thick, thumb_len),
         )
     };
-    let rest_to_hov = ui_kit::lerp_color(pal.text_muted, pal.text_weak, hov_t);
-    let thumb_col = ui_kit::lerp_color(rest_to_hov, pal.accent, drag_t);
-    p.rect_filled(thumb, thick * 0.5, thumb_col);
+    let thumb_hot = hover_pt.is_some_and(|pt| thumb.expand(2.5).contains(pt));
+    let thumb_hov_t = ui_kit::anim_hover(ui.ctx(), sb_id.with("sb_thumb_hov"), thumb_hot);
+    let thumb_col = if is_hc {
+        if resp.dragged() {
+            pal.accent
+        } else if thumb_hot {
+            pal.text
+        } else {
+            pal.text_weak
+        }
+    } else {
+        let rest_col = ui_kit::lerp_color(track_bg, pal.text_muted, 0.62);
+        let track_hov_col = ui_kit::lerp_color(rest_col, pal.text_muted, hov_t);
+        let direct_hov_col = ui_kit::lerp_color(track_hov_col, pal.text_weak, thumb_hov_t);
+        ui_kit::lerp_color(direct_hov_col, pal.accent, drag_t)
+    };
+    let thumb_r = thick * 0.5;
+    p.rect_filled(thumb, thumb_r, thumb_col);
+    if is_hc {
+        p.rect_stroke(
+            thumb,
+            thumb_r,
+            Stroke::new(1.0_f32, if resp.dragged() { pal.accent } else { pal.text }),
+            egui::StrokeKind::Inside,
+        );
+    }
     if resp.drag_started() {
         let press = ui
             .ctx()
@@ -17385,6 +17437,9 @@ mod m5_equivalence_tests;
 
 #[cfg(test)]
 mod edit_contract_tests;
+
+#[cfg(test)]
+mod aesthetics_settings_tests;
 
 #[cfg(test)]
 mod home_options_wiring_tests {

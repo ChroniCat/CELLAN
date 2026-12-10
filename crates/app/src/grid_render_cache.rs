@@ -42,10 +42,10 @@ pub(crate) struct BaseAxesCache {
     pub hidden_rows_rev: (u64, u64),
     pub base_cols: Arc<sheetcore::layout::Axis>,
     pub base_rows: Arc<sheetcore::layout::Axis>,
-    /// Cached scaled axes `(zoom_bits, cols, rows)` derived from `(base_cols, base_rows)` so
-    /// switching tabs or sheets back to a zoomed sheet reuses the exact scaled `Arc<Axis>`
+    /// Cached scaled axes `(scale_key, cols, rows)` derived from `(base_cols, base_rows)` so
+    /// switching tabs or sheets back to a zoomed/density-scaled sheet reuses the exact scaled `Arc<Axis>`
     /// (preserving `cols.revision()` / `rows.revision()` for Tier-2 viewport cache hits).
-    pub scaled: Option<(u32, Arc<sheetcore::layout::Axis>, Arc<sheetcore::layout::Axis>)>,
+    pub scaled: Option<(u64, Arc<sheetcore::layout::Axis>, Arc<sheetcore::layout::Axis>)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -901,7 +901,12 @@ impl QuadrantBorderBuilder {
         }
     }
 
-    fn emit_axis_runs(lines: &mut HashMap<i32, Vec<(i32, i32, Border)>>, horizontal: bool, mesh: &mut Mesh) {
+    fn emit_axis_runs(
+        lines: &mut HashMap<i32, Vec<(i32, i32, Border)>>,
+        horizontal: bool,
+        pal: crate::theme::ThemePalette,
+        mesh: &mut Mesh,
+    ) {
         let mut keys: Vec<i32> = lines.keys().copied().collect();
         keys.sort_unstable();
         for fixed in keys {
@@ -936,11 +941,11 @@ impl QuadrantBorderBuilder {
                     if s0 == cur.1 && bd.style == cur.2.style && bd.color == cur.2.color {
                         cur.1 = s1;
                     } else {
-                        Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
+                        Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal, pal);
                         cur = (s0, s1, bd);
                     }
                 }
-                Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
+                Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal, pal);
             } else {
                 let mut pts: Vec<i32> = Vec::with_capacity(deduped.len() * 2);
                 for &(s0, s1, _) in &deduped {
@@ -979,22 +984,30 @@ impl QuadrantBorderBuilder {
                                 c.1 = p1;
                                 continue;
                             }
-                            Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
+                            Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal, pal);
                         }
                         cur = Some((p0, p1, bd));
                     } else if let Some(c) = cur.take() {
-                        Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
+                        Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal, pal);
                     }
                 }
                 if let Some(c) = cur {
-                    Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
+                    Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal, pal);
                 }
             }
         }
     }
 
     #[inline]
-    fn append_seg(mesh: &mut Mesh, fixed_q: i32, a_q: i32, b_q: i32, bd: &Border, horizontal: bool) {
+    fn append_seg(
+        mesh: &mut Mesh,
+        fixed_q: i32,
+        a_q: i32,
+        b_q: i32,
+        bd: &Border,
+        horizontal: bool,
+        pal: crate::theme::ThemePalette,
+    ) {
         let f = Self::uq(fixed_q);
         let a = Self::uq(a_q);
         let b = Self::uq(b_q);
@@ -1003,17 +1016,22 @@ impl QuadrantBorderBuilder {
         } else {
             (egui::pos2(f, a), egui::pos2(f, b))
         };
-        let col = crate::border_lines::resolve_border_color(bd.color);
+        let col = crate::border_lines::resolve_border_color_for_theme(bd.color, pal);
         crate::border_lines::append_to_mesh(mesh, p0, p1, bd.style, col, 1.0);
     }
 
-    pub fn finish(mut self) -> Option<Arc<Mesh>> {
+    #[allow(dead_code)]
+    pub fn finish(self) -> Option<Arc<Mesh>> {
+        self.finish_with_palette(crate::theme::palette())
+    }
+
+    pub fn finish_with_palette(mut self, pal: crate::theme::ThemePalette) -> Option<Arc<Mesh>> {
         if self.horiz.is_empty() && self.vert.is_empty() {
             return None;
         }
         let mut mesh = Mesh::default();
-        Self::emit_axis_runs(&mut self.horiz, true, &mut mesh);
-        Self::emit_axis_runs(&mut self.vert, false, &mut mesh);
+        Self::emit_axis_runs(&mut self.horiz, true, pal, &mut mesh);
+        Self::emit_axis_runs(&mut self.vert, false, pal, &mut mesh);
         (!mesh.is_empty()).then(|| Arc::new(mesh))
     }
 }

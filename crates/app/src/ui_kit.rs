@@ -14,8 +14,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Excel 绿色（单元格选区及主题强调色）。
-pub const ACCENT: Color32 = Color32::from_rgb(33, 115, 70);
+/// CELLAN 品牌主强调色默认值（极光钴蓝 Aurora Cobalt `#2563EB`，与 `theme::AppAccent::Cobalt` 一致）。
+pub const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
 /// 分区分隔线 / 控件边框
 pub const BORDER: Color32 = Color32::from_rgb(208, 208, 208);
 
@@ -6142,7 +6142,6 @@ pub fn toast_shadow(pal: crate::theme::ThemePalette, alpha_scale: f32) -> egui::
 }
 
 /// 悬浮通知气泡语义等级（供 `draw_floating_toast` 使用）。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastLevel {
     Info,
@@ -6154,7 +6153,6 @@ pub enum ToastLevel {
 /// 悬浮胶囊通知组件：语义边框 + 弥散阴影 + cubic-out 淡入/上滑与退场动画（高对比度与 `SC_SHOT` 下零动画瞬达）。
 ///
 /// 返回 `true` 表示当前仍处于可见期；超过 `duration` 或消息为空时返回 `false` 供调用方清理状态。
-#[allow(dead_code)]
 pub fn draw_floating_toast(
     ctx: &egui::Context,
     id: egui::Id,

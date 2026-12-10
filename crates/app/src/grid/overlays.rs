@@ -89,7 +89,7 @@ impl SheetApp {
         let resp = surface.response;
         // 远端同事实时选区光标与单元格编辑锁定名牌（显示同事 ID + 禁用锁定标识；锁格斜纹覆盖层画在顶层以保护 viewport_hit）
         {
-            let grid_pal = theme::palette();
+            let grid_pal = self.effective_grid_palette();
             let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
             let min_vx = origin.x + head_w;
             let min_vy = origin.y + hh;
@@ -318,7 +318,7 @@ impl SheetApp {
         let painter = surface.painter;
         let resp = surface.response;
         let readonly = surface.readonly;
-        let grid_pal = theme::palette();
+        let grid_pal = self.effective_grid_palette();
         // Ctrl+点击追加的选区：通过缓存的 SelectionIndex 按当前可视行带二分裁剪，
         // 并把各象限可见矩形合批到单个 egui::Mesh，彻底消除数千碎片选区每帧 O(K) 全扫与大量 Shape 细分。
         if !self.doc.view.extra_sel.is_empty() {

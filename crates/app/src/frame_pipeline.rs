@@ -377,6 +377,7 @@ pub(crate) trait FramePipelineHost {
     fn draw_ribbon_tab_file(&mut self, ui: &mut egui::Ui);
     fn draw_ribbon_tabs(&mut self, ui: &mut egui::Ui);
     fn draw_ribbon_body(&mut self, ui: &mut egui::Ui);
+    fn draw_compact_ribbon_bar(&mut self, ui: &mut egui::Ui);
     fn is_delegated_collab_client(&self) -> bool;
     fn command_enabled(&self, action: &str) -> bool;
     fn command_exec(&mut self, action: &str, ctx: &egui::Context);
@@ -502,6 +503,75 @@ pub(crate) fn run_frame(
 // 4. Phase 1 & Phase 2
 // ============================================================================
 
+#[derive(Clone, Debug)]
+struct FloatingToastState {
+    message: String,
+    level: ui_kit::ToastLevel,
+    started_at: f64,
+    duration: f32,
+}
+
+impl Default for FloatingToastState {
+    fn default() -> Self {
+        Self {
+            message: String::new(),
+            level: ui_kit::ToastLevel::Info,
+            started_at: 0.0,
+            duration: 0.0,
+        }
+    }
+}
+
+fn floating_toast_state_id() -> egui::Id {
+    egui::Id::new("cellan_floating_toast_state")
+}
+
+/// 推入一条轻量化悬浮反馈通知（存入 `egui::Context` 临时数据槽，零新增 `SheetApp` 顶层字段）。
+pub(crate) fn push_floating_toast(
+    ctx: &egui::Context,
+    message: impl Into<String>,
+    level: ui_kit::ToastLevel,
+    duration: f32,
+) {
+    let msg = message.into();
+    if msg.trim().is_empty() || !duration.is_finite() || duration <= 0.0 {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            floating_toast_state_id(),
+            FloatingToastState {
+                message: msg,
+                level,
+                started_at: now,
+                duration,
+            },
+        );
+    });
+    ctx.request_repaint();
+}
+
+fn draw_active_floating_toast(ctx: &egui::Context) {
+    let Some(state) = ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id()))
+    else {
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    let elapsed = (now - state.started_at).max(0.0) as f32;
+    let active = ui_kit::draw_floating_toast(
+        ctx,
+        egui::Id::new("cellan_floating_toast_overlay"),
+        &state.message,
+        state.level,
+        elapsed,
+        state.duration,
+    );
+    if !active {
+        ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+    }
+}
+
 /// 计算当前帧生效的 `pixels_per_point`：`SC_PPP` 环境变量覆写始终优先，
 /// 否则在操作系统原生 DPI（`native_ppp`）之上叠加用户「界面缩放」百分比（安全夹紧 `90..=150`）。
 pub(crate) fn compute_effective_ppp(
@@ -547,9 +617,11 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             win_chrome::invalidate_system_theme_cache();
         }
         let resolved_theme = pref_theme.resolve();
-        let theme_accent_key = ((pref_accent as u8) << 4) | (resolved_theme as u8);
+        let paper_in_dark = st.app.prefs.paper_canvas_in_dark;
+        let theme_accent_key =
+            (u8::from(paper_in_dark) << 7) | ((pref_accent as u8) << 4) | (resolved_theme as u8);
         if st.app.theme_applied != Some(theme_accent_key) {
-            let switched = st.app.theme_applied.is_some();
+            let prev_key = st.app.theme_applied;
             theme::apply_app_theme_and_accent(ctx, resolved_theme, pref_accent);
             #[cfg(windows)]
             {
@@ -575,9 +647,63 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 );
             }
             st.app.theme_applied = Some(theme_accent_key);
-            if switched {
+            if let Some(prev) = prev_key {
                 st.caches.cf_inputs.grid.cells.clear();
                 *st.doc_gen = st.doc_gen.wrapping_add(1);
+                let prev_theme = prev & 0x0f;
+                let prev_accent = (prev >> 4) & 0x07;
+                let prev_paper = (prev >> 7) != 0;
+                let toast_msg = if prev_theme != (resolved_theme as u8) {
+                    if crate::i18n::is_en() {
+                        format!("Theme: {}", resolved_theme.label())
+                    } else {
+                        format!("已切换主题：{}", resolved_theme.label())
+                    }
+                } else if prev_accent != (pref_accent as u8) {
+                    if crate::i18n::is_en() {
+                        format!("Accent: {}", pref_accent.label())
+                    } else {
+                        format!("已切换强调色：{}", pref_accent.label())
+                    }
+                } else if prev_paper != paper_in_dark {
+                    if paper_in_dark {
+                        crate::i18n::pick("深色纸张画布：已开启", "Paper canvas in Dark: On")
+                            .to_string()
+                    } else {
+                        crate::i18n::pick("深色纸张画布：已关闭", "Paper canvas in Dark: Off")
+                            .to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                if !toast_msg.is_empty() {
+                    push_floating_toast(ctx, toast_msg, ui_kit::ToastLevel::Success, 1.8);
+                }
+            }
+        }
+        // 监听画布行高密度与单行精简功能区切换（借用 Context 临时槽，零新增 SheetApp 字段）
+        let cur_layout_prefs = (st.app.prefs.grid_density, st.app.prefs.compact_ribbon);
+        let prev_layout_prefs = ctx.data_mut(|d| {
+            let id = egui::Id::new("cellan_layout_prefs_obs");
+            let prev = d.get_temp::<(u8, bool)>(id);
+            d.insert_temp(id, cur_layout_prefs);
+            prev
+        });
+        if let Some((prev_density, prev_compact)) = prev_layout_prefs {
+            if prev_density != cur_layout_prefs.0 {
+                let lbl = match cur_layout_prefs.0 {
+                    0 => crate::i18n::pick("画布行高密度：紧凑", "Row density: Compact"),
+                    2 => crate::i18n::pick("画布行高密度：舒适", "Row density: Comfortable"),
+                    _ => crate::i18n::pick("画布行高密度：标准", "Row density: Standard"),
+                };
+                push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
+            } else if prev_compact != cur_layout_prefs.1 {
+                let lbl = if cur_layout_prefs.1 {
+                    crate::i18n::pick("功能区模式：单行精简", "Ribbon: Compact")
+                } else {
+                    crate::i18n::pick("功能区模式：标准展开", "Ribbon: Standard")
+                };
+                push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
             }
         }
         // 持久化主窗口大小、位置与最大化状态（跳过测试/无头探测/最小化；400ms 防抖避免拖窗时每帧写盘）
@@ -1661,10 +1787,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     if !host.ctx().workspace.show_start {
         let ribbon_pal = theme::palette();
         let ribbon_dark = ribbon_pal.theme.is_dark();
+        let compact_ribbon = host.ctx().app.prefs.compact_ribbon;
+        let ribbon_body_h = if compact_ribbon {
+            crate::tokens::surface::COMPACT_RIBBON_H
+        } else {
+            ui_kit::RIBBON_BODY_H
+        };
         let panel_h = if host.ctx().chrome.ribbon_collapsed {
             ui_kit::TAB_H + 6.0
         } else {
-            2.0 + ui_kit::TAB_H + 3.0 + ui_kit::RIBBON_BODY_H + 6.0
+            2.0 + ui_kit::TAB_H + 3.0 + ribbon_body_h + 6.0
         };
         egui::TopBottomPanel::top("ribbon")
             .show_separator_line(false)
@@ -2150,32 +2282,42 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             let avail = ui.max_rect();
                             let card = Rect::from_min_size(
                                 avail.min,
-                                Vec2::new(avail.width(), ui_kit::RIBBON_BODY_H),
+                                Vec2::new(avail.width(), ribbon_body_h),
                             );
-                            let body_rect = Rect::from_min_max(
-                                egui::pos2(card.left() + 8.0, card.top()),
-                                egui::pos2(card.right() - 8.0, card.bottom()),
-                            );
-                            let mut body_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(body_rect)
-                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                            );
-                            body_ui.set_clip_rect(body_rect);
-                            egui::ScrollArea::horizontal()
-                                .id_salt("ribbon_scroll")
-                                .auto_shrink([false, false])
-                                .max_height(ui_kit::RIBBON_BODY_H)
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                )
-                                .show(&mut body_ui, |ui| {
-                                    ui.set_height(ui_kit::RIBBON_BODY_H);
-                                    ui.horizontal_top(|ui| {
-                                        ui.add_space(10.0);
-                                        host.draw_ribbon_body(ui);
+                            if compact_ribbon {
+                                let mut body_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(card)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                body_ui.set_clip_rect(card);
+                                host.draw_compact_ribbon_bar(&mut body_ui);
+                            } else {
+                                let body_rect = Rect::from_min_max(
+                                    egui::pos2(card.left() + 8.0, card.top()),
+                                    egui::pos2(card.right() - 8.0, card.bottom()),
+                                );
+                                let mut body_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(body_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                body_ui.set_clip_rect(body_rect);
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("ribbon_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(ui_kit::RIBBON_BODY_H)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .show(&mut body_ui, |ui| {
+                                        ui.set_height(ui_kit::RIBBON_BODY_H);
+                                        ui.horizontal_top(|ui| {
+                                            ui.add_space(10.0);
+                                            host.draw_ribbon_body(ui);
+                                        });
                                     });
-                                });
+                            }
                             ui.allocate_rect(card, Sense::hover());
                         });
                 }
@@ -3618,7 +3760,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         zr.center(),
                         Align2::CENTER_CENTER,
                         ztext,
-                        FontId::proportional(11.0),
+                        FontId::monospace(11.0),
                         status_pal.text,
                     );
                     ui_kit::focus_ring(ui, &zresp, zr, 3.0);
@@ -4510,7 +4652,10 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
     let pre_center_chrome = host.center_chrome_key();
     let pre_editing_some = host.ctx().editing.is_some();
 
-    let center_pal = theme::palette();
+    let center_pal = crate::grid::effective_grid_palette(
+        theme::palette(),
+        host.ctx().app.prefs.paper_canvas_in_dark,
+    );
     let show_start_panel = host.ctx().workspace.show_start;
     egui::CentralPanel::default()
         .frame(if show_start_panel {
@@ -4889,7 +5034,8 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                         Color32::from_gray(110),
                     );
                 }
-                host.commit_edit_before_close(ctx);
+                draw_active_floating_toast(ctx);
+    host.commit_edit_before_close(ctx);
                 return;
             }
         }
@@ -5017,6 +5163,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             }
         }
     }
+    draw_active_floating_toast(ctx);
     host.commit_edit_before_close(ctx);
     host.advance_save_and_exit(ctx);
     if debug_flags::has_any_sc() {

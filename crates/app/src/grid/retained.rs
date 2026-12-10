@@ -16,6 +16,7 @@ pub(crate) struct CellRenderCtx<'a> {
     pub(crate) locks: &'a sheetcore::sync::LockTable,
     pub(crate) has_notes: bool,
     pub(crate) cf_map: &'a std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>,
+    pub(crate) grid_pal: theme::ThemePalette,
     pub(crate) painter: &'a egui::Painter,
 }
 
@@ -23,7 +24,6 @@ pub(crate) struct CellRenderCtx<'a> {
 /// 返回亮色纸张画布 (`grid_bg` / `grid_line` / `default_cell_text`)，同时完整保留深色应用外壳配色；
 /// 高对比度、浅色与护眼主题始终原样返回。
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn effective_grid_palette(
     pal: theme::ThemePalette,
     paper_canvas_in_dark: bool,
@@ -45,7 +45,6 @@ pub(crate) fn effective_grid_palette(
 /// - `1`（标准 Standard，默认）：`1.0`
 /// - `2`（舒适 Comfortable）：`1.18`
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn density_row_scale(density: u8) -> f32 {
     match density {
         0 => 0.92,
@@ -74,7 +73,7 @@ pub(super) fn hyperlink_color(pal: theme::ThemePalette) -> Color32 {
 pub(super) fn note_triangle_color(pal: theme::ThemePalette) -> Color32 {
     match pal.theme {
         theme::AppTheme::HighContrast => pal.err_fg,
-        theme::AppTheme::Dark => Color32::from_rgb(248, 113, 113),
+        theme::AppTheme::Dark if is_dark_canvas(pal) => Color32::from_rgb(248, 113, 113),
         _ => Color32::from_rgb(208, 32, 32),
     }
 }
@@ -949,7 +948,7 @@ impl SheetApp {
         spark_idx: Option<usize>,
     ) -> grid_render_cache::PreparedCell {
         let sh = rc.wb.sheet(rc.sheet_idx);
-        let pal = theme::palette();
+        let pal = rc.grid_pal;
         let ov = rc.cf_map.get(&(r, c));
         let sid = sh.style_of(r, c);
         let st = rc.wb.styles.get(sid);
@@ -1031,7 +1030,7 @@ impl SheetApp {
         let diagonal = st.diagonal.as_ref().map(|d| {
             (
                 sheetcore::style::Border::from_ooxml_name(&d.style),
-                border_lines::resolve_border_color(d.color),
+                border_lines::resolve_border_color_for_theme(d.color, pal),
                 d.up,
                 d.down,
             )
@@ -1883,7 +1882,7 @@ impl SheetApp {
             Self::append_pattern_to_mesh(fills_mesh, rect, pat);
         }
         if let Some(bar) = entry.cf_bar {
-            let _ = append_cf_data_bar_to_mesh(fills_mesh, rect, bar, theme::palette());
+            let _ = append_cf_data_bar_to_mesh(fills_mesh, rect, bar, rc.grid_pal);
         }
         if let Some((kind, col, up, down)) = entry.diagonal {
             if up {
@@ -2295,7 +2294,7 @@ impl SheetApp {
                 quad_clip,
                 egui::Shape::convex_polygon(
                     vec![egui::pos2(rx - 7.0, ry), egui::pos2(rx, ry), egui::pos2(rx, ry + 7.0)],
-                    note_triangle_color(theme::palette()),
+                    note_triangle_color(rc.grid_pal),
                     Stroke::NONE,
                 ),
             );

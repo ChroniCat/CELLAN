@@ -383,9 +383,9 @@ impl SheetApp {
                 (cst.halign, cst.valign, is_num, is_bool)
             };
             let mut rendered_editor_rect = rect;
+            let pal = self.effective_grid_palette();
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 主题网格底 + 0px 锐角 2px 主题内描边
-                let pal = theme::palette();
                 let shadow = egui::epaint::Shadow {
                     offset: [0, 2],
                     blur: 6,

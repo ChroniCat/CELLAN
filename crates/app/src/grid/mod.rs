@@ -384,7 +384,7 @@ impl SheetApp {
         visible: VisibleCells<'_>,
         font_zoom: f32,
     ) {
-        let pal = crate::theme::palette();
+        let pal = self.effective_grid_palette();
         if self.editor.flash_ghost.is_some() {
             if !self.flash_ghost_current() {
                 self.clear_flash_ghost();
@@ -624,18 +624,27 @@ impl SheetApp {
         self.doc.view.scroll.y = sy.clamp(0.0, hard_max_y);
     }
 
+    /// 解析当前生效的网格画布调色板（支持深色模式下开启「保留亮色表格纸张」`paper_canvas_in_dark`）。
+    #[inline]
+    pub(crate) fn effective_grid_palette(&self) -> theme::ThemePalette {
+        effective_grid_palette(theme::palette(), self.app.prefs.paper_canvas_in_dark)
+    }
+
     /// 当前表的显示版式：隐藏的行/列按 0 尺寸（和 Excel 一样，不是删数据）
     pub(crate) fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
         let s = self.wb.sheet(self.sheet_idx);
-        // UI-12：缩放只作用于表格几何（行高/列宽/命中），不回写模型，也不缩放功能区。
+        // UI-12：缩放与画布行高密度只作用于表格几何（行高/列宽/命中），不回写模型，也不缩放功能区。
         let z = self.doc.view.zoom.clamp(0.1, 4.0);
+        let row_density = density_row_scale(self.app.prefs.grid_density);
+        let row_z = z * row_density;
+        let scale_key = u64::from(z.to_bits()) | (u64::from(row_density.to_bits()) << 32);
         let revisions = [
             s.cols.revision(),
             s.rows.revision(),
             s.hidden_cols.revision(),
             s.hidden_rows.revision(),
             s.hidden_rows_user.revision(),
-            u64::from(z.to_bits()),
+            scale_key,
         ];
         if let Some(cache) = self.caches.view_axes_cache.borrow().as_ref() {
             if cache.revisions == revisions {
@@ -643,7 +652,7 @@ impl SheetApp {
             }
         }
         // 二级基础轴缓存（`z = 1.0`）：
-        // 1) 连续滚轮缩放时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
+        // 1) 连续滚轮缩放/密度切换时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
         // 2) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
         let (cols, rows) = {
             let cached = self.caches.normal_page_breaks.stash_and_take_base_axes(s.identity);
@@ -672,8 +681,7 @@ impl SheetApp {
                 r_axis.hide_hidden(&s.hidden_rows_user);
                 std::sync::Arc::new(r_axis)
             };
-            let z_bits = z.to_bits();
-            let (cols, rows, scaled) = if (z - 1.0).abs() < 1e-6 {
+            let (cols, rows, scaled) = if (z - 1.0).abs() < 1e-6 && (row_density - 1.0).abs() < 1e-6 {
                 let kept_scaled = if cols_hit && rows_hit {
                     cached.and_then(|b| b.scaled)
                 } else {
@@ -685,14 +693,22 @@ impl SheetApp {
                 && let Some((sc, sr)) = cached
                     .as_ref()
                     .and_then(|b| b.scaled.as_ref())
-                    .filter(|(zb, _, _)| *zb == z_bits)
+                    .filter(|(sk, _, _)| *sk == scale_key)
                     .map(|(_, sc, sr)| (sc.clone(), sr.clone()))
             {
-                (sc.clone(), sr.clone(), Some((z_bits, sc, sr)))
+                (sc.clone(), sr.clone(), Some((scale_key, sc, sr)))
             } else {
-                let sc = std::sync::Arc::new(base_cols.scaled(z));
-                let sr = std::sync::Arc::new(base_rows.scaled(z));
-                (sc.clone(), sr.clone(), Some((z_bits, sc, sr)))
+                let sc = if (z - 1.0).abs() < 1e-6 {
+                    base_cols.clone()
+                } else {
+                    std::sync::Arc::new(base_cols.scaled(z))
+                };
+                let sr = if (row_z - 1.0).abs() < 1e-6 {
+                    base_rows.clone()
+                } else {
+                    std::sync::Arc::new(base_rows.scaled(row_z))
+                };
+                (sc.clone(), sr.clone(), Some((scale_key, sc, sr)))
             };
             *self.caches.normal_page_breaks.base_axes.borrow_mut() =
                 Some(grid_render_cache::BaseAxesCache {
@@ -829,7 +845,7 @@ impl SheetApp {
         } else {
             0.0
         };
-        let grid_pal = theme::palette();
+        let grid_pal = self.effective_grid_palette();
         painter.rect_filled(resp.rect, 0.0, grid_pal.grid_bg);
 
         // 版式快照：列宽/行高随文件而变；被筛选/手动隐藏的行列按 0 尺寸处理
@@ -880,7 +896,11 @@ impl SheetApp {
                 let scale_y = if self.app.wheel_scroll_lines == u32::MAX {
                     (avail.y * 0.85) / 50.0
                 } else {
-                    (self.app.wheel_scroll_lines.max(1) as f32 * ROW_H * self.doc.view.zoom) / 50.0
+                    (self.app.wheel_scroll_lines.max(1) as f32
+                        * ROW_H
+                        * self.doc.view.zoom
+                        * density_row_scale(self.app.prefs.grid_density))
+                        / 50.0
                 };
                 let delta = if shift && d.x.abs() < 0.5 {
                     Vec2::new(-d.y * scale_y, 0.0)
@@ -1447,7 +1467,7 @@ impl SheetApp {
             painter.rect_filled(
                 Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h)),
                 0.0,
-                theme::palette().grid_bg,
+                grid_pal.grid_bg,
             );
         }
         let has_notes = !self.wb.sheet(self.sheet_idx).notes.is_empty();
@@ -1526,7 +1546,9 @@ impl SheetApp {
                 tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
                 pivots_fp,
                 sparklines_len: sh.sparklines.len(),
-                theme: theme::current_theme() as u8,
+                theme: (theme::current_theme() as u8)
+                    | ((theme::current_accent() as u8) << 4)
+                    | (u8::from(self.app.prefs.paper_canvas_in_dark) << 7),
                 filter_fp: filter_headers.fingerprint,
             }
         };
@@ -1661,7 +1683,7 @@ impl SheetApp {
                 }
             }
             let tbl_border = grid_pal.accent;
-            let tbl_hdr_sep = if grid_pal.theme.is_dark() { grid_pal.card_border } else { grid_pal.grid_bg };
+            let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
             for t in &self.wb.sheet(si).tables {
                 let (r1, c1, r2, c2) = t.range;
                 let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
@@ -1702,6 +1724,7 @@ impl SheetApp {
                     locks: &self.doc.collab.locks,
                     has_notes,
                     cf_map: &cf_map,
+                    grid_pal,
                     painter: &painter,
                 };
                 let mut fills_mesh = egui::Mesh::default();
@@ -1823,11 +1846,11 @@ impl SheetApp {
                     body_rec.push(body_clip, egui::Shape::mesh(fills_mesh));
                 }
                 text_rec.flush_into(&mut body_rec);
-                if let Some(bmesh) = border_builder.finish() {
+                if let Some(bmesh) = border_builder.finish_with_palette(grid_pal) {
                     body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
                 }
                 let tbl_border = grid_pal.accent;
-                let tbl_hdr_sep = if grid_pal.theme.is_dark() { grid_pal.card_border } else { grid_pal.grid_bg };
+                let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
                 for t in &self.wb.sheet(si).tables {
                     let (r1, c1, r2, c2) = t.range;
                     let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));

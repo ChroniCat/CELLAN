@@ -111,11 +111,16 @@ impl SheetApp {
         } else {
             &mut self.interaction.row_drag
         };
+        let axis_scale = if columns {
+            self.doc.view.zoom
+        } else {
+            self.doc.view.zoom * crate::grid::density_row_scale(self.app.prefs.grid_density)
+        };
         let Some(d) = drag else { return };
         let raw = if columns {
-            d.start_size + (pos.x - d.start_pos) / self.doc.view.zoom
+            d.start_size + (pos.x - d.start_pos) / axis_scale
         } else {
-            d.start_size + (pos.y - d.start_pos) / self.doc.view.zoom
+            d.start_size + (pos.y - d.start_pos) / axis_scale
         };
         // Dragging past 1 model px collapses the column/row to 0 (hidden), matching Excel/WPS.
         let size = if raw <= 1.0 {
@@ -134,7 +139,7 @@ impl SheetApp {
             d.targets
                 .iter()
                 .filter(|(i, _)| unhiding || base.size(*i) > 0.)
-                .map(|&(i, _)| (i, size * self.doc.view.zoom)),
+                .map(|&(i, _)| (i, size * axis_scale)),
         );
         d.preview = Some((size, Arc::new(preview)));
         self.status = if size <= 0.0 {

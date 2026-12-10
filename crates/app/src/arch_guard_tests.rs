@@ -2209,8 +2209,6 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
 /// `page_setup.rs`、`data_dialogs_ui.rs`、`pivot_ui/options_dialog.rs`、`app_dialogs/formulas.rs`、
 /// `pivot_ui/grid_filter.rs`、`pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
 const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/app_dialogs/data.rs", 12),
-    ("crates/app/src/app_dialogs/objects.rs", 7),
     ("crates/app/src/audit_ui.rs", 1),
     ("crates/app/src/chart_ui.rs", 21),
     ("crates/app/src/command_palette.rs", 1),
@@ -2225,13 +2223,9 @@ const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/pivot_desktop.rs", 2),
     ("crates/app/src/pivot_ui.rs", 8),
     ("crates/app/src/pivot_ui/calc_dialogs.rs", 4),
-    ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/pivot_ui/wps_interact.rs", 6),
     ("crates/app/src/print_studio.rs", 4),
     ("crates/app/src/ribbon/ui.rs", 3),
-    ("crates/app/src/small_dialogs/cell_sheet.rs", 8),
-    ("crates/app/src/small_dialogs/review_security.rs", 1),
-    ("crates/app/src/small_dialogs/what_if_formula.rs", 14),
     ("crates/app/src/solver.rs", 4),
     ("crates/app/src/spark_edit.rs", 2),
     ("crates/app/src/workbook_views.rs", 2),
@@ -2605,11 +2599,17 @@ fn bare_text_edit_must_use_ui_kit() {
 
     for migrated in [
         "crates/app/src/ai_agent.rs",
+        "crates/app/src/app_dialogs/data.rs",
+        "crates/app/src/app_dialogs/objects.rs",
         "crates/app/src/canvas_objects.rs",
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/pivot_ui/grid_filter.rs",
         "crates/app/src/pivot_ui/grid_filter/dialogs.rs",
+        "crates/app/src/pivot_ui/slicer_ui.rs",
         "crates/app/src/shape_ui.rs",
+        "crates/app/src/small_dialogs/cell_sheet.rs",
+        "crates/app/src/small_dialogs/review_security.rs",
+        "crates/app/src/small_dialogs/what_if_formula.rs",
     ] {
         assert!(
             !BARE_TEXT_EDIT_BASELINE.iter().any(|&(f, _)| f == migrated),

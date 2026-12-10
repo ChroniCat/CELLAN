@@ -28,7 +28,7 @@ impl SheetApp {
         let (body_x,body_y) = (view.x.body_start,view.y.body_start);
         let (off_x,is_split) = (view.x.scroll,view.split);
         let si = self.sheet_idx;
-        let grid_pal = theme::palette();
+        let grid_pal = self.effective_grid_palette();
         let net_site = self.net.as_ref().map(|n| n.site);
         let ppp = ctx.pixels_per_point().max(1.0);
         // 冻结区单元格（覆盖在主体之上）
@@ -268,6 +268,7 @@ impl SheetApp {
                         locks: &self.doc.collab.locks,
                         has_notes,
                         cf_map: &cf_map,
+                        grid_pal,
                         painter: &painter,
                     };
                     if fx > 0 && clip_left.width() > 0.0 && clip_left.height() > 0.0 {
@@ -370,7 +371,7 @@ impl SheetApp {
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_left, egui::Shape::mesh(fills)); }
                         texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_left, egui::Shape::Mesh(bm)); }
+                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_left, egui::Shape::Mesh(bm)); }
                     }
                     if fy > 0 && clip_top.width() > 0.0 && clip_top.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
@@ -472,7 +473,7 @@ impl SheetApp {
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_top, egui::Shape::mesh(fills)); }
                         texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_top, egui::Shape::Mesh(bm)); }
+                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_top, egui::Shape::Mesh(bm)); }
                     }
                     if fx > 0 && fy > 0 && clip_corner.width() > 0.0 && clip_corner.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
@@ -562,7 +563,7 @@ impl SheetApp {
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_corner, egui::Shape::mesh(fills)); }
                         texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_corner, egui::Shape::Mesh(bm)); }
+                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_corner, egui::Shape::Mesh(bm)); }
                     }
                 }
                 frozen_rec.replay_into(&painter);

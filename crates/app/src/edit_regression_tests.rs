@@ -12735,14 +12735,24 @@ fn five_interaction_states_are_visually_distinct() {
         "hover 态误用了 pressed 底色"
     );
     assert!(has(&press, crate::ui_kit::PRESSED), "pressed 没有用 PRESSED 底色");
-    assert!(has(&sel, crate::ui_kit::ACCENT), "selected 没有用 ACCENT 填充");
+    let accent = crate::theme::palette().accent;
+    assert_eq!(
+        crate::ui_kit::ACCENT,
+        crate::theme::palette_for_accent(
+            crate::theme::AppTheme::Light,
+            crate::theme::AppAccent::Cobalt
+        )
+        .accent,
+        "ui_kit::ACCENT 必须与默认极光钴蓝强调色一致"
+    );
+    assert!(has(&sel, accent), "selected 没有用当前主题强调色填充");
 
-    // focus：必须有主题绿描边圈（1.5px），并且不是填充色块
+    // focus：必须有主题强调色描边圈（1.5px），并且不是填充色块
     assert!(
         foc
             .strokes
             .iter()
-            .any(|(_, c, w)| *c == crate::ui_kit::ACCENT && *w >= 1.0),
+            .any(|(_, c, w)| *c == accent && *w >= 1.0),
         "focus 态没有焦点圈：{:?}",
         foc.strokes
     );
@@ -12765,7 +12775,7 @@ fn five_interaction_states_are_visually_distinct() {
         ("静止", Color32::WHITE),
         ("hover", crate::ui_kit::HOVER),
         ("pressed", crate::ui_kit::PRESSED),
-        ("selected", crate::ui_kit::ACCENT),
+        ("selected", accent),
         ("disabled", crate::ui_kit::DISABLED),
     ];
     for i in 0..states.len() {

@@ -49,6 +49,7 @@ pub(crate) fn resolve_border_color_for_theme(
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn resolve_border_color(rgb: [u8; 3]) -> Color32 {
     resolve_border_color_for_theme(rgb, crate::theme::palette())
 }
