@@ -3,6 +3,10 @@
 use serde_json::{Value, json};
 
 mod rules;
+mod dispatch;
+mod templates;
+pub(crate) use dispatch::Job;
+pub(crate) use templates::{TemplateAction, template_action};
 pub(crate) use rules::{Requirements, Rules};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

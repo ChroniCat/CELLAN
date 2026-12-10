@@ -11,7 +11,7 @@ use crate::ai_sandbox::io_helpers::parse_col_0based;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[derive(Deserialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
     pub(crate) path: Option<String>,
@@ -68,6 +68,7 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Table {
     rows: Vec<Value>,
     start: usize,

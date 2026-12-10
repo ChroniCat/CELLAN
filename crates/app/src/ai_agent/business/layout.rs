@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
 pub(super) struct Layout {
     pub(super) header: usize,
     pub(super) depth: usize,

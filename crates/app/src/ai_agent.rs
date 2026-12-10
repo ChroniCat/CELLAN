@@ -860,6 +860,7 @@ use transport::RequestCancel;
 
 fn spawn_completion_round(
     cfg: AiConfig,
+    job: Option<business::plan::Job>,
     wire: Vec<JsonValue>,
     cancel: Arc<RequestCancel>,
     wake_ctx: Option<egui::Context>,
@@ -873,9 +874,11 @@ fn spawn_completion_round(
                 return;
             }
         };
-        let req_json = protocol::completion_request(&ep, &cfg.model, wire, cfg.native_tools);
         #[cfg(test)]
-        let req_json = model_eval::meter_request(&cfg, req_json);
+        let observations = model_eval::observations(&wire);
+        let req_json = protocol::completion_request(&ep, &cfg.model, wire, cfg.native_tools, job);
+        #[cfg(test)]
+        let req_json = model_eval::meter_request(&cfg, req_json, observations);
         let body = req_json.to_string();
         let res = transport::stream_post(
             &ep,

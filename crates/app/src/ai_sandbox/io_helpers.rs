@@ -468,23 +468,14 @@ pub fn read_table_json_with_progress(
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<JsonValue, GuardError> {
-    read_table_impl(mounts, virtual_path, sheet, max_rows, max_cols, progress, cancel, false)
+    read_table_impl(mounts, virtual_path, sheet, max_rows, max_cols, progress, cancel, false, None)
 }
 
-// Analysis must see every row. Check the shape before allocating the dense Excel
-// grid and retain source coordinates even when the used range starts far down.
-pub(super) fn read_analysis_table(
-    mounts: &mut ReadOnlyMounts,
-    virtual_path: &str,
-    sheet: Option<&str>,
-    progress: Option<&SandboxProgress>,
-    cancel: Option<&SandboxCancel>,
-) -> Result<JsonValue, GuardError> {
-    read_table_impl(mounts, virtual_path, sheet, HARD_TABLE_MAX_ROWS, HARD_TABLE_MAX_COLS, progress, cancel, true)
-}
-
+// The optional snapshot was read from the current authorized mount. Always
+// decode the very bytes that were fingerprinted, avoiding a second open and
+// an identity/content race when a file is replaced between calls.
 #[allow(clippy::too_many_arguments)]
-fn read_table_impl(
+pub(super) fn read_table_impl(
     mounts: &mut ReadOnlyMounts,
     virtual_path: &str,
     sheet: Option<&str>,
@@ -493,6 +484,7 @@ fn read_table_impl(
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
     analysis: bool,
+    snapshot: Option<&[u8]>,
 ) -> Result<JsonValue, GuardError> {
     let check_size = |rows: usize, cols: usize| {
         if analysis && (rows > max_rows || cols > max_cols || rows.saturating_mul(cols) > 500_000) {
@@ -519,9 +511,13 @@ fn read_table_impl(
     }
 
     let ext = virtual_ext_lower(virtual_path);
+    let mut load = || match snapshot {
+        Some(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+        None => mounts.read_bytes(virtual_path, MAX_TABLE_FILE_BYTES).map(std::borrow::Cow::Owned),
+    };
     match ext.as_str() {
         "csv" | "tsv" | "txt" => {
-            let bytes = mounts.read_bytes(virtual_path, MAX_TABLE_FILE_BYTES)?;
+            let bytes = load()?;
             if is_cancelled(cancel) {
                 return Err(cancelled_guard_error());
             }
@@ -579,7 +575,7 @@ fn read_table_impl(
             }))
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
-            let bytes = mounts.read_bytes(virtual_path, MAX_TABLE_FILE_BYTES)?;
+            let bytes = load()?;
             if is_cancelled(cancel) {
                 return Err(cancelled_guard_error());
             }

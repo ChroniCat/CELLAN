@@ -725,8 +725,10 @@ impl StagedWorkbookPatch {
 
 mod business;
 mod ledgers;
+pub(crate) use ledgers::EXTENSIONS as BUSINESS_EXTENSIONS;
 mod job_rules;
-pub(crate) use job_rules::JobPolicy;
+mod reuse;
+pub(crate) use job_rules::{JobPolicy, reusable_field_name};
 mod file_workflow;
 
 #[cfg(test)]
@@ -1352,15 +1354,7 @@ impl WorkbookBridge {
                 None => return HostResponse::type_error("max_cols must be an integer"),
             },
         };
-        match io_helpers::read_table_json_with_progress(
-            &mut self.mounts,
-            vpath,
-            sheet.as_deref(),
-            max_rows,
-            max_cols,
-            self.progress.as_deref(),
-            self.cancel.as_ref(),
-        ) {
+        match self.read_attachment(vpath, sheet.as_deref(), max_rows, max_cols) {
             Ok(val) => HostResponse::ok(val),
             Err(e) => e.into(),
         }

@@ -1437,9 +1437,8 @@ fn ai_business_folder_settlement_delivers_checked_excel_in_one_tool_call() {
     respond(
         first,
         tool_event(
-            "run_python",
-            json!({"summary":"按订单核销并导出",
-        "code":"reconcile_ledgers({'folder':'/input/orders'}, {'folder':'/input/payments'}, mode='one_to_many', report='check.xlsx', verify_all=True)"}),
+            "reconcile_ledgers",
+            json!({"left":[{"folder":"/input/orders"}],"right":[{"folder":"/input/payments"}],"report":"check.xlsx"}),
         ),
     );
     chat.poll_until(|a| a.ai.confirmation_label.is_some());
@@ -1552,7 +1551,9 @@ fn ai_business_recovers_bad_mapping_once_and_skips_dependent_writes() {
     chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
     chat.app.ai.sandbox_output_dir = Some(chat._env.path("out"));
     chat.app.start_ai_prompt(
-        "合并所有附件，只要订单号与金额两列，单号对应订单号，导出 result.xlsx".into(),
+        // Exercise the general multi-call Python route, including a dependent
+        // workbook edit. A focused attachment job only accepts one native call.
+        "用 Python 合并所有附件，只要订单号与金额两列，单号对应订单号，导出 result.xlsx".into(),
     );
     let (first, _) = chat.request();
     let mut evt = tool_event(
@@ -1663,4 +1664,150 @@ fn ai_business_reuses_only_confirmed_rules_and_rechecks_new_inputs() {
     );
     chat.app.ai.clear_conversation();
     assert!(chat.app.ai.business_rules.is_none());
+}
+
+#[test]
+fn ai_business_structured_plan_uses_confirmation_and_local_template_after_new_chat() {
+    let mut chat = Conversation::new();
+    let dir = chat._env.path("inputs");
+    let out = chat._env.path("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    for id in ["a", "b"] {
+        std::fs::write(
+            dir.join(format!("{id}.csv")),
+            format!("\u{feff}订单号,金额\n{id},23\n"),
+        )
+        .unwrap();
+    }
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir.clone());
+    chat.app.ai.sandbox_output_dir = Some(out.clone());
+    chat.app
+        .start_ai_prompt("合并文件夹下所有文件，保留来源行号，导出本月.xlsx".into());
+    let (first, body) = chat.request();
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["function"]["name"], "combine_tables");
+    assert!(!body.to_string().contains("wb_insert_images"));
+    respond(
+        first,
+        tool_event(
+            "combine_tables",
+            json!({"sources":[{"folder":"/input"}],"report":"本月.xlsx"}),
+        ),
+    );
+    chat.poll_until(|a| a.ai.confirmation_label.is_some());
+    assert!(!out.join("本月.xlsx").exists());
+    assert!(
+        chat.app
+            .ai
+            .pending_python
+            .as_ref()
+            .unwrap()
+            .code
+            .contains("verify_all=True")
+    );
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (end, body) = chat.request();
+    let messages = body["messages"].as_array().unwrap();
+    let receipt: JsonValue =
+        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        receipt["combine_check"]["report_verified"], true,
+        "{receipt}"
+    );
+    let call = &messages[messages.len() - 2]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "combine_tables");
+    assert_eq!(call["id"], messages.last().unwrap()["tool_call_id"]);
+    respond(
+        end,
+        json!({"choices":[{"delta":{"content":"已合并，旧记录不应随模板发送"}}]}),
+    );
+    chat.poll_until(|a| !a.ai.busy);
+    assert!(out.join("本月.xlsx").exists());
+    let cfg = chat.app.ai.cfg.clone();
+    chat.app.ai.cfg = AiConfig::default();
+    chat.app.start_ai_prompt("保存为模板 月度合并".into());
+    assert!(!chat.app.ai.busy);
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("已在本机保存业务模板")
+    );
+    chat.app.ai.clear_conversation();
+    chat.app.start_ai_prompt("列出模板".into());
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("月度合并")
+    );
+    chat.app.ai.cfg = cfg;
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
+    chat.app
+        .start_ai_prompt("使用模板 月度合并 处理所有附件，先预览".into());
+    let (next, body) = chat.request();
+    assert_eq!(body["tools"][0]["function"]["name"], "combine_tables");
+    assert!(
+        body["tools"][0]["function"]["parameters"]["properties"]
+            .get("report")
+            .is_none()
+    );
+    assert!(!body.to_string().contains("月度合并") && !body.to_string().contains("本月.xlsx"));
+    respond(
+        next,
+        tool_event("combine_tables", json!({"sources":[{"folder":"/input"}]})),
+    );
+    let (last, body) = chat.request();
+    let r: JsonValue = serde_json::from_str(
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["combine_check"]["rows"], 2, "{r}");
+    assert_eq!(r["combine_check"]["report_created"], false);
+    respond(
+        last,
+        json!({"choices":[{"delta":{"content":"预览两条明细"}}]}),
+    );
+    chat.poll_until(|a| !a.ai.busy);
+    chat.app.start_ai_prompt("删除模板 月度合并".into());
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("已删除本机业务模板")
+    );
+    assert!(!chat.app.undo.can_undo());
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+}
+
+#[test]
+fn ai_business_scoped_job_rejects_out_of_scope_actions_before_execution() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let dir = chat._env.path("inputs");
+    std::fs::create_dir_all(&dir).unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
+    chat.app.start_ai_prompt("合并文件夹中的所有附件，只预览".into());
+    let (first, body) = chat.request();
+    assert_eq!(body["tools"][0]["function"]["name"],"combine_tables");
+    respond(first, tool_event("run_python",json!({"summary":"改表","code":"wb_set_cell(1,1,42)"})));
+    let (second, body) = chat.request();
+    assert!(body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("整批未执行"));
+    assert!(!chat.app.undo.can_undo());
+    assert!(chat.app.ai.confirmation_label.is_none());
+    respond(second,json!({"choices":[{"delta":{"content":"请确认待合并文件。"}}]}));
+    chat.poll_until(|a|!a.ai.busy);
+    assert!(!chat.app.undo.can_undo());
 }

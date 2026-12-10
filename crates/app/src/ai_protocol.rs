@@ -8,12 +8,18 @@ pub(super) fn completion_request(
     model: &str,
     messages: Vec<JsonValue>,
     native_tools: bool,
+    job: Option<super::business::plan::Job>,
 ) -> JsonValue {
-    let tools = tool_definitions();
+    let tools = job.map_or_else(tool_definitions, |job| job.definitions());
     let mut body = json!({"model":model.trim(),"stream":true,"temperature":0.2});
     if native_tools {
         body["messages"] = messages.into();
         body["tools"] = tools.into();
+        if job.is_some() {
+            // Business approvals are sequential. Do not ask the model to emit
+            // sibling calls that depend on an inspection it has not seen yet.
+            body["parallel_tool_calls"] = json!(false);
+        }
         // DeepSeek's thinking mode requires reasoning even for completed earlier turns.
         if ep.https && ep.port == 443 && ep.host.eq_ignore_ascii_case("api.deepseek.com") {
             body["thinking"] = json!({"type":"disabled"});
@@ -1111,6 +1117,26 @@ mod tests {
     }
 
     #[test]
+    fn ai_business_context_only_sends_relevant_tools_for_both_wire_formats() {
+        let ep = super::super::parse_endpoint("http://127.0.0.1:9999/v1").unwrap();
+        let prompt = "核对所有附件中的应付和实付，考虑分次付款，导出报告.xlsx";
+        let plan = super::super::business::plan::Plan::from_prompt(prompt);
+        let job = plan.attachment_job(prompt, 1).unwrap();
+        for native in [true, false] {
+            let messages = vec![json!({"role":"system","content":job.system(&["/input".into()])}),
+                json!({"role":"user","content":prompt})];
+            let compact = completion_request(&ep, "test", messages.clone(), native, Some(job));
+            let full = completion_request(&ep, "test", messages, native, None);
+            let body = compact.to_string();
+            assert!(body.len() * 2 < full.to_string().len());
+            assert!(body.contains("reconcile_ledgers") && body.contains("inspect_sources"));
+            assert!(!body.contains("manage_comments") && !body.contains("wb_insert_images"));
+            assert!(full.to_string().contains("inspect_workbook"));
+            assert_eq!(compact["messages"][1]["content"], prompt);
+        }
+    }
+
+    #[test]
     fn ai_thinking_parameter_is_scoped_to_official_deepseek_endpoint() {
         for (url, official) in [
             ("https://API.DEEPSEEK.COM/v1", true),
@@ -1123,6 +1149,7 @@ mod tests {
                 "test-model",
                 vec![json!({"role":"user","content":"hello"})],
                 true,
+                None,
             );
             assert_eq!(
                 request["thinking"]["type"].as_str(),

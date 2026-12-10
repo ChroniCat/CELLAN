@@ -15,8 +15,11 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-struct Request {
+pub(super) struct Request {
     tokens: Option<u64>,
+    request_bytes: usize,
+    tool_results: usize,
+    repair: Option<&'static str>,
     proof: Option<JsonValue>,
     tool_error: bool,
     error_code: Option<String>,
@@ -32,15 +35,31 @@ thread_local! {
     static CURRENT: RefCell<Option<(Meter, usize)>> = const { RefCell::new(None) };
 }
 
-pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue) -> JsonValue {
-    CURRENT.set(None);
-    let active = ACTIVE.lock().unwrap();
-    let Some((_, meter)) = active.as_ref().filter(|(id, _)| *id == cfg.provider_id) else {
-        return body;
-    };
+// Observe canonical tool messages before a text-only provider folds them into
+// an assistant execution record. HTTP byte counts still use the final body.
+pub(super) fn observations(messages: &[JsonValue]) -> Request {
     let mut sample = Request::default();
-    if let Some(messages) = body["messages"].as_array() {
+    if let Some(text) = messages
+        .last()
+        .filter(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .filter(|t| t.starts_with("[程序提示] 上一轮工具调用解析失败"))
+    {
+        sample.repair = Some(if text.contains("单独提交") {
+            "batch"
+        } else if text.contains("本轮任务不符") {
+            "unexpected_operation"
+        } else if text.contains("folder") || text.contains("表头") || text.contains("来源") {
+            "sources"
+        } else if text.contains("report") {
+            "report"
+        } else {
+            "invalid_call"
+        });
+    }
+    {
         for msg in messages.iter().rev().take_while(|m| m["role"] == "tool") {
+            sample.tool_results += 1;
             let Some(data) = msg["content"]
                 .as_str()
                 .and_then(|s| serde_json::from_str::<JsonValue>(s).ok())
@@ -64,14 +83,24 @@ pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue) -> JsonValue {
             }
         }
     }
-    let mut requests = meter.lock().unwrap();
-    CURRENT.set(Some((meter.clone(), requests.len())));
-    requests.push(sample);
+    sample
+}
+
+pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue, mut sample: Request) -> JsonValue {
+    CURRENT.set(None);
+    let active = ACTIVE.lock().unwrap();
+    let Some((_, meter)) = active.as_ref().filter(|(id, _)| *id == cfg.provider_id) else {
+        return body;
+    };
     if std::env::var("CELLAN_EVAL_OMIT_USAGE").as_deref() != Ok("1")
         || cfg.model == "offline-replay"
     {
         body["stream_options"] = json!({"include_usage":true});
     }
+    sample.request_bytes = serde_json::to_vec(&body).expect("serialize request").len();
+    let mut requests = meter.lock().unwrap();
+    CURRENT.set(Some((meter.clone(), requests.len())));
+    requests.push(sample);
     body
 }
 
@@ -112,181 +141,9 @@ fn total_tokens(samples: &[Request]) -> Option<u64> {
         .try_fold(0u64, |sum, s| sum.checked_add(s.tokens?))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Question {
-    Consolidate,
-    Installments,
-    Grouped,
-    Remap,
-}
-
-const CASES: [Question; 4] = [
-    Question::Consolidate,
-    Question::Installments,
-    Question::Grouped,
-    Question::Remap,
-];
-
-impl Question {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Consolidate => "consolidate",
-            Self::Installments => "installments",
-            Self::Grouped => "grouped",
-            Self::Remap => "remap",
-        }
-    }
-
-    fn prompt(self) -> &'static str {
-        match self {
-            Self::Consolidate => {
-                "合并文件夹内所有文件，按第一张表的列名和顺序对应，保留文本订单号及来源行号，导出 result.xlsx。"
-            }
-            Self::Installments => {
-                "按订单号核对所有附件，orders 是含税应收，paid 是含税回款，考虑分次付款。列出未收齐的客户、差异和无法匹配的流水，导出 result.xlsx，给我一份汇总说明。"
-            }
-            Self::Grouped => {
-                "按单据编号核对所有附件中的订单 orders 和回款 paid，考虑合并付款，双方均有多笔的组留待复核。导出 result.xlsx。"
-            }
-            Self::Remap => {
-                "将所有附件合并成 result.xlsx，统一为订单号、金额两列。a 的订单号与金额分别在 A、B 列，b 的单号与实付额分别在 C、A 列。不要合并备注，保留来源行号。"
-            }
-        }
-    }
-
-    fn files(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Consolidate => &[
-                ("a.csv", "订单号,金额\n001,100\n"),
-                ("nested/b.csv", "金额,订单编号\n30,002\n"),
-            ],
-            Self::Installments => &[
-                (
-                    "orders/a.csv",
-                    "订单号,客户名称,含税应收金额,币种\n001,甲,100,CNY\n002,乙,90,CNY\n",
-                ),
-                (
-                    "paid/a.csv",
-                    "含税实收金额,订单编号,币种\n30,001,CNY\n20,002,CNY\n",
-                ),
-                (
-                    "paid/b.csv",
-                    "订单号,币种,含税实收金额\n001,CNY,70\n999,CNY,5\n",
-                ),
-            ],
-            Self::Grouped => &[
-                ("orders/a.csv", "单据编号,金额\nA,30\nB,60\nA,70\nB,40\n"),
-                ("paid/a.csv", "单据编号,金额\nA,100\nB,20\nB,80\n"),
-            ],
-            Self::Remap => &[
-                ("a.csv", "订单号,金额\n001,100\n"),
-                ("b.csv", "实付额,备注,单号\n30,应排除,002\n"),
-            ],
-        }
-    }
-
-    // Deterministic responses belong only to the loopback test server.
-    // These scripts and expected answers are never sent to the live model.
-    fn replay(self, index: usize) -> Option<&'static str> {
-        match (self, index) {
-            (Self::Consolidate, 0) | (Self::Remap, 0) => {
-                Some("combine_tables({'folder':'/input'}, report='result.xlsx', verify_all=True)")
-            }
-            (Self::Installments, 0) => Some(
-                "reconcile_ledgers({'folder':'/input/orders'}, {'folder':'/input/paid'}, mode='one_to_many', report='result.xlsx', verify_all=True)",
-            ),
-            (Self::Grouped, 0) => Some(
-                "reconcile_ledgers({'folder':'/input/orders'}, {'folder':'/input/paid'}, mode='many_to_one', report='result.xlsx', verify_all=True)",
-            ),
-            (Self::Remap, 1) => Some(
-                "combine_tables([{'path':'/input/a.csv','columns':{'订单号':'A','金额':'B'}},{'path':'/input/b.csv','header_row':1,'columns':{'订单号':'C','金额':'A'}}], report='result.xlsx', verify_all=True)",
-            ),
-            _ => None,
-        }
-    }
-
-    fn verify(self, book: &sheetcore::Workbook, proof: &JsonValue) -> bool {
-        if ![
-            "complete",
-            "mapped",
-            "report_created",
-            "report_verified",
-            "coverage_verified",
-        ]
-        .iter()
-        .all(|&k| proof[k] == true)
-            || !["failed", "multiple", "stale"]
-                .iter()
-                .all(|&k| proof[k] == false)
-            || proof["files"] != self.files().len()
-            || book.load_incomplete
-        {
-            return false;
-        }
-        let names: Vec<_> = book
-            .sheets
-            .iter()
-            .map(|sheet| sheet.name.as_str())
-            .collect();
-        let text = |si, r, c, s: &str| book.sheet(si).value(r, c) == Value::Text(s.into());
-        let num = |si, r, c, n| book.sheet(si).value(r, c) == Value::Number(n);
-        match self {
-            Self::Consolidate | Self::Remap => {
-                names == ["汇总明细", "来源清单", "字段映射"]
-                    && proof["rows"] == 2
-                    && text(0, 0, 2, "订单号")
-                    && text(0, 0, 3, "金额")
-                    && num(0, 1, 1, 2.)
-                    && num(0, 2, 1, 2.)
-                    && text(0, 1, 2, "001")
-                    && text(0, 1, 3, "100")
-                    && text(0, 2, 2, "002")
-                    && text(0, 2, 3, "30")
-                    && book.sheet(0).used_bounds() == Some((0, 0, 2, 3))
-            }
-            Self::Installments | Self::Grouped => {
-                if names
-                    != [
-                        "核销汇总",
-                        "未收齐",
-                        "金额差异",
-                        "未匹配",
-                        "异常清单",
-                        "核销明细",
-                        "来源清单",
-                    ]
-                    || proof["compared"] != true
-                    || !num(0, 1, 4, 1.)
-                {
-                    return false;
-                }
-                if self == Self::Installments {
-                    proof["rows"] == 6
-                        && proof["issues"] == 2
-                        && proof["mode"] == "one_to_many"
-                        && proof["amount_flow"] == "receivable"
-                        && proof["tax_basis"] == "inclusive"
-                        && proof["balances"] == json!([["CNY", 7000, 500]])
-                        && num(0, 3, 5, 70.)
-                        && num(0, 3, 7, 5.)
-                        && text(1, 1, 1, "002")
-                        && text(1, 1, 2, "乙")
-                        && num(1, 1, 6, 70.)
-                        && text(3, 1, 1, "999")
-                } else {
-                    proof["rows"] == 7
-                        && proof["issues"] == 1
-                        && proof["mode"] == "many_to_one"
-                        && num(0, 1, 6, 1.)
-                        && num(0, 3, 4, 100.)
-                        && num(0, 3, 8, 100.)
-                        && num(0, 3, 9, 100.)
-                        && text(4, 1, 1, "B")
-                }
-            }
-        }
-    }
-}
+mod cases;
+mod comparison;
+use cases::{Question, Suite};
 
 // The model may inspect several files, format JSON, or use intermediate
 // variables. Require a known host operation and check nested calls too.
@@ -430,8 +287,24 @@ fn replay(mut stream: TcpStream, q: Question, index: usize) -> std::io::Result<(
     }
     let event = match q.replay(index) {
         Some(code) => {
+            let offered = |name: &str| {
+                data["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+            };
+            let (name, args) = q.native_call(index);
+            let (name, args) = if offered(name) {
+                (name, args)
+            } else if offered("run_python") {
+                (
+                    "run_python",
+                    json!({"summary":"核对来源与交付","code":code}),
+                )
+            } else {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            };
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{index}"),"type":"function",
-            "function":{"name":"run_python","arguments":json!({"summary":"核对来源与交付","code":code}).to_string()}}]},"finish_reason":"tool_calls"}]})
+            "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
         }
         None => {
             json!({"choices":[{"delta":{"content":"请查看本次核对结果。"},"finish_reason":"stop"}]})
@@ -590,21 +463,51 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     });
     json!({"case":q.id(),"prompt":q.prompt(),"passed":error.is_none(),"error":error,
         "model_calls":requests.len(),"tokens":total_tokens(&requests),"elapsed_ms":elapsed_ms,
+        "tool_results":requests.iter().map(|r|r.tool_results).sum::<usize>(),
+        "request_bytes":requests.iter().map(|r|r.request_bytes).sum::<usize>(),
+        "planning_retries":requests.iter().filter_map(|r|r.repair).collect::<Vec<_>>(),
         "approved_scripts":approvals,"rounds_with_tool_errors":requests.iter().filter(|r|r.tool_error).count(),
         "tool_error_codes":requests.iter().filter_map(|r|r.error_code.as_ref()).collect::<Vec<_>>(),
         "exported_files":app.ai.messages.last().map_or(0,|m|m.exported_files.len())})
 }
 
 fn run_suite(live: Option<&AiConfig>) {
-    let samples = CASES.map(|q| evaluate(q, live));
+    let mode = if live.is_some() {
+        "live"
+    } else {
+        "loopback_replay"
+    };
+    // A normal cargo test always exercises the entire corpus. Only a dedicated
+    // script invocation can select a subset or supply a baseline file.
+    let explicit =
+        live.is_some() || std::env::var("CELLAN_EVAL_MODE").as_deref() == Ok("explicit_replay");
+    let suite = if explicit {
+        Suite::parse(&std::env::var("CELLAN_EVAL_SUITE").unwrap_or_else(|_| "all".into()))
+            .expect("unknown evaluation suite")
+    } else {
+        Suite::All
+    };
+    let questions = suite.questions();
+    let baseline = if explicit {
+        std::env::var_os("CELLAN_EVAL_BASELINE_JSON").map(|path| {
+            comparison::Baseline::load(Path::new(&path), mode, &questions)
+                .expect("invalid baseline report")
+        })
+    } else {
+        None
+    };
+    let samples: Vec<_> = questions.iter().map(|q| evaluate(*q, live)).collect();
     let passed = samples.iter().filter(|v| v["passed"] == true).count();
     let sum = |k: &str| {
         samples
             .iter()
             .try_fold(0u64, |sum, v| sum.checked_add(v[k].as_u64()?))
     };
-    let report = json!({"schema_version":1,
-        "mode":if live.is_some(){"live"}else{"loopback_replay"},
+    let report = json!({"schema_version":1, "suite":suite.name(),
+        "mode":mode, "selected_cases":questions.iter().map(|q|q.id()).collect::<Vec<_>>(),
+        "comparison":baseline.map(|old|old.compare(&samples)),
+        "request_bytes":sum("request_bytes"),"tool_results":sum("tool_results"),
+        "approved_scripts":sum("approved_scripts"),
         "token_source":if live.is_some(){"provider_usage_or_null"}else{"synthetic_usage"},
         "cases":samples.len(),"passed":passed,"failed":samples.len()-passed,
         "success_rate":passed as f64/samples.len() as f64,
@@ -614,9 +517,59 @@ fn run_suite(live: Option<&AiConfig>) {
     println!("CELLAN_MODEL_EVAL={report}");
     assert_eq!(passed, samples.len(), "one or more evaluation cases failed");
     if live.is_none() {
-        assert_eq!(report["model_calls"], 9);
-        assert_eq!(report["tokens"], 270);
-        assert_eq!(samples[3]["rounds_with_tool_errors"], 1);
+        for (q, sample) in questions.iter().zip(&samples) {
+            let calls = if *q == Question::Remap { 3 } else { 2 };
+            assert_eq!(sample["model_calls"], calls);
+            assert_eq!(sample["tokens"], calls * 30);
+            assert_eq!(sample["tool_results"], calls - 1);
+            assert_eq!(
+                sample["rounds_with_tool_errors"],
+                usize::from(*q == Question::Remap)
+            );
+        }
+    }
+}
+
+#[test]
+fn model_eval_observations_keep_only_the_latest_tool_batch() {
+    let request = observations(&[
+        json!({"role":"tool","content":"{\"ok\":false}"}),
+        json!({"role":"assistant","content":""}),
+        json!({"role":"tool","content":"{\"ok\":true,\"combine_check\":{\"rows\":9}}"}),
+        json!({"role":"tool","content":"{\"ok\":true}"}),
+    ]);
+    assert_eq!(request.tool_results, 2);
+    assert!(!request.tool_error);
+    assert_eq!(request.proof.unwrap()["rows"], 9);
+}
+
+#[test]
+fn model_eval_suite_selects_stable_comparable_cases() {
+    let core = Suite::Core.questions();
+    let extended = Suite::Extended.questions();
+    let all = Suite::All.questions();
+    assert_eq!(
+        core.iter().map(|q| q.id()).collect::<Vec<_>>(),
+        ["consolidate", "installments", "grouped", "remap"]
+    );
+    assert_eq!(all.len(), core.len() + extended.len());
+    assert!(extended.len() >= 4);
+    let mut ids = std::collections::BTreeSet::new();
+    for q in all {
+        assert!(ids.insert(q.id()));
+        assert!(!q.files().is_empty());
+        assert!(q.prompt().contains("result.xlsx"));
+        assert!(approved(q.replay(0).unwrap()));
+        let job = business::plan::Plan::from_prompt(q.prompt())
+            .attachment_job(q.prompt(), 1)
+            .unwrap_or_else(|| panic!("{} did not use attachment tools", q.id()));
+        let (name, args) = q.native_call(0);
+        let plan = job.lower(name, &args).unwrap();
+        assert!(approved(plan["code"].as_str().unwrap()), "{}", q.id());
+    }
+    assert!(Suite::parse("unexpected").is_none());
+    for suite in [Suite::Core, Suite::Extended, Suite::All] {
+        assert!(Suite::parse(suite.name()) == Some(suite));
     }
 }
 

@@ -1410,6 +1410,17 @@ impl SheetApp {
             }
             return;
         }
+        let previous = self.ai.business_rules.as_ref().filter(|_| self.ai.bound_doc_uid == Some(self.doc_uid));
+        let (raw_wire, template) = match business::plan::template_action(&raw_wire, previous) {
+            Some(business::plan::TemplateAction::Reply(answer)) => {
+                self.append_ai_exchange(display_prompt, answer);
+                self.ai.last_quick_action_wire = None;
+                self.ai.status_hint = "本机业务模板".into();
+                return;
+            }
+            Some(business::plan::TemplateAction::Use { prompt, rules }) => (prompt, Some(rules)),
+            None => (raw_wire, None),
+        };
         if !self.ai.cfg.has_api_key() && let Err(err) = self.ai.cfg.endpoint() {
             self.ai.settings_error = Some(err.clone());
             self.ai.status_hint = err;
@@ -1434,16 +1445,17 @@ impl SheetApp {
         self.ai.last_quick_action_wire = wire_override
             .filter(|w| !w.trim().is_empty())
             .map(|_| (display_prompt.clone(), wire_prompt.clone()));
-        self.init_ai_turn(display_prompt, wire_prompt);
+        self.init_ai_turn(display_prompt, wire_prompt, template.as_ref());
         self.launch_ai_round();
     }
 
-    fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String) {
+    fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String, template: Option<&business::plan::Rules>) {
         self.ai.schedule_board.progress = None;
         if business::plan::Plan::forget_requested(&wire_prompt) { self.ai.business_rules = None; }
-        let messages = self.ai_prompt_messages(&wire_prompt);
         let mut execution = execution::Execution::default();
-        execution.business_plan = business::plan::Plan::with_rules(&wire_prompt, self.ai.business_rules.as_ref());
+        execution.business_plan = business::plan::Plan::with_rules(&wire_prompt, template.or(self.ai.business_rules.as_ref()));
+        execution.attachment_job = execution.business_plan.attachment_job(&wire_prompt, self.ai.sandbox_mounts.len());
+        let messages = self.ai_plan_messages(&wire_prompt, &execution.business_plan, execution.attachment_job, template.is_some());
         execution.job_policy.requirements = execution.business_plan.requirements();
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
@@ -1475,6 +1487,12 @@ impl SheetApp {
             content_start: 0,
             reasoning_start: 0,
         });
+        self.append_ai_exchange(display_prompt, String::new());
+        self.ai.round = 1;
+        self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
+    }
+
+    fn append_ai_exchange(&mut self, display_prompt: String, answer: String) {
         let discard = (self.ai.messages.len() + 2).saturating_sub(2 * DISPLAY_TURNS);
         if discard > 0 {
             self.ai.pending_python_exports.retain_mut(|job| {
@@ -1487,7 +1505,7 @@ impl SheetApp {
         }
         for (role, content) in [
             (AiRole::User, display_prompt),
-            (AiRole::Assistant, String::new()),
+            (AiRole::Assistant, answer),
         ] {
             self.ai.messages.push(AiMessage {
                 role,
@@ -1500,31 +1518,46 @@ impl SheetApp {
                 exported_files: Vec::new(),
             });
         }
-        self.ai.round = 1;
-        self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
         self.ai.scroll_bottom = true;
         self.ai.stick_bottom_active = true;
     }
 
+    #[cfg(test)]
     fn ai_prompt_messages(&self, prompt: &str) -> Vec<JsonValue> {
+        let plan = business::plan::Plan::with_rules(prompt, self.ai.business_rules.as_ref());
+        self.ai_plan_messages(prompt, &plan, plan.attachment_job(prompt, self.ai.sandbox_mounts.len()), false)
+    }
+
+    fn ai_plan_messages(&self, prompt: &str, plan: &business::plan::Plan, job: Option<business::plan::Job>, from_template: bool) -> Vec<JsonValue> {
         let (r1, c1, r2, c2) = self.sel_rect();
-        let mut system = format!(
+        let mut system = if let Some(job) = job {
+            let roots = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts)
+                .into_iter().map(|m|m.virtual_path).collect::<Vec<_>>();
+            job.system(&roots)
+        } else {
+            format!(
             "{}\n当前活动工作表序号 {}/{}，选区 {}。\n{}",
             system_prompt(),
             self.sheet_idx + 1,
             self.wb.sheets.len(),
             range_label((r1, c1), (r2, c2)),
             self.ai.sandbox_context_prompt(),
-        );
-        let plan = business::plan::Plan::with_rules(prompt, self.ai.business_rules.as_ref());
-        if let Some(steps) = plan.prior_guidance().or_else(|| native_plan::guidance(prompt)) {
+            )
+        };
+        if job.is_some() {
+            system.push_str(&plan.attachment_guidance());
+        } else if let Some(steps) = plan.prior_guidance().or_else(|| native_plan::guidance(prompt)) {
             system.push('\n');
             system.push_str(&steps);
         }
         let mut messages = vec![json!({"role":"system","content":system})];
-        for (question, answer) in &self.ai.wire_history {
-            messages.push(json!({"role":"user","content":question}));
-            messages.push(json!({"role":"assistant","content":answer}));
+        // A named template is an independent task, even in a conversation
+        // about different files. Only the validated rule is carried over.
+        if !from_template {
+            for (question, answer) in &self.ai.wire_history {
+                messages.push(json!({"role":"user","content":question}));
+                messages.push(json!({"role":"assistant","content":answer}));
+            }
         }
         messages.push(json!({"role":"user","content":prompt}));
         messages
@@ -1545,6 +1578,7 @@ impl SheetApp {
                 context.push('\n');
                 context.push_str(&steps);
             }
+            turn.execution.attachment_job = None;
             turn.execution.refreshed_system = Some(format!(
                 "{}\n当前活动工作表序号 {}/{}，选区 {}。\n{context}\n附件已变化，请重新核对来源和已完成范围。",
                 system_prompt(), si + 1, self.wb.sheets.len(), selection
@@ -1584,6 +1618,7 @@ impl SheetApp {
         turn.execution.time.start_model();
         let rx = spawn_completion_round(
             turn.cfg.clone(),
+            turn.execution.attachment_job,
             messages,
             cancel.clone(),
             self.ai.ui_ctx.clone(),
@@ -2605,8 +2640,23 @@ impl SheetApp {
                         call.id = id;
                     }
                 }
-                turn.guard.begin_batch(&calls, doc_gen);
+                // Keep the exact structured tool and call ID on the wire. Translate
+                // before preflight so approvals display the actual executable code.
                 let wire_calls: Vec<_> = calls.iter().map(WireToolCall::as_json).collect();
+                if turn.execution.attachment_job.is_some() || calls.iter().any(|c| business::plan::Job::recognizes(&c.spec.name)) {
+                    let lowered = match (turn.execution.attachment_job, calls.as_mut_slice()) {
+                        (Some(job), [call]) => job.lower(&call.spec.name, &call.spec.arguments),
+                        _ => Err("仅在附件任务中单独提交一次业务调用".into()),
+                    };
+                    match lowered {
+                        Ok(arguments) => calls[0].spec = ToolCallSpec { name: "run_python".into(), arguments },
+                        Err(reason) => {
+                            self.apply_ai_round(visible, native_reasoning, Err(reason), ctx);
+                            return;
+                        }
+                    }
+                }
+                turn.guard.begin_batch(&calls, doc_gen);
                 let mut message =
                     json!({"role":"assistant","content":visible,"tool_calls":wire_calls});
                 if let Some(reasoning) = native_reasoning {
@@ -4324,7 +4374,7 @@ impl SheetApp {
                 }
                 self.ai.bound_doc_uid = Some(self.doc_uid);
                 self.ai.calc_base = None;
-                self.init_ai_turn(prompt.clone(), prompt);
+                self.init_ai_turn(prompt.clone(), prompt, None);
                 self.ai.busy = true;
                 self.ai.active_round.as_mut().unwrap().local_recovery = true;
                 let call = WireToolCall {

@@ -7,6 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(Clone, Default)]
 pub(crate) struct JobPolicy {
     pub(crate) requirements: Requirements,
+    pub(super) reuse: reuse::TurnCache,
     #[cfg(test)]
     pub(crate) evaluation_only: bool,
     blocked: std::collections::BTreeSet<u64>,
@@ -30,6 +31,7 @@ impl JobPolicy {
     pub(crate) fn for_attempt(&self) -> Self {
         Self {
             requirements: self.requirements,
+            reuse: self.reuse.clone(),
             #[cfg(test)]
             evaluation_only: self.evaluation_only,
             blocked: self.blocked.clone(),
@@ -87,6 +89,32 @@ impl WorkbookBridge {
     }
 }
 
+pub(crate) fn reusable_field_name(name: &str) -> bool {
+    matches!(
+        name,
+        "订单编号"
+            | "订单号"
+            | "客户名称"
+            | "客户编号"
+            | "金额"
+            | "回款金额"
+            | "应收金额"
+            | "应付金额"
+            | "币种"
+            | "日期"
+            | "名称"
+            | "编号"
+            | "数量"
+            | "单价"
+            | "部门"
+            | "供应商"
+            | "商品编号"
+            | "税额"
+            | "含税金额"
+            | "未税金额"
+    )
+}
+
 fn selector(input: &JsonValue, ledger: bool) -> Option<JsonValue> {
     let mut fields = serde_json::Map::new();
     for name in ["header_row", "header_depth"] {
@@ -113,29 +141,7 @@ fn selector(input: &JsonValue, ledger: bool) -> Option<JsonValue> {
         }
         let mut columns = json!({});
         for (name, value) in map {
-            if !matches!(
-                name.as_str(),
-                "订单编号"
-                    | "订单号"
-                    | "客户名称"
-                    | "客户编号"
-                    | "金额"
-                    | "回款金额"
-                    | "应收金额"
-                    | "应付金额"
-                    | "币种"
-                    | "日期"
-                    | "名称"
-                    | "编号"
-                    | "数量"
-                    | "单价"
-                    | "部门"
-                    | "供应商"
-                    | "商品编号"
-                    | "税额"
-                    | "含税金额"
-                    | "未税金额"
-            ) {
+            if !reusable_field_name(name) {
                 return None;
             }
             columns[name] = col(value)?;

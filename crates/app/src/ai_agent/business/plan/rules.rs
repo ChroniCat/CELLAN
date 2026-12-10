@@ -1,4 +1,4 @@
-//! Session-only, typed business rules. Reusing a rule never reuses a source,
+//! Typed business rules. Reusing a rule never reuses a source,
 //! an output location, previous evidence, or permission to write.
 use super::*;
 
@@ -114,13 +114,13 @@ impl Requirements {
 }
 
 pub(crate) struct Rules {
-    task: Task,
-    mode: &'static str,
-    flow: Option<&'static str>,
-    tax: Option<&'static str>,
-    party: bool,
-    compare_parties: bool,
-    selectors: Option<Value>,
+    pub(super) task: Task,
+    pub(super) mode: &'static str,
+    pub(super) flow: Option<&'static str>,
+    pub(super) tax: Option<&'static str>,
+    pub(super) party: bool,
+    pub(super) compare_parties: bool,
+    pub(super) selectors: Option<Value>,
 }
 
 pub(super) fn reuse(text: &str) -> bool {
@@ -228,6 +228,27 @@ impl Plan {
     }
 
     pub(crate) fn prior_guidance(&self) -> Option<String> {
+        let mut text = self.rule_hint()?;
+        if !self.needs_rule {
+            text.push_str(&self.guidance()?);
+        }
+        Some(text)
+    }
+
+    pub(crate) fn attachment_guidance(&self) -> String {
+        let mut text = self.rule_hint().unwrap_or_default();
+        text.push_str(&self.requirements.hint());
+        if self.party {
+            text.push_str(if self.compare_parties {
+                "须核对双方往来方，必要时提供双方的 party_col。"
+            } else {
+                "须识别单据上的往来方，缺少该字段的流水不指定 party_col。"
+            });
+        }
+        text
+    }
+
+    fn rule_hint(&self) -> Option<String> {
         if self.needs_rule {
             return Some("当前对话没有可复用的已核实规则。请先确认处理口径和来源，不得根据历史回答猜测或自动导出。".into());
         }
@@ -235,12 +256,15 @@ impl Plan {
             return None;
         }
         let mut text = String::from(
-            "沿用本对话上次已核实的业务规则。请重新核对当前附件及表头，原列号仅作参考，不沿用旧路径、导出授权或已完成状态。",
+            "沿用已核实的业务规则。请重新核对当前附件及表头，原列号仅作参考，不沿用旧路径、导出授权或已完成状态。",
         );
         if let Some(cols) = &self.prior_selectors {
-            text.push_str(&format!("上次列映射 {cols}。"));
+            if let Some(fields) = cols.get("template_fields") {
+                text.push_str(&format!("模板的目标字段为 {fields}。根据当前表头重新匹配各列，无法唯一确定时先询问用户。"));
+            } else {
+                text.push_str(&format!("上次列映射 {cols}。"));
+            }
         }
-        text.push_str(&self.guidance()?);
         Some(text)
     }
 }

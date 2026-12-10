@@ -9,6 +9,7 @@ pub(super) struct Execution {
     pub(super) recovery: business::repair::Recovery,
     pub(super) job_policy: crate::ai_sandbox::host_ops::JobPolicy,
     pub(super) business_plan: business::plan::Plan,
+    pub(super) attachment_job: Option<business::plan::Job>,
     // Each group stores a contiguous, confirmed prefix. No need to retain Python
     // sources, entire file lists or a record per row for a long-running job.
     groups: BTreeMap<String, (u64, u64)>,

@@ -10,24 +10,37 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Live')][string]$Model,
     [Parameter(ParameterSetName = 'App')]
     [Parameter(ParameterSetName = 'Live')][switch]$NoUsageRequest,
+    [ValidateSet('Core', 'Extended', 'All')][string]$Suite = 'All',
+    [string]$BaselineJson,
     [string]$OutJson
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$keys = @('CELLAN_EVAL_MODE', 'CELLAN_EVAL_BASE_URL', 'CELLAN_EVAL_MODEL',
+$keys = @('CELLAN_EVAL_SUITE', 'CELLAN_EVAL_BASELINE_JSON', 'CELLAN_EVAL_MODE', 'CELLAN_EVAL_BASE_URL', 'CELLAN_EVAL_MODEL',
     'CELLAN_EVAL_USE_APP', 'CELLAN_EVAL_OMIT_USAGE', 'SC_CELLAN_EVAL_API_KEY', 'PATH')
 $saved = @{}
 foreach ($key in $keys) {
     $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
 $encoding = [Console]::OutputEncoding
+$baselinePath = $null
 Push-Location -LiteralPath $root
 try {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
     $env:SC_CELLAN_EVAL_API_KEY = $null
     $env:CELLAN_EVAL_MODE = $null
+    $env:CELLAN_EVAL_SUITE = $null
+    $env:CELLAN_EVAL_BASELINE_JSON = $null
+    if ($PSBoundParameters.ContainsKey('BaselineJson')) {
+        if ([string]::IsNullOrWhiteSpace($BaselineJson) -or
+            [IO.Path]::GetExtension($BaselineJson) -ne '.json' -or
+            !(Test-Path -LiteralPath $BaselineJson -PathType Leaf)) {
+            throw 'BaselineJson must point to an existing .json evaluation report.'
+        }
+        $baselinePath = (Resolve-Path -LiteralPath $BaselineJson).ProviderPath
+    }
     $env:CELLAN_EVAL_BASE_URL = $null
     $env:CELLAN_EVAL_MODEL = $null
     $env:CELLAN_EVAL_USE_APP = $null
@@ -77,6 +90,9 @@ try {
         if ($NoUsageRequest) { $env:CELLAN_EVAL_OMIT_USAGE = '1' }
     }
 
+    if (!$Live) { $env:CELLAN_EVAL_MODE = 'explicit_replay' }
+    $env:CELLAN_EVAL_SUITE = $Suite.ToLowerInvariant()
+    if ($baselinePath) { $env:CELLAN_EVAL_BASELINE_JSON = $baselinePath }
     $exe = $binaries[0]
     $output = @(& $exe @testArgs $name)
     $rc = $LASTEXITCODE
@@ -86,7 +102,11 @@ try {
     $report = $payload | ConvertFrom-Json
     $expected = if ($Live) { 'live' } else { 'loopback_replay' }
     if ($report.mode -cne $expected -or $report.schema_version -ne 1 -or
-        $report.cases -ne 4 -or $report.samples.Count -ne $report.cases -or
+        $report.suite -cne $env:CELLAN_EVAL_SUITE -or $report.cases -le 0 -or
+        $report.samples.Count -ne $report.cases -or $report.selected_cases.Count -ne $report.cases -or
+        ($report.selected_cases -join '|') -cne ($report.samples.case -join '|') -or
+        @($report.selected_cases | Sort-Object -Unique).Count -ne $report.cases -or
+        ($baselinePath -and $report.comparison.matched_cases -lt 1) -or
         ($report.passed + $report.failed) -ne $report.cases) {
         throw 'The reported mode or question coverage is invalid.'
     }
@@ -94,6 +114,19 @@ try {
     $file = [IO.File]::Open($outPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
     Write-Host "[agent-eval] $expected, $($report.passed)/$($report.cases) passed, $($report.model_calls) model calls"
+    if ($baselinePath) {
+        $compare = $report.comparison
+        $metrics = $compare.totals
+        Write-Host "[agent-eval] $($compare.matched_cases) matched, passes $($compare.baseline_passed) -> $($compare.current_passed)"
+        foreach ($key in @('model_calls','tokens','elapsed_ms')) {
+            $metric = $metrics.$key
+            if ($null -eq $metric.delta) {
+                Write-Host "[agent-eval] $key unavailable for one or more samples"
+            } else {
+                Write-Host "[agent-eval] $key $($metric.baseline) -> $($metric.current) (delta $($metric.delta))"
+            }
+        }
+    }
     Write-Host "[agent-eval] $outPath"
     if ($rc -ne 0 -or $report.failed -ne 0) { throw 'Evaluation failed. See the per-case report.' }
 } finally {

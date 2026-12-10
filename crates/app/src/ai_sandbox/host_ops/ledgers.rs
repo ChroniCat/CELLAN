@@ -8,7 +8,7 @@ use same_file::Handle;
 const MAX_SOURCES: usize = 128;
 const MAX_CELLS: usize = 2_000_000;
 const MAX_ROWS: usize = 250_000;
-const EXTENSIONS: &[&str] = &["xls", "xlsx", "xlsb", "xlsm", "ods", "csv", "tsv", "txt"];
+pub(crate) const EXTENSIONS: &[&str] = &["xls", "xlsx", "xlsb", "xlsm", "ods", "csv", "tsv", "txt"];
 type ResultOf<T> = Result<T, HostResponse>;
 type Manifest = BTreeMap<String, VirtualFileEntry>;
 
@@ -291,11 +291,13 @@ impl WorkbookBridge {
         }
         let inventory = verify_all.then(|| self.business_inventory()).transpose()?;
         let mut manifest = Manifest::new();
-        let mut regions: Vec<Region> = Vec::new();
+        let count = inputs.len();
+        let mut prepared = Vec::with_capacity(count);
+        let mut identities: Vec<Option<Handle>> = Vec::with_capacity(count);
+        let mut remaining = reuse::MAX_PREFETCH;
+        let mut cacheable = report.is_none() && inputs.iter().all(|i| i.source.path.is_some());
         let mut cells = 0usize;
         let mut rows = 0usize;
-        let mut union = Combine::new(report.is_some());
-        let mut book = Ledger::default();
         let mut workbook = false;
         for (index, item) in inputs.into_iter().enumerate() {
             if self.is_cancelled() {
@@ -303,7 +305,8 @@ impl WorkbookBridge {
             }
             let n = index + 1;
             let mut text_file = false;
-            let mut file = if let Some(path) = &item.source.path {
+            let mut snapshot = None;
+            let file = if let Some(path) = &item.source.path {
                 let info = self.mounts.stat(path).map_err(HostResponse::from)?;
                 text_file = matches!(
                     info.ext.to_ascii_lowercase().as_str(),
@@ -319,76 +322,125 @@ impl WorkbookBridge {
                         "目录扫描后来源已经变化，请重新核对",
                     ));
                 }
+                let size = info.size;
                 manifest.insert(info.path.clone(), info);
-                let (f, _) = self
+                let (mut f, actual) = self
                     .mounts
                     .open_confined_file(path, io_helpers::MAX_TABLE_FILE_BYTES)
                     .map_err(HostResponse::from)?;
-                Some(
-                    Handle::from_file(f)
-                        .map_err(|_| HostResponse::value_error("无法确认附件身份"))?,
-                )
+                if size != actual {
+                    return Err(HostResponse::value_error("来源已变化，请重新核对"));
+                }
+                cacheable &= size <= remaining as u64;
+                if cacheable {
+                    use std::io::Read;
+                    let mut bytes = vec![0; size as usize];
+                    f.read_exact(&mut bytes)
+                        .map_err(|_| HostResponse::value_error("来源读取失败，请重新核对"))?;
+                    let data = self
+                        .fingerprint(path, bytes)
+                        .map_err(|e| source_error(n, e))?;
+                    remaining -= data.len();
+                    snapshot = Some(data);
+                }
+                let handle = Handle::from_file(f)
+                    .map_err(|_| HostResponse::value_error("无法确认附件身份"))?;
+                // Do not shortcut overlap checks for aliases or several
+                // sheets of one workbook. Only distinct mounted files can
+                // qualify for an aggregate hit.
+                cacheable &= !identities.iter().flatten().any(|old| old == &handle);
+                Some(handle)
             } else {
                 workbook = true;
                 None
             };
-            let table = self
-                .business_source(item.source, true)
-                .map_err(|e| source_error(n, e))?;
-            if file.is_none()
-                && let Some(path) = self.working_wb.path.as_deref()
+            prepared.push((item, text_file, snapshot));
+            identities.push(file);
+        }
+        let preview = cacheable.then(|| {
+            let parts: Vec<_> = prepared
+                .iter()
+                .map(|(_, _, s)| s.as_ref().expect("all sources prefetched").key)
+                .collect();
+            reuse::key(&("preview", req, parts))
+        });
+        let cached = preview.and_then(|k| self.job_policy.reuse.json(k));
+        let hit = cached.is_some();
+        let (mut summary, sheets) = if let Some(saved) = cached {
+            for (item, _, _) in &prepared {
+                self.file_usage
+                    .record_read(item.source.path.as_deref().expect("mounted source"));
+            }
+            (saved, None)
+        } else {
+            let mut regions: Vec<Region> = Vec::new();
+            let mut union = Combine::new(report.is_some());
+            let mut book = Ledger::default();
+            for (index, ((item, text_file, snapshot), mut file)) in
+                prepared.into_iter().zip(identities).enumerate()
             {
-                // The active document can itself be mounted under a virtual alias.
-                file = Some(Handle::from_path(path).map_err(|_| {
-                    HostResponse::value_error("当前工作簿文件身份无法核实，请确认来源文件仍可读取")
-                })?);
+                let n = index + 1;
+                let table = self
+                    .business_source(item.source, true, snapshot, report.is_some())
+                    .map_err(|e| source_error(n, e))?;
+                if file.is_none()
+                    && let Some(path) = self.working_wb.path.as_deref()
+                {
+                    // The active document can itself be mounted under a virtual alias.
+                    file = Some(Handle::from_path(path).map_err(|_| {
+                        HostResponse::value_error(
+                            "当前工作簿文件身份无法核实，请确认来源文件仍可读取",
+                        )
+                    })?);
+                }
+                let (sheet, row, col, height, width) = table.bounds();
+                let region = Region {
+                    file,
+                    sheet: sheet.to_owned(),
+                    text_file,
+                    row,
+                    col,
+                    height,
+                    width,
+                };
+                if regions.iter().any(|prev| region.overlaps(prev)) {
+                    return Err(HostResponse::value_error(format!(
+                        "来源 {n} 与之前的区域重复或重叠，请核对文件和工作表"
+                    )));
+                }
+                regions.push(region);
+                cells += height.saturating_mul(width);
+                rows += height;
+                if cells > MAX_CELLS || rows > MAX_ROWS {
+                    return Err(HostResponse::value_error(
+                        "来源合计超过 25 万行或 200 万格，请按完整业务组分区处理",
+                    ));
+                }
+                let result = if ledger {
+                    book.push(table, item.right, item.extra)
+                } else {
+                    union.push(table, item.extra)
+                };
+                result.map_err(|e| HostResponse::value_error(format!("来源 {n}，{e}")))?;
             }
-            let (sheet, row, col, height, width) = table.bounds();
-            let region = Region {
-                file,
-                sheet: sheet.to_owned(),
-                text_file,
-                row,
-                col,
-                height,
-                width,
-            };
-            if regions.iter().any(|prev| region.overlaps(prev)) {
-                return Err(HostResponse::value_error(format!(
-                    "来源 {n} 与之前的区域重复或重叠，请核对文件和工作表"
-                )));
-            }
-            regions.push(region);
-            cells += height.saturating_mul(width);
-            rows += height;
-            if cells > MAX_CELLS || rows > MAX_ROWS {
-                return Err(HostResponse::value_error(
-                    "来源合计超过 25 万行或 200 万格，请按完整业务组分区处理",
-                ));
+            if self.is_cancelled() {
+                return Err(HostResponse::runtime_error("已取消业务任务"));
             }
             let result = if ledger {
-                book.push(table, item.right, item.extra)
+                book.finish_with_progress(mode, limit, report.is_some(), || {
+                    self.touch_progress();
+                    !self.is_cancelled()
+                })
             } else {
-                union.push(table, item.extra)
-            };
-            result.map_err(|e| HostResponse::value_error(format!("来源 {n}，{e}")))?;
-        }
-        if self.is_cancelled() {
-            return Err(HostResponse::runtime_error("已取消业务任务"));
-        }
-        let (mut summary, sheets) = if ledger {
-            book.finish_with_progress(mode, limit, report.is_some(), || {
-                self.touch_progress();
-                !self.is_cancelled()
-            })
-        } else {
-            union.finish()
-        }
-        .map_err(HostResponse::value_error)?;
+                union.finish()
+            }
+            .map_err(HostResponse::value_error)?;
+            result
+        };
         if summary["partitions"].as_u64().unwrap_or_default() == 0
             || summary["partitioned_rows"].as_u64().is_none()
             || summary["partitioned_rows"] != summary["rows"]
-            || summary["sources"] != regions.len()
+            || summary["sources"] != count
         {
             return Err(HostResponse::runtime_error(
                 "分区归并数量与输入不一致，未生成汇总",
@@ -427,6 +479,12 @@ impl WorkbookBridge {
         } else {
             false
         };
+        if self.is_cancelled() {
+            return Err(HostResponse::runtime_error("已取消业务任务，未交付报告"));
+        }
+        if !hit && let Some(k) = preview {
+            self.job_policy.reuse.remember(k, &summary);
+        }
         for k in [
             "sources",
             "rows",
