@@ -480,13 +480,11 @@ fn fmt_mixed_for_rect_iter(
     let mut effective_style_fast = |r: u32, c: u32| -> u16 {
         if has_cell_styles
             && let Some(&id) = sh.styles.get(&sheetcore::model::CellRef::new(r, c))
-            && id != 0
         {
             return id;
         }
         if has_row_styles
             && let Some(&id) = sh.row_styles.get(&r)
-            && id != 0
         {
             return id;
         }
@@ -4283,5 +4281,30 @@ mod tests {
         host.wb.sheet_mut(0).hidden_rows.insert(last_r);
         open_format_dialog(&mut host);
         assert!(!host.format_dlg.fmt_mixed.italic, "hidden outlier row must be excluded from fmt_mixed");
+
+        // 5) Explicit style-0 pin on a cell or row must override inherited col_styles (M6 style_of invariant)
+        let mut col_host = MockCellStyleHost::new();
+        let mut col_bold = sheetcore::style::CellStyle::default();
+        col_bold.bold = true;
+        let col_bold_id = col_host.wb.styles.intern(col_bold);
+        col_host.wb.sheet_mut(0).set_col_style(1, col_bold_id);
+        col_host.sel = (0, 1);
+        col_host.sel_end = (0, 1);
+        col_host.extra_sel = vec![(2, 1, 2, 1), (4, 1, 4, 1)];
+        // Explicit cell style-0 pin overrides col_styles -> mixed bold
+        col_host.wb.sheet_mut(0).set_style(2, 1, 0);
+        open_format_dialog(&mut col_host);
+        assert!(
+            col_host.format_dlg.fmt_mixed.bold,
+            "explicit cell style-0 pin over styled column must report mixed bold"
+        );
+        // Remove cell pin, add explicit row style-0 pin over styled column -> still mixed bold
+        col_host.wb.sheet_mut(0).styles.remove(&sheetcore::model::CellRef::new(2, 1));
+        col_host.wb.sheet_mut(0).row_styles.insert(4, 0);
+        open_format_dialog(&mut col_host);
+        assert!(
+            col_host.format_dlg.fmt_mixed.bold,
+            "explicit row style-0 pin over styled column must report mixed bold"
+        );
     }
 }

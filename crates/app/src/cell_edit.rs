@@ -1903,7 +1903,7 @@ fn sheet_rect_has_no_formulas(
     sh: &sheetcore::Sheet,
     rect: (u32, u32, u32, u32),
 ) -> bool {
-    if !sh.spilled.is_empty() {
+    if !sh.spilled.is_empty() || !sh.arrays.is_empty() {
         return false;
     }
     if sh.formula_cells().next().is_none() {
@@ -2131,8 +2131,11 @@ fn parse_independent_fill_formula_ast(
             }
             Node::Func(name, args) => {
                 let upper = name.to_ascii_uppercase();
+                let base = upper.strip_prefix("_XLETA.").unwrap_or(upper.as_str());
+                let base = base.strip_prefix("_XLFN.").unwrap_or(base);
+                let base = base.strip_prefix("_XLWS.").unwrap_or(base);
                 if matches!(
-                    upper.as_str(),
+                    base,
                     "INDIRECT"
                         | "OFFSET"
                         | "INDEX"
@@ -2420,5 +2423,43 @@ mod ctrl_enter_tests {
         assert!(!app.commit_edit_fill_selection(), "chained C4=130 must be rejected via preview_wb fallback");
         // Original C2..C4 values untouched
         assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(50.0));
+
+        // Case 4: `_xlfn.` / `_xlws.` prefixed volatile/dynamic functions must be rejected by fast AST
+        for prefixed in [
+            "=_xlfn.RANDARRAY(1,1,1,100,TRUE)",
+            "=_xlfn.LET(x,A1,x)",
+            "=_xlfn.ISFORMULA(A1)",
+            "=_xlfn.FORMULATEXT(A1)",
+            "=_xlfn._xlws.INDIRECT(\"A1\")",
+        ] {
+            assert!(
+                parse_independent_fill_formula_ast(
+                    &app.wb,
+                    0,
+                    prefixed,
+                    (0, 2),
+                    &c_keys,
+                    &c_keys,
+                    (0, 2, 3, 2),
+                )
+                .is_none(),
+                "prefixed builtin {prefixed} must fall back to preview_wb"
+            );
+        }
+
+        // Case 5: Sheet with CSE array (`sh.arrays`) must conservatively fall back to preview_wb
+        app.wb
+            .sheet_mut(0)
+            .arrays
+            .push((sheetcore::model::CellRef::new(10, 0), (10, 0, 12, 0)));
+        assert!(
+            !sheet_rect_has_no_formulas(app.wb.sheet(0), (0, 0, 3, 0)),
+            "sheet with CSE array ranges must not assume rect has no indirect formula dependencies"
+        );
+        assert!(
+            parse_independent_fill_formula_ast(&app.wb, 0, "=A1", (0, 2), &c_keys, &c_keys, (0, 2, 3, 2))
+                .is_none(),
+            "formula fill on sheet with CSE arrays must fall back to preview_wb"
+        );
     }
 }
