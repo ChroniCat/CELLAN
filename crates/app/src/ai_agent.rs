@@ -300,6 +300,8 @@ pub struct AiState {
     pub messages: Vec<AiMessage>,
     wire_history: VecDeque<(String, String)>,
     active_round: Option<ActiveTurn>,
+    // Export completion can follow cancellation of the Python job.
+    pending_python_exports: Vec<turn::PythonExports>,
     /// Manual calculation only: calculated copy reused by later reads in the same turn.
     calc_base: Option<AiCalcBase>,
     confirmation_label: Option<String>,
@@ -467,6 +469,7 @@ impl Default for AiState {
             messages: if demo { demo_ai_messages() } else { Vec::new() },
             wire_history: VecDeque::new(),
             active_round: None,
+            pending_python_exports: Vec::new(),
             calc_base: None,
             confirmation_label: None,
             pending_python: None,
@@ -591,7 +594,7 @@ impl AiState {
                 icon: Icon::Image,
                 label: "把图片和文件名做成两列表格",
                 display_prompt: "请把附带目录里的图片和文件名整理成两列表格，并自动调整合适的行高与列宽。",
-                prompt: "请使用 run_python 列出 /input 目录中的所有图片（优先一次调用 list_files('/input', recursive=True, include_dirs=True)）并按文件名排序，在当前工作表生成两列表格：A 列填不含扩展名的文件名，B 列优先用 wb_insert_images 批量插入对应图片（使用 fit=\"contain\" 等比居中不变形），并设置合适的表头、行高与列宽。",
+                prompt: "请使用 run_python 列出 /input 目录中的所有图片（优先用 list_files_page('/input', recursive=True, exts=['png','jpg','jpeg','gif','bmp','webp','tif','tiff','ico'])，按 next_offset 续查至 None，遇到 warning 要核对遗漏）并按文件名排序，在当前工作表生成两列表格：A 列填不含扩展名的文件名，B 列优先用 wb_insert_images 批量插入对应图片（使用 fit=\"contain\" 等比居中不变形），并设置合适的表头、行高与列宽。",
                 tip: "将附带目录中的图片和文件名整理为两列表格，并自动调整行高与列宽",
             });
         }
@@ -633,6 +636,7 @@ impl AiState {
     /// 清空当前对话与会话级沙箱目录挂载（「新对话」入口调用）。
     pub(crate) fn clear_conversation(&mut self) {
         self.messages.clear();
+        self.pending_python_exports.clear();
         self.wire_history.clear();
         self.active_round = None;
         self.calc_base = None;
@@ -679,7 +683,7 @@ impl AiState {
         } else {
             if !dir_vpaths.is_empty() {
                 lines.push(format!(
-                    "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；扫描目录树请优先一次调用 list_files('/input', recursive=True, include_dirs=True)，配合 read_text / read_table / image_info / wb_insert_images / wb_insert_image 读取）。",
+                    "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；扫描目录树请优先调用 list_files_page 并按 next_offset 续查，配合 read_text / read_table / image_info / wb_insert_images / wb_insert_image 读取）。",
                     dir_vpaths.join("、")
                 ));
             }
@@ -695,7 +699,7 @@ impl AiState {
                 .to_string(),
         );
         lines.push(
-            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（150 张以上建议每批约 80~100 张）；Monty 1.7.0 禁止使用 yield、del、Path.relative_to（改用 os.path.relpath）及未内置库（glob/io/shutil/mimetypes/PIL/openpyxl/pandas）。"
+            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（每批约 80~100 张，单次 run_python 累计上限 500 张、128 MiB，超量须拆成多次 run_python）；Monty 1.7.0 禁止使用 yield、del、Path.relative_to（改用 os.path.relpath）及未内置库（glob/io/shutil/mimetypes/PIL/openpyxl/pandas）。"
                 .to_string(),
         );
         lines.join("\n")
@@ -827,6 +831,7 @@ use protocol::{StreamAssembler, WireToolCall};
 
 #[path = "ai_turn.rs"]
 mod turn;
+pub(crate) use turn::python_range_hash;
 #[cfg(test)]
 pub(crate) use turn::concise_sandbox_error_snippet;
 use turn::ActiveTurn;
@@ -888,7 +893,7 @@ fn system_prompt() -> &'static str {
         "需要当前数据时，调用 inspect_workbook 获取工作表列表、选区与样本，也可以直接调用 inspect_sheet 等读取工具。",
         "用提供的工具读取或修改工作簿。只支持文本调用的模型可以在正文使用 <tool_call> 包裹含 name、arguments 的 JSON 对象。",
         "计算需求优先使用 Excel 公式；涉及读取已挂载文件夹的图片/Excel/CSV、复杂批量清洗聚合或保留样式拆分导出新文件时，可调用 run_python 在隔离沙箱中执行脚本。",
-        "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，目录遍历优先 list_files('/input', recursive=True, include_dirs=True)，多格写入优先批量使用 wb_set_cells，批量插图优先使用 wb_insert_images，避免无谓拆成多轮让用户重复确认。",
+        "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，目录遍历优先 list_files_page，按 next_offset 续查，多格写入优先批量使用 wb_set_cells，批量插图优先使用 wb_insert_images，避免无谓拆成多轮让用户重复确认。",
         "检查写入后的计算结果和公式错误，仅在用户要求的范围内修复。",
         "任务结束时用简明中文汇总操作和结果。"
     )
@@ -1253,10 +1258,15 @@ impl SheetApp {
         let output_dir = self
             .effective_ai_output_dir()
             .map(|(dir, _)| crate::ai_sandbox::OutputDirSpec::new_lazy(dir));
+        let Some(target) = self.python_target_sheet() else {
+            let err = "提问时的工作表已不存在，已停止 Python 操作。";
+            return (err.into(), json!({"ok": false, "error": err}));
+        };
         let wb_ref = self.ai_calculated_workbook().unwrap_or(&self.wb);
-        let bridge = match crate::ai_sandbox::host_ops::WorkbookBridge::from_workbook(
+        let bridge = match crate::ai_sandbox::host_ops::WorkbookBridge::from_calculated_workbook(
             wb_ref,
-            self.sheet_idx,
+            &self.wb,
+            target,
             &input_mounts,
             output_dir.clone(),
         ) {
@@ -1277,9 +1287,17 @@ impl SheetApp {
         config.input_mounts = input_mounts;
         config.output_dir = output_dir;
         config.progress = Some(progress);
-        match crate::ai_sandbox::run_sandbox_subprocess(&config, &mut bridge, &cancel) {
+        let outcome = crate::ai_sandbox::run_sandbox_subprocess(&config, &mut bridge, &cancel);
+        let report = turn::PythonReport::capture(&bridge);
+        let (mut label, mut result) = match outcome {
             Ok(sbx_res) => {
-                self.commit_ai_python_patch(&summary, sbx_res, bridge.into_patch(), false)
+                let patch = bridge.into_patch();
+                if (self.net.is_some() || self.doc.collab.room_lost) && patch.requires_image_receipt() {
+                    let err = "协作图片需要等待房间确认，请在 AI 对话中执行。";
+                    (err.into(), json!({"ok":false,"error":err}))
+                } else {
+                    self.commit_ai_python_patch(&summary, sbx_res, patch, false)
+                }
             }
             Err(err) => {
                 let msg = err.user_message();
@@ -1294,7 +1312,9 @@ impl SheetApp {
                 }
                 (format!("Python 沙箱执行失败：{summary}"), payload)
             }
-        }
+        };
+        report.annotate(&mut self.ai, &self.wb, &mut label, &mut result);
+        (label, result)
     }
 
     pub(crate) fn undo_last_ai_change(&mut self) {
@@ -1335,6 +1355,9 @@ impl SheetApp {
             }
             let complete = self.apply_undo(false);
             if self.undo.next_undo_id() == Some(id) {
+                if complete {
+                    self.bind_queued_ai_undo(msg_idx, id);
+                }
                 self.ai.status_hint = self.status.clone();
                 return;
             }

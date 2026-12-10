@@ -34,6 +34,7 @@ pub const MAX_PREAMBLE_SKIP_BYTES: usize = 8 * 1024;
 /// Default host functions exposed into the Python sandbox global namespace.
 pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "list_files",
+    "list_files_page",
     "read_text",
     "read_table",
     "image_info",
@@ -467,6 +468,9 @@ pub enum ParentMsg {
     StartSession,
     /// Executes one Python snippet inside the active `MontyRepl` session.
     Exec(ExecRequest),
+    /// Discard the preceding snippet's uncommitted state before running this one.
+    /// The checkpoint stays inside the same worker, never on the wire or disk.
+    RollbackAndExec(ExecRequest),
     /// Cleanly terminates a warm `MontyRepl` worker session.
     Shutdown,
     /// Single-shot execution (starts, executes one snippet, and exits).

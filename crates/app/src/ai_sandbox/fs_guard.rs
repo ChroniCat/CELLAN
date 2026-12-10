@@ -212,6 +212,29 @@ pub struct VirtualFileEntry {
     pub is_dir: bool,
 }
 
+/// Offset counts only matching entries. Keep a one-entry lookahead, so exactly
+/// filling a page is distinguishable from cutting off the next result.
+#[derive(Default)]
+pub(crate) struct FilePage {
+    pub entries: Vec<VirtualFileEntry>,
+    pub has_more: bool,
+    pub incomplete: bool,
+    skip: usize,
+    limit: usize,
+}
+
+impl FilePage {
+    fn push(&mut self, entry: VirtualFileEntry) {
+        if self.skip > 0 {
+            self.skip -= 1;
+        } else if self.entries.len() < self.limit {
+            self.entries.push(entry);
+        } else {
+            self.has_more = true;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MountKind {
     Directory,
@@ -610,6 +633,34 @@ impl ReadOnlyMounts {
         progress: Option<&SandboxProgress>,
         cancel: Option<&SandboxCancel>,
     ) -> Result<Vec<VirtualFileEntry>, GuardError> {
+        let mut page = self.list_files_page(
+            virtual_dir,
+            recursive,
+            exts,
+            max_entries,
+            include_dirs,
+            0,
+            progress,
+            cancel,
+        )?;
+        page.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(page.entries)
+    }
+
+    /// Stable breadth-first traversal with sorted siblings for an unchanged tree.
+    /// An offset never allocates a buffer proportional to the skipped prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_files_page(
+        &mut self,
+        virtual_dir: &str,
+        recursive: bool,
+        exts: Option<&[String]>,
+        max_entries: usize,
+        include_dirs: bool,
+        offset: usize,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
+    ) -> Result<FilePage, GuardError> {
         if is_cancelled(cancel) {
             return Err(cancelled_guard_error());
         }
@@ -626,7 +677,11 @@ impl ReadOnlyMounts {
         });
         let cap = max_entries.clamp(1, MAX_LIST_ENTRIES_HARD_CAP);
 
-        let mut results = Vec::new();
+        let mut results = FilePage {
+            skip: offset,
+            limit: cap,
+            ..Default::default()
+        };
         let mut queue: VecDeque<(usize, String, PathBuf, usize)> = VecDeque::new();
         let mut dirs_visited = 0usize;
 
@@ -639,7 +694,7 @@ impl ReadOnlyMounts {
                     return Err(cancelled_guard_error());
                 }
                 touch_progress(progress);
-                if results.len() >= cap {
+                if results.has_more {
                     break;
                 }
                 for (child_name, info) in self.synthetic_dir_children(&synth_dir) {
@@ -650,7 +705,7 @@ impl ReadOnlyMounts {
                         }
                         touch_progress(progress);
                     }
-                    if results.len() >= cap {
+                    if results.has_more {
                         break;
                     }
                     let child_vpath = format_child_vpath(&synth_dir, &child_name);
@@ -691,7 +746,9 @@ impl ReadOnlyMounts {
                                 true,
                             ));
                         }
-                        if recursive && depth < MAX_VIRTUAL_DEPTH {
+                        if recursive && depth >= MAX_VIRTUAL_DEPTH {
+                            results.incomplete = true;
+                        } else if recursive {
                             if let Some(idx) = self.find_mount_index(&child_vpath)
                                 && self.mounts[idx].kind == MountKind::Directory
                             {
@@ -710,7 +767,7 @@ impl ReadOnlyMounts {
             }
         } else if root_norm == "/files" {
             // No single files attached: treat `/files` cleanly as empty instead of crashing.
-            return Ok(Vec::new());
+            return Ok(results);
         } else {
             let Some(mount_idx) = self.find_mount_index(&root_norm) else {
                 return Err(GuardError::new(
@@ -736,7 +793,11 @@ impl ReadOnlyMounts {
                 return Err(cancelled_guard_error());
             }
             touch_progress(progress);
-            if results.len() >= cap || dirs_visited >= MAX_LIST_DIRS_VISITED {
+            if results.has_more {
+                break;
+            }
+            if dirs_visited >= MAX_LIST_DIRS_VISITED {
+                results.incomplete = true;
                 break;
             }
             dirs_visited += 1;
@@ -747,6 +808,7 @@ impl ReadOnlyMounts {
                     if depth == 0 {
                         return Err(self.map_mount_error(map_std_io(err, &dir_vpath)));
                     }
+                    results.incomplete = true;
                     continue;
                 }
             };
@@ -763,6 +825,7 @@ impl ReadOnlyMounts {
                     touch_progress(progress);
                 }
                 let Ok(entry) = item else {
+                    results.incomplete = true;
                     continue;
                 };
                 let fname = entry.file_name();
@@ -787,7 +850,7 @@ impl ReadOnlyMounts {
                     }
                     touch_progress(progress);
                 }
-                if results.len() >= cap {
+                if results.has_more {
                     break;
                 }
                 let child_vpath = format_child_vpath(&dir_vpath, &name);
@@ -817,7 +880,9 @@ impl ReadOnlyMounts {
                                     true,
                                 ));
                             }
-                            if recursive && depth < MAX_VIRTUAL_DEPTH {
+                            if recursive && depth >= MAX_VIRTUAL_DEPTH {
+                                results.incomplete = true;
+                            } else if recursive {
                                 queue.push_back((mount_idx, child_vpath, canon, depth + 1));
                             }
                         } else if target_meta.is_file() {
@@ -847,7 +912,9 @@ impl ReadOnlyMounts {
                                 true,
                             ));
                         }
-                        if recursive && depth < MAX_VIRTUAL_DEPTH {
+                        if recursive && depth >= MAX_VIRTUAL_DEPTH {
+                            results.incomplete = true;
+                        } else if recursive {
                             queue.push_back((mount_idx, child_vpath, entry.path(), depth + 1));
                         }
                     }
@@ -856,6 +923,7 @@ impl ReadOnlyMounts {
                             continue;
                         }
                         let Ok(meta) = entry.metadata() else {
+                            results.incomplete = true;
                             continue;
                         };
                         results.push(build_virtual_entry(
@@ -898,7 +966,9 @@ impl ReadOnlyMounts {
                                     true,
                                 ));
                             }
-                            if recursive && depth < MAX_VIRTUAL_DEPTH {
+                            if recursive && depth >= MAX_VIRTUAL_DEPTH {
+                                results.incomplete = true;
+                            } else if recursive {
                                 queue.push_back((mount_idx, child_vpath, resolved_host, depth + 1));
                             }
                         } else if effective_meta.is_file()
@@ -917,7 +987,6 @@ impl ReadOnlyMounts {
             }
         }
 
-        results.sort_by(|a, b| a.path.cmp(&b.path));
         touch_progress(progress);
         Ok(results)
     }

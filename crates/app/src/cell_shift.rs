@@ -156,6 +156,8 @@ pub(super) struct ShiftIntro {
     pub(super) needs_delta_resync_for_stale: bool,
     deferred_pastes: Vec<DeferredPasteWrites>,
     pub(super) conditional_queue: std::collections::VecDeque<crate::clipboard::QueuedPaste>,
+    /// Message index and exact next history entry after an acknowledged AI undo.
+    pub(super) resume_ai_undo: Option<(usize, u64)>,
     /// Deterministic `pivots_digest(&self.wb)` last confirmed in sync with host.
     pub(super) synced_pivots_digest: Option<[u8; 32]>,
     /// Causal chain head of `pivots_digest(&self.wb)` across confirmed & in-flight pivot ops.
@@ -2014,6 +2016,7 @@ impl SheetApp {
         patch: Arc<TxPatch>,
     ) {
         let image_redo = self.queued_local_image_redo(id);
+        let ai_undo = self.queued_ai_undo(id, phase);
         self.finish_queued_paste(id,phase);
         if matches!(phase, CellShiftPhase::Forward) {
             if let Some(entry) = image_redo
@@ -2040,6 +2043,18 @@ impl SheetApp {
                 self.audit_on_redo(entry);
             } else {
                 self.audit_on_undo(entry);
+                if let Some((idx, expected)) = ai_undo
+                    && expected == entry && self.ai.bound_doc_uid == Some(self.doc_uid)
+                    && let Some(message) = self.ai.messages.get_mut(idx)
+                    && message.undo_ids.last() == Some(&entry)
+                {
+                    message.undo_ids.pop();
+                    if let Some(&next) = message.undo_ids.last() {
+                        self.doc.collab.shift_intro.resume_ai_undo = Some((idx, next));
+                    } else {
+                        self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
+                    }
+                }
             }
         }
     }
