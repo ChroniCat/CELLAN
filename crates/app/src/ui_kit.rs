@@ -4286,6 +4286,21 @@ pub fn dialog_width(width: f32, screen: egui::Rect) -> f32 {
     width.clamp(200.0, (screen.width() - 16.0).max(200.0))
 }
 
+/// 在当前滚动区结束前跟随键盘焦点。外层弹窗无法替内层列表滚动。
+pub(crate) fn scroll_to_focused_control(ui: &egui::Ui) {
+    if let Some(fr) = ui.memory(|m| m.focused())
+        .and_then(|fid| ui.ctx().read_response(fid))
+    {
+        if fr.gained_focus()
+            && fr.layer_id == ui.layer_id()
+            && ui.min_rect().intersects(fr.rect)
+            && !ui.clip_rect().contains_rect(fr.rect)
+        {
+            ui.scroll_to_rect(fr.rect, Some(egui::Align::Center));
+        }
+    }
+}
+
 pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg {
     Dlg {
         title: title.into(),
@@ -4546,17 +4561,7 @@ impl Dlg {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         let r = add(ui);
-                                        if let Some(fr) = ui.memory(|m| m.focused())
-                                            .and_then(|fid| ui.ctx().read_response(fid))
-                                        {
-                                            if fr.gained_focus()
-                                                && fr.layer_id == ui.layer_id()
-                                                && ui.min_rect().intersects(fr.rect)
-                                                && !ui.clip_rect().contains_rect(fr.rect)
-                                            {
-                                                ui.scroll_to_rect(fr.rect, Some(egui::Align::Center));
-                                            }
-                                        }
+                                        scroll_to_focused_control(ui);
                                         r
                                     })
                                     .inner
