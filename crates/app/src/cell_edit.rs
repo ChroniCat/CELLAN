@@ -1134,27 +1134,57 @@ impl SheetApp {
             return false;
         };
         let rects = self.visible_rects_for_filter(&self.sel_rects());
-        let mut keys: Vec<(u32, u32)> = Vec::new();
+        let mut total_area = 0u64;
         for &(r1, c1, r2, c2) in &rects {
-            let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
-            if keys.len() as u64 + area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+            total_area = total_area.saturating_add(u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1));
+            if total_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
                 self.status = "Ctrl+Enter 选区过大（超过 50 万格）".into();
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
             }
+        }
+        let mut keys: Vec<(u32, u32)> = Vec::with_capacity(total_area as usize);
+        for &(r1, c1, r2, c2) in &rects {
             keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
         }
-        keys.sort_unstable();
-        keys.dedup();
-        // 排除合并区域内的非左上角隐藏格，避免污染合并被遮盖单元格
+        if !keys.windows(2).all(|w| w[0] < w[1]) {
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        let compute_bbox = |ks: &[(u32, u32)]| -> (u32, u32, u32, u32) {
+            let mut min_r = u32::MAX;
+            let mut min_c = u32::MAX;
+            let mut max_r = 0u32;
+            let mut max_c = 0u32;
+            for &(r, c) in ks {
+                min_r = min_r.min(r);
+                min_c = min_c.min(c);
+                max_r = max_r.max(r);
+                max_c = max_c.max(c);
+            }
+            (min_r, min_c, max_r, max_c)
+        };
+        let mut keys_bbox = compute_bbox(&keys);
+        // 排除合并区域内的非左上角隐藏格，避免污染合并被遮盖单元格；
+        // 先用选区包围盒粗筛合并清单，无重叠时跳过全部 O(N log M) 单格查表。
         {
             let sh = self.wb.sheet(self.sheet_idx);
-            if !sh.merges.is_empty() {
-                keys.retain(|&(r, c)| match sh.merges.at(r, c) {
-                    Some((mr1, mc1, _, _)) => (r, c) == (mr1, mc1),
-                    None => true,
+            if !sh.merges.is_empty() && !keys.is_empty() {
+                let (min_r, min_c, max_r, max_c) = keys_bbox;
+                let any_merge_overlap = sh.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                    mr1 <= max_r && mr2 >= min_r && mc1 <= max_c && mc2 >= min_c
                 });
+                if any_merge_overlap {
+                    let before_len = keys.len();
+                    keys.retain(|&(r, c)| match sh.merges.at(r, c) {
+                        Some((mr1, mc1, _, _)) => (r, c) == (mr1, mc1),
+                        None => true,
+                    });
+                    if keys.len() != before_len && !keys.is_empty() {
+                        keys_bbox = compute_bbox(&keys);
+                    }
+                }
             }
         }
         if keys.is_empty() {
@@ -1248,16 +1278,7 @@ impl SheetApp {
                 (Vec::new(), None)
             } else {
                 let dv_list = &self.wb.sheet(si).dv;
-                let mut min_r = u32::MAX;
-                let mut min_c = u32::MAX;
-                let mut max_r = 0u32;
-                let mut max_c = 0u32;
-                for &(r, c) in &keys {
-                    min_r = min_r.min(r);
-                    min_c = min_c.min(c);
-                    max_r = max_r.max(r);
-                    max_c = max_c.max(c);
-                }
+                let (min_r, min_c, max_r, max_c) = keys_bbox;
                 let any_overlap = dv_list.iter().any(|d| {
                     d.ranges.iter().any(|&(a, b, c2, d2)| {
                         let (ra1, ra2) = (a.min(c2), a.max(c2));
@@ -1277,21 +1298,26 @@ impl SheetApp {
                     (targets, Some(dv_index))
                 }
             };
-        // Fast literal DV path: when filling a non-formula literal across cells whose matching
-        // DV rules require neither formula evaluation nor list range lookup, validate each unique
-        // `(dv_rule, number_format)` once directly against `&self.wb` without cloning the whole workbook.
+        // Fast no-clone DV path:
+        // 1) Literal fill: skip cloning the whole workbook whenever every matched DV rule needs no
+        //    formula eval and any List rule's source is guaranteed independent of `keys`.
+        // 2) Formula fill: skip cloning when matched DV rules need no formula eval, List sources are
+        //    independent of `keys`, and the formula AST only reads static non-formula cells outside `keys`
+        //    (no intra-batch chain dependency like B2=B1+1, B3=B2+1).
         if !dv_targets.is_empty()
-            && normalized_formula.is_none()
             && let Some(dv_index) = dv_index.as_ref()
         {
             let dv_list = &self.wb.sheet(si).dv;
-            let can_skip_preview = dv_targets.iter().all(|&(r, c)| {
+            let rules_safe_no_clone = dv_targets.iter().all(|&(r, c)| {
                 dv_index.find(dv_list, r, c).is_none_or(|dv| {
-                    dv.kind != sheetcore::dv::DvKind::List
-                        && !dv.needs_formula_eval(self.wb.date_system)
+                    !dv.needs_formula_eval(self.wb.date_system)
+                        && (dv.kind != sheetcore::dv::DvKind::List
+                            || dv_list_source_independent_of_keys(
+                                &self.wb, si, dv, &keys, keys_bbox,
+                            ))
                 })
             });
-            if can_skip_preview {
+            if rules_safe_no_clone && normalized_formula.is_none() {
                 let mut seen_rule_fmt: std::collections::HashSet<(usize, u16)> =
                     std::collections::HashSet::new();
                 let mut first_alert: Option<DvAlert> = None;
@@ -1316,9 +1342,10 @@ impl SheetApp {
                     } else {
                         parsed.value
                     };
-                    if let Err((rejected, pending_alert)) = Self::check_dv_for_cell_in(
+                    if let Err((rejected, pending_alert)) = Self::check_matched_dv_for_cell_in(
                         &self.wb,
                         si,
+                        &dv_list[dv_id],
                         r,
                         c,
                         &ed.buf,
@@ -1357,6 +1384,99 @@ impl SheetApp {
                     return false;
                 }
                 dv_targets.clear();
+            } else if rules_safe_no_clone
+                && let Some(base_fml) = normalized_formula.as_deref()
+                && let Some(base_ast) = parse_independent_fill_formula_ast(
+                    &self.wb,
+                    si,
+                    base_fml,
+                    (ar, ac),
+                    &dv_targets,
+                    &keys,
+                    keys_bbox,
+                )
+            {
+                let mut calc = sheetcore::formula::Calc::new(&self.wb);
+                let mut first_alert: Option<DvAlert> = None;
+                let mut status_note: Option<String> = None;
+                let mut rejected_msg: Option<String> = None;
+                let mut fast_completed = true;
+                for &(r, c) in &dv_targets {
+                    let Some(dv_id) = dv_index.find_idx(r, c) else {
+                        continue;
+                    };
+                    let sid = self.wb.sheet(si).style_of(r, c);
+                    let existing_fmt = &self.wb.styles.get(sid).format;
+                    let probe = if existing_fmt.trim() == "@" {
+                        let parsed = sheetcore::input_parse::parse_cell_input(
+                            &ed.buf,
+                            existing_fmt,
+                            self.wb.date_system,
+                        );
+                        if fill_runs.is_some() && !matches!(parsed.value, Value::Text(_)) {
+                            Value::Text(ed.buf.as_str().into())
+                        } else {
+                            parsed.value
+                        }
+                    } else {
+                        let dr = i64::from(r) - i64::from(ar);
+                        let dc = i64::from(c) - i64::from(ac);
+                        let shifted = if dr == 0 && dc == 0 {
+                            base_ast.clone()
+                        } else {
+                            shift_formula_node(&base_ast, dr, dc)
+                        };
+                        let Some(val) = fvalue_to_scalar_dv_probe(calc.eval_node_at(&shifted, si, (r, c))) else {
+                            fast_completed = false;
+                            break;
+                        };
+                        val
+                    };
+                    if let Err((rejected, pending_alert)) = Self::check_matched_dv_for_cell_in(
+                        &self.wb,
+                        si,
+                        &dv_list[dv_id],
+                        r,
+                        c,
+                        &ed.buf,
+                        true,
+                        Some(probe),
+                        &mut status_note,
+                    ) {
+                        if let Some(msg) = rejected {
+                            rejected_msg = Some(msg);
+                            break;
+                        }
+                        if !force && first_alert.is_none() {
+                            if let Some(mut alert) = pending_alert {
+                                alert.buf = ed.buf.clone();
+                                first_alert = Some(alert);
+                            }
+                        }
+                    }
+                }
+                drop(calc);
+                if fast_completed {
+                    if let Some(msg) = rejected_msg {
+                        self.status = msg.clone();
+                        let mut again = ed;
+                        again.dv_error = Some(msg);
+                        again.focus_requested = true;
+                        self.editing = Some(again);
+                        self.restore_edit_origin_markers();
+                        return false;
+                    }
+                    if let Some(note) = status_note {
+                        self.status = note;
+                    }
+                    if let Some(mut alert) = first_alert {
+                        alert.draft = Some(ed);
+                        self.editor.dv_alert = Some(alert);
+                        self.editing = None;
+                        return false;
+                    }
+                    dv_targets.clear();
+                }
             }
         }
         if !dv_targets.is_empty() {
@@ -1497,15 +1617,30 @@ impl SheetApp {
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let mut wrap_rows = std::collections::BTreeSet::new();
         if !possible_rich {
+            let any_text_fmt_style = if is_formula {
+                let sh_ref = self.wb.sheet(si);
+                if sh_ref.styles.is_empty()
+                    && sh_ref.row_styles.is_empty()
+                    && sh_ref.col_styles.is_empty()
+                {
+                    self.wb.styles.get(0).format.trim() == "@"
+                } else {
+                    (0..self.wb.styles.len())
+                        .any(|id| self.wb.styles.get(id as u16).format.trim() == "@")
+                }
+            } else {
+                false
+            };
             let mut writes = Vec::with_capacity(keys.len());
             for &(r, c) in &keys {
-                let cell_is_text = self
-                    .wb
-                    .styles
-                    .get(self.wb.sheet(si).style_of(r, c))
-                    .format
-                    .trim()
-                    == "@";
+                let cell_is_text = any_text_fmt_style
+                    && self
+                        .wb
+                        .styles
+                        .get(self.wb.sheet(si).style_of(r, c))
+                        .format
+                        .trim()
+                        == "@";
                 if is_formula && !cell_is_text {
                     let dr = i64::from(r) - i64::from(ar);
                     let dc = i64::from(c) - i64::from(ac);
@@ -1514,9 +1649,10 @@ impl SheetApp {
                     } else {
                         formulas.translate(&base_formula, dr, dc)
                     };
+                    let formula_arc: std::sync::Arc<str> = ftxt.into();
                     let cell = Cell {
-                        value: Value::Text(ftxt.as_str().into()),
-                        formula: Some(ftxt.as_str().into()),
+                        value: Value::Text(formula_arc.clone().into()),
+                        formula: Some(formula_arc),
                     };
                     writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
                 } else {
@@ -1734,6 +1870,350 @@ impl SheetApp {
     }
 }
 
+/// 判断有序单元格列表 `keys` 与矩形 `(r1, c1, r2, c2)` 是否存在交集（先包围盒 O(1) 排除，再二分行段扫描）。
+fn keys_overlap_rect(
+    keys: &[(u32, u32)],
+    keys_bbox: (u32, u32, u32, u32),
+    rect: (u32, u32, u32, u32),
+) -> bool {
+    let (r1, c1, r2, c2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    let (min_r, min_c, max_r, max_c) = keys_bbox;
+    if keys.is_empty() || r1 > max_r || r2 < min_r || c1 > max_c || c2 < min_c {
+        return false;
+    }
+    let start = keys.partition_point(|&(r, _)| r < r1);
+    for &(r, c) in &keys[start..] {
+        if r > r2 {
+            break;
+        }
+        if c >= c1 && c <= c2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 确认目标矩形在只读工作表内不包含任何公式格（排除经由第三方公式传递依赖 `keys` 的隐式耦合）。
+fn sheet_rect_has_no_formulas(
+    sh: &sheetcore::Sheet,
+    rect: (u32, u32, u32, u32),
+) -> bool {
+    if !sh.spilled.is_empty() {
+        return false;
+    }
+    if sh.formula_cells().next().is_none() {
+        return true;
+    }
+    let mut visited = 0usize;
+    for (_, cell) in sh.iter_rect_views(rect) {
+        if cell.formula().is_some() {
+            return false;
+        }
+        visited += 1;
+        if visited > 8_192 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 仅接受纯静态单元格/区域引用（如 `=$F$1:$F$10`、`=Sheet2!$A$1:$A$5`），不含函数或相对偏移；
+/// 任何复杂表达式或未知工作表一律返回 `None` 回退全量 `preview_wb`。
+fn parse_static_dv_list_range(
+    wb: &Workbook,
+    sheet_idx: usize,
+    raw: &str,
+) -> Option<(usize, (u32, u32, u32, u32))> {
+    let mut t = raw.trim();
+    if let Some(rest) = t.strip_prefix('=') {
+        t = rest.trim();
+    }
+    if t.is_empty() || t.bytes().any(|b| matches!(b, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/')) {
+        return None;
+    }
+    let (target_si, range_part) = if let Some((head, tail)) = t.rsplit_once('!') {
+        let h = head.trim();
+        let unquoted = if let Some(inner) = h.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            inner.replace("''", "'")
+        } else {
+            h.to_owned()
+        };
+        let si = wb
+            .sheets
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&unquoted))?;
+        (si, tail.trim())
+    } else {
+        (sheet_idx, t)
+    };
+    let parse_abs_cell = |tok: &str| -> Option<(u32, u32)> {
+        let mut s = tok.trim();
+        // 要求行列均带 `$` 绝对锁定（或不含相对偏移），避免按单元格位置变化。
+        if !s.starts_with('$') {
+            return None;
+        }
+        s = &s[1..];
+        let col_end = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if col_end == 0 {
+            return None;
+        }
+        let col_str = &s[..col_end];
+        let rest = &s[col_end..];
+        let row_str = rest.strip_prefix('$')?;
+        if row_str.is_empty() || !row_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut col = 0u32;
+        for b in col_str.bytes() {
+            col = col.checked_mul(26)?.checked_add(u32::from(b.to_ascii_uppercase() - b'A' + 1))?;
+        }
+        let row = row_str.parse::<u32>().ok()?;
+        let c = col.checked_sub(1)?;
+        let r = row.checked_sub(1)?;
+        (r <= 1_048_575 && c <= 16_383).then_some((r, c))
+    };
+    let (a, b) = match range_part.split_once(':') {
+        Some((x, y)) => (parse_abs_cell(x)?, parse_abs_cell(y)?),
+        None => {
+            let p = parse_abs_cell(range_part)?;
+            (p, p)
+        }
+    };
+    Some((target_si, (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))))
+}
+
+/// 判断 `DvKind::List` 规则的下拉选项集是否与写入 `keys` 完全无关（无需克隆工作簿）。
+fn dv_list_source_independent_of_keys(
+    wb: &Workbook,
+    sheet_idx: usize,
+    dv: &sheetcore::dv::DataValidation,
+    keys: &[(u32, u32)],
+    keys_bbox: (u32, u32, u32, u32),
+) -> bool {
+    if sheetcore::dv::inline_list_literal(&dv.f1).is_some() {
+        return true;
+    }
+    if dv.multi_select {
+        return false;
+    }
+    let Some((src_si, rect)) = parse_static_dv_list_range(wb, sheet_idx, &dv.f1) else {
+        return false;
+    };
+    if src_si == sheet_idx && keys_overlap_rect(keys, keys_bbox, rect) {
+        return false;
+    }
+    sheet_rect_has_no_formulas(wb.sheet(src_si), rect)
+}
+
+/// 将 `Ctrl+Enter` 公式填充的锚点公式解析为 AST，并严格证明其对 `dv_targets` 中所有偏移后的引用均：
+/// 1) 不含动态/间接/名称/溢出/外部簿引用；
+/// 2) 不与本次写入集合 `keys` 重叠（零组内链式依赖）；
+/// 3) 所读单元格均不含公式（零经由其他公式的传递依赖）。
+/// 满足全部前置条件时可直接复用只读 `Calc::new(&wb)` 求值，完全免除 `Workbook::clone()`。
+fn parse_independent_fill_formula_ast(
+    wb: &Workbook,
+    sheet_idx: usize,
+    base_formula: &str,
+    anchor: (u32, u32),
+    dv_targets: &[(u32, u32)],
+    keys: &[(u32, u32)],
+    keys_bbox: (u32, u32, u32, u32),
+) -> Option<sheetcore::formula::Node> {
+    if wb.precision_as_displayed {
+        return None;
+    }
+    let expr = base_formula.trim_start_matches('=');
+    let ast = sheetcore::formula::parse(expr).ok()?;
+    let mut dr_min = i64::MAX;
+    let mut dr_max = i64::MIN;
+    let mut dc_min = i64::MAX;
+    let mut dc_max = i64::MIN;
+    for &(r, c) in dv_targets {
+        let dr = i64::from(r) - i64::from(anchor.0);
+        let dc = i64::from(c) - i64::from(anchor.1);
+        dr_min = dr_min.min(dr);
+        dr_max = dr_max.max(dr);
+        dc_min = dc_min.min(dc);
+        dc_max = dc_max.max(dc);
+    }
+    let check_ref_sheet = |re: &sheetcore::formula::RefExpr| -> Option<usize> {
+        if re.book.is_some() || re.sheet2.is_some() {
+            return None;
+        }
+        match re.sheet.as_deref() {
+            None => Some(sheet_idx),
+            Some(name) => wb
+                .sheets
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(name)),
+        }
+    };
+    let shifted_bounds = |re: &sheetcore::formula::RefExpr| -> Option<(u32, u32, u32, u32)> {
+        let (r_lo, r_hi) = if re.row_abs {
+            (re.row, re.row)
+        } else {
+            (re.row.checked_add(dr_min)?, re.row.checked_add(dr_max)?)
+        };
+        let (c_lo, c_hi) = if re.col_abs {
+            (re.col, re.col)
+        } else {
+            (re.col.checked_add(dc_min)?, re.col.checked_add(dc_max)?)
+        };
+        if r_lo < 0 || c_lo < 0 || r_hi > 1_048_575 || c_hi > 16_383 {
+            return None;
+        }
+        Some((r_lo as u32, c_lo as u32, r_hi as u32, c_hi as u32))
+    };
+    let check_box_safe = |ref_si: usize, rect: (u32, u32, u32, u32)| -> bool {
+        if ref_si == sheet_idx && keys_overlap_rect(keys, keys_bbox, rect) {
+            return false;
+        }
+        sheet_rect_has_no_formulas(wb.sheet(ref_si), rect)
+    };
+    fn walk_node(
+        node: &sheetcore::formula::Node,
+        check_ref_sheet: &impl Fn(&sheetcore::formula::RefExpr) -> Option<usize>,
+        shifted_bounds: &impl Fn(&sheetcore::formula::RefExpr) -> Option<(u32, u32, u32, u32)>,
+        check_box_safe: &impl Fn(usize, (u32, u32, u32, u32)) -> bool,
+    ) -> bool {
+        use sheetcore::formula::Node;
+        match node {
+            Node::Empty
+            | Node::Number(_)
+            | Node::Text(_)
+            | Node::Bool(_)
+            | Node::Err(_)
+            | Node::Array(_, _, _) => true,
+            Node::Name(_)
+            | Node::ScopedName { .. }
+            | Node::Spill(_)
+            | Node::DynRange(_, _)
+            | Node::Intersect(_, _)
+            | Node::Union(_) => false,
+            Node::Ref(re) => {
+                let Some(ref_si) = check_ref_sheet(re) else {
+                    return false;
+                };
+                let Some(rect) = shifted_bounds(re) else {
+                    return false;
+                };
+                check_box_safe(ref_si, rect)
+            }
+            Node::Range(a, b) => {
+                let (Some(sa), Some(sb)) = (check_ref_sheet(a), check_ref_sheet(b)) else {
+                    return false;
+                };
+                if sa != sb {
+                    return false;
+                }
+                let (Some(ba), Some(bb)) = (shifted_bounds(a), shifted_bounds(b)) else {
+                    return false;
+                };
+                let rect = (
+                    ba.0.min(bb.0),
+                    ba.1.min(bb.1),
+                    ba.2.max(bb.2),
+                    ba.3.max(bb.3),
+                );
+                check_box_safe(sa, rect)
+            }
+            Node::Implicit(inner) | Node::Unary(_, inner) | Node::Percent(inner) => {
+                walk_node(inner, check_ref_sheet, shifted_bounds, check_box_safe)
+            }
+            Node::Binary(_, l, r) => {
+                walk_node(l, check_ref_sheet, shifted_bounds, check_box_safe)
+                    && walk_node(r, check_ref_sheet, shifted_bounds, check_box_safe)
+            }
+            Node::Func(name, args) => {
+                let upper = name.to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "INDIRECT"
+                        | "OFFSET"
+                        | "INDEX"
+                        | "LAMBDA"
+                        | "LET"
+                        | "MAP"
+                        | "REDUCE"
+                        | "SCAN"
+                        | "BYROW"
+                        | "BYCOL"
+                        | "MAKEARRAY"
+                        | "CELL"
+                        | "INFO"
+                        | "ISFORMULA"
+                        | "FORMULATEXT"
+                        | "GETPIVOTDATA"
+                        | "SUBTOTAL"
+                        | "AGGREGATE"
+                        | "HYPERLINK"
+                        | "EVALUATE"
+                        | "CALL"
+                        | "__CALL__"
+                        | "RAND"
+                        | "RANDBETWEEN"
+                        | "RANDARRAY"
+                ) {
+                    return false;
+                }
+                args.iter()
+                    .all(|a| walk_node(a, check_ref_sheet, shifted_bounds, check_box_safe))
+            }
+        }
+    }
+    walk_node(&ast, &check_ref_sheet, &shifted_bounds, &check_box_safe).then_some(ast)
+}
+
+fn shift_ref_expr(re: &sheetcore::formula::RefExpr, dr: i64, dc: i64) -> sheetcore::formula::RefExpr {
+    let mut out = re.clone();
+    if !out.row_abs {
+        out.row += dr;
+    }
+    if !out.col_abs {
+        out.col += dc;
+    }
+    out
+}
+
+fn shift_formula_node(node: &sheetcore::formula::Node, dr: i64, dc: i64) -> sheetcore::formula::Node {
+    use sheetcore::formula::Node;
+    match node {
+        Node::Ref(re) => Node::Ref(shift_ref_expr(re, dr, dc)),
+        Node::Range(a, b) => Node::Range(shift_ref_expr(a, dr, dc), shift_ref_expr(b, dr, dc)),
+        Node::Implicit(inner) => Node::Implicit(Box::new(shift_formula_node(inner, dr, dc))),
+        Node::Unary(neg, inner) => Node::Unary(*neg, Box::new(shift_formula_node(inner, dr, dc))),
+        Node::Percent(inner) => Node::Percent(Box::new(shift_formula_node(inner, dr, dc))),
+        Node::Binary(op, l, r) => Node::Binary(
+            *op,
+            Box::new(shift_formula_node(l, dr, dc)),
+            Box::new(shift_formula_node(r, dr, dc)),
+        ),
+        Node::Func(name, args) => Node::Func(
+            name.clone(),
+            args.iter().map(|a| shift_formula_node(a, dr, dc)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn fvalue_to_scalar_dv_probe(fv: sheetcore::formula::FValue) -> Option<Value> {
+    use sheetcore::formula::FValue;
+    match fv {
+        FValue::Empty => Some(Value::Empty),
+        FValue::Number(n) => Some(Value::Number(n)),
+        FValue::Text(t) => Some(Value::Text(t)),
+        FValue::Bool(b) => Some(Value::Bool(b)),
+        FValue::Error(e) => Some(Value::Error(e)),
+        // 数组/Lambda 语义交由完整 preview_wb 路径处理，确保溢出边界完全一致。
+        FValue::Array(_) | FValue::Lambda(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod ctrl_enter_tests {
     use super::*;
@@ -1821,5 +2301,124 @@ mod ctrl_enter_tests {
                 assert!(app.wb.sheet(0).rich.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn ctrl_enter_dv_fast_path_matches_preview_for_list_and_formula_and_chains() {
+        use sheetcore::dv::{DataValidation, DvKind, DvOp, DvStyle};
+
+        let _env = crate::test_env::TestEnv::new("ctrl-enter-dv-fast-path");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // Setup static source cells A1:A4 and static list F1:F3
+        {
+            let sh = app.wb.sheet_mut(0);
+            for (r, v) in [(0, 10.0), (1, 20.0), (2, 150.0), (3, 30.0)] {
+                sh.set(r, 0, Cell { value: Value::Number(v), formula: None });
+            }
+            for (r, s) in [(0, "A"), (1, "B"), (2, "C")] {
+                sh.set(r, 5, Cell { value: Value::Text(s.into()), formula: None });
+            }
+            // Rule 1: Static non-overlapping List DV on B1:B4 referencing $F$1:$F$3 (Stop)
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 3, 1)],
+                kind: DvKind::List,
+                op: DvOp::Between,
+                f1: "=$F$1:$F$3".into(),
+                f2: String::new(),
+                allow_blank: true,
+                show_dropdown: true,
+                multi_select: false,
+                error_style: DvStyle::Stop,
+                show_error: true,
+                error_title: String::new(),
+                error_msg: "仅允许 A/B/C".into(),
+                show_prompt: false,
+                prompt_title: String::new(),
+                prompt_msg: String::new(),
+            });
+            // Rule 2: Whole number <= 100 on C1:C4 (Stop)
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 2, 3, 2)],
+                kind: DvKind::Whole,
+                op: DvOp::LessEq,
+                f1: "100".into(),
+                f2: String::new(),
+                allow_blank: true,
+                show_dropdown: false,
+                multi_select: false,
+                error_style: DvStyle::Stop,
+                show_error: true,
+                error_title: String::new(),
+                error_msg: "不能超过100".into(),
+                show_prompt: false,
+                prompt_title: String::new(),
+                prompt_msg: String::new(),
+            });
+        }
+
+        // Case 1: Static List DV helper accepts non-overlapping $F$1:$F$3 and rejects overlapping
+        let list_dv = &app.wb.sheet(0).dv[0];
+        let b_keys = vec![(0, 1), (1, 1), (2, 1), (3, 1)];
+        assert!(dv_list_source_independent_of_keys(&app.wb, 0, list_dv, &b_keys, (0, 1, 3, 1)));
+        let f_keys = vec![(0, 5), (1, 5)];
+        assert!(!dv_list_source_independent_of_keys(&app.wb, 0, list_dv, &f_keys, (0, 5, 1, 5)));
+
+        // Commit invalid literal into B1:B4 -> blocked by Stop DV without mutating cells
+        app.sel = (0, 1);
+        app.sel_end = (3, 1);
+        app.editing = Some(EditState::new("Z".into()));
+        assert!(!app.commit_edit_fill_selection(), "invalid literal must be rejected by List Stop DV");
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+
+        // Commit valid literal "B" into B1:B4 -> succeeds via no-clone fast path
+        app.editing = Some(EditState::new("B".into()));
+        assert!(app.commit_edit_fill_selection(), "valid literal must pass List DV: {}", app.status);
+        for r in 0..=3 {
+            assert_eq!(app.wb.sheet(0).value(r, 1), Value::Text("B".into()));
+        }
+
+        // Case 2: Independent formula fill `=A1` on C1:C4 -> C3 reads A3=150 > 100 -> rejected without wb.clone()
+        let c_keys = vec![(0, 2), (1, 2), (2, 2), (3, 2)];
+        assert!(
+            parse_independent_fill_formula_ast(&app.wb, 0, "=A1", (0, 2), &c_keys, &c_keys, (0, 2, 3, 2))
+                .is_some(),
+            "simple non-overlapping formula =A1 must qualify for fast AST evaluation"
+        );
+        app.sel = (0, 2);
+        app.sel_end = (3, 2);
+        app.editing = Some(EditState::new("=A1".into()));
+        assert!(!app.commit_edit_fill_selection(), "C3=A3=150 must fail Whole <= 100 Stop DV");
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+
+        // Fix A3 to 50 -> `=A1` across C1:C4 succeeds
+        app.wb.sheet_mut(0).set(2, 0, Cell { value: Value::Number(50.0), formula: None });
+        app.editing = Some(EditState::new("=A1".into()));
+        assert!(app.commit_edit_fill_selection(), "valid formula fill must pass DV: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(50.0));
+
+        // Case 3: Intra-batch chain formula `=C1+40` filled into C2:C4 overlaps keys -> must fall back
+        // to preview_wb (C2=50, C3=90, C4=130 > 100 -> rejected!)
+        let chain_keys = vec![(1, 2), (2, 2), (3, 2)];
+        assert!(
+            parse_independent_fill_formula_ast(
+                &app.wb,
+                0,
+                "=C1+40",
+                (1, 2),
+                &chain_keys,
+                &chain_keys,
+                (1, 2, 3, 2),
+            )
+            .is_none(),
+            "intra-batch chain formula must fall back to preview_wb"
+        );
+        app.sel = (1, 2);
+        app.sel_end = (3, 2);
+        app.editing = Some(EditState::new("=C1+40".into()));
+        assert!(!app.commit_edit_fill_selection(), "chained C4=130 must be rejected via preview_wb fallback");
+        // Original C2..C4 values untouched
+        assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(50.0));
     }
 }

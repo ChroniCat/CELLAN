@@ -237,12 +237,44 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
         ctx.format_dlg.fmt_border_color = [0, 0, 0];
     }
     host.read_border_draft();
-    let rects = host.visible_rects_for_filter(&host.sel_rects());
+    let (has_any_styles, has_hidden_rows) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(ctx.sheet_idx);
+        (
+            !(sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty()),
+            !sh.hidden_rows.is_empty(),
+        )
+    };
+    let filtered_rects = if has_any_styles && has_hidden_rows {
+        Some(host.visible_rects_for_filter(&host.sel_rects()))
+    } else {
+        None
+    };
+    let primary_rect = (has_any_styles && !has_hidden_rows).then(|| host.sel_rect());
     {
         let ctx = host.ctx_mut();
         ctx.format_dlg.fmt_orig = ctx.format_dlg.fmt_state.clone();
         ctx.format_dlg.fmt_touched = FmtTouched::default();
-        ctx.format_dlg.fmt_mixed = fmt_mixed_for_rects(ctx.wb, ctx.sheet_idx, &rects);
+        ctx.format_dlg.fmt_mixed = if !has_any_styles {
+            FmtMixed::default()
+        } else if let Some(rects) = filtered_rects.as_deref() {
+            fmt_mixed_for_rects(ctx.wb, ctx.sheet_idx, rects)
+        } else {
+            let mut primary = primary_rect.unwrap();
+            let sh = ctx.wb.sheet(ctx.sheet_idx);
+            if primary.0 == primary.2
+                && primary.1 == primary.3
+                && !sh.merges.is_empty()
+                && let Some(m) = sh.merge_at(primary.0, primary.1)
+            {
+                primary = m;
+            }
+            fmt_mixed_for_rect_iter(
+                ctx.wb,
+                ctx.sheet_idx,
+                ctx.extra_sel.iter().copied().chain(std::iter::once(primary)),
+            )
+        };
         ctx.format_dlg.fmt_merge_pending = None;
         ctx.format_dlg.fmt_dlg = true;
     }
@@ -289,26 +321,95 @@ pub(crate) fn fmt_mixed_for_rect(
     fmt_mixed_for_rects(wb, sheet_idx, &[(r1, c1, r2, c2)])
 }
 
+/// 轻量已见样式 ID 集合：`last_id` 单寄存器热命中 + 栈上 256-bit 位图零堆分配 + 超出 255 时惰性扩展。
+struct SeenStyleIds {
+    last_id: u16,
+    inline: [u64; 4],
+    overflow: Vec<u64>,
+}
+
+impl SeenStyleIds {
+    #[inline]
+    fn new(first_id: u16) -> Self {
+        let mut s = Self {
+            last_id: first_id,
+            inline: [0; 4],
+            overflow: Vec::new(),
+        };
+        s.mark_bit(first_id);
+        s
+    }
+
+    #[inline]
+    fn mark_bit(&mut self, id: u16) -> bool {
+        let idx = id as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if word < 4 {
+            let slot = &mut self.inline[word];
+            if (*slot & mask) != 0 {
+                return false;
+            }
+            *slot |= mask;
+            true
+        } else {
+            let ov_word = word - 4;
+            if ov_word >= self.overflow.len() {
+                self.overflow.resize(ov_word + 1, 0);
+            }
+            let slot = &mut self.overflow[ov_word];
+            if (*slot & mask) != 0 {
+                return false;
+            }
+            *slot |= mask;
+            true
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u16) -> bool {
+        if id == self.last_id {
+            return false;
+        }
+        self.last_id = id;
+        self.mark_bit(id)
+    }
+}
+
 /// 所有选区共用一组已比较的样式 ID。混合与否只取决于有效样式集合，重叠不改变结果。
 fn fmt_mixed_for_rects(
     wb: &sheetcore::Workbook,
     sheet_idx: usize,
     rects: &[crate::selection_index::CellRect],
 ) -> FmtMixed {
+    fmt_mixed_for_rect_iter(wb, sheet_idx, rects.iter().copied())
+}
+
+/// 零 `Vec` 分配选区迭代器版混合样式采样（供无筛选隐藏行场景直接借用 `extra_sel` 切片）。
+fn fmt_mixed_for_rect_iter(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    rects: impl IntoIterator<Item = crate::selection_index::CellRect>,
+) -> FmtMixed {
     use crate::selection_index::{interval_contains, merge_intervals, normalize_rect};
     let mut m = FmtMixed::default();
-    let Some(&rect) = rects.first() else { return m };
     let sh = wb.sheet(sheet_idx);
-    if sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty() {
+    let has_cell_styles = !sh.styles.is_empty();
+    let has_row_styles = !sh.row_styles.is_empty();
+    let has_col_styles = !sh.col_styles.is_empty();
+    if !has_cell_styles && !has_row_styles && !has_col_styles {
         return m;
     }
-    let (r1, c1, _, _) = normalize_rect(rect);
-    let first_id = sh.style_of(r1, c1);
+    let mut iter = rects.into_iter();
+    let Some(first_rect) = iter.next() else {
+        return m;
+    };
+    let (fr1, fc1, _, _) = normalize_rect(first_rect);
+    let first_id = sh.style_of(fr1, fc1);
     let first = wb.styles.get(first_id);
     let (first_fill, first_pat_style, first_pat_color) =
         resolve_fill_and_pattern(&wb.styles, first_id);
-    let mut seen_ids: HashSet<u16> = HashSet::with_capacity(16);
-    seen_ids.insert(first_id);
+    let mut seen_ids = SeenStyleIds::new(first_id);
     let mut record_id = |id: u16, m: &mut FmtMixed| -> bool {
         if !seen_ids.insert(id) {
             return false;
@@ -370,25 +471,65 @@ fn fmt_mixed_for_rects(
 
     // 对整行/列仅考察显式样式间的空档。每个空档都继承行样式，只有存在无行样式的
     // 行时才可能继承列样式。统一归并范围后再检查轴样式，避免每个选区都重扫整张表。
+    let axes = has_row_styles || has_col_styles;
     let mut styled_rows = None;
     let mut row_ranges = Vec::new();
     let mut col_ranges = Vec::new();
-    let mut next_row = std::collections::BTreeMap::new();
-    for &rect in rects {
+    let mut next_row: Option<std::collections::BTreeMap<u32, u32>> = None;
+    let mut cached_col_style: Option<(u32, u16)> = None;
+    let mut effective_style_fast = |r: u32, c: u32| -> u16 {
+        if has_cell_styles
+            && let Some(&id) = sh.styles.get(&sheetcore::model::CellRef::new(r, c))
+            && id != 0
+        {
+            return id;
+        }
+        if has_row_styles
+            && let Some(&id) = sh.row_styles.get(&r)
+            && id != 0
+        {
+            return id;
+        }
+        if has_col_styles {
+            if let Some((cc, cid)) = cached_col_style
+                && cc == c
+            {
+                return cid;
+            }
+            let cid = sh.col_styles.get(&c).copied().unwrap_or(0);
+            cached_col_style = Some((c, cid));
+            return cid;
+        }
+        0
+    };
+    for rect in std::iter::once(first_rect).chain(iter) {
         let (r1, c1, r2, c2) = normalize_rect(rect);
         let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
         if area <= 256 {
-            for r in r1..=r2 {
+            if !has_cell_styles && !has_row_styles {
                 for c in c1..=c2 {
-                    if record_id(sh.style_of(r, c), &mut m) {
+                    if record_id(sh.col_styles.get(&c).copied().unwrap_or(0), &mut m) {
                         return m;
+                    }
+                }
+            } else if !has_cell_styles && !has_col_styles {
+                for r in r1..=r2 {
+                    if record_id(sh.row_styles.get(&r).copied().unwrap_or(0), &mut m) {
+                        return m;
+                    }
+                }
+            } else {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        if record_id(effective_style_fast(r, c), &mut m) {
+                            return m;
+                        }
                     }
                 }
             }
             continue;
         }
 
-        let axes = !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
         let mut gap = |top: u32, left: u32, bottom: u32, right: u32| {
             let rows = styled_rows.get_or_insert_with(|| {
                 let mut rows: Vec<_> = sh.row_styles.keys().copied().collect();
@@ -405,7 +546,8 @@ fn fmt_mixed_for_rects(
         };
         let mut explicit = 0u64;
         let mut all_mixed = false;
-        next_row.clear();
+        let nr = next_row.get_or_insert_with(std::collections::BTreeMap::new);
+        nr.clear();
         // visit_rect_style_runs 按行页递增，每列只保存下一段空档的起点。
         sh.styles.visit_rect_style_runs((r1, c1, r2, c2), |col, lo, hi, id| {
             if record_id(id, &mut m) {
@@ -414,7 +556,7 @@ fn fmt_mixed_for_rects(
             }
             explicit += u64::from(hi - lo) + 1;
             if axes {
-                let next = next_row.entry(col).or_insert(r1);
+                let next = nr.entry(col).or_insert(r1);
                 if *next < lo {
                     gap(*next, col, lo - 1, col);
                 }
@@ -433,7 +575,7 @@ fn fmt_mixed_for_rects(
             continue;
         }
         let mut left = c1;
-        for (&col, &next) in &next_row {
+        for (&col, &next) in nr.iter() {
             if left < col {
                 gap(r1, left, r2, col - 1);
             }
@@ -473,8 +615,18 @@ pub(crate) fn format_dialog_preview(
     sel: (u32, u32),
     format: &str,
 ) -> String {
-    let v = wb.sheet(sheet_idx).value(sel.0, sel.1).clone();
-    sheetcore::style::format_value_in(wb.date_system, &v, format)
+    let sh = wb.sheet(sheet_idx);
+    match sh.get_view(sel.0, sel.1) {
+        Some(cv) => {
+            let v = cv.value();
+            sheetcore::style::format_value_in(wb.date_system, v.as_ref(), format)
+        }
+        None => sheetcore::style::format_value_in(
+            wb.date_system,
+            &sheetcore::model::Value::Empty,
+            format,
+        ),
+    }
 }
 
 /// 格式对话框带着色与智能示例值的增强预览：返回 `(预览文本, 格式颜色, 是否使用了示例值)`。
@@ -487,11 +639,13 @@ pub(crate) fn format_dialog_sample_with_color(
     special_group: usize,
     format: &str,
 ) -> (String, Option<[u8; 3]>, bool) {
-    let real = wb.sheet(sheet_idx).value(sel.0, sel.1).clone();
-    if !matches!(real, sheetcore::model::Value::Empty) {
-        let text = sheetcore::style::format_value_in(wb.date_system, &real, format);
-        let color = sheetcore::style::format_color(&real, format);
-        return (text, color, false);
+    if let Some(cv) = wb.sheet(sheet_idx).get_view(sel.0, sel.1) {
+        let real = cv.value();
+        if !matches!(real.as_ref(), sheetcore::model::Value::Empty) {
+            let text = sheetcore::style::format_value_in(wb.date_system, real.as_ref(), format);
+            let color = sheetcore::style::format_color(real.as_ref(), format);
+            return (text, color, false);
+        }
     }
     let sample = match cat {
         4 => sheetcore::model::Value::Number(46095.56313657407), // 2026-03-14 13:30:55
@@ -3174,7 +3328,15 @@ mod tests {
             &self,
             rects: &[(u32, u32, u32, u32)],
         ) -> Vec<(u32, u32, u32, u32)> {
-            rects.to_vec()
+            let hidden = &self.wb.sheet(self.sheet_idx).hidden_rows;
+            if hidden.is_empty() {
+                return rects.to_vec();
+            }
+            rects
+                .iter()
+                .copied()
+                .filter(|&(r1, _, r2, _)| r1 != r2 || !hidden.contains(&r1))
+                .collect()
         }
 
         fn read_border_draft(&mut self) {
@@ -4065,5 +4227,61 @@ mod tests {
         let mixed = fmt_mixed_for_rect(&wb, 0, 500, 2, 0, 0);
         assert!(mixed.bold, "inverted large rect should detect mixed row_styles");
         assert!(!mixed.italic);
+    }
+
+    #[test]
+    fn sparse_5869_open_format_dialog_unstyled_uniform_and_mixed_parity() {
+        let mut host = MockCellStyleHost::new();
+        // Build 5,869 sparse 1x1 rects (matching Chain C sparse selection scale)
+        host.sel = (2, 1);
+        host.sel_end = (2, 1);
+        host.extra_sel = (1..5_869u32).map(|i| (2 + i * 2, 1, 2 + i * 2, 1)).collect();
+
+        // 1) Completely unstyled sheet -> zero mixed flags via O(1) fast path
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_dlg);
+        let m = &host.format_dlg.fmt_mixed;
+        assert!(!m.bold && !m.italic && !m.size && !m.wrap && !m.format);
+
+        // 2) Uniformly styled sparse rects across >256 interned styles (exercises overflow bitset)
+        for idx in 0..270u16 {
+            let mut st = sheetcore::style::CellStyle::default();
+            st.indent = (idx % 16) as u8;
+            st.size = 10.0 + f32::from(idx) * 0.01;
+            let _ = host.wb.styles.intern(st);
+        }
+        let mut high_style = sheetcore::style::CellStyle::default();
+        high_style.bold = true;
+        high_style.size = 15.0;
+        let high_id = host.wb.styles.intern(high_style.clone());
+        assert!(high_id >= 256, "must exercise SeenStyleIds overflow bitset");
+
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set_style(2, 1, high_id);
+            for &(r, c, _, _) in &host.extra_sel {
+                sh.set_style(r, c, high_id);
+            }
+        }
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_state.bold);
+        let m = &host.format_dlg.fmt_mixed;
+        assert!(!m.bold && !m.italic && !m.size && !m.wrap && !m.format);
+
+        // 3) Single outlier on the last sparse rect (index 5,868) must be detected accurately
+        let mut italic_style = high_style.clone();
+        italic_style.italic = true;
+        let italic_id = host.wb.styles.intern(italic_style);
+        let &(last_r, last_c, _, _) = host.extra_sel.last().unwrap();
+        host.wb.sheet_mut(0).set_style(last_r, last_c, italic_id);
+
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_mixed.italic, "must detect single outlier at 5869th rect");
+        assert!(!host.format_dlg.fmt_mixed.bold, "uniform bold across all 5869 rects must remain unmixed");
+
+        // 4) With filtered hidden row hiding the sole outlier, visible mixed check must ignore it
+        host.wb.sheet_mut(0).hidden_rows.insert(last_r);
+        open_format_dialog(&mut host);
+        assert!(!host.format_dlg.fmt_mixed.italic, "hidden outlier row must be excluded from fmt_mixed");
     }
 }

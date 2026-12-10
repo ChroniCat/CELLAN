@@ -1082,21 +1082,61 @@ impl DocumentTasks {
         false
     }
 
+    /// 无损回收已清空但仍保留大容量槽位的瞬态缓冲，供停放或长会话释放冗余内存。
+    #[allow(dead_code)]
+    pub(crate) fn compact_transient_buffers(&mut self) {
+        if self.save_tracked_revs.is_empty() && self.save_tracked_revs.capacity() > 64 {
+            self.save_tracked_revs.shrink_to_fit();
+        }
+        if self.save_concurrent_edits.is_empty() && self.save_concurrent_edits.capacity() > 64 {
+            self.save_concurrent_edits.shrink_to_fit();
+        }
+    }
+
     pub fn recalc_pending(&self) -> bool {
         self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
 }
 
+#[inline]
+pub(crate) fn formula_mentions_env(f: &str) -> bool {
+    let bytes = f.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    let mut i = 4usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'(') {
+        let open = i + rel;
+        let prefix = &bytes[open - 4..open];
+        if prefix.eq_ignore_ascii_case(b"cell") || prefix.eq_ignore_ascii_case(b"info") {
+            return true;
+        }
+        i = open + 1;
+    }
+    false
+}
+
 pub(crate) fn workbook_has_env_formula(wb: &Workbook) -> bool {
-    let mentions_env = |f: &str| {
-        let up = f.to_ascii_uppercase();
-        up.contains("CELL(") || up.contains("INFO(")
-    };
-    wb.names.iter().any(|(_, _, f)| mentions_env(f))
-        || wb.sheets.iter().any(|sh| {
-            sh.formula_cells()
-                .any(|(_, c)| c.formula.as_deref().is_some_and(mentions_env))
-        })
+    if wb.names.iter().any(|(_, _, f)| formula_mentions_env(f)) {
+        return true;
+    }
+    for sh in &wb.sheets {
+        let mut last_ptr: Option<(*const u8, usize)> = None;
+        for (_, c) in sh.formula_cells() {
+            let Some(f_arc) = c.formula.as_ref() else {
+                continue;
+            };
+            let key = (f_arc.as_ptr(), f_arc.len());
+            if last_ptr == Some(key) {
+                continue;
+            }
+            last_ptr = Some(key);
+            if formula_mentions_env(f_arc.as_ref()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl DocumentTasks {
@@ -2510,5 +2550,67 @@ mod partial_calc_tests {
             "saved v3 cache got {}",
             reloaded3.sheets[0].value(0, 0).display()
         );
+    }
+
+    #[test]
+    fn workbook_has_env_formula_zero_alloc_case_insensitive_and_names() {
+        // Exact equivalence with naive `to_ascii_uppercase().contains("CELL(" | "INFO(")`
+        let cases = [
+            ("", false),
+            ("=1+1", false),
+            ("=SUM(A1:A10)", false),
+            ("=CELL", false),
+            ("=INFO", false),
+            ("=CELL(\"filename\",A1)", true),
+            ("=cell(\"address\")", true),
+            ("=cElL(\"col\")", true),
+            ("=InFo(\"directory\")", true),
+            ("=MID(\"中文前缀\",1,2)&cell(\"filename\")", true),
+            ("=IF(A1>0,INFO(\"system\"),0)", true),
+            ("=EXCEL(1)+MYFUNC(2)", false),
+            ("=CANCEL(A1)", false),
+            ("=MYCELL(A1)", true), // substring "CELL(" matches legacy contract identically
+            ("=MYINFO(2)", true),  // substring "INFO(" matches legacy contract identically
+            ("=(((cell(\"row\"))))", true),
+        ];
+        for (formula, expected) in cases {
+            let legacy = {
+                let up = formula.to_ascii_uppercase();
+                up.contains("CELL(") || up.contains("INFO(")
+            };
+            assert_eq!(legacy, expected, "test case expectation for {formula}");
+            assert_eq!(
+                formula_mentions_env(formula),
+                legacy,
+                "zero-alloc scanner must match legacy behavior for {formula}"
+            );
+        }
+
+        // Shared Arc<str> dedup across many formulas + late hit + defined-name detection
+        let mut wb = Workbook::new_blank();
+        let shared: std::sync::Arc<str> = "=SUM(A1:A10)".into();
+        for r in 0..500u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(0.0),
+                    formula: Some(shared.clone()),
+                },
+            );
+        }
+        assert!(!workbook_has_env_formula(&wb));
+        wb.names.push(("FilePath".into(), None, "=InFo(\"directory\")".into()));
+        assert!(workbook_has_env_formula(&wb));
+        wb.names.clear();
+        wb.sheets[0].set(
+            499,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some("=cell(\"filename\",A1)".into()),
+            },
+        );
+        assert!(workbook_has_env_formula(&wb));
     }
 }

@@ -353,6 +353,21 @@ impl DocCalcState {
             bg_goal_seek_rx: None,
         }
     }
+
+    /// 无损压缩已清空的计算期瞬态缓冲，保留活动依赖图 `deps` 以免切回标签时重建卡顿。
+    pub(crate) fn compact_transient_buffers(&mut self) {
+        if self.bg_recalc_concurrent_edits.is_empty()
+            && self.bg_recalc_concurrent_edits.capacity() > 64
+        {
+            self.bg_recalc_concurrent_edits.shrink_to_fit();
+        }
+        if self.pending_dep_updates.is_empty() && self.pending_dep_updates.capacity() > 64 {
+            self.pending_dep_updates.shrink_to_fit();
+        }
+        if self.open_edited_keys.is_empty() && self.open_edited_keys.capacity() > 64 {
+            self.open_edited_keys.shrink_to_fit();
+        }
+    }
 }
 
 /// Per-sheet structural-shifted metadata snapshots that match the room's authoritative
@@ -652,7 +667,16 @@ impl DocCollabState {
         self.collab_ui_probe_path = None;
         self.auto_join_tried = None;
         self.cancelled_offline_drafts.clear();
+        if self.cancelled_offline_drafts.capacity() > 64 {
+            self.cancelled_offline_drafts.shrink_to_fit();
+        }
         self.cancelled_offline_draft_index.clear();
+        if self.cancelled_offline_draft_index.capacity() > 64 {
+            self.cancelled_offline_draft_index.shrink_to_fit();
+        }
+        if self.pending_bg_net_events.is_empty() && self.pending_bg_net_events.capacity() > 64 {
+            self.pending_bg_net_events.shrink_to_fit();
+        }
         self.cancelled_offline_drafts_dropped = 0;
         if self
             .pending_host_start
@@ -846,6 +870,24 @@ impl DocState {
             compare: DocCompareState::new_blank(),
         }
     }
+
+    /// 停放文档时无损回收已清空的瞬态缓冲容量（保留 `deps`、撤销栈、协同发件箱与视图状态）。
+    #[allow(dead_code)]
+    pub(crate) fn compact_transient_on_park(&mut self) {
+        self.collab.clear_transient_on_park();
+        self.calc.compact_transient_buffers();
+        if self.view.extra_sel.is_empty() && self.view.extra_sel.capacity() > 64 {
+            self.view.extra_sel.shrink_to_fit();
+        }
+        if self.analysis.trace_arrows.is_empty() && self.analysis.trace_arrows.capacity() > 64 {
+            self.analysis.trace_arrows.shrink_to_fit();
+        }
+        if self.analysis.cross_sheet_traces.is_empty()
+            && self.analysis.cross_sheet_traces.capacity() > 64
+        {
+            self.analysis.cross_sheet_traces.shrink_to_fit();
+        }
+    }
 }
 
 /// 统一的单文档会话（替代旧 `ParkedDoc`），完整容纳 9 核心投影字段与全部 `DocState`。
@@ -859,4 +901,43 @@ pub(crate) struct DocSession {
 pub(crate) enum TabSlot {
     Active,
     Parked(Box<DocSession>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn park_transient_compaction_shrinks_cleared_buffers_and_preserves_state() {
+        let wb = Workbook::new_blank();
+        let mut state = DocState::new_for_blank(&wb);
+
+        // Inflate transient buffers and then clear them (simulating post-recalc / post-sparse-edit)
+        state.view.extra_sel.reserve(4_096);
+        state.calc.bg_recalc_concurrent_edits.reserve(2_048);
+        state.calc.pending_dep_updates.reserve(2_048);
+        state.calc.open_edited_keys.reserve(2_048);
+        state.collab.pending_bg_net_events.reserve(512);
+        state.analysis.trace_arrows.reserve(512);
+        state.analysis.cross_sheet_traces.reserve(512);
+
+        // Preserve non-empty state (active deps Arc & active extra_sel when non-empty)
+        let deps_before = Arc::clone(&state.calc.deps);
+        state.collab.auto_share = false;
+
+        state.compact_transient_on_park();
+
+        assert!(state.view.extra_sel.capacity() <= 64);
+        assert!(state.calc.bg_recalc_concurrent_edits.capacity() <= 64);
+        assert!(state.calc.pending_dep_updates.capacity() <= 64);
+        assert!(state.calc.open_edited_keys.capacity() <= 64);
+        assert!(state.collab.pending_bg_net_events.capacity() <= 64);
+        assert!(state.analysis.trace_arrows.capacity() <= 64);
+        assert!(state.analysis.cross_sheet_traces.capacity() <= 64);
+        assert!(
+            Arc::ptr_eq(&state.calc.deps, &deps_before),
+            "parking compaction must retain live dependency graph Arc"
+        );
+        assert!(!state.collab.auto_share);
+    }
 }

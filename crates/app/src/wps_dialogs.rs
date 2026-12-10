@@ -1699,32 +1699,48 @@ impl SheetApp {
         let mut cancel = false;
         let pal = crate::theme::palette();
         let mixed = self.dialogs.format.fmt_mixed.clone();
-        let orig = self.dialogs.format.fmt_orig.clone();
-        let font_mixed = mixed.font && !self.dialogs.format.fmt_touched.font && self.dialogs.format.fmt_state.font == orig.font;
-        let size_mixed = mixed.size && !self.dialogs.format.fmt_touched.size && (self.dialogs.format.fmt_state.size - orig.size).abs() <= f32::EPSILON;
-        let color_mixed = mixed.color && !self.dialogs.format.fmt_touched.color && self.dialogs.format.fmt_state.color == orig.color;
-        let fill_mixed = mixed.fill && !self.dialogs.format.fmt_touched.fill && self.dialogs.format.fmt_state.fill == orig.fill;
+        let orig = &self.dialogs.format.fmt_orig;
+        let state = &self.dialogs.format.fmt_state;
+        let touched = &self.dialogs.format.fmt_touched;
+        let font_mixed = mixed.font && !touched.font && state.font == orig.font;
+        let size_mixed = mixed.size && !touched.size && (state.size - orig.size).abs() <= f32::EPSILON;
+        let color_mixed = mixed.color && !touched.color && state.color == orig.color;
+        let fill_mixed = mixed.fill && !touched.fill && state.fill == orig.fill;
         let pat_style_mixed = mixed.pattern_style
-            && !self.dialogs.format.fmt_touched.pattern_style
-            && self.dialogs.format.fmt_state.pattern_style == orig.pattern_style;
+            && !touched.pattern_style
+            && state.pattern_style == orig.pattern_style;
         let pat_color_mixed = mixed.pattern_color
-            && !self.dialogs.format.fmt_touched.pattern_color
-            && self.dialogs.format.fmt_state.pattern_color == orig.pattern_color;
-        let halign_mixed = mixed.halign && !self.dialogs.format.fmt_touched.halign && self.dialogs.format.fmt_state.halign == orig.halign;
-        let valign_mixed = mixed.valign && !self.dialogs.format.fmt_touched.valign && self.dialogs.format.fmt_state.valign == orig.valign;
-        let wrap_mixed = mixed.wrap && !self.dialogs.format.fmt_touched.wrap && self.dialogs.format.fmt_state.wrap == orig.wrap;
-        let shrink_mixed = mixed.shrink_to_fit && !self.dialogs.format.fmt_touched.shrink_to_fit && self.dialogs.format.fmt_state.shrink_to_fit == orig.shrink_to_fit;
-        let format_mixed = mixed.format && !self.dialogs.format.fmt_touched.format && self.dialogs.format.fmt_state.format == orig.format;
-        let locked_mixed = mixed.locked && !self.dialogs.format.fmt_touched.locked && self.dialogs.format.fmt_state.locked == orig.locked;
-        let hidden_mixed = mixed.hidden && !self.dialogs.format.fmt_touched.hidden && self.dialogs.format.fmt_state.hidden == orig.hidden;
+            && !touched.pattern_color
+            && state.pattern_color == orig.pattern_color;
+        let halign_mixed = mixed.halign && !touched.halign && state.halign == orig.halign;
+        let valign_mixed = mixed.valign && !touched.valign && state.valign == orig.valign;
+        let wrap_mixed = mixed.wrap && !touched.wrap && state.wrap == orig.wrap;
+        let shrink_mixed = mixed.shrink_to_fit && !touched.shrink_to_fit && state.shrink_to_fit == orig.shrink_to_fit;
+        let format_mixed = mixed.format && !touched.format && state.format == orig.format;
+        let locked_mixed = mixed.locked && !touched.locked && state.locked == orig.locked;
+        let hidden_mixed = mixed.hidden && !touched.hidden && state.hidden == orig.hidden;
         let vert_align_mixed = mixed.vert_align
-            && !self.dialogs.format.fmt_touched.vert_align
-            && self.dialogs.format.fmt_state.vert_align == orig.vert_align;
+            && !touched.vert_align
+            && state.vert_align == orig.vert_align;
 
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let date_sys = self.wb.date_system;
-        let active_val = self.wb.sheet(self.sheet_idx).value(self.sel.0, self.sel.1).clone();
+        // 仅数字页签的日期/时间/分数/特殊子分类需要数值预览，跳过常态每帧单元格值克隆。
+        let active_val = if self.dialogs.format.fmt_tab == 0
+            && matches!(self.dialogs.format.fmt_num_cat, 4 | 5 | 7 | 10)
+        {
+            self.wb
+                .sheet(self.sheet_idx)
+                .get_view(self.sel.0, self.sel.1)
+                .and_then(|cv| match cv.value().as_ref() {
+                    sheetcore::model::Value::Number(n) => Some(sheetcore::model::Value::Number(*n)),
+                    _ => None,
+                })
+                .unwrap_or(sheetcore::model::Value::Empty)
+        } else {
+            sheetcore::model::Value::Empty
+        };
         let sheet_protected = self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet);
 
         ui_kit::window(ctx, tr("设置单元格格式", "Format Cells"), 660.0)

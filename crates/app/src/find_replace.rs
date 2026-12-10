@@ -124,6 +124,9 @@ impl FindState {
     pub(crate) fn clear_session_transient(&mut self) {
         self.session_rect = None;
         self.session_rects.clear();
+        if self.session_rects.capacity() > 64 {
+            self.session_rects.shrink_to_fit();
+        }
         self.find_all = Default::default();
         self.find_all_open = false;
         self.scroll_to_hit = None;
@@ -182,6 +185,59 @@ impl FindState {
         rects.sort_unstable();
         rects.dedup();
         rects
+    }
+
+    /// 零分配格式化当前选区范围文案（稀疏数千选区时不每帧克隆排序 `extra_sel`）。
+    pub(crate) fn format_active_scope(
+        &self,
+        main_rect: (u32, u32, u32, u32),
+        extra_sel: &[(u32, u32, u32, u32)],
+    ) -> String {
+        if self.scope != 2 {
+            return format_find_scope_rects(&[]);
+        }
+        if !self.session_rects.is_empty() {
+            return format_find_scope_rects(&self.session_rects);
+        }
+        let raw_main = self.session_rect.unwrap_or(main_rect);
+        let m = (
+            raw_main.0.min(raw_main.2),
+            raw_main.1.min(raw_main.3),
+            raw_main.0.max(raw_main.2),
+            raw_main.1.max(raw_main.3),
+        );
+        if extra_sel.is_empty() {
+            return format_find_scope_rect(m);
+        }
+        if extra_sel.len() >= 2 {
+            let mut prev = extra_sel[0];
+            let mut strictly_sorted_norm = prev.0 <= prev.2 && prev.1 <= prev.3;
+            if strictly_sorted_norm {
+                for &r in &extra_sel[1..] {
+                    if r.0 > r.2 || r.1 > r.3 || prev >= r {
+                        strictly_sorted_norm = false;
+                        break;
+                    }
+                    prev = r;
+                }
+            }
+            if strictly_sorted_norm {
+                let m_present = extra_sel.binary_search(&m).is_ok();
+                let total = extra_sel.len() + usize::from(!m_present);
+                if total == 2 {
+                    return format_find_scope_rects(extra_sel);
+                }
+                let first = extra_sel[0].min(m);
+                let en = crate::i18n::is_en();
+                return if en {
+                    format!("{} ({total} ranges)", format_find_scope_rect(first))
+                } else {
+                    format!("{} 等 {total} 处", format_find_scope_rect(first))
+                };
+            }
+        }
+        let rects = self.active_rects(main_rect, extra_sel);
+        format_find_scope_rects(&rects)
     }
 
     pub(crate) fn lock_rects(
@@ -254,7 +310,7 @@ pub(crate) fn sync_find_scope_with_grid_selection(
     main_rect: (u32, u32, u32, u32),
     extra_sel: &[(u32, u32, u32, u32)],
 ) {
-    let Some(prev) = find.observed_sel.as_ref() else {
+    let Some(prev) = find.observed_sel.as_mut() else {
         find.observed_sel = Some((sheet_idx, main_rect, extra_sel.to_vec()));
         return;
     };
@@ -262,7 +318,13 @@ pub(crate) fn sync_find_scope_with_grid_selection(
         return;
     }
     let sheet_changed = prev.0 != sheet_idx;
-    find.observed_sel = Some((sheet_idx, main_rect, extra_sel.to_vec()));
+    prev.0 = sheet_idx;
+    prev.1 = main_rect;
+    prev.2.clear();
+    prev.2.extend_from_slice(extra_sel);
+    if extra_sel.is_empty() && prev.2.capacity() > 64 {
+        prev.2.shrink_to_fit();
+    }
     find.dialog_kb_active = false;
     let has_query = find.has_query();
     if has_multi_cell_selection(wb, sheet_idx, main_rect, extra_sel) {
@@ -314,6 +376,9 @@ pub(crate) fn open_new_session(
     find_jobs.find_navigation = None;
     find.session_rect = None;
     find.session_rects.clear();
+    if find.session_rects.capacity() > 64 {
+        find.session_rects.shrink_to_fit();
+    }
     find.find_all = Default::default();
     find.scroll_to_hit = None;
     find.debounce_since = None;
@@ -1195,8 +1260,9 @@ pub(crate) fn show_find_dialog(
                     if en { 118.0_f32 } else { 104.0_f32 },
                 );
                 if ui_ctx.find.scope == 2 {
-                    let rects = ui_ctx.find.active_rects(ui_ctx.sel_rect, ui_ctx.extra_sel);
-                    let desc = format_find_scope_rects(&rects);
+                    let desc = ui_ctx
+                        .find
+                        .format_active_scope(ui_ctx.sel_rect, ui_ctx.extra_sel);
                     let tip = if en {
                         format!("Searching only within \"{desc}\". Click to switch to Current Sheet")
                     } else {
@@ -1837,6 +1903,46 @@ pub(crate) fn show_find_dialog(
     actions
 }
 
+fn find_hit_display_at(wb: &Workbook, sh: &sheetcore::Sheet, r: u32, c: u32) -> Option<String> {
+    let (ar, ac) = sh
+        .merge_at(r, c)
+        .map(|(mr1, mc1, _, _)| (mr1, mc1))
+        .unwrap_or((r, c));
+    let txt = sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, ar, ac);
+    if txt.contains(['\r', '\n']) {
+        let cleaned = txt.replace(['\r', '\n'], " ");
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else {
+        let trimmed = txt.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == txt.len() {
+            Some(txt)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
+fn find_hit_col_a_context(wb: &Workbook, sheet_idx: usize, row: u32, col: u32) -> Option<String> {
+    if col == 0 {
+        return None;
+    }
+    let sh = wb.sheets.get(sheet_idx)?;
+    find_hit_display_at(wb, sh, row, 0)
+}
+
+fn find_hit_col_header_context(wb: &Workbook, sheet_idx: usize, row: u32, col: u32) -> Option<String> {
+    let sh = wb.sheets.get(sheet_idx)?;
+    let header_row = sh.filter_at(row, col).map(|f| f.range.0).unwrap_or(0);
+    if row > header_row {
+        find_hit_display_at(wb, sh, header_row, col)
+    } else {
+        None
+    }
+}
+
 /// 为内嵌查找结果提供行上下文线索：返回 `(列头名称, A列标识文本)`，
 /// 其中 A 列自动穿透纵向合并单元格到锚点，便于长台账中一眼辨认每条命中所属客户/项目。
 pub(crate) fn find_hit_row_context(
@@ -1848,23 +1954,17 @@ pub(crate) fn find_hit_row_context(
     let Some(sh) = wb.sheets.get(sheet_idx) else {
         return (None, None);
     };
-    let display_at = |r: u32, c: u32| -> Option<String> {
-        let (ar, ac) = sh
-            .merge_at(r, c)
-            .map(|(mr1, mc1, _, _)| (mr1, mc1))
-            .unwrap_or((r, c));
-        let txt = sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, ar, ac);
-        let cleaned = txt.replace(['\r', '\n'], " ");
-        let trimmed = cleaned.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    };
     let header_row = sh.filter_at(row, col).map(|f| f.range.0).unwrap_or(0);
     let col_header = if row > header_row {
-        display_at(header_row, col)
+        find_hit_display_at(wb, sh, header_row, col)
     } else {
         None
     };
-    let col_a = if col > 0 { display_at(row, 0) } else { None };
+    let col_a = if col > 0 {
+        find_hit_display_at(wb, sh, row, 0)
+    } else {
+        None
+    };
     (col_header, col_a)
 }
 
@@ -1974,7 +2074,7 @@ fn render_find_results_list(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if find.scope == 2 {
-                    let desc = format_find_scope_rects(&find.active_rects(sel_rect, extra_sel));
+                    let desc = find.format_active_scope(sel_rect, extra_sel);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(if en {
@@ -2030,19 +2130,19 @@ fn render_find_results_list(
 
     let show_sheet_col = find.scope == 1
         || !inline
-        || all.first().is_some_and(|first| {
-            first.sheet != sheet_idx || all.iter().any(|h| h.sheet != first.sheet)
+        || all.first().zip(all.last()).is_some_and(|(first, last)| {
+            first.sheet != sheet_idx || last.sheet != first.sheet
         });
     let mut action = FindResultsAction::None;
     let row_h = 26.0;
     let total = all.len();
-    let needle = find.find.clone();
     let match_case = find.match_case;
     let use_wildcards = find.use_wildcards;
     let in_formula = find.in_formula;
     let in_comments = find.in_comments;
     let has_format_filter = find.has_format_filter();
     let search_order = find.search_order();
+    let a11y_active = ui_kit::is_accesskit_active(ctx);
 
     let frame = if inline {
         egui::Frame::NONE
@@ -2069,6 +2169,7 @@ fn render_find_results_list(
             None
         }
     });
+    let needle = find.find.as_str();
 
     frame.show(ui, |ui| {
         let columns_3 = |row: Rect| {
@@ -2198,9 +2299,19 @@ fn render_find_results_list(
                         (s.name.as_str(), main, extra)
                     })
                     .unwrap_or(("?", String::new(), None));
-                let primary_clean = primary_text.replace(['\r', '\n'], " ");
-                let mut suffix_clean = suffix_text.map(|s| s.replace(['\r', '\n'], " "));
-                let (col_header, col_a_ctx) = find_hit_row_context(wb, h.sheet, h.row, h.col);
+                let primary_clean = if primary_text.contains(['\r', '\n']) {
+                    primary_text.replace(['\r', '\n'], " ")
+                } else {
+                    primary_text
+                };
+                let mut suffix_clean = suffix_text.map(|s| {
+                    if s.contains(['\r', '\n']) {
+                        s.replace(['\r', '\n'], " ")
+                    } else {
+                        s
+                    }
+                });
+                let col_a_ctx = find_hit_col_a_context(wb, h.sheet, h.row, h.col);
                 if primary_clean.is_empty() && has_format_filter && suffix_clean.is_none() {
                     suffix_clean = Some(if en { "(Empty cell)" } else { "(空单元格)" }.to_owned());
                 }
@@ -2270,7 +2381,7 @@ fn render_find_results_list(
                     val_rect
                 };
                 let hl_span =
-                    find_highlight_span(&primary_clean, &needle, match_case, use_wildcards);
+                    find_highlight_span(&primary_clean, needle, match_case, use_wildcards);
                 let (hl_fg, hl_bg) = if active {
                     (pal.on_accent(), pal.accent)
                 } else {
@@ -2300,37 +2411,53 @@ fn render_find_results_list(
                     hl_fg,
                     hl_bg,
                 );
-                let full_preview = match suffix_clean.as_deref() {
-                    Some(sfx) => format!("{primary_clean}{sfx}"),
-                    None => primary_clean,
-                };
-                let full_label = format!("{sheet}!{address}  {full_preview}");
-                let mut tip_head = if en {
-                    format!("{sheet}!{address} (Row {}", h.row + 1)
-                } else {
-                    format!("{sheet}!{address}（第 {} 行", h.row + 1)
-                };
-                if let Some(ref hdr) = col_header {
-                    tip_head.push_str(&format!(" · {hdr}"));
-                }
-                if let Some(ref a_val) = col_a_ctx {
-                    if en {
-                        tip_head.push_str(&format!(" | Col A: {a_val}"));
-                    } else {
-                        tip_head.push_str(&format!(" | A列: {a_val}"));
+                let want_tip = resp.hovered() || resp.contains_pointer();
+                if a11y_active || want_tip {
+                    let full_preview = match suffix_clean.as_deref() {
+                        Some(sfx) => format!("{primary_clean}{sfx}"),
+                        None => primary_clean,
+                    };
+                    if a11y_active {
+                        let full_label = format!("{sheet}!{address}  {full_preview}");
+                        ui_kit::a11y_name(&resp, &full_label, true, Some(active));
                     }
-                }
-                tip_head.push(if en { ')' } else { '）' });
-                let tooltip = if full_preview.chars().count() > 240 {
-                    let clipped: String = full_preview.chars().take(240).collect();
-                    format!("{tip_head}\n{clipped}…")
+                    ui_kit::focus_ring(ui, &resp, row, 3.0);
+                    let resp = if want_tip {
+                        let col_header = find_hit_col_header_context(wb, h.sheet, h.row, h.col);
+                        let mut tip_head = if en {
+                            format!("{sheet}!{address} (Row {}", h.row + 1)
+                        } else {
+                            format!("{sheet}!{address}（第 {} 行", h.row + 1)
+                        };
+                        if let Some(ref hdr) = col_header {
+                            tip_head.push_str(&format!(" · {hdr}"));
+                        }
+                        if let Some(ref a_val) = col_a_ctx {
+                            if en {
+                                tip_head.push_str(&format!(" | Col A: {a_val}"));
+                            } else {
+                                tip_head.push_str(&format!(" | A列: {a_val}"));
+                            }
+                        }
+                        tip_head.push(if en { ')' } else { '）' });
+                        let tooltip = if full_preview.chars().count() > 240 {
+                            let clipped: String = full_preview.chars().take(240).collect();
+                            format!("{tip_head}\n{clipped}…")
+                        } else {
+                            format!("{tip_head}\n{full_preview}")
+                        };
+                        resp.on_hover_text(tooltip)
+                    } else {
+                        resp
+                    };
+                    if resp.clicked() {
+                        action = FindResultsAction::Pick(*h, i, total);
+                    }
                 } else {
-                    format!("{tip_head}\n{full_preview}")
-                };
-                ui_kit::a11y_name(&resp, &full_label, true, Some(active));
-                ui_kit::focus_ring(ui, &resp, row, 3.0);
-                if resp.on_hover_text(tooltip).clicked() {
-                    action = FindResultsAction::Pick(*h, i, total);
+                    ui_kit::focus_ring(ui, &resp, row, 3.0);
+                    if resp.clicked() {
+                        action = FindResultsAction::Pick(*h, i, total);
+                    }
                 }
             }
         });
@@ -3101,5 +3228,74 @@ mod tests {
         host.find.in_comments = true;
         replace_all(&mut host);
         assert_eq!(host.replace_all_comments_calls, 1);
+    }
+
+    #[test]
+    fn find_state_format_active_scope_matches_active_rects_on_sparse_5869() {
+        let mut find = FindState {
+            scope: 2,
+            ..Default::default()
+        };
+
+        // 0 extra rects
+        assert_eq!(
+            find.format_active_scope((4, 2, 1, 0), &[]),
+            format_find_scope_rects(&find.active_rects((4, 2, 1, 0), &[]))
+        );
+
+        // 2 strictly sorted extra rects + main_rect present / absent
+        let two = vec![(0, 0, 0, 0), (2, 0, 2, 0)];
+        assert_eq!(
+            find.format_active_scope((0, 0, 0, 0), &two),
+            format_find_scope_rects(&find.active_rects((0, 0, 0, 0), &two))
+        );
+        assert_eq!(
+            find.format_active_scope((5, 0, 5, 0), &two),
+            format_find_scope_rects(&find.active_rects((5, 0, 5, 0), &two))
+        );
+
+        // Unsorted / duplicate / unnormalized fallback parity
+        let unsorted = vec![(5, 1, 3, 1), (0, 0, 0, 0), (5, 1, 3, 1)];
+        assert_eq!(
+            find.format_active_scope((2, 0, 2, 0), &unsorted),
+            format_find_scope_rects(&find.active_rects((2, 0, 2, 0), &unsorted))
+        );
+
+        // 5,869 sorted sparse ranges (matching Chain C scale): both main_rect earlier & later
+        let sparse: Vec<(u32, u32, u32, u32)> =
+            (1..5_869u32).map(|i| (2 + i * 2, 1, 2 + i * 2, 1)).collect();
+        for main in [(2, 1, 2, 1), (4, 1, 4, 1), (99_999, 1, 99_999, 1)] {
+            assert_eq!(
+                find.format_active_scope(main, &sparse),
+                format_find_scope_rects(&find.active_rects(main, &sparse)),
+                "mismatch for main={main:?}"
+            );
+        }
+
+        // Locked session_rects takes precedence without cloning
+        find.session_rects = vec![(1, 0, 1, 0), (3, 0, 3, 0), (5, 0, 5, 0)];
+        assert_eq!(
+            find.format_active_scope((0, 0, 0, 0), &sparse),
+            format_find_scope_rects(&find.active_rects((0, 0, 0, 0), &sparse))
+        );
+    }
+
+    #[test]
+    fn find_hit_row_context_and_split_helpers_stay_identical() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 1, Cell { value: Value::Text("  单价\n含税  ".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("客户甲\r\n一区".into()), formula: None });
+            sh.merge_range(2, 0, 4, 0);
+            sh.set(3, 1, Cell { value: Value::Number(42.0), formula: None });
+        }
+        let (hdr, col_a) = find_hit_row_context(&wb, 0, 3, 1);
+        assert_eq!(hdr.as_deref(), Some("单价 含税"));
+        assert_eq!(col_a.as_deref(), Some("客户甲  一区"));
+        assert_eq!(find_hit_col_header_context(&wb, 0, 3, 1), hdr);
+        assert_eq!(find_hit_col_a_context(&wb, 0, 3, 1), col_a);
+        assert_eq!(find_hit_col_a_context(&wb, 0, 3, 0), None);
+        assert_eq!(find_hit_col_header_context(&wb, 0, 0, 1), None);
     }
 }

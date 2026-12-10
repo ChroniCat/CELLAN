@@ -1548,14 +1548,25 @@ impl SheetApp {
             }
         }
         // 筛选启用后，区域内的行号是蓝色（Excel 实测 #0066B6 一类的蓝）
-        let filter_rows: Vec<_> = self
-            .wb
-            .sheet(self.sheet_idx)
-            .filters()
-            .map(|f| (f.range.0, f.range.2))
-            .collect();
+        // 常见 0–4 个筛选区间走栈内固定数组，避免每帧堆分配 `Vec`
+        let mut inline_filter_rows = [(0u32, 0u32); 4];
+        let mut inline_filter_len = 0usize;
+        let mut overflow_filter_rows: Vec<(u32, u32)> = Vec::new();
+        for f in self.wb.sheet(self.sheet_idx).filters() {
+            let span = (f.range.0, f.range.2);
+            if inline_filter_len < inline_filter_rows.len() {
+                inline_filter_rows[inline_filter_len] = span;
+                inline_filter_len += 1;
+            } else {
+                overflow_filter_rows.push(span);
+            }
+        }
         let row_num_fg = |r: u32, selected: bool| -> Color32 {
-            if filter_rows.iter().any(|&(r1, r2)| (r1..=r2).contains(&r)) {
+            if inline_filter_rows[..inline_filter_len]
+                .iter()
+                .chain(overflow_filter_rows.iter())
+                .any(|&(r1, r2)| (r1..=r2).contains(&r))
+            {
                 return grid_pal.info_fg;
             }
             if selected { selected_head_fg } else { head_fg }

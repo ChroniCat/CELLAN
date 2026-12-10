@@ -212,10 +212,7 @@ impl SheetApp {
             self.autofit_col(ctx, merged[0].0);
             return;
         }
-        let mut updates = Vec::new();
-        for &(c1, c2) in &merged {
-            updates.extend(self.compute_autofit_cols(ctx, c1, c2));
-        }
+        let updates = self.compute_autofit_col_ranges(ctx, &merged);
         let first_c = merged.first().map_or(0, |r| r.0);
         let last_c = merged.last().map_or(0, |r| r.1);
         let msg = if merged.len() == 1 {
@@ -230,13 +227,35 @@ impl SheetApp {
         self.apply_col_widths_undoable(updates, msg);
     }
 
-    /// 批量计算列区间自适应宽度（全列稀疏扫描 + O(log M) 跨列合并跳过 + 格式化数值精确字形宽度校准 + 多列并行扫描）。
+    /// 批量计算单段连续列区间的自适应宽度。
     fn compute_autofit_cols(&mut self, ctx: &egui::Context, c1: u32, c2: u32) -> Vec<(u32, f32)> {
         let c2 = c2.min(16_383);
         if c1 > c2 {
             return Vec::new();
         }
-        let count = (c2 - c1 + 1) as usize;
+        self.compute_autofit_col_ranges(ctx, &[(c1, c2)])
+    }
+
+    /// 批量计算一组有序不相交列区间的自适应宽度（合并单次并行行带扫描 + 预过滤跨列合并与筛选表头行 +
+    /// 跨线程共享样式上界 + 无换行文本 `(sid, pure_cjk, units)` 精确宽度缓存 + 格式化数值字形校准）。
+    fn compute_autofit_col_ranges(
+        &mut self,
+        ctx: &egui::Context,
+        ranges: &[(u32, u32)],
+    ) -> Vec<(u32, f32)> {
+        let mut norm_ranges: Vec<(u32, u32, usize)> = Vec::with_capacity(ranges.len());
+        let mut count = 0usize;
+        for &(c1, c2) in ranges {
+            let c2 = c2.min(16_383);
+            if c1 > c2 {
+                continue;
+            }
+            norm_ranges.push((c1, c2, count));
+            count += (c2 - c1 + 1) as usize;
+        }
+        if count == 0 {
+            return Vec::new();
+        }
         self.caches.cf_inputs
             .merges
             .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
@@ -245,13 +264,48 @@ impl SheetApp {
         let date_system = self.wb.date_system;
         let merges = &self.caches.cf_inputs.merges;
         let Some((_, _, r2, _)) = sh.used_bounds() else {
-            return (c1..=c2).map(|col| (col, 72.0)).collect();
+            let mut out = Vec::with_capacity(count);
+            for &(c1, c2, _) in &norm_ranges {
+                for col in c1..=c2 {
+                    out.push((col, 72.0));
+                }
+            }
+            return out;
         };
         let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
 
-        let has_merges = !sh.merges.is_empty();
-        let has_filters = sh.filter.is_some() || !sh.tables.is_empty();
+        // 仅保留确实跨多列且与目标列区间重叠的合并格，跳过大量单列纵向合并的无谓二分查找。
+        let multi_col_merges: Vec<(u32, u32, u32, u32)> = sh
+            .merges
+            .iter()
+            .copied()
+            .filter(|&(_, mc1, _, mc2)| {
+                mc2 > mc1 && norm_ranges.iter().any(|&(rc1, rc2, _)| mc1 <= rc2 && mc2 >= rc1)
+            })
+            .collect();
+        let (mc_min_r, mc_max_r) = multi_col_merges
+            .iter()
+            .fold((u32::MAX, 0u32), |(lo, hi), &(mr1, _, mr2, _)| {
+                (lo.min(mr1), hi.max(mr2))
+            });
+        // 筛选按钮仅可能出现在行号 <= 最高筛选表头行（含纵向合并跨越表头行的锚点行），
+        // 绝大多数数据行可直接凭单次整数比较跳过 `has_filter_button_at` 与内部合并查找。
+        let max_filter_header_row: Option<u32> = sh
+            .filters()
+            .filter(|f| {
+                norm_ranges
+                    .iter()
+                    .any(|&(rc1, rc2, _)| f.range.1 <= rc2 && f.range.3 >= rc1)
+            })
+            .map(|f| f.range.0)
+            .max();
         let style_table_len = styles.len();
+        let shared_style_bounds: Vec<std::sync::OnceLock<Box<AutofitStyleBound>>> =
+            (0..style_table_len)
+                .map(|_| std::sync::OnceLock::new())
+                .collect();
+        let shared_style_bounds = &shared_style_bounds;
+        let multi_col_merges = &multi_col_merges;
 
         type NumCand = (u16, f32, f64, f32); // (sid, score_px, val, extra_pad)
         let record_num_cand = |cands: &mut Vec<NumCand>, sid: u16, score: f32, n: f64, extra_pad: f32| {
@@ -272,161 +326,223 @@ impl SheetApp {
             }
         };
 
-        let scan_band = |band_r1: u32, band_r2: u32, band_c1: u32, band_c2: u32| -> (Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>) {
-            let n_cols = (band_c2 - band_c1 + 1) as usize;
+        let scan_ranges = |band_r1: u32,
+                           band_r2: u32,
+                           col_ranges: &[(u32, u32, usize)],
+                           n_cols: usize|
+         -> (Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>) {
             let mut widths = vec![17.0f32; n_cols];
             let mut saw_text = vec![false; n_cols];
             let mut num_cands: Vec<Vec<NumCand>> = (0..n_cols).map(|_| Vec::new()).collect();
-            let mut style_bounds: Vec<Option<Box<AutofitStyleBound>>> =
-                (0..style_table_len).map(|_| None).collect();
-            let mut text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
-            for (key, cell) in sh.iter_rect_views((band_r1, band_c1, band_r2, band_c2)) {
-                if cell.is_blank() {
-                    continue;
-                }
-                let (r, col) = (key.row, key.col);
-                // Excel 的 AutoFit 跳过跨多列合并格；仅跨行的单列纵向合并（mc1 == mc2）仍由本列承担宽度。
-                if has_merges && merges.at(r, col).is_some_and(|(_, mc1, _, mc2)| mc2 > mc1) {
-                    continue;
-                }
-                let idx = (col - band_c1) as usize;
-                let sid = sh.style_of(r, col);
-                let sid_idx = sid as usize;
-                let val = cell.value();
-                let filter_extra = if has_filters
-                    && crate::grid::has_filter_button_at(sh, merges, r, col)
-                {
-                    14.0f32
-                } else {
-                    0.0f32
-                };
-                if !sc_log {
-                    if sid_idx >= style_bounds.len() {
-                        style_bounds.resize_with(sid_idx + 1, || None);
+            let mut overflow_style_bounds: HashMap<u16, Box<AutofitStyleBound>> = HashMap::new();
+            let mut unwrap_unit_px_cache: HashMap<(u16, bool, usize), f32> = HashMap::new();
+            let mut wrap_text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
+            for &(band_c1, band_c2, base_idx) in col_ranges {
+                for (key, cell) in sh.iter_rect_views((band_r1, band_c1, band_r2, band_c2)) {
+                    if cell.is_blank() {
+                        continue;
                     }
-                    let meta = style_bounds[sid_idx].get_or_insert_with(|| {
-                        Box::new(build_one_autofit_style_bound(styles.get(sid)))
-                    });
-                    match val.as_ref() {
-                        Value::Text(s) if meta.text_passthrough => {
-                            if s.is_empty() {
-                                continue;
-                            }
-                            saw_text[idx] = true;
-                            if !meta.wrap
-                                && s.is_ascii()
-                                && s.len() < AUTOFIT_ASCII_LEN_CAP
-                            {
-                                let exact_px = meta.ascii_px[s.len()] + filter_extra;
-                                widths[idx] = widths[idx].max(exact_px);
-                                continue;
-                            }
-                            let ptr_key = (std::sync::Arc::as_ptr(s) as *const () as usize, sid);
-                            if let Some(&cached_px) = text_px_cache.get(&ptr_key) {
-                                widths[idx] = widths[idx].max(cached_px + filter_extra);
-                                continue;
-                            }
-                            let ub = sheetcore::display::autofit_chars_upper_bound(
-                                s.len(),
-                                meta.bold,
-                                meta.indent,
-                                meta.font_size,
-                            ) * 8.0
-                                + 5.0
-                                + filter_extra;
-                            if ub <= widths[idx] {
-                                continue;
-                            }
-                            let st = styles.get(sid);
-                            let font = if st.font.trim().is_empty() {
-                                "等线"
-                            } else {
-                                st.font.as_str()
-                            };
-                            let chars =
-                                sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
-                                    s, meta.bold, meta.indent, meta.wrap, meta.font_size, font,
-                                );
-                            let px = chars * 8.0 + 5.0;
-                            if text_px_cache.len() < 4096 {
-                                text_px_cache.insert(ptr_key, px);
-                            }
-                            widths[idx] = widths[idx].max(px + filter_extra);
+                    let (r, col) = (key.row, key.col);
+                    // Excel 的 AutoFit 跳过跨多列合并格；仅跨行的单列纵向合并（mc1 == mc2）仍由本列承担宽度。
+                    if !multi_col_merges.is_empty() && r >= mc_min_r && r <= mc_max_r {
+                        let is_multi_col = if multi_col_merges.len() <= 8 {
+                            multi_col_merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                                r >= mr1 && r <= mr2 && col >= mc1 && col <= mc2
+                            })
+                        } else {
+                            merges.at(r, col).is_some_and(|(_, mc1, _, mc2)| mc2 > mc1)
+                        };
+                        if is_multi_col {
                             continue;
                         }
-                        Value::Number(n) if n.is_finite() => {
-                            let extra_pad = 6.0
-                                + filter_extra
-                                + meta.indent as f32 * meta.font_size * (4.0 / 3.0) * 2.0
-                                + if meta.accounting { 6.0 } else { 0.0 }
-                                + 4.0;
-                            if let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
-                                && max_chars < AUTOFIT_ASCII_LEN_CAP
-                            {
-                                saw_text[idx] = true;
-                                let ub_px = meta.ascii_px[max_chars] + filter_extra;
-                                record_num_cand(&mut num_cands[idx], sid, ub_px + extra_pad, *n, extra_pad);
-                                if ub_px <= widths[idx] {
+                    }
+                    let idx = base_idx + (col - band_c1) as usize;
+                    let sid = sh.style_of(r, col);
+                    let sid_idx = sid as usize;
+                    let val = cell.value();
+                    let filter_extra = if max_filter_header_row.is_some_and(|max_r| r <= max_r)
+                        && crate::grid::has_filter_button_at(sh, merges, r, col)
+                    {
+                        14.0f32
+                    } else {
+                        0.0f32
+                    };
+                    if !sc_log {
+                        let meta: &AutofitStyleBound =
+                            if let Some(slot) = shared_style_bounds.get(sid_idx) {
+                                slot.get_or_init(|| {
+                                    Box::new(build_one_autofit_style_bound(styles.get(sid)))
+                                })
+                                .as_ref()
+                            } else {
+                                overflow_style_bounds.entry(sid).or_insert_with(|| {
+                                    Box::new(build_one_autofit_style_bound(styles.get(sid)))
+                                });
+                                overflow_style_bounds[&sid].as_ref()
+                            };
+                        match val.as_ref() {
+                            Value::Text(s) if meta.text_passthrough => {
+                                if s.is_empty() {
                                     continue;
                                 }
+                                saw_text[idx] = true;
+                                if !meta.wrap {
+                                    if s.is_ascii() && s.len() < AUTOFIT_ASCII_LEN_CAP {
+                                        let exact_px = meta.ascii_px[s.len()] + filter_extra;
+                                        widths[idx] = widths[idx].max(exact_px);
+                                        continue;
+                                    }
+                                    // `excel_autofit_chars_at_size_font` 仅依赖 `(units, pure_cjk)` 与样式，
+                                    // 按 `(sid, pure_cjk, units)` 缓存可对数万唯一中文字符串零误差 99.9%+ 命中。
+                                    let (units, pure_cjk) = autofit_text_units(s);
+                                    if !pure_cjk && units > 0 && units < AUTOFIT_ASCII_LEN_CAP {
+                                        let exact_px = meta.ascii_px[units] + filter_extra;
+                                        widths[idx] = widths[idx].max(exact_px);
+                                        continue;
+                                    }
+                                    let cache_key = (sid, pure_cjk, units);
+                                    let px = if let Some(&cached_px) =
+                                        unwrap_unit_px_cache.get(&cache_key)
+                                    {
+                                        cached_px
+                                    } else {
+                                        let st = styles.get(sid);
+                                        let font = if st.font.trim().is_empty() {
+                                            "等线"
+                                        } else {
+                                            st.font.as_str()
+                                        };
+                                        let chars =
+                                            sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
+                                                s,
+                                                meta.bold,
+                                                meta.indent,
+                                                false,
+                                                meta.font_size,
+                                                font,
+                                            );
+                                        let computed = chars * 8.0 + 5.0;
+                                        if unwrap_unit_px_cache.len() < 4096 {
+                                            unwrap_unit_px_cache.insert(cache_key, computed);
+                                        }
+                                        computed
+                                    };
+                                    widths[idx] = widths[idx].max(px + filter_extra);
+                                    continue;
+                                }
+                                let ptr_key = (std::sync::Arc::as_ptr(s) as *const () as usize, sid);
+                                if let Some(&cached_px) = wrap_text_px_cache.get(&ptr_key) {
+                                    widths[idx] = widths[idx].max(cached_px + filter_extra);
+                                    continue;
+                                }
+                                let ub = sheetcore::display::autofit_chars_upper_bound(
+                                    s.len(),
+                                    meta.bold,
+                                    meta.indent,
+                                    meta.font_size,
+                                ) * 8.0
+                                    + 5.0
+                                    + filter_extra;
+                                if ub <= widths[idx] {
+                                    continue;
+                                }
+                                let st = styles.get(sid);
+                                let font = if st.font.trim().is_empty() {
+                                    "等线"
+                                } else {
+                                    st.font.as_str()
+                                };
+                                let chars =
+                                    sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
+                                        s, meta.bold, meta.indent, meta.wrap, meta.font_size, font,
+                                    );
+                                let px = chars * 8.0 + 5.0;
+                                if wrap_text_px_cache.len() < 4096 {
+                                    wrap_text_px_cache.insert(ptr_key, px);
+                                }
+                                widths[idx] = widths[idx].max(px + filter_extra);
+                                continue;
                             }
+                            Value::Number(n) if n.is_finite() => {
+                                let extra_pad = 6.0
+                                    + filter_extra
+                                    + meta.indent as f32 * meta.font_size * (4.0 / 3.0) * 2.0
+                                    + if meta.accounting { 6.0 } else { 0.0 }
+                                    + 4.0;
+                                if let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
+                                    && max_chars < AUTOFIT_ASCII_LEN_CAP
+                                {
+                                    saw_text[idx] = true;
+                                    let ub_px = meta.ascii_px[max_chars] + filter_extra;
+                                    record_num_cand(
+                                        &mut num_cands[idx],
+                                        sid,
+                                        ub_px + extra_pad,
+                                        *n,
+                                        extra_pad,
+                                    );
+                                    if ub_px <= widths[idx] {
+                                        continue;
+                                    }
+                                }
+                            }
+                            Value::Bool(b) if meta.empty_format => {
+                                saw_text[idx] = true;
+                                let len = if *b { 4 } else { 5 };
+                                widths[idx] = widths[idx].max(meta.ascii_px[len] + filter_extra);
+                                continue;
+                            }
+                            _ => {}
                         }
-                        Value::Bool(b) if meta.empty_format => {
-                            saw_text[idx] = true;
-                            let len = if *b { 4 } else { 5 };
-                            widths[idx] = widths[idx].max(meta.ascii_px[len] + filter_extra);
-                            continue;
-                        }
-                        _ => {}
                     }
-                }
-                let st = styles.get(sid);
-                let font_size = if st.size > 0.0 { st.size } else { 11.0 };
-                let font = if st.font.trim().is_empty() {
-                    "等线"
-                } else {
-                    st.font.as_str()
-                };
-                let txt = sheetcore::style::format_value_in(date_system, val.as_ref(), &st.format);
-                if txt.is_empty() {
-                    continue;
-                }
-                saw_text[idx] = true;
-                let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
-                    &txt, st.bold, st.indent, st.wrap, font_size, font,
-                );
-                let w = chars * 8.0 + 5.0 + filter_extra;
-                if let Value::Number(n) = val.as_ref()
-                    && n.is_finite()
-                {
-                    let extra_pad = 6.0
-                        + filter_extra
-                        + st.indent as f32 * font_size * (4.0 / 3.0) * 2.0
-                        + if st.format.contains('*') { 6.0 } else { 0.0 }
-                        + 4.0;
-                    record_num_cand(&mut num_cands[idx], sid, w + extra_pad, *n, extra_pad);
-                }
-                if sc_log {
-                    let size = font_size * 4.0 / 3.0;
-                    eprintln!(
-                        "[autofit]   r{r} txt={:?} len={} chars={:.2} size={:.1} bold={} indent={}",
-                        txt.chars().take(12).collect::<String>(),
-                        txt.chars().count(),
-                        chars,
-                        size,
-                        st.bold,
-                        st.indent
+                    let st = styles.get(sid);
+                    let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+                    let font = if st.font.trim().is_empty() {
+                        "等线"
+                    } else {
+                        st.font.as_str()
+                    };
+                    let txt =
+                        sheetcore::style::format_value_in(date_system, val.as_ref(), &st.format);
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    saw_text[idx] = true;
+                    let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
+                        &txt, st.bold, st.indent, st.wrap, font_size, font,
                     );
+                    let w = chars * 8.0 + 5.0 + filter_extra;
+                    if let Value::Number(n) = val.as_ref()
+                        && n.is_finite()
+                    {
+                        let extra_pad = 6.0
+                            + filter_extra
+                            + st.indent as f32 * font_size * (4.0 / 3.0) * 2.0
+                            + if st.format.contains('*') { 6.0 } else { 0.0 }
+                            + 4.0;
+                        record_num_cand(&mut num_cands[idx], sid, w + extra_pad, *n, extra_pad);
+                    }
+                    if sc_log {
+                        let size = font_size * 4.0 / 3.0;
+                        eprintln!(
+                            "[autofit]   r{r} txt={:?} len={} chars={:.2} size={:.1} bold={} indent={}",
+                            txt.chars().take(12).collect::<String>(),
+                            txt.chars().count(),
+                            chars,
+                            size,
+                            st.bold,
+                            st.indent
+                        );
+                    }
+                    widths[idx] = widths[idx].max(w);
                 }
-                widths[idx] = widths[idx].max(w);
             }
             (widths, saw_text, num_cands)
         };
 
         let fonts_ready =
             ctx.cumulative_pass_nr() > 0 || ctx.input(|i| i.raw.screen_rect.is_some());
-        let finish = |band_c1: u32,
-                      band_c2: u32,
+        let finish = |col_ranges: &[(u32, u32, usize)],
                       mut widths: Vec<f32>,
                       mut saw_text: Vec<bool>,
                       num_cands: Vec<Vec<NumCand>>|
@@ -512,17 +628,19 @@ impl SheetApp {
                     }
                 }
             }
-            (band_c1..=band_c2)
-                .enumerate()
-                .map(|(i, col)| {
+            let mut out = Vec::with_capacity(widths.len());
+            for &(rc1, rc2, base_idx) in col_ranges {
+                for (off, col) in (rc1..=rc2).enumerate() {
+                    let i = base_idx + off;
                     let w = if saw_text[i] {
                         widths[i].clamp(17.0, 1500.0)
                     } else {
                         72.0
                     };
-                    (col, w)
-                })
-                .collect()
+                    out.push((col, w));
+                }
+            }
+            out
         };
 
         let max_workers = std::thread::available_parallelism()
@@ -532,19 +650,20 @@ impl SheetApp {
         let total_pages = (r2 / page_rows) + 1;
         if !sc_log && sh.len() >= 32_768 && total_pages >= 2 {
             // 按 PAGE_ROWS 对齐切分行带多核并行扫描再归约最大值：所有工作线程仅遍历互不相交的行页，
-            // 避免多列自适应时按列切分导致整张行主序稀疏表被重复遍历 N 次。
+            // 同时在单次线程池派发内扫描全部非连续选中列区间，消除重复行页遍历与重复线程创建。
             let workers = max_workers.min(total_pages as usize);
             let pages_per = (total_pages as usize).div_ceil(workers) as u32;
             let mut widths = vec![17.0f32; count];
             let mut saw_text = vec![false; count];
             let mut num_cands: Vec<Vec<NumCand>> = (0..count).map(|_| Vec::new()).collect();
+            let norm_ref = norm_ranges.as_slice();
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
                 let mut p = 0u32;
                 while p < total_pages {
                     let lo = p * page_rows;
                     let hi = ((p + pages_per) * page_rows).saturating_sub(1).min(r2);
-                    handles.push(s.spawn(move || scan_band(lo, hi, c1, c2)));
+                    handles.push(s.spawn(move || scan_ranges(lo, hi, norm_ref, count)));
                     p += pages_per;
                 }
                 for h in handles {
@@ -559,9 +678,10 @@ impl SheetApp {
                     }
                 }
             });
-            finish(c1, c2, widths, saw_text, num_cands)
-        } else if !sc_log && sh.len() >= 32_768 && count >= max_workers {
+            finish(&norm_ranges, widths, saw_text, num_cands)
+        } else if !sc_log && sh.len() >= 32_768 && count >= max_workers && norm_ranges.len() == 1 {
             // 单页宽表回退按列并行切分。
+            let (c1, c2, _) = norm_ranges[0];
             let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
             let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>)> =
@@ -571,8 +691,10 @@ impl SheetApp {
                 let mut cur = c1;
                 while cur <= c2 {
                     let end = (cur + chunk - 1).min(c2);
+                    let part_n = (end - cur + 1) as usize;
                     handles.push(s.spawn(move || {
-                        let (w, saw, cands) = scan_band(0, r2, cur, end);
+                        let part_ranges = [(cur, end, 0usize)];
+                        let (w, saw, cands) = scan_ranges(0, r2, &part_ranges, part_n);
                         (cur, end, w, saw, cands)
                     }));
                     cur = end + 1;
@@ -585,11 +707,11 @@ impl SheetApp {
             });
             raw_parts
                 .into_iter()
-                .flat_map(|(cur, end, w, saw, cands)| finish(cur, end, w, saw, cands))
+                .flat_map(|(cur, end, w, saw, cands)| finish(&[(cur, end, 0)], w, saw, cands))
                 .collect()
         } else {
-            let (w, saw, cands) = scan_band(0, r2, c1, c2);
-            finish(c1, c2, w, saw, cands)
+            let (w, saw, cands) = scan_ranges(0, r2, &norm_ranges, count);
+            finish(&norm_ranges, w, saw, cands)
         }
     }
 
@@ -643,7 +765,7 @@ impl SheetApp {
             if scan_r1 <= scan_r2 {
                 let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
                 let has_merges = !sh.merges.is_empty();
-                let has_filters = sh.filter.is_some() || !sh.tables.is_empty();
+                let max_filter_header_row: Option<u32> = sh.filters().map(|f| f.range.0).max();
                 let has_rich_any = !sh.rich.is_empty();
                 let mut single_line_h: HashMap<(u16, bool), f32> = HashMap::new();
                 let mut wrap_cache: HashMap<(u16, u32, usize), f32> = HashMap::new();
@@ -690,7 +812,7 @@ impl SheetApp {
                     let formula_hidden = sh.protection.is_some() && st.hidden;
                     let showing_formula =
                         show_formulas && !formula_hidden && cell.formula().is_some();
-                    let right_pad = if has_filters
+                    let right_pad = if max_filter_header_row.is_some_and(|max_r| row <= max_r)
                         && crate::grid::has_filter_button_at(sh, merges, row, c)
                     {
                         20.0
@@ -963,6 +1085,41 @@ impl SheetApp {
         let msg = format!("第 {} 行行高已自适应：{:.0}px", row + 1, h);
         self.apply_row_heights_undoable(vec![(row, h)], msg);
     }
+}
+
+/// 单遍 UTF-8 字节扫描统计 `(units, pure_cjk)`，与 `sheetcore::display::excel_autofit_chars` 的
+/// `(c as u32) >= 0x2e80` 判定严格等价（零字符解码分配）：
+/// - 1/2 字节 UTF-8（U+0000..=U+07FF）：恒 `< 0x2E80`，贡献 1 unit；
+/// - 3 字节 UTF-8（U+0800..=U+FFFF）：`U+2E80` 对应 `[0xE2, 0xBA, 0x80]`，故 `b0 > 0xE2 || (b0 == 0xE2 && b1 >= 0xBA)` 为 CJK（2 units），其余 1 unit；
+/// - 4 字节 UTF-8（U+10000..=U+10FFFF）：恒 `>= 0x2E80`，贡献 2 units。
+#[inline]
+fn autofit_text_units(s: &str) -> (usize, bool) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut ascii = 0usize;
+    let mut cjk = 0usize;
+    while i < len {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            ascii += 1;
+            i += 1;
+        } else if b0 < 0xE0 {
+            ascii += 1;
+            i += 2;
+        } else if b0 < 0xF0 {
+            if b0 > 0xE2 || (b0 == 0xE2 && bytes[i + 1] >= 0xBA) {
+                cjk += 1;
+            } else {
+                ascii += 1;
+            }
+            i += 3;
+        } else {
+            cjk += 1;
+            i += 4;
+        }
+    }
+    (ascii + (cjk << 1), ascii == 0 && cjk > 0)
 }
 
 const AUTOFIT_ASCII_LEN_CAP: usize = 40;
@@ -1382,5 +1539,110 @@ mod tests {
         app.ribbon_action("Undo", &ctx);
         assert_eq!(heights(&app), before);
         assert_eq!(app.undo.depth(), (0, 1));
+    }
+
+    #[test]
+    fn autofit_text_units_matches_char_scan_across_unicode_boundaries() {
+        let samples = [
+            "",
+            "ASCII-1234567890",
+            "\u{007F}\u{0080}\u{07FF}\u{0800}",
+            "\u{2E7E}\u{2E7F}\u{2E80}\u{2E81}",
+            "财务对账明细说明文本",
+            "第10500行财务对账核验明细说明文本-超长列宽自适应测试样本",
+            "café naïve \u{2E7F} 汉字 \u{FFFF} \u{10000} 🚀",
+            "\u{4E00}\u{9FFF}\u{3000}\u{FF01}\u{1F600}",
+        ];
+        for s in samples {
+            let expected_units: usize = s
+                .chars()
+                .map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 })
+                .sum();
+            let expected_pure_cjk =
+                !s.is_empty() && s.chars().all(|c| (c as u32) >= 0x2E80);
+            let (units, pure_cjk) = super::autofit_text_units(s);
+            assert_eq!(units, expected_units, "units mismatch for {s:?}");
+            assert_eq!(pure_cjk, expected_pure_cjk, "pure_cjk mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    fn noncontig_multicol_autofit_matches_single_col_baseline_exact() {
+        let _env = TestEnv::new("noncontig-multicol-autofit-exact");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let title_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            size: 13.0,
+            ..Default::default()
+        });
+        let general_14_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            size: 14.0,
+            ..Default::default()
+        });
+        let wide_num_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            size: 12.0,
+            format: "#,##0.000000".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            // Cross-column merged title A1:J1 (must be skipped by single-column autofit)
+            sh.set(0, 0, Cell { value: Value::Text("2026年度全公司业务经营超长跨列合并标题文本测试".into()), formula: None });
+            for c in 0..=9 {
+                sh.set_style(0, c, title_sid);
+            }
+            sh.merge_range(0, 0, 0, 9);
+            // AutoFilter header on row 1 (must add filter button allowance)
+            for (c, hdr) in [(3, "常规小数"), (4, "高精度大额"), (5, "未选中列"), (7, "明细说明备注")] {
+                sh.set(1, c, Cell { value: Value::Text(hdr.into()), formula: None });
+            }
+            sh.filter = Some(sheetcore::sort_filter::Filter::new(1, 0, 400, 9));
+            // Single-column vertical merge in col 3 (must still be measured)
+            sh.merge_range(2, 3, 4, 3);
+            for r in 2..=400u32 {
+                sh.set(r, 3, Cell { value: Value::Number(-123_456_789.0 - f64::from(r) * 0.375), formula: None });
+                sh.set_style(r, 3, general_14_sid);
+                sh.set(r, 4, Cell { value: Value::Number(1_234_567.890123 + f64::from(r) * 17.123456), formula: None });
+                sh.set_style(r, 4, wide_num_sid);
+                sh.set(r, 5, Cell { value: Value::Text("不应该被修改列宽的中间列超长文本内容".into()), formula: None });
+                sh.set(
+                    r,
+                    7,
+                    Cell {
+                        value: Value::Text(format!("第{r}行财务对账核验明细说明文本-超长列宽自适应样本").into()),
+                        formula: None,
+                    },
+                );
+            }
+            sh.cols.set(3, 62.0);
+            sh.cols.set(4, 48.0);
+            sh.cols.set(5, 55.0);
+            sh.cols.set(7, 48.0);
+        }
+
+        // Baseline: single-range compute_autofit_cols for each selected column independently
+        let base_d = app.compute_autofit_cols(&ctx, 3, 3);
+        let base_e = app.compute_autofit_cols(&ctx, 4, 4);
+        let base_h = app.compute_autofit_cols(&ctx, 7, 7);
+        assert_eq!(base_d.len(), 1);
+        assert_eq!(base_e.len(), 1);
+        assert_eq!(base_h.len(), 1);
+
+        // Multi-range selection D + E + H (skipping F & G)
+        app.sel = (0, 4);
+        app.sel_end = (1_048_575, 4);
+        app.doc.view.extra_sel = vec![(0, 7, 1_048_575, 7), (0, 3, 1_048_575, 3)];
+        app.doc.view.bump_extra_sel_rev();
+        app.undo.clear();
+
+        app.autofit_sel_cols(&ctx);
+
+        assert_eq!(app.wb.sheet(0).cols.size(3), base_d[0].1);
+        assert_eq!(app.wb.sheet(0).cols.size(4), base_e[0].1);
+        assert_eq!(app.wb.sheet(0).cols.size(5), 55.0, "unselected column F must remain untouched");
+        assert_eq!(app.wb.sheet(0).cols.size(7), base_h[0].1);
+        assert_eq!(app.undo.depth(), (1, 0), "non-contiguous multi-col autofit must commit as single undo step");
     }
 }
