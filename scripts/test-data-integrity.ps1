@@ -116,7 +116,11 @@ try {
         "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols",
         "room_tx::sheet_tab_tests::sheet_tab_undo_uses_simulated_name_but_checks_live_content_after_rename",
         "room_tx::sheet_tab_tests::sheet_tab_patch_covers_insert_rename_move_visibility_duplicate_delete_and_cas",
-        "room_tx::sheet_tab_tests::sync_sheet_tab_mirrors_reorder_rename_delete_duplicate_and_sheet_locks")
+        "room_tx::sheet_tab_tests::sync_sheet_tab_mirrors_reorder_rename_delete_duplicate_and_sheet_locks",
+        "undo::array_edit_tests::long_session_pivot_shape_chart_compaction_reduces_footprint_and_preserves_top_invariants",
+        "xlinks::tests::build_book_filters_survives_abs_resolution_and_invalidates_on_full_path_dependency",
+        "xlinks::tests::sync_link_from_workbook_filtered_uses_rect_views_and_skips_noop_refreshed_on_matching_cache",
+        "xlsx::fresh::tests::xml_check_state_merge_speculative_fails_closed_on_malformed_and_split_boundaries")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -191,6 +195,17 @@ try {
         "renamed_axis_filters_match_preview_and_drill_through",
         "mixed_week_labels_have_a_stable_custom_order",
         "custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_pivot_budget_tests") @(
+        "pivot_refresh_correctness_subtotals_filters_sorts_show_as_and_source_edit",
+        "pivot_refresh_10k_source_rows_equivalence_and_stats_exactness",
+        "pivot_distinct_field_items_single_pass_equivalence",
+        "capture_and_build_rect_deltas_fast_respects_explicit_style_zero_over_inherited_col_row_style")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_core_io_budget_tests") @(
+        "ooxml_large_multisheet_delta_and_rebuild_roundtrip_fidelity",
+        "biff8_multisheet_inplace_patch_filtered_roundtrip_and_parallel_xls_write",
+        "crypto_agile_and_standard_parallel_hmac_kdf_and_async_retain_roundtrip",
+        "sort_order_specialized_paths_and_prefix_tiebreak_parity",
+        "undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "merge_preserves_all_note_owners_through_undo_redo_and_save",
         "merge_confirm_dialog_actions_join_text_cancel_and_across",
@@ -634,6 +649,29 @@ try {
         "collab_sheet_tab_delete_lock_conflict_lock_structure_and_last_visible_are_atomic_noops",
         "collab_sheet_tab_undo_redo_and_modified_insert_cas_refusal",
         "collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade")
+    Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
+        "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",
+        "grid_render_cache::tests::cell_galley_dedup_reuses_arc_for_identical_cells_and_invalidates_on_font_atlas_or_dpi",
+        "grid_render_cache::tests::cf_worker_in_flight_doc_and_sheet_switch_never_stashes_blank_stats_or_deadlocks",
+        "grid_render_cache::tests::font_scan_lru_skips_repeat_tab_scans_and_invalidates_on_style_growth",
+        "system_fonts::tests::install_if_changed_reuses_arc_ptrs_and_skips_noop_generation_bump",
+        "ui_icons::tests::decoded_atlases_match_reference_and_prewarm_async_is_nonblocking_and_idempotent",
+        "pivot_ui::wps_interact::perf_budget_tests::pivot_more_sort_dialog_virtualized_o_viewport_and_cache_invalidation",
+        "pivot_ui::grid_filter::tests::pivot_date_tree_virtualized_o_viewport_and_cached_rebuilds",
+        "pivot_ui::grid_filter::tests::pivot_flat_checklist_virtualized_o_viewport_and_cached_rebuilds",
+        "pivot_ui::refresh_tests::pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions",
+        "autofit::tests::autofit_text_units_matches_char_scan_across_unicode_boundaries",
+        "autofit::tests::noncontig_multicol_autofit_matches_single_col_baseline_exact",
+        "cell_edit::ctrl_enter_tests::ctrl_enter_dv_fast_path_matches_preview_for_list_and_formula_and_chains",
+        "cell_edit_ops::tests::sparse_5869_open_format_dialog_unstyled_uniform_and_mixed_parity",
+        "doc_session::tests::park_transient_compaction_shrinks_cleared_buffers_and_preserves_state",
+        "document_tasks::partial_calc_tests::workbook_has_env_formula_zero_alloc_case_insensitive_and_names",
+        "find_replace::tests::find_state_format_active_scope_matches_active_rects_on_sparse_5869",
+        "find_replace::tests::find_hit_row_context_and_split_helpers_stay_identical",
+        "perf_stateful_workflow_tests::perf_stateful_chain_b_dirty_table_cleanup_combo",
+        "perf_stateful_workflow_tests::perf_stateful_chain_c_sparse_selection_combo",
+        "perf_stateful_workflow_tests::perf_stateful_chain_d_pivot_charts_shapes_ime_combo")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
