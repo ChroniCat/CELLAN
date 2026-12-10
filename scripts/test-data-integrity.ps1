@@ -671,7 +671,12 @@ try {
         "find_replace::tests::find_hit_row_context_and_split_helpers_stay_identical",
         "perf_stateful_workflow_tests::perf_stateful_chain_b_dirty_table_cleanup_combo",
         "perf_stateful_workflow_tests::perf_stateful_chain_c_sparse_selection_combo",
-        "perf_stateful_workflow_tests::perf_stateful_chain_d_pivot_charts_shapes_ime_combo")
+        "perf_stateful_workflow_tests::perf_stateful_chain_d_pivot_charts_shapes_ime_combo",
+        "aesthetics_settings_tests::win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid",
+        "aesthetics_settings_tests::financial_tabular_numerals_grid_rendering_exclusions_and_cache_invalidation",
+        "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
+        "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
+        "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

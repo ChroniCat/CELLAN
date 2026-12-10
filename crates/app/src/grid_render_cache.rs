@@ -519,6 +519,7 @@ pub(crate) struct CellCacheEpoch {
     pub pivots_fp: u64,
     pub sparklines_len: usize,
     pub theme: u8,
+    pub tabular_nums: bool,
     pub filter_fp: Option<((u32, u32, u32, u32), u64)>,
 }
 
@@ -546,6 +547,7 @@ impl CellCacheEpoch {
             && self.pivots_fp == other.pivots_fp
             && self.sparklines_len == other.sparklines_len
             && self.theme == other.theme
+            && self.tabular_nums == other.tabular_nums
             && self.filter_fp == other.filter_fp
     }
 }
@@ -3658,6 +3660,7 @@ mod tests {
             protected: false,
             date_system: sheetcore::model::DateSystem::D1900,
             theme: 0,
+            tabular_nums: true,
             filter_fp: None,
         };
         cache.ensure_epoch(&epoch1);

@@ -71,7 +71,8 @@ fn draw_home_page(
 ) -> Vec<HomePageAction> {
     let p = ui.painter().clone();
     let pal = theme::palette();
-    let mica_active = crate::win_chrome::is_mica_active();
+    let mica_active = crate::wps_chrome::title_bar_mica_active_opt(ui.ctx())
+        .unwrap_or_else(crate::win_chrome::is_mica_active);
     let rail_w = home_rail_width(rect.width());
     let mini_rail = rail_w < 100.0;
     let rail = Rect::from_min_max(rect.min, egui::pos2(rect.left() + rail_w, rect.bottom()));

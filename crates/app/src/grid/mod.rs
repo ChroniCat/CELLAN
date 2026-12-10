@@ -8,6 +8,8 @@ pub(crate) use retained::{CellRenderCtx, has_filter_button_at};
 pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
 mod headers;
+#[cfg(test)]
+pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
 use headers::GridLines;
 mod gestures;
@@ -1549,6 +1551,7 @@ impl SheetApp {
                 theme: (theme::current_theme() as u8)
                     | ((theme::current_accent() as u8) << 4)
                     | (u8::from(self.app.prefs.paper_canvas_in_dark) << 7),
+                tabular_nums: self.app.prefs.tabular_nums,
                 filter_fp: filter_headers.fingerprint,
             }
         };
@@ -1587,7 +1590,22 @@ impl SheetApp {
             }
         };
 
+        let live_preview = (!readonly)
+            .then(|| crate::wps_menus::active_live_style_preview(ctx))
+            .flatten();
+        let has_live_preview = live_preview.is_some();
+        let preview_rects: Vec<(u32, u32, u32, u32)> = if has_live_preview {
+            self.sel_rects()
+        } else {
+            Vec::new()
+        };
+        let preview_table_rect = live_preview
+            .as_ref()
+            .filter(|lp| lp.table_style_name.is_some())
+            .map(|_| retained::compute_preview_table_rect(self.wb.sheet(si), self.sel_rect()));
+
         let viewport_hit = !dumping
+            && !has_live_preview
             && self.caches.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key);
 
         if viewport_hit {
@@ -1717,6 +1735,7 @@ impl SheetApp {
                     paint_scale: self.interaction.paint_scale,
                     show_formulas: self.doc.view.show_formulas,
                     text_spill: self.app.text_spill,
+                    tabular_nums: self.app.prefs.tabular_nums,
                     ec_bg: self.app.ec.background,
                     ec_color: Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
                     error_marks: &self.caches.error_marks,
@@ -1726,6 +1745,9 @@ impl SheetApp {
                     cf_map: &cf_map,
                     grid_pal,
                     painter: &painter,
+                    live_preview: live_preview.as_ref(),
+                    preview_rects: &preview_rects,
+                    preview_table_rect,
                 };
                 let mut fills_mesh = egui::Mesh::default();
                 let mut text_rec = grid_render_cache::BatchRecorder::default();
@@ -1878,6 +1900,9 @@ impl SheetApp {
                 }
             }
             body_rec.replay_into(&painter);
+            if has_live_preview {
+                self.caches.cf_inputs.grid.viewport.key = None;
+            }
             self.caches.cf_inputs.grid.viewport.body_batches = body_rec.batches;
             self.caches.cf_inputs.grid.viewport.extra_sparks = extra_sparks;
             self.caches.cf_inputs.grid.viewport.extra_icons = extra_icons;
@@ -1890,6 +1915,9 @@ impl SheetApp {
             visible, first_body: (first_row, first_col), first_split: (first_split_row, first_split_col),
             merges: &vis_merges, conditional: &cf_map, has_notes, filter_headers: &filter_headers, font_zoom, viewport_hit,
             grid_line, grid_stroke,
+            live_preview: live_preview.as_ref(),
+            preview_rects: &preview_rects,
+            preview_table_rect,
         };
         self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);
         if !readonly && !dumping && self.editing.is_none()
@@ -1897,9 +1925,9 @@ impl SheetApp {
             self.draw_flash_guidance(ctx, &surface, visible, font_zoom);
         }
         // 统一重放正文与冻结区的迷你图和条件格式图标，并落定整视口缓存键（peer_locks 移至顶层覆盖层，不破坏 viewport_hit；
-        // 若本帧条件格式分帧预算截断，则不写入 viewport.key，确保下一帧补全剩余行）
+        // 若本帧条件格式分帧预算截断或处于悬停样式实时预览态，则不写入 viewport.key，确保离开预览后立即恢复）
         if !dumping {
-            if !viewport_hit && !cf_partial {
+            if !viewport_hit && !cf_partial && !has_live_preview {
                 self.caches.cf_inputs.grid.viewport.key = Some(vp_key);
             }
             for i in 0..self.caches.cf_inputs.grid.viewport.extra_sparks.len() {

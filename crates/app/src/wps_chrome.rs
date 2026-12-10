@@ -275,14 +275,18 @@ fn titlebar_mica_active_id() -> egui::Id {
 
 /// Record whether Win11 Mica translucency is active for the title bar in `ctx` temp data
 /// (zero `SheetApp` fields).
-#[allow(dead_code)]
 pub(crate) fn set_title_bar_mica_active(ctx: &egui::Context, active: bool) {
     ctx.data_mut(|d| d.insert_temp(titlebar_mica_active_id(), active));
 }
 
+/// Query the explicit per-context Mica active override if `frame_pipeline` has synced it.
+pub(crate) fn title_bar_mica_active_opt(ctx: &egui::Context) -> Option<bool> {
+    ctx.data(|d| d.get_temp::<bool>(titlebar_mica_active_id()))
+}
+
 /// Query whether Win11 Mica translucency is currently active for the title bar.
 pub(crate) fn is_title_bar_mica_active(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(titlebar_mica_active_id()).unwrap_or(false))
+    title_bar_mica_active_opt(ctx).unwrap_or(false)
 }
 
 /// Compute the title bar fill color for the current palette and Mica state.
@@ -292,18 +296,7 @@ pub(crate) fn is_title_bar_mica_active(ctx: &egui::Context) -> bool {
 /// - When `mica_active == true` on Light / EyeCare / Dark, returns a translucent tinted surface
 ///   that lets the Win11 DWM Mica backdrop shine through while keeping tab/caption contrast crisp.
 pub(crate) fn title_bar_bg_for_mica(pal: crate::theme::ThemePalette, mica_active: bool) -> Color32 {
-    let resolved = pal.theme.resolve();
-    if !mica_active || resolved == crate::theme::AppTheme::HighContrast {
-        return pal.title_bg;
-    }
-    let [r, g, b, _] = pal.title_bg.to_srgba_unmultiplied();
-    let alpha = match resolved {
-        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => 168,
-        crate::theme::AppTheme::EyeCare => 184,
-        crate::theme::AppTheme::Dark => 176,
-        crate::theme::AppTheme::HighContrast => 255,
-    };
-    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+    pal.title_bg_mica(mica_active)
 }
 
 /// Compute the title bar button hover fill, adapting cleanly for Mica translucency while

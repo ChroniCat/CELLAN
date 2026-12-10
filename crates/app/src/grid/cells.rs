@@ -51,34 +51,61 @@ impl SheetApp {
         let pal = self.effective_grid_palette();
         let sh = self.wb.sheet(self.sheet_idx);
         let sid = sh.style_of(r, c);
-        let st = self.wb.styles.get(sid);
+        let base_st = self.wb.styles.get(sid);
+        let live_preview = crate::wps_menus::active_live_style_preview(painter.ctx());
+        let preview_ov = live_preview.as_ref().and_then(|lp| {
+            let preview_rects = self.sel_rects();
+            let preview_table_rect = lp
+                .table_style_name
+                .as_ref()
+                .map(|_| super::retained::compute_preview_table_rect(sh, self.sel_rect()));
+            super::retained::apply_live_preview_to_cell(
+                base_st,
+                lp,
+                &preview_rects,
+                preview_table_rect,
+                r,
+                c,
+                pal,
+            )
+        });
+        let st = preview_ov
+            .as_ref()
+            .map_or(base_st, |p| &p.style);
         // 表格样式：标题行与隔行条纹按当前主题适配（直接借用，避免逐格克隆 Table）
         let table = sh
             .tables
             .iter()
             .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3);
-        let table_header = table
-            .map(|t| t.header_row && r == t.range.0)
-            .unwrap_or(false);
-        let table_fill = table.and_then(|t| {
-            if st.fill.is_some() {
-                return None;
-            }
-            let (hdr_rgb, _, stripe_even, stripe_odd, _) =
-                sheetcore::table::table_style_palette(&t.style_name);
-            if table_header {
-                super::retained::theme_table_fill(true, Some(hdr_rgb), pal)
-            } else if t.header_row {
-                let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
-                    stripe_even
+        let (table_header, table_fill) = if let Some(p) = &preview_ov
+            && let (Some(th), Some(tf)) = (p.table_header, p.table_fill)
+        {
+            (th, tf)
+        } else {
+            let th = table
+                .map(|t| t.header_row && r == t.range.0)
+                .unwrap_or(false);
+            let tf = table.and_then(|t| {
+                if st.fill.is_some() {
+                    return None;
+                }
+                let (hdr_rgb, _, stripe_even, stripe_odd, _) =
+                    sheetcore::table::table_style_palette(&t.style_name);
+                if th {
+                    super::retained::theme_table_fill(true, Some(hdr_rgb), pal)
+                } else if t.header_row {
+                    let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
+                        stripe_even
+                    } else {
+                        stripe_odd
+                    };
+                    super::retained::theme_table_fill(false, row_rgb, pal)
                 } else {
-                    stripe_odd
-                };
-                super::retained::theme_table_fill(false, row_rgb, pal)
-            } else {
-                None
-            }
-        });
+                    None
+                }
+            });
+            (th, tf)
+        };
         let pivot_vis = if self.wb.pivots.is_empty() {
             None
         } else {
@@ -104,7 +131,11 @@ impl SheetApp {
                 dump.push(format!("pivot-fill ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) rgb={:?}", r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, pfill));
             }
         }
-        let eff_pattern = self.wb.styles.display_pattern_of(sid);
+        let eff_pattern = if preview_ov.as_ref().is_some_and(|p| p.clear_pattern) {
+            None
+        } else {
+            self.wb.styles.display_pattern_of(sid)
+        };
         let non_solid_pat = eff_pattern
             .as_deref()
             .filter(|p| !p.kind.is_empty() && p.kind != "solid" && p.kind != "none");
@@ -239,11 +270,20 @@ impl SheetApp {
                 let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
                 let fs = (st.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom).max(5.0);
-                let (family, fs_bold, _synth_bold) = if bold {
+                let (mut family, fs_bold, _synth_bold) = if bold {
                     bold_font(font_name, fs)
                 } else {
                     (cell_family(font_name), fs, false)
                 };
+                let use_tabular = super::retained::should_use_tabular_font(
+                    self.app.prefs.tabular_nums,
+                    font_name,
+                    showing_formula,
+                    &txt,
+                );
+                if use_tabular {
+                    family = system_fonts::tabular_family_in(painter.ctx(), bold, family);
+                }
                 let font = FontId::new(fs_bold, family.clone());
                 let is_link = sh.hyperlinks.contains_key(&(r, c));
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
@@ -308,7 +348,13 @@ impl SheetApp {
                         .layout_no_wrap(txt.clone(), font.clone(), color)
                         .size()
                         .x;
-                    let fam_dbg = if bold && system_fonts::is_bold_loaded(font_name) {
+                    let fam_dbg = if use_tabular {
+                        if bold {
+                            system_fonts::CELL_TABULAR_BOLD_FAMILY.to_string()
+                        } else {
+                            system_fonts::CELL_TABULAR_FAMILY.to_string()
+                        }
+                    } else if bold && system_fonts::is_bold_loaded(font_name) {
                         system_fonts::bold_family_key(font_name)
                     } else {
                         sheetcore::style::font_class(font_name).key().to_string()

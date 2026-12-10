@@ -9,6 +9,7 @@ pub(crate) struct CellRenderCtx<'a> {
     pub(crate) paint_scale: f32,
     pub(crate) show_formulas: bool,
     pub(crate) text_spill: bool,
+    pub(crate) tabular_nums: bool,
     pub(crate) ec_bg: bool,
     pub(crate) ec_color: Color32,
     pub(crate) error_marks: &'a std::collections::HashSet<(u32, u32)>,
@@ -18,6 +19,143 @@ pub(crate) struct CellRenderCtx<'a> {
     pub(crate) cf_map: &'a std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>,
     pub(crate) grid_pal: theme::ThemePalette,
     pub(crate) painter: &'a egui::Painter,
+    pub(crate) live_preview: Option<&'a crate::wps_menus::LiveStylePreview>,
+    pub(crate) preview_rects: &'a [(u32, u32, u32, u32)],
+    pub(crate) preview_table_rect: Option<(u32, u32, u32, u32, bool)>,
+}
+
+impl CellRenderCtx<'_> {
+    #[inline]
+    pub(crate) fn cell_has_live_preview(&self, r: u32, c: u32) -> bool {
+        let Some(preview) = self.live_preview else {
+            return false;
+        };
+        if preview.table_style_name.is_some() {
+            self.preview_table_rect.is_some_and(|(r1, c1, r2, c2, _)| {
+                r >= r1 && r <= r2 && c >= c1 && c <= c2
+            })
+        } else {
+            self.preview_rects
+                .iter()
+                .any(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        }
+    }
+}
+
+/// 判断单元格是否应使用财务等宽数字字族：
+/// 仅在偏好开启、非公式显示模式、单元格使用默认系统无衬线字体（无显式自定义字体覆写），
+/// 且格式化显示文本属于纯数值/货币/百分比/纯数字日期时间时启用。
+#[inline]
+pub(super) fn should_use_tabular_font(
+    tabular_nums: bool,
+    font_name: &str,
+    showing_formula: bool,
+    txt: &str,
+) -> bool {
+    tabular_nums
+        && !showing_formula
+        && font_name.trim().is_empty()
+        && system_fonts::is_tabular_numeric_display(txt)
+}
+
+pub(super) struct PreviewOverlay {
+    pub(super) style: sheetcore::style::CellStyle,
+    pub(super) table_header: Option<bool>,
+    pub(super) table_fill: Option<Option<Color32>>,
+    pub(super) clear_pattern: bool,
+}
+
+/// 计算套用表格样式实时预览的目标矩形 `(r1, c1, r2, c2, has_totals_row)`（零模型修改）。
+pub(super) fn compute_preview_table_rect(
+    sh: &sheetcore::Sheet,
+    sel_rect: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32, bool) {
+    let (r, c) = (sel_rect.0, sel_rect.1);
+    if let Some(t) = sh
+        .tables
+        .iter()
+        .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
+    {
+        return (t.range.0, t.range.1, t.range.2, t.range.3, t.totals_row);
+    }
+    let (r1, c1, r2, c2) = sel_rect;
+    if r1 == r2 && c1 == c2 {
+        let reg = sheetcore::sort_filter::current_region(sh, r1, c1);
+        if reg.2 > reg.0 && reg.3 > reg.1 {
+            return (reg.0, reg.1, reg.2, reg.3, false);
+        }
+    }
+    (r1, c1, r2, c2, false)
+}
+
+/// 纯渲染期实时样式预览叠加（绝不修改 `Workbook` / `Sheet` / `UndoStack` / `dirty` / `Net`）。
+pub(super) fn apply_live_preview_to_cell(
+    base_style: &sheetcore::style::CellStyle,
+    preview: &crate::wps_menus::LiveStylePreview,
+    preview_rects: &[(u32, u32, u32, u32)],
+    preview_table_rect: Option<(u32, u32, u32, u32, bool)>,
+    r: u32,
+    c: u32,
+    pal: theme::ThemePalette,
+) -> Option<PreviewOverlay> {
+    if let Some(style_name) = preview.table_style_name.as_deref() {
+        let (r1, c1, r2, c2, has_totals) = preview_table_rect?;
+        if !(r >= r1 && r <= r2 && c >= c1 && c <= c2) {
+            return None;
+        }
+        let (hdr_fill, hdr_fg, stripe_even, stripe_odd, border_col) =
+            sheetcore::table::table_style_palette(style_name);
+        let mut st = base_style.clone();
+        let is_header = r == r1;
+        let is_total = has_totals && r == r2 && r2 > r1;
+        let eff_table_fill = if is_header {
+            st.bold = true;
+            st.color = hdr_fg;
+            theme_table_fill(true, Some(hdr_fill), pal)
+        } else if is_total {
+            st.bold = true;
+            st.color = [0, 0, 0];
+            theme_table_fill(false, stripe_even.or(stripe_odd), pal)
+        } else {
+            st.bold = false;
+            st.color = [0, 0, 0];
+            let row_rgb = if (r - r1) % 2 == 1 {
+                stripe_odd
+            } else {
+                stripe_even
+            };
+            theme_table_fill(false, row_rgb, pal)
+        };
+        st.fill = eff_table_fill.map(|c32| [c32.r(), c32.g(), c32.b()]);
+        let b = sheetcore::style::Border {
+            style: 1,
+            color: border_col,
+        };
+        st.border[sheetcore::style::BorderSide::Top.idx()] = b;
+        st.border[sheetcore::style::BorderSide::Bottom.idx()] = b;
+        return Some(PreviewOverlay {
+            style: st,
+            table_header: Some(is_header),
+            table_fill: Some(eff_table_fill),
+            clear_pattern: true,
+        });
+    }
+
+    if !preview_rects
+        .iter()
+        .any(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+    {
+        return None;
+    }
+    let mut st = base_style.clone();
+    preview.apply_to_style(&mut st);
+    let clear_pattern = preview.clear_fill || preview.fill.is_some();
+    Some(PreviewOverlay {
+        style: st,
+        table_header: None,
+        table_fill: None,
+        clear_pattern,
+    })
 }
 
 /// 当深色模式下用户启用「保留亮色表格纸张」(`paper_canvas_in_dark`) 时，
@@ -951,13 +1089,35 @@ impl SheetApp {
         let pal = rc.grid_pal;
         let ov = rc.cf_map.get(&(r, c));
         let sid = sh.style_of(r, c);
-        let st = rc.wb.styles.get(sid);
-        let pattern = rc
-            .wb
-            .styles
-            .display_pattern_of(sid)
-            .map(std::borrow::Cow::into_owned);
-        let (table_header, table_fill) = if sh.tables.is_empty() {
+        let base_st = rc.wb.styles.get(sid);
+        let preview_ov = rc.live_preview.and_then(|lp| {
+            apply_live_preview_to_cell(
+                base_st,
+                lp,
+                rc.preview_rects,
+                rc.preview_table_rect,
+                r,
+                c,
+                pal,
+            )
+        });
+        let st: std::borrow::Cow<'_, sheetcore::style::CellStyle> = match &preview_ov {
+            Some(p) => std::borrow::Cow::Borrowed(&p.style),
+            None => std::borrow::Cow::Borrowed(base_st),
+        };
+        let pattern = if preview_ov.as_ref().is_some_and(|p| p.clear_pattern) {
+            None
+        } else {
+            rc.wb
+                .styles
+                .display_pattern_of(sid)
+                .map(std::borrow::Cow::into_owned)
+        };
+        let (table_header, table_fill) = if let Some(p) = &preview_ov
+            && let (Some(th), Some(tf)) = (p.table_header, p.table_fill)
+        {
+            (th, tf)
+        } else if sh.tables.is_empty() {
             (false, None)
         } else if let Some(t) = sh
             .tables
@@ -1116,11 +1276,14 @@ impl SheetApp {
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || cf_italic;
                 let fs = (st.size * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
-                let (family, fs_bold, _) = if bold {
+                let (mut family, fs_bold, _) = if bold {
                     bold_font(font_name, fs)
                 } else {
                     (cell_family(font_name), fs, false)
                 };
+                if should_use_tabular_font(rc.tabular_nums, font_name, showing_formula, &txt) {
+                    family = system_fonts::tabular_family_in(rc.painter.ctx(), bold, family);
+                }
                 let font = FontId::new(fs_bold, family);
                 let is_link = has_link;
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
@@ -1690,6 +1853,27 @@ impl SheetApp {
         let cur_rev = caches.grid.content_rev;
         let sh = rc.wb.sheet(rc.sheet_idx);
         let spark_idx = caches.grid.spark_index(sh, r, c);
+        if rc.cell_has_live_preview(r, c) {
+            let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
+            if built.has_cell_image {
+                caches.grid.viewport.cell_image_candidates.push((r, c));
+            }
+            Self::emit_prepared_cell(
+                rc,
+                &built,
+                quad_clip,
+                spill_pane_clip,
+                rect,
+                r,
+                c,
+                fills_mesh,
+                text_rec,
+                border_builder,
+                extra_sparks,
+                extra_icons,
+            );
+            return;
+        }
         // 快速路径：单次哈希查找命中并按 `content_rev` 增量校验，未改动单元格零重建、零二次查找；
         // 对未受影响行的溢出格与富文本格保留 `Arc<Galley>`，必要时仅原地重算 `spill_lr`！
         let action = if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {

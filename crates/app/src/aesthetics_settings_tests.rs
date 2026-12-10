@@ -635,3 +635,722 @@ fn floating_toast_skips_startup_fires_on_switch_and_expires_cleanly() {
     theme::set_current_accent(theme::AppAccent::Cobalt);
     theme::set_current_theme(theme::AppTheme::Light);
 }
+
+struct WinChromeTestGuard;
+
+impl Drop for WinChromeTestGuard {
+    fn drop(&mut self) {
+        win_chrome::set_test_mica_active(None);
+        win_chrome::set_test_viewport_transparent(None);
+        win_chrome::set_test_mica_supported(None);
+        theme::set_current_accent(theme::AppAccent::Cobalt);
+        theme::set_current_theme(theme::AppTheme::Light);
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+    }
+}
+
+fn has_filled_rect_covering(out: &egui::FullOutput, color: Color32, pt: egui::Pos2) -> bool {
+    fn point_in_tri(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
+        let cross = |o: egui::Pos2, u: egui::Pos2, v: egui::Pos2| {
+            (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x)
+        };
+        let d1 = cross(p, a, b);
+        let d2 = cross(p, b, c);
+        let d3 = cross(p, c, a);
+        let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+        let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+        !(has_neg && has_pos)
+    }
+    fn walk(shape: &egui::epaint::Shape, color: Color32, pt: egui::Pos2) -> bool {
+        match shape {
+            egui::epaint::Shape::Rect(r) => r.fill == color && r.rect.contains(pt),
+            egui::epaint::Shape::Mesh(m) => m.indices.chunks_exact(3).any(|tri| {
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    m.vertices.get(tri[0] as usize),
+                    m.vertices.get(tri[1] as usize),
+                    m.vertices.get(tri[2] as usize),
+                ) else {
+                    return false;
+                };
+                v0.color == color
+                    && v1.color == color
+                    && v2.color == color
+                    && point_in_tri(pt, v0.pos, v1.pos, v2.pos)
+            }),
+            egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, color, pt)),
+            _ => false,
+        }
+    }
+    out.shapes.iter().any(|cs| walk(&cs.shape, color, pt))
+}
+
+fn key_press_event(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid() {
+    let _env = test_env::TestEnv::new("wave2-mica-backdrop-e2e");
+    let _guard = WinChromeTestGuard;
+
+    // 1. Pure viewport transparency & backdrop preference decision gates.
+    assert!(win_chrome::should_enable_transparent_viewport(true, false, true));
+    assert!(!win_chrome::should_enable_transparent_viewport(false, false, true));
+    assert!(!win_chrome::should_enable_transparent_viewport(true, true, true));
+    assert!(!win_chrome::should_enable_transparent_viewport(true, false, false));
+    win_chrome::set_test_mica_supported(Some(true));
+    assert_eq!(
+        win_chrome::preferred_backdrop(true, false),
+        win_chrome::SystemBackdrop::MicaAlt
+    );
+    assert_eq!(
+        win_chrome::preferred_backdrop(false, false),
+        win_chrome::SystemBackdrop::None
+    );
+    assert_eq!(
+        win_chrome::preferred_backdrop(true, true),
+        win_chrome::SystemBackdrop::None
+    );
+    win_chrome::set_test_mica_supported(Some(false));
+    assert_eq!(
+        win_chrome::preferred_backdrop(true, false),
+        win_chrome::SystemBackdrop::None
+    );
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.accent = theme::AppAccent::Cobalt as u8;
+    app.app.prefs.mica_backdrop = true;
+    app.app.theme_applied = None;
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 760.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+
+    // 2. Active Win11 Mica on transparent viewport:
+    //    - clear_color() returns Rgba::TRANSPARENT
+    //    - titlebar uses translucent Mica tint (alpha < 255)
+    //    - main worksheet grid & Ribbon remain 100% opaque (alpha == 255) for crisp ClearType.
+    win_chrome::set_test_mica_supported(Some(true));
+    win_chrome::set_test_viewport_transparent(Some(true));
+    win_chrome::set_test_mica_active(Some(true));
+    let _ = step(&mut app);
+    let out_mica = step(&mut app);
+    let light_pal = theme::palette_for_accent(theme::AppTheme::Light, theme::AppAccent::Cobalt);
+    assert_eq!(
+        eframe::App::clear_color(&app, &ctx.style().visuals),
+        egui::Rgba::TRANSPARENT.to_array(),
+        "clear_color must be transparent when Mica is active on a transparent viewport"
+    );
+    assert_eq!(
+        wps_chrome::title_bar_mica_active_opt(&ctx),
+        Some(true),
+        "titlebar mica flag must be active"
+    );
+    let title_mica = light_pal.title_bg_mica(true);
+    assert!(title_mica.a() < 255);
+    assert!(
+        has_filled_rect_color(&out_mica, title_mica, 1000.0),
+        "titlebar must paint translucent Mica tint when active"
+    );
+    assert_eq!(light_pal.grid_bg.a(), 255);
+    assert_eq!(light_pal.ribbon_bg.a(), 255);
+    assert!(
+        has_filled_rect_color(&out_mica, light_pal.grid_bg, 10_000.0),
+        "main worksheet grid must stay 100% opaque under Mica"
+    );
+    assert!(
+        has_filled_rect_color(&out_mica, light_pal.ribbon_bg, 5_000.0),
+        "Ribbon surface must stay 100% opaque under Mica"
+    );
+
+    // 3. Home page left rail uses translucent Mica tint while Home main pane remains opaque.
+    app.workspace.show_start = true;
+    let out_home_mica = step(&mut app);
+    let rail_mica = light_pal.rail_bg_mica(true);
+    assert!(rail_mica.a() < 255);
+    assert!(
+        has_filled_rect_color(&out_home_mica, rail_mica, 5_000.0),
+        "Home left rail must paint translucent Mica tint when active"
+    );
+    assert_eq!(light_pal.page_bg.a(), 255);
+    assert!(
+        has_filled_rect_color(&out_home_mica, light_pal.page_bg, 10_000.0),
+        "Home main content area must remain 100% opaque"
+    );
+
+    // 4. Toggling prefs.mica_backdrop off falls back to opaque clear_color, titlebar & Home rail.
+    app.app.prefs.mica_backdrop = false;
+    win_chrome::set_test_mica_active(Some(false));
+    let out_home_opaque = step(&mut app);
+    assert_eq!(
+        wps_chrome::title_bar_mica_active_opt(&ctx),
+        Some(false),
+        "disabling mica_backdrop must clear titlebar mica flag"
+    );
+    assert_eq!(
+        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        1.0,
+        "clear_color must be fully opaque when mica_backdrop is disabled"
+    );
+    assert!(
+        has_filled_rect_color(&out_home_opaque, light_pal.title_bg, 5_000.0),
+        "Home left rail must fall back to opaque title_bg when Mica is disabled"
+    );
+
+    // 5. HighContrast always overrides Mica and forces opaque clear_color & chrome.
+    app.app.prefs.mica_backdrop = true;
+    app.app.prefs.theme = theme::AppTheme::HighContrast as u8;
+    win_chrome::set_test_mica_active(Some(true));
+    let _ = step(&mut app);
+    assert_eq!(
+        wps_chrome::title_bar_mica_active_opt(&ctx),
+        Some(false),
+        "HighContrast must force Mica inactive"
+    );
+    assert_eq!(
+        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        1.0,
+        "HighContrast must force opaque clear_color"
+    );
+
+    // 6. Non-transparent swapchain (e.g. Win10 / RDP / headless fallback) forces opaque clear_color.
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    win_chrome::set_test_viewport_transparent(Some(false));
+    let _ = step(&mut app);
+    assert_eq!(
+        wps_chrome::title_bar_mica_active_opt(&ctx),
+        Some(false),
+        "non-transparent viewport must disable titlebar Mica tint"
+    );
+    assert_eq!(
+        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        1.0,
+        "non-transparent viewport must return opaque clear_color"
+    );
+}
+
+#[test]
+fn financial_tabular_numerals_grid_rendering_exclusions_and_cache_invalidation() {
+    let _env = test_env::TestEnv::new("wave2-tabular-numerals-grid-e2e");
+    let _guard = WinChromeTestGuard;
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.tabular_nums = true;
+    app.app.theme_applied = None;
+
+    let num_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let bold_cur_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        format: "¥#,##0.00".into(),
+        ..Default::default()
+    });
+    let custom_font_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        font: "宋体".into(),
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(12345.67),
+                formula: None,
+            },
+        );
+        sh.set_style(0, 0, num_sid);
+
+        sh.set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(9876.50),
+                formula: None,
+            },
+        );
+        sh.set_style(1, 0, bold_cur_sid);
+
+        sh.set(
+            2,
+            0,
+            Cell {
+                value: Value::Text("SKU-001 资产".into()),
+                formula: None,
+            },
+        );
+
+        sh.set(
+            3,
+            0,
+            Cell {
+                value: Value::Number(888.88),
+                formula: None,
+            },
+        );
+        sh.set_style(3, 0, custom_font_sid);
+    }
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 760.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+
+    let _ = step(&mut app);
+    let out_on = step(&mut app);
+    let texts_on = collect_all_texts(&out_on);
+    let find_fam = |texts: &[(String, egui::FontFamily, Color32)], needle: &str| {
+        texts
+            .iter()
+            .find(|(s, _, _)| s == needle)
+            .map(|(_, fam, _)| fam.clone())
+            .unwrap_or_else(|| panic!("expected cell text `{needle}` in rendered shapes"))
+    };
+
+    let expected_tab = system_fonts::tabular_family();
+    let expected_tab_bold = system_fonts::tabular_bold_family();
+    assert_eq!(
+        find_fam(&texts_on, "12,345.67"),
+        expected_tab,
+        "regular formatted financial number with default font must use cell-tabular"
+    );
+    assert_eq!(
+        find_fam(&texts_on, "¥9,876.50"),
+        expected_tab_bold,
+        "bold formatted currency cell with default font must use cell-tabular-bold"
+    );
+    let text_fam = find_fam(&texts_on, "SKU-001 资产");
+    assert!(
+        text_fam != expected_tab && text_fam != expected_tab_bold,
+        "non-numeric label must never use cell-tabular: got {text_fam:?}"
+    );
+    let custom_fam = find_fam(&texts_on, "888.88");
+    assert!(
+        custom_fam != expected_tab && custom_fam != expected_tab_bold,
+        "cell with explicit custom font override must keep custom font, not cell-tabular: got {custom_fam:?}"
+    );
+
+    // Flip prefs.tabular_nums off WITHOUT touching doc_gen -> CellCacheEpoch must auto-invalidate.
+    let gen_before = app.doc_gen;
+    app.app.prefs.tabular_nums = false;
+    let out_off = step(&mut app);
+    assert_eq!(
+        app.doc_gen, gen_before,
+        "flipping tabular_nums must not mutate workbook doc_gen"
+    );
+    let texts_off = collect_all_texts(&out_off);
+    let fam_off = find_fam(&texts_off, "12,345.67");
+    let bold_fam_off = find_fam(&texts_off, "¥9,876.50");
+    assert!(
+        fam_off != expected_tab && fam_off != expected_tab_bold,
+        "disabling tabular_nums must immediately invalidate cell cache and restore default font: got {fam_off:?}"
+    );
+    assert!(
+        bold_fam_off != expected_tab && bold_fam_off != expected_tab_bold,
+        "disabling tabular_nums must immediately invalidate bold cell cache: got {bold_fam_off:?}"
+    );
+}
+
+#[test]
+fn live_style_preview_grid_zero_mutation_hover_and_stale_restore() {
+    let _env = test_env::TestEnv::new("wave2-live-style-preview-grid-e2e");
+    let _guard = WinChromeTestGuard;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.compact_ribbon = false;
+    app.app.theme_applied = None;
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("项目".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("营收".into()), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(1200.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("成本".into()), formula: None });
+        sh.set(2, 1, Cell { value: Value::Number(800.0), formula: None });
+    }
+    app.sel = (0, 0);
+    app.sel_end = (2, 1);
+    app.wb.dirty = false;
+    app.undo.clear();
+
+    let orig_dirty = app.wb.dirty;
+    let orig_gen = app.doc_gen;
+    let orig_tables = app.wb.sheet(0).tables.len();
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 820.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+
+    // 1. Baseline frame: no preview fill over A2 ("营收").
+    let _ = step(&mut app, Vec::new());
+    let out_base = step(&mut app, Vec::new());
+    let rev_pos = find_text_center(&out_base, "营收").expect("cell A2 text visible");
+    let good_fill = Color32::from_rgb(198, 239, 206);
+    let good_ink = Color32::from_rgb(0, 97, 0);
+    assert!(
+        !has_filled_rect_covering(&out_base, good_fill, rev_pos),
+        "baseline cell must not have Good preview fill"
+    );
+
+    // 2. Open real Ribbon Cell Styles popup ("单元格样式") and hover "好" (StyleGood).
+    let styles_btn = find_text_center(&out_base, "单元格样式")
+        .expect("1440px Home ribbon must expose 单元格样式 dropdown");
+    let _ = step(&mut app, click_events(styles_btn));
+    let out_pop = step(&mut app, Vec::new());
+    let good_item = find_text_center(&out_pop, "好")
+        .expect("Cell Styles gallery popup must display 好 (StyleGood)");
+    // First hover frame sets LiveStylePreview in Phase 3; next frame renders grid with live preview.
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(good_item)]);
+    let out_hover = step(&mut app, vec![egui::Event::PointerMoved(good_item)]);
+    assert!(
+        wps_menus::active_live_style_preview(&ctx).is_some(),
+        "hovering StyleGood in Ribbon popup must activate LiveStylePreview"
+    );
+    assert!(
+        has_filled_rect_covering(&out_hover, good_fill, rev_pos),
+        "grid cell in selection must paint live StyleGood fill on hover"
+    );
+    assert!(
+        collect_all_texts(&out_hover)
+            .iter()
+            .any(|(s, _, col)| s == "营收" && *col == good_ink),
+        "grid cell in selection must paint live StyleGood ink on hover"
+    );
+    // Strict zero-mutation invariant during hover preview.
+    assert_eq!(app.wb.dirty, orig_dirty);
+    assert_eq!(app.doc_gen, orig_gen);
+    assert!(!app.undo.can_undo());
+    assert_eq!(app.wb.sheet(0).style_of(0, 0), 0);
+    assert_eq!(app.wb.sheet(0).style_of(1, 0), 0);
+
+    // 3. Close popup via Escape and move pointer away -> stale expiration restores clean grid.
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+    let out_restored = step(&mut app, vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+    assert!(
+        wps_menus::active_live_style_preview(&ctx).is_none(),
+        "closing popup and advancing stale passes must clear LiveStylePreview"
+    );
+    assert!(
+        !has_filled_rect_covering(&out_restored, good_fill, rev_pos),
+        "cell background must restore immediately after preview expires"
+    );
+
+    // 4. Table style live preview ("TableStyleMedium7") paints table header fill on B1 without creating a Table.
+    //    (Use B1 "金额" rather than active cell A1 "项目", which is also mirrored in the formula bar.)
+    let hdr_pos = find_text_center(&out_restored, "金额").expect("cell B1 header text visible");
+    let (expected_hdr_rgb, _, _, _, _) =
+        sheetcore::table::table_style_palette("TableStyleMedium7");
+    let expected_hdr_col =
+        Color32::from_rgb(expected_hdr_rgb[0], expected_hdr_rgb[1], expected_hdr_rgb[2]);
+    wps_menus::set_live_style_preview(
+        &ctx,
+        wps_menus::LiveStylePreview {
+            table_style_name: Some("TableStyleMedium7".to_owned()),
+            pass: ctx.cumulative_pass_nr(),
+            ..Default::default()
+        },
+    );
+    let out_table_prev = step(&mut app, Vec::new());
+    assert!(
+        has_filled_rect_covering(&out_table_prev, expected_hdr_col, hdr_pos),
+        "table style live preview must paint header fill over selection top row"
+    );
+    assert_eq!(app.wb.dirty, orig_dirty);
+    assert_eq!(app.doc_gen, orig_gen);
+    assert!(!app.undo.can_undo());
+    assert_eq!(app.wb.sheet(0).tables.len(), orig_tables);
+
+    // Advance stale passes -> table preview expires cleanly.
+    let _ = step(&mut app, Vec::new());
+    let out_table_done = step(&mut app, Vec::new());
+    assert!(wps_menus::active_live_style_preview(&ctx).is_none());
+    assert!(
+        !has_filled_rect_covering(&out_table_done, expected_hdr_col, hdr_pos),
+        "table style live preview must vanish cleanly after stale passes"
+    );
+}
+
+#[test]
+fn status_bar_quick_appearance_popover_live_switches_all_controls() {
+    let _env = test_env::TestEnv::new("wave2-status-appearance-popover-e2e");
+    let _guard = WinChromeTestGuard;
+    win_chrome::set_test_mica_supported(Some(true));
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.accent = theme::AppAccent::Cobalt as u8;
+    app.app.prefs.grid_density = 1;
+    app.app.prefs.paper_canvas_in_dark = false;
+    app.app.prefs.compact_ribbon = false;
+    app.app.prefs.tabular_nums = true;
+    app.app.prefs.mica_backdrop = true;
+    app.app.theme_applied = None;
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 820.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+
+    // 1. Click status bar "切换主题" button to open floating Quick Appearance Popover.
+    let _ = step(&mut app, Vec::new());
+    let out_base = step(&mut app, Vec::new());
+    assert!(!frame_pipeline::status_appearance_popover_open(&ctx));
+    let trigger = find_a11y_btn_center(&out_base, "切换主题");
+    let _ = step(&mut app, click_events(trigger));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(
+        frame_pipeline::status_appearance_popover_open(&ctx),
+        "clicking status bar appearance trigger must open quick appearance popover"
+    );
+
+    // 2. Switch Theme -> Dark, Accent -> Indigo, Grid Density -> Comfortable (2).
+    let dark_btn = find_a11y_btn_center(&out_pop, theme::AppTheme::Dark.label());
+    let _ = step(&mut app, click_events(dark_btn));
+    let out_pop = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.theme, theme::AppTheme::Dark as u8);
+    assert_eq!(theme::current_theme(), theme::AppTheme::Dark);
+
+    let indigo_btn = find_a11y_btn_center(&out_pop, theme::AppAccent::Indigo.label());
+    let _ = step(&mut app, click_events(indigo_btn));
+    let out_pop = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.accent, theme::AppAccent::Indigo as u8);
+    assert_eq!(theme::current_accent(), theme::AppAccent::Indigo);
+
+    let comf_btn = find_a11y_btn_center(&out_pop, "外观密度 舒适");
+    let _ = step(&mut app, click_events(comf_btn));
+    let out_pop = step(&mut app, Vec::new());
+    assert_eq!(app.app.prefs.grid_density, 2);
+
+    // 3. Toggle paper_canvas_in_dark, compact_ribbon, tabular_nums, and mica_backdrop live.
+    let paper_pos = find_text_center(&out_pop, "深色模式下保留亮色表格纸张")
+        .expect("paper canvas checkbox visible in popover");
+    let _ = step(&mut app, click_events(paper_pos));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(app.app.prefs.paper_canvas_in_dark);
+
+    let compact_pos =
+        find_text_center(&out_pop, "单行精简功能区").expect("compact ribbon checkbox visible");
+    let _ = step(&mut app, click_events(compact_pos));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(app.app.prefs.compact_ribbon);
+
+    let tnum_pos =
+        find_text_center(&out_pop, "财务等宽数字").expect("tabular numerals checkbox visible");
+    let _ = step(&mut app, click_events(tnum_pos));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(!app.app.prefs.tabular_nums);
+
+    let mica_pos =
+        find_text_center(&out_pop, "Win11 云母透明材质").expect("Mica toggle visible when supported");
+    let _ = step(&mut app, click_events(mica_pos));
+    let _ = step(&mut app, Vec::new());
+    assert!(!app.app.prefs.mica_backdrop);
+
+    // Verify all toggles persisted to disk immediately.
+    let loaded = ui_prefs::UiPrefs::load();
+    assert_eq!(loaded.theme, theme::AppTheme::Dark as u8);
+    assert_eq!(loaded.accent, theme::AppAccent::Indigo as u8);
+    assert_eq!(loaded.grid_density, 2);
+    assert!(loaded.paper_canvas_in_dark);
+    assert!(loaded.compact_ribbon);
+    assert!(!loaded.tabular_nums);
+    assert!(!loaded.mica_backdrop);
+
+    // 4. When Win11 Mica is unsupported, the Mica checkbox is cleanly hidden.
+    win_chrome::set_test_mica_supported(Some(false));
+    let out_no_mica = step(&mut app, Vec::new());
+    assert!(
+        find_text_center(&out_no_mica, "Win11 云母透明材质").is_none(),
+        "Mica checkbox must be hidden on non-Win11 / unsupported environments"
+    );
+
+    // 5. Pressing Escape dismisses the popover cleanly.
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    assert!(
+        !frame_pipeline::status_appearance_popover_open(&ctx),
+        "Escape must dismiss quick appearance popover"
+    );
+}
+
+#[test]
+fn wave2_home_templates_compact_find_bar_and_resize_hud_integration() {
+    let _env = test_env::TestEnv::new("wave2-home-find-hud-e2e");
+    let _guard = WinChromeTestGuard;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = true;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.theme_applied = None;
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 820.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+
+    // 1. Default Home stays minimal (no templates gallery cards cluttering default Home),
+    //    clicking left-rail "模板库" opens full Templates gallery, and Escape returns cleanly to Home.
+    let _ = step(&mut app, Vec::new());
+    let out_home = step(&mut app, Vec::new());
+    let home_texts = collect_all_texts(&out_home);
+    assert!(
+        home_texts.iter().any(|(s, _, _)| s == "最近打开"),
+        "default Home must keep minimal recent files layout"
+    );
+    let first_tpl_name = templates::ALL[templates::FINANCIAL_SHOWCASE_INDICES[0]].display_name();
+    assert!(
+        !home_texts.iter().any(|(s, _, _)| s == first_tpl_name),
+        "default Home view must not clutter screen with template gallery cards"
+    );
+
+    let tpl_nav = find_a11y_btn_center(&out_home, "模板库");
+    let _ = step(&mut app, click_events(tpl_nav));
+    let out_tpl = step(&mut app, Vec::new());
+    let tpl_texts = collect_all_texts(&out_tpl);
+    assert!(
+        tpl_texts.iter().any(|(s, _, _)| s == first_tpl_name),
+        "Templates gallery view must display template cards"
+    );
+
+    // Escape from Templates returns to Home without exiting start page.
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    let out_back_home = step(&mut app, Vec::new());
+    assert!(app.workspace.show_start, "Escape from Templates should return to Home first");
+    assert!(
+        collect_all_texts(&out_back_home)
+            .iter()
+            .any(|(s, _, _)| s == "最近打开"),
+        "Escape from Templates must restore minimal Home layout"
+    );
+
+    // 2. Compact floating Find bar integrates cleanly in workbook view & respects viewport clamping.
+    app.workspace.show_start = false;
+    app.find.open = true;
+    app.find.tab = 0;
+    app.find.find = "合计".to_owned();
+    find_replace::set_compact_find_bar(&ctx, true);
+    let _ = step(&mut app, Vec::new());
+    let out_compact = step(&mut app, Vec::new());
+    assert!(find_replace::is_compact_find_bar(&ctx));
+    let bar_rect = find_replace::compute_compact_find_bar_rect(screen);
+    assert!(
+        screen.contains_rect(bar_rect),
+        "compact find bar rect must stay strictly within screen viewport"
+    );
+    let compact_texts = collect_all_texts(&out_compact);
+    assert!(
+        compact_texts.iter().any(|(s, _, _)| s.contains("0/0") || s.contains('/')),
+        "compact find bar should render match counter pill"
+    );
+    app.find.open = false;
+
+    // 3. Axis Resize HUD clamps cleanly near screen bottom-right corner and uses monospace digits.
+    let hud_rect = grid::compute_resize_hud_rect(
+        egui::pos2(screen.right() - 4.0, screen.bottom() - 4.0),
+        Vec2::new(140.0, 22.0),
+        screen,
+    );
+    assert!(
+        screen.contains_rect(hud_rect),
+        "resize HUD must flip inward and stay strictly inside viewport"
+    );
+    let job = grid::build_resize_hud_layout_job(
+        "宽度: 12.50 (105 像素)",
+        Color32::WHITE,
+        Color32::LIGHT_GRAY,
+    );
+    let has_mono_digit = job
+        .sections
+        .iter()
+        .any(|s| s.format.font_id.family == egui::FontFamily::Monospace);
+    assert!(
+        has_mono_digit,
+        "resize HUD layout job must render numeric digits with monospace font to prevent jitter"
+    );
+}

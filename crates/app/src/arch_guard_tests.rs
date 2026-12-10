@@ -2203,33 +2203,20 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
-/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 27 文件 / 126 处）。
+/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 7 文件 / 13 处）。
 ///
-/// 未登记的新文件与已完成迁移的高频 WPS 模块（`wps_dialogs.rs`、`doc_io/dialogs.rs`、
-/// `page_setup.rs`、`data_dialogs_ui.rs`、`pivot_ui/options_dialog.rs`、`app_dialogs/formulas.rs`、
-/// `pivot_ui/grid_filter.rs`、`pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
+/// 未登记的新文件与已完成迁移的高频模块（`wps_dialogs.rs`、`wps_menus.rs`、`home_page.rs`、
+/// `chart_ui.rs`、`pivot_ui.rs`、`pivot_ui/calc_dialogs.rs`、`pivot_ui/wps_interact.rs`、
+/// `pivot_desktop.rs`、`print_studio.rs`、`comments_panel.rs`、`note_editor_dialog.rs`、
+/// `audit_ui.rs`、`solver.rs`、`spark_edit.rs`、`workbook_views.rs` 等）默认上限为 `0`，确保零新增裸输入框。
 const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/audit_ui.rs", 1),
-    ("crates/app/src/chart_ui.rs", 21),
     ("crates/app/src/command_palette.rs", 1),
-    ("crates/app/src/comments_panel.rs", 2),
     ("crates/app/src/context_menu.rs", 1),
     ("crates/app/src/files.rs", 1),
     ("crates/app/src/frame_pipeline.rs", 3),
     ("crates/app/src/grid/canvas.rs", 1),
     ("crates/app/src/grid/editor.rs", 3),
-    ("crates/app/src/home_page.rs", 1),
-    ("crates/app/src/note_editor_dialog.rs", 4),
-    ("crates/app/src/pivot_desktop.rs", 2),
-    ("crates/app/src/pivot_ui.rs", 8),
-    ("crates/app/src/pivot_ui/calc_dialogs.rs", 4),
-    ("crates/app/src/pivot_ui/wps_interact.rs", 6),
-    ("crates/app/src/print_studio.rs", 4),
     ("crates/app/src/ribbon/ui.rs", 3),
-    ("crates/app/src/solver.rs", 4),
-    ("crates/app/src/spark_edit.rs", 2),
-    ("crates/app/src/workbook_views.rs", 2),
-    ("crates/app/src/wps_menus.rs", 9),
 ];
 
 // ============================================================================
@@ -2601,15 +2588,29 @@ fn bare_text_edit_must_use_ui_kit() {
         "crates/app/src/ai_agent.rs",
         "crates/app/src/app_dialogs/data.rs",
         "crates/app/src/app_dialogs/objects.rs",
+        "crates/app/src/audit_ui.rs",
         "crates/app/src/canvas_objects.rs",
-        "crates/app/src/wps_dialogs.rs",
+        "crates/app/src/chart_ui.rs",
+        "crates/app/src/comments_panel.rs",
+        "crates/app/src/home_page.rs",
+        "crates/app/src/note_editor_dialog.rs",
+        "crates/app/src/pivot_desktop.rs",
+        "crates/app/src/pivot_ui.rs",
+        "crates/app/src/pivot_ui/calc_dialogs.rs",
         "crates/app/src/pivot_ui/grid_filter.rs",
         "crates/app/src/pivot_ui/grid_filter/dialogs.rs",
         "crates/app/src/pivot_ui/slicer_ui.rs",
+        "crates/app/src/pivot_ui/wps_interact.rs",
+        "crates/app/src/print_studio.rs",
         "crates/app/src/shape_ui.rs",
         "crates/app/src/small_dialogs/cell_sheet.rs",
         "crates/app/src/small_dialogs/review_security.rs",
         "crates/app/src/small_dialogs/what_if_formula.rs",
+        "crates/app/src/solver.rs",
+        "crates/app/src/spark_edit.rs",
+        "crates/app/src/workbook_views.rs",
+        "crates/app/src/wps_dialogs.rs",
+        "crates/app/src/wps_menus.rs",
     ] {
         assert!(
             !BARE_TEXT_EDIT_BASELINE.iter().any(|&(f, _)| f == migrated),

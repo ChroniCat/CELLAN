@@ -12,13 +12,17 @@ pub(super) struct FrozenLayer<'a> {
     pub(super) viewport_hit: bool,
     pub(super) grid_line: Color32,
     pub(super) grid_stroke: Stroke,
+    pub(super) live_preview: Option<&'a crate::wps_menus::LiveStylePreview>,
+    pub(super) preview_rects: &'a [(u32, u32, u32, u32)],
+    pub(super) preview_table_rect: Option<(u32, u32, u32, u32, bool)>,
 }
 
 impl SheetApp {
     pub(super) fn draw_frozen_cells(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         lines: &GridLines, layer: FrozenLayer, dumping:bool, dump: &mut Vec<String>) {
         let FrozenLayer { visible, first_body:(first_row,first_col), first_split:(first_split_row,first_split_col),
-            merges:vis_merges, conditional:cf_map, has_notes,filter_headers,font_zoom,viewport_hit,grid_line,grid_stroke } = layer;
+            merges:vis_merges, conditional:cf_map, has_notes,filter_headers,font_zoom,viewport_hit,grid_line,grid_stroke,
+            live_preview, preview_rects, preview_table_rect } = layer;
         let VisibleCells {body_rows,body_cols,frozen_rows,frozen_cols} = visible;
         let (view,painter,readonly) = (surface.view,surface.painter,surface.readonly);
         let (avail,origin) = (view.rect.size(),view.rect.min);
@@ -261,6 +265,7 @@ impl SheetApp {
                         paint_scale: self.interaction.paint_scale,
                         show_formulas: self.doc.view.show_formulas,
                         text_spill: self.app.text_spill,
+                        tabular_nums: self.app.prefs.tabular_nums,
                         ec_bg: self.app.ec.background,
                         ec_color: Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
                         error_marks: &self.caches.error_marks,
@@ -270,6 +275,9 @@ impl SheetApp {
                         cf_map: &cf_map,
                         grid_pal,
                         painter: &painter,
+                        live_preview,
+                        preview_rects,
+                        preview_table_rect,
                     };
                     if fx > 0 && clip_left.width() > 0.0 && clip_left.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();

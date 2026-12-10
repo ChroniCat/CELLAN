@@ -3103,8 +3103,16 @@ fn draw_menu_nodes(
                 }
                 if r.hovered() {
                     *hover_non_sub = true;
+                    if enabled
+                        && (c.action().starts_with("Style") || c.action().starts_with("TableTheme"))
+                    {
+                        crate::wps_menus::emit_style_gallery_hover(ui.ctx(), c.action());
+                    }
                 }
                 if r.clicked() && enabled {
+                    if c.action().starts_with("Style") || c.action().starts_with("TableTheme") {
+                        crate::wps_menus::clear_live_style_preview(ui.ctx());
+                    }
                     *fire = Some(c.action().to_string());
                     *close = true;
                 }
@@ -3119,8 +3127,16 @@ fn draw_menu_nodes(
                 let r = ui_kit::check_row(ui, label.as_ref(), st.checked, enabled, min_w);
                 if r.hovered() {
                     *hover_non_sub = true;
+                    if enabled
+                        && (c.action().starts_with("Style") || c.action().starts_with("TableTheme"))
+                    {
+                        crate::wps_menus::emit_style_gallery_hover(ui.ctx(), c.action());
+                    }
                 }
                 if r.clicked() && enabled {
+                    if c.action().starts_with("Style") || c.action().starts_with("TableTheme") {
+                        crate::wps_menus::clear_live_style_preview(ui.ctx());
+                    }
                     *fire = Some(c.action().to_string());
                     *close = true;
                 }
@@ -3172,6 +3188,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                 "InsertShapesMenu" | "DrawInsertShapesMenu" | "DrawChangeShapeMenu" => 348.0,
                 "DrawShapeStylesMenu" => 224.0,
                 "DrawShapeFillMenu" | "DrawShapeOutlineMenu" | "DrawTextColorMenu" => 214.0,
+                "FormatAsTable" => measure_menu_width(app, ui, m, 224.0).max(224.0),
                 _ => {
                     let min_w = if m.ctl.id == "PasteMenu" {
                         216.0
@@ -3195,6 +3212,11 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut hover_non_sub = false;
     let active_sub_id = app.chrome.ribbon_sub.as_ref().map(|(_, s, _)| s.ctl.id.clone());
 
+    let is_dedicated_style_gallery = match &p.kind {
+        PopupKind::Items(items) => items.first().is_some_and(|i| i.id.starts_with("Style")),
+        PopupKind::Menu(m) => m.ctl.id == "FormatAsTable",
+    };
+
     let pop_id = egui::Id::new("ribbon_popup");
     let enter = ui_kit::anim_enter(&ctx, pop_id);
     let draw_pos = egui::pos2(p.pos.x, p.pos.y + (1.0 - enter) * 3.0);
@@ -3207,6 +3229,105 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                 ui.set_width(frame_width);
                 ui.set_max_height(max_height);
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if is_dedicated_style_gallery {
+                    match &p.kind {
+                        PopupKind::Items(items) => {
+                            let pairs: Vec<(&str, &str)> = items
+                                .iter()
+                                .map(|it| {
+                                    (
+                                        it.id.as_str(),
+                                        crate::i18n::tr_ribbon_label(&it.id, &it.label, false),
+                                    )
+                                })
+                                .collect();
+                            if let Some(picked) = crate::wps_menus::draw_cell_styles_gallery_popup(
+                                ui,
+                                &pairs,
+                                frame_width,
+                            ) {
+                                fire = Some(picked);
+                                close = true;
+                            }
+                        }
+                        PopupKind::Menu(m) => {
+                            let gutter = menu_has_gutter(m);
+                            let first_theme = m.items.iter().position(|n| {
+                                matches!(n, MenuNode::Button(c) if c.action().starts_with("TableTheme"))
+                            });
+                            let last_theme = m.items.iter().rposition(|n| {
+                                matches!(n, MenuNode::Button(c) if c.action().starts_with("TableTheme"))
+                            });
+                            if let (Some(lo), Some(hi)) = (first_theme, last_theme) {
+                                draw_menu_nodes(
+                                    app,
+                                    ui,
+                                    &m.ctl.id,
+                                    &m.items[..lo],
+                                    frame_width,
+                                    gutter,
+                                    active_sub_id.as_deref(),
+                                    &mut fire,
+                                    &mut close,
+                                    &mut want_sub,
+                                    &mut hover_non_sub,
+                                );
+                                let mut theme_owned: Vec<(String, String)> = Vec::new();
+                                for node in &m.items[lo..=hi] {
+                                    if let MenuNode::Button(c) = node {
+                                        let st = app.ctl_state(&c.id);
+                                        if st.visible && on_enabled(c, &st) {
+                                            let lbl = ctl_label(c, &st, false).into_owned();
+                                            theme_owned.push((c.action().to_owned(), lbl));
+                                        }
+                                    }
+                                }
+                                let theme_pairs: Vec<(&str, &str)> = theme_owned
+                                    .iter()
+                                    .map(|(id, lbl)| (id.as_str(), lbl.as_str()))
+                                    .collect();
+                                if let Some(picked) =
+                                    crate::wps_menus::draw_table_styles_gallery_popup(
+                                        ui,
+                                        &theme_pairs,
+                                        frame_width,
+                                    )
+                                {
+                                    fire = Some(picked);
+                                    close = true;
+                                }
+                                draw_menu_nodes(
+                                    app,
+                                    ui,
+                                    &m.ctl.id,
+                                    &m.items[hi + 1..],
+                                    frame_width,
+                                    gutter,
+                                    active_sub_id.as_deref(),
+                                    &mut fire,
+                                    &mut close,
+                                    &mut want_sub,
+                                    &mut hover_non_sub,
+                                );
+                            } else {
+                                draw_menu_nodes(
+                                    app,
+                                    ui,
+                                    &m.ctl.id,
+                                    &m.items,
+                                    frame_width,
+                                    gutter,
+                                    active_sub_id.as_deref(),
+                                    &mut fire,
+                                    &mut close,
+                                    &mut want_sub,
+                                    &mut hover_non_sub,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_key)
                     .max_height(max_height)
@@ -3497,6 +3618,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
         || (!fresh && ctx.input(|i| i.pointer.any_click()) && !in_popup)
     {
+        crate::wps_menus::clear_live_style_preview(&ctx);
         app.chrome.ribbon_popup = None;
         app.chrome.ribbon_sub = None;
     }
@@ -3937,7 +4059,11 @@ fn gallery(
             FontId::proportional(11.0),
             pal.text,
         );
+        if resp.hovered() && enabled {
+            crate::wps_menus::emit_style_gallery_hover(ui.ctx(), &it.id);
+        }
         if resp.clicked() && enabled {
+            crate::wps_menus::clear_live_style_preview(ui.ctx());
             fire = Some(it.id.clone());
         }
     }

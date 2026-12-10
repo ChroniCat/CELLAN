@@ -572,6 +572,366 @@ fn draw_active_floating_toast(ctx: &egui::Context) {
     }
 }
 
+fn appearance_popover_anchor_id() -> egui::Id {
+    egui::Id::new("cellan_status_appearance_popover_anchor")
+}
+
+fn appearance_popover_pass_id() -> egui::Id {
+    egui::Id::new("cellan_status_appearance_popover_pass")
+}
+
+pub(crate) fn status_appearance_popover_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<Option<Rect>>(appearance_popover_anchor_id())
+            .flatten()
+            .is_some()
+    })
+}
+
+pub(crate) fn close_status_appearance_popover(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Option<Rect>>(appearance_popover_anchor_id()));
+    ui_kit::clear_popup_dismiss_pass(ctx, appearance_popover_pass_id());
+}
+
+fn toggle_status_appearance_popover(ctx: &egui::Context, anchor: Rect) {
+    if status_appearance_popover_open(ctx) {
+        close_status_appearance_popover(ctx);
+    } else {
+        ctx.data_mut(|d| d.insert_temp::<Option<Rect>>(appearance_popover_anchor_id(), Some(anchor)));
+        ui_kit::clear_popup_dismiss_pass(ctx, appearance_popover_pass_id());
+        ctx.request_repaint();
+    }
+}
+
+fn draw_status_appearance_popover(
+    ctx: &egui::Context,
+    pal: theme::ThemePalette,
+    live_anchor: Option<Rect>,
+    prefs: &mut crate::ui_prefs::UiPrefs,
+) -> bool {
+    let Some(saved_anchor) = ctx.data(|d| {
+        d.get_temp::<Option<Rect>>(appearance_popover_anchor_id())
+            .flatten()
+    }) else {
+        return false;
+    };
+    let anchor = live_anchor.unwrap_or(saved_anchor);
+    if live_anchor.is_some() {
+        ctx.data_mut(|d| d.insert_temp::<Option<Rect>>(appearance_popover_anchor_id(), Some(anchor)));
+    }
+
+    let screen = ctx.screen_rect();
+    let pop_w = 276.0_f32.min((screen.width() - 16.0).max(200.0));
+    let max_h = (screen.height() - 56.0).clamp(160.0, 420.0);
+    let pop_id = egui::Id::new("status_appearance_popover");
+    let enter = ui_kit::anim_enter(ctx, pop_id);
+    let right_x = anchor.right().clamp(screen.left() + pop_w + 8.0, (screen.right() - 8.0).max(screen.left() + pop_w + 8.0));
+    let bottom_y = (anchor.top() - 6.0 + (1.0 - enter) * 4.0).max(screen.top() + 36.0);
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let is_dark = pal.theme.is_dark();
+    let mut prefs_changed = false;
+
+    let area = egui::Area::new(pop_id)
+        .order(egui::Order::Foreground)
+        .pivot(Align2::RIGHT_BOTTOM)
+        .fixed_pos(egui::pos2(right_x, bottom_y))
+        .constrain_to(screen.shrink(6.0))
+        .show(ctx, |ui| {
+            ui_kit::popup_frame(ui.style())
+                .shadow(ui_kit::popup_shadow(pal))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 24.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("status_appearance_popover_scroll")
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            // Header
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "外观与显示",
+                                        "Appearance & Display",
+                                    ))
+                                    .font(ui_kit::medium_in(ctx, 13.0))
+                                    .color(pal.text),
+                                );
+                            });
+                            ui.add_space(2.0);
+
+                            // 1. Theme chips (System / Light / EyeCare / Dark / HighContrast)
+                            ui.label(
+                                egui::RichText::new(crate::i18n::pick("应用主题", "Theme"))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                            let cur_theme = theme::AppTheme::from_u8(prefs.theme);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for th in theme::AppTheme::CHOICES {
+                                    let selected = cur_theme == th;
+                                    let short = th.short_label();
+                                    let tw = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            short.to_owned(),
+                                            FontId::proportional(11.5),
+                                            pal.text,
+                                        )
+                                        .size()
+                                        .x;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new((tw + 16.0).max(46.0), 24.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let hov = ui_kit::anim_hover(
+                                        ctx,
+                                        resp.id.with("hov"),
+                                        !selected && resp.hovered(),
+                                    );
+                                    let (fill, border, ink) = if selected {
+                                        if is_hc {
+                                            (pal.accent, pal.accent, pal.on_accent())
+                                        } else {
+                                            (pal.accent_tint, pal.accent, pal.accent)
+                                        }
+                                    } else {
+                                        (
+                                            ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hov),
+                                            ui_kit::lerp_color(pal.card_border, pal.accent, hov * 0.6),
+                                            pal.text,
+                                        )
+                                    };
+                                    ui.painter().rect(
+                                        r,
+                                        6.0,
+                                        fill,
+                                        Stroke::new(if selected { 1.25_f32 } else { 1.0_f32 }, border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        short,
+                                        if selected {
+                                            ui_kit::medium_in(ctx, 11.5)
+                                        } else {
+                                            FontId::proportional(11.5)
+                                        },
+                                        ink,
+                                    );
+                                    ui_kit::focus_ring(ui, &resp, r, 6.0);
+                                    ui_kit::a11y_name(&resp, th.label(), true, Some(selected));
+                                    if resp.on_hover_text(th.label()).clicked() && !selected {
+                                        prefs.theme = th as u8;
+                                        prefs_changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(2.0);
+                            // 2. Brand Accent swatches (4 presets)
+                            ui.label(
+                                egui::RichText::new(crate::i18n::pick("品牌强调色", "Brand Accent"))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                            let cur_accent = theme::AppAccent::from_u8(prefs.accent);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for acc in theme::AppAccent::ALL {
+                                    let selected = cur_accent == acc;
+                                    let (r, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let swatch = acc.swatch_color(is_dark);
+                                    let center = r.center();
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            11.5,
+                                            Stroke::new(1.75_f32, if is_hc { pal.accent } else { swatch }),
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            11.5,
+                                            Stroke::new(1.25_f32, pal.card_border),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(center, 8.5, swatch);
+                                    if selected {
+                                        let check_ink = if egui::Rgba::from(swatch).intensity() > 0.35
+                                        {
+                                            Color32::from_rgb(16, 22, 32)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        ui.painter().add(egui::Shape::line(
+                                            vec![
+                                                center + Vec2::new(-3.6, 0.2),
+                                                center + Vec2::new(-1.0, 2.8),
+                                                center + Vec2::new(3.8, -2.8),
+                                            ],
+                                            Stroke::new(1.6_f32, check_ink),
+                                        ));
+                                    }
+                                    ui_kit::focus_ring(ui, &resp, r, 13.0);
+                                    ui_kit::a11y_name(&resp, acc.label(), true, Some(selected));
+                                    if resp.on_hover_text(acc.label()).clicked() && !selected {
+                                        prefs.accent = acc as u8;
+                                        prefs_changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(2.0);
+                            // 3. Grid row-height density (Compact / Standard / Comfortable)
+                            ui.label(
+                                egui::RichText::new(crate::i18n::pick(
+                                    "画布行高密度",
+                                    "Grid Density",
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            );
+                            let densities = [
+                                (0u8, crate::i18n::pick("紧凑", "Compact")),
+                                (1u8, crate::i18n::pick("标准", "Standard")),
+                                (2u8, crate::i18n::pick("舒适", "Comfortable")),
+                            ];
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let seg_w = ((ui.available_width() - 10.0) / 3.0).max(56.0);
+                                for (val, lbl) in densities {
+                                    let selected = prefs.grid_density == val;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(seg_w, 24.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let hov = ui_kit::anim_hover(
+                                        ctx,
+                                        resp.id.with("hov"),
+                                        !selected && resp.hovered(),
+                                    );
+                                    let (fill, border, ink) = if selected {
+                                        if is_hc {
+                                            (pal.accent, pal.accent, pal.on_accent())
+                                        } else {
+                                            (pal.accent_tint, pal.accent, pal.accent)
+                                        }
+                                    } else {
+                                        (
+                                            ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hov),
+                                            ui_kit::lerp_color(pal.card_border, pal.accent, hov * 0.6),
+                                            pal.text,
+                                        )
+                                    };
+                                    ui.painter().rect(
+                                        r,
+                                        6.0,
+                                        fill,
+                                        Stroke::new(if selected { 1.25_f32 } else { 1.0_f32 }, border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        lbl,
+                                        if selected {
+                                            ui_kit::medium_in(ctx, 11.5)
+                                        } else {
+                                            FontId::proportional(11.5)
+                                        },
+                                        ink,
+                                    );
+                                    let a11y_lbl = if crate::i18n::is_en() {
+                                        format!("Appearance density {lbl}")
+                                    } else {
+                                        format!("外观密度 {lbl}")
+                                    };
+                                    ui_kit::focus_ring(ui, &resp, r, 6.0);
+                                    ui_kit::a11y_name(&resp, &a11y_lbl, true, Some(selected));
+                                    if resp.clicked() && !selected {
+                                        prefs.grid_density = val;
+                                        prefs_changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(2.0);
+                            ui.separator();
+
+                            // 4. Quick display toggles
+                            if ui
+                                .checkbox(
+                                    &mut prefs.paper_canvas_in_dark,
+                                    crate::i18n::pick(
+                                        "深色模式下保留亮色表格纸张",
+                                        "Light paper canvas in Dark mode",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                prefs_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut prefs.compact_ribbon,
+                                    crate::i18n::pick("单行精简功能区", "Compact single-line ribbon"),
+                                )
+                                .changed()
+                            {
+                                prefs_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut prefs.tabular_nums,
+                                    crate::i18n::pick("财务等宽数字", "Financial tabular numerals"),
+                                )
+                                .changed()
+                            {
+                                prefs_changed = true;
+                            }
+                            if win_chrome::supports_win11_mica()
+                                && ui
+                                    .checkbox(
+                                        &mut prefs.mica_backdrop,
+                                        crate::i18n::pick(
+                                            "Win11 云母透明材质",
+                                            "Win11 Mica backdrop",
+                                        ),
+                                    )
+                                    .changed()
+                            {
+                                prefs_changed = true;
+                            }
+                        });
+                });
+        });
+
+    if prefs_changed {
+        prefs.save();
+        ctx.request_repaint();
+    }
+
+    if ui_kit::should_dismiss_popup(ctx, appearance_popover_pass_id(), &[anchor, area.response.rect]) {
+        close_status_appearance_popover(ctx);
+        return false;
+    }
+    true
+}
+
 /// 计算当前帧生效的 `pixels_per_point`：`SC_PPP` 环境变量覆写始终优先，
 /// 否则在操作系统原生 DPI（`native_ppp`）之上叠加用户「界面缩放」百分比（安全夹紧 `90..=150`）。
 pub(crate) fn compute_effective_ppp(
@@ -618,34 +978,16 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         }
         let resolved_theme = pref_theme.resolve();
         let paper_in_dark = st.app.prefs.paper_canvas_in_dark;
+        let mica_pref = st.app.prefs.mica_backdrop;
         let theme_accent_key =
             (u8::from(paper_in_dark) << 7) | ((pref_accent as u8) << 4) | (resolved_theme as u8);
-        if st.app.theme_applied != Some(theme_accent_key) {
+        let prev_mica_applied =
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("cellan_mica_applied")));
+        let need_theme_sync = st.app.theme_applied != Some(theme_accent_key);
+        let need_mica_sync = prev_mica_applied != Some(mica_pref);
+        if need_theme_sync {
             let prev_key = st.app.theme_applied;
             theme::apply_app_theme_and_accent(ctx, resolved_theme, pref_accent);
-            #[cfg(windows)]
-            {
-                let active_border =
-                    theme::palette_for_accent(resolved_theme, pref_accent).card_border;
-                let (inactive_border, backdrop) = if resolved_theme == theme::AppTheme::HighContrast
-                {
-                    (active_border, win_chrome::SystemBackdrop::None)
-                } else {
-                    (
-                        win_chrome::inactive_frame_border_color(
-                            resolved_theme.is_dark(),
-                            active_border,
-                        ),
-                        win_chrome::SystemBackdrop::Mica,
-                    )
-                };
-                let _ = win_chrome::apply_frame_theme_with_backdrop(
-                    resolved_theme.is_dark(),
-                    active_border,
-                    inactive_border,
-                    backdrop,
-                );
-            }
             st.app.theme_applied = Some(theme_accent_key);
             if let Some(prev) = prev_key {
                 st.caches.cf_inputs.grid.cells.clear();
@@ -681,15 +1023,67 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 }
             }
         }
-        // 监听画布行高密度与单行精简功能区切换（借用 Context 临时槽，零新增 SheetApp 字段）
-        let cur_layout_prefs = (st.app.prefs.grid_density, st.app.prefs.compact_ribbon);
+        if need_theme_sync || need_mica_sync {
+            #[cfg(windows)]
+            {
+                let active_border =
+                    theme::palette_for_accent(resolved_theme, pref_accent).card_border;
+                let inactive_border = if resolved_theme == theme::AppTheme::HighContrast {
+                    active_border
+                } else {
+                    win_chrome::inactive_frame_border_color(resolved_theme.is_dark(), active_border)
+                };
+                let backdrop = win_chrome::preferred_backdrop(
+                    mica_pref && win_chrome::is_viewport_transparent(),
+                    resolved_theme == theme::AppTheme::HighContrast,
+                );
+                let _ = win_chrome::apply_frame_theme_with_backdrop(
+                    resolved_theme.is_dark(),
+                    active_border,
+                    inactive_border,
+                    backdrop,
+                );
+            }
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("cellan_mica_applied"), mica_pref));
+            if let Some(old_mica) = prev_mica_applied
+                && old_mica != mica_pref
+            {
+                let lbl = if !mica_pref {
+                    crate::i18n::pick("Win11 云母材质：已关闭", "Win11 Mica: Off")
+                } else if !win_chrome::supports_win11_mica() {
+                    crate::i18n::pick(
+                        "Win11 云母材质：当前环境不支持（已回退不透明）",
+                        "Win11 Mica: Unavailable (opaque fallback)",
+                    )
+                } else if win_chrome::is_viewport_transparent() {
+                    crate::i18n::pick("Win11 云母材质：已开启", "Win11 Mica: On")
+                } else {
+                    crate::i18n::pick(
+                        "Win11 云母材质：已开启（重启后生效）",
+                        "Win11 Mica: On (restart to apply)",
+                    )
+                };
+                push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
+            }
+        }
+        let mica_active = mica_pref
+            && resolved_theme != theme::AppTheme::HighContrast
+            && win_chrome::is_mica_active()
+            && win_chrome::is_viewport_transparent();
+        crate::wps_chrome::set_title_bar_mica_active(ctx, mica_active);
+        // 监听画布行高密度、单行精简功能区与财务等宽数字切换（借用 Context 临时槽，零新增 SheetApp 字段）
+        let cur_layout_prefs = (
+            st.app.prefs.grid_density,
+            st.app.prefs.compact_ribbon,
+            st.app.prefs.tabular_nums,
+        );
         let prev_layout_prefs = ctx.data_mut(|d| {
             let id = egui::Id::new("cellan_layout_prefs_obs");
-            let prev = d.get_temp::<(u8, bool)>(id);
+            let prev = d.get_temp::<(u8, bool, bool)>(id);
             d.insert_temp(id, cur_layout_prefs);
             prev
         });
-        if let Some((prev_density, prev_compact)) = prev_layout_prefs {
+        if let Some((prev_density, prev_compact, prev_tabular)) = prev_layout_prefs {
             if prev_density != cur_layout_prefs.0 {
                 let lbl = match cur_layout_prefs.0 {
                     0 => crate::i18n::pick("画布行高密度：紧凑", "Row density: Compact"),
@@ -702,6 +1096,13 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                     crate::i18n::pick("功能区模式：单行精简", "Ribbon: Compact")
                 } else {
                     crate::i18n::pick("功能区模式：标准展开", "Ribbon: Standard")
+                };
+                push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
+            } else if prev_tabular != cur_layout_prefs.2 {
+                let lbl = if cur_layout_prefs.2 {
+                    crate::i18n::pick("财务等宽数字：已开启", "Tabular numerals: On")
+                } else {
+                    crate::i18n::pick("财务等宽数字：已关闭", "Tabular numerals: Off")
                 };
                 push_floating_toast(ctx, lbl, ui_kit::ToastLevel::Info, 1.8);
             }
@@ -3666,6 +4067,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     let status_pal = theme::palette();
     let show_start = host.ctx().workspace.show_start;
     let mut stat_popup_payload: Option<(u8, StatNumberSep, StatusStatsSnapshot)> = None;
+    let mut appearance_anchor: Option<Rect> = None;
     egui::TopBottomPanel::bottom("statusbar")
         .show_separator_line(false)
         .exact_height(if show_start {
@@ -3785,9 +4187,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     if zoom_step_button(ui, false, z_now > 0.1).clicked() {
                         host.set_zoom(z_now - 0.1);
                     }
-                    // 一键切换主题（跟随系统 / 浅色 / 护眼 / 深色 / 高对比）
+                    // 外观快捷浮窗触发按钮（带强调色圆点与主题短名，点击展开快捷外观面板，右键一键循环主题）
                     let cur_theme = theme::AppTheme::from_u8(host.ctx().app.prefs.theme);
+                    let cur_accent = theme::AppAccent::from_u8(host.ctx().app.prefs.accent);
                     let theme_short = cur_theme.short_label();
+                    let appearance_open = status_appearance_popover_open(ui.ctx());
                     let theme_btn_w = if crate::i18n::is_en() {
                         let tw = ui
                             .painter()
@@ -3798,60 +4202,83 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             )
                             .size()
                             .x;
-                        (tw + 14.0).max(46.0)
+                        (tw + 22.0).max(54.0)
                     } else if cur_theme == theme::AppTheme::System {
-                        52.0
+                        62.0
                     } else {
-                        40.0
+                        50.0
                     };
                     let (tr_rect, theme_response) =
                         ui.allocate_exact_size(Vec2::new(theme_btn_w, 18.0), Sense::click());
+                    appearance_anchor = Some(tr_rect);
                     let th_hov = ui_kit::anim_hover(
                         ui.ctx(),
                         theme_response.id.with("hov"),
-                        theme_response.hovered(),
+                        appearance_open || theme_response.hovered(),
                     );
                     let th_bg = if theme_response.is_pointer_button_down_on() {
                         status_pal.pressed
+                    } else if appearance_open {
+                        status_pal.accent_tint
                     } else {
                         ui_kit::lerp_color(Color32::TRANSPARENT, status_pal.hover_on_page, th_hov)
                     };
                     if th_bg != Color32::TRANSPARENT {
                         ui.painter().rect_filled(tr_rect, 3.0, th_bg);
                     }
+                    let swatch_col = if status_pal.theme == theme::AppTheme::HighContrast {
+                        status_pal.accent
+                    } else {
+                        cur_accent.swatch_color(status_pal.theme.is_dark())
+                    };
+                    let dot_c = egui::pos2(tr_rect.left() + 8.0, tr_rect.center().y);
+                    ui.painter().circle_filled(dot_c, 3.2, swatch_col);
                     ui.painter().text(
-                        tr_rect.center(),
-                        Align2::CENTER_CENTER,
+                        egui::pos2(tr_rect.left() + 15.0, tr_rect.center().y),
+                        Align2::LEFT_CENTER,
                         theme_short,
                         FontId::proportional(11.0),
-                        ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov),
+                        if appearance_open {
+                            status_pal.accent
+                        } else {
+                            ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov)
+                        },
                     );
-                    ui_kit::a11y_name(&theme_response, crate::i18n::pick("切换主题", "Switch Theme"), true, None);
+                    ui_kit::a11y_name(
+                        &theme_response,
+                        crate::i18n::pick("切换主题", "Switch Theme"),
+                        true,
+                        Some(appearance_open),
+                    );
                     ui_kit::focus_ring(ui, &theme_response, theme_response.rect, 3.0);
                     let theme_tip = if crate::i18n::is_en() {
                         if cur_theme == theme::AppTheme::System {
                             format!(
-                                "Theme: System (active: {}; click to cycle, or change in File → Options)",
+                                "Appearance & Theme: System ({}; click for quick settings, right-click to cycle)",
                                 cur_theme.resolve().label()
                             )
                         } else {
                             format!(
-                                "Theme: {} (click to cycle, or change in File → Options)",
+                                "Appearance & Theme: {} (click for quick settings, right-click to cycle)",
                                 cur_theme.label()
                             )
                         }
                     } else if cur_theme == theme::AppTheme::System {
                         format!(
-                            "当前主题：跟随系统（当前：{}；点击切换下一主题，或在「文件 → 选项」中设置）",
+                            "外观与主题：跟随系统（当前：{}；点击打开快捷设置，右键切换下一主题）",
                             cur_theme.resolve().label()
                         )
                     } else {
                         format!(
-                            "当前主题：{}（点击切换下一主题，或在「文件 → 选项」中设置）",
+                            "外观与主题：{}（点击打开快捷设置，右键切换下一主题）",
                             cur_theme.label()
                         )
                     };
-                    if theme_response.on_hover_text(theme_tip).clicked() {
+                    let theme_response = theme_response.on_hover_text(theme_tip);
+                    if theme_response.clicked() {
+                        toggle_status_appearance_popover(ui.ctx(), tr_rect);
+                    } else if theme_response.secondary_clicked() {
+                        close_status_appearance_popover(ui.ctx());
                         let st = host.ctx_mut();
                         st.app.prefs.theme = cur_theme.next() as u8;
                         st.app.prefs.save();
@@ -4508,6 +4935,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
         });
     if show_start {
         close_status_stats_popup(ctx);
+        close_status_appearance_popover(ctx);
     } else if let Some((mut stat_mask, mut stat_sep, stat_snapshot)) = stat_popup_payload {
         let popup_active = draw_status_stats_popup(
             ctx,
@@ -4528,6 +4956,15 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             st.app.prefs.stat_num_sep = stat_sep as u8;
             st.app.prefs.save();
             ctx.request_repaint();
+        }
+        let appearance_active = draw_status_appearance_popover(
+            ctx,
+            status_pal,
+            appearance_anchor,
+            &mut host.ctx_mut().app.prefs,
+        );
+        if appearance_active {
+            host.ctx_mut().chrome.dialog_modal = true;
         }
     }
 
@@ -5034,7 +5471,8 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                         Color32::from_gray(110),
                     );
                 }
-                draw_active_floating_toast(ctx);
+                crate::wps_menus::request_live_style_preview_expire_if_stale(ctx);
+    draw_active_floating_toast(ctx);
     host.commit_edit_before_close(ctx);
                 return;
             }
@@ -5163,6 +5601,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             }
         }
     }
+    crate::wps_menus::request_live_style_preview_expire_if_stale(ctx);
     draw_active_floating_toast(ctx);
     host.commit_edit_before_close(ctx);
     host.advance_save_and_exit(ctx);

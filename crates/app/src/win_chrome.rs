@@ -314,16 +314,57 @@ static FRAME_INACTIVE_BORDER_COLORREF: AtomicU32 = AtomicU32::new(0);
 static MICA_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static DWM_FRAME_EXTENDED: AtomicBool = AtomicBool::new(false);
+static VIEWPORT_TRANSPARENT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
     static TEST_MICA_ACTIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_VIEWPORT_TRANSPARENT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_MICA_SUPPORTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// 测试专用：在当前线程覆盖 `is_mica_active()` 返回值（传 `None` 恢复真实运行时状态）。
 #[cfg(test)]
 pub(crate) fn set_test_mica_active(active: Option<bool>) {
     TEST_MICA_ACTIVE.with(|c| c.set(active));
+}
+
+/// 测试专用：在当前线程覆盖 `is_viewport_transparent()` 返回值（传 `None` 恢复真实运行时状态）。
+#[cfg(test)]
+pub(crate) fn set_test_viewport_transparent(transparent: Option<bool>) {
+    TEST_VIEWPORT_TRANSPARENT.with(|c| c.set(transparent));
+}
+
+/// 测试专用：在当前线程覆盖 `supports_win11_mica()` 返回值（传 `None` 恢复真实运行时探测）。
+#[cfg(test)]
+pub(crate) fn set_test_mica_supported(supported: Option<bool>) {
+    TEST_MICA_SUPPORTED.with(|c| c.set(supported));
+}
+
+/// 记录当前进程主窗口视口是否实际以透明交换链创建（Mica 半透明合成必需前提）。
+pub fn set_viewport_transparent(transparent: bool) {
+    VIEWPORT_TRANSPARENT.store(transparent, Ordering::Release);
+}
+
+/// 返回主窗口视口是否以透明交换链创建。
+pub fn is_viewport_transparent() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_VIEWPORT_TRANSPARENT.with(|c| c.get()) {
+        return overridden;
+    }
+    VIEWPORT_TRANSPARENT.load(Ordering::Acquire)
+}
+
+/// 纯函数判定：启动创建主窗口时是否应启用透明视口（供 Win11 Mica 材质合成使用）。
+#[inline]
+pub fn should_enable_transparent_viewport(
+    mica_pref: bool,
+    high_contrast: bool,
+    mica_supported: bool,
+) -> bool {
+    mica_pref && !high_contrast && mica_supported
 }
 
 // -----------------------------------------------------------------------------
@@ -1153,6 +1194,10 @@ pub(crate) fn win11_mica_supported_for(
 /// 运行时检测当前环境是否支持 Win11 22H2+ 原生云母（Mica）背景材质：
 /// 要求 Windows 11 Build >= 22621、非远程桌面（RDP）会话且未启用系统高对比度。
 pub fn supports_win11_mica() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_MICA_SUPPORTED.with(|c| c.get()) {
+        return overridden;
+    }
     #[cfg(windows)]
     {
         let (major, _minor, build) = windows_os_version();
@@ -1183,7 +1228,6 @@ pub fn is_mica_active() -> bool {
 }
 
 /// 根据用户偏好与当前主题解析期望的 Win11 DWM 背景材质（标签页式窗口优先 `MicaAlt`/`DWMSBT_TABBEDWINDOW`）。
-#[allow(dead_code)]
 pub fn preferred_backdrop(mica_enabled: bool, high_contrast: bool) -> SystemBackdrop {
     if mica_enabled && !high_contrast && supports_win11_mica() {
         SystemBackdrop::MicaAlt

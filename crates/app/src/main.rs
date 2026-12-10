@@ -14110,8 +14110,17 @@ impl SheetApp {
 }
 
 impl eframe::App for SheetApp {
-    /// 背景清屏色：默认 eframe 用透明，任何没被面板覆盖的缝都会变成黑块。
+    /// 背景清屏色：仅当 Win11 Mica 已真实激活且进程视口以透明交换链创建（且非高对比）时返回透明，
+    /// 其余情况一律返回不透明面板底色，确保无半透明漏底或 ClearType 退化。
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let resolved = theme::AppTheme::from_u8(self.app.prefs.theme).resolve();
+        let mica_transparent = self.app.prefs.mica_backdrop
+            && resolved != theme::AppTheme::HighContrast
+            && win_chrome::is_mica_active()
+            && win_chrome::is_viewport_transparent();
+        if mica_transparent {
+            return egui::Rgba::TRANSPARENT.to_array();
+        }
         let c = visuals.panel_fill;
         [
             c.r() as f32 / 255.0,
@@ -16995,6 +17004,17 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_default(),
         ))
         .with_title("CELLAN");
+    let boot_theme = theme::AppTheme::from_u8(boot_prefs.theme).resolve();
+    let enable_transparent_vp = !is_headless_probe_env()
+        && win_chrome::should_enable_transparent_viewport(
+            boot_prefs.mica_backdrop,
+            boot_theme == theme::AppTheme::HighContrast,
+            win_chrome::supports_win11_mica(),
+        );
+    win_chrome::set_viewport_transparent(enable_transparent_vp);
+    if enable_transparent_vp {
+        vp = vp.with_transparent(true);
+    }
     if !is_headless_probe_env() {
         if let (Some(x), Some(y)) = (boot_prefs.win_x, boot_prefs.win_y) {
             if let Some((vx, vy)) = win_chrome::validate_window_position(x, y, win_w, win_h) {
