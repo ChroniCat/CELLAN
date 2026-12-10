@@ -1629,6 +1629,9 @@ impl Rules {
         self.charts_epoch = None;
         self.cell_galleys.clear();
         self.cell_galley_epoch = None;
+        if let Some(w) = self.cf_worker.as_mut() {
+            w.in_flight = None;
+        }
         self.stash_restorable = false;
     }
 
@@ -1650,6 +1653,10 @@ impl Rules {
             old_grid.last_observed_sheet = None;
             old_grid.invalidate_viewport();
         }
+        let cf_in_flight = self
+            .cf_worker
+            .as_ref()
+            .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == old_id));
         let stash = SheetRenderStash {
             sheet_id: old_id,
             doc_uid: self.active_doc_uid,
@@ -1665,7 +1672,7 @@ impl Rules {
             cross_expressions: self.cross_expressions,
             stat_area: self.stat_area,
             cf_stats: std::mem::take(cf_stats),
-            cf_stats_valid: cf_stats_gen == self.generation,
+            cf_stats_valid: cf_stats_gen == self.generation && !cf_in_flight,
             cf_cache: cf_cache.take(),
             merges: std::mem::take(&mut self.merges),
             grid: old_grid,
@@ -1721,6 +1728,9 @@ impl Rules {
         *self.selection_preds.borrow_mut() = Default::default();
         *self.dv_index.borrow_mut() = None;
         self.stats_drag_last_submit = None;
+        if let Some(w) = self.cf_worker.as_mut() {
+            w.in_flight = None;
+        }
         self.stash_restorable = true;
     }
 
@@ -2089,6 +2099,12 @@ impl Rules {
         let mut async_applied = false;
         if let Some(w) = self.cf_worker.as_mut() {
             while let Ok(done) = w.rx.try_recv() {
+                if w.in_flight
+                    .as_ref()
+                    .is_some_and(|(id, cv)| *id == done.sheet_id && *cv == done.cells)
+                {
+                    w.in_flight = None;
+                }
                 if done.sheet_id == sh.identity
                     && done.cells == *sh.cell_version()
                     && done.cf == sh.cf
@@ -4386,5 +4402,253 @@ mod tests {
             !Arc::ptr_eq(&dpi_galley, &atlas_galley),
             "FontAtlasId change must invalidate cell_galleys dedup cache"
         );
+    }
+
+    #[test]
+    fn cf_worker_in_flight_doc_and_sheet_switch_never_stashes_blank_stats_or_deadlocks() {
+        use sheetcore::cf::{CfBlock, CfKind, CfRule, Cfvo};
+
+        let _env = crate::test_env::TestEnv::new("cf-worker-in-flight-switch");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        // Give Sheet2 a small synchronous CF rule (stat_area <= 8_192) so rendering Sheet2
+        // runs `refresh_responsive` and drains `cf_worker.rx` without submitting a worker job.
+        app.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        app.wb.sheet_mut(1).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 2, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+            }],
+            pivot: false,
+        });
+
+        // Tab 0 Sheet 0: stat_area = 10_001 (> 8_192 offload threshold).
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(0.0), formula: None });
+        app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(100.0), formula: None });
+        app.wb.sheet_mut(0).set(10_000, 0, Cell { value: Value::Number(200.0), formula: None });
+        app.wb.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 10_000, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+            }],
+            pivot: false,
+        });
+
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.grid_scrollbars(ui);
+                    app.draw_grid_pane(ui, ctx, false);
+                });
+            });
+        };
+
+        // Frame 1 on Tab 0: offloads CfStatsJob; cf_stats is still default while in_flight is Some.
+        let sh0_id = app.wb.sheet(0).identity;
+        run_frame(&mut app);
+        assert!(
+            app.caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == sh0_id)),
+            "large CF sheet (>8192 stat_area) must offload to cf_worker"
+        );
+        assert!(
+            app.caches.cf_stats.visual_eq(&cf::CfStats::default()),
+            "first frame before worker reply has unsettled default cf_stats"
+        );
+
+        // Scenario A: switch to Tab 1 BEFORE Tab 0 settles; run a large CF job on Tab 1 so Tab 1
+        // drains/supersedes Tab 0's worker output.
+        app.create_from_template(0);
+        assert!(
+            app.caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_none()),
+            "on_doc_switch must clear cf_worker.in_flight"
+        );
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        app.wb.sheet_mut(0).set(9_000, 0, Cell { value: Value::Number(50.0), formula: None });
+        app.wb.sheet_mut(0).cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 9_000, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+            }],
+            pivot: false,
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            run_frame(&mut app);
+            if app
+                .caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+                && !app.caches.cf_stats.visual_eq(&cf::CfStats::default())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "Tab 1 CF stats did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Return to Tab 0: activating its stash MUST keep cf_stats_gen == u64::MAX (never promote
+        // unsettled in-flight stats!) and subsequent frames must re-submit and settle exact stats.
+        app.switch_tab(0);
+        {
+            let sh = app.wb.sheet(app.sheet_idx);
+            app.caches.cf_inputs.activate_sheet_for_doc(
+                sh.identity,
+                app.workspace.wb_epoch,
+                app.doc_uid,
+                app.doc_gen,
+                app.wb.coord_epoch(),
+                sh.cell_version(),
+                app.wb.date_system,
+                &mut app.caches.cf_stats,
+                &mut app.caches.cf_cache,
+                &mut app.caches.cf_stats_gen,
+            );
+        }
+        assert_eq!(
+            app.caches.cf_stats_gen,
+            u64::MAX,
+            "returning to a tab stashed while cf_worker was in_flight must keep cf_stats_gen == u64::MAX"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            run_frame(&mut app);
+            if app
+                .caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+                && !app.caches.cf_stats.visual_eq(&cf::CfStats::default())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "Tab 0 CF stats did not re-submit & settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ov_mid = app
+            .caches
+            .cf_cache
+            .as_ref()
+            .and_then(|c| c.1.get(&(1, 0)))
+            .expect("settled Tab 0 cf_cache must contain visible cell (1, 0) overlay");
+        let bar_end_1 = ov_mid
+            .bar_ext
+            .map(|b| b.end)
+            .or_else(|| ov_mid.bar.map(|(t, _)| t))
+            .expect("settled Tab 0 CF stats must produce bar overlay");
+        assert!(
+            (bar_end_1 - 0.5).abs() < 0.05,
+            "expected ~0.5 bar ratio for 100 in [0..200], got {bar_end_1}"
+        );
+
+        // Scenario B: intra-doc sheet switch while cf_worker.in_flight is active, where Sheet 1
+        // drains Sheet 0's CfStatsDone -> must clear w.in_flight (no deadlock) and settle new stats!
+        app.wb.sheet_mut(0).set(10_000, 0, Cell { value: Value::Number(400.0), formula: None });
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        assert!(
+            app.caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == sh0_id)),
+            "mutating large CF sheet must submit a new cf_worker job"
+        );
+
+        app.sheet_idx = 1;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            run_frame(&mut app);
+            if app
+                .caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "draining Sheet 0 CfStatsDone while on Sheet 1 must clear cf_worker.in_flight"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Return to Sheet 0: must keep cf_stats_gen == u64::MAX, re-submit without deadlock, and
+        // reflect updated max = 400.0 (100 / 400 == 0.25).
+        app.sheet_idx = 0;
+        {
+            let sh = app.wb.sheet(app.sheet_idx);
+            app.caches.cf_inputs.activate_sheet_for_doc(
+                sh.identity,
+                app.workspace.wb_epoch,
+                app.doc_uid,
+                app.doc_gen,
+                app.wb.coord_epoch(),
+                sh.cell_version(),
+                app.wb.date_system,
+                &mut app.caches.cf_stats,
+                &mut app.caches.cf_cache,
+                &mut app.caches.cf_stats_gen,
+            );
+        }
+        assert_eq!(
+            app.caches.cf_stats_gen,
+            u64::MAX,
+            "returning to a sheet stashed while cf_worker was in_flight must keep cf_stats_gen == u64::MAX"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            run_frame(&mut app);
+            let ratio = app
+                .caches
+                .cf_cache
+                .as_ref()
+                .and_then(|c| c.1.get(&(1, 0)))
+                .and_then(|ov| ov.bar_ext.map(|b| b.end).or_else(|| ov.bar.map(|(t, _)| t)))
+                .unwrap_or(-1.0);
+            if app
+                .caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+                && (ratio - 0.25).abs() < 0.05
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "Sheet 0 CF stats did not re-submit & reflect new max=400 (last ratio={ratio})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
