@@ -91,6 +91,237 @@ fn click_when_ready(app: &mut SheetApp, ctx: &Context, label: &str, before_press
 }
 
 #[test]
+fn m6_flash_completed_auto_repeats_without_job_and_relearns_after_edit() {
+    use crate::flash_fill::{ASYNC_ROWS, Request};
+    use std::time::{Duration, Instant};
+    let _env = TestEnv::new("flash-repeat-dense");
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, &["张三-研发", "李四-华东-销售"], "研发");
+    for r in 2..=ASYNC_ROWS {
+        app.wb.sheet_mut(0).set(r, 0, text("王五-华北-财务"));
+    }
+    let finish = |app: &mut SheetApp| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.editor.flash_job.is_some() || app.editor.flash_pending.is_some() {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            let _ = frame(app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    app.flash_fill_from_shortcut();
+    assert!(app.editor.flash_job.is_some());
+    finish(&mut app);
+    assert_eq!(
+        app.wb.sheet(0).value(ASYNC_ROWS, 1),
+        Value::text("财务"),
+        "{}",
+        app.status
+    );
+    let original = (app.doc_gen, app.undo.top_undo_id());
+    let req = Request::selected(&[(1, 1, 1, 1)], app.sel, ASYNC_ROWS).unwrap();
+    let complete = |app: &SheetApp| {
+        app.editor
+            .last_flash_fill
+            .as_ref()
+            .unwrap()
+            .completed_auto(&app.flash_stamp(), &req)
+    };
+    assert!(complete(&app));
+    app.flash_fill_from_shortcut();
+    assert!(app.editor.flash_job.is_none() && app.editor.flash_pending.is_none());
+    assert_eq!((app.doc_gen, app.undo.top_undo_id()), original);
+    app.sel = (2, 1);
+    app.sel_end = app.sel;
+    assert!(!complete(&app), "移动光标后不能复用原选区");
+    app.sel = (1, 1);
+    app.sel_end = app.sel;
+    app.app.prefs.flash_fill_source_totals = true;
+    assert!(!complete(&app), "汇总选项变化后需重算");
+    app.app.prefs.flash_fill_source_totals = false;
+    app.begin_edit(Some("华东-销售".into()));
+    assert!(app.commit_edit(None));
+    let edited = app.undo.top_undo_id();
+    assert!(!complete(&app));
+    app.flash_fill_from_shortcut();
+    assert!(app.editor.flash_job.is_some());
+    finish(&mut app);
+    assert_eq!(
+        app.wb.sheet(0).value(ASYNC_ROWS, 1),
+        Value::text("华北-财务"),
+        "{}",
+        app.status
+    );
+    assert!(app.apply_undo(false));
+    assert_eq!(app.undo.top_undo_id(), edited);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::text("华东-销售"));
+    assert_eq!(app.wb.sheet(0).value(ASYNC_ROWS, 1), Value::text("财务"));
+}
+
+#[test]
+fn m6_flash_repeat_skips_unchanged_results_but_rechecks_styles_and_ownership() {
+    use crate::flash_fill::Request;
+    let _env = TestEnv::new("flash-repeat-ownership");
+    let ctx = Context::default();
+    let mut app = fixture(
+        &ctx,
+        &[
+            "张三-研发",
+            "李四-华东-销售",
+            "王五-华北-财务",
+            "陈六-华中-人事",
+            "赵七-西部-采购",
+        ],
+        "研发",
+    );
+    app.flash_fill_from_shortcut();
+    let session = app.editor.last_flash_fill.as_ref().expect("首次填充");
+    let single = Request::selected(&[(1, 1, 1, 1)], (1, 1), 4).unwrap();
+    let sh = app.wb.sheet(0);
+    let version = sh.cell_version().clone();
+    assert!(
+        session
+            .retry(sh, &single, None, |_, _| panic!("重复按键无需逐格检查"))
+            .is_none()
+    );
+    let alternative = session.retry(sh, &single, Some(0), |_, _| true).unwrap();
+    assert_eq!(alternative.overwrite.as_ref().unwrap().len(), 4);
+    assert!(std::sync::Arc::ptr_eq(
+        alternative.allowed.as_ref().unwrap(),
+        alternative.overwrite.as_ref().unwrap(),
+    ));
+    let mut style = app.wb.styles.get(0).clone();
+    style.format = "@".into();
+    let id = app.wb.styles.intern(style);
+    app.wb.sheet_mut(0).set_style(2, 1, id);
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.cell_version(), &version);
+    let inspected = std::cell::Cell::new(false);
+    assert!(
+        session
+            .retry(sh, &single, None, |_, _| {
+                inspected.set(true);
+                true
+            })
+            .is_none()
+    );
+    assert!(inspected.get(), "样式变化时不能只依赖单元格内容版本");
+    app.wb.sheet_mut(0).hidden_rows_user.insert(3);
+    let alternative = session
+        .retry(app.wb.sheet(0), &single, Some(0), |r, _| r != 4)
+        .unwrap();
+    assert_eq!(
+        alternative.overwrite.as_deref().unwrap(),
+        &std::collections::HashSet::from([1])
+    );
+
+    // A hidden manual correction survives a successful retry of a different
+    // row. Revealing it must make it evidence again, without another edit.
+    let mut app = fixture(
+        &ctx,
+        &[
+            "张三-研发",
+            "李四-华东-销售",
+            "无分隔符",
+            "待提供",
+            "王五-华北-财务",
+        ],
+        "研发",
+    );
+    app.flash_fill_from_shortcut();
+    let sh = app.wb.sheet_mut(0);
+    sh.set(1, 1, text("华东-销售"));
+    sh.hidden_rows_user.insert(1);
+    sh.set(2, 0, text("赵六-华中-人事"));
+    let retry = app
+        .editor
+        .last_flash_fill
+        .as_ref()
+        .unwrap()
+        .unmatched_request(app.wb.sheet(0), |_, _| true)
+        .unwrap();
+    assert_eq!(retry.examples.as_deref(), Some([0].as_slice()));
+    app.start_flash_fill(retry, None, false).unwrap();
+    assert_eq!(
+        app.wb.sheet(0).value(2, 1),
+        Value::text("人事"),
+        "{}",
+        app.status
+    );
+    let version = app.wb.sheet(0).cell_version().clone();
+    app.wb.sheet_mut(0).hidden_rows_user.remove(&1);
+    assert_eq!(app.wb.sheet(0).cell_version(), &version);
+    let retry = app
+        .editor
+        .last_flash_fill
+        .as_ref()
+        .unwrap()
+        .unmatched_request(app.wb.sheet(0), |_, _| true)
+        .unwrap();
+    assert_eq!(retry.examples.as_deref(), Some([0, 1].as_slice()));
+    assert!(retry.expected_rule.is_none());
+    assert_eq!(
+        retry.allowed.as_deref().unwrap(),
+        &std::collections::HashSet::from([3])
+    );
+    assert!(retry.overwrite.as_deref().unwrap().is_empty());
+}
+
+#[test]
+fn m6_flash_small_retry_bounds_results_unmatched_and_history() {
+    use crate::flash_fill::Request;
+    use std::collections::HashSet;
+    let _env = TestEnv::new("flash-small-retry");
+    let ctx = Context::default();
+    let mut app = fixture(
+        &ctx,
+        &[
+            "张三-研发",
+            "无分隔符",
+            "李四-华东-销售",
+            "王五-华北-财务",
+            "未提供",
+            "赵六-华中-人事",
+            "未填写",
+        ],
+        "研发",
+    );
+    app.flash_fill_from_shortcut();
+    let original = app.undo.top_undo_id();
+    let session = app.editor.last_flash_fill.as_ref().expect("首次填充");
+    assert_eq!(session.unmatched, [1, 4, 6]);
+    app.wb.sheet_mut(0).set(1, 1, text("选区外"));
+    app.wb.sheet_mut(0).set(2, 1, text("华东-销售"));
+    app.sel = (2, 1);
+    app.sel_end = (5, 1);
+    let selected = Request::selected(&[(2, 1, 5, 1)], app.sel, 6).unwrap();
+    let retry = session
+        .retry(app.wb.sheet(0), &selected, None, |r, _| {
+            assert!((2..=5).contains(&r), "不能触碰选区外的历史结果：{r}");
+            true
+        })
+        .unwrap();
+    assert_eq!(retry.examples.as_deref(), Some([0, 2].as_slice()));
+    assert_eq!(retry.overwrite.as_deref().unwrap(), &HashSet::from([3, 5]));
+    assert_eq!(retry.allowed.as_deref().unwrap(), &HashSet::from([3, 4, 5]));
+    app.flash_fill_from_shortcut();
+    assert_eq!(
+        app.wb.sheet(0).value(3, 1),
+        Value::text("华北-财务"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::text("华中-人事"));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::text("选区外"));
+    assert!(app.wb.sheet(0).input_state(4, 1).is_empty());
+    assert!(app.wb.sheet(0).input_state(6, 1).is_empty());
+    assert!(app.apply_undo(false));
+    assert_eq!(app.undo.top_undo_id(), original);
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::text("华东-销售"));
+    assert_eq!(app.wb.sheet(0).value(3, 1), Value::text("财务"));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::text("人事"));
+}
+
+#[test]
 fn m6_flash_badge_switch_pattern_and_undo() {
     let _env = TestEnv::new("flash-badge-switch");
     let ctx = Context::default();

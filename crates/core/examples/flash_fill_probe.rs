@@ -1,6 +1,6 @@
 //! Synthetic Ctrl+E transaction and workbook probe. See scripts/flash_fill_compare.py.
-//! stress ROWS [--single] [--text] [--stages] selects B2 instead of B1:Bn,
-//! splits a long text field instead of amounts, and adds detailed timings respectively.
+//! stress ROWS [--single] [--stages] [--text|--labels|--mixed|--prose|--formulas]
+//! --single selects the first blank after the examples instead of the full B range.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as Json, json};
 use sheetcore::flashfill::{
@@ -73,10 +73,28 @@ fn replay(wb: &mut Workbook, history: &mut UndoStack, redo: bool) -> Result<()> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Sample {
+    #[default]
+    Amount,
+    Text,
+    Labels,
+    Mixed,
+    Prose,
+    Formulas,
+}
+
+const PROSE: [(&str, &str); 4] = [
+    ("张三在研发部工作", "研发部"),
+    ("李四在财务部工作", "财务部"),
+    ("王五现任采购部主管", "采购部"),
+    ("陈六来自人事部", "人事部"),
+];
+
 #[derive(Default)]
 struct Stress {
     single: bool,
-    text: bool,
+    sample: Sample,
     stages: bool,
 }
 
@@ -84,12 +102,27 @@ impl Stress {
     fn parse(flags: &[String]) -> Result<Self> {
         let mut opts = Self::default();
         for flag in flags {
-            match flag.as_str() {
-                "--single" => opts.single = true,
-                "--text" => opts.text = true,
-                "--stages" => opts.stages = true,
-                _ => bail!("unknown stress option {flag} (expected --single, --text or --stages)"),
-            }
+            let sample = match flag.as_str() {
+                "--single" => {
+                    opts.single = true;
+                    continue;
+                }
+                "--stages" => {
+                    opts.stages = true;
+                    continue;
+                }
+                "--text" => Sample::Text,
+                "--labels" => Sample::Labels,
+                "--mixed" => Sample::Mixed,
+                "--prose" => Sample::Prose,
+                "--formulas" => Sample::Formulas,
+                _ => bail!("unknown stress option {flag}"),
+            };
+            ensure!(
+                opts.sample == Sample::Amount || opts.sample == sample,
+                "choose only one stress sample"
+            );
+            opts.sample = sample;
         }
         Ok(opts)
     }
@@ -105,54 +138,91 @@ impl Stress {
         DEPARTMENTS[r as usize % DEPARTMENTS.len()]
     }
 
-    fn source(&self, r: u32) -> Value {
+    fn source(&self, r: u32) -> Cell {
         let n = r + 1;
-        if self.text {
-            let region = ["华东", "华南沿海", "西南"][r as usize % 3];
-            let department = Self::department(r);
-            Value::text(format!(
-                "单据编号FK{n:08}｜{region}区域分公司｜办公设备及配套服务采购项目第{n}批｜验收完成待核销｜{department}"
-            ))
-        } else {
-            Value::text(format!("{n}元"))
+        let department = Self::department(r);
+        let value = match self.sample {
+            Sample::Amount => Value::text(format!("{n}元")),
+            Sample::Text => {
+                let region = ["华东", "华南沿海", "西南"][r as usize % 3];
+                Value::text(format!(
+                    "单据编号FK{n:08}｜{region}区域分公司｜办公设备及配套服务采购项目第{n}批｜验收完成待核销｜{department}"
+                ))
+            }
+            Sample::Labels => Value::text(match r % 3 {
+                0 => format!("工号：{n}；部门：{department}；地点：北京"),
+                1 => format!("部门：{department}；地点：广州；工号：{n}"),
+                _ => format!("地点：上海；工号：{n}；部门：{department}"),
+            }),
+            Sample::Mixed => Value::text(match r % 4 {
+                0 => format!("张三-{department}"),
+                1 => format!("李四（{department}）"),
+                2 => format!("王五—{department}"),
+                _ => format!("周六({department})"),
+            }),
+            Sample::Prose => Value::text(PROSE[r as usize % PROSE.len()].0),
+            Sample::Formulas => {
+                // Nine ROW() details followed by the sum of those nine rows.
+                // Seed the cached values so planning needs no preceding recalc.
+                return if n % 10 == 0 {
+                    Cell {
+                        value: Value::Number(((n - 5) * 9) as f64),
+                        formula: Some(format!("=ROUND(SUM(A{}:A{}),0)", n - 9, n - 1).into()),
+                    }
+                } else {
+                    Cell {
+                        value: Value::Number(n as f64),
+                        formula: Some("=ROW()".into()),
+                    }
+                };
+            }
+        };
+        Cell {
+            value,
+            formula: None,
         }
     }
 
     fn expected(&self, r: u32) -> Value {
-        if self.text {
-            Value::text(Self::department(r))
-        } else {
-            Value::Number((r + 1) as f64)
+        match self.sample {
+            Sample::Formulas if (r + 1) % 10 == 0 => Value::Empty,
+            Sample::Amount | Sample::Formulas => Value::Number((r + 1) as f64),
+            Sample::Prose => Value::text(PROSE[r as usize % PROSE.len()].1),
+            Sample::Text | Sample::Labels | Sample::Mixed => Value::text(Self::department(r)),
         }
     }
 }
 
 fn stress(rows: u32, opts: Stress) -> Result<Json> {
-    ensure!((2..=sheetcore::sync::MAX_ROWS).contains(&rows));
+    let examples = if opts.sample == Sample::Mixed { 2 } else { 1 };
+    let summaries = if opts.sample == Sample::Formulas {
+        rows / 10
+    } else {
+        0
+    };
+    ensure!(
+        rows > examples && rows <= sheetcore::sync::MAX_ROWS,
+        "need at least one row after {examples} examples, within the sheet limit"
+    );
     let mut wb = Workbook::new_blank();
     let start = Instant::now();
     let sh = wb.sheet_mut(0);
     for r in 0..rows {
+        sh.set(r, 0, opts.source(r));
+    }
+    for r in 0..examples {
         sh.set(
             r,
-            0,
+            1,
             Cell {
-                value: opts.source(r),
+                value: opts.expected(r),
                 formula: None,
             },
         );
     }
-    sh.set(
-        0,
-        1,
-        Cell {
-            value: opts.expected(0),
-            formula: None,
-        },
-    );
     let seed_ms = elapsed_ms(start);
     let (rect, anchor) = if opts.single {
-        ((1, 1, 1, 1), (1, 1))
+        ((examples, 1, examples, 1), (examples, 1))
     } else {
         ((0, 1, rows - 1, 1), (0, 1))
     };
@@ -185,7 +255,16 @@ fn stress(rows: u32, opts: Stress) -> Result<Json> {
     )
     .map_err(anyhow::Error::msg)?;
     let plan_ms = elapsed_ms(start);
-    ensure!(p.writes.len() == rows as usize - 1 && p.unmatched == 0);
+    ensure!(
+        p.writes.len() == (rows - examples - summaries) as usize
+            && p.unmatched == 0
+            && p.skipped_summary == summaries as usize,
+        "unexpected plan: {} writes, {} unmatched, {} summaries, rule {}",
+        p.writes.len(),
+        p.unmatched,
+        p.skipped_summary,
+        p.rule.label()
+    );
     let mut times = CommitTimes::default();
     let start = Instant::now();
     let mut history = commit(&mut wb, &p, anchor, &mut times)?;
@@ -193,17 +272,21 @@ fn stress(rows: u32, opts: Stress) -> Result<Json> {
     let check = |wb: &Workbook, filled: bool| -> Result<()> {
         let sh = wb.sheet(0);
         for r in 0..rows {
-            let expected = if r == 0 || filled {
+            let expected = if r < examples || filled {
                 opts.expected(r)
             } else {
                 Value::Empty
             };
             ensure!(
-                sh.value(r, 1) == expected,
+                sh.value(r, 1) == expected && sh.formula_of(r, 1).is_none(),
                 "B{} mismatch, filled={filled}",
                 r + 1
             );
-            ensure!(sh.value(r, 0) == opts.source(r), "A{} changed", r + 1);
+            ensure!(
+                sh.authored_input(r, 0).as_deref() == Some(&opts.source(r)),
+                "A{} changed",
+                r + 1
+            );
         }
         Ok(())
     };
@@ -224,9 +307,11 @@ fn stress(rows: u32, opts: Stress) -> Result<Json> {
     let check_redo_ms = elapsed_ms(start);
     let mut result = json!({"rows":rows,"writes":p.writes.len(),"seed_ms":seed_ms,"plan_ms":plan_ms,
         "commit_ms":commit_ms,"undo_ms":undo_ms,"redo_ms":redo_ms,"all_rows_verified":true});
-    if opts.single || opts.text || opts.stages {
+    if opts.single || opts.sample != Sample::Amount || opts.stages {
         result["selection"] = json!(if opts.single { "single" } else { "range" });
-        result["input"] = json!(if opts.text { "text" } else { "amount" });
+        result["input"] = json!(format!("{:?}", opts.sample).to_ascii_lowercase());
+        result["examples"] = json!(examples);
+        result["skipped_summary"] = json!(p.skipped_summary);
         result["rule"] = json!(p.rule.label());
         result["needs_confirmation"] = json!(p.needs_confirmation);
     }
@@ -364,7 +449,7 @@ fn main() -> Result<()> {
             )?
         }
         _ => bail!(
-            "expected stress ROWS [--single] [--text] [--stages] or workbook INPUT.xlsx OUTPUT.xlsx [B3|B4 [--include-source-totals]]"
+            "expected stress ROWS [--single] [--stages] [--text|--labels|--mixed|--prose|--formulas] or workbook INPUT.xlsx OUTPUT.xlsx [B3|B4 [--include-source-totals]]"
         ),
     };
     println!("{}", serde_json::to_string(&result)?);

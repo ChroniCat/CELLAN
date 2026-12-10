@@ -607,7 +607,8 @@ pub struct TxEffects {
     pub coord_changed: bool,
     pub structural: bool,
     pub detached_sources: bool,
-    pub revision_deltas: Vec<CellDelta>,
+    /// The audit view keeps first-touch order even when replay needs a different order.
+    pub revision_deltas: Arc<Vec<CellDelta>>,
     pub touched_sheets: Vec<usize>,
     pub new_focus: Option<(usize, u32, u32)>,
 }
@@ -621,7 +622,7 @@ impl Default for TxEffects {
             coord_changed: false,
             structural: false,
             detached_sources: false,
-            revision_deltas: Vec::new(),
+            revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
         }
@@ -955,7 +956,7 @@ pub enum TxDelta {
         after: Vec<(String, Option<usize>, String)>,
     },
     CellBatch {
-        deltas: Vec<CellDelta>,
+        deltas: Arc<Vec<CellDelta>>,
         sheet_ids: Vec<(usize, u64)>,
         rich: Vec<CellRichDelta>,
         /// Sorted coordinates whose cached spill output was replaced by a user input.
@@ -1106,23 +1107,23 @@ impl TxCommit {
         canonicalize_spill_keys(&mut overwritten_spills);
         let (data, styles, mut sync_cells, sync_styles) =
             classify_cell_deltas(&deltas, &overwritten_spills);
-        let recalc_cells: Vec<(usize, u32, u32)> =
-            data.iter().map(|d| (d.sheet, d.row, d.col)).collect();
-        append_stripped_rich_sync_coords(&rich, &mut sync_cells);
-
+        // At this point sync_cells is exactly the changed inputs in data order.
+        // Rich-only sync coordinates must not schedule a recalculation.
         let recalc = if precision_as_displayed && !styles.is_empty() {
             RecalcScope::Full
-        } else if !recalc_cells.is_empty() {
-            RecalcScope::Cells(recalc_cells)
+        } else if !sync_cells.is_empty() {
+            RecalcScope::Cells(sync_cells.clone())
         } else {
             RecalcScope::None
         };
+        append_stripped_rich_sync_coords(&rich, &mut sync_cells);
 
-        let mut touched_sheets: Vec<usize> = deltas
-            .iter()
-            .map(|d| d.sheet)
-            .chain(rich.iter().map(|r| r.sheet))
-            .collect();
+        let mut touched_sheets = Vec::new();
+        for sheet in deltas.iter().map(|d| d.sheet).chain(rich.iter().map(|r| r.sheet)) {
+            if touched_sheets.last() != Some(&sheet) {
+                touched_sheets.push(sheet);
+            }
+        }
         touched_sheets.sort_unstable();
         touched_sheets.dedup();
         let has_changes = !deltas.is_empty() || !rich.is_empty();
@@ -1145,12 +1146,19 @@ impl TxCommit {
             overwritten_spills: overwritten_spills.clone(),
         };
 
-        let mut history_deltas = deltas.clone();
+        // Most edits have identical revision and replay order. Keep one buffer,
+        // copying only for reordered spill replay or a later partial undo.
+        // The capture buffer can hold an entire selection even when all but a
+        // few edits are no-ops. Do not charge unused slots to the undo budget.
+        let mut deltas = deltas;
+        deltas.shrink_to_fit();
+        let deltas = Arc::new(deltas);
+        let mut history_deltas = Arc::clone(&deltas);
         if !overwritten_spills.is_empty() && deltas.iter().any(|d| d.dynamic == Some((true, false))) {
             // Replay real tail writes before retiring their anchor. Retiring it first
             // would erase the cache against which redo checks spill ownership.
             // Undo visits this order in reverse. Keep audit and wire order unchanged.
-            history_deltas.sort_by_key(|d| d.dynamic == Some((true, false)));
+            Arc::make_mut(&mut history_deltas).sort_by_key(|d| d.dynamic == Some((true, false)));
         }
         Self {
             label: label.into(),
@@ -1249,7 +1257,7 @@ impl TxCommit {
                 coord_changed: false,
                 structural: false,
                 detached_sources: false,
-                revision_deltas: Vec::new(),
+                revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
             },
@@ -1278,7 +1286,7 @@ impl TxCommit {
                 coord_changed: false,
                 structural: false,
                 detached_sources: false,
-                revision_deltas: Vec::new(),
+                revision_deltas: Default::default(),
                 touched_sheets: vec![sheet],
                 new_focus: None,
             },
@@ -1350,7 +1358,7 @@ impl TxCommit {
                 coord_changed: has_inserted_sheet,
                 structural: has_inserted_sheet,
                 detached_sources: false,
-                revision_deltas: Vec::new(),
+                revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
             },
@@ -1758,7 +1766,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
                     },
@@ -1795,7 +1803,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
                     },
@@ -1847,7 +1855,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
                     },
@@ -1978,7 +1986,7 @@ impl WorkbookTx {
                     coord_changed: true,
                     structural: true,
                     detached_sources,
-                    revision_deltas: deltas,
+                    revision_deltas: Arc::new(deltas),
                     touched_sheets,
                     new_focus: None,
                 },
@@ -2016,7 +2024,7 @@ impl WorkbookTx {
                     coord_changed: true,
                     structural: false,
                     detached_sources,
-                    revision_deltas: deltas,
+                    revision_deltas: Arc::new(deltas),
                     touched_sheets,
                     new_focus: None,
                 },
@@ -2069,7 +2077,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources: false,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
                     },
@@ -2111,7 +2119,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources: false,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
                     },
@@ -2169,7 +2177,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources: false,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus,
                     },
@@ -2220,7 +2228,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources: false,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus,
                     },
@@ -2278,7 +2286,7 @@ impl WorkbookTx {
                         coord_changed: true,
                         structural: true,
                         detached_sources: false,
-                        revision_deltas: Vec::new(),
+                        revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
                     },
@@ -2346,7 +2354,7 @@ impl WorkbookTx {
                 coord_changed: false,
                 structural: false,
                 detached_sources: false,
-                revision_deltas: Vec::new(),
+                revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
             },
@@ -2368,12 +2376,47 @@ impl WorkbookTx {
         // mixed or repeated writes, including content + style on one cell.
         let ordered = batch.writes.is_sorted_by(|a, b| (a.col, a.row) < (b.col, b.row))
             || batch.writes.is_sorted_by(|a, b| (a.row, a.col) < (b.row, b.col));
+        // A dense fill into unoccupied cells has no prior input to snapshot.
+        // Prove this for the entire batch before the first write. Repeated
+        // coordinates, metadata and style edits keep the general capture path.
+        let sh = &wb.sheets[sheet_idx];
+        if ordered && batch.writes.len() >= 256
+            && sh.spilled.is_empty() && sh.rich.is_empty()
+            && sh.dynamic_formula_declarations().is_empty()
+            && batch.writes.iter().all(|w| {
+                w.style.is_none()
+                    && w.cell.as_ref().is_some_and(|cell| {
+                        cell.formula.is_none() && !cell.is_blank() && cell.biff_text().is_none()
+                    })
+                    && sh.get_view(w.row, w.col).is_none()
+            })
+        {
+            let sh = &mut wb.sheets[sheet_idx];
+            let mut deltas = Vec::with_capacity(batch.writes.len());
+            for w in batch.writes {
+                let after = w.cell.expect("verified nonempty literal");
+                let style = sh.style_of(w.row, w.col);
+                sh.set(w.row, w.col, after.clone());
+                deltas.push(CellDelta {
+                    sheet: sheet_idx,
+                    row: w.row,
+                    col: w.col,
+                    dynamic: None,
+                    before: Cell::default(),
+                    after,
+                    before_style: style,
+                    after_style: style,
+                });
+            }
+            return Ok(Self::finish_cell_batch(
+                wb, sheet_idx, label, focus, deltas, Vec::new(), Vec::new(), None,
+            ));
+        }
         let mut keys: Vec<_> = batch.writes.iter().map(|w| (w.row, w.col)).collect();
         if !ordered {
             let mut seen = std::collections::HashSet::with_capacity(keys.len());
             keys.retain(|&key| seen.insert(key));
         }
-        let sh = &wb.sheets[sheet_idx];
         let mut was_spilled = Vec::new();
         if !sh.spilled.is_empty() {
             for w in &batch.writes {
@@ -2480,6 +2523,21 @@ impl WorkbookTx {
                 }
             }
         }
+        Ok(Self::finish_cell_batch(
+            wb, sheet_idx, label, focus, deltas, rich, overwritten_spills, inherited_before,
+        ))
+    }
+
+    fn finish_cell_batch(
+        wb: &mut Workbook,
+        sheet_idx: usize,
+        label: String,
+        focus: (usize, u32, u32),
+        deltas: Vec<CellDelta>,
+        rich: Vec<CellRichDelta>,
+        overwritten_spills: Vec<(usize, u32, u32)>,
+        inherited_before: Option<CellJournal>,
+    ) -> TxCommit {
         let has_changes = !deltas.is_empty() || !rich.is_empty();
         if has_changes {
             wb.dirty = true;
@@ -2501,7 +2559,7 @@ impl WorkbookTx {
         if let TxDelta::CellBatch { inherited_before: target, .. } = &mut commit.delta {
             *target = inherited_before.map(|mask| (sheet_idx, mask));
         }
-        Ok(commit)
+        commit
     }
 
     /// Idempotently apply a portable collaborative [`TxCollabPayload`] onto a replica
@@ -2878,6 +2936,7 @@ impl WorkbookTx {
             })
             .unwrap_or((0, 0, 0));
 
+        let deltas = Arc::new(deltas);
         Ok(TxCommit {
             label: "远端同步".into(),
             focus,
@@ -3016,6 +3075,141 @@ fn structure_touched_sheets(
 mod tests {
     use super::*;
     use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn dense_batch_threshold_and_sparse_changes_keep_history_compact() {
+        for n in [255, 256, 257, 4096] {
+            let mut wb = Workbook::new_blank();
+            let mut history = UndoStack::new();
+            let fill = |last| {
+                TxIntent::from_cell_batch(
+                    0,
+                    (0..n)
+                        .map(|r| {
+                            let value = Value::Number(if r == n - 1 { last } else { r as f64 });
+                            CellWrite::cell(
+                                r,
+                                1,
+                                Cell {
+                                    value,
+                                    formula: None,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            let first = WorkbookTx::execute(&mut wb, fill(123.), (0, 1, 1)).unwrap();
+            assert_eq!(first.changes.data.len(), n as usize);
+            history.push_tx(first);
+            let edit = WorkbookTx::execute(&mut wb, fill(456.), (0, 1, 1)).unwrap();
+            let TxDelta::CellBatch { deltas, .. } = &edit.delta else {
+                panic!()
+            };
+            assert_eq!(deltas.len(), 1);
+            assert!(deltas.capacity() < 16);
+            assert_eq!(edit.collab_sync.cells, [(0, n - 1, 1)]);
+            history.push_tx(edit);
+            assert_eq!(
+                history
+                    .undo_workbook(&mut wb, |_, _, _, _| true)
+                    .unwrap()
+                    .skipped,
+                0
+            );
+            assert_eq!(wb.sheet(0).value(n - 1, 1), Value::Number(123.));
+            assert_eq!(
+                history
+                    .undo_workbook(&mut wb, |_, _, _, _| true)
+                    .unwrap()
+                    .skipped,
+                0
+            );
+            assert!(wb.sheet(0).input_state(n - 1, 1).is_empty());
+            let formula = Cell {
+                value: Value::Number(456.),
+                formula: Some("=456".into()),
+            };
+            wb.sheets[0].set(n - 1, 1, formula.clone());
+            let replace = WorkbookTx::execute(&mut wb, fill(456.), (0, 1, 1)).unwrap();
+            assert_eq!(
+                replace.effects.revision_deltas.last().unwrap().before,
+                formula
+            );
+            history.push_tx(replace);
+            assert_eq!(
+                history
+                    .undo_workbook(&mut wb, |_, _, _, _| true)
+                    .unwrap()
+                    .skipped,
+                0
+            );
+            assert_eq!(wb.sheet(0).formula_of(n - 1, 1), Some("=456"));
+        }
+    }
+
+    #[test]
+    fn dense_literal_batch_shares_audit_until_partial_undo() {
+        let mut wb = Workbook::new_blank();
+        let mut bold = wb.styles.get(0).clone();
+        bold.bold = true;
+        let sid = wb.styles.intern(bold);
+        wb.sheets[0].set_row_style(5, sid);
+        let values = |r| Cell {
+            value: if r % 2 == 0 {
+                Value::Number(r as f64)
+            } else {
+                Value::text(format!("部门{r}"))
+            },
+            formula: None,
+        };
+        let fill = || {
+            TxIntent::from_cell_batch(
+                0,
+                (0..2048)
+                    .map(|r| CellWrite::cell(r, 1, values(r)))
+                    .collect(),
+            )
+        };
+        let commit = WorkbookTx::execute(&mut wb, fill(), (0, 1, 1)).unwrap();
+        let TxDelta::CellBatch { deltas, .. } = &commit.delta else {
+            panic!()
+        };
+        let audit = Arc::clone(&commit.effects.revision_deltas);
+        assert!(Arc::ptr_eq(deltas, &audit));
+        assert_eq!(audit.len(), 2048);
+        assert_eq!(commit.changes.data.len(), audit.len());
+        assert!(commit.changes.styles.is_empty());
+        assert_eq!(commit.effects.touched_sheets, [0]);
+        assert_eq!(commit.collab_sync.cells, commit.recalc_cells());
+        assert_eq!(commit.collab_sync.cells[2047], (0, 2047, 1));
+        assert_eq!((audit[5].before_style, audit[5].after_style), (sid, sid));
+        assert!(wb.dirty);
+        assert!(
+            WorkbookTx::execute(&mut wb, fill(), (0, 1, 1))
+                .unwrap()
+                .is_noop()
+        );
+
+        let mut history = UndoStack::new();
+        history.push_tx(commit);
+        wb.sheets[0].set(7, 1, values(99));
+        let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!((undone.skipped, undone.touched.len()), (1, 2047));
+        assert_eq!(audit.len(), 2048);
+        assert_eq!(audit[7].after, values(7));
+        assert!(wb.sheets[0].input_state(5, 1).is_empty());
+        assert_eq!(wb.sheets[0].explicit_style_of(5, 1), None);
+        let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!((redone.skipped, redone.touched.len()), (0, 2047));
+        for r in 0..2048 {
+            assert_eq!(
+                wb.sheets[0].value(r, 1),
+                values(if r == 7 { 99 } else { r }).value
+            );
+        }
+        assert_eq!(wb.sheets[0].style_of(5, 1), sid);
+    }
 
     #[test]
     fn ordered_and_repeated_cell_batches_preserve_first_touch_and_history() {

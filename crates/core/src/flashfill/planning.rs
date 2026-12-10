@@ -213,11 +213,11 @@ fn target_column(
     let mut counts = vec![0u32; (c2 - c1 + 1) as usize];
     let mut data_rows = 0;
     let mut previous_row = None;
-    for (i, (key, _)) in ctx.sheet.iter_rect_views(rect).enumerate() {
+    for (i, (key, view)) in ctx.sheet.iter_rect_views(rect).enumerate() {
         if i % 1024 == 0 {
             options.poll(0, 1)?;
         }
-        if hidden(ctx.sheet, key.row) || !ctx.is_non_empty(key.row, key.col) {
+        if hidden(ctx.sheet, key.row) || !ctx.populated_view(key.row, key.col, &view) {
             continue;
         }
         if previous_row != Some(key.row) {
@@ -306,7 +306,7 @@ pub(super) fn plan_auto_flash_fill_ctx(
             && ctx
                 .sheet
                 .iter_rect_views((top, c, bottom, c))
-                .any(|(key, _)| !hidden(ctx.sheet, key.row) && ctx.is_non_empty(key.row, c))
+                .any(|(key, view)| !hidden(ctx.sheet, key.row) && ctx.populated_view(key.row, c, &view))
     };
     let mut cols = Vec::new();
     if sc1 != sc2 {
@@ -328,10 +328,10 @@ pub(super) fn plan_auto_flash_fill_ctx(
             probes.extend(
                 ctx.sheet
                     .iter_rect_views((top, dst_col, bottom, dst_col))
-                    .filter(|(k, _)| {
+                    .filter(|(k, view)| {
                         !hidden(ctx.sheet, k.row)
                             && ctx.sheet.input_state(k.row, dst_col).is_literal()
-                            && ctx.is_non_empty(k.row, dst_col)
+                            && ctx.populated_view(k.row, dst_col, view)
                     })
                     .take(3)
                     .map(|(k, _)| k.row),
@@ -347,7 +347,7 @@ pub(super) fn plan_auto_flash_fill_ctx(
                 continue;
             }
             let target = ctx.text(r, dst_col);
-            for (idx, (key, _)) in ctx.sheet.iter_rect_views((r, 0, r, last_col)).enumerate() {
+            for (idx, (key, view)) in ctx.sheet.iter_rect_views((r, 0, r, last_col)).enumerate() {
                 if idx % 1024 == 0 {
                     options.poll(0, 1)?;
                 }
@@ -355,7 +355,7 @@ pub(super) fn plan_auto_flash_fill_ctx(
                 if !permitted(c) || !seen.insert(c) {
                     continue;
                 }
-                let src = ctx.text(r, c);
+                let src = ctx.display_view(r, c, &view);
                 if src.trim().is_empty() {
                     continue;
                 }
@@ -363,7 +363,7 @@ pub(super) fn plan_auto_flash_fill_ctx(
                 // 宽表中对近邻和有示例文本证据的远列优先合成，避免在所有列上展开子串图。
                 let tier = if distance <= 8 {
                     0
-                } else if !target.is_empty() && (src.contains(&target) || target.contains(&src)) {
+                } else if !target.is_empty() && (src.contains(&target) || target.contains(src.as_ref())) {
                     1
                 } else if distance <= 32 {
                     2
@@ -601,7 +601,8 @@ impl<'a> TargetGuard<'a> {
     fn new(sheet: &'a Sheet, dst: u32, sources: &[u32], include_source_totals: bool) -> Self {
         let arrays = HiddenIndices::from_intervals(sheet.arrays.iter().filter_map(
             |&(_, (top, left, bottom, right))| {
-                (left <= dst && dst <= right).then_some((top, bottom))
+                (left.min(right) <= dst && dst <= left.max(right))
+                    .then_some((top.min(bottom), top.max(bottom)))
             },
         ));
         let mut table_boundaries = HashSet::new();
@@ -858,8 +859,15 @@ fn plan_rows(
                 if let Some(example) = guard.example(ctx, r, primary, cols) {
                     local_examples.push(example);
                 }
-            } else if (empty || can_overwrite(r)) && !protected && has_src(r) {
-                let text = ctx.source(r, primary).0;
+            } else if (empty || can_overwrite(r)) && !protected {
+                let text = if cols.len() == 1 {
+                    let Some(text) = ctx.sample_source(r, primary) else { continue };
+                    text
+                } else if has_src(r) {
+                    ctx.source(r, primary).0
+                } else {
+                    continue;
+                };
                 // A note in a different column must not exclude a business row.
                 if cols.len() != 1 || !is_summary_label(&text) {
                     samples.observe(ctx, r, ordered, &text);
@@ -1306,9 +1314,12 @@ mod tests {
         sheet.spilled.insert(CellRef::new(6, 1));
         sheet.merge_range(7, 1, 7, 2);
         sheet.arrays.push((CellRef::new(8, 1), (8, 1, 8, 2)));
+        // Reversed bounds from an imported range must cover the same cells.
+        let mut reversed = wb.clone();
+        reversed.sheet_mut(0).arrays[0].1 = (8, 2, 7, 1);
         let mut snapshot = Workbook::new_blank();
         snapshot.sheets[0] = flash_fill_snapshot(wb.sheet(0));
-        for source in [&wb, &snapshot] {
+        for source in [&wb, &snapshot, &reversed] {
             let auto =
                 plan_auto_flash_fill_in_workbook(source, 0, (1, 1, 1, 1), (1, 1), None, None)
                     .unwrap();

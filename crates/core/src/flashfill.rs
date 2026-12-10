@@ -185,50 +185,72 @@ impl<'a> DisplayCtx<'a> {
         let Some(view) = self.sheet.get_view(r, c) else {
             return (Cow::Borrowed(""), None);
         };
-        let formula = view.formula();
-        if let Some(raw) = view.as_str() {
-            if self.styles.is_none_or(|styles| {
-                let fmt = &styles.get(self.sheet.style_of(r, c)).format;
+        (self.display_view(r, c, &view), view.formula())
+    }
+
+    fn display_view(
+        &self,
+        r: u32,
+        c: u32,
+        view: &crate::store::CellView<'a>,
+    ) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        let style = self
+            .styles
+            .map(|styles| (styles, self.sheet.style_of(r, c)));
+        if let Some(raw) = view.as_str()
+            && style.is_none_or(|(styles, id)| {
+                let fmt = &styles.get(id).format;
                 fmt.is_empty() || fmt == "@" || fmt.eq_ignore_ascii_case("General")
-            }) {
-                return (Cow::Borrowed(raw), formula);
-            }
+            })
+        {
+            return Cow::Borrowed(raw);
         }
         let val = view.value();
-        let text = if matches!(val.as_ref(), Value::Empty) {
+        if matches!(val.as_ref(), Value::Empty) {
             Cow::Borrowed("")
-        } else if let Some(styles) = self.styles {
+        } else if let Some((styles, id)) = style {
             Cow::Owned(format_cell_value_display(
                 val.as_ref(),
-                self.sheet.style_of(r, c),
+                id,
                 styles,
                 self.date_system,
             ))
         } else {
             Cow::Owned(val.display())
-        };
-        (text, formula)
+        }
+    }
+
+    // Text occupancy follows the stored input even for a custom fourth
+    // format section. Formatted numbers may have an empty display.
+    fn sample_source(&self, r: u32, c: u32) -> Option<std::borrow::Cow<'a, str>> {
+        let view = self.sheet.get_view(r, c)?;
+        let text = self.display_view(r, c, &view);
+        (!view.as_str().unwrap_or(&text).trim().is_empty()).then_some(text)
     }
 
     fn is_non_empty(&self, r: u32, c: u32) -> bool {
-        let Some(view) = self.sheet.get_view(r, c) else {
-            return false;
-        };
-        match view.value().as_ref() {
-            Value::Empty => false,
-            Value::Text(s) => !s.trim().is_empty(),
-            Value::Number(_) | Value::Bool(_) | Value::Error(_) => {
-                if let Some(styles) = self.styles {
-                    let fmt = &styles.get(self.sheet.style_of(r, c)).format;
-                    if fmt.is_empty() || fmt.eq_ignore_ascii_case("general") {
-                        return true;
-                    }
-                    !self.text(r, c).trim().is_empty()
-                } else {
-                    true
-                }
-            }
+        self.sheet
+            .get_view(r, c)
+            .is_some_and(|view| self.populated_view(r, c, &view))
+    }
+
+    fn populated_view(&self, r: u32, c: u32, view: &crate::store::CellView<'a>) -> bool {
+        if let Some(raw) = view.as_str() {
+            return !raw.trim().is_empty();
         }
+        if matches!(view.value().as_ref(), Value::Empty) {
+            return false;
+        }
+        self.styles.is_none_or(|styles| {
+            let id = self.sheet.style_of(r, c);
+            let fmt = &styles.get(id).format;
+            fmt.is_empty()
+                || fmt.eq_ignore_ascii_case("general")
+                || !format_cell_value_display(view.value().as_ref(), id, styles, self.date_system)
+                    .trim()
+                    .is_empty()
+        })
     }
 }
 

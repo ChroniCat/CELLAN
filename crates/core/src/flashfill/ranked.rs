@@ -257,22 +257,37 @@ pub(super) fn infer_ranked_candidates(
             .is_some_and(|cell| matches!(cell.value, Value::Number(_)))
     });
     for &col in ordered_srcs {
-        let ex: Vec<_> = examples
-            .iter()
-            .map(|(r, _, dst)| (*r, ctx.text(*r, col), dst.clone()))
-            .collect();
-        if ex.iter().any(|(_, src, _)| src.trim().is_empty()) {
-            continue;
-        }
+        // The planner already captured the primary source for every example.
+        // A missing secondary source disqualifies that column immediately.
+        let other;
+        let ex = if col == primary_src {
+            if examples.iter().any(|(_, src, _)| src.trim().is_empty()) {
+                continue;
+            }
+            examples
+        } else {
+            let Some(rows) = examples
+                .iter()
+                .map(|(r, _, dst)| {
+                    let src = ctx.text(*r, col);
+                    (!src.trim().is_empty()).then(|| (*r, src, dst.clone()))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            other = rows;
+            &other
+        };
         let aux = ordered_srcs
             .iter()
             .chain(neighbor_cols)
             .copied()
             .find(|&c| c != col);
         let start = candidates.len();
-        for rule in contexts::candidates(&ex, numeric_examples)
+        for rule in contexts::candidates(ex, numeric_examples)
             .into_iter()
-            .chain(build_semantic_phase0_candidates(&ex, aux))
+            .chain(build_semantic_phase0_candidates(ex, aux))
         {
             // 若数值型示例可直接匹配原精度，写入时会自动成为同一数值，无需重复选项。
             if numeric_examples

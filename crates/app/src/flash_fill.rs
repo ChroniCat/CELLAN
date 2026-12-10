@@ -29,6 +29,13 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    fn same_sheet_data(&self, sh: &Sheet) -> bool {
+        self.cells == *sh.cell_version()
+            && self.display == sh.display_style_revision()
+            && self.merges == sh.merges_revision()
+            && self.hidden == (sh.hidden_rows.revision(), sh.hidden_rows_user.revision())
+    }
+
     pub fn new(
         sheet: &Sheet,
         generation: u64,
@@ -71,7 +78,7 @@ pub(super) struct Request {
     pub origin: Origin,
     pub examples: Option<Vec<u32>>,
     pub allowed: Option<Arc<HashSet<u32>>>,
-    pub overwrite: Option<HashSet<u32>>,
+    pub overwrite: Option<Arc<HashSet<u32>>>,
     pub include_source_totals: bool,
     pub candidate: usize,
     pub alternative: Option<String>,
@@ -83,6 +90,21 @@ pub(super) struct Request {
 }
 
 impl Request {
+    fn plain_auto(&self) -> bool {
+        self.origin == Origin::Auto
+            && self.rect.1 == self.anchor.1
+            && self.rect.3 == self.anchor.1
+            && self.examples.is_none()
+            && self.overwrite.is_none()
+            && self.allowed.is_none()
+            && self.excluded.is_none()
+            && self.candidate == 0
+            && self.alternative.is_none()
+            && self.parts.is_empty()
+            && !self.retry_only
+            && self.expected_rule.is_none()
+    }
+
     pub fn combine(mut requests: Vec<Self>) -> Self {
         if requests.len() == 1 {
             return requests.pop().unwrap();
@@ -161,7 +183,7 @@ impl Request {
             include_source_totals: self.include_source_totals,
         };
         let examples = self.examples.as_deref();
-        let overwrite = self.overwrite.as_ref();
+        let overwrite = self.overwrite.as_deref();
         let plan = match self.origin {
             Origin::Manual { source, dest, aux } => {
                 flashfill::plan_flash_fill_in_workbook_with_options(
@@ -218,6 +240,12 @@ pub(super) struct FlashFillSession {
     // authorizes replacing a formula, a spill, or a differently typed value.
     // Kept in planner row order so initial fills need neither hashing nor sorting.
     filled: Vec<(u32, Cell, u16)>,
+    // A retry can keep old values that were hidden or edited by someone else.
+    // Its new stamp alone cannot vouch for those inherited results.
+    inherited_results: bool,
+    // Menu navigation may refresh the visible badge stamp. Keep the original
+    // selection and data version for the repeated-command check.
+    completed: Option<Box<Stamp>>,
     pub first_unmatched: Option<u32>,
     pub unmatched: Vec<u32>,
     pub siblings: Vec<FlashFillSession>,
@@ -266,7 +294,22 @@ pub(super) fn summary(p: &FlashFillPlan, refined: bool) -> String {
     parts.join("，")
 }
 
+fn row_range<T>(rows: &[T], rect: CellRect, row: impl Fn(&T) -> u32) -> std::ops::Range<usize> {
+    let start = rows.partition_point(|v| row(v) < rect.0);
+    let len = rows[start..].partition_point(|v| row(v) <= rect.2);
+    start..start + len
+}
+
 impl FlashFillSession {
+    pub fn completed_auto(&self, stamp: &Stamp, req: &Request) -> bool {
+        self.completed.as_deref() == Some(stamp)
+            && &self.stamp == stamp
+            && self.siblings.is_empty()
+            && self.target.at == req.anchor
+            && stamp.selection.primary == req.rect
+            && req.plain_auto()
+    }
+
     pub fn columns(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(self.siblings.iter())
     }
@@ -349,18 +392,57 @@ impl FlashFillSession {
         };
         let summary = summary(&p, req.overwrite.is_some());
         let last_row = p.writes.last().map_or(p.r2, |w| w.row);
+        // Planner outputs and in-range examples are disjoint, sorted and
+        // unique. Together they must account for every row in the data block.
+        let completed = (req.plain_auto()
+            && req.anchor.1 == p.dst_col
+            && req.rect == stamp.selection.primary
+            && stamp.selection.extra_len == 0
+            && stamp.anchor == req.anchor
+            && (req.rect.0 == req.rect.2 || (req.rect.0, req.rect.2) == (p.r1, p.r2))
+            && (p.r1..=p.r2).contains(&req.anchor.0)
+            && p.example_rows.first().is_some_and(|&r| r >= p.r1)
+            && p.example_rows.last().is_some_and(|&r| r <= p.r2)
+            && !p.writes.is_empty()
+            && undo_id.is_some()
+            && p.skipped_hidden == 0
+            && p.skipped_protected == 0
+            && p.skipped_summary == 0
+            && p.unmatched == 0
+            && p.unmatched_rows.is_empty()
+            && p.writes.len() + p.example_rows.len() == (p.r2 - p.r1 + 1) as usize)
+            .then(|| Box::new(stamp.clone()));
         let previous = previous.filter(|_| req.overwrite.is_some());
         let old = previous.map(|s| s.filled).unwrap_or_default();
-        let mut filled = Vec::with_capacity(p.writes.len().max(old.len()));
+        let fresh_rows = p.writes.len();
+        let mut rect = req.rect;
+        rect.0 = p.r1;
+        rect.2 = p.r2;
+        let range = if req.retry_only {
+            0..old.len()
+        } else {
+            row_range(&old, rect, |v| v.0)
+        };
+        // Retrying misses adds new rows. A correction instead replaces rows
+        // within a possibly tiny subrange of the previous result.
+        let capacity = if req.retry_only {
+            range.len() + fresh_rows
+        } else {
+            range.len().max(fresh_rows)
+        };
+        let mut filled = Vec::with_capacity(capacity);
         // Corrections can leave unchanged rows out of the write set. Merge
         // those rows once, keeping only cells we still own in this selection.
         let keep = |r: u32| {
-            (req.retry_only
-                || ((p.r1..=p.r2).contains(&r)
-                    && req.allowed.as_ref().is_none_or(|a| a.contains(&r))))
+            (req.retry_only || req.allowed.as_ref().is_none_or(|a| a.contains(&r)))
                 && p.example_rows.binary_search(&r).is_err()
         };
-        let mut old = old.into_iter().filter(|v| keep(v.0)).peekable();
+        let mut old = old
+            .into_iter()
+            .skip(range.start)
+            .take(range.len())
+            .filter(|v| keep(v.0))
+            .peekable();
         for w in p.writes {
             while old.peek().is_some_and(|v| v.0 < w.row) {
                 filled.push(old.next().unwrap());
@@ -371,9 +453,6 @@ impl FlashFillSession {
             filled.push((w.row, w.cell, sheet.style_of(w.row, w.col)));
         }
         filled.extend(old);
-        let mut rect = req.rect;
-        rect.0 = p.r1;
-        rect.2 = p.r2;
         Self {
             target,
             stamp,
@@ -397,6 +476,8 @@ impl FlashFillSession {
                         .map(|input| (row, input.into_owned()))
                 })
                 .collect(),
+            inherited_results: filled.len() > fresh_rows,
+            completed,
             filled,
             first_unmatched: p.first_unmatched,
             unmatched: p.unmatched_rows,
@@ -469,6 +550,14 @@ impl FlashFillSession {
             rect.2 = selected.rect.2;
             allowed = selected.allowed.clone();
         }
+        // A repeated shortcut can only refine a fill after a manual correction.
+        // Do not build a million-row overwrite set just to discard it. An
+        // explicit alternative still requires the live ownership/style checks.
+        let pristine = !self.inherited_results && self.stamp.same_sheet_data(sh);
+        if !retry_only && choice.is_none() && pristine {
+            return None;
+        }
+        let unmatched = &self.unmatched[row_range(&self.unmatched, rect, |&r| r)];
         let mut examples = Vec::new();
         let mut changed = false;
         for (row, original) in &self.examples {
@@ -484,18 +573,17 @@ impl FlashFillSession {
             }
         }
         let mut overwrite = HashSet::new();
-        // A retry only needs user corrections. When the sheet has not
-        // changed none of the previous results need to be read again.
-        let inspect = !retry_only || self.stamp.cells != *sh.cell_version();
-        for (row, cell, sid) in self
-            .filled
-            .iter()
-            .take(if inspect { self.filled.len() } else { 0 })
-        {
+        // A new session may inherit a manual correction hidden during its
+        // previous retry, even if no content changed after that retry.
+        let inspect = !retry_only || !pristine;
+        let filled = if inspect {
+            &self.filled[row_range(&self.filled, rect, |v| v.0)]
+        } else {
+            &[]
+        };
+        for (row, cell, sid) in filled {
             let row = *row;
-            if row < rect.0
-                || row > rect.2
-                || allowed.as_ref().is_some_and(|a| !a.contains(&row))
+            if allowed.as_ref().is_some_and(|a| !a.contains(&row))
                 || sh.hidden_rows.contains(&row)
                 || sh.hidden_rows_user.contains(&row)
                 || !local(row, c)
@@ -518,9 +606,8 @@ impl FlashFillSession {
         }
         // A newly supplied example in an unmatched row is also a correction.
         if choice.is_none() {
-            for &row in &self.unmatched {
-                if (rect.0..=rect.2).contains(&row)
-                    && allowed.as_ref().is_none_or(|a| a.contains(&row))
+            for &row in unmatched {
+                if allowed.as_ref().is_none_or(|a| a.contains(&row))
                     && !sh.hidden_rows.contains(&row)
                     && !sh.hidden_rows_user.contains(&row)
                     && local(row, c)
@@ -539,24 +626,26 @@ impl FlashFillSession {
         examples.sort_unstable();
         examples.dedup();
         // Never silently restore a deliberately cleared result or expand into gaps.
+        let overwrite = Arc::new(overwrite);
         let mut eligible = overwrite.clone();
-        eligible.extend(self.unmatched.iter().copied().filter(|row| {
-            (rect.0..=rect.2).contains(row)
-                && allowed.as_ref().is_none_or(|a| a.contains(row))
+        let mut additional = unmatched.iter().copied().filter(|row| {
+            allowed.as_ref().is_none_or(|a| a.contains(row))
                 && (!retry_only
                     || (!sh.hidden_rows.contains(row) && !sh.hidden_rows_user.contains(row)))
                 && local(*row, c)
                 && sh.input_state(*row, c).is_empty()
-        }));
+        });
+        if let Some(first) = additional.next() {
+            Arc::make_mut(&mut eligible).extend(std::iter::once(first).chain(additional));
+        }
         if retry_only && eligible.is_empty() {
             return None;
         }
-        allowed = Some(eligible.into());
         Some(Request {
             rect,
             anchor: (self.target.at.0, c),
             origin: self.origin,
-            allowed,
+            allowed: Some(eligible),
             examples: Some(examples),
             overwrite: Some(overwrite),
             candidate: choice.unwrap_or(0),

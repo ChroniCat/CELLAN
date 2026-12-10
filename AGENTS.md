@@ -61,7 +61,7 @@
 3. **面向用户的单元格展示格式与多变体能力矩阵**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`；图表与 52 种形状的属性控件须分别查询 `ChartLabelCapabilities` / `ShapeCapabilities` 单一真源，杜绝无效果的假按钮。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
 5. **交互准入自检与典型 `.xlsx` 端到端验收**：新增或改动 UI/手势/弹窗前须逐项对照 [新增编辑功能指南](docs/feature-development-guide.md) 的「交互层准入自检（6 条）」；大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md`（含「复合交互场景回归矩阵」）使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
-   - 复合交互矩阵共 15 项。第 6–12 项覆盖透视图绑定、整列合并与继承样式、反向拖选及表尾定位、筛选后手排和拒绝无副作用、零勾选统计菜单、不连续格式混合态、输入法和菜单按键。第 13–15 项覆盖智能填充、纠正、多列验证和预览。改动时同步维护真实操作回归和 `scripts/test-data-integrity.ps1` 的逐名清单。
+   - 复合交互矩阵共 17 项。第 6–12 项覆盖透视图绑定、整列合并与继承样式、反向拖选及表尾定位、筛选后手排和拒绝无副作用、零勾选统计菜单、不连续格式混合态、输入法和菜单按键。第 13–17 项覆盖智能填充、纠正、多列验证、预览、混合字段和汇总公式。改动时同步维护真实操作回归和 `scripts/test-data-integrity.ps1` 的逐名清单。
    - `ai_composer_must_share_text_edit_input_guards` 与 `bare_text_edit_must_use_ui_kit` 共同禁止 AI 草稿恢复独立 IME 状态或裸输入框。画布命令应以当前对象的唯一绑定为准，选区命令应在成功替换选区时才清除合并闭合范围。
 6. **架构治理路线图与 M0–M6 分级自动化门禁**见 `docs/architecture-roadmap.md`。Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
    - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：

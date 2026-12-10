@@ -148,9 +148,7 @@ fn unique_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
 
 fn department(src: &str) -> Option<&str> {
     let s = src.trim().trim_end_matches('。');
-    if s.matches('部').count() != 1 {
-        return None;
-    }
+    // A second 部 cannot match any of the allowed suffixes below.
     let (before, after) = s.split_once('部')?;
     if !matches!(
         after,
@@ -275,6 +273,7 @@ pub(super) fn candidates(ex: &[(u32, String, String)], numeric: bool) -> Vec<Rul
     {
         let first = head == want;
         let mut formats = Vec::new();
+        let mut chinese = true;
         for (_, s, w) in ex {
             let Some((fmt, a, b)) = pair(s) else {
                 formats.clear();
@@ -284,14 +283,12 @@ pub(super) fn candidates(ex: &[(u32, String, String)], numeric: bool) -> Vec<Rul
                 formats.clear();
                 break;
             }
+            chinese &= chinese_pair(a, b);
             if !formats.contains(&fmt) {
                 formats.push(fmt);
             }
         }
         if formats.len() >= 2 {
-            let chinese = ex
-                .iter()
-                .all(|(_, s, _)| pair(s).is_some_and(|(_, a, b)| chinese_pair(a, b)));
             push(Kind::Mixed {
                 formats,
                 first,

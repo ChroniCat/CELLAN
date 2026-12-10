@@ -10396,9 +10396,19 @@ impl SheetApp {
                 return;
             }
         };
-        if let Some(prev) = self.editor.last_flash_fill.as_ref()
-            && prev.target.sheet == self.sheet_idx
-            && prev.target.valid(self)
+        let previous = self.editor.last_flash_fill.as_ref().filter(|prev| {
+            prev.target.sheet == self.sheet_idx && prev.target.valid(self)
+        });
+        if let Some(prev) = previous
+            && self.editor.flash_job.is_none() && self.editor.flash_pending.is_none()
+            && self.interaction.selected_sheets.len() <= 1
+            && prev.completed_auto(&self.flash_stamp(), &req)
+        {
+            self.clear_flash_ghost();
+            self.status = "智能填充已完成，当前区域没有待填空格".into();
+            return;
+        }
+        if let Some(prev) = previous
             && let Some(column) = prev.columns().find(|s| s.dst_col == req.anchor.1)
             && let Some(retry) = column.retry(sh, &req, None, |r, c| self.flash_local_owner(r, c))
         {
