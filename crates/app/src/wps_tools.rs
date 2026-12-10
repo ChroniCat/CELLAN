@@ -823,11 +823,25 @@ impl SheetApp {
         }
         if !self.fill_source_available((r1, c1, r2, c2)) { return false; }
         let si = self.sheet_idx;
-        let has_hidden = !self.wb.sheet(si).hidden_rows.is_empty();
+        let sh = self.wb.sheet(si);
+        // A merged sample is not a rectangular series. In particular a drag
+        // must never treat covered source cells as extra blank examples.
+        if sh.any_merge_overlapping_rect(r1, c1, r2, c2) {
+            self.status = "填充柄不支持复制合并布局，请选择未合并的示例".into();
+            return false;
+        }
+        let has_merges = match crate::fill_ops::check_fill_merges(sh, fill_rect, vertical) {
+            Ok(found) => found,
+            Err(reason) => {
+                self.status = reason.into();
+                return false;
+            }
+        };
+        let has_hidden = !sh.hidden_rows.is_empty();
         let mut keys = sheetcore::undo::rect_keys(fr1, fc1, fr2, fc2);
-        if has_hidden {
-            let sh = self.wb.sheet(si);
-            keys.retain(|&(r, _)| !sh.hidden_rows.contains(&r));
+        if has_hidden || has_merges {
+            keys.retain(|&(r, c)| !sh.hidden_rows.contains(&r)
+                && (!has_merges || crate::fill_ops::fill_anchor(sh, r, c)));
         }
         if keys.is_empty() {
             self.status = "目标区域没有可填充的可见行（筛选隐藏行已保留）".into();
@@ -837,9 +851,9 @@ impl SheetApp {
         let sh = self.wb.sheet(si);
         if reapply.is_some_and(|last| {
             last.before.len() != keys.len()
-                || last.before.iter().any(|(r, _, _, _)| sh.hidden_rows.contains(r))
+                || last.before.iter().zip(&keys).any(|(&(r, c, _, _), &key)| (r, c) != key)
         }) {
-            self.status = "填充区域的筛选已改变，请重新填充".into();
+            self.status = "填充区域的筛选或合并已改变，请重新填充".into();
             return false;
         }
         let writes_cells = mode != FillMode::FormatsOnly || reapply.is_some();
@@ -919,6 +933,9 @@ impl SheetApp {
             } else {
                 None
             };
+        let dv_mask = crate::fill_ops::fill_validation_mask(
+            self.wb.sheet(si), fill_rect, (r1, c1, r2, c2), &intervals, vertical,
+        );
         let restore_dv = reapply.and_then(|last| last.before_dv.as_deref().map(Vec::as_slice));
         let dv_restore_differs = restore_dv.is_some_and(|orig| orig != self.wb.sheet(si).dv.as_slice());
         let carry_dv = dv_restore_differs
@@ -930,9 +947,13 @@ impl SheetApp {
                     *size,
                     |i| rows.as_ref().map_or(fr1 + i, |v| v[i as usize]),
                     false,
-                    None,
+                    dv_mask.as_deref(),
                 )
             });
+        if carry_dv && has_merges && (if vertical { r1 != r2 } else { c1 != c2 }) {
+            self.status = "多格示例的数据验证无法对应合并区域，请改用单个示例".into();
+            return false;
+        }
         if !self.can_paste_validations(carry_dv) {
             return false;
         }
@@ -1035,19 +1056,9 @@ impl SheetApp {
                 } else {
                     src_cells.iter().rev().cloned().collect()
                 };
-                let step_rows: Vec<u32> = {
-                    let sh = self.wb.sheet(self.sheet_idx);
-                    if down {
-                        ((r2 + 1)..=target)
-                            .filter(|r| !has_hidden || !sh.hidden_rows.contains(r))
-                            .collect()
-                    } else {
-                        (target..r1)
-                            .rev()
-                            .filter(|r| !has_hidden || !sh.hidden_rows.contains(r))
-                            .collect()
-                    }
-                };
+                let step_rows: Vec<u32> = crate::fill_ops::smart_fill_steps(
+                    self.wb.sheet(si), fill_rect, true, down, col,
+                ).collect();
                 let nums: Option<Vec<f64>> = src_ordered
                     .iter()
                     .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
@@ -1144,11 +1155,9 @@ impl SheetApp {
                 } else {
                     src_cells.iter().rev().cloned().collect()
                 };
-                let step_cols: Vec<u32> = if right {
-                    ((c2 + 1)..=target).collect()
-                } else {
-                    (target..c1).rev().collect()
-                };
+                let step_cols: Vec<u32> = crate::fill_ops::smart_fill_steps(
+                    self.wb.sheet(si), fill_rect, false, right, row,
+                ).collect();
                 let nums: Option<Vec<f64>> = src_ordered
                     .iter()
                     .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
@@ -1243,7 +1252,7 @@ impl SheetApp {
                 size,
                 |i| rows.as_ref().map_or(fr1 + i, |v| v[i as usize]),
                 false,
-                None,
+                dv_mask.as_deref(),
             );
         }
 

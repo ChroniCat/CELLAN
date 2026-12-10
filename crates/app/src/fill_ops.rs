@@ -419,6 +419,26 @@ pub(crate) fn multi_col_fill_right_styles_change(
     (dst_c1..=dst_c2).any(|col| col_fill_right_styles_change(sh, src_col, col, vis_rows, false))
 }
 
+/// Generate each lane in drag order. Both format preflight and the writer
+/// must advance the sample index only when a destination is actually written.
+pub(crate) fn smart_fill_steps(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): sheetcore::transfer::Rect,
+    vertical: bool,
+    forward: bool,
+    lane: u32,
+) -> impl Iterator<Item = u32> + '_ {
+    let (first, last) = if vertical { (r1, r2) } else { (c1, c2) };
+    let filtered = !sh.hidden_rows.is_empty();
+    let merged = !sh.merges.is_empty();
+    (0..=last - first)
+        .map(move |i| if forward { first + i } else { last - i })
+        .filter(move |&n| {
+            let (r, c) = if vertical { (n, lane) } else { (lane, n) };
+            (!filtered || !sh.hidden_rows.contains(&r)) && (!merged || fill_anchor(sh, r, c))
+        })
+}
+
 /// 判断 4 向智能拖拽填充是否会改变任意目标单元格样式（与智能填充采样窗口和可见行映射一致）。
 pub(crate) fn smart_fill_styles_change(
     sh: &sheetcore::Sheet,
@@ -443,18 +463,8 @@ pub(crate) fn smart_fill_styles_change(
         if !down {
             src_rows.reverse();
         }
-        let step_rows: Vec<u32> = if down {
-            ((r2 + 1)..=target)
-                .filter(|r| !has_hidden || !sh.hidden_rows.contains(r))
-                .collect()
-        } else {
-            (target..r1)
-                .rev()
-                .filter(|r| !has_hidden || !sh.hidden_rows.contains(r))
-                .collect()
-        };
         for col in fc1..=fc2 {
-            for (idx, &tr) in step_rows.iter().enumerate() {
+            for (idx, tr) in smart_fill_steps(sh, fill_rect, true, down, col).enumerate() {
                 let sr = src_rows[idx % src_rows.len()];
                 if sh.style_of(tr, col) != sh.style_of(sr, col) {
                     return true;
@@ -473,16 +483,11 @@ pub(crate) fn smart_fill_styles_change(
         if !right {
             src_cols.reverse();
         }
-        let step_cols: Vec<u32> = if right {
-            ((c2 + 1)..=target).collect()
-        } else {
-            (target..c1).rev().collect()
-        };
         for row in fr1..=fr2 {
             if has_hidden && sh.hidden_rows.contains(&row) {
                 continue;
             }
-            for (idx, &tc) in step_cols.iter().enumerate() {
+            for (idx, tc) in smart_fill_steps(sh, fill_rect, false, right, row).enumerate() {
                 let sc = src_cols[idx % src_cols.len()];
                 if sh.style_of(row, tc) != sh.style_of(row, sc) {
                     return true;
@@ -854,6 +859,118 @@ pub(crate) fn fill_down_limit(sh: &sheetcore::Sheet, r2: u32, c1: u32, c2: u32) 
     last_non_empty
 }
 
+/// A directional fill has one independent source per column (down) or row
+/// (right). A merge across those lanes would combine different source inputs.
+/// An aligned merge consumes one destination, at its top-left cell only.
+pub(crate) fn check_fill_merges(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): sheetcore::transfer::Rect,
+    vertical: bool,
+) -> Result<bool, &'static str> {
+    let merges = sh.merges_overlapping_rect(r1, c1, r2, c2);
+    for &(top, left, bottom, right) in &merges {
+        if top < r1 || left < c1 || bottom > r2 || right > c2
+            || (vertical && left != right) || (!vertical && top != bottom)
+        {
+            return Err("填充范围只覆盖部分合并单元格或包含多个填充源，请调整选区");
+        }
+    }
+    Ok(!merges.is_empty())
+}
+
+#[inline]
+pub(crate) fn fill_anchor(sh: &sheetcore::Sheet, row: u32, col: u32) -> bool {
+    sh.merge_at(row, col).is_none_or(|(r, c, _, _)| (row, col) == (r, c))
+}
+
+/// A one-line shortcut reads its neighbour outside the selection. In particular
+/// the row above a target may be the hidden end of a vertical merge.
+fn fill_line_uses_anchors(sh: &sheetcore::Sheet, (r1, c1, r2, c2): sheetcore::transfer::Rect) -> bool {
+    sh.merges_overlapping_rect(r1, c1, r2, c2).into_iter().all(|(top, left, bottom, right)| {
+        top >= r1 && left >= c1 && bottom.min(r2) == top && right.min(c2) == left
+    })
+}
+
+/// Validation also follows the actual write set. Keep the ordinary path and
+/// workbooks without validation free of mask allocations.
+pub(crate) fn fill_validation_mask(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): sheetcore::transfer::Rect,
+    (sr1, sc1, sr2, sc2): sheetcore::transfer::Rect,
+    intervals: &[(u32, u32)],
+    vertical: bool,
+) -> Option<Vec<sheetcore::transfer::Rect>> {
+    if sh.merges.is_empty() || !sh.dv.iter().flat_map(|rule| &rule.ranges).any(|&(a, b, z, d)| {
+        a <= r2.max(sr2) && z >= r1.min(sr1) && b <= c2.max(sc2) && d >= c1.min(sc1)
+    }) {
+        return None;
+    }
+    let mut cuts = sh.merges_overlapping_rect(r1, c1, r2, c2);
+    if cuts.is_empty() {
+        return None;
+    }
+    // The anchor may be in the source row/column itself. Remove the tail
+    // relative to that original anchor, before clipping to the destination.
+    for rect in &mut cuts {
+        if vertical { rect.0 += 1; } else { rect.1 += 1; }
+    }
+    if !vertical || c1 == c2 {
+        // Horizontal cuts are single-row bands. In one column the vertical
+        // cuts are also disjoint and can be subtracted directly.
+        cuts.sort_unstable();
+        let targets: Vec<_> = intervals.iter().map(|&(a, b)| (a, c1, b, c2)).collect();
+        return Some(sheetcore::transfer::remaining_ranges(&targets, &cuts));
+    }
+
+    // Vertical merges in different columns may be staggered. Maintain the
+    // writable column spans as rows enter/leave a merge or a filter band.
+    // Every event costs O(log width), plus the number of output rectangles.
+    let mut events = Vec::with_capacity((cuts.len() + intervals.len()) * 2);
+    for (top, col, bottom, _) in cuts {
+        events.push((top, true, Some(col)));
+        events.push((bottom + 1, false, Some(col)));
+    }
+    for &(a, b) in intervals {
+        events.push((a, true, None));
+        events.push((b + 1, false, None));
+    }
+    events.sort_unstable();
+    let mut spans = BTreeMap::from([(c1, c2)]);
+    let mut visible = false;
+    let mut start = r1;
+    let mut mask = Vec::new();
+    for (row, entering, col) in events {
+        if visible && row > start {
+            mask.extend(spans.iter().map(|(&left, &right)| (start, left, row - 1, right)));
+        }
+        start = row;
+        let Some(col) = col else {
+            visible = entering;
+            continue;
+        };
+        if entering {
+            if let Some((&left, &right)) = spans.range(..=col).next_back()
+                && col <= right
+            {
+                spans.remove(&left);
+                if left < col { spans.insert(left, col - 1); }
+                if right > col { spans.insert(col + 1, right); }
+            }
+        } else {
+            let mut left = col;
+            if let Some((&a, &b)) = spans.range(..col).next_back()
+                && b + 1 == col
+            {
+                spans.remove(&a);
+                left = a;
+            }
+            let right = spans.remove(&(col + 1)).unwrap_or(col);
+            spans.insert(left, right);
+        }
+    }
+    Some(mask)
+}
+
 /// Ctrl+D / Ctrl+R：用选区首行（首列）填满整个选区，公式按位移调整（自动跳过筛选隐藏行）；
 /// 单行按 Ctrl+D 时从上方最近可见行复制到当前行，单列按 Ctrl+R 时从左侧一列复制到当前列（Excel 同款）。
 pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
@@ -879,6 +996,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             let Some(src_row) = src_row else {
                 return;
             };
+            let sh = host.ctx_mut().wb.sheet(si);
+            if !fill_line_uses_anchors(sh, (src_row, c1, src_row, c2))
+                || !fill_line_uses_anchors(sh, (r1, c1, r1, c2))
+            {
+                *host.ctx_mut().status = "填充源或目标包含合并单元格的非首格，请调整选区".into();
+                return;
+            }
             let gate = sheetcore::undo::rect_keys(r1, c1, r1, c2);
             if host.rect_overlaps_any_pivot(si, (r1, c1, r1, c2)) {
                 *host.ctx_mut().status = "不能在数据透视表区域内填充".into();
@@ -1047,6 +1171,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 return;
             }
             let src_col = c1 - 1;
+            let sh = host.ctx_mut().wb.sheet(si);
+            if !fill_line_uses_anchors(sh, (r1, src_col, r2, src_col))
+                || !fill_line_uses_anchors(sh, (r1, c1, r2, c1))
+            {
+                *host.ctx_mut().status = "填充源或目标包含合并单元格的非首格，请调整选区".into();
+                return;
+            }
             let row_count = (r2 - r1 + 1) as u64;
             let in_room = host.in_room();
             if in_room && row_count > 200_000 {
@@ -1440,6 +1571,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         };
         (has_hidden, src_row)
     };
+    let has_merges = match check_fill_merges(
+        host.ctx_mut().wb.sheet(si), (src_row, c1, r2, c2), down,
+    ) {
+        Ok(found) => found,
+        Err(reason) => {
+            *host.ctx_mut().status = reason.into();
+            return;
+        }
+    };
     let fill_rect_check = if down {
         (src_row + 1, c1, r2, c2)
     } else {
@@ -1459,7 +1599,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             return;
         }
         let w = c2 - c1 + 1;
-        let (vis_rows, down_dv, down_plan, carry_dv, styles_change) = {
+        let (vis_rows, down_dv, down_plan, right_mask, carry_dv, styles_change) = {
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(si);
             let mapped = MappedRows::visible_in_range(
@@ -1481,7 +1621,8 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 } else {
                     multi_col_fill_right_styles_change(sh, c1, c1 + 1, c2, &vis_rows)
                 };
-            let down_plan = down
+            let mut mask = fill_validation_mask(sh, fill_rect, (src_row, c1, r2, c2), &vis_rows, down);
+            let mut down_plan = down
                 .then(|| {
                     CellTransferPlan::for_fill(
                         policy,
@@ -1497,6 +1638,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     )
                 })
                 .flatten();
+            if let Some(plan) = &mut down_plan {
+                plan.write_mask = mask.take();
+            }
             let down_dv = down.then(|| {
                 clipboard::CopiedValidations::capture(sh, (src_row, c1, src_row, c2), None, None)
             });
@@ -1512,7 +1656,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         &vis_rows,
                     )
                 };
-            (vis_rows, down_dv, down_plan, carry_dv, styles_change)
+            (vis_rows, down_dv, down_plan, mask, carry_dv, styles_change)
         };
         if vis_rows.is_empty() {
             *host.ctx_mut().status = "选区内没有可填充的可见单元格（筛选隐藏行已保留）".into();
@@ -1571,6 +1715,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                         }
                                     }
                                     for row in rows_to_clear {
+                                        if has_merges && !fill_anchor(sh, row, col) { continue; }
                                         let before_state = sh.input_state(row, col);
                                         let before_is_spill = before_state.is_spill_tail();
                                         let before_cell =
@@ -1601,6 +1746,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                     }
                                 } else {
                                     for row in vr1..=vr2 {
+                                        if has_merges && !fill_anchor(sh, row, col) { continue; }
                                         let before_state = sh.input_state(row, col);
                                         let before_is_spill = before_state.is_spill_tail();
                                         let before_cell =
@@ -1638,6 +1784,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 && sh.iter_rect((vr1, col, vr2, col)).next().is_none()
                             {
                                 for row in vr1..=vr2 {
+                                    if has_merges && !fill_anchor(sh, row, col) { continue; }
                                     let before_style = sh.style_of(row, col);
                                     if source.is_blank() && before_style == src_sid {
                                         continue;
@@ -1666,6 +1813,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 continue;
                             }
                             for row in vr1..=vr2 {
+                                if has_merges && !fill_anchor(sh, row, col) { continue; }
                                 let after = Cell {
                                     value: source.value.clone(),
                                     formula: source.formula.as_deref().map(|f| {
@@ -1723,6 +1871,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             && sh.iter_rect((row, c1 + 1, row, c2)).next().is_none()
                         {
                             for col in (c1 + 1)..=c2 {
+                                if has_merges && !fill_anchor(sh, row, col) { continue; }
                                 let before_style = sh.style_of(row, col);
                                 if source.is_blank() && before_style == src_sid {
                                     continue;
@@ -1751,6 +1900,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             return;
                         }
                         for col in (c1 + 1)..=c2 {
+                            if has_merges && !fill_anchor(sh, row, col) { continue; }
                             let after = Cell {
                                 value: source.value.clone(),
                                 formula: source.formula.as_deref().map(|f| {
@@ -1816,6 +1966,12 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 if carry_dv {
                     if let (Some(dv), Some(plan)) = (&down_dv, &down_plan) {
                         dv.paste_plan(sh, plan);
+                    } else if let Some(bands) = &right_mask {
+                        for &(a, left, b, right) in bands {
+                            clipboard::CopiedValidations::fill_horizontal_intervals(
+                                sh, c1, left, right, &[(a, b)],
+                            );
+                        }
                     } else {
                         clipboard::CopiedValidations::fill_horizontal_intervals(
                             sh,
@@ -1884,7 +2040,14 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     }
     let vis_intervals = mapped_rows.intervals();
     let dst_c1 = if down { c1 } else { c1 + 1 };
-    let gate = mapped_rows.keys(dst_c1, c2);
+    let mut gate = mapped_rows.keys(dst_c1, c2);
+    if has_merges {
+        let sh = host.ctx_mut().wb.sheet(si);
+        gate.retain(|&(r, c)| fill_anchor(sh, r, c));
+        if gate.is_empty() {
+            return;
+        }
+    }
     let runs_change = fill_runs_change(
         host.ctx_mut().wb.sheet(si), &vis_intervals, dst_c1, c2, if down { src_row } else { c1 }, down,
     );
@@ -1913,7 +2076,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             .unwrap_or_default()
     });
     let w = c2 - c1 + 1;
-    let Some(dv_plan) = (if down {
+    let Some(mut dv_plan) = (if down {
         CellTransferPlan::for_fill(
             policy,
             si,
@@ -1943,6 +2106,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     let (dv_clip, carry_dv) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
+        dv_plan.write_mask = fill_validation_mask(sh, fill_rect_check, (src_row, c1, r2, c2), &vis_intervals, down);
         let dv_clip = if down {
             clipboard::CopiedValidations::capture(sh, (src_row, c1, src_row, c2), None, None)
         } else {
@@ -2728,7 +2892,8 @@ pub(crate) fn apply_style_preset(host: &mut impl FillOpHost, kind: &str) {
 #[allow(dead_code)]
 pub(crate) fn fill_down(host: &mut impl FillOpHost) {
     let (r1, c1, r2, c2) = host.sel_rect();
-    if r2 <= r1 {
+    let ctx = host.ctx_mut();
+    if r2 <= r1 || ctx.wb.sheet(ctx.sheet_idx).any_merge_overlapping_rect(r1, c1, r2, c2) {
         fill_cmd(host, true);
         return;
     }

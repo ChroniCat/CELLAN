@@ -3216,6 +3216,269 @@ fn ctrl_d_fills_down_and_ctrl_r_fills_right() {
 }
 
 #[test]
+fn merged_fill_shortcuts_preserve_sum_history_and_reopen() {
+    let env = crate::test_env::TestEnv::new("merged-fill-sum");
+    for down in [true, false] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let (anchor, tail, key, sum, file) = if down {
+            ((2, 1), (3, 1), egui::Key::D, "=SUM(B2:B4)", "down.xlsx")
+        } else {
+            ((1, 2), (1, 3), egui::Key::R, "=SUM(B2:D2)", "right.xlsx")
+        };
+        let sh = app.wb.sheet_mut(0);
+        sh.set(1, 1, number(10.));
+        sh.set(0, 4, formula(sum));
+        sh.merge_range(anchor.0, anchor.1, tail.0, tail.1);
+        sh.dv.push(dv_rule(sheetcore::dv::DvStyle::Stop, true));
+        app.recalc_all_and_deps_adaptive();
+        run_grid_frame(&mut app, &ctx, vec![]);
+        let (cols, rows) = app.view_axes();
+        let center = |r, c| egui::pos2(
+            HEAD_W + cols.pos(c) + cols.size(c) * 0.5,
+            HEAD_H + rows.pos(r) + rows.size(r) * 0.5,
+        );
+        drag_grid(&mut app, &ctx, center(1, 1), center(anchor.0, anchor.1));
+        assert_eq!(app.sel_rect(), (1, 1, tail.0, tail.1));
+        run_keys(&mut app, &ctx, vec![ctrl_key_event(key)]);
+        let check = |sh: &sheetcore::Sheet| {
+            assert_eq!(sh.value(anchor.0, anchor.1), Value::Number(10.));
+            assert!(sh.input_state(tail.0, tail.1).is_empty());
+            assert_eq!(sh.value(0, 4), Value::Number(20.));
+            assert_eq!(sh.merge_at(tail.0, tail.1), Some((anchor.0, anchor.1, tail.0, tail.1)));
+            let validated = |(r, c)| sh.dv.iter().any(|rule| rule.ranges.iter()
+                .any(|&(a, b, z, d)| a <= r && r <= z && b <= c && c <= d));
+            assert!(validated(anchor));
+            assert!(!validated(tail));
+        };
+        check(app.wb.sheet(0));
+        assert_eq!(app.undo.depth(), (1, 0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Number(10.));
+        assert!(app.wb.sheet(0).input_state(anchor.0, anchor.1).is_empty());
+        app.do_undo(true);
+        check(app.wb.sheet(0));
+        let path = env.path(file);
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let mut reopened = sheetcore::xlsx::load(&path).unwrap();
+        sheetcore::formula::recalc_all(&mut reopened);
+        check(reopened.sheet(0));
+    }
+}
+
+#[test]
+fn merged_fill_bounds_and_conflicts_are_atomic() {
+    let _env = crate::test_env::TestEnv::new("merged-fill-conflicts");
+    let mut app = app();
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, number(10.));
+    sh.set(0, 1, number(20.));
+    sh.set(1, 0, number(99.));
+    sh.merge_range(1, 0, 1, 1);
+    sh.merge_range(3, 0, 4, 0);
+    app.wb.dirty = false;
+    let generation = app.doc_gen;
+    for (from, to, down) in [
+        ((0, 0), (2, 1), true),  // two columns would supply the same merged target
+        ((1, 0), (1, 1), true),  // the single-row shortcut has the same conflict
+        ((0, 0), (3, 0), true),  // only part of a vertical merge
+        ((3, 1), (4, 1), false), // the source to the left includes a covered cell
+        ((5, 0), (5, 0), true),  // the source above is covered
+    ] {
+        app.sel = from;
+        app.sel_end = to;
+        app.fill_cmd(down);
+        assert!(app.status.contains("合并"), "{}", app.status);
+        assert_eq!(app.doc_gen, generation);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(99.));
+        assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
+    }
+    // A click on just the anchor can still receive a single input.
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.fill_cmd(true);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.));
+    assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
+}
+
+#[test]
+fn merged_fill_handle_counts_visible_anchors_and_guards_reapply() {
+    use crate::fill_seq::FillMode;
+    let _env = crate::test_env::TestEnv::new("merged-fill-handle");
+    let mut single = app();
+    single.wb.sheet_mut(0).set(0, 0, number(12.));
+    single.wb.sheet_mut(0).merge_range(0, 0, 0, 1);
+    single.sel = (0, 0);
+    single.sel_end = single.sel;
+    single.wb.dirty = false;
+    assert!(!single.fill_to_checked(2, true), "{}", single.status);
+    assert!(single.status.contains("合并"));
+    assert!(single.wb.sheet(0).input_state(1, 0).is_empty());
+    assert_eq!(single.undo.depth(), (0, 0));
+    assert!(!single.wb.dirty);
+    assert!(single.editor.last_fill.is_none());
+    for down in [true, false] {
+        let mut app = app();
+        let coord = |n| if down { (n, 0) } else { (0, n) };
+        let (a, b) = coord(1);
+        let (z, d) = coord(2);
+        let (last_r, last_c) = coord(3);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(5.));
+        sh.merge_range(a, b, z, d);
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        assert!(!app.smart_fill_to_mode_checked(1, down, FillMode::FillSeries, true));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(app.smart_fill_to_mode_checked(3, down, FillMode::FillSeries, true));
+        assert_eq!(app.wb.sheet(0).value(a, b), Value::Number(6.));
+        assert!(app.wb.sheet(0).input_state(z, d).is_empty());
+        assert_eq!(app.wb.sheet(0).value(last_r, last_c), Value::Number(7.));
+        app.reapply_last_fill(FillMode::CopyCells);
+        assert_eq!(app.wb.sheet(0).value(a, b), Value::Number(5.));
+        assert!(app.wb.sheet(0).input_state(z, d).is_empty());
+        let depth = app.undo.depth();
+        app.wb.sheet_mut(0).unmerge_range(a, b, z, d);
+        app.wb.sheet_mut(0).merge_range(z, d, last_r, last_c);
+        app.reapply_last_fill(FillMode::FillSeries);
+        assert!(app.status.contains("已改变"), "{}", app.status);
+        assert_eq!(app.undo.depth(), depth);
+        assert_eq!(app.wb.sheet(0).value(a, b), Value::Number(5.));
+        assert!(app.wb.sheet(0).input_state(z, d).is_empty());
+    }
+}
+
+#[test]
+fn merged_fill_handle_format_preflight_uses_same_anchors_as_writer() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::{richtext::RichRun, style::CellStyle};
+    let _env = crate::test_env::TestEnv::new("merged-fill-style-gate");
+    for vertical in [true, false] {
+        for case in ["changed", "unchanged", "rich"] {
+            let mut app = app();
+            let coord = |n| if vertical { (n, 0) } else { (0, n) };
+            let red = app.wb.styles.intern(CellStyle {
+                locked: false, fill: Some([220, 0, 0]), ..Default::default()
+            });
+            let blue = app.wb.styles.intern(CellStyle {
+                locked: false, fill: Some([0, 0, 220]), ..Default::default()
+            });
+            let sh = app.wb.sheet_mut(0);
+            let (r2, c2) = coord(1);
+            let (r3, c3) = coord(2);
+            let (r4, c4) = coord(3);
+            let (r5, c5) = coord(4);
+            sh.set(0, 0, text("甲"));
+            sh.set(r2, c2, text("乙"));
+            sh.set(r3, c3, text("原值"));
+            sh.set(r5, c5, text("保留"));
+            sh.merge_range(r3, c3, r4, c4);
+            sh.set_style(0, 0, red);
+            sh.set_style(r2, c2, blue);
+            sh.set_style(r3, c3, red);
+            sh.set_style(r4, c4, if case == "changed" { blue } else { red });
+            sh.set_style(r5, c5, if case == "changed" { red } else { blue });
+            if case == "rich" {
+                sh.rich.insert((r2, c2), vec![RichRun { bold: true, ..RichRun::plain("乙") }]);
+            }
+            sh.protection = Some(Default::default());
+            app.sel = (0, 0);
+            app.sel_end = (r2, c2);
+            app.wb.dirty = false;
+            let generation = app.doc_gen;
+            let ok = app.smart_fill_to_mode_checked(4, vertical, FillMode::CopyCells, true);
+            let sh = app.wb.sheet(0);
+            assert!(sh.input_state(r4, c4).is_empty());
+            assert!(sh.rich.get(&(r5, c5)).is_none());
+            if case == "unchanged" {
+                assert!(ok, "{}", app.status);
+                assert_eq!(sh.value(r5, c5), text("乙").value);
+                assert_eq!(sh.style_of(r4, c4), red);
+                assert_eq!(app.undo.depth(), (1, 0));
+            } else {
+                assert!(!ok && app.status.contains("受保护"), "{case}: {}", app.status);
+                assert_eq!(sh.value(r3, c3), text("原值").value);
+                assert_eq!(sh.value(r5, c5), text("保留").value);
+                assert_eq!(sh.style_of(r5, c5), if case == "changed" { red } else { blue });
+                assert_eq!(app.undo.depth(), (0, 0));
+                assert_eq!(app.doc_gen, generation);
+                assert!(!app.wb.dirty);
+                assert!(app.editor.last_fill.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn merged_fill_cow_threshold_and_collaboration_skip_covered_inputs() {
+    let env = crate::test_env::TestEnv::new("merged-fill-cow-room");
+    // The first merge starts in the source, the other spans are staggered
+    // across columns. A separate validation outside the fill needs no mask.
+    let mut masked = app();
+    let sh = masked.wb.sheet_mut(0);
+    sh.merge_range(0, 0, 2, 0);
+    sh.merge_range(1, 1, 4, 1);
+    sh.merge_range(2, 2, 3, 2);
+    sh.merge_range(4, 0, 5, 0);
+    let mut rule = dv_rule(sheetcore::dv::DvStyle::Stop, true);
+    rule.ranges = vec![(0, 6, 0, 6)];
+    sh.dv.push(rule);
+    let targets = [(1, 2), (4, 6)];
+    let mask = |sh: &sheetcore::Sheet| crate::fill_ops::fill_validation_mask(
+        sh, (1, 0, 6, 2), (0, 0, 0, 2), &targets, true,
+    );
+    assert!(mask(sh).is_none());
+    sh.dv[0].ranges = vec![(0, 0, 0, 2)];
+    let bands = mask(sh).unwrap();
+    for row in 1..=6 {
+        for col in 0..=2 {
+            assert_eq!(
+                sheetcore::transfer::touches_cuts((row, col, row, col), &bands),
+                row != 3 && crate::fill_ops::fill_anchor(sh, row, col),
+                "row={row}, col={col}, bands={bands:?}",
+            );
+        }
+    }
+    let threshold = sheetcore::undo::COW_BATCH_THRESHOLD as u32;
+    for height in [threshold - 1, threshold, threshold + 1] {
+        let mut app = app();
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(4.));
+        sh.merge_range(height - 2, 0, height - 1, 0);
+        app.sel = (0, 0);
+        app.sel_end = (height - 1, 0);
+        app.fill_cmd(true);
+        assert_eq!(app.wb.sheet(0).value(height - 2, 0), Value::Number(4.));
+        assert!(app.wb.sheet(0).input_state(height - 1, 0).is_empty());
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).input_state(height - 2, 0).is_empty());
+    }
+    let mut wide = app();
+    wide.wb.sheet_mut(0).set(0, 0, number(8.));
+    wide.wb.sheet_mut(0).merge_range(0, 1, 0, 2);
+    wide.sel = (0, 0);
+    wide.sel_end = (threshold / 3, 2);
+    wide.fill_cmd(false);
+    assert_eq!(wide.wb.sheet(0).value(0, 1), Value::Number(8.));
+    assert!(wide.wb.sheet(0).input_state(0, 2).is_empty());
+
+    let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+        wb.sheet_mut(0).set(0, 2, number(17.));
+        wb.sheet_mut(0).merge_range(1, 2, 2, 2);
+    });
+    host.sel = (0, 2);
+    host.sel_end = (2, 2);
+    host.fill_cmd(true);
+    crate::data_reorder::until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(1, 2) == Value::Number(17.));
+    for app in [&host, &guest] {
+        assert!(app.wb.sheet(0).input_state(2, 2).is_empty());
+        assert_eq!(app.wb.sheet(0).merge_at(2, 2), Some((1, 2, 2, 2)));
+    }
+}
+
+#[test]
 fn fill_shortcut_and_handle_preserve_reference_spelling_and_errors() {
     let _env = crate::test_env::TestEnv::new("fill-reference-template");
     let mut app = app();

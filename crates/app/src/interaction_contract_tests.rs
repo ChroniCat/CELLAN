@@ -1085,6 +1085,132 @@ impl FragmentedSelectionFixture {
 // ============================================================================
 
 #[test]
+fn interaction_contract_merge_ctrl_copy_preserves_all_blocks_on_paste() {
+    let mut fx = DirtyFinanceSheetFixture::new("merge-ctrl-paste", 1.);
+    let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+    let sh = fx.app.wb.sheet_mut(0);
+    for r in [9, 11, 13] {
+        sh.set(r, 2, cell_num(r as f64));
+        sh.merge_range(r, 2, r + 1, 3);
+        sh.merge_range(r, 5, r + 1, 6);
+    }
+    fx.settle(2);
+    for r in [9, 11, 13] {
+        fx.click_pos(fx.cell_center(r, 2), if r == 9 { Modifiers::NONE } else { ctrl });
+    }
+    assert_eq!(fx.app.sel_rects(), vec![(9, 2, 10, 3), (11, 2, 12, 3), (13, 2, 14, 3)]);
+    fx.press_key(Key::C, ctrl);
+    let stamp = fx.app.clipboard.clip_stamp.clone().expect("multi-area clipboard");
+    fx.click_pos(fx.cell_center(9, 5), Modifiers::NONE);
+    fx.run_full_frame(vec![egui::Event::Paste(stamp)], ctrl);
+    for r in [9, 11, 13] {
+        let sh = fx.app.wb.sheet(0);
+        assert_eq!(sh.value(r, 5), Value::Number(r as f64));
+        assert_eq!(sh.merge_at(r, 5), Some((r, 5, r + 1, 6)));
+    }
+}
+
+#[test]
+fn interaction_contract_merge_jump_replaces_selection_only_on_success() {
+    let mut fx = DirtyFinanceSheetFixture::new("merge-jump-replace", 1.0);
+    let sh = fx.app.wb.sheet_mut(0);
+    sh.unmerge_range(0, 0, 0, 5);
+    sh.set(0, 0, cell_num(10.));
+    sh.set(1, 0, cell_num(20.));
+    sh.set(1, 1, cell_num(30.));
+    sh.set(1, 2, Cell::default());
+    sh.merge_range(1, 1, 1, 2);
+    sh.filter = None;
+    fx.settle(2);
+    let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+    let reverse = |fx: &mut DirtyFinanceSheetFixture| {
+        fx.drag_full(fx.cell_center(1, 1), fx.cell_center(0, 0), Modifiers::NONE);
+        assert_eq!(fx.app.sel_rect(), (0, 0, 1, 2));
+        assert!(fx.app.interaction.nav_rect.is_some());
+    };
+    for (key, mods) in [(Key::Home, Modifiers::NONE), (Key::ArrowLeft, ctrl)] {
+        reverse(&mut fx);
+        fx.press_key(key, mods);
+        assert_eq!(fx.app.sel_rect(), (1, 0, 1, 0), "{key:?} 应仅选中 A2");
+        assert!(fx.app.interaction.nav_rect.is_none());
+    }
+    reverse(&mut fx);
+    let before = (fx.app.sel, fx.app.sel_end, fx.app.interaction.nav_rect);
+    let mut protection = sheetcore::protection::SheetProtection::new_with_password("pw");
+    protection.perms.select_locked = false;
+    protection.perms.select_unlocked = false;
+    fx.app.wb.sheet_mut(0).protection = Some(protection);
+    for mods in [Modifiers::NONE, ctrl, Modifiers::SHIFT] {
+        fx.press_key(Key::Home, mods);
+        assert_eq!((fx.app.sel, fx.app.sel_end, fx.app.interaction.nav_rect), before);
+    }
+    fx.app.wb.sheet_mut(0).protection = None;
+    fx.press_key(Key::Home, ctrl);
+    assert_eq!(fx.app.sel_rect(), (0, 0, 0, 0));
+    fx.press_key(Key::Delete, Modifiers::NONE);
+    let sh = fx.app.wb.sheet(0);
+    assert_eq!(sh.value(0, 0), Value::Empty);
+    assert_eq!(sh.value(1, 0), Value::Number(20.));
+    assert_eq!(sh.value(1, 1), Value::Number(30.));
+    assert_eq!(sh.merge_at(1, 2), Some((1, 1, 1, 2)));
+    assert!(fx.app.apply_undo(false));
+    assert_eq!(fx.app.wb.sheet(0).value(0, 0), Value::Number(10.));
+}
+
+#[test]
+fn interaction_contract_merge_shift_shrinks_across_entire_edge() {
+    let mut fx = DirtyFinanceSheetFixture::new("merge-shrink-edge", 1.0);
+    let sh = fx.app.wb.sheet_mut(0);
+    sh.merge_range(9, 2, 9, 3); // C10:D10，移动的尾角在第 11 行
+    sh.merge_range(9, 5, 10, 5); // F10:F11，移动的尾角在 G 列
+    fx.settle(2);
+    for (from, to, key, expected) in [
+        ((9, 1), (10, 3), Key::ArrowLeft, (9, 1, 10, 1)),
+        ((9, 4), (10, 2), Key::ArrowRight, (9, 4, 10, 4)),
+        ((8, 5), (10, 6), Key::ArrowUp, (8, 5, 8, 6)),
+        ((11, 5), (9, 6), Key::ArrowDown, (11, 5, 11, 6)),
+    ] {
+        fx.drag_full(fx.cell_center(from.0, from.1), fx.cell_center(to.0, to.1), Modifiers::NONE);
+        assert_eq!(fx.app.sel_rect(), grid::normalize_cell_rect(from, to));
+        fx.press_key(key, Modifiers::SHIFT);
+        assert_eq!(fx.app.sel, from);
+        assert_eq!(fx.app.sel_rect(), expected, "{key:?} 应一次越过整条边上的合并块");
+    }
+    // C10:D10 跨过锚点 C9 所在列，退到 C11 时仍须高亮 D 列，下一步能继续向左。
+    fx.drag_full(fx.cell_center(8, 2), fx.cell_center(10, 3), Modifiers::NONE);
+    fx.press_key(Key::ArrowLeft, Modifiers::SHIFT);
+    assert_eq!(fx.app.sel_rect(), (8, 2, 10, 3));
+    assert_eq!(fx.app.sel_end, (10, 2));
+    fx.press_key(Key::ArrowLeft, Modifiers::SHIFT);
+    assert_eq!(fx.app.sel_rect(), (8, 1, 10, 3));
+}
+
+#[test]
+fn interaction_contract_reverse_merge_survives_sheet_switch() {
+    let mut fx = DirtyFinanceSheetFixture::new("merge-sheet-switch", 1.0);
+    fx.app.wb.sheet_mut(0).merge_range(11, 2, 11, 3);
+    fx.drag_full(fx.cell_center(11, 2), fx.cell_center(9, 1), Modifiers::NONE);
+    assert_eq!(fx.app.sel_rect(), (9, 1, 11, 3));
+    let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+    fx.press_key(Key::PageDown, ctrl);
+    assert_eq!(fx.app.sheet_idx, 1);
+    assert!(fx.app.interaction.nav_rect.is_none());
+    fx.press_key(Key::PageUp, ctrl);
+    assert_eq!(fx.app.sheet_idx, 0);
+    assert_eq!((fx.app.sel, fx.app.sel_end), ((11, 2), (9, 1)));
+    assert_eq!(fx.app.sel_rect(), (9, 1, 11, 3));
+    fx.press_key(Key::PageDown, Modifiers::SHIFT);
+    let paged = fx.app.sel_rect();
+    assert!(paged.2 > 11 && paged.3 >= 3, "分页扩选不能截断起始合并块 {paged:?}");
+    fx.press_key(Key::PageUp, Modifiers::SHIFT);
+    assert_eq!(fx.app.sel_rect(), (9, 1, 11, 3));
+    fx.press_key(Key::Home, Modifiers::SHIFT);
+    assert_eq!(fx.app.sel_rect(), (9, 0, 11, 3), "扩至 A10 后仍须包括 D 列");
+    fx.press_key(Key::Home, Modifiers { shift: true, ..ctrl });
+    assert_eq!(fx.app.sel_rect(), (0, 0, 11, 5), "Ctrl+Shift+Home 应闭合 A1:F1 标题");
+}
+
+#[test]
 fn interaction_contract_reverse_merge_goto_blanks_fill_and_no_match() {
     let mut fx = DirtyFinanceSheetFixture::new("contract-reverse-merge-goto", 1.0);
     // B10:D12 的右下角为 C12:D12，D10:D11 是反向选区闭合后才覆盖的空格。

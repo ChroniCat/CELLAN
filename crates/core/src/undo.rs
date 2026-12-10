@@ -261,6 +261,44 @@ fn plan_merge_diff(
     add: &[(u32, u32, u32, u32)],
     remove: &[(u32, u32, u32, u32)],
 ) -> Option<(crate::merges::Merges, Vec<((u32, u32, u32, u32), bool)>)> {
+    // Large multi-area pastes and their inverse must not repeatedly shift the
+    // entire vector or compare every incoming block with every previous one.
+    if add.len() + remove.len() > 32 {
+        use std::collections::{HashMap, HashSet};
+        let mut removals = HashMap::new();
+        for &rect in remove {
+            *removals.entry(rect).or_insert(0usize) += 1;
+        }
+        let mut next = Vec::with_capacity(sheet.merges.len() + add.len());
+        for &rect in &sheet.merges {
+            if let Some(count) = removals.get_mut(&rect)
+                && *count > 0
+            {
+                *count -= 1;
+            } else {
+                next.push(rect);
+            }
+        }
+        if removals.values().any(|&n| n != 0) {
+            return None;
+        }
+        let kept = next.len();
+        if !add.is_empty() {
+            let mut seen: HashSet<_> = next.iter().copied().collect();
+            next.extend(add.iter().copied().filter(|&rect| seen.insert(rect)));
+            let incoming = &next[kept..];
+            // Existing unrelated blocks may come from a legacy document.
+            // Validate only collisions involving an actual new addition.
+            if !crate::merges::are_disjoint(incoming)
+                || crate::merges::groups_overlap(next[..kept].iter().copied(), incoming.iter().copied())
+            {
+                return None;
+            }
+        }
+        let changed = remove.iter().map(|&r| (r, false))
+            .chain(next[kept..].iter().map(|&r| (r, true))).collect();
+        return Some((next.into(), changed));
+    }
     let mut next = sheet.merges.clone();
     let mut changed = Vec::new();
     for r in remove {
@@ -6671,6 +6709,33 @@ pub(crate) fn capture_with(
 mod tests {
     use super::*;
     use crate::model::{Value, Workbook};
+
+    #[test]
+    fn merge_diff_batch_preserves_order_duplicates_and_atomic_conflicts() {
+        for n in [31u32, 32, 33, 10_000] {
+            let mut sheets = [Sheet::new("Blocks")];
+            let blocks: Vec<_> = (0..n).map(|r| (r, 1, r, 2)).collect();
+            let edit = MergeEdit::between(0, &[], &blocks).unwrap();
+            let other = (0, 5, n, 5);
+            sheets[0].merges.push(other);
+            let changes = edit.apply(&mut sheets, true).unwrap();
+            assert_eq!(changes.len(), blocks.len());
+            assert_eq!(sheets[0].merges[0], other);
+            assert_eq!(&sheets[0].merges[1..], &blocks);
+            assert!(edit.apply(&mut sheets, true).unwrap().is_empty());
+            assert_eq!(edit.apply(&mut sheets, false).unwrap().len(), blocks.len());
+            assert_eq!(sheets[0].merges, vec![other]);
+            assert!(edit.apply(&mut sheets, false).is_none());
+            let conflict = (n - 1, 2, n - 1, 3);
+            sheets[0].merges.push(conflict);
+            assert!(edit.apply(&mut sheets, true).is_none());
+            assert_eq!(sheets[0].merges, vec![other, conflict]);
+            let mut overlapping = blocks.clone();
+            overlapping.push(conflict);
+            assert!(plan_merge_diff(&sheets[0], &overlapping, &[conflict]).is_none());
+            assert!(plan_merge_diff(&sheets[0], &blocks, &[conflict, conflict]).is_none());
+        }
+    }
 
     #[test]
     fn matching_text_with_different_readings_is_an_undoable_edit() {

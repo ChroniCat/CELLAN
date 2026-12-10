@@ -21,6 +21,44 @@ fn html_escape(s: &str) -> String {
     out
 }
 
+/// 多选区已验证为行列的笛卡尔积。按实际复制的行列压紧合并坐标，
+/// 保留原剪贴板原点，供普通粘贴、平铺和筛选目标共用同一套平移逻辑。
+fn compact_selection_merges(
+    sheet: &sheetcore::Sheet,
+    origin: (u32, u32),
+    rows: &[u32],
+    cols: &[u32],
+) -> Option<Vec<crate::grid::CellRect>> {
+    let mut out = Vec::new();
+    if sheet.merges.is_empty() {
+        return Some(out);
+    }
+    let bounds = (*rows.first()?, *cols.first()?, *rows.last()?, *cols.last()?);
+    for (top, left, bottom, right) in sheet.merges.overlapping_rect(
+        bounds.0, bounds.1, bounds.2, bounds.3,
+    ) {
+        let r = rows.partition_point(|&row| row < top);
+        let c = cols.partition_point(|&col| col < left);
+        if rows.get(r).is_none_or(|&row| row > bottom)
+            || cols.get(c).is_none_or(|&col| col > right)
+        {
+            continue;
+        }
+        // 端点都入选也可能缺少中间行列，不能把被筛掉或未选中的数据合入新块。
+        let dr = bottom - top;
+        let dc = right - left;
+        if rows[r] != top || cols[c] != left
+            || rows.get(r + dr as usize) != Some(&bottom)
+            || cols.get(c + dc as usize) != Some(&right)
+        {
+            return None;
+        }
+        let (a, b) = (origin.0 + r as u32, origin.1 + c as u32);
+        out.push((a, b, a + dr, b + dc));
+    }
+    Some(out)
+}
+
 impl SheetApp {
     /// 选区 → Excel/WPS 可粘贴的 HTML 表格（含合并、字体、填充、边框、对齐、公式）。
     pub(crate) fn selection_html(&self, si: usize, rect: (u32, u32, u32, u32)) -> String {
@@ -364,13 +402,20 @@ impl SheetApp {
                     cells.push(row);
                 }
             }
-            let source_cols = (col_bands.len() > 1).then_some(cols_list);
             if cells.is_empty() {
                 self.status = "多重选区内没有可复制的可见单元格".into();
                 return;
             }
             let h = cells.len() as u32;
             let w = cells[0].len() as u32;
+            let (r_min, c_min) = (row_bands[0].0, col_bands[0].0);
+            let Some(merges) = compact_selection_merges(
+                self.wb.sheet(si), (r_min, c_min), &source_rows, &cols_list,
+            ) else {
+                self.status = "多重选区只包含部分合并单元格，请选中完整合并区域后复制".into();
+                return;
+            };
+            let source_cols = (col_bands.len() > 1).then_some(cols_list);
             ctx.copy_text(tsv.clone());
             self.retire_previous_clipboard();
             self.clipboard.clip_stamp = Some(tsv);
@@ -380,8 +425,6 @@ impl SheetApp {
             self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clipboard.clip_copied_at = Some(std::time::Instant::now());
             self.clipboard.clip_pic = None;
-            let r_min = rects.iter().map(|x| x.0).min().unwrap_or(0);
-            let c_min = rects.iter().map(|x| x.1).min().unwrap_or(0);
             self.capture_clip_metadata(
                 si,
                 (r_min, c_min, r_min + h - 1, c_min + w - 1),
@@ -395,7 +438,7 @@ impl SheetApp {
                 source_rows: Some(source_rows),
                 source_cols,
                 cells,
-                merges: Vec::new(),
+                merges,
                 cut: false,
             });
             self.status = format!("已合并复制 {} 个区域（{h} 行 × {w} 列）", rects.len());

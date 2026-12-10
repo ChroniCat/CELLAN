@@ -282,6 +282,7 @@ pub(crate) trait StructuralOpsHost {
     fn prot_denied(&mut self, op: ProtOp, what: &str) -> bool;
     fn sel_blocked_at(&self, r: u32, c: u32) -> bool;
     fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool;
+    fn extend_selection_to(&mut self, target: (u32, u32)) -> bool;
     fn block_selection(&mut self);
     fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool;
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
@@ -4639,6 +4640,50 @@ pub(crate) fn axis_step_visible(axis: &Axis, from: u32, max_idx: u32, forward: b
     from
 }
 
+/// Shift+方向键回缩时，移动边界上任一行/列的合并块都不能切开。
+/// 沿回缩方向按投影排序，一次跳过交错的合并块，避免每缩一格都重算整个闭包。
+pub(crate) fn shrink_selection_edge(
+    sheet: &Sheet,
+    (r1, c1, r2, c2): grid::CellRect,
+    axis: &Axis,
+    vertical: bool,
+    anchor: u32,
+    origin: u32,
+    mut target: u32,
+) -> u32 {
+    let forward = target > origin;
+    if target == origin || (forward && origin >= anchor) || (!forward && origin <= anchor) {
+        return target;
+    }
+    let (top, left, bottom, right) = if vertical {
+        (target, c1, target, c2)
+    } else {
+        (r1, target, r2, target)
+    };
+    if !sheet.merges.any_overlapping_rect(top, left, bottom, right) {
+        return target;
+    }
+    let max = if vertical { MAX_ROWS - 1 } else { MAX_COLS - 1 };
+    let mut merges = sheet.merges.overlapping_rect(r1, c1, r2, c2);
+    let project = |(top, left, bottom, right)| if vertical { (top, bottom) } else { (left, right) };
+    merges.sort_unstable_by_key(|&rect| {
+        let (lo, hi) = project(rect);
+        if forward { lo } else { !hi }
+    });
+    for rect in merges {
+        let (lo, hi) = project(rect);
+        if forward && lo < target && target <= hi {
+            target = axis_step_visible(axis, hi, max, true).min(anchor);
+        } else if !forward && lo <= target && target < hi {
+            target = axis_step_visible(axis, lo, max, false).max(anchor);
+        }
+        if target == anchor {
+            break;
+        }
+    }
+    target
+}
+
 /// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算）
 pub(crate) fn ensure_visible(host: &mut impl StructuralOpsHost) {
     let (r, c) = *host.ctx_mut().sel;
@@ -4742,14 +4787,23 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
         r = nr;
         moved += 1;
     }
+    let (r, c) = if extend { (r, c) } else { host.merge_anchor_at(r, c) };
     if extend {
-        if host.rect_sel_blocked(sel, (r, c)) {
+        // The same closure and protection checks as Shift+Arrow, before scrolling.
+        if !host.extend_selection_to((r, c)) {
+            return;
+        }
+    } else {
+        if host.sel_blocked_at(r, c) {
             host.block_selection();
             return;
         }
-    } else if host.sel_blocked_at(r, c) {
-        host.block_selection();
-        return;
+        let ctx = host.ctx_mut();
+        *ctx.nav_rect = None;
+        *ctx.sel = (r, c);
+        *ctx.sel_end = (r, c);
+        ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
     }
     {
         let ctx = host.ctx_mut();
@@ -4764,15 +4818,6 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
                 top = nt;
             }
             ctx.view.scroll.y = rows.pos(top);
-        }
-        *ctx.nav_rect = None;
-        if extend {
-            *ctx.sel_end = (r, c);
-        } else {
-            *ctx.sel = (r, c);
-            *ctx.sel_end = (r, c);
-            ctx.view.extra_sel.clear();
-            ctx.view.bump_extra_sel_rev();
         }
     }
     if extend {
@@ -4798,12 +4843,15 @@ pub(crate) fn remember_sheet_view(host: &mut impl StructuralOpsHost) {
 }
 
 pub(crate) fn remember_sheet_view_for(host: &mut impl StructuralOpsHost, id: u64) {
+    let bounds = host.sel_rect();
     let ctx = host.ctx_mut();
     ctx.view.sheet_views.insert(
         id,
         SheetViewState {
             sel: *ctx.sel,
             sel_end: *ctx.sel_end,
+            selection_bounds: (bounds != grid::normalize_cell_rect(*ctx.sel, *ctx.sel_end))
+                .then_some(bounds),
             extra_sel: ctx.view.extra_sel.clone(),
             scroll: ctx.view.scroll,
             zoom: ctx.view.zoom,
@@ -4884,7 +4932,7 @@ fn restore_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
     ctx.view.split_scroll = view.split_scroll;
     ctx.view.show_gridlines = persisted_grid;
     ctx.view.show_headings = persisted_head;
-    *ctx.nav_rect = None;
+    *ctx.nav_rect = view.selection_bounds;
     *ctx.dv_open = None;
 }
 
@@ -5627,6 +5675,12 @@ mod tests {
 
         fn rect_sel_blocked(&self, _a: (u32, u32), _b: (u32, u32)) -> bool {
             false
+        }
+
+        fn extend_selection_to(&mut self, target: (u32, u32)) -> bool {
+            self.sel_end = target;
+            self.nav_rect = None;
+            true
         }
 
         fn block_selection(&mut self) {}

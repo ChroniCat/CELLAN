@@ -37,6 +37,7 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "undo::tests::merge_diff_batch_preserves_order_duplicates_and_atomic_conflicts",
         "flashfill::planning::tests::flash_fill_source_scope_and_grouped_summaries",
         "flashfill::planning::tests::flash_fill_vertical_totals_and_unrelated_notes",
         "flashfill::planning::tests::flash_fill_parallel_order_sparse_retry_and_cancellation",
@@ -391,6 +392,20 @@ try {
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
         "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
+        "grid_render_cache::tests::merge_closure_bounds_work_on_long_chains_in_both_directions",
+        "grid_render_cache::tests::merge_closure_matches_fixed_point_for_cold_and_cached_selections",
+        "clipboard::regression_tests::multi_area_copy_compacts_merge_rows_and_columns_and_replays",
+        "clipboard::regression_tests::multi_area_copy_refuses_a_gap_inside_a_merge_before_replacing_clipboard",
+        "column_clip::tests::merged_full_columns_room_rejects_axis_changes_and_replays_sparse_styles",
+        "interaction_contract_tests::interaction_contract_merge_ctrl_copy_preserves_all_blocks_on_paste",
+        "interaction_contract_tests::interaction_contract_merge_jump_replaces_selection_only_on_success",
+        "interaction_contract_tests::interaction_contract_merge_shift_shrinks_across_entire_edge",
+        "interaction_contract_tests::interaction_contract_reverse_merge_survives_sheet_switch",
+        "edit_regression_tests::merged_fill_shortcuts_preserve_sum_history_and_reopen",
+        "edit_regression_tests::merged_fill_bounds_and_conflicts_are_atomic",
+        "edit_regression_tests::merged_fill_handle_format_preflight_uses_same_anchors_as_writer",
+        "edit_regression_tests::merged_fill_handle_counts_visible_anchors_and_guards_reapply",
+        "edit_regression_tests::merged_fill_cow_threshold_and_collaboration_skip_covered_inputs",
         "merged_cell_multi_select_drag_shift_ctrl_and_arrow_include_last_merge",
         "frozen_pane_selection_tint_and_border_render_above_frozen_bg_including_with_merges_and_scroll",
         "full_columns_copy_and_paste_succeed_with_straddling_and_contained_merges",

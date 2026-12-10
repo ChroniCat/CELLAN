@@ -37,6 +37,76 @@ fn paste(
 }
 
 #[test]
+fn multi_area_copy_compacts_merge_rows_and_columns_and_replays() {
+    let env = TestEnv::new("multi-area-merge");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    // Four blocks with gaps on both axes, plus an unrelated merge in the gap.
+    let sh = app.wb.sheet_mut(0);
+    for (r, c) in [(1, 1), (1, 5), (6, 1), (6, 5)] {
+        sh.merge_range(r, c, r + 1, c + 1);
+        sh.set(r, c, number((r * 10 + c) as f64));
+    }
+    sh.merge_range(3, 3, 4, 4);
+    sh.merge_range(10, 9, 13, 9);
+    app.doc.view.extra_sel = vec![(6, 1, 7, 2), (1, 5, 2, 6), (1, 1, 2, 2)];
+    app.doc.view.bump_extra_sel_rev();
+    app.sel = (6, 5);
+    app.sel_end = app.sel;
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+    assert_eq!(app.clipboard.clip.as_ref().unwrap().merges.len(), 4);
+    app.doc.view.extra_sel.clear();
+    app.doc.view.bump_extra_sel_rev();
+    app.sel = (10, 9);
+    app.sel_end = app.sel;
+    app.clip_paste(false, stamp.clone());
+    let check = |sh: &Sheet| {
+        for (r, c, value) in [(10, 9, 11.), (10, 11, 15.), (12, 9, 61.), (12, 11, 65.)] {
+            assert_eq!(sh.value(r, c), Value::Number(value));
+            assert_eq!(sh.merge_at(r, c), Some((r, c, r + 1, c + 1)));
+        }
+        assert_eq!(sh.merge_at(3, 3), Some((3, 3, 4, 4)));
+    };
+    check(app.wb.sheet(0));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).merge_at(10, 9), Some((10, 9, 13, 9)));
+    assert!(app.wb.sheet(0).value(10, 9).is_empty());
+    assert!(app.apply_undo(true));
+    check(app.wb.sheet(0));
+    let path = env.path("multi-merge.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    check(sheetcore::xlsx::load(&path).unwrap().sheet(0));
+
+    app.sel = (16, 9);
+    app.sel_end = app.sel;
+    app.clip_paste(true, stamp);
+    assert_eq!(app.wb.sheet(0).value(16, 9), Value::Number(11.));
+    assert!(app.wb.sheet(0).merge_at(16, 9).is_none());
+}
+
+#[test]
+fn multi_area_copy_refuses_a_gap_inside_a_merge_before_replacing_clipboard() {
+    let _env = TestEnv::new("multi-area-merge-gap");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    app.wb.sheet_mut(0).set(0, 0, number(42.));
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+    app.wb.sheet_mut(0).merge_range(1, 1, 3, 2);
+    app.doc.view.extra_sel = vec![(1, 1, 1, 2)];
+    app.doc.view.bump_extra_sel_rev();
+    app.sel = (3, 1);
+    app.sel_end = (3, 2);
+    app.clip_copy(false, &ctx);
+    assert!(app.status.contains("部分合并"), "{}", app.status);
+    assert_eq!(app.clipboard.clip_stamp, stamp);
+    assert_eq!(app.clipboard.clip.as_ref().unwrap().rect, (0, 0, 0, 0));
+}
+
+#[test]
 fn clipboard_data_validation_copies_empty_dropdown_and_persists_it() {
     use sheetcore::dv::{self, DataValidation, DvKind};
     let env = TestEnv::new("paste-empty-validation-list");
