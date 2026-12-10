@@ -667,7 +667,85 @@ pub fn draw_info_vector(p: &Painter, rect: Rect, color: Color32) {
     );
 }
 
-/// 纯矢量实心双四芒星 AI 图标（顶栏轻胶囊用，任意 DPI 下亚像素羽化抗锯齿）。
+fn append_star4_mesh(
+    mesh: &mut egui::epaint::Mesh,
+    center: Pos2,
+    r: f32,
+    pinch: f32,
+    ppp: f32,
+    eval_color: &dyn Fn(Pos2) -> Color32,
+) {
+    const SEG: usize = 6;
+    let k = r * pinch;
+    let quads: [(Vec2, Vec2, Vec2); 4] = [
+        (Vec2::new(0.0, -r), Vec2::new(k, -k), Vec2::new(r, 0.0)),
+        (Vec2::new(r, 0.0), Vec2::new(k, k), Vec2::new(0.0, r)),
+        (Vec2::new(0.0, r), Vec2::new(-k, k), Vec2::new(-r, 0.0)),
+        (Vec2::new(-r, 0.0), Vec2::new(-k, -k), Vec2::new(0.0, -r)),
+    ];
+    let mut pts = Vec::with_capacity(SEG * 4);
+    for (p0, ctrl, p1) in quads {
+        for step in 0..SEG {
+            let t = step as f32 / SEG as f32;
+            let u = 1.0 - t;
+            let rel = p0 * (u * u) + ctrl * (2.0 * u * t) + p1 * (t * t);
+            pts.push(center + rel);
+        }
+    }
+    let n = pts.len();
+    let half_aa = (0.5 / ppp).min(r * 0.12);
+    let mut mid = Vec::with_capacity(n);
+    let mut inner = Vec::with_capacity(n);
+    let mut outer = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        let e0 = pts[i] - pts[prev];
+        let e1 = pts[next] - pts[i];
+        let n0 = Vec2::new(e0.y, -e0.x).normalized();
+        let n1 = Vec2::new(e1.y, -e1.x).normalized();
+        let sum = n0 + n1;
+        let shift = if sum.length_sq() > 1e-6 {
+            let unit = sum.normalized();
+            let miter = (1.0 / unit.dot(n0).max(0.55)).clamp(0.75, 1.30);
+            unit * (half_aa * miter)
+        } else {
+            n0 * half_aa
+        };
+        let in_pt = pts[i] - shift;
+        mid.push(egui::pos2(
+            center.x + (in_pt.x - center.x) * 0.48,
+            center.y + (in_pt.y - center.y) * 0.48,
+        ));
+        inner.push(in_pt);
+        outer.push(pts[i] + shift);
+    }
+
+    let center_idx = mesh.vertices.len() as u32;
+    mesh.colored_vertex(center, eval_color(center));
+    let mid_base = mesh.vertices.len() as u32;
+    for &pt in &mid {
+        mesh.colored_vertex(pt, eval_color(pt));
+    }
+    let inner_base = mesh.vertices.len() as u32;
+    for &pt in &inner {
+        mesh.colored_vertex(pt, eval_color(pt));
+    }
+    let outer_base = mesh.vertices.len() as u32;
+    for &pt in &outer {
+        mesh.colored_vertex(pt, Color32::TRANSPARENT);
+    }
+    for i in 0..n as u32 {
+        let next = (i + 1) % (n as u32);
+        mesh.add_triangle(center_idx, mid_base + i, mid_base + next);
+        mesh.add_triangle(mid_base + i, inner_base + i, inner_base + next);
+        mesh.add_triangle(mid_base + i, inner_base + next, mid_base + next);
+        mesh.add_triangle(inner_base + i, outer_base + i, outer_base + next);
+        mesh.add_triangle(inner_base + i, outer_base + next, inner_base + next);
+    }
+}
+
+/// 纯矢量实心双四芒星 AI 图标（单色版 / 高对比度回落，任意 DPI 下亚像素羽化抗锯齿）。
 pub fn draw_ai_sparkle_vector(p: &Painter, rect: Rect, color: Color32) {
     let s = rect.width().min(rect.height());
     if s < 6.0 || color == Color32::TRANSPARENT {
@@ -676,102 +754,109 @@ pub fn draw_ai_sparkle_vector(p: &Painter, rect: Rect, color: Color32) {
     let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
     let ppp = p.pixels_per_point().max(1.0);
     let mut mesh = egui::epaint::Mesh::default();
-
-    let add_star4 = |mesh: &mut egui::epaint::Mesh,
-                     center: Pos2,
-                     r: f32,
-                     pinch: f32,
-                     color: Color32| {
-        const SEG: usize = 6;
-        let k = r * pinch;
-        let quads: [(Vec2, Vec2, Vec2); 4] = [
-            (Vec2::new(0.0, -r), Vec2::new(k, -k), Vec2::new(r, 0.0)),
-            (Vec2::new(r, 0.0), Vec2::new(k, k), Vec2::new(0.0, r)),
-            (Vec2::new(0.0, r), Vec2::new(-k, k), Vec2::new(-r, 0.0)),
-            (Vec2::new(-r, 0.0), Vec2::new(-k, -k), Vec2::new(0.0, -r)),
-        ];
-        let mut pts = Vec::with_capacity(SEG * 4);
-        for (p0, ctrl, p1) in quads {
-            for step in 0..SEG {
-                let t = step as f32 / SEG as f32;
-                let u = 1.0 - t;
-                let rel = p0 * (u * u) + ctrl * (2.0 * u * t) + p1 * (t * t);
-                pts.push(center + rel);
-            }
-        }
-        let n = pts.len();
-        let half_aa = (0.5 / ppp).min(r * 0.12);
-        let mut inner = Vec::with_capacity(n);
-        let mut outer = Vec::with_capacity(n);
-        for i in 0..n {
-            let prev = (i + n - 1) % n;
-            let next = (i + 1) % n;
-            let e0 = pts[i] - pts[prev];
-            let e1 = pts[next] - pts[i];
-            let n0 = Vec2::new(e0.y, -e0.x).normalized();
-            let n1 = Vec2::new(e1.y, -e1.x).normalized();
-            let sum = n0 + n1;
-            let shift = if sum.length_sq() > 1e-6 {
-                let unit = sum.normalized();
-                let miter = (1.0 / unit.dot(n0).max(0.55)).clamp(0.75, 1.30);
-                unit * (half_aa * miter)
-            } else {
-                n0 * half_aa
-            };
-            inner.push(pts[i] - shift);
-            outer.push(pts[i] + shift);
-        }
-
-        let center_idx = mesh.vertices.len() as u32;
-        mesh.colored_vertex(center, color);
-        let inner_base = mesh.vertices.len() as u32;
-        for &pt in &inner {
-            mesh.colored_vertex(pt, color);
-        }
-        let outer_base = mesh.vertices.len() as u32;
-        for &pt in &outer {
-            mesh.colored_vertex(pt, Color32::TRANSPARENT);
-        }
-        for i in 0..n as u32 {
-            let next = (i + 1) % (n as u32);
-            mesh.add_triangle(center_idx, inner_base + i, inner_base + next);
-            mesh.add_triangle(inner_base + i, outer_base + i, outer_base + next);
-            mesh.add_triangle(inner_base + i, outer_base + next, inner_base + next);
-        }
-    };
-
-    add_star4(
+    let solid = |_: Pos2| color;
+    append_star4_mesh(
         &mut mesh,
         egui::pos2(sq.left() + s * 0.42, sq.top() + s * 0.56),
-        s * 0.37,
-        0.07,
-        color,
+        s * 0.375,
+        0.075,
+        ppp,
+        &solid,
     );
-    add_star4(
+    append_star4_mesh(
         &mut mesh,
         egui::pos2(sq.left() + s * 0.78, sq.top() + s * 0.23),
-        s * 0.175,
-        0.08,
-        color,
+        s * 0.18,
+        0.085,
+        ppp,
+        &solid,
     );
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// 纯矢量现代圆角线性批注气泡图标（无旧式黄色底块，顶栏幽灵按钮专用）。
+/// 逐顶点极光渐变双四芒星 AI 图标（蓝紫 `#6366F1` → 电光蓝 `#3B82F6` → 青翠 `#06B6D4`），
+/// 与 CELLAN 品牌 Logo 极光色系同源；高对比度模式自动回落到单色。
+pub fn draw_ai_sparkle_aurora(
+    p: &Painter,
+    rect: Rect,
+    dark: bool,
+    hc_override: Option<Color32>,
+) {
+    if let Some(hc_col) = hc_override {
+        draw_ai_sparkle_vector(p, rect, hc_col);
+        return;
+    }
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
+    let ppp = p.pixels_per_point().max(1.0);
+    let (c0, c1, c2): ([f32; 3], [f32; 3], [f32; 3]) = if dark {
+        (
+            [139.0, 146.0, 255.0],
+            [96.0, 165.0, 250.0],
+            [34.0, 211.0, 238.0],
+        )
+    } else {
+        (
+            [99.0, 102.0, 241.0],
+            [59.0, 130.0, 246.0],
+            [6.0, 182.0, 212.0],
+        )
+    };
+    let eval_aurora = |pt: Pos2| -> Color32 {
+        let u = ((pt.x - sq.left()) / s).clamp(0.0, 1.0);
+        let v = ((pt.y - sq.top()) / s).clamp(0.0, 1.0);
+        let t = (u * 0.58 + (1.0 - v) * 0.42).clamp(0.0, 1.0);
+        let (a, b, f) = if t <= 0.52 {
+            (c0, c1, t / 0.52)
+        } else {
+            (c1, c2, (t - 0.52) / 0.48)
+        };
+        Color32::from_rgb(
+            (a[0] + (b[0] - a[0]) * f).round().clamp(0.0, 255.0) as u8,
+            (a[1] + (b[1] - a[1]) * f).round().clamp(0.0, 255.0) as u8,
+            (a[2] + (b[2] - a[2]) * f).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    append_star4_mesh(
+        &mut mesh,
+        egui::pos2(sq.left() + s * 0.42, sq.top() + s * 0.56),
+        s * 0.375,
+        0.075,
+        ppp,
+        &eval_aurora,
+    );
+    append_star4_mesh(
+        &mut mesh,
+        egui::pos2(sq.left() + s * 0.78, sq.top() + s * 0.23),
+        s * 0.18,
+        0.085,
+        ppp,
+        &eval_aurora,
+    );
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// 纯矢量现代净空圆角线性批注气泡图标（像素对齐描边、通透留白，1x 缩放下依然锐利）。
 pub fn draw_comment_bubble_vector(p: &Painter, rect: Rect, color: Color32) {
     let s = rect.width().min(rect.height());
     if s < 6.0 || color == Color32::TRANSPARENT {
         return;
     }
     let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
-    let sw = (s * 0.095).clamp(1.2, 1.55);
+    let ppp = p.pixels_per_point().max(1.0);
+    let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+    let sw = (s * 0.092).clamp(1.2, 1.5);
     let st = egui::Stroke::new(sw, color);
 
-    let l = sq.left() + s * 0.12;
-    let r = sq.right() - s * 0.12;
-    let t = sq.top() + s * 0.15;
-    let b = sq.top() + s * 0.72;
-    let cr = s * 0.14;
+    let l = snap(sq.left() + s * 0.13);
+    let r = snap(sq.right() - s * 0.13);
+    let t = snap(sq.top() + s * 0.15);
+    let b = snap(sq.top() + s * 0.71);
+    let cr = (s * 0.15).min((r - l) * 0.35).min((b - t) * 0.35);
     const ARC_STEPS: usize = 4;
 
     let mut pts = Vec::with_capacity(ARC_STEPS * 4 + 8);
@@ -789,27 +874,11 @@ pub fn draw_comment_bubble_vector(p: &Painter, rect: Rect, color: Color32) {
     push_arc(&mut pts, r - cr, t + cr, -half_pi, 0.0, 0);
     push_arc(&mut pts, r - cr, b - cr, 0.0, half_pi, 0);
     pts.push(egui::pos2(sq.left() + s * 0.44, b));
-    pts.push(egui::pos2(sq.left() + s * 0.23, sq.top() + s * 0.87));
+    pts.push(egui::pos2(sq.left() + s * 0.22, sq.top() + s * 0.87));
     pts.push(egui::pos2(l + cr, b));
     push_arc(&mut pts, l + cr, b - cr, half_pi, pi, 1);
 
     p.add(egui::Shape::closed_line(pts, st));
-
-    let st_inner = egui::Stroke::new((sw * 0.86).max(1.05), color.gamma_multiply(0.82));
-    p.line_segment(
-        [
-            egui::pos2(sq.left() + s * 0.30, sq.top() + s * 0.37),
-            egui::pos2(sq.left() + s * 0.70, sq.top() + s * 0.37),
-        ],
-        st_inner,
-    );
-    p.line_segment(
-        [
-            egui::pos2(sq.left() + s * 0.30, sq.top() + s * 0.51),
-            egui::pos2(sq.left() + s * 0.55, sq.top() + s * 0.51),
-        ],
-        st_inner,
-    );
 }
 
 /// 纯矢量现代双人实时协作图标（替代传统三圆点社交分享符号）。
@@ -1093,6 +1162,8 @@ mod tests {
                     let painter = ctx.layer_painter(layer);
                     let r = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(4.0));
                     draw_ai_sparkle_vector(&painter, r, pal.brand_ink());
+                    draw_ai_sparkle_aurora(&painter, r, theme.is_dark(), None);
+                    draw_ai_sparkle_aurora(&painter, r, theme.is_dark(), Some(pal.info_fg));
                     draw_comment_bubble_vector(&painter, r, pal.text_weak);
                     draw_collab_users_vector(&painter, r, pal.accent);
                     let probe = painter.add(egui::Shape::Noop);
@@ -1108,6 +1179,13 @@ mod tests {
                         for &sz in &[14.5_f32, 16.0, 24.0, 32.0] {
                             let r = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::splat(sz));
                             draw_ai_sparkle_vector(ui.painter(), r, pal.brand_ink());
+                            draw_ai_sparkle_aurora(ui.painter(), r, theme.is_dark(), None);
+                            draw_ai_sparkle_aurora(
+                                ui.painter(),
+                                r,
+                                theme.is_dark(),
+                                Some(pal.info_fg),
+                            );
                             draw_comment_bubble_vector(ui.painter(), r, pal.text_weak);
                             draw_collab_users_vector(ui.painter(), r, pal.accent);
                         }

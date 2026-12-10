@@ -1956,20 +1956,14 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         if let Some((live, hosting, peer_count, room_lost)) = net_state {
                             if live {
                                 let live_label = if hosting {
-                                    if crate::i18n::is_en() {
-                                        format!("Sharing · {peer_count}")
-                                    } else {
-                                        format!("共享中 · {}人", peer_count)
-                                    }
-                                } else if crate::i18n::is_en() {
-                                    format!("Collab · {peer_count}")
+                                    crate::i18n::pick("共享中", "Sharing")
                                 } else {
-                                    format!("协作中 · {}人", peer_count)
+                                    crate::i18n::pick("协作中", "Collab")
                                 };
                                 if ui_kit::top_bar_action_pill(
                                     ui,
                                     "top_share_live",
-                                    &live_label,
+                                    live_label,
                                     ui_kit::TopBarPillStyle::ShareLive {
                                         open: members_open,
                                         peers: peer_count,
@@ -2027,6 +2021,22 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 !st.dialogs.collab_chart_app.members_open;
                         }
                         ui.add_space(crate::tokens::space::M);
+                        let ai_open = host.ctx().ai.open;
+                        if ui_kit::top_bar_action_pill(
+                            ui,
+                            "top_ai",
+                            crate::i18n::pick("AI 助手", "AI Assistant"),
+                            ui_kit::TopBarPillStyle::AiBrand { active: ai_open },
+                            crate::i18n::pick(
+                                "打开内置 AI 助手（Ctrl+Shift+A）",
+                                "Open built-in AI Assistant (Ctrl+Shift+A)",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            host.toggle_ai_assistant(None);
+                        }
+                        ui.add_space(crate::tokens::space::M);
                         let (comments_open, comment_count) = {
                             let r = host.ctx();
                             let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments);
@@ -2060,22 +2070,6 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         .clicked()
                         {
                             host.toggle_comments_panel();
-                        }
-                        ui.add_space(crate::tokens::space::M);
-                        let ai_open = host.ctx().ai.open;
-                        if ui_kit::top_bar_action_pill(
-                            ui,
-                            "top_ai",
-                            crate::i18n::pick("AI 助手", "AI Assistant"),
-                            ui_kit::TopBarPillStyle::AiBrand { active: ai_open },
-                            crate::i18n::pick(
-                                "打开内置 AI 助手（Ctrl+Shift+A）",
-                                "Open built-in AI Assistant (Ctrl+Shift+A)",
-                            ),
-                        )
-                        .clicked()
-                        {
-                            host.toggle_ai_assistant(None);
                         }
                         if host.ctx().wb.has_vba {
                             ui.add_space(crate::tokens::space::M);

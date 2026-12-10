@@ -6271,15 +6271,19 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                             let share = ui_kit::top_bar_action_pill(
                                 ui,
                                 "test_share",
-                                if lang == crate::i18n::AppLang::EnUs {
-                                    "Sharing · 2"
-                                } else {
-                                    "共享中 · 2人"
-                                },
+                                crate::i18n::pick("共享中", "Sharing"),
                                 ui_kit::TopBarPillStyle::ShareLive {
                                     open: false,
                                     peers: 2,
                                 },
+                                "tip",
+                            );
+                            ui.add_space(crate::tokens::space::M);
+                            let ai = ui_kit::top_bar_action_pill(
+                                ui,
+                                "test_ai",
+                                crate::i18n::pick("AI 助手", "AI Assistant"),
+                                ui_kit::TopBarPillStyle::AiBrand { active: false },
                                 "tip",
                             );
                             ui.add_space(crate::tokens::space::M);
@@ -6293,15 +6297,7 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                                 },
                                 "tip",
                             );
-                            ui.add_space(crate::tokens::space::M);
-                            let ai = ui_kit::top_bar_action_pill(
-                                ui,
-                                "test_ai",
-                                crate::i18n::pick("AI 助手", "AI Assistant"),
-                                ui_kit::TopBarPillStyle::AiBrand { active: false },
-                                "tip",
-                            );
-                            rects = [ai.rect, cmt.rect, share.rect];
+                            rects = [cmt.rect, ai.rect, share.rect];
 
                             // 同时覆盖 ShareIdle / ShareAlert 变体渲染
                             ui.add_space(crate::tokens::space::M);
@@ -6333,13 +6329,26 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
             }
             assert!(
                 rects[1].left() - rects[0].right() >= crate::tokens::space::M - 0.5,
-                "AI -> Comments gap too small for {theme:?}/{lang:?}: {:?}",
+                "Comments -> AI gap too small for {theme:?}/{lang:?}: {:?}",
                 rects
             );
             assert!(
                 rects[2].left() - rects[1].right() >= crate::tokens::space::M - 0.5,
-                "Comments -> Share gap too small for {theme:?}/{lang:?}: {:?}",
+                "AI -> Share gap too small for {theme:?}/{lang:?}: {:?}",
                 rects
+            );
+            let want_peer_badge = if lang == crate::i18n::AppLang::EnUs { "2" } else { "2人" };
+            let mut share_texts = Vec::new();
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape {
+                    if rects[2].contains(t.pos) {
+                        share_texts.push(t.galley.text().to_string());
+                    }
+                }
+            }
+            assert!(
+                share_texts.iter().any(|s| s == want_peer_badge),
+                "expected nested peer badge '{want_peer_badge}' inside ShareLive pill, got {share_texts:?}"
             );
         }
     }
@@ -6446,8 +6455,8 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
     assert_eq!(ai_toggled, Some(Toggled::False));
     assert_eq!(cmt_toggled, Some(Toggled::False));
     assert_eq!(share_toggled, Some(Toggled::False));
-    assert!(cmt_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
-    assert!(share_rect.left() - cmt_rect.right() >= crate::tokens::space::M - 0.5);
+    assert!(ai_rect.left() - cmt_rect.right() >= crate::tokens::space::M - 0.5);
+    assert!(share_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
 
     // 验证批注按钮内嵌去重计数徽章显示 "2" 而非 "3"
     let mut cmt_texts = Vec::new();
