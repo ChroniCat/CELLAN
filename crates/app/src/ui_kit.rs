@@ -4877,13 +4877,15 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     changed
 }
 
-/// 对话框标签页使用底色和字重标记当前页。
+/// 对话框分段式标签页：与功能区页签一致的凹陷轨道 + 抬升当前卡片与底部主题强调条。
 pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
     if tabs.is_empty() {
         return;
     }
     let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     // 当前页共用一个稳定的 Tab 焦点，方向键换页时焦点仍在页签条内。
+    // 必须在分配任何容器或控件前计算，确保与调用方及键盘测试的 auto_id 一致。
     let active_id = ui.next_auto_id().with("active_dialog_tab");
     if ui.memory(|m| m.has_focus(active_id)) {
         ui.memory_mut(|m| m.set_focus_lock_filter(active_id, egui::EventFilter {
@@ -4906,79 +4908,144 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
             }
         }) as u8;
     }
-    let width = ui.available_width();
-    let gap = crate::tokens::space::XS;
-    // 每格向下取整，预留行末间隙，避免逐控件像素取整将末页签挤入下一行。
-    let slot = (width / tabs.len() as f32 - gap).floor();
-    let tab_h = 32.0;
-    let mut clicked = None;
-    let strip = ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
-        for (i, t) in tabs.iter().enumerate() {
-            let on = *sel as usize == i;
-            let font = if on {
-                medium_in(ui.ctx(), T_BODY)
-            } else {
-                FontId::proportional(T_BODY)
-            };
-            let galley = ui.painter().layout_no_wrap(
+
+    let avail_w = ui.available_width();
+    let pad_outer = 3.0_f32;
+    let gap = 3.0_f32;
+    let tab_h = 28.0_f32;
+    // 预留外框左右各 1pt 描边，避免 Frame 总宽超出 avail_w 撑宽弹窗。
+    let inner_w = (avail_w - pad_outer * 2.0 - 2.0).max(120.0);
+    let n = tabs.len();
+    let total_gaps = gap * (n.saturating_sub(1) as f32);
+    let budget = (inner_w - total_gaps - 1.0).max(0.0);
+
+    // 统一按 Medium 字重预量宽度，切换当前页时各标签宽度保持零抖动。
+    let mut text_ws = Vec::with_capacity(n);
+    let mut galleys = Vec::with_capacity(n);
+    for (i, t) in tabs.iter().enumerate() {
+        let on = *sel as usize == i;
+        let med_galley = ui.painter().layout_no_wrap(
+            (*t).to_owned(),
+            medium_in(ui.ctx(), T_BODY),
+            Color32::PLACEHOLDER,
+        );
+        text_ws.push(med_galley.size().x.ceil());
+        let galley = if on {
+            med_galley
+        } else {
+            ui.painter().layout_no_wrap(
                 (*t).to_owned(),
-                font,
+                FontId::proportional(T_BODY),
                 Color32::PLACEHOLDER,
-            );
-            let w = slot.min(92.0).max(galley.size().x + 16.0);
-            let (id, rect) = ui.allocate_space(Vec2::new(w, tab_h));
-            let resp = if on {
-                ui.interact(rect, active_id, Sense::click())
+            )
+        };
+        galleys.push(galley);
+    }
+
+    let nat: Vec<f32> = text_ws.iter().map(|w| w + 18.0).collect();
+    let sum_nat: f32 = nat.iter().sum();
+    let sum_text: f32 = text_ws.iter().sum();
+    let mut widths = Vec::with_capacity(n);
+    if sum_nat <= budget {
+        let extra = (budget - sum_nat) / n as f32;
+        let mut used = 0.0_f32;
+        for (i, &nw) in nat.iter().enumerate() {
+            let w = if i + 1 == n {
+                (budget - used).floor().max(text_ws[i] + 10.0)
             } else {
-                ui.interact(rect, id, Sense::click() - Sense::focusable_noninteractive())
+                (nw + extra).floor()
             };
-            let pos = Align2::CENTER_CENTER
-                .anchor_size(rect.center(), galley.size())
-                .min;
-            let chip = rect.shrink2(Vec2::new(1.0, 3.0));
-            let tab_hov = anim_hover(ui.ctx(), id.with(("dlgtab_hov", i)), !on && resp.hovered());
-            if on {
-                let (fill, ink) = active_dialog_tab_colors(pal);
-                ui.painter().rect_filled(chip, 6.0, fill);
-                let bar = Rect::from_min_max(
-                    egui::pos2(chip.left() + 8.0, rect.bottom() - 2.0),
-                    egui::pos2(chip.right() - 8.0, rect.bottom()),
-                );
-                ui.painter().rect_filled(bar, 1.0, pal.accent);
-                ui.painter().galley_with_override_text_color(pos, galley, ink);
-            } else {
-                let bg = lerp_color(Color32::TRANSPARENT, pal.hover, tab_hov);
-                if bg != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(chip, 6.0, bg);
-                }
-                ui.painter().galley_with_override_text_color(
-                    pos,
-                    galley,
-                    lerp_color(pal.text_weak, pal.text, tab_hov),
-                );
-            }
-            tab_focus_ring(ui, &resp, rect.shrink2(Vec2::new(1.0, 3.0)), 6.0, on);
-            a11y_role(&resp, t, egui::accesskit::Role::Tab, Some(on));
-            if resp.clicked() {
-                clicked = Some(i as u8);
-            }
+            used += w;
+            widths.push(w);
         }
-    });
-    let line_y = strip.response.rect.bottom();
-    ui.painter().line_segment(
-        [
-            egui::pos2(strip.response.rect.left(), line_y),
-            egui::pos2(strip.response.rect.left() + width.max(strip.response.rect.width()), line_y),
-        ],
-        Stroke::new(1.0_f32, pal.card_border),
-    );
+    } else if sum_text + (n as f32) * 8.0 <= budget {
+        let pad = ((budget - sum_text) / n as f32).floor().max(8.0);
+        for &tw in &text_ws {
+            widths.push((tw + pad).floor());
+        }
+    } else {
+        for &nw in &nat {
+            widths.push(nw.ceil());
+        }
+    }
+
+    let mut clicked = None;
+    let (sel_fill, sel_ink) = active_tab_colors(pal);
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin::same(pad_outer as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                for (i, (t, galley)) in tabs.iter().zip(galleys.into_iter()).enumerate() {
+                    let on = *sel as usize == i;
+                    let w = widths[i];
+                    let (id, rect) = ui.allocate_space(Vec2::new(w, tab_h));
+                    let resp = if on {
+                        ui.interact(rect, active_id, Sense::click())
+                    } else {
+                        ui.interact(rect, id, Sense::click() - Sense::focusable_noninteractive())
+                    };
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let pos = Align2::CENTER_CENTER
+                        .anchor_size(rect.center(), galley.size())
+                        .min;
+                    let tab_hov = anim_hover(ui.ctx(), id.with(("dlgtab_hov", i)), !on && resp.hovered());
+                    if on {
+                        let border_col = if is_hc {
+                            pal.page_bg
+                        } else if pal.theme.is_dark() {
+                            pal.accent_border()
+                        } else {
+                            pal.card_border
+                        };
+                        ui.painter().rect(
+                            rect,
+                            5.0,
+                            sel_fill,
+                            Stroke::new(1.0_f32, border_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        if !is_hc {
+                            let bar_w = (galley.size().x * 0.72).clamp(16.0, (rect.width() - 12.0).max(12.0));
+                            let bar = Rect::from_center_size(
+                                egui::pos2(rect.center().x, rect.bottom() - 1.5),
+                                Vec2::new(bar_w, 2.0),
+                            );
+                            ui.painter().rect_filled(bar, 1.0, pal.accent);
+                        }
+                        ui.painter().galley_with_override_text_color(pos, galley, sel_ink);
+                    } else {
+                        let bg = lerp_color(Color32::TRANSPARENT, pal.hover_on_page, tab_hov);
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, 5.0, bg);
+                        }
+                        ui.painter().galley_with_override_text_color(
+                            pos,
+                            galley,
+                            lerp_color(pal.text_weak, pal.text, tab_hov),
+                        );
+                    }
+                    tab_focus_ring(ui, &resp, rect, 5.0, on);
+                    a11y_role(&resp, t, egui::accesskit::Role::Tab, Some(on));
+                    if resp.clicked() {
+                        clicked = Some(i as u8);
+                    }
+                }
+            });
+        });
+
     if let Some(index) = clicked {
         *sel = index;
         ui.memory_mut(|m| m.request_focus(active_id));
         ui.ctx().request_repaint();
     }
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 }
 
 /// 表单的一行：定宽字段名 + 内容

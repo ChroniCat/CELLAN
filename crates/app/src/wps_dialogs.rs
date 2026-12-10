@@ -24,7 +24,7 @@ fn format_checkbox(ui: &mut egui::Ui, label: &str, value: &mut bool, mixed: bool
 
 fn format_page(ui: &mut egui::Ui, tab: u8, category: u8, contents: impl FnOnce(&mut egui::Ui)) {
     // 顶部页签和底部操作始终留在视口内。页脚含 10 + 12 点留白和 32 点按钮。
-    let page_height = (ui.available_height() - ui.spacing().item_spacing.y - 54.0).clamp(64.0, 390.0);
+    let page_height = (ui.available_height() - ui.spacing().item_spacing.y - 54.0).clamp(64.0, 352.0);
     egui::ScrollArea::both()
         .id_salt(("format_page", tab, category))
         .max_height(page_height)
@@ -38,15 +38,467 @@ fn format_page(ui: &mut egui::Ui, tab: u8, category: u8, contents: impl FnOnce(&
         });
 }
 
-// 横向布局中的默认竖分隔线会索取整个滚动视口的高度。
-// 先只留出宽度，再按两栏内容的实际范围绘制。
-fn format_columns(ui: &mut egui::Ui, columns: impl FnOnce(&mut egui::Ui) -> f32) {
-    let row = ui.horizontal_top(columns);
-    ui.painter().vline(row.inner, row.response.rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+/// 单元格格式对话框统一分组卡片容器（与 CELLAN Fluent 侧栏/弹窗表面层次一致）。
+pub(crate) fn fmt_card_frame(pal: crate::theme::ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface_subtle())
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
-fn format_column_gap(ui: &mut egui::Ui) -> f32 {
-    ui.allocate_exact_size(Vec2::new(6.0, 0.0), Sense::hover()).0.center().x
+/// 单元格格式对话框统一内嵌列表框容器。
+pub(crate) fn fmt_list_frame(pal: crate::theme::ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(4))
+}
+
+/// 单元格格式对话框卡片小节标题（Medium 字重，单独绘制 galley 保持精确标签匹配）。
+pub(crate) fn fmt_section_title(ui: &mut egui::Ui, title: &str) {
+    let pal = crate::theme::palette();
+    ui.label(
+        egui::RichText::new(title)
+            .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
+            .color(pal.text),
+    );
+}
+
+/// 绘制 Fluent 风格选中项背景与左侧主题强调条。
+fn paint_fmt_row_bg(
+    ui: &egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    selected: bool,
+    pal: crate::theme::ThemePalette,
+) {
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fmt_row_hov"), !selected && resp.hovered());
+    if selected {
+        let stroke_col = if is_hc { pal.accent } else { pal.accent_border() };
+        ui.painter().rect(
+            rect,
+            5.0,
+            pal.accent_tint,
+            Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let bar_h = (rect.height() - 10.0).clamp(10.0, 16.0);
+        let bar = Rect::from_center_size(
+            egui::pos2(rect.left() + 4.5, rect.center().y),
+            Vec2::new(3.0, bar_h),
+        );
+        ui.painter().rect_filled(bar, 1.5, pal.accent);
+    } else {
+        let bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 5.0, bg);
+        }
+    }
+}
+
+/// 左侧分类/单列导航项：整行点击、柔绿高亮 + 左侧主题强调竖条 + Medium 字重。
+fn fmt_nav_row(ui: &mut egui::Ui, width: f32, height: f32, selected: bool, label: &str) -> egui::Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(40.0), height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_fmt_row_bg(ui, rect, &resp, selected, pal);
+    let font = if selected {
+        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+    } else {
+        FontId::proportional(ui_kit::T_BODY)
+    };
+    let ink = if selected && !pal.theme.is_dark() {
+        pal.accent_hover
+    } else {
+        pal.text
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 11.0, rect.center().y), galley.size())
+        .min;
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)))
+        .galley_with_override_text_color(text_pos, galley, ink);
+    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+    ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(selected));
+    resp
+}
+
+/// 全宽双栏可选项行：整行统一高亮与点击，左右独立绘制 galley（保持精确标签文本与不重叠省略）。
+#[allow(clippy::too_many_arguments)]
+fn fmt_option_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    primary: &str,
+    primary_col: Color32,
+    primary_font: FontId,
+    secondary: Option<(&str, Color32, bool)>,
+) -> egui::Response {
+    let pal = crate::theme::palette();
+    let row_w = ui.available_width().max(60.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_fmt_row_bg(ui, rect, &resp, selected, pal);
+
+    let p_galley = ui
+        .painter()
+        .layout_no_wrap(primary.to_owned(), primary_font, Color32::PLACEHOLDER);
+    let p_w = p_galley.size().x;
+    let p_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 11.0, rect.center().y), p_galley.size())
+        .min;
+    let p_clip = Rect::from_min_max(
+        rect.min,
+        egui::pos2((rect.right() - 8.0).max(rect.left() + 12.0), rect.bottom()),
+    );
+    ui.painter()
+        .with_clip_rect(p_clip)
+        .galley_with_override_text_color(p_pos, p_galley, primary_col);
+
+    let mut sec_elided = false;
+    if let Some((sec_txt, sec_col, sec_mono)) = secondary {
+        let sec_max_w = (rect.width() - 26.0 - p_w).max(0.0);
+        if sec_max_w >= 16.0 && !sec_txt.is_empty() {
+            let sec_font = if sec_mono {
+                FontId::monospace(ui_kit::T_SMALL)
+            } else {
+                FontId::proportional(ui_kit::T_SMALL)
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(sec_txt.to_owned(), sec_font, sec_col);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(sec_max_w);
+            let s_galley = ui.painter().layout_job(job);
+            sec_elided = s_galley.elided;
+            let s_pos = Align2::RIGHT_CENTER
+                .anchor_size(egui::pos2(rect.right() - 8.0, rect.center().y), s_galley.size())
+                .min;
+            let s_clip = Rect::from_min_max(
+                egui::pos2((rect.left() + 14.0 + p_w).min(rect.right() - 8.0), rect.top()),
+                rect.max,
+            );
+            ui.painter()
+                .with_clip_rect(s_clip)
+                .galley(s_pos, s_galley, sec_col);
+        }
+    }
+
+    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+    ui_kit::a11y_name(&resp, primary, ui.is_enabled(), Some(selected));
+    if sec_elided {
+        if let Some((sec_txt, _, _)) = secondary {
+            return resp.on_hover_text(sec_txt);
+        }
+    }
+    resp
+}
+
+/// Fluent 紧凑芯片/快捷胶囊按钮（替代裸 `small_button` / `selectable_label` / `radio`）。
+fn fmt_chip(
+    ui: &mut egui::Ui,
+    active: bool,
+    label: &str,
+    mono: bool,
+    height: f32,
+    tip: &str,
+) -> egui::Response {
+    let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
+    let font = if mono {
+        FontId::monospace(ui_kit::T_SMALL)
+    } else if active {
+        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+    } else {
+        FontId::proportional(ui_kit::T_BODY)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let pad_x = if mono {
+        7.0
+    } else if height <= 21.5 {
+        6.5
+    } else {
+        9.0
+    };
+    let w = (galley.size().x + pad_x * 2.0).max(if mono {
+        26.0
+    } else if height <= 21.5 {
+        30.0
+    } else {
+        36.0
+    });
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(w, height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fmt_chip_hov"), enabled && !active && resp.hovered());
+    let bg = if !enabled {
+        pal.surface_subtle()
+    } else if active {
+        pal.accent_tint
+    } else if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
+    };
+    let border = if !enabled {
+        pal.card_border
+    } else if active || resp.has_focus() {
+        pal.accent
+    } else {
+        ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t)
+    };
+    ui.painter().rect(
+        rect,
+        4.0,
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if !enabled {
+        ui_kit::disabled_color(pal)
+    } else if active {
+        if pal.theme.is_dark() { pal.text } else { pal.accent }
+    } else {
+        pal.text
+    };
+    let pos = Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley_with_override_text_color(pos, galley, ink);
+    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+    ui_kit::a11y_name(&resp, label, enabled, Some(active));
+    if !tip.is_empty() {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 内联分段选择器（用于 2–4 个互斥枚举项：零值显示、垂直对齐、日期分组、货币显示形式、科学记数法）。
+fn fmt_segmented_pills<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: Option<T>,
+    items: &[(T, &str)],
+) -> Option<T> {
+    let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let mut picked = None;
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                for &(val, label) in items {
+                    let active = current == Some(val);
+                    let font = if active {
+                        ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL)
+                    } else {
+                        FontId::proportional(ui_kit::T_SMALL)
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+                    let w = (galley.size().x + 16.0).max(40.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fmt_seg_hov"), !active && resp.hovered());
+                    if active {
+                        let (fill, ink) = if is_hc {
+                            ui_kit::active_tab_colors(pal)
+                        } else {
+                            (pal.card_bg, if pal.theme.is_dark() { pal.text } else { pal.accent })
+                        };
+                        let border = if is_hc { pal.page_bg } else { pal.accent_border() };
+                        ui.painter().rect(
+                            rect,
+                            4.0,
+                            fill,
+                            Stroke::new(1.0_f32, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+                        ui.painter().galley_with_override_text_color(pos, galley, ink);
+                    } else {
+                        let bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, 4.0, bg);
+                        }
+                        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+                        ui.painter().galley_with_override_text_color(
+                            pos,
+                            galley,
+                            ui_kit::lerp_color(pal.text_weak, pal.text, hov_t),
+                        );
+                    }
+                    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+                    ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(active));
+                    if resp.clicked() {
+                        picked = Some(val);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// 统一 Fluent 颜色下拉选择器（内嵌色块 + 矢量折线箭头 + 主题色板弹层，替代裸 `menu_button("... ▼")`）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fmt_color_dropdown(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    rgb: [u8; 3],
+    mixed: bool,
+    auto_label: &str,
+    palette_reset_label: &str,
+    recent: &[[u8; 3]],
+) -> Option<[u8; 3]> {
+    let pal = crate::theme::palette();
+    let tr = crate::i18n::pick;
+    let popup_id = ui.make_persistent_id(id_salt);
+    let pass_id = popup_id.with("pass");
+    let was_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let w = width.max(96.0).min(ui.available_width().max(96.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fmt_cdd_hov"), !was_open && resp.hovered());
+    let bg = if was_open {
+        pal.grid_bg
+    } else {
+        ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t * 0.65)
+    };
+    let border = if was_open || resp.has_focus() {
+        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+    } else {
+        Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t))
+    };
+    ui.painter().rect(rect, 4.0, bg, border, egui::StrokeKind::Inside);
+
+    // 左侧 14×14 颜色色块（混合态画双色斜分示意）
+    let sw = Rect::from_min_size(egui::pos2(rect.left() + 7.0, rect.center().y - 7.0), Vec2::splat(14.0));
+    if mixed {
+        ui.painter().rect_filled(sw, 2.5, pal.page_bg);
+        ui.painter().line_segment([sw.left_bottom(), sw.right_top()], Stroke::new(1.2_f32, pal.text_muted));
+    } else {
+        let swatch_col = if rgb == [0, 0, 0] && pal.theme.is_dark() {
+            Color32::from_rgb(20, 20, 20)
+        } else {
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        };
+        ui.painter().rect_filled(sw, 2.5, swatch_col);
+    }
+    ui.painter().rect_stroke(sw, 2.5, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+
+    let label_text = if mixed {
+        tr("混合", "Mixed").to_owned()
+    } else if rgb == [0, 0, 0] {
+        auto_label.to_owned()
+    } else {
+        format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+    };
+    let text_left = sw.right() + 7.0;
+    let text_w = (rect.right() - 22.0 - text_left).max(16.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label_text.clone(),
+        FontId::proportional(ui_kit::T_BODY),
+        pal.text,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let galley = ui.painter().layout_job(job);
+    let tpos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(text_left, rect.center().y), galley.size())
+        .min;
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(rect.right() - 20.0, rect.bottom())))
+        .galley(tpos, galley, pal.text);
+
+    let caret_c = egui::pos2(rect.right() - 10.0, rect.center().y);
+    if was_open {
+        ui_kit::caret_up(ui, caret_c, pal.accent);
+    } else {
+        ui_kit::caret(ui, caret_c, pal.text_weak);
+    }
+    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+    ui_kit::a11y_name(&resp, &label_text, ui.is_enabled(), Some(was_open));
+
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+        if !was_open {
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    }
+
+    let mut chosen = None;
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        let screen = ui.ctx().screen_rect();
+        let pop_w = 232.0_f32.min((screen.width() - 16.0).max(180.0));
+        let est_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(popup_id.with("h")))
+            .unwrap_or(250.0)
+            .min((screen.height() - 16.0).max(140.0));
+        let below = (screen.bottom() - rect.bottom() - 8.0).max(0.0);
+        let above = (rect.top() - screen.top() - 8.0).max(0.0);
+        let pos_x = rect
+            .left()
+            .clamp(screen.left() + 4.0, (screen.right() - pop_w - 4.0).max(screen.left() + 4.0));
+        let pos_y = if below < est_h && above > below {
+            (rect.top() - est_h - 3.0).max(screen.top() + 4.0)
+        } else {
+            (rect.bottom() + 3.0).min((screen.bottom() - est_h - 4.0).max(screen.top() + 4.0))
+        };
+        let area = egui::Area::new(popup_id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(pos_x, pos_y))
+            .show(ui.ctx(), |ui| {
+                ui_kit::popup_frame(ui.style())
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        let mut automatic = false;
+                        let mut picked = None;
+                        wps_chrome::paint_wps_color_palette(
+                            ui,
+                            if mixed { None } else { Some(rgb) },
+                            recent,
+                            Some(palette_reset_label),
+                            &mut automatic,
+                            &mut picked,
+                        );
+                        if automatic {
+                            chosen = Some([0, 0, 0]);
+                        }
+                        if let Some(c) = picked {
+                            chosen = Some(c);
+                        }
+                    });
+            });
+        ui.ctx().data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
+        if chosen.is_some() || ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[rect, area.response.rect]) {
+            ui.memory_mut(|m| m.close_popup());
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    } else {
+        ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+    }
+    chosen
 }
 
 fn special_format_list(
@@ -56,24 +508,15 @@ fn special_format_list(
     rows: impl FnOnce(&mut egui::Ui),
 ) {
     let pal = crate::theme::palette();
-    let (sel_bg, sel_fg) = ui_kit::active_tab_colors(pal);
-    let frame = egui::Frame::NONE
-        .fill(pal.page_bg)
-        .stroke(Stroke::new(1.0_f32, pal.card_border))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(5));
     // ScrollArea 的滚动方向不决定控件排列方向。两栏各自从上到下排版。
     ui.vertical(|ui| {
         ui.set_width(width);
-        frame.show(ui, |ui| {
+        fmt_list_frame(pal).show(ui, |ui| {
             ui_kit::style_list_scrollbar(ui);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.spacing_mut().interact_size.y = 22.0;
-            ui.visuals_mut().selection.bg_fill = sel_bg;
-            ui.visuals_mut().selection.stroke.color = sel_fg;
+            ui.spacing_mut().item_spacing.y = 1.0;
             egui::ScrollArea::vertical()
                 .id_salt(id)
-                .max_height(214.0)
+                .max_height(206.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     rows(ui);
@@ -301,6 +744,81 @@ mod checkbox_tests {
             }
         }
     }
+
+    #[test]
+    fn format_dialog_ui_polish_consistent_height_themes_and_no_duplicate_copy() {
+        let _env = crate::test_env::TestEnv::new("format-dialog-ui-polish");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.open_format_dialog();
+        let area = egui::Id::new(("dlgwin", "设置单元格格式")).with("area");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let settle = |app: &mut SheetApp| {
+            let mut out = egui::FullOutput::default();
+            for _ in 0..5 {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_format_dialog_wps(ctx),
+                );
+            }
+            out
+        };
+
+        // 1. 常规 / 文本页不再堆叠重复的底部说明盒。
+        for cat in [0u8, 9u8] {
+            app.dialogs.format.fmt_tab = 0;
+            app.dialogs.format.fmt_num_cat = cat;
+            let out = settle(&mut app);
+            let dup = format_category_desc(cat, 0);
+            assert!(
+                dialog_text(&out, dup).is_none(),
+                "分类 {cat} 不应重复渲染底部说明条: {dup}"
+            );
+        }
+
+        // 2. 6 个页签在常规桌面视口下保持一致的稳定窗口高度（无上下跳动）。
+        let mut heights = Vec::new();
+        for tab in 0..=5u8 {
+            app.dialogs.format.fmt_tab = tab;
+            let out = settle(&mut app);
+            let rect = ctx.memory(|m| m.area_rect(area)).unwrap();
+            assert!(
+                rect.width() <= 663.0 && rect.height() <= 560.0,
+                "tab={tab}: {rect:?}"
+            );
+            for label in ["确定", "取消"] {
+                assert!(dialog_text(&out, label).is_some(), "tab={tab} 缺少 {label}");
+            }
+            heights.push(rect.height());
+        }
+        let min_h = heights.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_h = heights.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            (max_h - min_h) <= 2.0,
+            "各页签高度应保持一致无跳动: {heights:?}"
+        );
+
+        // 3. 全部 4 套具体主题（浅色/护眼/深色/高对比）均可无异常渲染全部 6 个页签。
+        for theme in crate::theme::AppTheme::ALL {
+            crate::theme::apply_app_theme(&ctx, theme);
+            for tab in 0..=5u8 {
+                app.dialogs.format.fmt_tab = tab;
+                let out = settle(&mut app);
+                for label in ["确定", "取消"] {
+                    assert!(
+                        dialog_text(&out, label).is_some(),
+                        "{theme:?} tab={tab} 缺少 {label}"
+                    );
+                }
+            }
+        }
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,7 +942,7 @@ fn draw_orientation_dial(
 ) {
     let pal = crate::theme::palette();
     let tr = crate::i18n::pick;
-    let dial_size = Vec2::new(118.0, 108.0);
+    let dial_size = Vec2::new(124.0, 96.0);
     let (rect, resp) = ui.allocate_exact_size(dial_size, Sense::click_and_drag());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -433,13 +951,13 @@ fn draw_orientation_dial(
     painter.rect(
         rect,
         6.0,
-        pal.page_bg,
+        pal.card_bg,
         Stroke::new(1.0_f32, pal.card_border),
         egui::StrokeKind::Inside,
     );
 
     let center = egui::pos2(rect.left() + 26.0, rect.center().y);
-    let radius = 44.0f32;
+    let radius = 39.0f32;
 
     // 拖动或点击更新角度（以 center 为原点，向右为 0°，向上为 +90°，向下为 -90°）
     if (resp.clicked() || resp.dragged())
@@ -543,7 +1061,7 @@ fn fmt_checked_pill(ui: &mut egui::Ui, checked: bool, label: &str, tip: &str) ->
     } else if resp.hovered() {
         pal.hover
     } else {
-        pal.page_bg
+        pal.card_bg
     };
     let border = if !enabled {
         pal.card_border
@@ -659,10 +1177,12 @@ pub(crate) fn draw_currency_picker(
     if btn_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let bg = if was_open || btn_resp.hovered() {
+    let bg = if was_open {
+        pal.grid_bg
+    } else if btn_resp.hovered() {
         pal.hover
     } else {
-        pal.page_bg
+        pal.card_bg
     };
     let border = if was_open || btn_resp.has_focus() { pal.accent } else { pal.card_border };
     ui.painter().rect(
@@ -1527,75 +2047,69 @@ impl SheetApp {
                     tr("保护", "Protection"),
                 ];
                 ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &fmt_tabs);
-                ui.add_space(2.0);
 
                 let tab = self.dialogs.format.fmt_tab;
                 let category = if tab == 0 { self.dialogs.format.fmt_num_cat } else { 0 };
                 format_page(ui, tab, category, |ui| {
                     match self.dialogs.format.fmt_tab {
                     0 => {
-                        // WPS 增强版两栏数字设置
+                        // WPS / Fluent 增强版两栏数字格式页
                         use sheetcore::number_format_catalog as catlog;
-                        let (sel_bg, sel_fg) = ui_kit::active_tab_colors(pal);
                         ui.horizontal_top(|ui| {
-                            // 左栏：12 个分类列表
-                            egui::Frame::NONE
-                                .fill(pal.page_bg)
-                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    let layout = egui::Layout::top_down_justified(egui::Align::Min);
-                                    ui.allocate_ui_with_layout(Vec2::new(118.0, 0.0), layout, |ui| {
-                                        ui.set_min_height(352.0);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.visuals_mut().selection.bg_fill = sel_bg;
-                                        ui.visuals_mut().selection.stroke.color = sel_fg;
-                                        let cats = [
-                                            tr("常规", "General"),
-                                            tr("数值", "Number"),
-                                            tr("货币", "Currency"),
-                                            tr("会计专用", "Accounting"),
-                                            tr("日期", "Date"),
-                                            tr("时间", "Time"),
-                                            tr("百分比", "Percentage"),
-                                            tr("分数", "Fraction"),
-                                            tr("科学记数", "Scientific"),
-                                            tr("文本", "Text"),
-                                            tr("特殊", "Special"),
-                                            tr("自定义", "Custom"),
-                                        ];
-                                        for (idx, name) in cats.iter().enumerate() {
-                                            let sel = !format_mixed && self.dialogs.format.fmt_num_cat == idx as u8;
-                                            let mut label = egui::RichText::new(*name);
-                                            if sel {
-                                                label = label.color(sel_fg);
-                                            }
-                                            if ui.selectable_label(sel, label).clicked() {
-                                                self.dialogs.format.fmt_num_cat = idx as u8;
-                                                let next_fmt = category_code_sample(
-                                                    self.dialogs.format.fmt_num_cat,
-                                                    self.dialogs.format.fmt_num_dec,
-                                                    self.dialogs.format.fmt_num_sep,
-                                                    self.dialogs.format.fmt_num_neg,
-                                                    self.dialogs.format.fmt_num_zero,
-                                                    self.dialogs.format.fmt_num_pct_style,
-                                                    self.dialogs.format.fmt_num_sci_eng,
-                                                    self.dialogs.format.fmt_num_special_group,
-                                                    self.dialogs.format.fmt_num_sym,
-                                                    self.dialogs.format.fmt_num_cur_mode,
-                                                    &self.dialogs.format.fmt_state.format,
-                                                );
-                                                self.dialogs.format.fmt_state.format = next_fmt;
-                                                self.dialogs.format.fmt_touched.format = true;
-                                            }
+                            // 左栏：12 个分类导航列表
+                            ui.vertical(|ui| {
+                                ui.set_width(130.0);
+                                ui.label(
+                                    egui::RichText::new(tr("分类", "Category"))
+                                        .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
+                                        .color(pal.text_weak),
+                                );
+                                ui.add_space(3.0);
+                                fmt_list_frame(pal).show(ui, |ui| {
+                                    ui.set_width(122.0);
+                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                    let cats = [
+                                        tr("常规", "General"),
+                                        tr("数值", "Number"),
+                                        tr("货币", "Currency"),
+                                        tr("会计专用", "Accounting"),
+                                        tr("日期", "Date"),
+                                        tr("时间", "Time"),
+                                        tr("百分比", "Percentage"),
+                                        tr("分数", "Fraction"),
+                                        tr("科学记数", "Scientific"),
+                                        tr("文本", "Text"),
+                                        tr("特殊", "Special"),
+                                        tr("自定义", "Custom"),
+                                    ];
+                                    for (idx, name) in cats.iter().enumerate() {
+                                        let sel = !format_mixed && self.dialogs.format.fmt_num_cat == idx as u8;
+                                        if fmt_nav_row(ui, 122.0, 24.0, sel, name).clicked() {
+                                            self.dialogs.format.fmt_num_cat = idx as u8;
+                                            let next_fmt = category_code_sample(
+                                                self.dialogs.format.fmt_num_cat,
+                                                self.dialogs.format.fmt_num_dec,
+                                                self.dialogs.format.fmt_num_sep,
+                                                self.dialogs.format.fmt_num_neg,
+                                                self.dialogs.format.fmt_num_zero,
+                                                self.dialogs.format.fmt_num_pct_style,
+                                                self.dialogs.format.fmt_num_sci_eng,
+                                                self.dialogs.format.fmt_num_special_group,
+                                                self.dialogs.format.fmt_num_sym,
+                                                self.dialogs.format.fmt_num_cur_mode,
+                                                &self.dialogs.format.fmt_state.format,
+                                            );
+                                            self.dialogs.format.fmt_state.format = next_fmt;
+                                            self.dialogs.format.fmt_touched.format = true;
                                         }
-                                    });
+                                    }
                                 });
+                            });
 
-                            // 右栏：动态选项 + 实时着色示例
+                            // 右栏：实时着色示例卡片 + 动态参数选项
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
                                 let (preview_txt, preview_rgb, used_fallback) = if format_mixed {
                                     (
                                         tr("（选区包含混合数字格式）", "(Selection contains mixed number formats)").to_string(),
@@ -1614,18 +2128,14 @@ impl SheetApp {
                                 };
                                 let preview_ink = resolve_preview_color(preview_rgb, pal);
                                 let mut jump_custom = false;
-                                egui::Frame::NONE
-                                    .fill(pal.header_bg)
-                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                fmt_card_frame(pal)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new(tr("示例", "Sample"))
-                                                    .size(ui_kit::T_SMALL)
-                                                    .strong()
+                                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
                                                     .color(pal.text_weak),
                                             );
                                             if used_fallback {
@@ -1637,13 +2147,18 @@ impl SheetApp {
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if self.dialogs.format.fmt_num_cat != 11
-                                                    && ui
-                                                        .small_button(tr("自定义微调 →", "Edit Code →"))
-                                                        .on_hover_text(tr(
+                                                    && fmt_chip(
+                                                        ui,
+                                                        false,
+                                                        tr("自定义微调 →", "Edit Code →"),
+                                                        false,
+                                                        22.0,
+                                                        tr(
                                                             "带着当前格式代码跳转到「自定义」精细修改",
                                                             "Jump to Custom with this format code",
-                                                        ))
-                                                        .clicked()
+                                                        ),
+                                                    )
+                                                    .clicked()
                                                 {
                                                     jump_custom = true;
                                                 }
@@ -1652,303 +2167,376 @@ impl SheetApp {
                                                 } else {
                                                     self.dialogs.format.fmt_state.format.as_str()
                                                 };
+                                                egui::Frame::NONE
+                                                    .fill(pal.card_bg)
+                                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                                    .corner_radius(4.0)
+                                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.set_max_width(180.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(code_badge)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(code_badge);
+                                                    });
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                        egui::Frame::NONE
+                                            .fill(pal.card_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                            .corner_radius(4.0)
+                                            .inner_margin(egui::Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let disp = if preview_txt.is_empty() { " " } else { preview_txt.as_str() };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(code_badge)
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(pal.text_weak),
+                                                        egui::RichText::new(disp)
+                                                            .size(15.0)
+                                                            .color(preview_ink),
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(code_badge);
+                                                .on_hover_text(&preview_txt);
                                             });
-                                        });
-                                        ui.add_space(2.0);
-                                        let disp = if preview_txt.is_empty() { " " } else { preview_txt.as_str() };
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(disp)
-                                                    .size(ui_kit::T_H2)
-                                                    .color(preview_ink),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&preview_txt);
                                     });
                                 if jump_custom {
                                     self.dialogs.format.fmt_num_cat = 11;
                                 }
-                                ui.add_space(2.0);
 
                                 let mut regen = false;
                                 match self.dialogs.format.fmt_num_cat {
-                                    0 => {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(tr(
-                                                "常规单元格格式不包含任何特定的数字格式。",
-                                                "General format cells have no specific number format.",
-                                            ))
-                                            .size(ui_kit::T_BODY)
-                                            .color(pal.text_weak),
+                                    0 | 9 => {
+                                        let is_text = self.dialogs.format.fmt_num_cat == 9;
+                                        let info_resp = fmt_card_frame(pal)
+                                            .inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 10 })
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                fmt_section_title(ui, tr("格式说明", "Format Details"));
+                                                ui.add_space(4.0);
+                                                let lead = if is_text {
+                                                    tr(
+                                                        "数字与长编码均按纯文本原样存储与显示（格式代码 @），不参与数值进位截断。",
+                                                        "Numbers and long IDs are stored and displayed literally as text (@) without numeric rounding.",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        "常规单元格不包含特定数字格式，按输入内容自动识别并原样显示。",
+                                                        "General cells have no specific number format and display values as entered.",
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(lead)
+                                                        .size(ui_kit::T_BODY)
+                                                        .color(pal.text),
+                                                );
+                                                ui.add_space(6.0);
+                                                let tips = if is_text {
+                                                    [
+                                                        tr(
+                                                            "• 完整保留前导零（如工号 00128、科目代码 0102）。",
+                                                            "• Preserves leading zeros (e.g., employee IDs 00128, account codes 0102).",
+                                                        ),
+                                                        tr(
+                                                            "• 完整保留超 15 位长数字精度（如银行卡号、身份证号、税号与单据号）。",
+                                                            "• Preserves full precision beyond 15 digits (bank accounts, IDs, invoice numbers).",
+                                                        ),
+                                                    ]
+                                                } else {
+                                                    [
+                                                        tr(
+                                                            "• 数值与日期默认靠右对齐，纯文本默认靠左对齐。",
+                                                            "• Numbers and dates align right by default; text aligns left.",
+                                                        ),
+                                                        tr(
+                                                            "• 列宽不足或超过 11 位有效数字时，自动按科学记数或四舍五入展示。",
+                                                            "• Automatically switches to scientific notation or rounds when exceeding column width.",
+                                                        ),
+                                                    ]
+                                                };
+                                                for tip in tips {
+                                                    ui.label(
+                                                        egui::RichText::new(tip)
+                                                            .size(ui_kit::T_SMALL)
+                                                            .color(pal.text_weak),
+                                                    );
+                                                }
+                                            })
+                                            .response;
+                                        let card_r = info_resp.rect;
+                                        let stripe = Rect::from_min_max(
+                                            egui::pos2(card_r.left() + 4.0, card_r.top() + 9.0),
+                                            egui::pos2(card_r.left() + 7.0, card_r.bottom() - 9.0),
                                         );
+                                        ui.painter().rect_filled(stripe, 1.5, pal.accent);
                                     }
                                     1 | 2 | 3 | 6 | 8 => {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(tr("小数位数：", "Decimal places:"));
-                                            let mut dec = self.dialogs.format.fmt_num_dec as f64;
-                                            if ui_kit::spin(ui, &mut dec, 0.0, 15.0, 1.0, 62.0) {
-                                                self.dialogs.format.fmt_num_dec = dec as u8;
-                                                regen = true;
-                                            }
-                                            if (self.dialogs.format.fmt_num_cat == 1
-                                                || self.dialogs.format.fmt_num_cat == 6)
-                                                && ui
-                                                    .checkbox(
-                                                        &mut self.dialogs.format.fmt_num_sep,
-                                                        tr("使用千分位分隔符 (,)", "Use 1000 Separator (,)"),
-                                                    )
-                                                    .changed()
-                                            {
-                                                regen = true;
-                                            }
-                                            if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
-                                                let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
-                                                if !spec.is_none() && spec.default_decimals != self.dialogs.format.fmt_num_dec {
-                                                    let btn_txt = if en {
-                                                        format!("Standard ({})", spec.default_decimals)
-                                                    } else {
-                                                        format!("设为标准 {} 位", spec.default_decimals)
-                                                    };
-                                                    let tip_txt = if en {
-                                                        format!(
-                                                            "ISO 4217 standard for {} ({}) is {} decimal(s)",
-                                                            spec.en_name, spec.code, spec.default_decimals
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "{} ({}) 的 ISO 4217 标准小数位为 {} 位",
-                                                            spec.zh_name, spec.code, spec.default_decimals
-                                                        )
-                                                    };
-                                                    if ui.small_button(btn_txt).on_hover_text(tip_txt).clicked() {
-                                                        self.dialogs.format.fmt_num_dec = spec.default_decimals;
+                                        fmt_card_frame(pal)
+                                            .inner_margin(egui::Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 6.0;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    crate::dlg_cell_label(ui, tr("小数位数", "Decimal places"));
+                                                    let mut dec = self.dialogs.format.fmt_num_dec as f64;
+                                                    if ui_kit::spin(ui, &mut dec, 0.0, 15.0, 1.0, 62.0) {
+                                                        self.dialogs.format.fmt_num_dec = dec as u8;
                                                         regen = true;
                                                     }
-                                                }
-                                            }
-                                        });
-                                        if self.dialogs.format.fmt_num_cat == 1 {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tr("零值显示：", "Zero display:"))
-                                                        .size(ui_kit::T_BODY)
-                                                        .color(pal.text_weak),
-                                                );
-                                                for (zh, en_l, zm) in [
-                                                    ("默认 (0)", "Default (0)", 0u8),
-                                                    ("横线 (-)", "Dash (-)", 1),
-                                                    ("隐藏零值", "Hide Zero", 2),
-                                                ] {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.dialogs.format.fmt_num_zero,
-                                                            zm,
-                                                            tr(zh, en_l),
-                                                        )
-                                                        .clicked()
+                                                    if (self.dialogs.format.fmt_num_cat == 1
+                                                        || self.dialogs.format.fmt_num_cat == 6)
+                                                        && ui
+                                                            .checkbox(
+                                                                &mut self.dialogs.format.fmt_num_sep,
+                                                                tr("使用千分位分隔符 (,)", "Use 1000 Separator (,)"),
+                                                            )
+                                                            .changed()
                                                     {
                                                         regen = true;
                                                     }
-                                                }
-                                            });
-                                        }
-                                        if self.dialogs.format.fmt_num_cat == 6 {
-                                            ui.label(
-                                                egui::RichText::new(tr("符号与涨跌样式：", "Sign & color style:"))
-                                                    .size(ui_kit::T_BODY)
-                                                    .color(pal.text_weak),
-                                            );
-                                            let pos_v = sheetcore::model::Value::Number(0.1234);
-                                            let neg_v = sheetcore::model::Value::Number(-0.1234);
-                                            egui::Frame::NONE
-                                                .fill(pal.page_bg)
-                                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::same(6))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    for (st_id, zh, en_l) in [
-                                                        (0u8, "常规百分比", "Standard"),
-                                                        (1, "显式正负号 (+ / -)", "Explicit Sign (+/-)"),
-                                                        (2, "红涨绿跌（A 股习惯）", "Red+ / Green-"),
-                                                        (3, "绿涨红跌（国际习惯）", "Green+ / Red-"),
-                                                    ] {
-                                                        let c = catlog::build_percent_format(
-                                                            self.dialogs.format.fmt_num_dec,
-                                                            self.dialogs.format.fmt_num_sep,
-                                                            st_id,
-                                                        );
-                                                        let p_txt = sheetcore::style::format_value(&pos_v, &c);
-                                                        let n_txt = sheetcore::style::format_value(&neg_v, &c);
-                                                        let p_col = resolve_preview_color(sheetcore::style::format_color(&pos_v, &c), pal);
-                                                        let selected = self.dialogs.format.fmt_num_pct_style == st_id;
-                                                        ui.horizontal(|ui| {
-                                                            if ui.selectable_label(selected, tr(zh, en_l)).clicked() {
-                                                                self.dialogs.format.fmt_num_pct_style = st_id;
+                                                    if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
+                                                        let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
+                                                        if !spec.is_none() && spec.default_decimals != self.dialogs.format.fmt_num_dec {
+                                                            let btn_txt = if en {
+                                                                format!("Standard ({})", spec.default_decimals)
+                                                            } else {
+                                                                format!("设为标准 {} 位", spec.default_decimals)
+                                                            };
+                                                            let tip_txt = if en {
+                                                                format!(
+                                                                    "ISO 4217 standard for {} ({}) is {} decimal(s)",
+                                                                    spec.en_name, spec.code, spec.default_decimals
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} ({}) 的 ISO 4217 标准小数位为 {} 位",
+                                                                    spec.zh_name, spec.code, spec.default_decimals
+                                                                )
+                                                            };
+                                                            if fmt_chip(ui, false, &btn_txt, false, 23.0, &tip_txt).clicked() {
+                                                                self.dialogs.format.fmt_num_dec = spec.default_decimals;
                                                                 regen = true;
                                                             }
-                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                let n_col = resolve_preview_color(sheetcore::style::format_color(&neg_v, &c), pal);
-                                                                ui.label(egui::RichText::new(n_txt).size(ui_kit::T_SMALL).color(n_col));
-                                                                ui.label(egui::RichText::new("/").size(ui_kit::T_SMALL).color(pal.text_muted));
-                                                                ui.label(egui::RichText::new(p_txt).size(ui_kit::T_SMALL).color(p_col));
-                                                            });
-                                                        });
+                                                        }
                                                     }
                                                 });
-                                        }
-                                        if self.dialogs.format.fmt_num_cat == 8 {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tr("表示方式：", "Notation:"))
-                                                        .size(ui_kit::T_BODY)
-                                                        .color(pal.text_weak),
-                                                );
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.dialogs.format.fmt_num_sci_eng,
-                                                        false,
-                                                        tr("标准科学记数 (1.23E+05)", "Scientific (1.23E+05)"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    regen = true;
-                                                }
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.dialogs.format.fmt_num_sci_eng,
-                                                        true,
-                                                        tr("工程计数法 (123.46E+03)", "Engineering (123.46E+03)"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    regen = true;
-                                                }
-                                            });
-                                        }
-                                        if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
-                                            ui.horizontal(|ui| {
-                                                ui.label(tr("货币符号：", "Symbol:"));
-                                                let picker_w = (ui.available_width() - 4.0).clamp(200.0, 360.0);
-                                                if draw_currency_picker(
-                                                    ui,
-                                                    "fmt_dlg_currency_picker",
-                                                    &mut self.dialogs.format.fmt_num_sym,
-                                                    self.dialogs.format.fmt_num_cur_mode,
-                                                    &mut self.dialogs.format.fmt_num_sym_search,
-                                                    picker_w,
-                                                ) {
-                                                    regen = true;
-                                                }
-                                            });
-                                            let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
-                                            if !spec.is_none() {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(egui::RichText::new(tr("显示形式：", "Display:")).size(ui_kit::T_SMALL).color(pal.text_weak));
-                                                    let sym_lbl = if en {
-                                                        format!("Symbol ({})", spec.symbol)
-                                                    } else {
-                                                        format!("符号 ({})", spec.symbol)
-                                                    };
-                                                    let iso_lbl = if en {
-                                                        format!("ISO Code ({})", spec.code)
-                                                    } else {
-                                                        format!("ISO 代码 ({})", spec.code)
-                                                    };
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.dialogs.format.fmt_num_cur_mode,
-                                                            sheetcore::currency::CurrencyDisplayMode::Symbol,
-                                                            sym_lbl,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        regen = true;
-                                                    }
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.dialogs.format.fmt_num_cur_mode,
-                                                            sheetcore::currency::CurrencyDisplayMode::IsoCode,
-                                                            iso_lbl,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        regen = true;
-                                                    }
-                                                });
-                                            }
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                                                ui.label(egui::RichText::new(tr("常用：", "Quick:")).size(ui_kit::T_SMALL).color(pal.text_weak));
-                                                for &(code, zh_chip, en_chip) in &[
-                                                    ("CNY", "¥ 人民币", "¥ CNY"),
-                                                    ("USD", "$ 美元", "$ USD"),
-                                                    ("EUR", "€ 欧元", "€ EUR"),
-                                                    ("GBP", "£ 英镑", "£ GBP"),
-                                                    ("HKD", "HK$ 港币", "HK$ HKD"),
-                                                    ("JPY", "¥ 日元", "¥ JPY"),
-                                                    ("TWD", "NT$ 台币", "NT$ TWD"),
-                                                    ("KRW", "₩ 韩元", "₩ KRW"),
-                                                    ("SGD", "S$ 新元", "S$ SGD"),
-                                                    ("CHF", "CHF", "CHF"),
-                                                ] {
-                                                    if let Some(cidx) = sheetcore::currency::find_by_code(code) {
-                                                        if ui.selectable_label(self.dialogs.format.fmt_num_sym == cidx, tr(zh_chip, en_chip)).clicked() {
-                                                            self.dialogs.format.fmt_num_sym = cidx;
+                                                if self.dialogs.format.fmt_num_cat == 1 {
+                                                    ui.horizontal(|ui| {
+                                                        crate::dlg_cell_label(ui, tr("零值显示", "Zero display"));
+                                                        if let Some(zm) = fmt_segmented_pills(
+                                                            ui,
+                                                            Some(self.dialogs.format.fmt_num_zero),
+                                                            &[
+                                                                (0u8, tr("默认 (0)", "Default (0)")),
+                                                                (1, tr("横线 (-)", "Dash (-)")),
+                                                                (2, tr("隐藏零值", "Hide Zero")),
+                                                            ],
+                                                        ) {
+                                                            self.dialogs.format.fmt_num_zero = zm;
                                                             regen = true;
                                                         }
+                                                    });
+                                                }
+                                                if self.dialogs.format.fmt_num_cat == 8 {
+                                                    ui.horizontal(|ui| {
+                                                        crate::dlg_cell_label(ui, tr("表示方式", "Notation"));
+                                                        if let Some(eng) = fmt_segmented_pills(
+                                                            ui,
+                                                            Some(self.dialogs.format.fmt_num_sci_eng),
+                                                            &[
+                                                                (false, tr("标准科学记数 (1.23E+05)", "Scientific (1.23E+05)")),
+                                                                (true, tr("工程计数法 (123.46E+03)", "Engineering (123.46E+03)")),
+                                                            ],
+                                                        ) {
+                                                            self.dialogs.format.fmt_num_sci_eng = eng;
+                                                            regen = true;
+                                                        }
+                                                    });
+                                                }
+                                                if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
+                                                    ui.horizontal(|ui| {
+                                                        crate::dlg_cell_label(ui, tr("货币符号", "Symbol"));
+                                                        let picker_w = (ui.available_width() - 2.0).clamp(200.0, 360.0);
+                                                        if draw_currency_picker(
+                                                            ui,
+                                                            "fmt_dlg_currency_picker",
+                                                            &mut self.dialogs.format.fmt_num_sym,
+                                                            self.dialogs.format.fmt_num_cur_mode,
+                                                            &mut self.dialogs.format.fmt_num_sym_search,
+                                                            picker_w,
+                                                        ) {
+                                                            regen = true;
+                                                        }
+                                                    });
+                                                    let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
+                                                    if !spec.is_none() {
+                                                        ui.horizontal(|ui| {
+                                                            crate::dlg_cell_label(ui, tr("显示形式", "Display"));
+                                                            let sym_lbl = if en {
+                                                                format!("Symbol ({})", spec.symbol)
+                                                            } else {
+                                                                format!("符号 ({})", spec.symbol)
+                                                            };
+                                                            let iso_lbl = if en {
+                                                                format!("ISO Code ({})", spec.code)
+                                                            } else {
+                                                                format!("ISO 代码 ({})", spec.code)
+                                                            };
+                                                            if let Some(mode) = fmt_segmented_pills(
+                                                                ui,
+                                                                Some(self.dialogs.format.fmt_num_cur_mode),
+                                                                &[
+                                                                    (sheetcore::currency::CurrencyDisplayMode::Symbol, sym_lbl.as_str()),
+                                                                    (sheetcore::currency::CurrencyDisplayMode::IsoCode, iso_lbl.as_str()),
+                                                                ],
+                                                            ) {
+                                                                self.dialogs.format.fmt_num_cur_mode = mode;
+                                                                regen = true;
+                                                            }
+                                                        });
+                                                    }
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                                        ui.label(
+                                                            egui::RichText::new(tr("常用：", "Quick:"))
+                                                                .size(ui_kit::T_SMALL)
+                                                                .color(pal.text_weak),
+                                                        );
+                                                        for &(code, zh_chip, en_chip) in &[
+                                                            ("CNY", "¥ 人民币", "¥ CNY"),
+                                                            ("USD", "$ 美元", "$ USD"),
+                                                            ("EUR", "€ 欧元", "€ EUR"),
+                                                            ("GBP", "£ 英镑", "£ GBP"),
+                                                            ("HKD", "HK$ 港币", "HK$ HKD"),
+                                                            ("JPY", "¥ 日元", "¥ JPY"),
+                                                            ("TWD", "NT$ 台币", "NT$ TWD"),
+                                                            ("KRW", "₩ 韩元", "₩ KRW"),
+                                                            ("SGD", "S$ 新元", "S$ SGD"),
+                                                            ("CHF", "CHF", "CHF"),
+                                                        ] {
+                                                            if let Some(cidx) = sheetcore::currency::find_by_code(code) {
+                                                                let active = self.dialogs.format.fmt_num_sym == cidx;
+                                                                if fmt_chip(ui, active, tr(zh_chip, en_chip), false, 22.0, "").clicked() {
+                                                                    self.dialogs.format.fmt_num_sym = cidx;
+                                                                    regen = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        if self.dialogs.format.fmt_num_cat == 6 {
+                                            fmt_section_title(ui, tr("符号与涨跌样式", "Sign & Color Style"));
+                                            let pos_v = sheetcore::model::Value::Number(0.1234);
+                                            let neg_v = sheetcore::model::Value::Number(-0.1234);
+                                            fmt_list_frame(pal).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 1.5;
+                                                for (st_id, zh, en_l) in [
+                                                    (0u8, "常规百分比", "Standard"),
+                                                    (1, "显式正负号 (+ / -)", "Explicit Sign (+/-)"),
+                                                    (2, "红涨绿跌（A 股习惯）", "Red+ / Green-"),
+                                                    (3, "绿涨红跌（国际习惯）", "Green+ / Red-"),
+                                                ] {
+                                                    let c = catlog::build_percent_format(
+                                                        self.dialogs.format.fmt_num_dec,
+                                                        self.dialogs.format.fmt_num_sep,
+                                                        st_id,
+                                                    );
+                                                    let p_txt = sheetcore::style::format_value(&pos_v, &c);
+                                                    let n_txt = sheetcore::style::format_value(&neg_v, &c);
+                                                    let p_col = resolve_preview_color(sheetcore::style::format_color(&pos_v, &c), pal);
+                                                    let pair = format!("{p_txt} / {n_txt}");
+                                                    let selected = self.dialogs.format.fmt_num_pct_style == st_id;
+                                                    let pfont = if selected {
+                                                        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                    } else {
+                                                        FontId::proportional(ui_kit::T_BODY)
+                                                    };
+                                                    let pcol_ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                    let sec_col = if st_id >= 2 { p_col } else { pal.text_weak };
+                                                    if fmt_option_row(
+                                                        ui,
+                                                        24.0,
+                                                        selected,
+                                                        tr(zh, en_l),
+                                                        pcol_ink,
+                                                        pfont,
+                                                        Some((&pair, sec_col, false)),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.dialogs.format.fmt_num_pct_style = st_id;
+                                                        regen = true;
                                                     }
                                                 }
                                             });
                                         }
                                         if self.dialogs.format.fmt_num_cat == 1 || self.dialogs.format.fmt_num_cat == 2 {
-                                            ui.label(egui::RichText::new(tr("负数显示方式：", "Negative numbers:")).size(ui_kit::T_BODY).color(pal.text_weak));
+                                            fmt_section_title(ui, tr("负数显示方式", "Negative Numbers"));
                                             let sample_v = sheetcore::model::Value::Number(-1234.1);
-                                            egui::Frame::NONE
-                                                .fill(pal.page_bg)
-                                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::symmetric(6, 4))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                                    for idx in [0u8, 4, 2, 3, 1] {
-                                                        let sample_code = category_code_sample(
-                                                            self.dialogs.format.fmt_num_cat,
-                                                            self.dialogs.format.fmt_num_dec,
-                                                            self.dialogs.format.fmt_num_sep,
-                                                            idx,
-                                                            self.dialogs.format.fmt_num_zero,
-                                                            self.dialogs.format.fmt_num_pct_style,
-                                                            self.dialogs.format.fmt_num_sci_eng,
-                                                            self.dialogs.format.fmt_num_special_group,
-                                                            self.dialogs.format.fmt_num_sym,
-                                                            self.dialogs.format.fmt_num_cur_mode,
-                                                            &self.dialogs.format.fmt_state.format,
-                                                        );
-                                                        let sample_txt = sheetcore::style::format_value(&sample_v, &sample_code);
-                                                        let is_red = matches!(idx, 1 | 3 | 4);
-                                                        let mut rt = egui::RichText::new(sample_txt);
-                                                        if is_red {
-                                                            rt = rt.color(pal.err_fg);
-                                                        }
-                                                        if ui.selectable_value(&mut self.dialogs.format.fmt_num_neg, idx, rt).clicked() {
-                                                            regen = true;
-                                                        }
+                                            fmt_list_frame(pal).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 1.5;
+                                                for idx in [0u8, 4, 2, 3, 1] {
+                                                    let sample_code = category_code_sample(
+                                                        self.dialogs.format.fmt_num_cat,
+                                                        self.dialogs.format.fmt_num_dec,
+                                                        self.dialogs.format.fmt_num_sep,
+                                                        idx,
+                                                        self.dialogs.format.fmt_num_zero,
+                                                        self.dialogs.format.fmt_num_pct_style,
+                                                        self.dialogs.format.fmt_num_sci_eng,
+                                                        self.dialogs.format.fmt_num_special_group,
+                                                        self.dialogs.format.fmt_num_sym,
+                                                        self.dialogs.format.fmt_num_cur_mode,
+                                                        &self.dialogs.format.fmt_state.format,
+                                                    );
+                                                    let sample_txt = sheetcore::style::format_value(&sample_v, &sample_code);
+                                                    let is_red = matches!(idx, 1 | 3 | 4);
+                                                    let selected = self.dialogs.format.fmt_num_neg == idx;
+                                                    let ink = if is_red {
+                                                        pal.err_fg
+                                                    } else if selected && !pal.theme.is_dark() {
+                                                        pal.accent_hover
+                                                    } else {
+                                                        pal.text
+                                                    };
+                                                    let font = if selected {
+                                                        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                    } else {
+                                                        FontId::proportional(ui_kit::T_BODY)
+                                                    };
+                                                    let note = match idx {
+                                                        0 => tr("常规负号", "Minus sign"),
+                                                        4 => tr("红色负号", "Red minus"),
+                                                        2 => tr("财务括号", "Parentheses"),
+                                                        3 => tr("红色括号", "Red parentheses"),
+                                                        _ => tr("红色无负号", "Red without minus"),
+                                                    };
+                                                    if fmt_option_row(
+                                                        ui,
+                                                        21.0,
+                                                        selected,
+                                                        &sample_txt,
+                                                        ink,
+                                                        font,
+                                                        Some((note, pal.text_weak, false)),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.dialogs.format.fmt_num_neg = idx;
+                                                        regen = true;
                                                     }
-                                                });
+                                                }
+                                            });
                                         }
                                     }
                                     4 => {
@@ -1957,58 +2545,62 @@ impl SheetApp {
                                         } else {
                                             sheetcore::model::Value::Number(46095.56313657407) // 2026-03-14 13:30:55
                                         };
-                                        ui.horizontal(|ui| {
-                                            for (g, zh, en_l) in [
-                                                (0u8, "全部", "All"),
-                                                (1, "中文常用", "Chinese / ISO"),
-                                                (2, "国际格式", "International"),
-                                                (3, "日期时间", "Date & Time"),
-                                            ] {
-                                                ui.selectable_value(&mut self.dialogs.format.fmt_num_date_group, g, tr(zh, en_l));
-                                            }
-                                        });
-                                        egui::Frame::NONE
-                                            .fill(pal.page_bg)
-                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::same(6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui_kit::style_list_scrollbar(ui);
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("fmt_date_presets_scroll")
-                                                    .max_height(196.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        for preset in catlog::DATE_PRESETS {
-                                                            if self.dialogs.format.fmt_num_date_group != 0
-                                                                && preset.group != self.dialogs.format.fmt_num_date_group
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let rendered = sheetcore::style::format_value_in(
-                                                                date_sys,
-                                                                &sample_date,
-                                                                preset.code,
-                                                            );
-                                                            let selected = self.dialogs.format.fmt_state.format == preset.code;
-                                                            ui.horizontal(|ui| {
-                                                                if ui.selectable_label(selected, &rendered).clicked() {
-                                                                    self.dialogs.format.fmt_state.format = preset.code.to_string();
-                                                                    self.dialogs.format.fmt_touched.format = true;
-                                                                }
-                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new(tr(preset.zh_note, preset.en_note))
-                                                                            .size(ui_kit::T_SMALL)
-                                                                            .color(pal.text_weak),
-                                                                    );
-                                                                });
-                                                            });
+                                        if let Some(g) = fmt_segmented_pills(
+                                            ui,
+                                            Some(self.dialogs.format.fmt_num_date_group),
+                                            &[
+                                                (0u8, tr("全部", "All")),
+                                                (1, tr("中文常用", "Chinese / ISO")),
+                                                (2, tr("国际格式", "International")),
+                                                (3, tr("日期时间", "Date & Time")),
+                                            ],
+                                        ) {
+                                            self.dialogs.format.fmt_num_date_group = g;
+                                        }
+                                        fmt_list_frame(pal).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui_kit::style_list_scrollbar(ui);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("fmt_date_presets_scroll")
+                                                .max_height(166.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                                    for preset in catlog::DATE_PRESETS {
+                                                        if self.dialogs.format.fmt_num_date_group != 0
+                                                            && preset.group != self.dialogs.format.fmt_num_date_group
+                                                        {
+                                                            continue;
                                                         }
-                                                    });
-                                            });
+                                                        let rendered = sheetcore::style::format_value_in(
+                                                            date_sys,
+                                                            &sample_date,
+                                                            preset.code,
+                                                        );
+                                                        let selected = self.dialogs.format.fmt_state.format == preset.code;
+                                                        let font = if selected {
+                                                            ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                        } else {
+                                                            FontId::proportional(ui_kit::T_BODY)
+                                                        };
+                                                        let ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                        if fmt_option_row(
+                                                            ui,
+                                                            23.0,
+                                                            selected,
+                                                            &rendered,
+                                                            ink,
+                                                            font,
+                                                            Some((tr(preset.zh_note, preset.en_note), pal.text_weak, false)),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.dialogs.format.fmt_state.format = preset.code.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
                                     }
                                     5 => {
                                         let sample_time = if matches!(active_val, sheetcore::model::Value::Number(n) if n >= 0.0) {
@@ -2016,43 +2608,45 @@ impl SheetApp {
                                         } else {
                                             sheetcore::model::Value::Number(1.563136574074074) // 37:30:55 / 13:30:55
                                         };
-                                        egui::Frame::NONE
-                                            .fill(pal.page_bg)
-                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::same(6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui_kit::style_list_scrollbar(ui);
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("fmt_time_presets_scroll")
-                                                    .max_height(222.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        for preset in catlog::TIME_PRESETS {
-                                                            let rendered = sheetcore::style::format_value_in(
-                                                                date_sys,
-                                                                &sample_time,
-                                                                preset.code,
-                                                            );
-                                                            let selected = self.dialogs.format.fmt_state.format == preset.code;
-                                                            ui.horizontal(|ui| {
-                                                                if ui.selectable_label(selected, &rendered).clicked() {
-                                                                    self.dialogs.format.fmt_state.format = preset.code.to_string();
-                                                                    self.dialogs.format.fmt_touched.format = true;
-                                                                }
-                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new(tr(preset.zh_note, preset.en_note))
-                                                                            .size(ui_kit::T_SMALL)
-                                                                            .color(pal.text_weak),
-                                                                    );
-                                                                });
-                                                            });
+                                        fmt_list_frame(pal).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui_kit::style_list_scrollbar(ui);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("fmt_time_presets_scroll")
+                                                .max_height(194.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                                    for preset in catlog::TIME_PRESETS {
+                                                        let rendered = sheetcore::style::format_value_in(
+                                                            date_sys,
+                                                            &sample_time,
+                                                            preset.code,
+                                                        );
+                                                        let selected = self.dialogs.format.fmt_state.format == preset.code;
+                                                        let font = if selected {
+                                                            ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                        } else {
+                                                            FontId::proportional(ui_kit::T_BODY)
+                                                        };
+                                                        let ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                        if fmt_option_row(
+                                                            ui,
+                                                            23.0,
+                                                            selected,
+                                                            &rendered,
+                                                            ink,
+                                                            font,
+                                                            Some((tr(preset.zh_note, preset.en_note), pal.text_weak, false)),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.dialogs.format.fmt_state.format = preset.code.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
                                                         }
-                                                    });
-                                            });
+                                                    }
+                                                });
+                                        });
                                     }
                                     7 => {
                                         let sample_frac = if matches!(active_val, sheetcore::model::Value::Number(_)) {
@@ -2060,88 +2654,63 @@ impl SheetApp {
                                         } else {
                                             sheetcore::model::Value::Number(0.3125)
                                         };
-                                        egui::Frame::NONE
-                                            .fill(pal.page_bg)
-                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::same(6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui_kit::style_list_scrollbar(ui);
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("fmt_fraction_presets_scroll")
-                                                    .max_height(222.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        for preset in catlog::FRACTION_PRESETS {
-                                                            let selected = self.dialogs.format.fmt_state.format == preset.code;
-                                                            let rendered = sheetcore::style::format_value_in(
-                                                                date_sys,
-                                                                &sample_frac,
-                                                                preset.code,
-                                                            );
-                                                            ui.horizontal(|ui| {
-                                                                if ui
-                                                                    .selectable_label(selected, tr(preset.zh_label, preset.en_label))
-                                                                    .clicked()
-                                                                {
-                                                                    self.dialogs.format.fmt_state.format = preset.code.to_string();
-                                                                    self.dialogs.format.fmt_touched.format = true;
-                                                                }
-                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new(rendered)
-                                                                            .monospace()
-                                                                            .size(ui_kit::T_SMALL)
-                                                                            .color(pal.text_weak),
-                                                                    );
-                                                                });
-                                                            });
+                                        fmt_list_frame(pal).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui_kit::style_list_scrollbar(ui);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("fmt_fraction_presets_scroll")
+                                                .max_height(194.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                                    for preset in catlog::FRACTION_PRESETS {
+                                                        let selected = self.dialogs.format.fmt_state.format == preset.code;
+                                                        let rendered = sheetcore::style::format_value_in(
+                                                            date_sys,
+                                                            &sample_frac,
+                                                            preset.code,
+                                                        );
+                                                        let font = if selected {
+                                                            ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                        } else {
+                                                            FontId::proportional(ui_kit::T_BODY)
+                                                        };
+                                                        let ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                        if fmt_option_row(
+                                                            ui,
+                                                            23.0,
+                                                            selected,
+                                                            tr(preset.zh_label, preset.en_label),
+                                                            ink,
+                                                            font,
+                                                            Some((&rendered, pal.text_weak, true)),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.dialogs.format.fmt_state.format = preset.code.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
                                                         }
-                                                    });
-                                            });
-                                    }
-                                    9 => {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(tr(
-                                                "在文本单元格格式中，数字也将作为文本原样处理（@），保留前导零与长数字精度。",
-                                                "Text format cells treat numbers strictly as text (@), preserving leading zeros and long IDs.",
-                                            ))
-                                            .size(ui_kit::T_BODY)
-                                            .color(pal.text_weak),
-                                        );
+                                                    }
+                                                });
+                                        });
                                     }
                                     10 => {
                                         // 对标 WPS 并增强的双栏「特殊」面板（左：类型(T)，右：子选项与实时预览）
-                                        ui.label(
-                                            egui::RichText::new(tr("类型(T)：", "Type:"))
-                                                .size(ui_kit::T_BODY)
-                                                .strong()
-                                                .color(pal.text),
-                                        );
+                                        fmt_section_title(ui, tr("类型(T)：", "Type:"));
                                         let mut cur_grp_idx = self
                                             .dialogs
                                             .format
                                             .fmt_num_special_group
                                             .min(catlog::SPECIAL_GROUPS.len().saturating_sub(1));
                                         let total_w = ui.available_width();
-                                        let left_w = if en { 172.0 } else { 144.0 };
+                                        let left_w = if en { 166.0 } else { 138.0 };
                                         let right_w = total_w - left_w - ui.spacing().item_spacing.x;
                                         ui.horizontal_top(|ui| {
                                             special_format_list(ui, left_w, "fmt_special_groups_scroll", |ui| {
+                                                let row_w = ui.available_width();
                                                 for (gi, grp) in catlog::SPECIAL_GROUPS.iter().enumerate() {
                                                     let selected = cur_grp_idx == gi;
-                                                    let mut lbl = egui::RichText::new(tr(grp.zh_label, grp.en_label));
-                                                    if selected {
-                                                        lbl = lbl.color(sel_fg);
-                                                    }
-                                                    let resp = ui.add_sized(
-                                                        Vec2::new(ui.available_width(), 22.0),
-                                                        egui::SelectableLabel::new(selected, lbl),
-                                                    );
-                                                    if resp.clicked() {
+                                                    if fmt_nav_row(ui, row_w, 21.0, selected, tr(grp.zh_label, grp.en_label)).clicked() {
                                                         cur_grp_idx = gi;
                                                         self.dialogs.format.fmt_num_special_group = gi;
                                                         let def_opt = grp
@@ -2180,37 +2749,37 @@ impl SheetApp {
                                                         sheetcore::style::format_color(&sample_v, opt.code),
                                                         pal,
                                                     );
-                                                    ui.horizontal(|ui| {
-                                                        let mut lbl = egui::RichText::new(tr(opt.zh_label, opt.en_label));
-                                                        if selected {
-                                                            lbl = lbl.color(sel_fg);
-                                                        }
-                                                        if ui.selectable_label(selected, lbl).clicked() {
-                                                            self.dialogs.format.fmt_state.format = opt.code.to_string();
-                                                            self.dialogs.format.fmt_touched.format = true;
-                                                        }
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&prev)
-                                                                        .size(ui_kit::T_SMALL)
-                                                                        .color(if selected { pal.accent } else { pcol }),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(&prev);
-                                                        });
-                                                    });
+                                                    let font = if selected {
+                                                        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                                    } else {
+                                                        FontId::proportional(ui_kit::T_BODY)
+                                                    };
+                                                    let primary_col = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                    let sec_col = if selected { pal.accent } else { pcol };
+                                                    if fmt_option_row(
+                                                        ui,
+                                                        21.0,
+                                                        selected,
+                                                        tr(opt.zh_label, opt.en_label),
+                                                        primary_col,
+                                                        font,
+                                                        Some((&prev, sec_col, false)),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.dialogs.format.fmt_state.format = opt.code.to_string();
+                                                        self.dialogs.format.fmt_touched.format = true;
+                                                    }
                                                 }
                                             });
                                         });
                                     }
                                     _ => {
-                                        // 自定义：输入框 + 4 段实时预览 + 快捷语法令牌 + 可搜索 40 项模板库
+                                        // 自定义：输入框 + 4 段实时预览 + 快捷语法令牌 + 可搜索模板库
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new(tr("类型(T)：", "Type:"))
-                                                    .size(ui_kit::T_BODY)
+                                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
                                                     .color(pal.text_weak),
                                             );
                                             let mut custom = self.dialogs.format.fmt_state.format.clone();
@@ -2268,11 +2837,7 @@ impl SheetApp {
                                                     .color(pal.text_weak),
                                             );
                                             for &(tok, zh_tip, en_tip) in catlog::CUSTOM_TOKENS {
-                                                if ui
-                                                    .small_button(egui::RichText::new(tok).monospace().size(11.0))
-                                                    .on_hover_text(tr(zh_tip, en_tip))
-                                                    .clicked()
-                                                {
+                                                if fmt_chip(ui, false, tok, true, 21.0, tr(zh_tip, en_tip)).clicked() {
                                                     self.dialogs.format.fmt_state.format.push_str(tok);
                                                     self.dialogs.format.fmt_touched.format = true;
                                                 }
@@ -2283,7 +2848,7 @@ impl SheetApp {
                                             let clear_w = if self.dialogs.format.fmt_num_custom_search.is_empty() {
                                                 0.0
                                             } else {
-                                                24.0
+                                                28.0
                                             };
                                             let _sr = ui_kit::singleline_input(
                                                 ui,
@@ -2295,58 +2860,49 @@ impl SheetApp {
                                                 ),
                                             );
                                             if !self.dialogs.format.fmt_num_custom_search.is_empty()
-                                                && ui.small_button("×").clicked()
+                                                && fmt_chip(ui, false, "×", false, 24.0, tr("清空筛选", "Clear filter")).clicked()
                                             {
                                                 self.dialogs.format.fmt_num_custom_search.clear();
                                             }
                                         });
                                         let q = self.dialogs.format.fmt_num_custom_search.trim().to_lowercase();
-                                        egui::Frame::NONE
-                                            .fill(pal.page_bg)
-                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::same(5))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui_kit::style_list_scrollbar(ui);
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("fmt_custom_templates_scroll")
-                                                    .max_height(114.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        for tpl in catlog::CUSTOM_TEMPLATES {
-                                                            if !q.is_empty()
-                                                                && !tpl.code.to_lowercase().contains(&q)
-                                                                && !tpl.zh_label.to_lowercase().contains(&q)
-                                                                && !tpl.en_label.to_lowercase().contains(&q)
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let code_val = if tpl.code == "G/通用格式" { "" } else { tpl.code };
-                                                            let selected = self.dialogs.format.fmt_state.format == code_val;
-                                                            ui.horizontal(|ui| {
-                                                                if ui
-                                                                    .selectable_label(
-                                                                        selected,
-                                                                        egui::RichText::new(tpl.code).monospace().size(11.5),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    self.dialogs.format.fmt_state.format = code_val.to_string();
-                                                                    self.dialogs.format.fmt_touched.format = true;
-                                                                }
-                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new(tr(tpl.zh_label, tpl.en_label))
-                                                                            .size(ui_kit::T_SMALL)
-                                                                            .color(pal.text_weak),
-                                                                    );
-                                                                });
-                                                            });
+                                        fmt_list_frame(pal).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui_kit::style_list_scrollbar(ui);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("fmt_custom_templates_scroll")
+                                                .max_height(98.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                                    for tpl in catlog::CUSTOM_TEMPLATES {
+                                                        if !q.is_empty()
+                                                            && !tpl.code.to_lowercase().contains(&q)
+                                                            && !tpl.zh_label.to_lowercase().contains(&q)
+                                                            && !tpl.en_label.to_lowercase().contains(&q)
+                                                        {
+                                                            continue;
                                                         }
-                                                    });
-                                            });
+                                                        let code_val = if tpl.code == "G/通用格式" { "" } else { tpl.code };
+                                                        let selected = self.dialogs.format.fmt_state.format == code_val;
+                                                        let ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                                        if fmt_option_row(
+                                                            ui,
+                                                            22.0,
+                                                            selected,
+                                                            tpl.code,
+                                                            ink,
+                                                            FontId::monospace(11.5),
+                                                            Some((tr(tpl.zh_label, tpl.en_label), pal.text_weak, false)),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.dialogs.format.fmt_state.format = code_val.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
                                     }
                                 }
                                 if regen {
@@ -2365,250 +2921,265 @@ impl SheetApp {
                                     );
                                     self.dialogs.format.fmt_touched.format = true;
                                 }
-                                ui.add_space(4.0);
-                                egui::Frame::NONE
-                                    .fill(pal.surface_subtle())
-                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(
-                                            egui::RichText::new(format_category_desc(
-                                                self.dialogs.format.fmt_num_cat,
-                                                self.dialogs.format.fmt_num_special_group,
-                                            ))
-                                            .size(ui_kit::T_SMALL)
-                                            .color(pal.text_weak),
-                                        );
-                                    });
+                                if !matches!(self.dialogs.format.fmt_num_cat, 0 | 9) {
+                                    egui::Frame::NONE
+                                        .fill(pal.surface_subtle())
+                                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new(format_category_desc(
+                                                    self.dialogs.format.fmt_num_cat,
+                                                    self.dialogs.format.fmt_num_special_group,
+                                                ))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_weak),
+                                            );
+                                        });
+                                }
                             });
                         });
                     }
                     1 => {
-                        // 对齐页签：左栏对齐/缩进/文本控制/合并，右栏 WPS/Excel 交互式半圆方向时钟盘
-                        format_columns(ui, |ui| {
+                        // 对齐页签：左卡片对齐/缩进/文本控制/合并，右卡片方向时钟盘，底卡片实时预览
+                        ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(396.0);
-                                crate::dlg_section(ui, tr("文本对齐方式", "Text Alignment"));
-                                egui::Grid::new("wps_fmt_align").num_columns(2).spacing([10.0, 9.0]).show(ui, |ui| {
-                                    crate::dlg_cell_label(
-                                        ui,
-                                        if halign_mixed {
-                                            tr("水平对齐（混合）", "Horizontal (Mixed)")
-                                        } else {
-                                            tr("水平对齐", "Horizontal")
-                                        },
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (zh, en_lbl, v) in [
-                                            ("常规", "General", 0u8),
-                                            ("靠左", "Left", 1),
-                                            ("居中", "Center", 2),
-                                            ("靠右", "Right", 3),
-                                            ("跨列居中", "Center Across", 4),
-                                            ("分散对齐", "Distributed", 5),
-                                        ] {
-                                            if ui.selectable_label(!halign_mixed && self.dialogs.format.fmt_state.halign == v, tr(zh, en_lbl)).clicked() {
-                                                self.dialogs.format.fmt_state.halign = v;
-                                                self.dialogs.format.fmt_touched.halign = true;
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
+                                ui.set_width(382.0);
+                                fmt_card_frame(pal)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(206.0);
+                                        fmt_section_title(ui, tr("文本对齐方式", "Text Alignment"));
+                                        ui.add_space(2.0);
+                                        egui::Grid::new("wps_fmt_align").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                                            crate::dlg_cell_label(
+                                                ui,
+                                                if halign_mixed {
+                                                    tr("水平对齐（混合）", "Horizontal (Mixed)")
+                                                } else {
+                                                    tr("水平对齐", "Horizontal")
+                                                },
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                for row in [
+                                                    &[("常规", "General", 0u8), ("靠左", "Left", 1), ("居中", "Center", 2), ("靠右", "Right", 3)][..],
+                                                    &[("跨列居中", "Center Across", 4u8), ("分散对齐", "Distributed", 5)][..],
+                                                ] {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        for &(zh, en_lbl, v) in row {
+                                                            let active = !halign_mixed && self.dialogs.format.fmt_state.halign == v;
+                                                            if fmt_chip(ui, active, tr(zh, en_lbl), false, 22.0, "").clicked() {
+                                                                self.dialogs.format.fmt_state.halign = v;
+                                                                self.dialogs.format.fmt_touched.halign = true;
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                            ui.end_row();
 
-                                    crate::dlg_cell_label(
-                                        ui,
-                                        if valign_mixed {
-                                            tr("垂直对齐（混合）", "Vertical (Mixed)")
-                                        } else {
-                                            tr("垂直对齐", "Vertical")
-                                        },
-                                    );
-                                    ui.horizontal(|ui| {
-                                        for (zh, en_lbl, v) in [
-                                            ("常规", "General", 0u8),
-                                            ("顶端", "Top", 1),
-                                            ("居中", "Center", 2),
-                                            ("底端", "Bottom", 3),
-                                        ] {
-                                            if ui.selectable_label(!valign_mixed && self.dialogs.format.fmt_state.valign == v, tr(zh, en_lbl)).clicked() {
-                                                self.dialogs.format.fmt_state.valign = v;
-                                                self.dialogs.format.fmt_touched.valign = true;
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    crate::dlg_cell_label(ui, tr("缩进", "Indent"));
-                                    ui.horizontal(|ui| {
-                                        let mut ind = self.dialogs.format.fmt_state.indent as f64;
-                                        if ui_kit::spin(ui, &mut ind, 0.0, 15.0, 1.0, 56.0) {
-                                            self.dialogs.format.fmt_state.indent = ind as u8;
-                                            self.dialogs.format.fmt_touched.indent = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(tr("级（0–15）", "level(s) (0–15)"))
-                                                .size(ui_kit::T_SMALL)
-                                                .color(pal.text_weak),
+                                        crate::dlg_cell_label(
+                                            ui,
+                                            if valign_mixed {
+                                                tr("垂直对齐（混合）", "Vertical (Mixed)")
+                                            } else {
+                                                tr("垂直对齐", "Vertical")
+                                            },
                                         );
-                                    });
-                                    ui.end_row();
+                                        if let Some(v) = fmt_segmented_pills(
+                                            ui,
+                                            (!valign_mixed).then_some(self.dialogs.format.fmt_state.valign),
+                                            &[
+                                                (0u8, tr("常规", "General")),
+                                                (1, tr("顶端", "Top")),
+                                                (2, tr("居中", "Center")),
+                                                (3, tr("底端", "Bottom")),
+                                            ],
+                                        ) {
+                                            self.dialogs.format.fmt_state.valign = v;
+                                            self.dialogs.format.fmt_touched.valign = true;
+                                        }
+                                        ui.end_row();
 
-                                    crate::dlg_cell_label(ui, tr("文本控制", "Text Control"));
-                                    ui.horizontal_wrapped(|ui| {
-                                        format_checkbox(ui, tr("自动换行", "Wrap text"), &mut self.dialogs.format.fmt_state.wrap, wrap_mixed, &mut self.dialogs.format.fmt_touched.wrap);
-                                        format_checkbox(ui, tr("缩小字体填充", "Shrink to fit"), &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
-                                    });
-                                    ui.end_row();
+                                        crate::dlg_cell_label(ui, tr("缩进", "Indent"));
+                                        ui.horizontal(|ui| {
+                                            let mut ind = self.dialogs.format.fmt_state.indent as f64;
+                                            if ui_kit::spin(ui, &mut ind, 0.0, 15.0, 1.0, 62.0) {
+                                                self.dialogs.format.fmt_state.indent = ind as u8;
+                                                self.dialogs.format.fmt_touched.indent = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(tr("级（0–15）", "level(s) (0–15)"))
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.text_weak),
+                                            );
+                                        });
+                                        ui.end_row();
 
-                                    crate::dlg_cell_label(ui, tr("合并单元格", "Merge Cells"));
-                                    ui.horizontal_wrapped(|ui| {
-                                        let merge_on = self.dialogs.format.fmt_merge_pending == Some(true);
-                                        let unmerge_on = self.dialogs.format.fmt_merge_pending == Some(false);
-                                        let can_merge = self.can_merge_selection() || unmerge_on;
-                                        let can_unmerge = self.selection_has_merge() || merge_on;
-                                        ui.add_enabled_ui(can_merge, |ui| {
-                                            if fmt_checked_pill(
-                                                ui,
-                                                merge_on,
-                                                if merge_on {
-                                                    tr("将合并单元格", "Will Merge Cells")
-                                                } else {
-                                                    tr("合并单元格", "Merge Cells")
-                                                },
-                                                tr("点确定后合并所选区域", "Merge selected cells on OK"),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.dialogs.format.fmt_merge_pending = Some(true);
-                                            }
+                                        crate::dlg_cell_label(ui, tr("文本控制", "Text Control"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            format_checkbox(ui, tr("自动换行", "Wrap text"), &mut self.dialogs.format.fmt_state.wrap, wrap_mixed, &mut self.dialogs.format.fmt_touched.wrap);
+                                            format_checkbox(ui, tr("缩小字体填充", "Shrink to fit"), &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
                                         });
-                                        ui.add_enabled_ui(can_unmerge, |ui| {
-                                            if fmt_checked_pill(
-                                                ui,
-                                                unmerge_on,
-                                                if unmerge_on {
-                                                    tr("将取消合并", "Will Unmerge")
-                                                } else {
-                                                    tr("取消合并", "Unmerge")
-                                                },
-                                                tr("点确定后拆分合并区域", "Unmerge selected cells on OK"),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.dialogs.format.fmt_merge_pending = Some(false);
-                                            }
+                                        ui.end_row();
+
+                                        crate::dlg_cell_label(ui, tr("合并单元格", "Merge Cells"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            let merge_on = self.dialogs.format.fmt_merge_pending == Some(true);
+                                            let unmerge_on = self.dialogs.format.fmt_merge_pending == Some(false);
+                                            let can_merge = self.can_merge_selection() || unmerge_on;
+                                            let can_unmerge = self.selection_has_merge() || merge_on;
+                                            ui.add_enabled_ui(can_merge, |ui| {
+                                                if fmt_checked_pill(
+                                                    ui,
+                                                    merge_on,
+                                                    if merge_on {
+                                                        tr("将合并单元格", "Will Merge Cells")
+                                                    } else {
+                                                        tr("合并单元格", "Merge Cells")
+                                                    },
+                                                    tr("点确定后合并所选区域", "Merge selected cells on OK"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.dialogs.format.fmt_merge_pending = Some(true);
+                                                }
+                                            });
+                                            ui.add_enabled_ui(can_unmerge, |ui| {
+                                                if fmt_checked_pill(
+                                                    ui,
+                                                    unmerge_on,
+                                                    if unmerge_on {
+                                                        tr("将取消合并", "Will Unmerge")
+                                                    } else {
+                                                        tr("取消合并", "Unmerge")
+                                                    },
+                                                    tr("点确定后拆分合并区域", "Unmerge selected cells on OK"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.dialogs.format.fmt_merge_pending = Some(false);
+                                                }
+                                            });
                                         });
+                                        ui.end_row();
                                     });
-                                    ui.end_row();
                                 });
                             });
 
-                            let divider = format_column_gap(ui);
-
-                            // 右栏：方向（竖排切换 + 半圆角度时钟盘 + 自由度数 spinbox -90..=90）
+                            // 右卡片：方向（竖排切换 + 半圆角度时钟盘 + 自由度数 + 快捷角度）
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                let rotation_mixed = mixed.rotation && !self.dialogs.format.fmt_touched.rotation;
-                                crate::dlg_section(
-                                    ui,
-                                    if rotation_mixed {
-                                        tr("方向（混合）", "Orientation (Mixed)")
-                                    } else {
-                                        tr("方向", "Orientation")
-                                    },
-                                );
-                                ui.horizontal_top(|ui| {
-                                    // 竖排文本按钮（匹配 Excel / WPS 左侧竖排「文/本」按钮）
-                                    let vert_on = self.dialogs.format.fmt_state.vertical_text
-                                        && !(mixed.vertical_text && !self.dialogs.format.fmt_touched.vertical_text);
-                                    let (vrect, vresp) = ui.allocate_exact_size(Vec2::new(34.0, 108.0), Sense::click());
-                                    if vresp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    ui.painter().rect(
-                                        vrect,
-                                        6.0,
-                                        if vert_on { pal.accent_tint } else if vresp.hovered() { pal.hover } else { pal.page_bg },
-                                        Stroke::new(if vert_on { 1.5 } else { 1.0_f32 }, if vert_on { pal.accent } else { pal.card_border }),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let v_ink = if vert_on { pal.accent } else { pal.text };
-                                    for (i, ch) in ["文", "本", "竖", "排"].iter().enumerate() {
-                                        let y = vrect.top() + 18.0 + i as f32 * 23.0;
-                                        ui.painter().text(
-                                            egui::pos2(vrect.center().x, y),
-                                            Align2::CENTER_CENTER,
-                                            *ch,
-                                            FontId::proportional(12.0),
-                                            v_ink,
+                                fmt_card_frame(pal)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(216.0);
+                                        let rotation_mixed = mixed.rotation && !self.dialogs.format.fmt_touched.rotation;
+                                        fmt_section_title(
+                                            ui,
+                                            if rotation_mixed {
+                                                tr("方向（混合）", "Orientation (Mixed)")
+                                            } else {
+                                                tr("方向", "Orientation")
+                                            },
                                         );
-                                    }
-                                    if vresp
-                                        .on_hover_text(tr("竖排文字（字符正立纵向排列）", "Vertical stacked text"))
-                                        .clicked()
-                                    {
-                                        self.dialogs.format.fmt_state.vertical_text = !vert_on;
-                                        self.dialogs.format.fmt_touched.vertical_text = true;
-                                        if self.dialogs.format.fmt_state.vertical_text {
-                                            self.dialogs.format.fmt_state.rotation = 0;
-                                            self.dialogs.format.fmt_touched.rotation = true;
-                                        }
-                                    }
+                                        ui.add_space(2.0);
+                                        ui.horizontal_top(|ui| {
+                                            let vert_on = self.dialogs.format.fmt_state.vertical_text
+                                                && !(mixed.vertical_text && !self.dialogs.format.fmt_touched.vertical_text);
+                                            let (vrect, vresp) = ui.allocate_exact_size(Vec2::new(34.0, 96.0), Sense::click());
+                                            if vresp.hovered() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            ui.painter().rect(
+                                                vrect,
+                                                6.0,
+                                                if vert_on { pal.accent_tint } else if vresp.hovered() { pal.hover } else { pal.card_bg },
+                                                Stroke::new(if vert_on { 1.5 } else { 1.0_f32 }, if vert_on { pal.accent } else { pal.card_border }),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let v_ink = if vert_on && !pal.theme.is_dark() { pal.accent } else { pal.text };
+                                            for (i, ch) in ["文", "本", "竖", "排"].iter().enumerate() {
+                                                let y = vrect.top() + 15.0 + i as f32 * 21.5;
+                                                ui.painter().text(
+                                                    egui::pos2(vrect.center().x, y),
+                                                    Align2::CENTER_CENTER,
+                                                    *ch,
+                                                    FontId::proportional(12.0),
+                                                    v_ink,
+                                                );
+                                            }
+                                            if vresp
+                                                .on_hover_text(tr("竖排文字（字符正立纵向排列）", "Vertical stacked text"))
+                                                .clicked()
+                                            {
+                                                self.dialogs.format.fmt_state.vertical_text = !vert_on;
+                                                self.dialogs.format.fmt_touched.vertical_text = true;
+                                                if self.dialogs.format.fmt_state.vertical_text {
+                                                    self.dialogs.format.fmt_state.rotation = 0;
+                                                    self.dialogs.format.fmt_touched.rotation = true;
+                                                }
+                                            }
 
-                                    // 交互式半圆方向时钟盘
-                                    draw_orientation_dial(
-                                        ui,
-                                        &mut self.dialogs.format.fmt_state.rotation,
-                                        &mut self.dialogs.format.fmt_state.vertical_text,
-                                        rotation_mixed,
-                                        &mut self.dialogs.format.fmt_touched.rotation,
-                                        &mut self.dialogs.format.fmt_touched.vertical_text,
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(tr("度：", "Degrees:"));
-                                    let mut deg = self.dialogs.format.fmt_state.rotation as f64;
-                                    if ui_kit::spin(ui, &mut deg, -90.0, 90.0, 1.0, 62.0) {
-                                        self.dialogs.format.fmt_state.rotation = (deg.round() as i16).clamp(-90, 90);
-                                        self.dialogs.format.fmt_touched.rotation = true;
-                                        self.dialogs.format.fmt_state.vertical_text = false;
-                                        self.dialogs.format.fmt_touched.vertical_text = true;
-                                    }
-                                    ui.label(egui::RichText::new("°").color(pal.text_weak));
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                    for angle in [0i16, 45, -45, 90, -90] {
-                                        let sel = !rotation_mixed
-                                            && !self.dialogs.format.fmt_state.vertical_text
-                                            && self.dialogs.format.fmt_state.rotation == angle;
-                                        if ui.selectable_label(sel, format!("{angle}°")).clicked() {
-                                            self.dialogs.format.fmt_state.rotation = angle;
-                                            self.dialogs.format.fmt_touched.rotation = true;
-                                            self.dialogs.format.fmt_state.vertical_text = false;
-                                            self.dialogs.format.fmt_touched.vertical_text = true;
-                                        }
-                                    }
-                                });
+                                            draw_orientation_dial(
+                                                ui,
+                                                &mut self.dialogs.format.fmt_state.rotation,
+                                                &mut self.dialogs.format.fmt_state.vertical_text,
+                                                rotation_mixed,
+                                                &mut self.dialogs.format.fmt_touched.rotation,
+                                                &mut self.dialogs.format.fmt_touched.vertical_text,
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(tr("角度：", "Degrees:"))
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.text_weak),
+                                            );
+                                            let mut deg = self.dialogs.format.fmt_state.rotation as f64;
+                                            if ui_kit::spin(ui, &mut deg, -90.0, 90.0, 1.0, 64.0) {
+                                                self.dialogs.format.fmt_state.rotation = (deg.round() as i16).clamp(-90, 90);
+                                                self.dialogs.format.fmt_touched.rotation = true;
+                                                self.dialogs.format.fmt_state.vertical_text = false;
+                                                self.dialogs.format.fmt_touched.vertical_text = true;
+                                            }
+                                            ui.label(egui::RichText::new("°").color(pal.text_weak));
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                                            for angle in [0i16, 45, -45, 90, -90] {
+                                                let sel = !rotation_mixed
+                                                    && !self.dialogs.format.fmt_state.vertical_text
+                                                    && self.dialogs.format.fmt_state.rotation == angle;
+                                                let lbl = format!("{angle}°");
+                                                if fmt_chip(ui, sel, &lbl, false, 21.0, "").clicked() {
+                                                    self.dialogs.format.fmt_state.rotation = angle;
+                                                    self.dialogs.format.fmt_touched.rotation = true;
+                                                    self.dialogs.format.fmt_state.vertical_text = false;
+                                                    self.dialogs.format.fmt_touched.vertical_text = true;
+                                                }
+                                            }
+                                        });
+                                    });
                             });
-                            divider
                         });
 
-                        // 底部对齐效果实时小预览
-                        ui.add_space(6.0);
+                        // 底部对齐效果实时预览卡片
                         let st = &self.dialogs.format.fmt_state;
-                        egui::Frame::NONE
-                            .fill(pal.header_bg)
-                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                        fmt_card_frame(pal)
+                            .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(tr("对齐预览", "Alignment Preview")).size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                    fmt_section_title(ui, tr("对齐预览", "Alignment Preview"));
                                     let summary = if st.vertical_text {
                                         tr("竖排文字", "Vertical text").to_string()
                                     } else if st.rotation != 0 {
@@ -2618,13 +3189,24 @@ impl SheetApp {
                                     };
                                     ui.label(egui::RichText::new(format!("· {summary}")).size(ui_kit::T_SMALL).color(pal.text_muted));
                                 });
-                                let (prect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+                                ui.add_space(2.0);
+                                let (prect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
                                 ui.painter().rect(
                                     prect,
                                     4.0,
-                                    pal.page_bg,
+                                    pal.grid_bg,
                                     Stroke::new(1.0_f32, pal.card_border),
                                     egui::StrokeKind::Inside,
+                                );
+                                // 模拟相邻单元格参考虚线
+                                let guide_stroke = Stroke::new(1.0_f32, pal.grid_line);
+                                ui.painter().line_segment(
+                                    [egui::pos2(prect.left() + 1.0, prect.center().y), egui::pos2(prect.left() + 8.0, prect.center().y)],
+                                    guide_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(prect.right() - 8.0, prect.center().y), egui::pos2(prect.right() - 1.0, prect.center().y)],
+                                    guide_stroke,
                                 );
                                 let clipped = ui.painter().with_clip_rect(prect.shrink(3.0));
                                 let sample = tr("单元格对齐示例 123.45", "Cell Alignment Sample 123.45");
@@ -2632,15 +3214,15 @@ impl SheetApp {
                                     let chs = ["对", "齐", "示", "例"];
                                     for (i, ch) in chs.iter().enumerate() {
                                         clipped.text(
-                                            egui::pos2(prect.center().x, prect.top() + 10.0 + i as f32 * 11.0),
+                                            egui::pos2(prect.center().x, prect.top() + 9.0 + i as f32 * 10.0),
                                             Align2::CENTER_CENTER,
                                             *ch,
                                             FontId::proportional(10.0),
-                                            pal.text,
+                                            pal.default_cell_text,
                                         );
                                     }
                                 } else if st.rotation != 0 {
-                                    let g = clipped.layout_no_wrap(tr("倾斜文本", "Rotated").to_owned(), FontId::proportional(12.0), pal.text);
+                                    let g = clipped.layout_no_wrap(tr("倾斜文本", "Rotated").to_owned(), FontId::proportional(12.0), pal.default_cell_text);
                                     let rad = -(st.rotation as f32).to_radians();
                                     let (sa, ca) = rad.sin_cos();
                                     let hx = g.size().x * 0.5;
@@ -2650,7 +3232,7 @@ impl SheetApp {
                                         egui::epaint::TextShape::new(
                                             egui::pos2(ctr.x - (hx * ca - hy * sa), ctr.y - (hx * sa + hy * ca)),
                                             g,
-                                            pal.text,
+                                            pal.default_cell_text,
                                         )
                                         .with_angle(rad),
                                     ));
@@ -2662,323 +3244,336 @@ impl SheetApp {
                                         _ => (egui::Align::LEFT, prect.left() + 10.0 + indent_px),
                                     };
                                     let (ay, py) = match st.valign {
-                                        1 => (egui::Align::TOP, prect.top() + 8.0),
+                                        1 => (egui::Align::TOP, prect.top() + 7.0),
                                         2 => (egui::Align::Center, prect.center().y),
-                                        _ => (egui::Align::BOTTOM, prect.bottom() - 8.0),
+                                        _ => (egui::Align::BOTTOM, prect.bottom() - 7.0),
                                     };
                                     clipped.text(
                                         egui::pos2(px, py),
                                         Align2([ax, ay]),
                                         sample,
                                         FontId::proportional(12.0),
-                                        pal.text,
+                                        pal.default_cell_text,
                                     );
                                 }
                             });
                     }
                     2 => {
-                        // 字体页签：WPS 三栏选择（字体 + 字形 + 字号）+ 下划线 + 全色板 + 上标/下标/删除线 + 实时预览
-                        let (sel_bg, sel_fg) = ui_kit::active_tab_colors(pal);
+                        // 字体页签：顶部三栏像素对齐（字体 / 字形 / 字号）+ 修饰与颜色卡片 + 实时预览卡片
                         let style_mixed = (mixed.bold && !self.dialogs.format.fmt_touched.bold)
                             || (mixed.italic && !self.dialogs.format.fmt_touched.italic);
                         ui.horizontal_top(|ui| {
                             // 栏 1：字体（带即时搜索）
                             ui.vertical(|ui| {
-                                ui.set_width(250.0);
-                                ui.label(
-                                    egui::RichText::new(if font_mixed {
+                                ui.set_width(242.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                fmt_section_title(
+                                    ui,
+                                    if font_mixed {
                                         tr("字体（混合）", "Font (Mixed)")
                                     } else {
                                         tr("字体", "Font")
-                                    })
-                                    .size(ui_kit::T_BODY)
-                                    .strong(),
+                                    },
                                 );
                                 let _fsr = ui_kit::singleline_input(
                                     ui,
                                     &mut self.dialogs.format.fmt_font_search,
-                                    246.0,
+                                    242.0,
                                     tr("搜索字体（如 微软雅黑 / Arial / 楷体）", "Search font..."),
                                 );
                                 let fq = self.dialogs.format.fmt_font_search.trim().to_lowercase();
-                                egui::Frame::NONE
-                                    .fill(pal.page_bg)
-                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::same(5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(236.0);
-                                        ui_kit::style_list_scrollbar(ui);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("fmt_font_list_scroll")
-                                            .max_height(112.0)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.visuals_mut().selection.bg_fill = sel_bg;
-                                                ui.visuals_mut().selection.stroke.color = sel_fg;
-                                                for name in sheetcore::style::FONT_CHOICES {
-                                                    let label = if name.is_empty() {
-                                                        tr("默认（思源黑体）", "Default (Source Han)")
-                                                    } else {
-                                                        *name
-                                                    };
-                                                    if !fq.is_empty() && !label.to_lowercase().contains(&fq) {
-                                                        continue;
-                                                    }
-                                                    let selected = !font_mixed && self.dialogs.format.fmt_state.font == *name;
-                                                    let mut rt = egui::RichText::new(label);
-                                                    if selected {
-                                                        rt = rt.color(sel_fg);
-                                                    }
-                                                    if ui.add_sized(Vec2::new(ui.available_width(), 20.0), egui::SelectableLabel::new(selected, rt)).clicked() {
-                                                        self.dialogs.format.fmt_state.font = name.to_string();
-                                                        self.dialogs.format.fmt_touched.font = true;
-                                                    }
+                                fmt_list_frame(pal).show(ui, |ui| {
+                                    ui.set_width(234.0);
+                                    ui_kit::style_list_scrollbar(ui);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("fmt_font_list_scroll")
+                                        .max_height(92.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.5;
+                                            let row_w = ui.available_width();
+                                            for name in sheetcore::style::FONT_CHOICES {
+                                                let label = if name.is_empty() {
+                                                    tr("默认（思源黑体）", "Default (Source Han)")
+                                                } else {
+                                                    *name
+                                                };
+                                                if !fq.is_empty() && !label.to_lowercase().contains(&fq) {
+                                                    continue;
                                                 }
-                                            });
-                                    });
+                                                let selected = !font_mixed && self.dialogs.format.fmt_state.font == *name;
+                                                if fmt_nav_row(ui, row_w, 22.0, selected, label).clicked() {
+                                                    self.dialogs.format.fmt_state.font = name.to_string();
+                                                    self.dialogs.format.fmt_touched.font = true;
+                                                }
+                                            }
+                                        });
+                                });
                             });
 
-                            // 栏 2：字形
+                            // 栏 2：字形（顶部齐平状态框 + 4 档字形列表）
                             ui.vertical(|ui| {
-                                ui.set_width(142.0);
-                                ui.label(
-                                    egui::RichText::new(if style_mixed {
+                                ui.set_width(148.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                fmt_section_title(
+                                    ui,
+                                    if style_mixed {
                                         tr("字形（混合）", "Font Style (Mixed)")
                                     } else {
                                         tr("字形", "Font Style")
-                                    })
-                                    .size(ui_kit::T_BODY)
-                                    .strong(),
+                                    },
                                 );
-                                egui::Frame::NONE
-                                    .fill(pal.page_bg)
-                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::same(5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(130.0);
-                                        ui.set_min_height(138.0);
-                                        ui.spacing_mut().item_spacing.y = 3.0;
-                                        ui.visuals_mut().selection.bg_fill = sel_bg;
-                                        ui.visuals_mut().selection.stroke.color = sel_fg;
-                                        for (zh, en_l, b, it) in [
-                                            ("常规", "Regular", false, false),
-                                            ("倾斜", "Italic", false, true),
-                                            ("加粗", "Bold", true, false),
-                                            ("加粗 倾斜", "Bold Italic", true, true),
-                                        ] {
-                                            let selected = !style_mixed
-                                                && self.dialogs.format.fmt_state.bold == b
-                                                && self.dialogs.format.fmt_state.italic == it;
-                                            let mut rt = egui::RichText::new(tr(zh, en_l));
-                                            if b { rt = rt.strong(); }
-                                            if it { rt = rt.italics(); }
-                                            if selected { rt = rt.color(sel_fg); }
-                                            if ui.add_sized(Vec2::new(ui.available_width(), 22.0), egui::SelectableLabel::new(selected, rt)).clicked() {
-                                                self.dialogs.format.fmt_state.bold = b;
-                                                self.dialogs.format.fmt_state.italic = it;
-                                                self.dialogs.format.fmt_touched.bold = true;
-                                                self.dialogs.format.fmt_touched.italic = true;
-                                            }
+                                let cur_style_lbl = if style_mixed {
+                                    tr("混合", "Mixed")
+                                } else {
+                                    match (self.dialogs.format.fmt_state.bold, self.dialogs.format.fmt_state.italic) {
+                                        (false, false) => tr("常规", "Regular"),
+                                        (false, true) => tr("倾斜", "Italic"),
+                                        (true, false) => tr("加粗", "Bold"),
+                                        (true, true) => tr("加粗 倾斜", "Bold Italic"),
+                                    }
+                                };
+                                let (box_r, _) = ui.allocate_exact_size(Vec2::new(148.0, 26.0), Sense::hover());
+                                ui.painter().rect(
+                                    box_r,
+                                    4.0,
+                                    pal.card_bg,
+                                    Stroke::new(1.0_f32, pal.card_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(box_r.left() + 9.0, box_r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    cur_style_lbl,
+                                    FontId::proportional(ui_kit::T_BODY),
+                                    if style_mixed { pal.text_weak } else { pal.text },
+                                );
+                                fmt_list_frame(pal).show(ui, |ui| {
+                                    ui.set_width(140.0);
+                                    ui.set_min_height(92.0);
+                                    ui.spacing_mut().item_spacing.y = 1.5;
+                                    for (zh, en_l, b, it) in [
+                                        ("常规", "Regular", false, false),
+                                        ("倾斜", "Italic", false, true),
+                                        ("加粗", "Bold", true, false),
+                                        ("加粗 倾斜", "Bold Italic", true, true),
+                                    ] {
+                                        let selected = !style_mixed
+                                            && self.dialogs.format.fmt_state.bold == b
+                                            && self.dialogs.format.fmt_state.italic == it;
+                                        let label = tr(zh, en_l);
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(140.0, 21.5), Sense::click());
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
-                                    });
+                                        paint_fmt_row_bg(ui, rect, &resp, selected, pal);
+                                        let ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let font_id = if b {
+                                            ui_kit::ui_bold_in(ui.ctx(), ui_kit::T_BODY)
+                                        } else {
+                                            FontId::proportional(ui_kit::T_BODY)
+                                        };
+                                        job.append(
+                                            label,
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id,
+                                                color: ink,
+                                                italics: it,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        let galley = ui.painter().layout_job(job);
+                                        let tpos = Align2::LEFT_CENTER
+                                            .anchor_size(egui::pos2(rect.left() + 11.0, rect.center().y), galley.size())
+                                            .min;
+                                        ui.painter().galley(tpos, galley, ink);
+                                        ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                                        ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(selected));
+                                        if resp.clicked() {
+                                            self.dialogs.format.fmt_state.bold = b;
+                                            self.dialogs.format.fmt_state.italic = it;
+                                            self.dialogs.format.fmt_touched.bold = true;
+                                            self.dialogs.format.fmt_touched.italic = true;
+                                        }
+                                    }
+                                });
                             });
 
-                            // 栏 3：字号（输入框 + 滚动列表）
+                            // 栏 3：字号（齐平数字微调框 + 滚动列表）
                             ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new(if size_mixed {
+                                let col_w = ui.available_width();
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                fmt_section_title(
+                                    ui,
+                                    if size_mixed {
                                         tr("字号（混合）", "Size (Mixed)")
                                     } else {
                                         tr("字号", "Size")
-                                    })
-                                    .size(ui_kit::T_BODY)
-                                    .strong(),
+                                    },
                                 );
                                 let mut szv = self.dialogs.format.fmt_state.size as f64;
-                                if ui_kit::spin(ui, &mut szv, 6.0, 72.0, 1.0, 88.0) {
+                                if ui_kit::spin(ui, &mut szv, 6.0, 72.0, 1.0, col_w) {
                                     self.dialogs.format.fmt_state.size = szv as f32;
                                     self.dialogs.format.fmt_touched.size = true;
                                 }
-                                egui::Frame::NONE
-                                    .fill(pal.page_bg)
-                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::same(5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui_kit::style_list_scrollbar(ui);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("fmt_font_size_scroll")
-                                            .max_height(110.0)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.visuals_mut().selection.bg_fill = sel_bg;
-                                                ui.visuals_mut().selection.stroke.color = sel_fg;
-                                                for sz in [8.0f32, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0] {
-                                                    let selected = !size_mixed && (self.dialogs.format.fmt_state.size - sz).abs() < 0.05;
-                                                    let mut rt = egui::RichText::new(format!("{}", sz as i32));
-                                                    if selected { rt = rt.color(sel_fg); }
-                                                    if ui.add_sized(Vec2::new(ui.available_width(), 19.0), egui::SelectableLabel::new(selected, rt)).clicked() {
-                                                        self.dialogs.format.fmt_state.size = sz;
-                                                        self.dialogs.format.fmt_touched.size = true;
-                                                    }
+                                fmt_list_frame(pal).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui_kit::style_list_scrollbar(ui);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("fmt_font_size_scroll")
+                                        .max_height(92.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.5;
+                                            let row_w = ui.available_width();
+                                            for sz in [8.0f32, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0] {
+                                                let selected = !size_mixed && (self.dialogs.format.fmt_state.size - sz).abs() < 0.05;
+                                                let lbl = format!("{}", sz as i32);
+                                                if fmt_nav_row(ui, row_w, 21.0, selected, &lbl).clicked() {
+                                                    self.dialogs.format.fmt_state.size = sz;
+                                                    self.dialogs.format.fmt_touched.size = true;
                                                 }
-                                            });
-                                    });
+                                            }
+                                        });
+                                });
                             });
                         });
 
-                        ui.add_space(4.0);
-                        // 下划线 + 颜色 + 特殊效果（删除线 / 上标 / 下标）
-                        egui::Grid::new("wps_fmt_font_extra").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
-                            crate::dlg_cell_label(ui, tr("下划线", "Underline"));
-                            let underline_mixed = (mixed.underline && !self.dialogs.format.fmt_touched.underline)
-                                || (mixed.double_underline && !self.dialogs.format.fmt_touched.double_underline)
-                                || (mixed.accounting_underline && !self.dialogs.format.fmt_touched.accounting_underline);
-                            ui.horizontal_wrapped(|ui| {
-                                for (zh, en_lbl, single, double, accounting) in [
-                                    ("无", "None", false, false, false),
-                                    ("单下划线", "Single", true, false, false),
-                                    ("双下划线", "Double", true, true, false),
-                                    ("会计单下划线", "Single Accounting", true, false, true),
-                                    ("会计双下划线", "Double Accounting", true, true, true),
-                                ] {
-                                    let selected = !underline_mixed
-                                        && self.dialogs.format.fmt_state.double_underline == double
-                                        && self.dialogs.format.fmt_state.underline == single
-                                        && self.dialogs.format.fmt_state.accounting_underline == accounting;
-                                    if ui.radio(selected, tr(zh, en_lbl)).clicked() {
-                                        self.dialogs.format.fmt_state.underline = single;
-                                        self.dialogs.format.fmt_state.double_underline = double;
-                                        self.dialogs.format.fmt_state.accounting_underline = accounting;
-                                        self.dialogs.format.fmt_touched.accounting_underline = true;
-                                        self.dialogs.format.fmt_touched.underline = true;
-                                        self.dialogs.format.fmt_touched.double_underline = true;
-                                    }
-                                }
-                            });
-                            ui.end_row();
+                        // 中部卡片：下划线 + 文字颜色 + 特殊效果
+                        fmt_card_frame(pal)
+                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Grid::new("wps_fmt_font_extra").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                                    crate::dlg_cell_label(ui, tr("下划线", "Underline"));
+                                    let underline_mixed = (mixed.underline && !self.dialogs.format.fmt_touched.underline)
+                                        || (mixed.double_underline && !self.dialogs.format.fmt_touched.double_underline)
+                                        || (mixed.accounting_underline && !self.dialogs.format.fmt_touched.accounting_underline);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        for (zh, en_lbl, single, double, accounting) in [
+                                            ("无", "None", false, false, false),
+                                            ("单下划线", "Single", true, false, false),
+                                            ("双下划线", "Double", true, true, false),
+                                            ("会计单下划线", "Single Accounting", true, false, true),
+                                            ("会计双下划线", "Double Accounting", true, true, true),
+                                        ] {
+                                            let selected = !underline_mixed
+                                                && self.dialogs.format.fmt_state.double_underline == double
+                                                && self.dialogs.format.fmt_state.underline == single
+                                                && self.dialogs.format.fmt_state.accounting_underline == accounting;
+                                            if fmt_chip(ui, selected, tr(zh, en_lbl), false, 22.0, "").clicked() {
+                                                self.dialogs.format.fmt_state.underline = single;
+                                                self.dialogs.format.fmt_state.double_underline = double;
+                                                self.dialogs.format.fmt_state.accounting_underline = accounting;
+                                                self.dialogs.format.fmt_touched.accounting_underline = true;
+                                                self.dialogs.format.fmt_touched.underline = true;
+                                                self.dialogs.format.fmt_touched.double_underline = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
 
-                            crate::dlg_cell_label(
-                                ui,
-                                if color_mixed {
-                                    tr("文字颜色（混合）", "Color (Mixed)")
-                                } else {
-                                    tr("文字颜色", "Font Color")
-                                },
-                            );
-                            ui.horizontal(|ui| {
-                                let rgb = self.dialogs.format.fmt_state.color;
-                                let recent = self.clipboard.recent_colors.clone();
-                                let btn_lbl = if color_mixed {
-                                    tr("混合 ▼", "Mixed ▼").to_owned()
-                                } else if rgb == [0, 0, 0] {
-                                    tr("自动（黑色）▼", "Automatic ▼").to_owned()
-                                } else {
-                                    format!("#{:02X}{:02X}{:02X} ▼", rgb[0], rgb[1], rgb[2])
-                                };
-                                ui.menu_button(btn_lbl, |ui| {
-                                    let mut automatic = false;
-                                    let mut picked = None;
-                                    wps_chrome::paint_wps_color_palette(
+                                    crate::dlg_cell_label(
                                         ui,
-                                        if color_mixed { None } else { Some(rgb) },
-                                        &recent,
-                                        Some(tr("自动（黑色）", "Automatic (Black)")),
-                                        &mut automatic,
-                                        &mut picked,
+                                        if color_mixed {
+                                            tr("文字颜色（混合）", "Color (Mixed)")
+                                        } else {
+                                            tr("文字颜色", "Font Color")
+                                        },
                                     );
-                                    if automatic {
-                                        self.dialogs.format.fmt_state.color = [0, 0, 0];
-                                        self.dialogs.format.fmt_touched.color = true;
-                                        ui.close_menu();
-                                    }
-                                    if let Some(c) = picked {
-                                        self.dialogs.format.fmt_state.color = c;
-                                        self.dialogs.format.fmt_touched.color = true;
-                                        ui.close_menu();
-                                    }
                                     ui.horizontal(|ui| {
-                                        ui.label(tr("自定义：", "Custom:"));
+                                        let rgb = self.dialogs.format.fmt_state.color;
+                                        let recent = self.clipboard.recent_colors.clone();
+                                        if let Some(c) = fmt_color_dropdown(
+                                            ui,
+                                            "fmt_font_color_dd",
+                                            148.0,
+                                            rgb,
+                                            color_mixed,
+                                            tr("自动（黑色）", "Automatic"),
+                                            tr("自动（黑色）", "Automatic (Black)"),
+                                            &recent,
+                                        ) {
+                                            self.dialogs.format.fmt_state.color = c;
+                                            self.dialogs.format.fmt_touched.color = true;
+                                        }
                                         if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.color).changed() {
                                             self.dialogs.format.fmt_touched.color = true;
                                         }
+                                        ui.add_space(2.0);
+                                        for (zh, en_lbl, sw) in [
+                                            ("黑色", "Black", [0, 0, 0]),
+                                            ("深灰", "Dark Gray", [89, 89, 89]),
+                                            ("红色", "Red", [192, 0, 0]),
+                                            ("橙色", "Orange", [216, 59, 1]),
+                                            ("绿色", "Green", [16, 124, 65]),
+                                            ("蓝色", "Blue", [68, 114, 196]),
+                                        ] {
+                                            let label = tr(zh, en_lbl);
+                                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            let selected = !color_mixed && self.dialogs.format.fmt_state.color == sw;
+                                            let border = if selected || resp.has_focus() { pal.accent }
+                                                else if resp.hovered() { pal.text_weak } else { pal.card_border };
+                                            ui.painter().rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
+                                            ui.painter().rect_filled(r.shrink(3.0), 2.0, Color32::from_rgb(sw[0], sw[1], sw[2]));
+                                            ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(selected));
+                                            if resp.on_hover_text(label).clicked() {
+                                                self.dialogs.format.fmt_state.color = sw;
+                                                self.dialogs.format.fmt_touched.color = true;
+                                            }
+                                        }
                                     });
+                                    ui.end_row();
+
+                                    crate::dlg_cell_label(ui, tr("特殊效果", "Effects"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        format_checkbox(
+                                            ui,
+                                            tr("删除线", "Strikethrough"),
+                                            &mut self.dialogs.format.fmt_state.strikethrough,
+                                            mixed.strikethrough,
+                                            &mut self.dialogs.format.fmt_touched.strikethrough,
+                                        );
+                                        let mut is_sup = !vert_align_mixed && self.dialogs.format.fmt_state.vert_align == 1;
+                                        if ui
+                                            .add(
+                                                egui::Checkbox::new(&mut is_sup, tr("上标 (X²)", "Superscript (X²)"))
+                                                    .indeterminate(vert_align_mixed),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dialogs.format.fmt_state.vert_align = if is_sup { 1 } else { 0 };
+                                            self.dialogs.format.fmt_touched.vert_align = true;
+                                        }
+                                        let mut is_sub = !vert_align_mixed && self.dialogs.format.fmt_state.vert_align == 2;
+                                        if ui
+                                            .add(
+                                                egui::Checkbox::new(&mut is_sub, tr("下标 (H₂O)", "Subscript (H₂O)"))
+                                                    .indeterminate(vert_align_mixed),
+                                            )
+                                            .changed()
+                                        {
+                                            self.dialogs.format.fmt_state.vert_align = if is_sub { 2 } else { 0 };
+                                            self.dialogs.format.fmt_touched.vert_align = true;
+                                        }
+                                    });
+                                    ui.end_row();
                                 });
-                                if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.color).changed() {
-                                    self.dialogs.format.fmt_touched.color = true;
-                                }
-                                for (zh, en_lbl, sw) in [
-                                    ("黑色", "Black", [0, 0, 0]),
-                                    ("深灰", "Dark Gray", [89, 89, 89]),
-                                    ("红色", "Red", [192, 0, 0]),
-                                    ("橙色", "Orange", [216, 59, 1]),
-                                    ("绿色", "Green", [16, 124, 65]),
-                                    ("蓝色", "Blue", [68, 114, 196]),
-                                ] {
-                                    let label = tr(zh, en_lbl);
-                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                                    let selected = !color_mixed && self.dialogs.format.fmt_state.color == sw;
-                                    let border = if selected || resp.has_focus() { pal.accent }
-                                        else if resp.hovered() { pal.text_weak } else { pal.card_border };
-                                    ui.painter().rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
-                                    ui.painter().rect_filled(r.shrink(3.0), 2.0, Color32::from_rgb(sw[0], sw[1], sw[2]));
-                                    ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(selected));
-                                    if resp.on_hover_text(label).clicked() {
-                                        self.dialogs.format.fmt_state.color = sw;
-                                        self.dialogs.format.fmt_touched.color = true;
-                                    }
-                                }
                             });
-                            ui.end_row();
 
-                            crate::dlg_cell_label(ui, tr("特殊效果", "Effects"));
-                            ui.horizontal_wrapped(|ui| {
-                                format_checkbox(
-                                    ui,
-                                    tr("删除线", "Strikethrough"),
-                                    &mut self.dialogs.format.fmt_state.strikethrough,
-                                    mixed.strikethrough,
-                                    &mut self.dialogs.format.fmt_touched.strikethrough,
-                                );
-                                let mut is_sup = !vert_align_mixed && self.dialogs.format.fmt_state.vert_align == 1;
-                                if ui
-                                    .add(
-                                        egui::Checkbox::new(&mut is_sup, tr("上标 (X²)", "Superscript (X²)"))
-                                            .indeterminate(vert_align_mixed),
-                                    )
-                                    .changed()
-                                {
-                                    self.dialogs.format.fmt_state.vert_align = if is_sup { 1 } else { 0 };
-                                    self.dialogs.format.fmt_touched.vert_align = true;
-                                }
-                                let mut is_sub = !vert_align_mixed && self.dialogs.format.fmt_state.vert_align == 2;
-                                if ui
-                                    .add(
-                                        egui::Checkbox::new(&mut is_sub, tr("下标 (H₂O)", "Subscript (H₂O)"))
-                                            .indeterminate(vert_align_mixed),
-                                    )
-                                    .changed()
-                                {
-                                    self.dialogs.format.fmt_state.vert_align = if is_sub { 2 } else { 0 };
-                                    self.dialogs.format.fmt_touched.vert_align = true;
-                                }
-                            });
-                            ui.end_row();
-                        });
-
-                        // 实时字体预览框（同步反映字号、粗斜、下划线、删除线、上下标与当前填充底色）
-                        ui.add_space(4.0);
+                        // 底部实时字体预览卡片
                         let st = &self.dialogs.format.fmt_state;
                         let preview_bg = st
                             .fill
                             .filter(|_| !fill_mixed)
-                            .map_or(pal.header_bg, |c| Color32::from_rgb(c[0], c[1], c[2]));
+                            .map_or(pal.card_bg, |c| Color32::from_rgb(c[0], c[1], c[2]));
                         let sample_fg = if color_mixed {
                             pal.text
                         } else if st.color == [0, 0, 0] && st.fill.is_none() && pal.theme.is_dark() {
@@ -3013,18 +3608,23 @@ impl SheetApp {
                         } else {
                             ""
                         };
-                        egui::Frame::NONE
-                            .fill(preview_bg)
-                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                        fmt_card_frame(pal)
+                            .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(tr("预览", "Preview")).size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                    fmt_section_title(ui, tr("预览", "Preview"));
                                     ui.label(egui::RichText::new(format!("· {font_name_disp} · {size_disp}{va_tag}")).size(ui_kit::T_SMALL).color(pal.text_weak));
                                 });
-                                let (pbox, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
+                                ui.add_space(2.0);
+                                let (pbox, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                                ui.painter().rect(
+                                    pbox,
+                                    4.0,
+                                    preview_bg,
+                                    Stroke::new(1.0_f32, pal.card_border),
+                                    egui::StrokeKind::Inside,
+                                );
                                 let mut job = egui::text::LayoutJob::default();
                                 let preview_family = crate::resolved_family(&st.font, st.bold);
                                 let fmt = egui::TextFormat {
@@ -3054,18 +3654,18 @@ impl SheetApp {
                                 };
                                 job.append(tr("AaBbCc 1234 中文示例", "AaBbCcYyZz 1234.56"), 0.0, fmt);
                                 let galley = ui.painter().layout_job(job);
-                                let gx = pbox.left() + 4.0;
+                                let gx = pbox.left() + 10.0;
                                 let gy = if !vert_align_mixed && st.vert_align == 1 {
-                                    pbox.top() + 3.0
+                                    pbox.top() + 4.0
                                 } else if !vert_align_mixed && st.vert_align == 2 {
-                                    pbox.bottom() - galley.size().y - 3.0
+                                    pbox.bottom() - galley.size().y - 4.0
                                 } else {
                                     pbox.center().y - galley.size().y * 0.5
                                 };
-                                ui.painter().with_clip_rect(pbox).galley(egui::pos2(gx, gy), galley.clone(), sample_fg);
+                                ui.painter().with_clip_rect(pbox.shrink(2.0)).galley(egui::pos2(gx, gy), galley.clone(), sample_fg);
                                 if st.underline && st.double_underline {
                                     let uy = gy + galley.size().y + 1.0;
-                                    let x1 = if st.accounting_underline { pbox.right() - 4.0 } else { gx + galley.size().x };
+                                    let x1 = if st.accounting_underline { pbox.right() - 10.0 } else { gx + galley.size().x };
                                     ui.painter().line_segment(
                                         [egui::pos2(gx, uy), egui::pos2(x1, uy)],
                                         Stroke::new(1.0_f32, sample_fg),
@@ -3075,228 +3675,292 @@ impl SheetApp {
                     }
                     3 => self.format_borders_tab(ui),
                     4 => {
-                        // 填充 / 图案页签（对标 WPS「图案」+ Excel「填充」：左背景色，右 17 种标准 OOXML 图案样式与颜色 + 实时合成预览）
+                        // 填充 / 图案页签：双卡片并排（左背景色板 + 自定义色，右 18 种图案 + 图案色 + 填充示例）
                         let recent = self.clipboard.recent_colors.clone();
-                        format_columns(ui, |ui| {
-                            // 左栏：背景色
+                        ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(316.0);
-                                crate::dlg_section(
-                                    ui,
-                                    if fill_mixed {
-                                        tr("背景色（混合）", "Background Color (Mixed)")
-                                    } else {
-                                        tr("背景色", "Background Color")
-                                    },
-                                );
-                                let mut clear = wps_chrome::palette_reset(
-                                    ui,
-                                    tr("无背景色", "No Color"),
-                                    !fill_mixed && self.dialogs.format.fmt_state.fill.is_none(),
-                                )
-                                .clicked();
-                                ui.add_space(4.0);
-                                let mut picked = None;
-                                let selected = if fill_mixed { None } else { self.dialogs.format.fmt_state.fill };
-                                wps_chrome::paint_wps_color_palette(ui, selected, &recent, None, &mut clear, &mut picked);
-                                if clear {
-                                    self.dialogs.format.fmt_state.fill = None;
-                                    self.dialogs.format.fmt_touched.fill = true;
-                                }
-                                if let Some(rgb) = picked {
-                                    self.dialogs.format.fmt_state.fill = Some(rgb);
-                                    self.dialogs.format.fmt_touched.fill = true;
-                                }
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(tr("自定义背景色：", "Custom color:"));
-                                    let mut col = self.dialogs.format.fmt_state.fill.unwrap_or([255, 255, 255]);
-                                    if ui.color_edit_button_srgb(&mut col).changed() {
-                                        self.dialogs.format.fmt_state.fill = Some(col);
+                                ui.set_width(286.0);
+                                fmt_card_frame(pal)
+                                    .inner_margin(egui::Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(308.0);
+                                        fmt_section_title(
+                                        ui,
+                                        if fill_mixed {
+                                            tr("背景色（混合）", "Background Color (Mixed)")
+                                        } else {
+                                            tr("背景色", "Background Color")
+                                        },
+                                    );
+                                    ui.add_space(4.0);
+                                    let mut clear = wps_chrome::palette_reset(
+                                        ui,
+                                        tr("无背景色", "No Color"),
+                                        !fill_mixed && self.dialogs.format.fmt_state.fill.is_none(),
+                                    )
+                                    .clicked();
+                                    ui.add_space(4.0);
+                                    let mut picked = None;
+                                    let selected = if fill_mixed { None } else { self.dialogs.format.fmt_state.fill };
+                                    wps_chrome::paint_wps_color_palette(ui, selected, &recent, None, &mut clear, &mut picked);
+                                    if clear {
+                                        self.dialogs.format.fmt_state.fill = None;
                                         self.dialogs.format.fmt_touched.fill = true;
                                     }
+                                    if let Some(rgb) = picked {
+                                        self.dialogs.format.fmt_state.fill = Some(rgb);
+                                        self.dialogs.format.fmt_touched.fill = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tr("自定义背景色：", "Custom color:"))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_weak),
+                                        );
+                                        let mut col = self.dialogs.format.fmt_state.fill.unwrap_or([255, 255, 255]);
+                                        if ui.color_edit_button_srgb(&mut col).changed() {
+                                            self.dialogs.format.fmt_state.fill = Some(col);
+                                            self.dialogs.format.fmt_touched.fill = true;
+                                        }
+                                        let hex_badge = if fill_mixed {
+                                            tr("混合", "Mixed").to_owned()
+                                        } else if let Some(c) = self.dialogs.format.fmt_state.fill {
+                                            format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+                                        } else {
+                                            tr("未填充", "None").to_owned()
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(hex_badge)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(pal.text_muted),
+                                        );
+                                    });
                                 });
                             });
 
-                            let divider = format_column_gap(ui);
-
-                            // 右栏：图案样式（无 + 17 种 OOXML 图案实时预览格）+ 图案颜色 + 合并示例
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                crate::dlg_section(
-                                    ui,
-                                    if pat_style_mixed {
-                                        tr("图案样式（混合）", "Pattern Style (Mixed)")
-                                    } else {
-                                        tr("图案样式", "Pattern Style")
-                                    },
-                                );
-                                let cur_pat_color = self.dialogs.format.fmt_state.pattern_color;
-                                egui::Grid::new("wps_fmt_pattern_grid")
-                                    .spacing([4.0, 4.0])
+                                fmt_card_frame(pal)
+                                    .inner_margin(egui::Margin::symmetric(12, 9))
                                     .show(ui, |ui| {
-                                        for idx in 0..=17u8 {
-                                            let selected = !pat_style_mixed
-                                                && self.dialogs.format.fmt_state.pattern_style == idx;
-                                            let (tile_rect, resp) =
-                                                ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
-                                            if resp.hovered() {
-                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            let tip = if idx == 0 {
-                                                tr("无图案", "No Pattern")
-                                            } else {
-                                                let entry = sheetcore::style_ext::PATTERN_STYLES[(idx - 1) as usize];
-                                                tr(entry.1, entry.2)
-                                            };
-                                            let inner = tile_rect.shrink(2.0);
-                                            if idx == 0 {
-                                                ui.painter().rect_filled(inner, 2.0, pal.page_bg);
-                                                ui.painter().text(
-                                                    inner.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    tr("无", "None"),
-                                                    FontId::proportional(11.0),
-                                                    pal.text_weak,
-                                                );
-                                            } else {
-                                                paint_pattern_preview(
-                                                    ui.painter(),
-                                                    inner,
-                                                    None,
-                                                    idx,
-                                                    cur_pat_color,
-                                                    pal,
-                                                );
-                                            }
-                                            let stroke = if selected {
-                                                Stroke::new(2.0_f32, pal.accent)
-                                            } else if resp.hovered() {
-                                                Stroke::new(1.2_f32, pal.text_weak)
-                                            } else {
-                                                Stroke::new(1.0_f32, pal.card_border)
-                                            };
-                                            ui.painter().rect_stroke(tile_rect, 3.0, stroke, egui::StrokeKind::Inside);
-                                            ui_kit::a11y_name(&resp, tip, ui.is_enabled(), Some(selected));
-                                            if resp.on_hover_text(tip).clicked() {
-                                                self.dialogs.format.fmt_state.pattern_style = idx;
-                                                self.dialogs.format.fmt_touched.pattern_style = true;
-                                            }
-                                            if (idx + 1) % 6 == 0 {
-                                                ui.end_row();
-                                            }
-                                        }
-                                    });
-
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(if pat_color_mixed {
-                                            tr("图案颜色（混合）：", "Pattern Color (Mixed):")
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(308.0);
+                                        fmt_section_title(
+                                        ui,
+                                        if pat_style_mixed {
+                                            tr("图案样式（混合）", "Pattern Style (Mixed)")
                                         } else {
-                                            tr("图案颜色：", "Pattern Color:")
-                                        })
-                                        .size(ui_kit::T_BODY),
+                                            tr("图案样式", "Pattern Style")
+                                        },
                                     );
-                                    let pcol = self.dialogs.format.fmt_state.pattern_color;
-                                    let lbl = if pcol == [0, 0, 0] {
-                                        tr("自动（黑色）▼", "Automatic ▼").to_owned()
-                                    } else {
-                                        format!("#{:02X}{:02X}{:02X} ▼", pcol[0], pcol[1], pcol[2])
-                                    };
-                                    ui.menu_button(lbl, |ui| {
-                                        let mut automatic = false;
-                                        let mut picked = None;
-                                        wps_chrome::paint_wps_color_palette(
-                                            ui,
-                                            if pat_color_mixed { None } else { Some(pcol) },
-                                            &recent,
-                                            Some(tr("自动（黑色）", "Automatic (Black)")),
-                                            &mut automatic,
-                                            &mut picked,
-                                        );
-                                        if automatic {
-                                            self.dialogs.format.fmt_state.pattern_color = [0, 0, 0];
-                                            self.dialogs.format.fmt_touched.pattern_color = true;
-                                            ui.close_menu();
-                                        }
-                                        if let Some(c) = picked {
-                                            self.dialogs.format.fmt_state.pattern_color = c;
-                                            self.dialogs.format.fmt_touched.pattern_color = true;
-                                            ui.close_menu();
-                                        }
-                                        ui.horizontal(|ui| {
-                                            ui.label(tr("自定义：", "Custom:"));
-                                            if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.pattern_color).changed() {
-                                                self.dialogs.format.fmt_touched.pattern_color = true;
+                                    ui.add_space(4.0);
+                                    let cur_pat_color = self.dialogs.format.fmt_state.pattern_color;
+                                    egui::Grid::new("wps_fmt_pattern_grid")
+                                        .spacing([4.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for idx in 0..=17u8 {
+                                                let selected = !pat_style_mixed
+                                                    && self.dialogs.format.fmt_state.pattern_style == idx;
+                                                let (tile_rect, resp) =
+                                                    ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
+                                                if resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
+                                                let tip = if idx == 0 {
+                                                    tr("无图案", "No Pattern")
+                                                } else {
+                                                    let entry = sheetcore::style_ext::PATTERN_STYLES[(idx - 1) as usize];
+                                                    tr(entry.1, entry.2)
+                                                };
+                                                let inner = tile_rect.shrink(2.0);
+                                                if idx == 0 {
+                                                    ui.painter().rect_filled(inner, 2.5, pal.card_bg);
+                                                    ui.painter().text(
+                                                        inner.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        tr("无", "None"),
+                                                        FontId::proportional(11.0),
+                                                        pal.text_weak,
+                                                    );
+                                                } else {
+                                                    paint_pattern_preview(
+                                                        ui.painter(),
+                                                        inner,
+                                                        None,
+                                                        idx,
+                                                        cur_pat_color,
+                                                        pal,
+                                                    );
+                                                }
+                                                let stroke = if selected {
+                                                    Stroke::new(2.0_f32, pal.accent)
+                                                } else if resp.hovered() {
+                                                    Stroke::new(1.2_f32, pal.text_weak)
+                                                } else {
+                                                    Stroke::new(1.0_f32, pal.card_border)
+                                                };
+                                                ui.painter().rect_stroke(tile_rect, 4.0, stroke, egui::StrokeKind::Inside);
+                                                ui_kit::a11y_name(&resp, tip, ui.is_enabled(), Some(selected));
+                                                if resp.on_hover_text(tip).clicked() {
+                                                    self.dialogs.format.fmt_state.pattern_style = idx;
+                                                    self.dialogs.format.fmt_touched.pattern_style = true;
+                                                }
+                                                if (idx + 1) % 6 == 0 {
+                                                    ui.end_row();
+                                                }
                                             }
                                         });
-                                    });
-                                    if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.pattern_color).changed() {
-                                        self.dialogs.format.fmt_touched.pattern_color = true;
-                                    }
-                                });
 
-                                ui.add_space(6.0);
-                                crate::dlg_section(ui, tr("填充示例", "Sample"));
-                                let (sample_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-                                paint_pattern_preview(
-                                    ui.painter(),
-                                    sample_rect.shrink(1.0),
-                                    if fill_mixed { None } else { self.dialogs.format.fmt_state.fill },
-                                    if pat_style_mixed { 0 } else { self.dialogs.format.fmt_state.pattern_style },
-                                    self.dialogs.format.fmt_state.pattern_color,
-                                    pal,
-                                );
-                                ui.painter().rect_stroke(
-                                    sample_rect,
-                                    5.0,
-                                    Stroke::new(1.0_f32, pal.card_border),
-                                    egui::StrokeKind::Inside,
-                                );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(if pat_color_mixed {
+                                                tr("图案颜色（混合）：", "Pattern Color (Mixed):")
+                                            } else {
+                                                tr("图案颜色：", "Pattern Color:")
+                                            })
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text_weak),
+                                        );
+                                        let pcol = self.dialogs.format.fmt_state.pattern_color;
+                                        if let Some(c) = fmt_color_dropdown(
+                                            ui,
+                                            "fmt_pat_color_dd",
+                                            136.0,
+                                            pcol,
+                                            pat_color_mixed,
+                                            tr("自动（黑色）", "Automatic"),
+                                            tr("自动（黑色）", "Automatic (Black)"),
+                                            &recent,
+                                        ) {
+                                            self.dialogs.format.fmt_state.pattern_color = c;
+                                            self.dialogs.format.fmt_touched.pattern_color = true;
+                                        }
+                                        if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.pattern_color).changed() {
+                                            self.dialogs.format.fmt_touched.pattern_color = true;
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
+                                    fmt_section_title(ui, tr("填充示例", "Sample"));
+                                    ui.add_space(4.0);
+                                    let (sample_rect, _) =
+                                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                                    paint_pattern_preview(
+                                        ui.painter(),
+                                        sample_rect.shrink(1.0),
+                                        if fill_mixed { None } else { self.dialogs.format.fmt_state.fill },
+                                        if pat_style_mixed { 0 } else { self.dialogs.format.fmt_state.pattern_style },
+                                        self.dialogs.format.fmt_state.pattern_color,
+                                        pal,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        sample_rect,
+                                        5.0,
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                });
                             });
-                            divider
                         });
                     }
                     _ => {
-                        crate::dlg_section(ui, tr("工作表保护选项", "Sheet Protection"));
-                        format_checkbox(ui, tr("锁定", "Locked"), &mut self.dialogs.format.fmt_state.locked, locked_mixed, &mut self.dialogs.format.fmt_touched.locked);
-                        format_checkbox(ui, tr("隐藏公式", "Hidden"), &mut self.dialogs.format.fmt_state.hidden, hidden_mixed, &mut self.dialogs.format.fmt_touched.hidden);
-                        ui.add_space(6.0);
-                        egui::Frame::NONE
-                            .fill(pal.surface_subtle())
-                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(tr("当前工作表状态：", "Worksheet status:"))
-                                            .size(ui_kit::T_BODY)
-                                            .strong(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(if sheet_protected {
-                                            tr("已启用工作表保护（以上设置已生效）", "Protected (settings are active)")
-                                        } else {
-                                            tr("未保护（启用「审阅 → 保护工作表」后生效）", "Unprotected (takes effect after Review → Protect Sheet)")
-                                        })
-                                        .size(ui_kit::T_BODY)
-                                        .color(if sheet_protected { pal.accent } else { pal.text_weak }),
-                                    );
-                                });
-                                ui.add_space(4.0);
+                        // 保护页签：双卡片结构（单元格属性选项卡片 + 工作表保护状态与指引卡片）
+                        fmt_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            fmt_section_title(ui, tr("工作表保护选项", "Sheet Protection"));
+                            ui.add_space(6.0);
+                            format_checkbox(
+                                ui,
+                                tr("锁定", "Locked"),
+                                &mut self.dialogs.format.fmt_state.locked,
+                                locked_mixed,
+                                &mut self.dialogs.format.fmt_touched.locked,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "• 锁定：保护工作表后禁止编辑该单元格内容与格式（Excel 默认所有单元格均勾选锁定，需先取消可编辑区域的锁定再保护表）。\n• 隐藏公式：保护工作表后编辑栏不再显示公式源码，仅显示计算结果。",
-                                        "• Locked: prevents editing cells once the sheet is protected.\n• Hidden: hides formulas in the formula bar once the sheet is protected.",
+                                        "工作表启用保护后，禁止修改该区域单元格的内容、公式与格式。",
+                                        "Prevents editing cell contents, formulas, and formatting once sheet protection is enabled.",
                                     ))
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                                 );
                             });
+                            ui.add_space(6.0);
+                            format_checkbox(
+                                ui,
+                                tr("隐藏公式", "Hidden"),
+                                &mut self.dialogs.format.fmt_state.hidden,
+                                hidden_mixed,
+                                &mut self.dialogs.format.fmt_touched.hidden,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "工作表启用保护后，编辑栏隐藏公式表达式，仅在网格内显示计算结果。",
+                                        "Hides formulas in the formula bar once protected while still displaying calculated values.",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        fmt_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                fmt_section_title(ui, tr("当前工作表状态", "Worksheet Status"));
+                                ui.add_space(6.0);
+                                let (badge_bg, badge_border, badge_fg, status_text) = if sheet_protected {
+                                    (
+                                        pal.accent_tint,
+                                        pal.accent_border(),
+                                        if pal.theme.is_dark() { pal.text } else { pal.accent },
+                                        tr("已保护 · 以上设置已生效", "Protected · Settings Active"),
+                                    )
+                                } else {
+                                    (
+                                        pal.info_bg,
+                                        pal.info_border(),
+                                        pal.info_fg,
+                                        tr("未保护 · 需启用保护后生效", "Unprotected · Enable Sheet Protection"),
+                                    )
+                                };
+                                egui::Frame::NONE
+                                    .fill(badge_bg)
+                                    .stroke(Stroke::new(1.0_f32, badge_border))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let (lrect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                            ui_kit::draw_padlock(ui.painter(), lrect, badge_fg);
+                                            ui.label(
+                                                egui::RichText::new(status_text)
+                                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
+                                                    .color(badge_fg),
+                                            );
+                                        });
+                                    });
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "提示：Excel / CELLAN 默认勾选全部单元格的「锁定」状态。若需开放部分填报区给同事输入，请先选中可填写区域取消勾选「锁定」，再前往「审阅 → 保护工作表」开启保护。",
+                                    "Tip: All cells are Locked by default. To keep specific input ranges editable, clear Locked on those ranges first, then enable Review → Protect Sheet.",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                        });
                     }
                     }
                 });
