@@ -434,6 +434,7 @@ try {
         "ai_composer_must_share_text_edit_input_guards",
         "interaction_contract_dirty_sheet_merge_freeze_and_whole_col_copy",
         "interaction_contract_dirty_sheet_zoom_divider_autofit_and_general_display",
+        "interaction_contract_row_divider_double_click_autofits_squeezed_wrapped_and_multiselect",
         "interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip",
         "interaction_contract_chart_source_follows_document_sheet_and_chart_identity",
         "interaction_contract_chart_source_rejects_missing_sheet_and_applies_valid_range",
