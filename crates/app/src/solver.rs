@@ -1154,79 +1154,132 @@ impl SheetApp {
             .resizable(true)
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 let before = d.model.clone();
                 ui.add_enabled_ui(d.pending.is_none(), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(if en { "Solving Method" } else { "求解方法" });
-                        let _ = crate::ui_kit::combo_box(
+                    crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        crate::ui_kit::dialog_section_title(
                             ui,
-                            "solver_method",
-                            &mut d.model.method,
-                            &[
-                                (Method::Auto, Method::Auto.title()),
-                                (Method::Linear, Method::Linear.title()),
-                                (Method::Nonlinear, Method::Nonlinear.title()),
-                                (Method::Evolutionary, Method::Evolutionary.title()),
-                            ],
-                            if en { 248.0_f32 } else { 220.0_f32 },
+                            if en { "Objective & Method" } else { "目标与求解方法" },
                         );
-                    });
-                    ui.label(if en { "Set Objective" } else { "目标单元格" });
-                    let target_resp = ui.add(
-                        egui::TextEdit::singleline(&mut d.model.target)
-                            .desired_width(ui.available_width()),
-                    );
-                    crate::ui_kit::autofocus(ui, &target_resp);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut d.model.mode, Mode::Max, if en { "Max" } else { "最大值" });
-                        ui.selectable_value(&mut d.model.mode, Mode::Min, if en { "Min" } else { "最小值" });
-                        ui.selectable_value(&mut d.model.mode, Mode::Target, if en { "Value Of" } else { "指定值" });
-                    });
-                    if d.model.mode == Mode::Target {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.model.goal)
-                                .desired_width(ui.available_width())
-                                .hint_text(if en { "Enter target value" } else { "输入目标数值" }),
-                        );
-                    }
-                    ui.label(if en {
-                        "By Changing Variable Cells (e.g. A1:B2,D4)"
-                    } else {
-                        "可变单元格（如 A1:B2,D4）"
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.model.variables)
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label(if en {
-                        "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
-                    } else {
-                        "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
-                    });
-                    crate::ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt("solver_constraints_scroll")
-                        .max_height(120.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut d.model.constraints)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY),
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(if en { "Solving Method" } else { "求解方法" })
+                                    .size(crate::ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let _ = crate::ui_kit::combo_box(
+                                ui,
+                                "solver_method",
+                                &mut d.model.method,
+                                &[
+                                    (Method::Auto, Method::Auto.title()),
+                                    (Method::Linear, Method::Linear.title()),
+                                    (Method::Nonlinear, Method::Nonlinear.title()),
+                                    (Method::Evolutionary, Method::Evolutionary.title()),
+                                ],
+                                if en { 248.0_f32 } else { 220.0_f32 },
                             );
                         });
-                    ui.checkbox(
-                        &mut d.model.nonnegative,
-                        if en {
-                            "Make Unconstrained Variables Non-Negative"
-                        } else {
-                            "可变单元格非负"
-                        },
-                    );
-                    ui.checkbox(
-                        &mut d.answer_report,
-                        if en { "Create Answer Report" } else { "生成答案报告" },
-                    );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(if en { "Set Objective" } else { "目标单元格" })
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                        );
+                        let target_w = ui.available_width();
+                        let target_resp = crate::ui_kit::singleline_edit(
+                            ui,
+                            &mut d.model.target,
+                            move |te| te.desired_width(target_w),
+                        );
+                        crate::ui_kit::autofocus(ui, &target_resp);
+                        ui.add_space(4.0);
+                        let mode_items = [
+                            (Mode::Max, if en { "Max" } else { "最大值" }),
+                            (Mode::Min, if en { "Min" } else { "最小值" }),
+                            (Mode::Target, if en { "Value Of" } else { "指定值" }),
+                        ];
+                        if let Some(m) =
+                            crate::ui_kit::dialog_segmented_pills(ui, Some(d.model.mode), &mode_items)
+                        {
+                            d.model.mode = m;
+                        }
+                        if d.model.mode == Mode::Target {
+                            ui.add_space(4.0);
+                            let _ = crate::ui_kit::singleline_input(
+                                ui,
+                                &mut d.model.goal,
+                                ui.available_width(),
+                                if en { "Enter target value" } else { "输入目标数值" },
+                            );
+                        }
+                    });
+
+                    crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        crate::ui_kit::dialog_section_title(
+                            ui,
+                            if en { "Variables & Constraints" } else { "可变单元格与约束" },
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(if en {
+                                "By Changing Variable Cells (e.g. A1:B2,D4)"
+                            } else {
+                                "可变单元格（如 A1:B2,D4）"
+                            })
+                            .size(crate::ui_kit::T_SMALL)
+                            .color(pal.text_weak),
+                        );
+                        let vars_w = ui.available_width();
+                        let _ = crate::ui_kit::singleline_edit(
+                            ui,
+                            &mut d.model.variables,
+                            move |te| te.desired_width(vars_w),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(if en {
+                                "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
+                            } else {
+                                "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
+                            })
+                            .size(crate::ui_kit::T_SMALL)
+                            .color(pal.text_weak),
+                        );
+                        ui.scope(|ui| {
+                            let base_widgets = ui.visuals().widgets.clone();
+                            crate::ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("solver_constraints_scroll")
+                                .max_height(120.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.visuals_mut().widgets = base_widgets;
+                                    crate::ui_kit::multiline_edit(
+                                        ui,
+                                        &mut d.model.constraints,
+                                        |te| te.desired_rows(4).desired_width(f32::INFINITY),
+                                    );
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut d.model.nonnegative,
+                            if en {
+                                "Make Unconstrained Variables Non-Negative"
+                            } else {
+                                "可变单元格非负"
+                            },
+                        );
+                        ui.checkbox(
+                            &mut d.answer_report,
+                            if en { "Create Answer Report" } else { "生成答案报告" },
+                        );
+                    });
                 });
                 if before != d.model {
                     d.preview = None;
@@ -1243,8 +1296,8 @@ impl SheetApp {
                 }
                 if let Some(sol) = &d.preview {
                     egui::Frame::NONE
-                        .fill(pal.header_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                        .fill(pal.accent_tint)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.accent_border()))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {

@@ -293,129 +293,152 @@ impl SheetApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                egui::Grid::new("pivot_calc_field_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(pick("名称(N)：", "Name:"));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.name)
-                                    .desired_width(220.0),
-                            );
-                            if !existing_calcs.is_empty() {
-                                let mut picked: Option<(String, String)> = None;
-                                ui_kit::combo_box_custom(
-                                    ui,
-                                    "pcf_existing_pick",
-                                    pick("已有字段", "Existing"),
-                                    if en { 114.0_f32 } else { 108.0_f32 },
-                                    |ui, close| {
-                                        for (cn, cf) in &existing_calcs {
-                                            let selected =
-                                                dlg.name.trim().eq_ignore_ascii_case(cn);
-                                            if ui_kit::combo_option_row(ui, cn, selected, 110.0)
-                                                .clicked()
-                                            {
-                                                picked = Some((cn.clone(), cf.clone()));
-                                                *close = true;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        pick("公式定义", "Formula Definition"),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new("pivot_calc_field_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(pick("名称(N)：", "Name:"));
+                            ui.horizontal(|ui| {
+                                let _ = ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
+                                    te.desired_width(220.0)
+                                });
+                                if !existing_calcs.is_empty() {
+                                    let mut picked: Option<(String, String)> = None;
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pcf_existing_pick",
+                                        pick("已有字段", "Existing"),
+                                        if en { 114.0_f32 } else { 108.0_f32 },
+                                        |ui, close| {
+                                            for (cn, cf) in &existing_calcs {
+                                                let selected =
+                                                    dlg.name.trim().eq_ignore_ascii_case(cn);
+                                                if ui_kit::combo_option_row(ui, cn, selected, 110.0)
+                                                    .clicked()
+                                                {
+                                                    picked = Some((cn.clone(), cf.clone()));
+                                                    *close = true;
+                                                }
                                             }
-                                        }
-                                    },
-                                );
-                                if let Some((cn, cf)) = picked {
-                                    dlg.name = cn;
-                                    dlg.formula = if cf.trim_start().starts_with('=') {
-                                        cf
-                                    } else {
-                                        format!("={cf}")
-                                    };
+                                        },
+                                    );
+                                    if let Some((cn, cf)) = picked {
+                                        dlg.name = cn;
+                                        dlg.formula = if cf.trim_start().starts_with('=') {
+                                            cf
+                                        } else {
+                                            format!("={cf}")
+                                        };
+                                        dlg.error_msg = None;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(pick("公式(F)：", "Formula:"));
+                            if ui_kit::singleline_input(
+                                ui,
+                                &mut dlg.formula,
+                                if en { 350.0_f32 } else { 330.0_f32 },
+                                pick(
+                                    "如 =IF(销售额>1000, 销售额*0.1, 0) 或 =收入-成本",
+                                    "e.g. =IF(Sales>1000, Sales*0.1, 0) or =Revenue-Cost",
+                                ),
+                            )
+                            .changed()
+                            {
+                                dlg.error_msg = None;
+                            }
+                            ui.end_row();
+                        });
+                });
+
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui_kit::dialog_section_title(ui, pick("字段(D)：", "Fields:"));
+                        ui.label(
+                            egui::RichText::new(pick(
+                                "（双击字段或点右侧「插入字段」，支持 IF / ROUND / ABS 等公式）",
+                                "(Double-click a field or click Insert Field; supports IF, ROUND, ABS, etc.)",
+                            ))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                        );
+                    });
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        let base_widgets = ui.visuals().widgets.clone();
+                        ui_kit::scroll_list_frame(ui, "pcf_fields_list", 150.0, |ui| {
+                            ui.visuals_mut().widgets = base_widgets;
+                            ui.set_min_width(if en { 320.0_f32 } else { 290.0_f32 });
+                            for (i, fname) in all_insertable.iter().enumerate() {
+                                let selected = dlg.selected_field_idx == i;
+                                let resp = ui.selectable_label(selected, fname);
+                                if resp.clicked() {
+                                    dlg.selected_field_idx = i;
+                                }
+                                if resp.double_clicked() {
+                                    dlg.selected_field_idx = i;
+                                    append_formula_token(&mut dlg.formula, fname);
                                     dlg.error_msg = None;
                                 }
                             }
                         });
-                        ui.end_row();
-
-                        ui.label(pick("公式(F)：", "Formula:"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut dlg.formula)
-                                    .desired_width(if en { 350.0_f32 } else { 330.0_f32 })
-                                    .hint_text(pick(
-                                        "如 =IF(销售额>1000, 销售额*0.1, 0) 或 =收入-成本",
-                                        "e.g. =IF(Sales>1000, Sales*0.1, 0) or =Revenue-Cost",
-                                    )),
-                            )
-                            .changed()
-                        {
-                            dlg.error_msg = None;
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(pick("字段(D)：", "Fields:")).strong().size(12.0));
-                    ui.label(
-                        egui::RichText::new(pick(
-                            "（双击字段或点右侧「插入字段」，支持 IF / ROUND / ABS 等公式）",
-                            "(Double-click a field or click Insert Field; supports IF, ROUND, ABS, etc.)",
-                        ))
-                        .size(11.0)
-                        .color(pal.text_weak),
-                    );
-                });
-                ui.add_space(2.0);
-
-                ui.horizontal(|ui| {
-                    ui_kit::scroll_list_frame(ui, "pcf_fields_list", 150.0, |ui| {
-                        ui.set_min_width(if en { 340.0_f32 } else { 310.0_f32 });
-                        for (i, fname) in all_insertable.iter().enumerate() {
-                            let selected = dlg.selected_field_idx == i;
-                            let resp = ui.selectable_label(selected, fname);
-                            if resp.clicked() {
-                                dlg.selected_field_idx = i;
-                            }
-                            if resp.double_clicked() {
-                                dlg.selected_field_idx = i;
+                        ui.vertical(|ui| {
+                            if ui_kit::secondary_button(ui, pick("插入字段(I)", "Insert Field"))
+                                .clicked()
+                                && let Some(fname) = all_insertable.get(dlg.selected_field_idx)
+                            {
                                 append_formula_token(&mut dlg.formula, fname);
                                 dlg.error_msg = None;
                             }
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        if ui_kit::secondary_button(ui, pick("插入字段(I)", "Insert Field")).clicked()
-                            && let Some(fname) = all_insertable.get(dlg.selected_field_idx)
-                        {
-                            append_formula_token(&mut dlg.formula, fname);
-                            dlg.error_msg = None;
-                        }
-                        ui.add_space(6.0);
-                        let add_lbl = if existing_pos.is_some() {
-                            pick("修改(M)", "Modify")
-                        } else {
-                            pick("添加(A)", "Add")
-                        };
-                        if ui_kit::primary_button(ui, add_lbl).clicked() {
-                            action_add_or_modify = true;
-                        }
-                        ui.add_space(4.0);
-                        if ui
-                            .add_enabled(
-                                existing_pos.is_some(),
-                                egui::Button::new(pick("删除(L)", "Delete"))
-                                    .min_size(egui::vec2(if en { 96.0_f32 } else { 88.0_f32 }, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            action_delete = true;
-                        }
+                            ui.add_space(6.0);
+                            let add_lbl = if existing_pos.is_some() {
+                                pick("修改(M)", "Modify")
+                            } else {
+                                pick("添加(A)", "Add")
+                            };
+                            if ui_kit::primary_button(ui, add_lbl).clicked() {
+                                action_add_or_modify = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled_ui(existing_pos.is_some(), |ui| {
+                                    ui_kit::compact_danger_button(ui, pick("删除(L)", "Delete"))
+                                        .clicked()
+                                })
+                                .inner
+                            {
+                                action_delete = true;
+                            }
+                        });
                     });
                 });
 
                 if let Some(err) = &dlg.error_msg {
-                    ui.add_space(6.0);
-                    ui.colored_label(pal.err_fg, err);
+                    egui::Frame::NONE
+                        .fill(pal.err_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.err_border()))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.err_fg),
+                            );
+                        });
                 }
 
                 let (ok_clicked, close_clicked) =
@@ -579,137 +602,171 @@ impl SheetApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                egui::Grid::new("pivot_calc_item_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(pick("名称(N)：", "Name:"));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut dlg.name).desired_width(240.0));
-                            if !existing_items.is_empty() {
-                                let mut picked: Option<(String, String)> = None;
-                                ui_kit::combo_box_custom(
-                                    ui,
-                                    "pci_existing_pick",
-                                    pick("已有项", "Existing"),
-                                    if en { 114.0_f32 } else { 108.0_f32 },
-                                    |ui, close| {
-                                        for (cn, ce) in &existing_items {
-                                            let selected =
-                                                dlg.name.trim().eq_ignore_ascii_case(cn);
-                                            if ui_kit::combo_option_row(ui, cn, selected, 110.0)
-                                                .clicked()
-                                            {
-                                                picked = Some((cn.clone(), ce.clone()));
-                                                *close = true;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        pick("计算项定义", "Calculated Item Definition"),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new("pivot_calc_item_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(pick("名称(N)：", "Name:"));
+                            ui.horizontal(|ui| {
+                                let _ = ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
+                                    te.desired_width(240.0)
+                                });
+                                if !existing_items.is_empty() {
+                                    let mut picked: Option<(String, String)> = None;
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pci_existing_pick",
+                                        pick("已有项", "Existing"),
+                                        if en { 114.0_f32 } else { 108.0_f32 },
+                                        |ui, close| {
+                                            for (cn, ce) in &existing_items {
+                                                let selected =
+                                                    dlg.name.trim().eq_ignore_ascii_case(cn);
+                                                if ui_kit::combo_option_row(ui, cn, selected, 110.0)
+                                                    .clicked()
+                                                {
+                                                    picked = Some((cn.clone(), ce.clone()));
+                                                    *close = true;
+                                                }
                                             }
-                                        }
-                                    },
-                                );
-                                if let Some((cn, ce)) = picked {
-                                    dlg.name = cn;
-                                    dlg.formula = if ce.trim_start().starts_with('=') {
-                                        ce
-                                    } else {
-                                        format!("={ce}")
-                                    };
-                                    dlg.error_msg = None;
+                                        },
+                                    );
+                                    if let Some((cn, ce)) = picked {
+                                        dlg.name = cn;
+                                        dlg.formula = if ce.trim_start().starts_with('=') {
+                                            ce
+                                        } else {
+                                            format!("={ce}")
+                                        };
+                                        dlg.error_msg = None;
+                                    }
                                 }
-                            }
-                        });
-                        ui.end_row();
+                            });
+                            ui.end_row();
 
-                        ui.label(pick("公式(F)：", "Formula:"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut dlg.formula)
-                                    .desired_width(if en { 380.0_f32 } else { 360.0_f32 })
-                                    .hint_text(pick(
-                                        "如 =华东 + 华北 或 =('一月'+'二月')/2",
-                                        "e.g. =East + North or =('Jan'+'Feb')/2",
-                                    )),
+                            ui.label(pick("公式(F)：", "Formula:"));
+                            if ui_kit::singleline_input(
+                                ui,
+                                &mut dlg.formula,
+                                if en { 380.0_f32 } else { 360.0_f32 },
+                                pick(
+                                    "如 =华东 + 华北 或 =('一月'+'二月')/2",
+                                    "e.g. =East + North or =('Jan'+'Feb')/2",
+                                ),
                             )
                             .changed()
-                        {
-                            dlg.error_msg = None;
-                        }
-                        ui.end_row();
-                    });
+                            {
+                                dlg.error_msg = None;
+                            }
+                            ui.end_row();
+                        });
+                });
 
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(pick("字段(D)：", "Fields:")).strong().size(12.0));
-                        ui_kit::scroll_list_frame(ui, "pci_fields_list", 145.0, |ui| {
-                            ui.set_min_width(if en { 172.0_f32 } else { 160.0_f32 });
-                            if axis_fields.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(pick(
-                                        "（请先添加行/列字段）",
-                                        "(Add a Row or Column field first)",
-                                    ))
-                                    .weak(),
-                                );
-                            }
-                            for (i, (fname, _, _)) in axis_fields.iter().enumerate() {
-                                if ui.selectable_label(dlg.axis_field_idx == i, fname).clicked() {
-                                    dlg.axis_field_idx = i;
-                                    dlg.selected_item_idx = 0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui_kit::dialog_section_title(ui, pick("字段(D)：", "Fields:"));
+                            ui.add_space(2.0);
+                            let base_widgets = ui.visuals().widgets.clone();
+                            ui_kit::scroll_list_frame(ui, "pci_fields_list", 145.0, |ui| {
+                                ui.visuals_mut().widgets = base_widgets;
+                                ui.set_min_width(if en { 160.0_f32 } else { 148.0_f32 });
+                                if axis_fields.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(pick(
+                                            "（请先添加行/列字段）",
+                                            "(Add a Row or Column field first)",
+                                        ))
+                                        .color(pal.text_weak),
+                                    );
                                 }
+                                for (i, (fname, _, _)) in axis_fields.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(dlg.axis_field_idx == i, fname)
+                                        .clicked()
+                                    {
+                                        dlg.axis_field_idx = i;
+                                        dlg.selected_item_idx = 0;
+                                    }
+                                }
+                            });
+                        });
+                        ui.vertical(|ui| {
+                            ui_kit::dialog_section_title(ui, pick("项目(T)：", "Items:"));
+                            ui.add_space(2.0);
+                            let base_widgets = ui.visuals().widgets.clone();
+                            ui_kit::scroll_list_frame(ui, "pci_items_list", 145.0, |ui| {
+                                ui.visuals_mut().widgets = base_widgets;
+                                ui.set_min_width(if en { 186.0_f32 } else { 176.0_f32 });
+                                for (i, it_lbl) in field_items.iter().enumerate() {
+                                    let resp =
+                                        ui.selectable_label(dlg.selected_item_idx == i, it_lbl);
+                                    if resp.clicked() {
+                                        dlg.selected_item_idx = i;
+                                    }
+                                    if resp.double_clicked() {
+                                        dlg.selected_item_idx = i;
+                                        append_formula_token(&mut dlg.formula, it_lbl);
+                                        dlg.error_msg = None;
+                                    }
+                                }
+                            });
+                        });
+                        ui.vertical(|ui| {
+                            ui.add_space(20.0);
+                            if ui_kit::secondary_button(ui, pick("插入项(I)", "Insert Item"))
+                                .clicked()
+                                && let Some(it) = field_items.get(dlg.selected_item_idx)
+                            {
+                                append_formula_token(&mut dlg.formula, it);
+                                dlg.error_msg = None;
+                            }
+                            ui.add_space(6.0);
+                            let add_lbl = if existing_pos.is_some() {
+                                pick("修改(M)", "Modify")
+                            } else {
+                                pick("添加(A)", "Add")
+                            };
+                            if ui_kit::primary_button(ui, add_lbl).clicked() {
+                                action_add_or_modify = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled_ui(existing_pos.is_some(), |ui| {
+                                    ui_kit::compact_danger_button(ui, pick("删除(L)", "Delete"))
+                                        .clicked()
+                                })
+                                .inner
+                            {
+                                action_delete = true;
                             }
                         });
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(pick("项目(T)：", "Items:")).strong().size(12.0));
-                        ui_kit::scroll_list_frame(ui, "pci_items_list", 145.0, |ui| {
-                            ui.set_min_width(if en { 200.0_f32 } else { 190.0_f32 });
-                            for (i, it_lbl) in field_items.iter().enumerate() {
-                                let resp = ui.selectable_label(dlg.selected_item_idx == i, it_lbl);
-                                if resp.clicked() {
-                                    dlg.selected_item_idx = i;
-                                }
-                                if resp.double_clicked() {
-                                    dlg.selected_item_idx = i;
-                                    append_formula_token(&mut dlg.formula, it_lbl);
-                                    dlg.error_msg = None;
-                                }
-                            }
-                        });
-                    });
-                    ui.vertical(|ui| {
-                        ui.add_space(18.0);
-                        if ui_kit::secondary_button(ui, pick("插入项(I)", "Insert Item")).clicked()
-                            && let Some(it) = field_items.get(dlg.selected_item_idx)
-                        {
-                            append_formula_token(&mut dlg.formula, it);
-                            dlg.error_msg = None;
-                        }
-                        ui.add_space(6.0);
-                        let add_lbl = if existing_pos.is_some() {
-                            pick("修改(M)", "Modify")
-                        } else {
-                            pick("添加(A)", "Add")
-                        };
-                        if ui_kit::primary_button(ui, add_lbl).clicked() {
-                            action_add_or_modify = true;
-                        }
-                        ui.add_space(4.0);
-                        if ui
-                            .add_enabled(
-                                existing_pos.is_some(),
-                                egui::Button::new(pick("删除(L)", "Delete"))
-                                    .min_size(egui::vec2(if en { 96.0_f32 } else { 88.0_f32 }, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            action_delete = true;
-                        }
                     });
                 });
 
                 if let Some(err) = &dlg.error_msg {
-                    ui.add_space(6.0);
-                    ui.colored_label(pal.err_fg, err);
+                    egui::Frame::NONE
+                        .fill(pal.err_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.err_border()))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.err_fg),
+                            );
+                        });
                 }
 
                 let (ok_clicked, close_clicked) =
@@ -805,6 +862,7 @@ impl SheetApp {
         let mut close_now = false;
         let mut changed = false;
 
+        let pal = theme::palette();
         ui_kit::window(
             ctx,
             pick("计算项求解次序", "Calculated Item Solve Order"),
@@ -814,73 +872,84 @@ impl SheetApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(pick(
-                        "求解次序（从上到下依次计算，后项可引用前项结果）：",
-                        "Solve Order (evaluated top to bottom; later items can reference earlier ones):",
-                    ))
-                    .size(12.0),
-                );
-                ui.add_space(4.0);
-                let btn_w = if en { 100.0_f32 } else { 84.0_f32 };
-                ui.horizontal(|ui| {
-                    ui_kit::scroll_list_frame(ui, "pso_list", 180.0, |ui| {
-                        ui.set_min_width(if en { 330.0_f32 } else { 310.0_f32 });
-                        if dlg.entries.is_empty() {
-                            ui.label(
-                                egui::RichText::new(pick(
-                                    "（当前没有计算项）",
-                                    "(No calculated items)",
-                                ))
-                                .weak(),
-                            );
-                        }
-                        for (i, (nm, expr)) in dlg.entries.iter().enumerate() {
-                            let lbl = format!("{}. {} = {}", i + 1, nm, expr);
-                            if ui.selectable_label(dlg.selected == i, lbl).clicked() {
-                                dlg.selected = i;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        pick("求解次序", "Solve Order"),
+                    );
+                    ui.label(
+                        egui::RichText::new(pick(
+                            "从上到下依次计算，后项可引用前项结果：",
+                            "Evaluated top to bottom; later items can reference earlier ones:",
+                        ))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let base_widgets = ui.visuals().widgets.clone();
+                        ui_kit::scroll_list_frame(ui, "pso_list", 180.0, |ui| {
+                            ui.visuals_mut().widgets = base_widgets;
+                            ui.set_min_width(if en { 300.0_f32 } else { 280.0_f32 });
+                            if dlg.entries.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(pick(
+                                        "（当前没有计算项）",
+                                        "(No calculated items)",
+                                    ))
+                                    .color(pal.text_weak),
+                                );
                             }
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        if ui
-                            .add_enabled(
-                                dlg.selected > 0 && !dlg.entries.is_empty(),
-                                egui::Button::new(pick("上移(U)", "Move Up"))
-                                    .min_size(egui::vec2(btn_w, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            dlg.entries.swap(dlg.selected, dlg.selected - 1);
-                            dlg.selected -= 1;
-                            changed = true;
-                        }
-                        ui.add_space(4.0);
-                        if ui
-                            .add_enabled(
-                                dlg.selected + 1 < dlg.entries.len(),
-                                egui::Button::new(pick("下移(D)", "Move Down"))
-                                    .min_size(egui::vec2(btn_w, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            dlg.entries.swap(dlg.selected, dlg.selected + 1);
-                            dlg.selected += 1;
-                            changed = true;
-                        }
-                        ui.add_space(8.0);
-                        if ui
-                            .add_enabled(
-                                !dlg.entries.is_empty(),
-                                egui::Button::new(pick("删除(L)", "Delete"))
-                                    .min_size(egui::vec2(btn_w, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            dlg.entries.remove(dlg.selected);
-                            dlg.selected = dlg.selected.min(dlg.entries.len().saturating_sub(1));
-                            changed = true;
-                        }
+                            for (i, (nm, expr)) in dlg.entries.iter().enumerate() {
+                                let lbl = format!("{}. {} = {}", i + 1, nm, expr);
+                                if ui.selectable_label(dlg.selected == i, lbl).clicked() {
+                                    dlg.selected = i;
+                                }
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            if ui
+                                .add_enabled_ui(
+                                    dlg.selected > 0 && !dlg.entries.is_empty(),
+                                    |ui| {
+                                        ui_kit::compact_button(ui, pick("上移(U)", "Move Up"))
+                                            .clicked()
+                                    },
+                                )
+                                .inner
+                            {
+                                dlg.entries.swap(dlg.selected, dlg.selected - 1);
+                                dlg.selected -= 1;
+                                changed = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled_ui(dlg.selected + 1 < dlg.entries.len(), |ui| {
+                                    ui_kit::compact_button(ui, pick("下移(D)", "Move Down"))
+                                        .clicked()
+                                })
+                                .inner
+                            {
+                                dlg.entries.swap(dlg.selected, dlg.selected + 1);
+                                dlg.selected += 1;
+                                changed = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add_enabled_ui(!dlg.entries.is_empty(), |ui| {
+                                    ui_kit::compact_danger_button(ui, pick("删除(L)", "Delete"))
+                                        .clicked()
+                                })
+                                .inner
+                            {
+                                dlg.entries.remove(dlg.selected);
+                                dlg.selected =
+                                    dlg.selected.min(dlg.entries.len().saturating_sub(1));
+                                changed = true;
+                            }
+                        });
                     });
                 });
                 if ui_kit::footer_close(ui, pick("关闭", "Close")) {

@@ -405,153 +405,203 @@ impl SheetApp {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui_kit::field(ui, if en { "Data Range" } else { "数据范围" }, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut d.source)
-                            .desired_width(300.0)
-                            .hint_text(if en {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        if en { "Data & Location" } else { "数据与位置" },
+                    );
+                    ui.add_space(4.0);
+                    ui_kit::field(ui, if en { "Data Range" } else { "数据范围" }, |ui| {
+                        let resp = ui_kit::singleline_input(
+                            ui,
+                            &mut d.source,
+                            300.0,
+                            if en {
                                 "A1:E1 (or with sheet name: Sheet2!A1:E1)"
                             } else {
                                 "A1:E1（可带表名：Sheet2!A1:E1）"
-                            }),
-                    );
-                    ui_kit::autofocus(ui, &resp);
+                            },
+                        );
+                        ui_kit::autofocus(ui, &resp);
+                    });
+                    ui_kit::field(ui, if en { "Location Range" } else { "位置范围" }, |ui| {
+                        let _ = ui_kit::singleline_input(ui, &mut d.location, 300.0, "F1");
+                    });
                 });
-                ui_kit::field(ui, if en { "Location Range" } else { "位置范围" }, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.location)
-                            .desired_width(300.0)
-                            .hint_text("F1"),
+
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        if en { "Type & Color" } else { "类型与颜色" },
                     );
-                });
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(if en { "Type" } else { "类型" }).size(12.0).weak());
-                ui.horizontal(|ui| {
-                    for k in [
-                        sheetcore::sparkline::SparkKind::Line,
-                        sheetcore::sparkline::SparkKind::Column,
-                        sheetcore::sparkline::SparkKind::WinLoss,
-                    ] {
-                        let k_label = if en {
-                            match k {
-                                sheetcore::sparkline::SparkKind::Line => "Line",
-                                sheetcore::sparkline::SparkKind::Column => "Column",
-                                sheetcore::sparkline::SparkKind::WinLoss => "Win/Loss",
-                            }
-                        } else {
-                            k.label()
-                        };
-                        if ui.radio(d.kind == k, k_label).clicked() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let kind_items = [
+                            (
+                                sheetcore::sparkline::SparkKind::Line,
+                                if en {
+                                    "Line"
+                                } else {
+                                    sheetcore::sparkline::SparkKind::Line.label()
+                                },
+                            ),
+                            (
+                                sheetcore::sparkline::SparkKind::Column,
+                                if en {
+                                    "Column"
+                                } else {
+                                    sheetcore::sparkline::SparkKind::Column.label()
+                                },
+                            ),
+                            (
+                                sheetcore::sparkline::SparkKind::WinLoss,
+                                if en {
+                                    "Win/Loss"
+                                } else {
+                                    sheetcore::sparkline::SparkKind::WinLoss.label()
+                                },
+                            ),
+                        ];
+                        if let Some(k) = ui_kit::dialog_segmented_pills(ui, Some(d.kind), &kind_items) {
                             d.kind = k;
                         }
-                    }
-                    // 右侧缩略预览：改什么都立刻能看到
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::Vec2::new(150.0, 22.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect(
-                        rect,
-                        2.0,
-                        pal.grid_bg,
-                        egui::Stroke::new(1.0_f32, pal.card_border),
-                        egui::StrokeKind::Inside,
-                    );
-                    let mut prev = sheetcore::sparkline::Sparkline {
-                        kind: d.kind,
-                        color: d.color,
-                        markers: d.markers,
-                        high: d.high,
-                        low: d.low,
-                        first: d.first,
-                        last: d.last,
-                        negative: d.negative,
-                        axis: d.axis,
-                        ..Default::default()
-                    };
-                    prev.empty = d.empty;
-                    crate::spark_view::preview(&ui.painter().clone(), rect.shrink(3.0), &prev);
-                });
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new(if en { "Color" } else { "颜色" }).size(12.0).weak());
-                ui.horizontal(|ui| {
-                    let palette: [[u8; 3]; 8] = [
-                        [0x37, 0x60, 0x92],
-                        [0x00, 0x70, 0xC0],
-                        [0x00, 0xB0, 0x50],
-                        [0xFF, 0xC0, 0x00],
-                        [0xFF, 0x00, 0x00],
-                        [0x70, 0x30, 0xA0],
-                        [0x59, 0x59, 0x59],
-                        [0x00, 0x00, 0x00],
-                    ];
-                    for c in palette {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
-                        let on = d.color == c;
-                        ui.painter().rect_filled(
-                            rect.shrink(1.0),
-                            2.0,
-                            egui::Color32::from_rgb(c[0], c[1], c[2]),
+                        // 右侧缩略预览：改什么都立刻能看到
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::new(150.0, 24.0),
+                            egui::Sense::hover(),
                         );
-                        if on {
+                        ui.painter().rect(
+                            rect,
+                            4.0,
+                            pal.grid_bg,
+                            egui::Stroke::new(1.0_f32, pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let mut prev = sheetcore::sparkline::Sparkline {
+                            kind: d.kind,
+                            color: d.color,
+                            markers: d.markers,
+                            high: d.high,
+                            low: d.low,
+                            first: d.first,
+                            last: d.last,
+                            negative: d.negative,
+                            axis: d.axis,
+                            ..Default::default()
+                        };
+                        prev.empty = d.empty;
+                        crate::spark_view::preview(&ui.painter().clone(), rect.shrink(3.0), &prev);
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if en { "Color" } else { "颜色" })
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                        );
+                        let palette: [[u8; 3]; 8] = [
+                            [0x37, 0x60, 0x92],
+                            [0x00, 0x70, 0xC0],
+                            [0x00, 0xB0, 0x50],
+                            [0xFF, 0xC0, 0x00],
+                            [0xFF, 0x00, 0x00],
+                            [0x70, 0x30, 0xA0],
+                            [0x59, 0x59, 0x59],
+                            [0x00, 0x00, 0x00],
+                        ];
+                        for c in palette {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let on = d.color == c;
+                            ui.painter().rect_filled(
+                                rect.shrink(2.0),
+                                3.0,
+                                egui::Color32::from_rgb(c[0], c[1], c[2]),
+                            );
+                            let stroke = if on {
+                                egui::Stroke::new(2.0_f32, pal.accent)
+                            } else {
+                                egui::Stroke::new(1.0_f32, pal.card_border)
+                            };
                             ui.painter().rect_stroke(
                                 rect,
-                                2.0,
-                                egui::Stroke::new(2.0_f32, pal.accent),
+                                3.0,
+                                stroke,
                                 egui::StrokeKind::Inside,
                             );
+                            if resp.clicked() {
+                                d.color = c;
+                            }
                         }
-                        if resp.clicked() {
-                            d.color = c;
-                        }
-                    }
+                    });
                 });
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(if en { "Show" } else { "显示" }).size(12.0).weak());
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut d.markers, if en { "Markers" } else { "标记" });
-                    ui.checkbox(&mut d.high, if en { "High Point" } else { "高点" });
-                    ui.checkbox(&mut d.low, if en { "Low Point" } else { "低点" });
-                    ui.checkbox(&mut d.first, if en { "First Point" } else { "首点" });
-                    ui.checkbox(&mut d.last, if en { "Last Point" } else { "末点" });
-                    ui.checkbox(&mut d.negative, if en { "Negative Points" } else { "负点" });
-                    ui.checkbox(&mut d.axis, if en { "Axis" } else { "坐标轴" });
-                });
-                ui_kit::field(ui, if en { "Empty Cells" } else { "空单元格" }, |ui| {
-                    let empty_opts = [
-                        (
-                            sheetcore::sparkline::EmptyAs::Gap,
-                            if en { "Gaps" } else { sheetcore::sparkline::EmptyAs::Gap.label() },
-                        ),
-                        (
-                            sheetcore::sparkline::EmptyAs::Zero,
-                            if en { "Zero" } else { sheetcore::sparkline::EmptyAs::Zero.label() },
-                        ),
-                        (
-                            sheetcore::sparkline::EmptyAs::Connect,
-                            if en {
-                                "Connect data points with line"
-                            } else {
-                                sheetcore::sparkline::EmptyAs::Connect.label()
-                            },
-                        ),
-                    ];
-                    let _ = ui_kit::combo_box(
+
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
                         ui,
-                        "spark_empty",
-                        &mut d.empty,
-                        &empty_opts,
-                        240.0,
+                        if en { "Display Options" } else { "显示选项" },
                     );
-                });
-                if !d.msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut d.markers, if en { "Markers" } else { "标记" });
+                        ui.checkbox(&mut d.high, if en { "High Point" } else { "高点" });
+                        ui.checkbox(&mut d.low, if en { "Low Point" } else { "低点" });
+                        ui.checkbox(&mut d.first, if en { "First Point" } else { "首点" });
+                        ui.checkbox(&mut d.last, if en { "Last Point" } else { "末点" });
+                        ui.checkbox(&mut d.negative, if en { "Negative Points" } else { "负点" });
+                        ui.checkbox(&mut d.axis, if en { "Axis" } else { "坐标轴" });
+                    });
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(&d.msg)
-                            .size(ui_kit::T_SMALL)
-                            .color(pal.err_fg),
-                    );
+                    ui_kit::field(ui, if en { "Empty Cells" } else { "空单元格" }, |ui| {
+                        let empty_opts = [
+                            (
+                                sheetcore::sparkline::EmptyAs::Gap,
+                                if en { "Gaps" } else { sheetcore::sparkline::EmptyAs::Gap.label() },
+                            ),
+                            (
+                                sheetcore::sparkline::EmptyAs::Zero,
+                                if en { "Zero" } else { sheetcore::sparkline::EmptyAs::Zero.label() },
+                            ),
+                            (
+                                sheetcore::sparkline::EmptyAs::Connect,
+                                if en {
+                                    "Connect data points with line"
+                                } else {
+                                    sheetcore::sparkline::EmptyAs::Connect.label()
+                                },
+                            ),
+                        ];
+                        let _ = ui_kit::combo_box(
+                            ui,
+                            "spark_empty",
+                            &mut d.empty,
+                            &empty_opts,
+                            240.0,
+                        );
+                    });
+                });
+
+                if !d.msg.is_empty() {
+                    egui::Frame::NONE
+                        .fill(pal.err_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.err_border()))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(&d.msg)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.err_fg),
+                            );
+                        });
                 }
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,

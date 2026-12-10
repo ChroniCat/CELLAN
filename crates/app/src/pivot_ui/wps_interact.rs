@@ -1534,159 +1534,173 @@ impl SheetApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::pick("排序选项", "Sort Options"))
-                        .strong()
-                        .size(12.5),
-                );
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(
+                        ui,
+                        crate::i18n::pick("排序选项", "Sort Options"),
+                    );
+                    ui.add_space(6.0);
 
-                // 1. 手动排序（WPS 红框项 + 内置可视化拖拽重排面板）
-                ui.radio_value(
-                    &mut dlg.direction,
-                    0,
-                    crate::i18n::pick(
-                        "手动(可以拖动项目以重新编排)(M)",
-                        "Manual (you can drag items to rearrange them)",
-                    ),
-                );
-                if dlg.direction == 0 && !dlg.manual_items.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        ui.vertical(|ui| {
-                            let panel_w = combo_w;
-                            ui.set_width(panel_w);
-                            // 顶部操作工具栏：移至顶部/上移/下移/移至底部 + 倒序 + A→Z 重置
-                            let sel = dlg
-                                .selected_manual_idx
-                                .filter(|&i| i < dlg.manual_items.len());
-                            let total_n = dlg.manual_items.len();
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if ui
-                                    .add_enabled(
-                                        sel.is_some_and(|i| i > 0),
-                                        egui::Button::new(crate::i18n::pick("置顶", "Top")).small(),
-                                    )
-                                    .clicked()
-                                    && let Some(i) = sel
-                                {
-                                    let it = dlg.manual_items.remove(i);
-                                    dlg.manual_items.insert(0, it);
-                                    dlg.selected_manual_idx = Some(0);
-                                    dlg.mark_manual_items_dirty();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        sel.is_some_and(|i| i > 0),
-                                        egui::Button::new(crate::i18n::pick("上移", "Up")).small(),
-                                    )
-                                    .clicked()
-                                    && let Some(i) = sel
-                                {
-                                    dlg.manual_items.swap(i, i - 1);
-                                    dlg.selected_manual_idx = Some(i - 1);
-                                    dlg.mark_manual_items_dirty();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        sel.is_some_and(|i| i + 1 < total_n),
-                                        egui::Button::new(crate::i18n::pick("下移", "Down")).small(),
-                                    )
-                                    .clicked()
-                                    && let Some(i) = sel
-                                {
-                                    dlg.manual_items.swap(i, i + 1);
-                                    dlg.selected_manual_idx = Some(i + 1);
-                                    dlg.mark_manual_items_dirty();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        sel.is_some_and(|i| i + 1 < total_n),
-                                        egui::Button::new(crate::i18n::pick("置底", "End")).small(),
-                                    )
-                                    .clicked()
-                                    && let Some(i) = sel
-                                {
-                                    let it = dlg.manual_items.remove(i);
-                                    dlg.manual_items.push(it);
-                                    dlg.selected_manual_idx = Some(dlg.manual_items.len() - 1);
-                                    dlg.mark_manual_items_dirty();
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button(crate::i18n::pick("A→Z", "A→Z"))
+                    // 1. 手动排序（WPS 红框项 + 内置可视化拖拽重排面板）
+                    ui.radio_value(
+                        &mut dlg.direction,
+                        0,
+                        crate::i18n::pick(
+                            "手动(可以拖动项目以重新编排)(M)",
+                            "Manual (you can drag items to rearrange them)",
+                        ),
+                    );
+                    if dlg.direction == 0 && !dlg.manual_items.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            ui.vertical(|ui| {
+                                let panel_w = (combo_w - 16.0).max(260.0);
+                                ui.set_width(panel_w);
+                                // 顶部操作工具栏：移至顶部/上移/下移/移至底部 + 倒序 + A→Z 重置
+                                let sel = dlg
+                                    .selected_manual_idx
+                                    .filter(|&i| i < dlg.manual_items.len());
+                                let total_n = dlg.manual_items.len();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .add_enabled_ui(sel.is_some_and(|i| i > 0), |ui| {
+                                            ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("置顶", "Top"),
+                                            )
+                                            .clicked()
+                                        })
+                                        .inner
+                                        && let Some(i) = sel
+                                    {
+                                        let it = dlg.manual_items.remove(i);
+                                        dlg.manual_items.insert(0, it);
+                                        dlg.selected_manual_idx = Some(0);
+                                        dlg.mark_manual_items_dirty();
+                                    }
+                                    if ui
+                                        .add_enabled_ui(sel.is_some_and(|i| i > 0), |ui| {
+                                            ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("上移", "Up"),
+                                            )
+                                            .clicked()
+                                        })
+                                        .inner
+                                        && let Some(i) = sel
+                                    {
+                                        dlg.manual_items.swap(i, i - 1);
+                                        dlg.selected_manual_idx = Some(i - 1);
+                                        dlg.mark_manual_items_dirty();
+                                    }
+                                    if ui
+                                        .add_enabled_ui(sel.is_some_and(|i| i + 1 < total_n), |ui| {
+                                            ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("下移", "Down"),
+                                            )
+                                            .clicked()
+                                        })
+                                        .inner
+                                        && let Some(i) = sel
+                                    {
+                                        dlg.manual_items.swap(i, i + 1);
+                                        dlg.selected_manual_idx = Some(i + 1);
+                                        dlg.mark_manual_items_dirty();
+                                    }
+                                    if ui
+                                        .add_enabled_ui(sel.is_some_and(|i| i + 1 < total_n), |ui| {
+                                            ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("置底", "End"),
+                                            )
+                                            .clicked()
+                                        })
+                                        .inner
+                                        && let Some(i) = sel
+                                    {
+                                        let it = dlg.manual_items.remove(i);
+                                        dlg.manual_items.push(it);
+                                        dlg.selected_manual_idx = Some(dlg.manual_items.len() - 1);
+                                        dlg.mark_manual_items_dirty();
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("A→Z", "A→Z"),
+                                            )
                                             .on_hover_text(crate::i18n::pick(
                                                 "按 A→Z 重置列表顺序",
                                                 "Reset list order A to Z",
                                             ))
                                             .clicked()
-                                        {
-                                            let use_cl = dlg.use_custom_lists;
-                                            dlg.manual_items.sort_by_cached_key(|(_, label)| {
-                                                sheetcore::pivot_engine::pivot_caption_sort_key(label, use_cl)
-                                            });
-                                            dlg.selected_manual_idx = None;
-                                            dlg.mark_manual_items_dirty();
-                                        }
-                                        if ui
-                                            .small_button(crate::i18n::pick("倒序", "Rev"))
+                                            {
+                                                let use_cl = dlg.use_custom_lists;
+                                                dlg.manual_items.sort_by_cached_key(|(_, label)| {
+                                                    sheetcore::pivot_engine::pivot_caption_sort_key(
+                                                        label, use_cl,
+                                                    )
+                                                });
+                                                dlg.selected_manual_idx = None;
+                                                dlg.mark_manual_items_dirty();
+                                            }
+                                            if ui_kit::compact_button(
+                                                ui,
+                                                crate::i18n::pick("倒序", "Rev"),
+                                            )
                                             .on_hover_text(crate::i18n::pick(
                                                 "反转当前排列顺序",
                                                 "Reverse current order",
                                             ))
                                             .clicked()
-                                        {
-                                            dlg.manual_items.reverse();
-                                            if let Some(i) = sel {
-                                                dlg.selected_manual_idx =
-                                                    Some(total_n.saturating_sub(1 + i));
+                                            {
+                                                dlg.manual_items.reverse();
+                                                if let Some(i) = sel {
+                                                    dlg.selected_manual_idx =
+                                                        Some(total_n.saturating_sub(1 + i));
+                                                }
+                                                dlg.mark_manual_items_dirty();
                                             }
-                                            dlg.mark_manual_items_dirty();
-                                        }
-                                    },
-                                );
-                            });
-                            if total_n > 10 {
+                                        },
+                                    );
+                                });
+                                if total_n > 10 {
+                                    ui.add_space(3.0);
+                                    let _ = ui_kit::singleline_input(
+                                        ui,
+                                        &mut dlg.manual_search,
+                                        panel_w,
+                                        crate::i18n::pick("定位项目…", "Find item…"),
+                                    );
+                                }
                                 ui.add_space(3.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dlg.manual_search)
-                                        .desired_width(panel_w)
-                                        .hint_text(crate::i18n::pick(
-                                            "定位项目…",
-                                            "Find item…",
-                                        )),
-                                );
-                            }
-                            ui.add_space(3.0);
-                            let searching = dlg.ensure_filtered_indices();
-                            let visible_count = if searching {
-                                dlg.filtered_indices.len()
-                            } else {
-                                dlg.manual_items.len()
-                            };
-                            let ptr = ui
-                                .ctx()
-                                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-                            let released = ui.ctx().input(|i| {
-                                i.pointer.primary_released() || !i.pointer.primary_down()
-                            });
-                            let mut swap_req: Option<(usize, usize)> = None;
-                            let mut drop_target: Option<usize> = None;
+                                let searching = dlg.ensure_filtered_indices();
+                                let visible_count = if searching {
+                                    dlg.filtered_indices.len()
+                                } else {
+                                    dlg.manual_items.len()
+                                };
+                                let ptr = ui.ctx().input(|i| {
+                                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                                });
+                                let released = ui.ctx().input(|i| {
+                                    i.pointer.primary_released() || !i.pointer.primary_down()
+                                });
+                                let mut swap_req: Option<(usize, usize)> = None;
+                                let mut drop_target: Option<usize> = None;
 
-                            egui::Frame::NONE
-                                .fill(pal.page_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(4.0)
-                                .inner_margin(egui::Margin::same(4))
-                                .show(ui, |ui| {
+                                ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                                     let inner_w = (panel_w - 10.0).max(140.0);
                                     ui.set_min_width(inner_w);
                                     ui.set_max_width(inner_w);
                                     ui.spacing_mut().item_spacing.y = 1.0;
+                                    let base_widgets = ui.visuals().widgets.clone();
                                     ui_kit::style_list_scrollbar(ui);
                                     egui::ScrollArea::vertical()
                                         .id_salt("pivot_more_sort_manual_list")
@@ -1697,6 +1711,7 @@ impl SheetApp {
                                             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                         )
                                         .show_rows(ui, 22.0, visible_count, |ui, row_range| {
+                                            ui.visuals_mut().widgets = base_widgets;
                                             ui.set_min_width(inner_w);
                                             for vis_i in row_range {
                                                 let idx = if searching {
@@ -1799,76 +1814,78 @@ impl SheetApp {
                                             }
                                         });
                                 });
-                            if let Some(from) = dlg.drag_from_idx {
-                                if released {
-                                    if let Some(to) = drop_target
-                                        && from != to
-                                    {
-                                        swap_req = Some((from, to));
+                                if let Some(from) = dlg.drag_from_idx {
+                                    if released {
+                                        if let Some(to) = drop_target
+                                            && from != to
+                                        {
+                                            swap_req = Some((from, to));
+                                        }
+                                        dlg.drag_from_idx = None;
                                     }
-                                    dlg.drag_from_idx = None;
                                 }
-                            }
-                            if let Some((from, to)) = swap_req {
-                                let moved = dlg.manual_items.remove(from);
-                                let dest = to.min(dlg.manual_items.len());
-                                dlg.manual_items.insert(dest, moved);
-                                dlg.selected_manual_idx = Some(dest);
-                                dlg.mark_manual_items_dirty();
-                            }
+                                if let Some((from, to)) = swap_req {
+                                    let moved = dlg.manual_items.remove(from);
+                                    let dest = to.min(dlg.manual_items.len());
+                                    dlg.manual_items.insert(dest, moved);
+                                    dlg.selected_manual_idx = Some(dest);
+                                    dlg.mark_manual_items_dirty();
+                                }
+                            });
                         });
-                    });
-                }
+                    }
 
-                ui.add_space(6.0);
-                // 2. 升序排序(A 到 Z)依据 + 专属下拉框（严格对齐 WPS 截图 2）
-                ui.radio_value(
-                    &mut dlg.direction,
-                    1,
-                    crate::i18n::pick("升序排序(A 到 Z)依据(A)", "Ascending (A to Z) by:"),
-                );
-                draw_sort_key_combo(
-                    ui,
-                    "pivot_more_sort_asc_key",
-                    dlg.direction == 1,
-                    &dlg.field_name,
-                    &dlg.value_captions,
-                    &mut dlg.asc_by_value,
-                );
+                    ui.add_space(6.0);
+                    // 2. 升序排序(A 到 Z)依据 + 专属下拉框（严格对齐 WPS 截图 2）
+                    ui.radio_value(
+                        &mut dlg.direction,
+                        1,
+                        crate::i18n::pick("升序排序(A 到 Z)依据(A)", "Ascending (A to Z) by:"),
+                    );
+                    draw_sort_key_combo(
+                        ui,
+                        "pivot_more_sort_asc_key",
+                        dlg.direction == 1,
+                        &dlg.field_name,
+                        &dlg.value_captions,
+                        &mut dlg.asc_by_value,
+                    );
 
-                ui.add_space(6.0);
-                // 3. 降序排序(Z 到 A)依据 + 专属下拉框（严格对齐 WPS 截图 2）
-                ui.radio_value(
-                    &mut dlg.direction,
-                    2,
-                    crate::i18n::pick("降序排序(Z 到 A)依据(D)", "Descending (Z to A) by:"),
-                );
-                draw_sort_key_combo(
-                    ui,
-                    "pivot_more_sort_desc_key",
-                    dlg.direction == 2,
-                    &dlg.field_name,
-                    &dlg.value_captions,
-                    &mut dlg.desc_by_value,
-                );
+                    ui.add_space(6.0);
+                    // 3. 降序排序(Z 到 A)依据 + 专属下拉框（严格对齐 WPS 截图 2）
+                    ui.radio_value(
+                        &mut dlg.direction,
+                        2,
+                        crate::i18n::pick("降序排序(Z 到 A)依据(D)", "Descending (Z to A) by:"),
+                    );
+                    draw_sort_key_combo(
+                        ui,
+                        "pivot_more_sort_desc_key",
+                        dlg.direction == 2,
+                        &dlg.field_name,
+                        &dlg.value_captions,
+                        &mut dlg.desc_by_value,
+                    );
 
-                ui.add_space(6.0);
-                // 4. 数据源原始顺序
-                ui.radio_value(
-                    &mut dlg.direction,
-                    3,
-                    crate::i18n::pick("按数据源原始顺序", "Data Source Order"),
-                );
+                    ui.add_space(6.0);
+                    // 4. 数据源原始顺序
+                    ui.radio_value(
+                        &mut dlg.direction,
+                        3,
+                        crate::i18n::pick("按数据源原始顺序", "Data Source Order"),
+                    );
+                });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.checkbox(
-                    &mut dlg.use_custom_lists,
-                    crate::i18n::pick(
-                        "排序时使用自定义序列（月份 / 季度 / 星期 / 年月周次）",
-                        "Use Custom Lists when sorting (months/quarters/weekdays/year-month)",
-                    ),
-                );
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.checkbox(
+                        &mut dlg.use_custom_lists,
+                        crate::i18n::pick(
+                            "排序时使用自定义序列（月份 / 季度 / 星期 / 年月周次）",
+                            "Use Custom Lists when sorting (months/quarters/weekdays/year-month)",
+                        ),
+                    );
+                });
 
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
@@ -2259,12 +2276,14 @@ impl SheetApp {
                 crate::i18n::pick("组合（数值区间）", "Grouping (Numeric)")
             }
         };
+        let pal = crate::theme::palette();
         ui_kit::window(ctx, title, if en { 440.0_f32 } else { 360.0_f32 })
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 match &mut dlg {
                     PivotGroupDialog::Date {
                         start_text,
@@ -2282,75 +2301,104 @@ impl SheetApp {
                         error_msg,
                         ..
                     } => {
-                        ui.label(
-                            egui::RichText::new(crate::i18n::pick("自动范围", "Auto Range"))
-                                .strong()
-                                .size(12.0),
-                        );
-                        egui::Grid::new("pivot_grp_date_range")
-                            .num_columns(3)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.checkbox(auto_start, crate::i18n::pick("起始于：", "Starting at:"));
-                                ui.add_enabled(
-                                    !*auto_start,
-                                    egui::TextEdit::singleline(start_text).desired_width(140.0),
-                                );
-                                ui.end_row();
-                                ui.checkbox(auto_end, crate::i18n::pick("终止于：", "Ending at:"));
-                                ui.add_enabled(
-                                    !*auto_end,
-                                    egui::TextEdit::singleline(end_text).desired_width(140.0),
-                                );
-                                ui.end_row();
-                            });
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(crate::i18n::pick(
-                                "步长（可多选构建多级分组）",
-                                "By (select one or more levels)",
-                            ))
-                            .strong()
-                            .size(12.0),
-                        );
-                        egui::Grid::new("pivot_grp_date_levels")
-                            .num_columns(4)
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.checkbox(years, crate::i18n::pick("年", "Years"));
-                                ui.checkbox(quarters, crate::i18n::pick("季度", "Quarters"));
-                                ui.checkbox(months, crate::i18n::pick("月", "Months"));
-                                ui.checkbox(days, crate::i18n::pick("日", "Days"));
-                                ui.end_row();
-                                ui.checkbox(hours, crate::i18n::pick("小时", "Hours"));
-                                ui.checkbox(minutes, crate::i18n::pick("分", "Minutes"));
-                                ui.checkbox(seconds, crate::i18n::pick("秒", "Seconds"));
-                                ui.end_row();
-                            });
-                        let only_days = *days
-                            && !(*years || *quarters || *months || *hours || *minutes || *seconds);
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(only_days, |ui| {
-                                ui.label(crate::i18n::pick("天数：", "Number of days:"));
-                                ui.add(
-                                    egui::DragValue::new(day_step)
-                                        .range(1..=365)
-                                        .speed(1),
-                                );
-                                ui.label(
-                                    egui::RichText::new(crate::i18n::pick(
-                                        "（仅勾选「日」时生效）",
-                                        "(Available when only Days is selected)",
-                                    ))
+                        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::dialog_section_title(
+                                ui,
+                                crate::i18n::pick("自动范围", "Auto Range"),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new("pivot_grp_date_range")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(
+                                        auto_start,
+                                        crate::i18n::pick("起始于：", "Starting at:"),
+                                    );
+                                    ui.add_enabled_ui(!*auto_start, |ui| {
+                                        let _ = ui_kit::singleline_edit(ui, start_text, |te| {
+                                            te.desired_width(140.0)
+                                        });
+                                    });
+                                    ui.end_row();
+                                    ui.checkbox(
+                                        auto_end,
+                                        crate::i18n::pick("终止于：", "Ending at:"),
+                                    );
+                                    ui.add_enabled_ui(!*auto_end, |ui| {
+                                        let _ = ui_kit::singleline_edit(ui, end_text, |te| {
+                                            te.desired_width(140.0)
+                                        });
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+                        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::dialog_section_title(
+                                ui,
+                                crate::i18n::pick(
+                                    "步长（可多选构建多级分组）",
+                                    "By (select one or more levels)",
+                                ),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new("pivot_grp_date_levels")
+                                .num_columns(4)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(years, crate::i18n::pick("年", "Years"));
+                                    ui.checkbox(quarters, crate::i18n::pick("季度", "Quarters"));
+                                    ui.checkbox(months, crate::i18n::pick("月", "Months"));
+                                    ui.checkbox(days, crate::i18n::pick("日", "Days"));
+                                    ui.end_row();
+                                    ui.checkbox(hours, crate::i18n::pick("小时", "Hours"));
+                                    ui.checkbox(minutes, crate::i18n::pick("分", "Minutes"));
+                                    ui.checkbox(seconds, crate::i18n::pick("秒", "Seconds"));
+                                    ui.end_row();
+                                });
+                            let only_days = *days
+                                && !(*years
+                                    || *quarters
+                                    || *months
+                                    || *hours
+                                    || *minutes
+                                    || *seconds);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(only_days, |ui| {
+                                    ui.label(crate::i18n::pick("天数：", "Number of days:"));
+                                    ui.add(
+                                        egui::DragValue::new(day_step)
+                                            .range(1..=365)
+                                            .speed(1),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "（仅勾选「日」时生效）",
+                                            "(Available when only Days is selected)",
+                                        ))
                                         .size(11.0)
-                                        .color(crate::theme::palette().text_weak),
-                                );
+                                        .color(pal.text_weak),
+                                    );
+                                });
                             });
                         });
                         if let Some(err) = error_msg.as_deref() {
-                            ui.add_space(4.0);
-                            ui.colored_label(crate::theme::palette().err_fg, err);
+                            egui::Frame::NONE
+                                .fill(pal.err_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.err_border()))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.err_fg),
+                                    );
+                                });
                         }
                     }
                     PivotGroupDialog::Numeric {
@@ -2362,29 +2410,58 @@ impl SheetApp {
                         error_msg,
                         ..
                     } => {
-                        egui::Grid::new("pivot_grp_num_grid")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.checkbox(auto_start, crate::i18n::pick("起始于：", "Starting at:"));
-                                ui.add_enabled(
-                                    !*auto_start,
-                                    egui::TextEdit::singleline(start_text).desired_width(150.0),
-                                );
-                                ui.end_row();
-                                ui.checkbox(auto_end, crate::i18n::pick("终止于：", "Ending at:"));
-                                ui.add_enabled(
-                                    !*auto_end,
-                                    egui::TextEdit::singleline(end_text).desired_width(150.0),
-                                );
-                                ui.end_row();
-                                ui.label(crate::i18n::pick("步长：", "By:"));
-                                ui.add(egui::TextEdit::singleline(step_text).desired_width(150.0));
-                                ui.end_row();
-                            });
-                        if let Some(err) = error_msg.as_deref() {
+                        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::dialog_section_title(
+                                ui,
+                                crate::i18n::pick("数值区间分组", "Numeric Range Grouping"),
+                            );
                             ui.add_space(4.0);
-                            ui.colored_label(crate::theme::palette().err_fg, err);
+                            egui::Grid::new("pivot_grp_num_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(
+                                        auto_start,
+                                        crate::i18n::pick("起始于：", "Starting at:"),
+                                    );
+                                    ui.add_enabled_ui(!*auto_start, |ui| {
+                                        let _ = ui_kit::singleline_edit(ui, start_text, |te| {
+                                            te.desired_width(150.0)
+                                        });
+                                    });
+                                    ui.end_row();
+                                    ui.checkbox(
+                                        auto_end,
+                                        crate::i18n::pick("终止于：", "Ending at:"),
+                                    );
+                                    ui.add_enabled_ui(!*auto_end, |ui| {
+                                        let _ = ui_kit::singleline_edit(ui, end_text, |te| {
+                                            te.desired_width(150.0)
+                                        });
+                                    });
+                                    ui.end_row();
+                                    ui.label(crate::i18n::pick("步长：", "By:"));
+                                    let _ = ui_kit::singleline_edit(ui, step_text, |te| {
+                                        te.desired_width(150.0)
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+                        if let Some(err) = error_msg.as_deref() {
+                            egui::Frame::NONE
+                                .fill(pal.err_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.err_border()))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.err_fg),
+                                    );
+                                });
                         }
                     }
                 }

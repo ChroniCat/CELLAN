@@ -47,23 +47,36 @@ impl WorkbookWindow {
             self.id,
             egui::ViewportBuilder::default().with_title("工作簿窗口 · 单元格草稿"),
             |ctx, _| {
+                let pal = crate::theme::palette();
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.label(format!(
-                        "{} 所在的工作表已隐藏、删除或关闭，草稿仍可复制。",
-                        cell_name(self.selected.0, self.selected.1)
-                    ));
-                    crate::ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("wb_draft_scroll", self.id))
-                        .max_height(260.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut input.buf)
-                                    .desired_rows(6)
-                                    .desired_width(f32::INFINITY),
-                            );
+                    crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        crate::ui_kit::dialog_section_title(ui, "工作表暂不可用");
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 所在的工作表已隐藏、删除或关闭，草稿仍可复制。",
+                                cell_name(self.selected.0, self.selected.1)
+                            ))
+                            .size(crate::ui_kit::T_SMALL)
+                            .color(pal.text_weak),
+                        );
+                        ui.add_space(6.0);
+                        ui.scope(|ui| {
+                            let base_widgets = ui.visuals().widgets.clone();
+                            crate::ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("wb_draft_scroll", self.id))
+                                .max_height(260.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.visuals_mut().widgets = base_widgets;
+                                    crate::ui_kit::multiline_edit(ui, &mut input.buf, |te| {
+                                        te.desired_rows(6).desired_width(f32::INFINITY)
+                                    });
+                                });
                         });
+                    });
                     crate::ui_kit::footer(ui, |ui| {
                         if crate::ui_kit::secondary_button(ui, "丢弃草稿").clicked() {
                             discard = true;
@@ -186,84 +199,98 @@ impl SheetApp {
                             .position(|s| s.identity == w.sheet)
                             .unwrap();
                         let sheet = &book.sheets[sheet_idx];
-                        ui.horizontal(|ui| {
-                            let old = w.sheet;
-                            ui.add_enabled_ui(w.draft.is_none(), |ui| {
-                                let _ = crate::ui_kit::combo_box_custom(
-                                    ui,
-                                    ("wb_win_sheet", w.id),
-                                    &sheet.name,
-                                    148.0,
-                                    |ui, close| {
-                                        for s in book.sheets.iter().filter(|s| !s.hidden) {
-                                            if crate::ui_kit::combo_option_row(
-                                                ui,
-                                                &s.name,
-                                                w.sheet == s.identity,
-                                                136.0,
-                                            )
-                                            .clicked()
-                                            {
-                                                w.sheet = s.identity;
-                                                *close = true;
-                                            }
+                        let pal = crate::theme::palette();
+                        crate::ui_kit::dialog_card_frame(pal)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let old = w.sheet;
+                                    ui.add_enabled_ui(w.draft.is_none(), |ui| {
+                                        let _ = crate::ui_kit::combo_box_custom(
+                                            ui,
+                                            ("wb_win_sheet", w.id),
+                                            &sheet.name,
+                                            148.0,
+                                            |ui, close| {
+                                                for s in book.sheets.iter().filter(|s| !s.hidden) {
+                                                    if crate::ui_kit::combo_option_row(
+                                                        ui,
+                                                        &s.name,
+                                                        w.sheet == s.identity,
+                                                        136.0,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        w.sheet = s.identity;
+                                                        *close = true;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if old != w.sheet {
+                                        w.selected = (0, 0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(cell_name(w.selected.0, w.selected.1))
+                                            .font(crate::ui_kit::medium_in(ctx, crate::ui_kit::T_BODY))
+                                            .color(pal.text),
+                                    );
+                                    if let Some((_, input)) = &mut w.draft {
+                                        input.guard_ime_keys(ctx);
+                                        let field = ui
+                                            .push_id(("window_input", w.id), |ui| {
+                                                crate::ui_kit::singleline_edit(
+                                                    ui,
+                                                    &mut input.buf,
+                                                    |te| te,
+                                                )
+                                            })
+                                            .inner;
+                                        if std::mem::take(&mut w.focus_input) {
+                                            field.request_focus();
                                         }
-                                    },
-                                );
+                                        if crate::ui_kit::compact_button(ui, "确定").clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            commit = w.draft.as_ref().map(|(original, ed)| {
+                                                (original.clone(), ed.buf.clone())
+                                            });
+                                        } else if crate::ui_kit::compact_button(ui, "取消").clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                        {
+                                            w.draft = None;
+                                        }
+                                    } else {
+                                        let value = input_text(book, sheet, w.selected);
+                                        if crate::ui_kit::compact_button(ui, "编辑").clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::F2))
+                                        {
+                                            w.draft = Some((
+                                                DraftSource::capture(book, sheet, w.selected),
+                                                crate::EditState::new(value.clone()),
+                                            ));
+                                            w.focus_input = true;
+                                        }
+                                        ui.label(value);
+                                        if crate::ui_kit::compact_button(ui, "撤销").clicked()
+                                            || ui.input_mut(|i| {
+                                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+                                            })
+                                        {
+                                            undo = Some(false);
+                                        }
+                                        if crate::ui_kit::compact_button(ui, "重做").clicked()
+                                            || ui.input_mut(|i| {
+                                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                                            })
+                                        {
+                                            undo = Some(true);
+                                        }
+                                    }
+                                });
                             });
-                            if old != w.sheet {
-                                w.selected = (0, 0);
-                            }
-                            ui.label(cell_name(w.selected.0, w.selected.1));
-                            if let Some((_, input)) = &mut w.draft {
-                                input.guard_ime_keys(ctx);
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut input.buf)
-                                        .id_salt(("window_input", w.id)),
-                                );
-                                if std::mem::take(&mut w.focus_input) {
-                                    field.request_focus();
-                                }
-                                if ui.button("确定").clicked()
-                                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    commit = w
-                                        .draft
-                                        .as_ref()
-                                        .map(|(original, ed)| (original.clone(), ed.buf.clone()));
-                                } else if ui.button("取消").clicked()
-                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                {
-                                    w.draft = None;
-                                }
-                            } else {
-                                let value = input_text(book, sheet, w.selected);
-                                if ui.button("编辑").clicked()
-                                    || ui.input(|i| i.key_pressed(egui::Key::F2))
-                                {
-                                    w.draft = Some((
-                                        DraftSource::capture(book, sheet, w.selected),
-                                        crate::EditState::new(value.clone()),
-                                    ));
-                                    w.focus_input = true;
-                                }
-                                ui.label(value);
-                                if ui.button("撤销").clicked()
-                                    || ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
-                                    })
-                                {
-                                    undo = Some(false);
-                                }
-                                if ui.button("重做").clicked()
-                                    || ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-                                    })
-                                {
-                                    undo = Some(true);
-                                }
-                            }
-                        });
                         if !w.notice.is_empty() {
                             ui.label(
                                 egui::RichText::new(&w.notice)
