@@ -967,6 +967,10 @@ impl WorkbookBridge {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn image_payload_bytes(&self) -> usize {
+        self.total_image_bytes
+    }
+
     pub fn exported_files(&self) -> &[CreatedOutputFile] {
         self.output_dir
             .as_ref()

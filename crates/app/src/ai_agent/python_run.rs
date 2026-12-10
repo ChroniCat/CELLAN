@@ -23,6 +23,7 @@ pub(crate) struct PythonReport {
     tabs: bool,
     files: Vec<CreatedOutputFile>,
     file_check: Option<JsonValue>,
+    files_read: usize,
     root: Option<PathBuf>,
     warning: Option<&'static str>,
 }
@@ -34,6 +35,7 @@ impl PythonReport {
             tabs: bridge.read_tabs(),
             files: bridge.exported_files().to_vec(),
             file_check: bridge.file_verification(),
+            files_read: bridge.successful_file_reads(),
             root: bridge.output_root().map(Path::to_owned),
             warning: bridge.list_files_warning(),
         }
@@ -52,6 +54,9 @@ impl PythonReport {
         label: &mut String,
         result: &mut JsonValue,
     ) {
+        if self.files_read != 0 && result["stats"].is_object() {
+            result["stats"]["files_read"] = json!(self.files_read);
+        }
         if let Some(warning) = self.warning {
             result["warnings"] = json!([warning]);
             label.push_str("（目录列表已截断，请继续分页）");

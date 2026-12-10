@@ -213,6 +213,10 @@ fn tool_definitions() -> Vec<JsonValue> {
             ),
             json!({
                 "code": {"type": "string", "description": "要在隔离沙箱中执行的 Python 3 脚本源码"},
+                "repeat": {"type":"object","description":"一次确认自动分批，须为本轮唯一调用。每批独立执行同一 code，程序设置零基 batch_start（含）、batch_end（不含），例如 for i in range(batch_start,batch_end)。不得与手动批号混用。workbook 只允许原工作簿数据操作，export 只允许新建导出。bytes_per_item 是单项预计字节数。",
+                    "properties":{"total":{"type":"integer","minimum":1,"maximum":1000000},"batch_size":{"type":"integer","minimum":1,"maximum":10000},
+                    "unit":{"type":"string","enum":["items","files","images","rows"]},"mode":{"type":"string","enum":["workbook","export"]},"bytes_per_item":{"type":"integer","minimum":0}},
+                    "required":["total","batch_size"],"additionalProperties":false},
                 "batch_id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,40}$","description":"分批时三项一起提供，同组保持不变，例如 photos1；计划和初始化脚本不带批次"},
                 "batch_index": {"type":"integer","minimum":1,"description":"从 1 顺序执行，只重试未完成的批次"},
                 "batch_count": {"type":"integer","minimum":1,"maximum":5000,"description":"同组总批数，拆分未完成的批次时允许增加"},

@@ -1273,3 +1273,33 @@ fn ai_consecutive_write_tools_coalesce_recalc_and_streaming_blocks_stay_stable()
     assert_eq!(chat.app.wb.sheet(0).value(2, 1), Value::Empty);
     assert_eq!(chat.app.wb.sheet(0).value(2, 0), Value::Empty);
 }
+
+#[test]
+fn ai_scheduled_slices_send_one_parent_result_and_no_intermediate_requests() {
+    let mut chat = Conversation::new();
+    chat.app.start_ai_prompt("分五批写入编号".into());
+    let (first, _) = chat.request();
+    respond(first, tool_event("run_python", json!({
+        "summary":"分批写 10 行编号",
+        "code":"for i in range(batch_start,batch_end):\n    wb_set_cell(i+1,1,i+1)",
+        "repeat":{"total":10,"batch_size":2,"unit":"rows"}
+    })));
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    chat.poll_until(|app| app.ai.round == 2 || app.ai.confirmation_label.is_some());
+    assert!(chat.app.ai.confirmation_label.is_none());
+    let (last, body) = chat.request();
+    let replies: Vec<_> = body["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "tool").collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["tool_call_id"], "call_unit");
+    let result: JsonValue = serde_json::from_str(replies[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["schedule"]["batches"], 5, "{result}");
+    assert_eq!(result["schedule"]["cells_written"], 10);
+    respond(last, json!({"choices":[{"delta":{"content":"完成"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    let message = chat.app.ai.messages.last().unwrap();
+    assert!(message.tool_logs.last().unwrap().contains("2 次请求"));
+    assert_eq!(message.undo_ids.len(), 5);
+    assert!(matches!(chat.listener.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+}

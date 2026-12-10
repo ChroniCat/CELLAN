@@ -101,6 +101,11 @@ fn difference(
 impl WorkbookBridge {
     /// Visible even if Python does not return its comparison as the final expression.
     /// Publish only with an authoritative successful workbook receipt.
+    /// Distinct table/text sources successfully read in this script. Capped by the manifest.
+    pub(crate) fn successful_file_reads(&self) -> usize {
+        self.file_usage.reads.len()
+    }
+
     pub(crate) fn file_verification(&self) -> Option<JsonValue> {
         let usage = &self.file_usage;
         if usage.image_check.is_none() && usage.read_check.is_none() {

@@ -196,6 +196,9 @@ impl SheetApp {
         call: &ToolCallSpec,
         mode: AiExecutionMode,
     ) -> bool {
+        if call.name == "run_python" && call.arguments.get("repeat").is_some() {
+            return true;
+        }
         match mode {
             AiExecutionMode::Turbo => false,
             AiExecutionMode::Confirm => true,

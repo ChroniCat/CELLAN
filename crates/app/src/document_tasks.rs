@@ -316,6 +316,8 @@ pub(crate) struct DocumentTasks {
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
     /// Time preparing and writing the workbook, excluding history archival and UI polling.
     pub last_save_ms: Option<u64>,
+    /// Saved generation and adopted generation, only for a clean same-path save.
+    pub(crate) clean_save_generations: Option<(u64, u64)>,
     /// Ctrl+S requested a second snapshot while the previous one was being written.
     pub manual_save_queued: bool,
     pub private_part_edit_consent: Option<u64>,
@@ -1573,6 +1575,7 @@ impl DocumentTasks {
         };
         let pending = self.saving.take().unwrap();
         let save_start_gen = self.save_start_generation.take();
+        self.clean_save_generations = None;
         let audit_rx = self.audit_baseline_rx.take();
         self.save_recalculating = false;
         let tracked_revs = std::mem::take(&mut self.save_tracked_revs);
@@ -1666,6 +1669,10 @@ impl DocumentTasks {
                         committed_row_ops: receipt.biff8_committed_row_ops().to_vec(),
                     }
                 });
+                if !wb.dirty && wb.path.as_ref() == Some(&pending.target) {
+                    self.clean_save_generations =
+                        save_start_gen.map(|g| (g, g.wrapping_add(u64::from(applied))));
+                }
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,

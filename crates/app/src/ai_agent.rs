@@ -5,6 +5,9 @@
 //! （内置死循环/连续报错熔断与轮内上下文自动折叠），
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协作编辑锁。
 
+mod checkpoint;
+#[cfg(test)]
+mod business_bench;
 mod cell_edits;
 use cell_edits::ParsedEdit;
 mod config;
@@ -300,6 +303,7 @@ pub struct AiState {
     pub messages: Vec<AiMessage>,
     wire_history: VecDeque<(String, String)>,
     active_round: Option<ActiveTurn>,
+    schedule_board: turn::schedule::Board,
     // Export completion can follow cancellation of the Python job.
     pending_python_exports: Vec<turn::PythonExports>,
     /// Manual calculation only: calculated copy reused by later reads in the same turn.
@@ -469,6 +473,7 @@ impl Default for AiState {
             messages: if demo { demo_ai_messages() } else { Vec::new() },
             wire_history: VecDeque::new(),
             active_round: None,
+            schedule_board: Default::default(),
             pending_python_exports: Vec::new(),
             calc_base: None,
             confirmation_label: None,
@@ -635,6 +640,7 @@ impl AiState {
 
     /// 清空当前对话与会话级沙箱目录挂载（「新对话」入口调用）。
     pub(crate) fn clear_conversation(&mut self) {
+        self.schedule_board.progress = None;
         self.messages.clear();
         self.pending_python_exports.clear();
         self.wire_history.clear();
@@ -894,7 +900,8 @@ fn system_prompt() -> &'static str {
         "用提供的工具读取或修改工作簿。只支持文本调用的模型可以在正文使用 <tool_call> 包裹含 name、arguments 的 JSON 对象。",
         "计算需求优先使用 Excel 公式；涉及读取已挂载文件夹的图片/Excel/CSV、复杂批量清洗聚合或保留样式拆分导出新文件时，可调用 run_python 在隔离沙箱中执行脚本。",
         "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，目录遍历优先 list_files_page，按 next_offset 续查，多格写入优先批量使用 wb_set_cells，批量插图优先使用 wb_insert_images，避免无谓拆成多轮让用户重复确认。",
-        "长任务分为检查、分批执行、结果核对。大量图片先用 plan_image_batches，每批独立调用 run_python 并填写 batch_id、batch_index、batch_count。按程序记录的 next_batch 继续，禁止重复已完成批次或已导出的文件。Python 会话 warm 可复用变量，reset 须重建变量和清单，已提交操作仍保留。",
+        "对可独立切片、重复同一操作的任务优先单独发一次 run_python 配 repeat。脚本只处理 [batch_start,batch_end)，每批环境独立，禁止依赖上批变量、改变目标表或重复全量写入，最后核对 schedule 与实际结果。需要跨批共享变量时改为手动分批。",
+        "长任务分为检查、分批执行、结果核对。手动分批时大量图片先用 plan_image_batches，每批独立调用 run_python 并填写 batch_id、batch_index、batch_count。按程序记录的 next_batch 继续，禁止重复已完成批次或已导出的文件。Python 会话 warm 可复用变量，reset 须重建变量和清单，已提交操作仍保留。",
         "每批可用 verify_files 核对实际处理文件。写入或汇总后用 verify_workbook_result 对照来源行数、图片、金额，matched=false 时说明差异和未完成项，禁止把调用成功当作核对通过。检查公式错误，仅在用户要求的范围内修复。",
         "任务结束时用简明中文汇总操作和结果。"
     )
@@ -2041,6 +2048,10 @@ impl SheetApp {
         let mut close_panel = false;
         let mut send_prompt: Option<(String, Option<String>)> = None;
         let mut retry_requested = false;
+        let mut schedule_action = None;
+        if !self.ai.busy {
+            self.ai.schedule_board.reload(self.wb.path.as_deref());
+        }
         let mut tool_approval = None;
         let mut jump_preview = false;
         let mut undo_requested_idx: Option<usize> = None;
@@ -2841,6 +2852,9 @@ impl SheetApp {
                         });
                 }
 
+                let pause = self.ai.active_round.as_ref().and_then(ActiveTurn::pause_state);
+                schedule_action = self.ai.schedule_board.render(ui, self.ai.busy, pause);
+
                 // 2b. 操作确认卡片（区分红色高风险与琥珀常规确认；固定顶栏 + 限高滚动预览 + 固定底部按钮）
                 if let Some(label) = self.ai.confirmation_label.clone() {
                     let is_python_confirm = self.ai.pending_python.is_some();
@@ -2959,6 +2973,7 @@ impl SheetApp {
                                             );
                                         });
 
+                                    let workbook_only = self.ai.active_round.as_ref().is_some_and(ActiveTurn::workbook_schedule);
                                     let eff_out = self.effective_ai_output_dir();
                                     let wb_has_path = self.wb.path.is_some();
                                     let preview_cap_h =
@@ -2980,6 +2995,7 @@ impl SheetApp {
                                             )
                                         };
                                         let (out_scope, out_highlight) = match &eff_out {
+                                            _ if workbook_only => ("本计划只操作工作簿，不开放导出目录".into(), false),
                                             Some((dir, true)) => (
                                                 format!(
                                                     "导出目录：{}（自定义，仅新建文件，严禁覆盖或删除）",
@@ -5416,6 +5432,9 @@ impl SheetApp {
             self.ai.confirm_new_chat = false;
             self.ai.pending_turbo_confirm = None;
             self.ai.ai_panel_rect = None;
+        }
+        if let Some(action) = schedule_action {
+            self.ai_schedule_action(action, ctx);
         }
         if clear_chat {
             self.ai.clear_conversation();

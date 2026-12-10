@@ -22,6 +22,7 @@ pub(super) struct Execution {
     python_used: bool,
     verify_mismatch: HashSet<u64>,
     file_mismatch: bool,
+    schedule_interrupted: bool,
     reminded: bool,
     pub(super) time: Timing,
 }
@@ -29,6 +30,7 @@ pub(super) struct Execution {
 #[derive(Default)]
 pub(super) struct Timing {
     model_start: Option<Instant>,
+    requests: usize,
     calc_start: Option<Instant>,
     model: Duration,
     python: Duration,
@@ -39,6 +41,7 @@ pub(super) struct Timing {
 
 impl Timing {
     pub(super) fn start_model(&mut self) {
+        self.requests += 1;
         self.model_start = Some(Instant::now());
     }
     pub(super) fn end_model(&mut self) {
@@ -66,8 +69,9 @@ impl Timing {
     }
     fn summary(&self) -> String {
         format!(
-            "模型等待 {} ms，Python {} ms，宿主 {} ms，提交 {} ms，重算 {} ms",
+            "模型等待 {} ms（{} 次请求），Python {} ms，宿主 {} ms，提交 {} ms，重算 {} ms",
             self.model.as_millis(),
+            self.requests,
             self.python.as_millis(),
             self.host.as_millis(),
             self.commit.as_millis(),
@@ -171,6 +175,9 @@ impl Execution {
             return;
         }
         self.python_used = true;
+        if result["schedule"]["check_partial_effects"] == true {
+            self.schedule_interrupted = true;
+        }
         if ok && result["file_check"]["matched"] == false {
             self.file_mismatch = true;
             self.mismatch_count += 1;
@@ -225,6 +232,9 @@ impl Execution {
             {
                 receipt["matched"] = json!(matched);
             }
+            if let Some(summary) = result.get("schedule") {
+                receipt["schedule"] = json!({"completed":summary["completed"].as_u64(),"total":summary["total"].as_u64()});
+            }
             if let Some(compared) = result["compared"].as_bool() {
                 receipt["compared"] = json!(compared);
             }
@@ -255,6 +265,10 @@ impl Execution {
             result["error_code"] = json!(code);
             result["recovery"] = json!({"action":action, "completed_steps":self.completed,
                 "undo_entries":writes,"files_created":exports, "preserve_existing_exports":exports > 0});
+            if result["schedule"]["check_partial_effects"] == true {
+                result["recovery"]["action"] = json!("inspect_and_repair_missing_only");
+                result["recovery"]["replay_entire_batch"] = json!(false);
+            }
         }
         if self.python_used || failed {
             result["timing_ms"] = self.time.as_json();
@@ -276,6 +290,9 @@ impl Execution {
 
     pub(super) fn completion_note(&self) -> Option<String> {
         let mut warnings = Vec::new();
+        if self.schedule_interrupted {
+            warnings.push("连续计划中断，请先核对已提交内容及遗漏项");
+        }
         if self.pending(true) {
             warnings.push("附件变更后原批组已暂停，请核对补做范围");
         }
