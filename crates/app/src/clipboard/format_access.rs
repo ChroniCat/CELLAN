@@ -162,6 +162,34 @@ pub(super) fn inherited_changes(
     count
 }
 
+/// A conditional paste can replay explicit overrides and merges together, but
+/// not an independent AxisStyleOp. Compare the defaults the writer would install
+/// in the destination style table, including on completely blank columns.
+pub(super) fn room_column_defaults_match(
+    dest: &Sheet,
+    styles: &StyleTable,
+    source: &sheetcore::Workbook,
+    plan: &CellTransferPlan,
+) -> bool {
+    let src = source.sheet(0);
+    let mut preview = styles.clone();
+    let mut mapped = std::collections::HashMap::new();
+    let mut map = |id: u16| {
+        *mapped.entry(id).or_insert_with(|| preview.import_sparse_style(&source.styles, id))
+    };
+    for j in 0..plan.dest_width() {
+        let id = src.col_styles.get(&plan.src_cols.at(j)).copied().unwrap_or(0);
+        if map(id) != dest.col_styles.get(&(plan.dst_col + j)).copied().unwrap_or(0) {
+            return false;
+        }
+    }
+    // Only a whole-sheet paste replaces row defaults. For narrower ranges
+    // copy_full_column_styles_from materializes differing row intersections.
+    plan.dest_width() != sheetcore::sync::MAX_COLS
+        || (src.row_styles.len() == dest.row_styles.len()
+            && src.row_styles.iter().all(|(r, &id)| dest.row_styles.get(r) == Some(&map(id))))
+}
+
 pub(super) fn deferred_styles_change(
     dest: &Sheet,
     styles: &StyleTable,

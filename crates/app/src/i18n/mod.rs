@@ -380,7 +380,34 @@ mod tests {
     }
 
     #[test]
+    fn drawing_alignment_distinguishes_text_from_shapes_in_both_layouts() {
+        let _env = crate::test_env::TestEnv::new("i18n-drawing-alignment");
+        let orig = current_lang();
+        let ribbon = crate::ribbon::load();
+        for (menu_id, action, expected) in [
+            ("DrawAlignHMenu", "DrawTextAlign:1", "Center Text"),
+            ("DrawAlignMenu", "DrawAlign:Center", "Align Center"),
+        ] {
+            let menu = ribbon.find_menu(menu_id).unwrap();
+            let ctl = menu.items.iter().find_map(|item| match item {
+                crate::ribbon::MenuNode::Button(c) if c.action() == action => Some(c),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {action} in {menu_id}"));
+            let zh = ctl.label.as_deref().unwrap();
+            assert_eq!(zh, "水平居中");
+            for mid in [false, true] {
+                set_current_lang(AppLang::EnUs);
+                assert_eq!(tr_ribbon_label(&ctl.id, zh, mid), expected);
+                set_current_lang(AppLang::ZhCn);
+                assert_eq!(tr_ribbon_label(&ctl.id, zh, mid), zh);
+            }
+        }
+        set_current_lang(orig);
+    }
+
+    #[test]
     fn custom_ui_xml_has_complete_english_coverage() {
+        let _env = crate::test_env::TestEnv::new("i18n-ribbon-coverage");
         let orig = current_lang();
         set_current_lang(AppLang::EnUs);
 
@@ -392,7 +419,7 @@ mod tests {
                 return;
             }
             let en = tr_ribbon_label(id, zh, false);
-            if has_cjk(en) {
+            if en.trim().is_empty() || has_cjk(en) {
                 missing.push(format!("label[{id}]: {zh} -> {en}"));
             }
         }
@@ -401,7 +428,7 @@ mod tests {
                 return;
             }
             let en = tr_ribbon_tip(zh);
-            if has_cjk(en) {
+            if en.trim().is_empty() || has_cjk(en) {
                 missing.push(format!("tip[{id}]: {zh} -> {en}"));
             }
         }

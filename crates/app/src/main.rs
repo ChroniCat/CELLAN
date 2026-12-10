@@ -1426,6 +1426,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::rect_sel_blocked(self, a, b)
     }
 
+    fn extend_selection_to(&mut self, target: (u32, u32)) -> bool {
+        self.apply_selection_span(self.sel, target, false)
+    }
+
     fn block_selection(&mut self) {
         SheetApp::block_selection(self);
     }
@@ -7981,42 +7985,14 @@ impl SheetApp {
             }
             PostKeyTipsIntent::JumpUsedCorner { home, extend } => {
                 self.commit_edit(None);
-                let (r, c) = if home { (0u32, 0u32) } else { self.used_end() };
-                if extend {
-                    if self.rect_sel_blocked(self.sel, (r, c)) {
-                        self.block_selection();
-                    } else {
-                        self.sel_end = (r, c);
-                        self.ensure_cell_visible(r, c);
-                    }
-                } else if self.sel_blocked_at(r, c) {
-                    self.block_selection();
-                } else {
-                    self.sel = (r, c);
-                    self.sel_end = (r, c);
-                    self.doc.view.extra_sel.clear();
-                    self.doc.view.bump_extra_sel_rev();
-                    self.ensure_visible();
-                }
+                let target = if home { (0, 0) } else { self.used_end() };
+                self.navigate_grid_to(target, extend);
                 return;
             }
             PostKeyTipsIntent::JumpRowStart { extend } => {
                 self.commit_edit(None);
                 let r = if extend { self.sel_end.0 } else { self.sel.0 };
-                if extend {
-                    if self.rect_sel_blocked(self.sel, (r, 0)) {
-                        self.block_selection();
-                    } else {
-                        self.sel_end = (r, 0);
-                        self.ensure_cell_visible(r, 0);
-                    }
-                } else {
-                    self.sel = (r, 0);
-                    self.sel_end = (r, 0);
-                    self.doc.view.extra_sel.clear();
-                    self.doc.view.bump_extra_sel_rev();
-                    self.ensure_visible();
-                }
+                self.navigate_grid_to((r, 0), extend);
                 return;
             }
             PostKeyTipsIntent::SwitchSheetRelative { delta } => {
@@ -8049,29 +8025,10 @@ impl SheetApp {
                     let from = if extend { self.sel_end } else { self.sel };
                     self.jump_edge_from(from, dr, dc)
                 };
-                if extend {
-                    if whole_rows || whole_cols {
-                        if self.rect_sel_blocked(self.sel, (r, c)) {
-                            self.block_selection();
-                        } else {
-                            self.sel_end = (r, c);
-                            if whole_rows {
-                                self.ensure_row_visible(r);
-                            } else {
-                                self.ensure_col_visible(c);
-                            }
-                        }
-                    } else if self.apply_selection_span(self.sel, (r, c), false) {
-                        self.ensure_cell_visible(r, c);
-                    }
-                } else if self.sel_blocked_at(r, c) {
-                    self.block_selection();
+                if whole_rows || whole_cols {
+                    self.extend_grid_axis_to((r, c), whole_rows);
                 } else {
-                    self.sel = (r, c);
-                    self.sel_end = (r, c);
-                    self.doc.view.extra_sel.clear();
-                    self.doc.view.bump_extra_sel_rev();
-                    self.ensure_visible();
+                    self.navigate_grid_to((r, c), extend);
                 }
                 return;
             }
@@ -8176,34 +8133,25 @@ impl SheetApp {
                     } else {
                         origin_cell.1
                     };
-                    if !extend {
-                        (nr, nc) = self.merge_anchor_at(nr, nc);
-                    }
-                    if extend {
-                        if whole_rows || whole_cols {
-                            self.interaction.nav_rect = None;
-                            if self.rect_sel_blocked(self.sel, (nr, nc)) {
-                                self.block_selection();
-                            } else {
-                                self.sel_end = (nr, nc);
-                                if whole_rows {
-                                    self.ensure_row_visible(nr);
-                                } else {
-                                    self.ensure_col_visible(nc);
-                                }
-                            }
-                        } else if self.apply_selection_span(self.sel, (nr, nc), false) {
-                            self.ensure_cell_visible(nr, nc);
-                        }
-                    } else if self.sel_blocked_at(nr, nc) {
-                        self.block_selection();
+                    if whole_rows || whole_cols {
+                        self.extend_grid_axis_to((nr, nc), whole_rows);
                     } else {
-                        self.interaction.nav_rect = None;
-                        self.sel = (nr, nc);
-                        self.sel_end = (nr, nc);
-                        self.doc.view.extra_sel.clear();
-                        self.doc.view.bump_extra_sel_rev();
-                        self.ensure_visible();
+                        if extend && !self.wb.sheet(self.sheet_idx).merges.is_empty() {
+                            let (cols, rows) = self.view_axes();
+                            let sh = self.wb.sheet(self.sheet_idx);
+                            let rect = self.sel_rect();
+                            if motion.dr != 0 {
+                                nr = structural_ops::shrink_selection_edge(
+                                    sh, rect, &rows, true, self.sel.0, origin_cell.0, nr,
+                                );
+                            }
+                            if motion.dc != 0 {
+                                nc = structural_ops::shrink_selection_edge(
+                                    sh, rect, &cols, false, self.sel.1, origin_cell.1, nc,
+                                );
+                            }
+                        }
+                        self.navigate_grid_to((nr, nc), extend);
                     }
                 }
             }
@@ -8265,6 +8213,54 @@ impl SheetApp {
         self.interaction.grid_press_mode = grid::GridPressMode::None;
     }
 
+    /// 跳转和方向键共用同一选区提交路径。只有成功替换选区才丢弃旧的闭合矩形。
+    fn navigate_grid_to(&mut self, target: (u32, u32), extend: bool) {
+        if extend {
+            if self.apply_selection_span(self.sel, target, false) {
+                // 另一行/列上的合并块可能把边界撑过锚点。已退回锚点的轴保留
+                // 键盘落点，下一次按键才能越过锚点，完整高亮仍取闭合矩形。
+                let mut end = self.sel_end;
+                if target.0 == self.sel.0 {
+                    end.0 = target.0;
+                }
+                if target.1 == self.sel.1 {
+                    end.1 = target.1;
+                }
+                if end != self.sel_end {
+                    self.interaction.nav_rect = Some(self.sel_rect());
+                    self.sel_end = end;
+                }
+                self.ensure_cell_visible(target.0, target.1);
+            }
+            return;
+        }
+        let anchor = self.merge_anchor_at(target.0, target.1);
+        if self.sel_blocked_at(anchor.0, anchor.1) {
+            self.block_selection();
+            return;
+        }
+        self.interaction.nav_rect = None;
+        self.sel = anchor;
+        self.sel_end = anchor;
+        self.doc.view.extra_sel.clear();
+        self.doc.view.bump_extra_sel_rev();
+        self.ensure_visible();
+    }
+
+    fn extend_grid_axis_to(&mut self, target: (u32, u32), whole_rows: bool) {
+        if self.rect_sel_blocked(self.sel, target) {
+            self.block_selection();
+            return;
+        }
+        self.interaction.nav_rect = None;
+        self.sel_end = target;
+        if whole_rows {
+            self.ensure_row_visible(target.0);
+        } else {
+            self.ensure_col_visible(target.1);
+        }
+    }
+
     pub(crate) fn expand_single_merge_rect(&self, rect: grid::CellRect) -> grid::CellRect {
         structural_ops::expand_single_merge_rect(self, &self.wb, self.sheet_idx, rect)
     }
@@ -8283,32 +8279,17 @@ impl SheetApp {
         if self.caches.cf_inputs.merges.matches(sh) {
             return self.caches.cf_inputs.merges.expand_rect_closure(rect);
         }
-        let (mut r1, mut c1, mut r2, mut c2) = rect;
-        loop {
-            let mut changed = false;
-            for (mr1, mc1, mr2, mc2) in sh.merges.overlapping_rect(r1, c1, r2, c2) {
-                if mr1 < r1 {
-                    r1 = mr1;
-                    changed = true;
-                }
-                if mc1 < c1 {
-                    c1 = mc1;
-                    changed = true;
-                }
-                if mr2 > r2 {
-                    r2 = mr2;
-                    changed = true;
-                }
-                if mc2 > c2 {
-                    c2 = mc2;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
+        // 首帧或合并版本变化时先查工作表索引。普通选区无需重建缓存，
+        // 需要向外扩展时与已绘制网格走同一个有界算法。
+        let (top, left, bottom, right) = rect;
+        if sh.merges.overlapping_rect(top, left, bottom, right).iter()
+            .all(|&(a, b, c, d)| a >= top && b >= left && c <= bottom && d <= right)
+        {
+            return rect;
         }
-        (r1, c1, r2, c2)
+        let mut cache = grid_render_cache::MergeCache::default();
+        cache.ensure(sh, self.doc_gen, self.workspace.wb_epoch);
+        cache.expand_rect_closure(rect)
     }
 
     /// 将交互选区从 `anchor` 扩展到 `target` 并自动合入跨边界合并单元格的完整闭包。

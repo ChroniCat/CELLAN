@@ -1329,6 +1329,110 @@ mod tests {
     }
 
     #[test]
+    fn merged_full_columns_room_rejects_axis_changes_and_replays_sparse_styles() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        let env = TestEnv::new("merged-column-room-styles");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let mut percent = wb.styles.get(0).clone();
+            percent.format = "0%".into();
+            percent.locked = false;
+            let id = wb.styles.intern(percent);
+            let sh = wb.sheet_mut(0);
+            for col in [7, 9, 10] {
+                sh.set_col_style(col, id);
+            }
+            for col in [1, 9] {
+                sh.merge_range(1, col, 2, col);
+                sh.set(4, col, num(0.25));
+            }
+            sh.set_style(5, 9, 0);
+            sh.merge_range(1, 10, 2, 10);
+            sh.set(4, 6, num(42.));
+            sh.set(4, 7, num(0.99));
+            sh.set_style(6, 7, 0);
+            sh.merge_range(9, 7, 10, 7);
+        });
+        let paste = |app: &mut SheetApp, src: u32, dst: u32, width: u32| {
+            crate::clear_test_clipboard();
+            app.sel = (0, src);
+            app.sel_end = (ROWS - 1, src + width - 1);
+            app.clip_copy(false, &ctx);
+            app.sel = (0, dst);
+            app.sel_end = (ROWS - 1, dst + width - 1);
+            app.clip_paste(false, None);
+        };
+        let state = |app: &SheetApp, pasted: bool| {
+            let sh = app.wb.sheet(0);
+            sh.value(4, 6) == Value::Number(42.)
+                && sh.value(4, 7) == Value::Number(if pasted { 0.25 } else { 0.99 })
+                && sh.merge_at(1, 7) == pasted.then_some((1, 7, 2, 7))
+                && sh.merge_at(9, 7) == (!pasted).then_some((9, 7, 10, 7))
+                && sh.explicit_style_of(5, 7) == pasted.then_some(0)
+                && sh.explicit_style_of(6, 7) == (!pasted).then_some(0)
+                && sh.explicit_style_of(4, 7).is_none()
+                && sh.explicit_style_of(ROWS - 1, 7).is_none()
+                && app.wb.styles.get(sh.style_of(ROWS - 1, 7)).format == "0%"
+                && app.wb.styles.get(sh.style_of(4, 7)).format == "0%"
+                && sh.styles.len() < 20
+        };
+        let stamp = |a: &SheetApp| {
+            let sh = a.wb.sheet(0);
+            (a.undo.depth(), a.wb.dirty, sh.cell_revision(), sh.display_style_revision(),
+             sh.merges_revision(), a.doc.collab.peer.as_ref().unwrap().clock,
+             a.doc.collab.shift_intro.conditional_queue.len())
+        };
+        let initial_undo = guest.undo.depth().0;
+        let original = stamp(&guest);
+        for (dst, width) in [(7, 1), (6, 2)] {
+            // B -> H would display 0.25 as 25%. In B:C -> G:H the only
+            // mismatched source column is completely empty C.
+            paste(&mut guest, 1, dst, width);
+            assert!(guest.status.contains("整列默认格式") && guest.status.contains("仅粘贴数值"),
+                "{}", guest.status);
+            assert_eq!(stamp(&guest), original);
+            assert!(state(&host, false) && state(&guest, false));
+        }
+
+        // J and K have identical merges and unlocked column defaults. J6's
+        // explicit clear alone requires permission to change formatting.
+        guest.wb.sheet_mut(0).protection = Some(Default::default());
+        paste(&mut guest, 9, 10, 1);
+        assert!(guest.status.contains("受保护"), "{}", guest.status);
+        assert_eq!(stamp(&guest), original);
+        assert_eq!(guest.wb.sheet(0).value(4, 10), Value::Empty);
+        assert_eq!(guest.wb.sheet(0).explicit_style_of(5, 10), None);
+        guest.wb.sheet_mut(0).protection = None;
+
+        // J and H have the same inherited percent format. The blank explicit
+        // clears at J6 and H7 must move in the same transaction as the merges.
+        paste(&mut guest, 9, 7, 1);
+        assert!(state(&guest, false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| state(h, true) && state(g, true));
+        assert_eq!(guest.undo.depth().0, initial_undo + 1);
+        assert_eq!(guest.wb.display_cell(0, 4, 7), host.wb.display_cell(0, 4, 9));
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| state(h, false) && state(g, false));
+        let undone = stamp(&guest);
+        paste(&mut guest, 1, 7, 1);
+        assert_eq!(stamp(&guest), undone, "拒绝不能丢失重做或发起协作请求");
+        assert!(guest.apply_undo(true), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| state(h, true) && state(g, true));
+        let redone = stamp(&guest);
+        paste(&mut guest, 9, 7, 1);
+        assert_eq!(stamp(&guest), redone, "重复粘贴相同数据不应创建历史或发送事务");
+
+        // Two unformatted columns still transfer their values and merges.
+        paste(&mut host, 1, 5, 1);
+        until(&mut host, &mut guest, |h, g| [h, g].iter().all(|app| {
+            let sh = app.wb.sheet(0);
+            sh.value(4, 5) == Value::Number(0.25)
+                && sh.merge_at(1, 5) == Some((1, 5, 2, 5))
+                && sh.explicit_style_of(4, 5).is_none()
+        }));
+    }
+
+    #[test]
     fn merged_full_columns_keep_inherited_and_cleared_formats_through_undo_and_reopen() {
         let env = TestEnv::new("merged-column-sparse-formats");
         let ctx = egui::Context::default();

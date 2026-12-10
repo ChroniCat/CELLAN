@@ -245,36 +245,54 @@ impl MergeCache {
         {
             return rect;
         }
-        let (mut r1, mut c1, mut r2, mut c2) = rect;
+        self.expand_candidates(rect, || {})
+    }
+
+    // 两个游标只向外移动，每个候选只从行索引取一次。未相交的块按挡住它的
+    // 边界排队，只有边界越过它时才再处理。每块最多等一次行、一次列。
+    fn expand_candidates(&self, rect: MergeRect, mut visit: impl FnMut()) -> MergeRect {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let (mut top, mut left, mut bottom, mut right) = rect;
+        let mut lo = self.prefix_max_bottom.partition_point(|&end| end < top);
+        let mut hi = lo;
+        let mut above = BinaryHeap::<(u32, usize)>::new();
+        let mut before = BinaryHeap::<(u32, usize)>::new();
+        let mut after = BinaryHeap::<(Reverse<u32>, usize)>::new();
         loop {
-            let mut changed = false;
-            let start = self.prefix_max_bottom.partition_point(|&end| end < r1);
-            let end = self.sorted_by_top.partition_point(|m| m.0 <= r2);
-            for &(mr1, mc1, mr2, mc2) in &self.sorted_by_top[start..end] {
-                if mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1 {
-                    if mr1 < r1 {
-                        r1 = mr1;
-                        changed = true;
-                    }
-                    if mc1 < c1 {
-                        c1 = mc1;
-                        changed = true;
-                    }
-                    if mr2 > r2 {
-                        r2 = mr2;
-                        changed = true;
-                    }
-                    if mc2 > c2 {
-                        c2 = mc2;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
+            let i = if hi < self.sorted_by_top.len() && self.sorted_by_top[hi].0 <= bottom {
+                hi += 1;
+                hi - 1
+            } else if lo > 0 && self.prefix_max_bottom[lo - 1] >= top {
+                lo -= 1;
+                lo
+            } else if above.peek().is_some_and(|&(end, _)| end >= top) {
+                above.pop().unwrap().1
+            } else if before.peek().is_some_and(|&(end, _)| end >= left) {
+                before.pop().unwrap().1
+            } else if after.peek().is_some_and(|&(Reverse(start), _)| start <= right) {
+                after.pop().unwrap().1
+            } else {
                 break;
+            };
+            visit();
+            let (r1, c1, r2, c2) = self.sorted_by_top[i];
+            if r2 < top {
+                // 前缀最大值可能来自更早的一块纵向长合并。
+                above.push((r2, i));
+            } else if c2 < left {
+                before.push((c2, i));
+            } else if c1 > right {
+                after.push((Reverse(c1), i));
+            } else {
+                top = top.min(r1);
+                left = left.min(c1);
+                bottom = bottom.max(r2);
+                right = right.max(c2);
             }
         }
-        (r1, c1, r2, c2)
+        (top, left, bottom, right)
     }
 
     /// 用行区间二分替代全表 `sheet.merges.iter().filter(...)` 线性扫描，提取当前视口可见合并块。
@@ -2966,6 +2984,72 @@ mod tests {
         let a2 = keep_a2.unwrap();
         let a4 = a4_out.unwrap();
         assert!(!Arc::ptr_eq(&a2, &a4), "chart title change must invalidate cached chart shapes");
+    }
+
+    #[test]
+    fn merge_closure_bounds_work_on_long_chains_in_both_directions() {
+        let _env = crate::test_env::TestEnv::new("merge-closure-chain");
+        for n in [2_000, 4_000, 8_000, 16_000] {
+            let mut sh = Sheet::new("Chain");
+            sh.merges = (0..n).map(|r| (r, r % 2, r + 1, r % 2)).collect();
+            let mut cache = MergeCache::default();
+            cache.ensure(&sh, 0, 0);
+            let start = std::time::Instant::now();
+            assert_eq!(cache.expand_rect_closure((0, 0, 0, 1)), (0, 0, n, 1));
+            eprintln!("chain n={n} {:?}", start.elapsed());
+            for row in [0, n / 2, n] {
+                let mut visits = 0;
+                assert_eq!(cache.expand_candidates((row, 0, row, 1), || visits += 1), (0, 0, n, 1));
+                assert_eq!(visits, n, "each vertical link must be processed once");
+            }
+            sh.merges = (0..n).map(|c| (c % 2, c, c % 2, c + 1)).collect();
+            cache.ensure(&sh, 0, 0);
+            for col in [0, n / 2, n] {
+                let mut visits = 0;
+                assert_eq!(cache.expand_candidates((0, col, 1, col), || visits += 1), (0, 0, 1, n));
+                assert!(visits <= 2 * n);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_closure_matches_fixed_point_for_cold_and_cached_selections() {
+        let _env = crate::test_env::TestEnv::new("merge-closure-oracle");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut cache = MergeCache::default();
+        // Include a tall, unrelated merge which makes the prefix row bound conservative.
+        let sh = app.wb.sheet_mut(0);
+        sh.merges = vec![
+            (0, 18, 20, 18), (0, 2, 1, 4), (3, 2, 5, 2), (1, 5, 6, 6),
+            (6, 3, 8, 4), (9, 4, 11, 8), (5, 8, 8, 9), (0, 9, 4, 10),
+            (4, 0, 4, 1), (2, 7, 2, 8), (10, 0, 10, 2),
+        ].into();
+        cache.ensure(sh, 0, 0);
+        let oracle = |mut q: MergeRect| loop {
+            let old = q;
+            for &(a, b, c, d) in app.wb.sheet(0).merges.iter() {
+                if a <= q.2 && c >= q.0 && b <= q.3 && d >= q.1 {
+                    q = (q.0.min(a), q.1.min(b), q.2.max(c), q.3.max(d));
+                }
+            }
+            if q == old {
+                break q;
+            }
+        };
+        for r in 0..13 {
+            for c in 0..13 {
+                for (h, w) in [(0, 0), (1, 3), (5, 0), (1, 1)] {
+                    let q = (r, c, r + h, c + w);
+                    let expected = oracle(q);
+                    assert_eq!(cache.expand_rect_closure(q), expected, "{q:?}");
+                    assert_eq!(app.expand_merge_closure_rect(q), expected, "cold {q:?}");
+                }
+            }
+        }
+        for axis in [(0, 3, sheetcore::sync::MAX_ROWS - 1, 3), (3, 0, 3, sheetcore::sync::MAX_COLS - 1)] {
+            assert_eq!(cache.expand_rect_closure(axis), axis);
+            assert_eq!(app.expand_merge_closure_rect(axis), axis);
+        }
     }
 
     #[test]

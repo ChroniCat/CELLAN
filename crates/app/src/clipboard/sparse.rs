@@ -228,7 +228,12 @@ impl SheetApp {
         if !self.can_paste_rules(carry_cf) { return; }
         let in_room = self.net.is_some() || self.doc.collab.room_lost;
         let uncapped_cow = !in_room && !policy.clears_source();
-        let streaming_cow = plan.select_strategy(
+        // A room can replay sparse overrides (including explicit style zero)
+        // as one conditional paste. Enumerating each inherited cell instead
+        // would hit the dense limit and lose the distinction between a blank
+        // override and inheritance.
+        let room_columns = in_room && !policy.clears_source() && plan.replaces_full_column_styles();
+        let streaming_cow = room_columns || plan.select_strategy(
             in_room,
             sheetcore::undo::MAX_DENSE_RECT_KEYS,
             sheetcore::undo::COW_BATCH_THRESHOLD,
@@ -241,7 +246,7 @@ impl SheetApp {
                         dest, styles, range.book(), clip_rect, &plan, streaming_cow,
                     )
                 }));
-        // Fast streaming CoW batch path for non-collab huge deferred pastes:
+        // Stream into a local CoW batch or a draft for the room transaction:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
         if streaming_cow {
@@ -279,6 +284,13 @@ impl SheetApp {
                 };
                 edit
             };
+            if room_columns && !super::format_access::room_column_defaults_match(
+                self.wb.sheet(si), &self.wb.styles, range.book(), &plan,
+            ) {
+                self.status = "源与目标的整列默认格式或整表行格式不同，协作中无法一并撤销，请改选具体范围或仅粘贴数值".into();
+                return;
+            }
+            let room_original = self.room_paste_original(room_columns);
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -537,6 +549,10 @@ impl SheetApp {
             }
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
+            }
+            if let Some(original) = room_original {
+                self.submit_room_paste(original, false, false);
+                return;
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
             self.commit_cow_batch_tx(

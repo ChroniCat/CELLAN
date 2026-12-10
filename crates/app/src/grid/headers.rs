@@ -411,28 +411,48 @@ pub(super) fn hit_header_divider(
         }
     }
     let idx = view_axis.index_at((p_coord - 1.0).max(header_start));
-    let right_edge = view_axis.position(idx) + view_axis.axis.size(idx);
-    if (p_coord - right_edge).abs() <= edge_zone {
-        return Some(HeaderDividerHit::ResizeVisible {
+    let item_size = view_axis.axis.size(idx);
+    // 极窄行/列（如 8–12px）按尺寸收敛单侧分隔线热区，避免双侧 ±5.5px 吞没行号中心导致无法点选该行，
+    // 同时保证悬停与点击/双击判定一致且正常尺寸行列（>= 15px）保持完整 edge_zone。
+    let eff_zone = edge_zone.min((item_size * 0.38).max(2.0));
+    let right_edge = view_axis.position(idx) + item_size;
+    let right_dist = (p_coord - right_edge).abs();
+    let right_cand = (right_dist <= eff_zone).then_some((
+        right_dist,
+        HeaderDividerHit::ResizeVisible {
             index: idx,
             edge: right_edge,
-        });
-    }
-    // 同步命中分隔线右侧（邻列/邻行左边界）±edge_zone，避免鼠标偏右 1.1..edge_zone px 时双击无反应。
+        },
+    ));
+    // 同步命中分隔线右侧（邻列/邻行左边界）±eff_zone，避免鼠标偏右 1.1..eff_zone px 时双击无反应；
+    // 行高紧缩时同时比较左右两侧距离，始终命中更近的分隔线，确保悬停与双击目标一致。
     let left_edge = view_axis.position(idx);
-    if left_edge > header_start + 0.5 && (p_coord - left_edge).abs() <= edge_zone {
+    let left_dist = (p_coord - left_edge).abs();
+    let left_cand = if left_edge > header_start + 0.5
+        && left_dist <= eff_zone
+        && !gaps.iter().any(|g| (g.pos - left_edge).abs() <= 1.5)
+    {
         let prev = view_axis.index_at((left_edge - 0.5).max(header_start));
         if prev < idx {
             let prev_edge = view_axis.position(prev) + view_axis.axis.size(prev);
-            if (left_edge - prev_edge).abs() <= 1.5 {
-                return Some(HeaderDividerHit::ResizeVisible {
+            ((left_edge - prev_edge).abs() <= 1.5).then_some((
+                left_dist,
+                HeaderDividerHit::ResizeVisible {
                     index: prev,
                     edge: prev_edge,
-                });
-            }
+                },
+            ))
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    match (left_cand, right_cand) {
+        (Some((ld, lhit)), Some((rd, rhit))) => Some(if ld < rd { lhit } else { rhit }),
+        (Some((_, hit)), None) | (None, Some((_, hit))) => Some(hit),
+        (None, None) => None,
     }
-    None
 }
 
 /// Pick the single hidden column/row index to expand when dragging a hidden header double-line open.
@@ -984,6 +1004,62 @@ mod tests {
         let mixed_tip = format_hidden_gap_tooltip(&sh, false, row_gap);
         assert!(mixed_tip.contains("含筛选隐藏"), "混合隐藏提示应标注筛选：{mixed_tip}");
         assert_eq!(expand_drag_target_in_gap(&sh, false, row_gap), Some(4));
+    }
+
+    #[test]
+    fn squeezed_rows_hit_header_divider_picks_nearest_edge_consistently_for_hover_and_dblclick() {
+        let cols = sheetcore::layout::Axis::new(72.0);
+        let mut rows = sheetcore::layout::Axis::new(18.0);
+        // Row 0 = 16px (19..35), Row 1 = 8px (35..43), Row 2 = 12px (43..55)
+        rows.set(0, 16.0);
+        rows.set(1, 8.0);
+        rows.set(2, 12.0);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let view = GridViewport::new(
+            rect,
+            egui::vec2(29.0, 19.0),
+            egui::pos2(29.0, 19.0),
+            (&cols, &rows),
+            (0, 0),
+            egui::vec2(0.0, 0.0),
+            egui::vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        let r0_edge = 19.0 + 16.0; // 35.0
+        let r1_edge = r0_edge + 8.0; // 43.0
+        let r2_edge = r1_edge + 12.0; // 55.0
+
+        // 2.5px below row 0's divider (37.5) is closer to row 0's edge (dist=2.5) than row 1's edge (dist=5.5).
+        // Both hover (edge_zone=4.5) and click/double-click (edge_zone=5.5) must consistently hit row 0.
+        for edge_zone in [4.5_f32, 5.5_f32] {
+            assert_eq!(
+                hit_header_divider(r0_edge - 3.5, &[], &view.y, 19.0, edge_zone),
+                Some(HeaderDividerHit::ResizeVisible { index: 0, edge: r0_edge })
+            );
+            assert_eq!(
+                hit_header_divider(r0_edge + 2.5, &[], &view.y, 19.0, edge_zone),
+                Some(HeaderDividerHit::ResizeVisible { index: 0, edge: r0_edge })
+            );
+            assert_eq!(
+                hit_header_divider(r0_edge + 4.0, &[], &view.y, 19.0, edge_zone),
+                None,
+                "8px 极窄行中心应保留可点选区域而非被上下分隔线吞没 (edge_zone={edge_zone})"
+            );
+            assert_eq!(
+                hit_header_divider(r1_edge - 2.5, &[], &view.y, 19.0, edge_zone),
+                Some(HeaderDividerHit::ResizeVisible { index: 1, edge: r1_edge })
+            );
+            assert_eq!(
+                hit_header_divider(r1_edge + 3.5, &[], &view.y, 19.0, edge_zone),
+                Some(HeaderDividerHit::ResizeVisible { index: 1, edge: r1_edge })
+            );
+            assert_eq!(
+                hit_header_divider(r2_edge - 3.5, &[], &view.y, 19.0, edge_zone),
+                Some(HeaderDividerHit::ResizeVisible { index: 2, edge: r2_edge })
+            );
+        }
     }
 }
 

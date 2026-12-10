@@ -1438,16 +1438,38 @@ impl ConflictIndex {
     }
 }
 
-/// Check a complete merge list using the same conflict index used to add merged ranges.
+/// Sweep inclusive row intervals. Active column intervals remain disjoint,
+/// so only the last one starting at or before the new right edge can collide.
+/// Unlike row buckets this stays O(n log n) even for very wide or tall blocks.
 pub(crate) fn are_disjoint(rects: &[MergeRect]) -> bool {
-    let mut index = ConflictIndex::default();
-    rects.iter().all(|&rect| {
-        if index.overlaps_any(rect) {
+    if rects.len() <= 32 {
+        return rects.iter().enumerate().all(|(i, &rect)| {
+            rect.0 <= rect.2 && rect.1 <= rect.3
+                && !rects[..i].iter().any(|&other| rects_overlap(rect, other))
+        });
+    }
+    let mut events = Vec::with_capacity(2 * rects.len());
+    for &(top, left, bottom, right) in rects {
+        if top > bottom || left > right {
             return false;
         }
-        index.insert(rect);
-        true
-    })
+        // Starts sort before ends on the same row, including one-row merges.
+        events.push((top, false, left, right));
+        events.push((bottom, true, left, right));
+    }
+    events.sort_unstable();
+    let mut active = std::collections::BTreeMap::new();
+    for (_, ending, left, right) in events {
+        if ending {
+            active.remove(&left);
+        } else {
+            if active.range(..=right).next_back().is_some_and(|(_, &end)| end >= left) {
+                return false;
+            }
+            active.insert(left, right);
+        }
+    }
+    true
 }
 
 pub(crate) fn groups_overlap(

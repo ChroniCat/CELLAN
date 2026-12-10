@@ -949,67 +949,137 @@ fn cell_shift_preflight_rejects_conflicts_cleanly_in_solo_and_room_modes() {
     }
 }
 
-#[test]
-fn room_change_discards_stale_rejoin_outboxes_instead_of_replaying_onto_new_room() {
-    use sheetcore::{Cell, Value};
-    use std::time::Duration;
-    let env = crate::test_env::TestEnv::new("cell-shift-room-change-outbox");
-    let (mut host1, mut guest) = sort_apps(&env);
-    let room1 = guest.net.as_ref().unwrap().connected_room_id();
-    assert!(!room1.is_empty());
+const OFFLINE_FILL: [u8; 3] = [240, 20, 20];
 
-    // Disconnect from Room 1 and make offline cell + style + merge edits.
-    guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    until(&mut host1, &mut guest, |_, g| g.doc.collab.room_lost);
-    let red = [240, 20, 20];
-    let offline = Cell {
-        value: Value::Number(88.0),
-        formula: None,
-    };
-    let _ = guest.doc.collab.peer.as_mut().unwrap().local_set(0, 5, 2, &offline);
-    guest.wb.sheet_mut(0).set(5, 2, offline);
+fn assert_offline_room_edits(guest: &SheetApp, room: &str) {
+    let sh = guest.wb.sheet(0);
+    assert_eq!(sh.value(5, 2), sheetcore::Value::Number(88.0));
+    assert_eq!(guest.wb.styles.get(sh.style_of(5, 2)).fill, Some(OFFLINE_FILL));
+    assert!(sh.merges.contains(&(8, 1, 8, 2)));
+    let collab = &guest.doc.collab;
+    let peer = collab.peer.as_ref().unwrap();
+    let op = peer.cells.get(&(0, 5, 2)).unwrap();
+    assert_eq!(op.site, peer.site);
+    assert_eq!(op.value, sheetcore::sync::ValueWire::Number(88.0));
+    let net = guest.net.as_ref().unwrap();
+    assert_eq!(net.connected_room_id(), room);
+    assert!(op.ts > net.acked_op_ts().max(1));
+    assert!(collab.cancelled_offline_drafts.is_empty());
+    assert!(collab.rejoin_style_outbox.iter().any(|e| {
+        e.doc_uid == guest.doc_uid && e.coord.room_id == room && e.sheet == 0
+            && e.items.iter().any(|(r, c, _, st)| (*r, *c) == (5, 2) && st.fill == Some(OFFLINE_FILL))
+    }));
+    assert!(collab.rejoin_merge_outbox.iter().any(|e| {
+        e.doc_uid == guest.doc_uid && e.coord.room_id == room && e.sheet == 0
+            && e.rect == (8, 1, 8, 2) && e.on
+    }));
+}
+
+enum RoomChange {
+    InPlace,
+    NewTab,
+}
+
+fn check_room_change(env: &crate::test_env::TestEnv, mode: RoomChange) {
+    use crate::cell_shift::CancelledDraftValue;
+    use sheetcore::Value;
+
+    let (mut host, _other_guest) = sort_apps(env);
+    let (mut old_host, mut guest) = sort_apps(env);
+    let old_room = guest.net.as_ref().unwrap().connected_room_id();
+    let source = guest.doc_uid;
+    assert!(!old_room.is_empty());
+
+    // Stop the listener as well as the connection so automatic reconnect
+    // cannot race the offline cell, style and merge edits.
+    old_host.net.take().unwrap().shutdown();
+    until(&mut old_host, &mut guest, |_, g| g.doc.collab.room_lost);
     guest.sel = (5, 2);
-    guest.sel_end = (5, 2);
-    assert!(guest.apply_style_xy(move |st, _, _| st.fill = Some(red)));
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("88".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    assert!(guest.apply_style_xy(|st, _, _| st.fill = Some(OFFLINE_FILL)));
     guest.sel = (8, 1);
     guest.sel_end = (8, 2);
     guest.toggle_merge(true);
+    assert_offline_room_edits(&guest, &old_room);
 
-    // Start a brand-new host (Room 2) with a different room_id and switch guest to Room 2.
-    let (mut host2, _unused) = sort_apps(&env);
-    let host2_addr = format!("127.0.0.1:{}", host2.net.as_ref().unwrap().port);
-    if let Some(old_host) = host1.net.take() {
-        old_host.shutdown();
-    }
     guest.doc.collab.room_password = "sort".into();
-    guest.dialogs.collab_chart_app.join_addr = host2_addr;
-    guest.join_shared();
-    until(&mut host2, &mut guest, |_, g| {
+    guest.dialogs.collab_chart_app.join_addr =
+        format!("127.0.0.1:{}", host.net.as_ref().unwrap().port);
+    match mode {
+        RoomChange::InPlace => guest.join_shared_in_place(),
+        RoomChange::NewTab => guest.join_shared(),
+    }
+    until(&mut host, &mut guest, |_, g| {
         g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && !g.doc.collab.room_lost
     });
-    for _ in 0..15 {
-        host2.poll_net();
-        guest.poll_net();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let room2 = guest.net.as_ref().unwrap().connected_room_id();
-    assert_ne!(room1, room2);
+    let room = guest.net.as_ref().unwrap().connected_room_id();
+    assert!(!room.is_empty());
+    assert_ne!(room, old_room);
     assert!(guest.doc.collab.rejoin_outbox.is_none());
     assert!(guest.doc.collab.rejoin_style_outbox.is_empty());
     assert!(guest.doc.collab.rejoin_merge_outbox.is_empty());
-    assert!(
-        guest.status.contains("工作表坐标已改变") && guest.status.contains("已取消"),
-        "expected cancellation status on room change, got: {}",
-        guest.status
-    );
-    for app in [&host2, &guest] {
+
+    let destination = guest.doc_uid;
+    if matches!(mode, RoomChange::InPlace) {
+        assert_eq!(guest.doc_uid, source);
+        assert!(
+            guest.status.contains("工作表坐标已改变") && guest.status.contains("已取消"),
+            "expected cancellation status on room change, got: {}",
+            guest.status
+        );
+        let drafts = &guest.doc.collab.cancelled_offline_drafts;
+        assert_eq!(drafts.len(), 2, "{drafts:?}");
+        assert!(drafts.iter().all(|d| d.room_id == old_room && d.reason == "协作会话已切换"));
+        let c6 = drafts.iter().find(|d| (d.sheet, d.row, d.col) == (0, 5, 2)).unwrap();
+        assert_eq!(c6.value, CancelledDraftValue::Value { display: "88".into(), formula: None });
+        assert!(c6.style_changed);
+        assert!(drafts.iter().any(|d| {
+            d.sheet == 0 && d.merge_rect == Some((8, 1, 8, 2)) && d.merge_on == Some(true)
+        }));
+    } else {
+        assert_ne!(destination, source);
+        assert!(guest.doc.collab.cancelled_offline_drafts.is_empty());
+    }
+
+    // Wait for a real edit sent after snapshot replay to reach the host.
+    guest.sel = (0, 5);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("42".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    until(&mut host, &mut guest, |h, _| h.wb.sheet(0).value(0, 5) == Value::Number(42.0));
+    for app in [&host, &guest] {
         let sh = app.wb.sheet(0);
         assert_eq!(sh.value(5, 2), Value::Empty);
-        let sid = sh.style_of(5, 2);
-        assert_ne!(app.wb.styles.get(sid).fill, Some(red));
+        assert_ne!(app.wb.styles.get(sh.style_of(5, 2)).fill, Some(OFFLINE_FILL));
         assert!(!sh.merges.contains(&(8, 1, 8, 2)));
     }
+
+    if matches!(mode, RoomChange::NewTab) {
+        guest.switch_tab(guest.find_tab_by_uid(source).unwrap());
+        assert_eq!(guest.doc_uid, source);
+        assert_offline_room_edits(&guest, &old_room);
+        assert_eq!(guest.wb.sheet(0).value(0, 5), Value::Empty);
+
+        guest.switch_tab(guest.find_tab_by_uid(destination).unwrap());
+        assert_eq!(guest.doc_uid, destination);
+        assert_eq!(guest.wb.sheet(0).value(0, 5), Value::Number(42.0));
+        assert!(!guest.wb.sheet(0).merges.contains(&(8, 1, 8, 2)));
+        assert!(guest.doc.collab.cancelled_offline_drafts.is_empty());
+    }
+}
+
+#[test]
+fn room_change_in_place_archives_stale_cell_style_and_merge_edits() {
+    let env = crate::test_env::TestEnv::new("room-change-in-place");
+    check_room_change(&env, RoomChange::InPlace);
+}
+
+#[test]
+fn room_change_in_new_tab_preserves_offline_cell_style_and_merge_edits() {
+    let env = crate::test_env::TestEnv::new("room-change-new-tab");
+    check_room_change(&env, RoomChange::NewTab);
 }
 
 #[test]
