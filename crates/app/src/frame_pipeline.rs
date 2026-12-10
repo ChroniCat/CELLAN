@@ -1941,6 +1941,57 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ui.painter()
                             .rect_filled(sep_right, 0.0, ribbon_pal.chrome_separator());
                         ui.add_space(crate::tokens::space::M);
+                        let (comments_open, comment_count) = {
+                            let r = host.ctx();
+                            let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments);
+                            let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, |sh| {
+                                if sh.threads.is_empty() {
+                                    sh.notes.len()
+                                } else {
+                                    let overlap = sh
+                                        .threads
+                                        .keys()
+                                        .filter(|k| sh.notes.contains_key(k))
+                                        .count();
+                                    sh.notes.len().saturating_sub(overlap) + sh.threads.len()
+                                }
+                            });
+                            (open, cnt)
+                        };
+                        if ui_kit::top_bar_action_pill(
+                            ui,
+                            "top_comments",
+                            crate::i18n::pick("批注", "Comments"),
+                            ui_kit::TopBarPillStyle::CommentGhost {
+                                active: comments_open,
+                                count: comment_count,
+                            },
+                            crate::i18n::pick(
+                                "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
+                                "Toggle Comments panel (Shift+F2 to edit active cell comment)",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            host.toggle_comments_panel();
+                        }
+                        ui.add_space(crate::tokens::space::M);
+                        let ai_open = host.ctx().ai.open;
+                        if ui_kit::top_bar_action_pill(
+                            ui,
+                            "top_ai",
+                            crate::i18n::pick("AI 助手", "AI Assistant"),
+                            ui_kit::TopBarPillStyle::AiBrand { active: ai_open },
+                            crate::i18n::pick(
+                                "打开内置 AI 助手（Ctrl+Shift+A）",
+                                "Open built-in AI Assistant (Ctrl+Shift+A)",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            host.toggle_ai_assistant(None);
+                        }
+                        ui.add_space(crate::tokens::space::M);
                         let members_open = host.ctx_mut().dialogs.collab_chart_app.members_open;
                         let net_state = {
                             let r = host.ctx();
@@ -2019,57 +2070,6 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             let st = host.ctx_mut();
                             st.dialogs.collab_chart_app.members_open =
                                 !st.dialogs.collab_chart_app.members_open;
-                        }
-                        ui.add_space(crate::tokens::space::M);
-                        let ai_open = host.ctx().ai.open;
-                        if ui_kit::top_bar_action_pill(
-                            ui,
-                            "top_ai",
-                            crate::i18n::pick("AI 助手", "AI Assistant"),
-                            ui_kit::TopBarPillStyle::AiBrand { active: ai_open },
-                            crate::i18n::pick(
-                                "打开内置 AI 助手（Ctrl+Shift+A）",
-                                "Open built-in AI Assistant (Ctrl+Shift+A)",
-                            ),
-                        )
-                        .clicked()
-                        {
-                            host.toggle_ai_assistant(None);
-                        }
-                        ui.add_space(crate::tokens::space::M);
-                        let (comments_open, comment_count) = {
-                            let r = host.ctx();
-                            let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments);
-                            let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, |sh| {
-                                if sh.threads.is_empty() {
-                                    sh.notes.len()
-                                } else {
-                                    let overlap = sh
-                                        .threads
-                                        .keys()
-                                        .filter(|k| sh.notes.contains_key(k))
-                                        .count();
-                                    sh.notes.len().saturating_sub(overlap) + sh.threads.len()
-                                }
-                            });
-                            (open, cnt)
-                        };
-                        if ui_kit::top_bar_action_pill(
-                            ui,
-                            "top_comments",
-                            crate::i18n::pick("批注", "Comments"),
-                            ui_kit::TopBarPillStyle::CommentGhost {
-                                active: comments_open,
-                                count: comment_count,
-                            },
-                            crate::i18n::pick(
-                                "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
-                                "Toggle Comments panel (Shift+F2 to edit active cell comment)",
-                            ),
-                        )
-                        .clicked()
-                        {
-                            host.toggle_comments_panel();
                         }
                         if host.ctx().wb.has_vba {
                             ui.add_space(crate::tokens::space::M);

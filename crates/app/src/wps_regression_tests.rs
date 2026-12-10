@@ -6268,13 +6268,13 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let share = ui_kit::top_bar_action_pill(
+                            let cmt = ui_kit::top_bar_action_pill(
                                 ui,
-                                "test_share",
-                                crate::i18n::pick("共享中", "Sharing"),
-                                ui_kit::TopBarPillStyle::ShareLive {
-                                    open: false,
-                                    peers: 2,
+                                "test_cmt",
+                                crate::i18n::pick("批注", "Comments"),
+                                ui_kit::TopBarPillStyle::CommentGhost {
+                                    active: true,
+                                    count: 12,
                                 },
                                 "tip",
                             );
@@ -6287,17 +6287,17 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                                 "tip",
                             );
                             ui.add_space(crate::tokens::space::M);
-                            let cmt = ui_kit::top_bar_action_pill(
+                            let share = ui_kit::top_bar_action_pill(
                                 ui,
-                                "test_cmt",
-                                crate::i18n::pick("批注", "Comments"),
-                                ui_kit::TopBarPillStyle::CommentGhost {
-                                    active: true,
-                                    count: 12,
+                                "test_share",
+                                crate::i18n::pick("共享中", "Sharing"),
+                                ui_kit::TopBarPillStyle::ShareLive {
+                                    open: false,
+                                    peers: 2,
                                 },
                                 "tip",
                             );
-                            rects = [cmt.rect, ai.rect, share.rect];
+                            rects = [share.rect, ai.rect, cmt.rect];
 
                             // 同时覆盖 ShareIdle / ShareAlert 变体渲染
                             ui.add_space(crate::tokens::space::M);
@@ -6329,19 +6329,19 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
             }
             assert!(
                 rects[1].left() - rects[0].right() >= crate::tokens::space::M - 0.5,
-                "Comments -> AI gap too small for {theme:?}/{lang:?}: {:?}",
+                "Share -> AI gap too small for {theme:?}/{lang:?}: {:?}",
                 rects
             );
             assert!(
                 rects[2].left() - rects[1].right() >= crate::tokens::space::M - 0.5,
-                "AI -> Share gap too small for {theme:?}/{lang:?}: {:?}",
+                "AI -> Comments gap too small for {theme:?}/{lang:?}: {:?}",
                 rects
             );
             let want_peer_suffix = if lang == crate::i18n::AppLang::EnUs { "· 2" } else { "· 2人" };
             let mut share_texts = Vec::new();
             for clipped in &out.shapes {
                 if let egui::Shape::Text(t) = &clipped.shape {
-                    if rects[2].contains(t.pos) {
+                    if rects[0].contains(t.pos) {
                         share_texts.push(t.galley.text().to_string());
                     }
                 }
@@ -6350,6 +6350,60 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
                 share_texts.iter().any(|s| s == want_peer_suffix),
                 "expected inline peer suffix '{want_peer_suffix}' inside ShareLive card, got {share_texts:?}"
             );
+            // 验证「共享」切换为「共享中 · 12人」时，右侧 AI 助手与批注卡片横坐标 0px 位移
+            let mut idle_anchor = [Rect::NOTHING; 2];
+            let mut live_anchor = [Rect::NOTHING; 2];
+            for (live_mode, dst) in [(false, &mut idle_anchor), (true, &mut live_anchor)] {
+                let _ = pill_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(pill_screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let cmt = ui_kit::top_bar_action_pill(
+                                    ui,
+                                    "drift_cmt",
+                                    crate::i18n::pick("批注", "Comments"),
+                                    ui_kit::TopBarPillStyle::CommentGhost { active: false, count: 0 },
+                                    "",
+                                );
+                                ui.add_space(crate::tokens::space::M);
+                                let ai = ui_kit::top_bar_action_pill(
+                                    ui,
+                                    "drift_ai",
+                                    crate::i18n::pick("AI 助手", "AI Assistant"),
+                                    ui_kit::TopBarPillStyle::AiBrand { active: false },
+                                    "",
+                                );
+                                ui.add_space(crate::tokens::space::M);
+                                if live_mode {
+                                    let _ = ui_kit::top_bar_action_pill(
+                                        ui,
+                                        "drift_share",
+                                        crate::i18n::pick("共享中", "Sharing"),
+                                        ui_kit::TopBarPillStyle::ShareLive { open: false, peers: 12 },
+                                        "",
+                                    );
+                                } else {
+                                    let _ = ui_kit::top_bar_action_pill(
+                                        ui,
+                                        "drift_share",
+                                        crate::i18n::pick("共享", "Share"),
+                                        ui_kit::TopBarPillStyle::ShareIdle { open: false },
+                                        "",
+                                    );
+                                }
+                                *dst = [ai.rect, cmt.rect];
+                            });
+                        });
+                    },
+                );
+            }
+            assert_eq!(idle_anchor[0], live_anchor[0], "AI card must not shift when Share resizes");
+            assert_eq!(idle_anchor[1], live_anchor[1], "Comments card must not shift when Share resizes");
         }
     }
 
@@ -6455,8 +6509,8 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
     assert_eq!(ai_toggled, Some(Toggled::False));
     assert_eq!(cmt_toggled, Some(Toggled::False));
     assert_eq!(share_toggled, Some(Toggled::False));
-    assert!(ai_rect.left() - cmt_rect.right() >= crate::tokens::space::M - 0.5);
-    assert!(share_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
+    assert!(ai_rect.left() - share_rect.right() >= crate::tokens::space::M - 0.5);
+    assert!(cmt_rect.left() - ai_rect.right() >= crate::tokens::space::M - 0.5);
 
     // 验证批注按钮行内去重计数显示 "· 2" 而非 "· 3"
     let mut cmt_texts = Vec::new();
