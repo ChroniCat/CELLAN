@@ -903,33 +903,38 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             eprintln!("[ui116] done");
         }
     }
-    // UI-14.1：按 `(doc_uid, styles.len())` 事件驱动立即探测工作簿自定义字体（无变化时仅两次整数比较），
-    // 避免新开工作簿或切换新字体后等待最多 30 帧才触发异步装载。
-    if system_fonts::take_ready() {
+    // UI-14.1：按 `(doc_uid, styles.len())` 事件驱动立即探测工作簿自定义字体（跨标签 LRU，无变化时 O(1) 跳过），
+    // 避免新开工作簿、切换新字体或切回已扫描标签后重复遍历样式表。
+    if system_fonts::take_ready_for(ctx) {
         install_fonts(ctx);
     }
     {
-        let scan_key = {
+        let (doc_uid, styles_len, need_scan) = {
             let r = host.ctx();
-            (r.doc_uid, r.wb.styles.len())
+            let uid = r.doc_uid;
+            let len = r.wb.styles.len();
+            (uid, len, !r.caches.normal_page_breaks.has_font_scan(uid, len))
         };
-        let need_scan = host.ctx().caches.normal_page_breaks.last_font_scan != Some(scan_key);
         if need_scan {
             let st = host.ctx_mut();
-            st.caches.normal_page_breaks.last_font_scan = Some(scan_key);
-            let mut seen = std::collections::HashSet::new();
-            let names: Vec<String> = st
-                .wb
-                .styles
-                .font_names()
-                .filter(|f| seen.insert(system_fonts::norm(f)))
-                .map(|f| f.to_string())
-                .collect();
+            st.caches
+                .normal_page_breaks
+                .record_font_scan(doc_uid, styles_len);
+            // Pre-deduplicate raw `&str` names before `system_fonts::norm(f)` to avoid thousands of
+            // redundant lowercase `String` allocations on multi-thousand-style workbooks.
+            let mut seen_raw = std::collections::HashSet::<&str>::new();
+            let mut seen_norm = std::collections::HashSet::<String>::new();
+            let mut names: Vec<String> = Vec::new();
+            for f in st.wb.styles.font_names() {
+                if !f.is_empty() && seen_raw.insert(f) && seen_norm.insert(system_fonts::norm(f)) {
+                    names.push(f.to_string());
+                }
+            }
             if debug_flags::dump() {
                 if system_fonts::ensure(&names) {
                     install_fonts(ctx);
                 }
-            } else {
+            } else if !names.is_empty() {
                 system_fonts::request_async(&names, ctx);
             }
         }

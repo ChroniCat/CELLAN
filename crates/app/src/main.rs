@@ -15289,10 +15289,17 @@ fn cell_text_align(halign: u8, value: &Value) -> egui::Align2 {
 /// 注册四套内嵌字体，并把自定义 family 都绑上——
 /// 少绑一个，遇到该字体的格子 egui 会直接 panic（FontFamily not bound）。
 fn install_fonts(ctx: &egui::Context) {
+    // Snapshot `loaded_version()` BEFORE `font_defs()` reads `LOADED` so any concurrent background
+    // font insert after this snapshot remains visible as `applied_ver != cur` on the next frame.
+    let loaded_ver = system_fonts::loaded_version();
     let mut defs = font_defs();
     install_ui_system_fonts(&mut defs, ctx);
-    system_fonts::install(ctx, defs);
-    ui_kit::notify_fonts_changed();
+    if system_fonts::install_if_changed_at_version(ctx, defs, Some(loaded_ver)) {
+        ui_kit::notify_fonts_changed();
+    }
+    if !debug_flags::dump() {
+        system_fonts::request_default_workbook_fonts_async(ctx);
+    }
 }
 
 /// 挂载 Windows 原生屏幕 UI 字体：
@@ -15504,101 +15511,109 @@ fn apply_serif_system_fonts(
 }
 
 fn font_defs() -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("noto-sans".to_owned(), egui::FontData::from_static(FONT_SANS).into());
-    fonts
-        .font_data
-        .insert("inter".to_owned(), egui::FontData::from_static(FONT_LATIN).into());
-    fonts
-        .font_data
-        .insert("mono".to_owned(), egui::FontData::from_static(FONT_MONO).into());
-    fonts.font_data.insert(
-        "noto-sans-bold".to_owned(),
-        egui::FontData::from_static(FONT_SANS_BOLD).into(),
-    );
-    fonts.font_data.insert(
-        "inter-bold".to_owned(),
-        egui::FontData::from_static(FONT_LATIN_BOLD).into(),
-    );
-    fonts.font_data.insert(
-        "mono-bold".to_owned(),
-        egui::FontData::from_static(FONT_MONO_BOLD).into(),
-    );
+    // Reuse stable `Arc<FontData>` pointers across mid-session `install_fonts` calls so
+    // `epaint::Fonts::update_definitions_in_place` matches unchanged embedded/default fonts
+    // via O(1) `Arc::ptr_eq` instead of byte-comparing megabytes of font data on the UI thread.
+    static BASE_DEFS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    let mut fonts = BASE_DEFS
+        .get_or_init(|| {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("noto-sans".to_owned(), egui::FontData::from_static(FONT_SANS).into());
+            fonts
+                .font_data
+                .insert("inter".to_owned(), egui::FontData::from_static(FONT_LATIN).into());
+            fonts
+                .font_data
+                .insert("mono".to_owned(), egui::FontData::from_static(FONT_MONO).into());
+            fonts.font_data.insert(
+                "noto-sans-bold".to_owned(),
+                egui::FontData::from_static(FONT_SANS_BOLD).into(),
+            );
+            fonts.font_data.insert(
+                "inter-bold".to_owned(),
+                egui::FontData::from_static(FONT_LATIN_BOLD).into(),
+            );
+            fonts.font_data.insert(
+                "mono-bold".to_owned(),
+                egui::FontData::from_static(FONT_MONO_BOLD).into(),
+            );
 
-    // 界面默认：拉丁走 Inter，中文回退思源黑体，再往后是 egui 自带的字体/emoji
-    let prop = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    prop.insert(0, "noto-sans".to_owned());
-    prop.insert(0, "inter".to_owned());
-    let mono = fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default();
-    mono.insert(0, "noto-sans".to_owned());
-    mono.insert(0, "mono".to_owned());
+            // 界面默认：拉丁走 Inter，中文回退思源黑体，再往后是 egui 自带的字体/emoji
+            let prop = fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default();
+            prop.insert(0, "noto-sans".to_owned());
+            prop.insert(0, "inter".to_owned());
+            let mono = fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default();
+            mono.insert(0, "noto-sans".to_owned());
+            mono.insert(0, "mono".to_owned());
 
-    // 单元格可选的 family
-    let sans = vec!["inter".to_owned(), "noto-sans".to_owned()];
-    fonts.families.insert(family_named("default"), sans.clone());
-    fonts.families.insert(family_named("cjk-sans"), sans);
-    // 宋体基线回退：Windows 上由 install_ui_system_fonts 优先挂接零拷贝系统宋体（simsun.ttc / georgia.ttf），
-    // 无系统衬线字体时无缝回退至内嵌 noto-sans + inter，确保 egui 永远不会 FontFamily not bound panic。
-    fonts.families.insert(
-        family_named("cjk-serif"),
-        vec!["noto-sans".to_owned(), "inter".to_owned()],
-    );
-    fonts.families.insert(
-        family_named("latin"),
-        vec!["inter".to_owned(), "noto-sans".to_owned()],
-    );
-    // 粗体族：拉丁用 Inter Bold，中文回退思源黑体 700；末尾再挂常规字面，
-    // 子集里没有的字至少还能显示（否则 egui 画成豆腐块）。
-    fonts.families.insert(
-        family_named("default-bold"),
-        vec![
-            "inter-bold".to_owned(),
-            "noto-sans-bold".to_owned(),
-            "noto-sans".to_owned(),
-        ],
-    );
-    fonts.families.insert(
-        family_named("cjk-sans-bold"),
-        vec![
-            "inter-bold".to_owned(),
-            "noto-sans-bold".to_owned(),
-            "noto-sans".to_owned(),
-        ],
-    );
-    fonts.families.insert(
-        family_named("cjk-serif-bold"),
-        vec![
-            "noto-sans-bold".to_owned(),
-            "inter-bold".to_owned(),
-            "noto-sans".to_owned(),
-        ],
-    );
-    fonts.families.insert(
-        family_named("latin-bold"),
-        vec![
-            "inter-bold".to_owned(),
-            "noto-sans-bold".to_owned(),
-            "inter".to_owned(),
-        ],
-    );
-    fonts.families.insert(
-        family_named("mono-bold"),
-        vec!["mono-bold".to_owned(), "mono".to_owned(), "noto-sans".to_owned()],
-    );
+            // 单元格可选的 family
+            let sans = vec!["inter".to_owned(), "noto-sans".to_owned()];
+            fonts.families.insert(family_named("default"), sans.clone());
+            fonts.families.insert(family_named("cjk-sans"), sans);
+            // 宋体基线回退：Windows 上由 install_ui_system_fonts 优先挂接零拷贝系统宋体（simsun.ttc / georgia.ttf），
+            // 无系统衬线字体时无缝回退至内嵌 noto-sans + inter，确保 egui 永远不会 FontFamily not bound panic。
+            fonts.families.insert(
+                family_named("cjk-serif"),
+                vec!["noto-sans".to_owned(), "inter".to_owned()],
+            );
+            fonts.families.insert(
+                family_named("latin"),
+                vec!["inter".to_owned(), "noto-sans".to_owned()],
+            );
+            // 粗体族：拉丁用 Inter Bold，中文回退思源黑体 700；末尾再挂常规字面，
+            // 子集里没有的字至少还能显示（否则 egui 画成豆腐块）。
+            fonts.families.insert(
+                family_named("default-bold"),
+                vec![
+                    "inter-bold".to_owned(),
+                    "noto-sans-bold".to_owned(),
+                    "noto-sans".to_owned(),
+                ],
+            );
+            fonts.families.insert(
+                family_named("cjk-sans-bold"),
+                vec![
+                    "inter-bold".to_owned(),
+                    "noto-sans-bold".to_owned(),
+                    "noto-sans".to_owned(),
+                ],
+            );
+            fonts.families.insert(
+                family_named("cjk-serif-bold"),
+                vec![
+                    "noto-sans-bold".to_owned(),
+                    "inter-bold".to_owned(),
+                    "noto-sans".to_owned(),
+                ],
+            );
+            fonts.families.insert(
+                family_named("latin-bold"),
+                vec![
+                    "inter-bold".to_owned(),
+                    "noto-sans-bold".to_owned(),
+                    "inter".to_owned(),
+                ],
+            );
+            fonts.families.insert(
+                family_named("mono-bold"),
+                vec!["mono-bold".to_owned(), "mono".to_owned(), "noto-sans".to_owned()],
+            );
+            fonts.families.insert(
+                family_named("mono"),
+                vec!["mono".to_owned(), "noto-sans".to_owned()],
+            );
+            fonts
+        })
+        .clone();
     system_fonts::apply(&mut fonts);
-    fonts.families.insert(
-        family_named("mono"),
-        vec!["mono".to_owned(), "noto-sans".to_owned()],
-    );
-
     fonts
 }
 

@@ -236,6 +236,10 @@ impl UiCjkFonts {
 
 static UI_CJK_FONTS: OnceLock<UiCjkFonts> = OnceLock::new();
 static UI_CJK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOADED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFAULT_PRELOAD_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WARMED_FACES: OnceLock<Mutex<HashSet<(usize, usize, u32)>>> = OnceLock::new();
 
 fn load_ttf_face(file: &'static str, idx: u32) -> Option<std::sync::Arc<FontData>> {
     let bytes = file_bytes(file)?;
@@ -286,6 +290,7 @@ pub(crate) fn request_ui_cjk_async(ctx: &egui::Context) {
     std::thread::spawn(move || {
         let loaded = load_ui_cjk_sync();
         if loaded.has_any() {
+            LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
             wake.request_repaint();
         }
@@ -310,20 +315,20 @@ fn load_from(files: &[&'static str], name: &str) -> Option<(&'static [u8], u32)>
     None
 }
 
-struct Loaded {
-    data: &'static [u8],
-    index: u32,
+struct WorkbookFaces {
+    regular_arc: std::sync::Arc<FontData>,
+    bold_arc: std::sync::Arc<FontData>,
 }
 
-struct WorkbookFaces {
-    regular: Loaded,
-    bold: Option<Loaded>,
+pub(super) enum LoaderMsg {
+    PrewarmFaces(Vec<(String, std::sync::Arc<FontData>)>),
+    LoadWorkbookFonts(Vec<String>, egui::Context),
 }
 
 static LOADED: OnceLock<Mutex<HashMap<String, WorkbookFaces>>> = OnceLock::new();
 static READY_TO_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static ASYNC_LOADER: OnceLock<std::sync::mpsc::Sender<(Vec<String>, egui::Context)>> = OnceLock::new();
+static ASYNC_LOADER: OnceLock<std::sync::mpsc::Sender<LoaderMsg>> = OnceLock::new();
 
 fn loaded() -> &'static Mutex<HashMap<String, WorkbookFaces>> {
     LOADED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -483,19 +488,105 @@ fn active_ctx_id() -> egui::Id {
     egui::Id::new("cellan_system_font_ctx_active")
 }
 
-pub fn install(ctx: &egui::Context, mut definitions: egui::FontDefinitions) {
+fn applied_loaded_version_id() -> egui::Id {
+    egui::Id::new("cellan_system_font_loaded_version")
+}
+
+fn definitions_equivalent(a: &egui::FontDefinitions, b: &egui::FontDefinitions) -> bool {
+    if a.font_data.len() != b.font_data.len() || a.families != b.families {
+        return false;
+    }
+    a.font_data.iter().all(|(name, old_data)| {
+        b.font_data
+            .get(name)
+            .is_some_and(|new_data| std::sync::Arc::ptr_eq(old_data, new_data) || old_data == new_data)
+    })
+}
+
+/// Populate `epaint`'s process-global `parse_or_get_cached_font` (`ab_glyph::FontArc` +
+/// `DWriteFace` + `DWriteSystem`) off the UI thread for unseen `Cow::Borrowed` font faces.
+fn prewarm_font_faces(faces: &[(String, std::sync::Arc<FontData>)]) {
+    let mut scratch = egui::FontDefinitions::empty();
+    let mut chain = Vec::new();
+    {
+        let Ok(mut warmed) = WARMED_FACES.get_or_init(Default::default).lock() else {
+            return;
+        };
+        for (name, data) in faces {
+            let std::borrow::Cow::Borrowed(bytes) = &data.font else {
+                continue;
+            };
+            let key = (bytes.as_ptr() as usize, bytes.len(), data.index);
+            if warmed.insert(key) {
+                scratch.font_data.insert(name.clone(), data.clone());
+                chain.push(name.clone());
+            }
+        }
+    }
+    if chain.is_empty() {
+        return;
+    }
+    let fam = egui::FontFamily::Name("__cellan_prewarm".into());
+    scratch.families.insert(fam.clone(), chain);
+    let fonts = egui::epaint::Fonts::new(1.0, 1024, scratch);
+    let _ = fonts.row_height(&egui::FontId::new(14.0, fam));
+}
+
+pub fn loaded_version() -> u64 {
+    LOADED_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn install(ctx: &egui::Context, definitions: egui::FontDefinitions) {
+    let _ = install_if_changed_at_version(ctx, definitions, None);
+}
+
+/// Install or incrementally merge `definitions` into `ctx`, recording a `loaded_version()`
+/// snapshot taken *before* `system_fonts::apply` so concurrent background font loads can never
+/// be missed, and returning `true` only when the effective `FontDefinitions` actually changed
+/// (avoiding redundant `galley_cache` wipes and `generation()` churn).
+pub(crate) fn install_if_changed_at_version(
+    ctx: &egui::Context,
+    mut definitions: egui::FontDefinitions,
+    applied_ver: Option<u64>,
+) -> bool {
     enrich_ui_families(&mut definitions);
     let in_place_ready = ctx.data(|data| data.get_temp::<bool>(active_ctx_id()).unwrap_or(false))
         || ctx.cumulative_pass_nr() > 0;
     if in_place_ready {
+        let already_same = ctx.fonts(|fonts| {
+            definitions_equivalent(fonts.lock().fonts.definitions(), &definitions)
+        });
+        if let Some(ver) = applied_ver {
+            ctx.data_mut(|data| data.insert_temp(applied_loaded_version_id(), ver));
+        }
+        if already_same {
+            begin_frame(ctx);
+            return false;
+        }
         // Mid-session font registration: update epaint::Fonts in-place so existing
         // parsed FontImpls and rasterized glyph atlas entries are preserved (no 35ms+ freeze).
         ctx.fonts(|fonts| fonts.update_definitions_in_place(definitions));
         ctx.data_mut(|data| data.insert_temp(revision_id(), next_generation()));
         begin_frame(ctx);
+        true
     } else {
+        let faces: Vec<(String, std::sync::Arc<FontData>)> = definitions
+            .font_data
+            .iter()
+            .filter(|(_, d)| matches!(d.font, std::borrow::Cow::Borrowed(_)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !faces.is_empty() {
+            let _ = async_loader().send(LoaderMsg::PrewarmFaces(faces));
+        }
         ctx.set_fonts(definitions);
-        ctx.data_mut(|data| data.insert_temp(revision_id(), next_generation()));
+        ctx.data_mut(|data| {
+            if let Some(ver) = applied_ver {
+                data.insert_temp(applied_loaded_version_id(), ver);
+            }
+            data.insert_temp(revision_id(), next_generation());
+        });
+        true
     }
 }
 
@@ -555,17 +646,77 @@ pub fn request_async(names: &[String], ctx: &egui::Context) {
     if to_load.is_empty() {
         return;
     }
-    let _ = async_loader().send((to_load, ctx.clone()));
+    let _ = async_loader().send(LoaderMsg::LoadWorkbookFonts(to_load, ctx.clone()));
 }
 
-pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<(Vec<String>, egui::Context)> {
+/// Queue a one-time background preload of the standard Office workbook fonts so opening
+/// common Excel workbooks avoids F1->F2 fallback-to-system double rasterization churn.
+pub(crate) fn request_default_workbook_fonts_async(ctx: &egui::Context) {
+    if DEFAULT_PRELOAD_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let defaults: Vec<String> = ["宋体", "微软雅黑", "Arial", "Calibri", "Times New Roman"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    request_async(&defaults, ctx);
+}
+
+pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<LoaderMsg> {
     ASYNC_LOADER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(Vec<String>, egui::Context)>();
+        let (tx, rx) = std::sync::mpsc::channel::<LoaderMsg>();
         std::thread::spawn(move || {
-            while let Ok((batch, wake)) = rx.recv() {
-                if ensure(&batch) {
+            while let Ok(msg) = rx.recv() {
+                let mut prewarm_queue: Vec<(String, std::sync::Arc<FontData>)> = Vec::new();
+                let mut load_batch: Vec<String> = Vec::new();
+                let mut wakes: Vec<egui::Context> = Vec::new();
+                let push_msg = |m: LoaderMsg,
+                                pw: &mut Vec<(String, std::sync::Arc<FontData>)>,
+                                lb: &mut Vec<String>,
+                                wk: &mut Vec<egui::Context>| match m {
+                    LoaderMsg::PrewarmFaces(faces) => pw.extend(faces),
+                    LoaderMsg::LoadWorkbookFonts(names, ctx) => {
+                        lb.extend(names);
+                        wk.push(ctx);
+                    }
+                };
+                push_msg(msg, &mut prewarm_queue, &mut load_batch, &mut wakes);
+                // Coalesce back-to-back startup prewarm + workbook font requests into one pass.
+                while let Ok(extra) = rx.try_recv() {
+                    push_msg(extra, &mut prewarm_queue, &mut load_batch, &mut wakes);
+                }
+                if !prewarm_queue.is_empty() {
+                    prewarm_font_faces(&prewarm_queue);
+                }
+                if !load_batch.is_empty() && ensure_inner(&load_batch, false) {
+                    let newly_loaded: Vec<(String, std::sync::Arc<FontData>)> = loaded()
+                        .lock()
+                        .ok()
+                        .map(|map| {
+                            let mut out = Vec::with_capacity(map.len() * 2);
+                            for (name, faces) in map.iter() {
+                                out.push((family_key(name), faces.regular_arc.clone()));
+                                out.push((bold_family_key(name), faces.bold_arc.clone()));
+                            }
+                            out
+                        })
+                        .unwrap_or_default();
+                    if !newly_loaded.is_empty() {
+                        prewarm_font_faces(&newly_loaded);
+                    }
+                    LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
-                    wake.request_repaint();
+                    for wake in wakes {
+                        wake.request_repaint();
+                    }
                 }
             }
         });
@@ -578,8 +729,21 @@ pub fn take_ready() -> bool {
     READY_TO_INSTALL.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Per-`Context` readiness check that stays accurate across multiple contexts / tests without
+/// cross-context flag theft, and clears the legacy global flag once observed.
+pub fn take_ready_for(ctx: &egui::Context) -> bool {
+    let cur = LOADED_VERSION.load(std::sync::atomic::Ordering::Acquire);
+    let applied = ctx.data(|d| d.get_temp::<u64>(applied_loaded_version_id()));
+    let flag = take_ready();
+    flag || applied.is_some_and(|v| v != cur)
+}
+
 /// 返回是否新增了字体（调用方需要重设 FontDefinitions）。
 pub fn ensure(names: &[String]) -> bool {
+    ensure_inner(names, true)
+}
+
+fn ensure_inner(names: &[String], publish_version: bool) -> bool {
     let log = crate::debug_flags::font_log();
     if log {
         eprintln!("[fonts] ensure enter {} names", names.len());
@@ -608,8 +772,25 @@ pub fn ensure(names: &[String]) -> bool {
             if log {
                 eprintln!("[fonts] insert {} face {}", n, index);
             }
-            let bold = load_bold(n).map(|(bd, bi)| Loaded { data: bd, index: bi });
-            newly_loaded.push((key, WorkbookFaces { regular: Loaded { data, index }, bold }));
+            let mut reg_data = FontData::from_static(data);
+            reg_data.index = index;
+            reg_data.synthetic_bold = false;
+            let regular_arc = std::sync::Arc::new(reg_data);
+            let bold_arc = match load_bold(n) {
+                Some((bd, bi)) => {
+                    let mut b_data = FontData::from_static(bd);
+                    b_data.index = bi;
+                    b_data.synthetic_bold = false;
+                    std::sync::Arc::new(b_data)
+                }
+                None => {
+                    let mut b_data = FontData::from_static(data);
+                    b_data.index = index;
+                    b_data.synthetic_bold = true;
+                    std::sync::Arc::new(b_data)
+                }
+            };
+            newly_loaded.push((key, WorkbookFaces { regular_arc, bold_arc }));
         }
     }
     if newly_loaded.is_empty() {
@@ -625,6 +806,9 @@ pub fn ensure(names: &[String]) -> bool {
             entry.insert(faces);
             changed = true;
         }
+    }
+    if changed && publish_version {
+        LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     if log {
         eprintln!("[fonts] ensure changed={} size={}", changed, map.len());
@@ -644,23 +828,24 @@ pub fn apply(fonts: &mut egui::FontDefinitions) {
         }
     };
     for (name, faces) in map.iter() {
-        let bold_face = faces.bold.as_ref().unwrap_or(&faces.regular);
-        for (key, face, synthetic_bold, fallbacks) in [
+        for (key, data_arc, fallbacks) in [
             (
-                family_key(name), &faces.regular, false,
+                family_key(name),
+                &faces.regular_arc,
                 &["sys-ui-msyh", "noto-sans"][..],
             ),
             (
-                bold_family_key(name), bold_face, faces.bold.is_none(),
+                bold_family_key(name),
+                &faces.bold_arc,
                 &["sys-ui-msyh-b", "noto-sans-bold", "sys-ui-msyh", "noto-sans"][..],
             ),
         ] {
-            let mut data = FontData::from_static(face.data);
-            data.index = face.index;
-            data.synthetic_bold = synthetic_bold;
-            fonts.font_data.insert(key.clone(), data.into());
+            fonts.font_data.insert(key.clone(), data_arc.clone());
             if log {
-                eprintln!("[fonts] apply {:?} index={} synthetic_bold={synthetic_bold}", key, face.index);
+                eprintln!(
+                    "[fonts] apply {:?} index={} synthetic_bold={}",
+                    key, data_arc.index, data_arc.synthetic_bold
+                );
             }
             let mut chain = vec![key.clone()];
             for &fb in fallbacks {
@@ -916,5 +1101,95 @@ mod tests {
             assert!(fams.contains(&egui::FontFamily::Name("ui-medium".into())));
             assert!(fams.contains(&egui::FontFamily::Name("ui-italic".into())));
         });
+    }
+
+    #[test]
+    fn install_if_changed_reuses_arc_ptrs_and_skips_noop_generation_bump() {
+        let _env = crate::test_env::TestEnv::new("font-arc-reuse-noop");
+        let _ = ensure(&["宋体".into(), "Arial".into()]);
+
+        // 1. Repeated `font_defs()` + `apply()` calls must reuse identical `Arc<FontData>` pointers
+        //    so `update_definitions_in_place` hits O(1) `Arc::ptr_eq` instead of megabyte `memcmp`.
+        let defs_a = crate::font_defs();
+        let defs_b = crate::font_defs();
+        for key in ["noto-sans", "inter", "sys:宋体", "sysbold:宋体", "sys:arial", "sysbold:arial"] {
+            let a = defs_a.font_data.get(key).expect("expected font key in defs_a");
+            let b = defs_b.font_data.get(key).expect("expected font key in defs_b");
+            assert!(
+                std::sync::Arc::ptr_eq(a, b),
+                "font_data[{key}] must reuse identical Arc<FontData> pointer across font_defs() calls"
+            );
+        }
+
+        // 2. Mid-session no-op `install_if_changed` must return `false`, preserve TextureAtlas,
+        //    and NOT bump `generation()`.
+        let ctx = egui::Context::default();
+        let ver0 = loaded_version();
+        assert!(install_if_changed_at_version(&ctx, defs_a.clone(), Some(ver0)));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("warmup");
+            });
+        });
+        let atlas_before = crate::grid_render_cache::FontAtlasId::current(&ctx);
+        let gen_before = generation();
+        assert!(
+            !install_if_changed_at_version(&ctx, defs_b, Some(loaded_version())),
+            "identical FontDefinitions mid-session must be a no-op"
+        );
+        assert_eq!(
+            generation(),
+            gen_before,
+            "no-op install_if_changed must not bump system_fonts::generation()"
+        );
+        assert!(
+            crate::grid_render_cache::FontAtlasId::current(&ctx) == atlas_before,
+            "no-op install_if_changed must preserve FontAtlasId"
+        );
+
+        // 3. Adding a new family must return `true`, preserve TextureAtlas, activate immediately,
+        //    and advance `generation()`.
+        let mut defs_c = defs_a;
+        defs_c.families.insert(
+            egui::FontFamily::Name("sys:custom-test-fam".into()),
+            defs_c
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        assert!(install_if_changed_at_version(&ctx, defs_c, Some(loaded_version())));
+        assert!(
+            generation() > gen_before,
+            "effective font change must advance system_fonts::generation()"
+        );
+        assert!(
+            crate::grid_render_cache::FontAtlasId::current(&ctx) == atlas_before,
+            "in-place merge must preserve TextureAtlas"
+        );
+        let has_new = ctx.fonts(|f| {
+            f.families()
+                .into_iter()
+                .any(|fam| fam == egui::FontFamily::Name("sys:custom-test-fam".into()))
+        });
+        assert!(has_new, "newly merged family must be active immediately");
+
+        // 4. Per-context `take_ready_for(ctx)` must independently notify multiple contexts
+        //    even after one context clears the legacy global flag.
+        let ctx2 = egui::Context::default();
+        let stale_ver = loaded_version().saturating_sub(1);
+        let _ = install_if_changed_at_version(&ctx, crate::font_defs(), Some(stale_ver));
+        let _ = install_if_changed_at_version(&ctx2, crate::font_defs(), Some(stale_ver));
+        LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
+        assert!(take_ready_for(&ctx), "first context observes ready update");
+        assert!(
+            take_ready_for(&ctx2),
+            "second context must still observe version advance after first context cleared global flag"
+        );
+        let latest = loaded_version();
+        let _ = install_if_changed_at_version(&ctx2, crate::font_defs(), Some(latest));
+        assert!(!take_ready_for(&ctx2), "synced context must not spuriously re-trigger");
     }
 }

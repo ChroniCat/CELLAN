@@ -80,12 +80,15 @@ pub(crate) struct PrintPreviewCache {
 }
 
 const BASE_AXES_LRU_CAP: usize = 16;
+const FONT_SCAN_LRU_CAP: usize = 32;
 
 pub(super) struct PageBreaks {
     source: Option<(u64, Option<(u32, u32, u32, u32)>, u64, u64, PageSetup)>,
     lines: Arc<(Vec<f32>, Vec<f32>)>,
-    /// 系统字体按需扫描缓存键 `(doc_uid, styles_len)`，避免无新增样式时每 30 帧重复遍历样式表。
-    pub(crate) last_font_scan: Option<(u64, usize)>,
+    /// Bounded cross-tab LRU of scanned `(doc_uid, styles_len)` pairs so switching back to an
+    /// already-scanned tab skips re-iterating `wb.styles.font_names()` while still rescanning
+    /// immediately whenever `styles.len()` grows or caches are explicitly invalidated.
+    pub(crate) font_scan_lru: Vec<(u64, usize)>,
     /// 连续 `Ctrl+滚轮` 缩放防抖截止时刻：滚动中字号光栅化按 5% 档位量化，停顿 90ms 后精确定位，防止撑爆字形图集。
     pub(crate) wheel_zoom_until: Option<std::time::Instant>,
     /// 未缩放基础坐标轴缓存（供 `&self` 的 `view_axes()` 内部可变复用）。
@@ -109,7 +112,7 @@ impl Default for PageBreaks {
         Self {
             source: None,
             lines: Arc::new((Vec::new(), Vec::new())),
-            last_font_scan: None,
+            font_scan_lru: Vec::new(),
             wheel_zoom_until: None,
             base_axes: std::cell::RefCell::new(None),
             base_axes_lru: std::cell::RefCell::new(Vec::new()),
@@ -126,10 +129,30 @@ impl Default for PageBreaks {
 impl PageBreaks {
     pub(crate) fn invalidate_layout_and_pivot_caches(&mut self) {
         self.source = None;
+        self.font_scan_lru.clear();
         *self.base_axes.borrow_mut() = None;
         self.base_axes_lru.borrow_mut().clear();
         self.print_preview = None;
         self.formula_bar = None;
+    }
+
+    #[inline]
+    pub(crate) fn has_font_scan(&self, doc_uid: u64, styles_len: usize) -> bool {
+        self.font_scan_lru.contains(&(doc_uid, styles_len))
+    }
+
+    pub(crate) fn record_font_scan(&mut self, doc_uid: u64, styles_len: usize) {
+        if let Some(pos) = self
+            .font_scan_lru
+            .iter()
+            .position(|(uid, _)| *uid == doc_uid)
+        {
+            self.font_scan_lru.remove(pos);
+        }
+        self.font_scan_lru.push((doc_uid, styles_len));
+        while self.font_scan_lru.len() > FONT_SCAN_LRU_CAP {
+            self.font_scan_lru.remove(0);
+        }
     }
 
     /// On document/tab switch, stash the active `BaseAxesCache` into the bounded cross-tab LRU
@@ -4650,5 +4673,37 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn font_scan_lru_skips_repeat_tab_scans_and_invalidates_on_style_growth() {
+        let mut pb = PageBreaks::default();
+        assert!(!pb.has_font_scan(101, 12));
+        pb.record_font_scan(101, 12);
+        pb.record_font_scan(202, 45);
+        assert!(pb.has_font_scan(101, 12));
+        assert!(pb.has_font_scan(202, 45));
+
+        // Tab switch preserves bounded cross-tab font scan LRU.
+        pb.on_doc_switch();
+        assert!(pb.has_font_scan(101, 12));
+        assert!(pb.has_font_scan(202, 45));
+
+        // Style table growth must immediately miss and replace the old entry for that doc_uid.
+        assert!(!pb.has_font_scan(101, 13));
+        pb.record_font_scan(101, 13);
+        assert!(pb.has_font_scan(101, 13));
+        assert!(!pb.has_font_scan(101, 12));
+
+        // LRU cap evicts oldest docs cleanly.
+        for uid in 1_000..1_000 + (FONT_SCAN_LRU_CAP as u64) + 4 {
+            pb.record_font_scan(uid, 5);
+        }
+        assert_eq!(pb.font_scan_lru.len(), FONT_SCAN_LRU_CAP);
+        assert!(!pb.has_font_scan(202, 45));
+
+        // Explicit full layout invalidation clears the scan LRU too.
+        pb.invalidate_layout_and_pivot_caches();
+        assert!(pb.font_scan_lru.is_empty());
     }
 }
