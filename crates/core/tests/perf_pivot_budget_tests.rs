@@ -741,4 +741,3 @@ fn capture_and_build_rect_deltas_fast_respects_explicit_style_zero_over_inherite
     assert_eq!((deltas[0].row, deltas[0].col), (1, 1));
     assert_eq!((deltas[0].before_style, deltas[0].after_style), (0, col_st));
 }
-
