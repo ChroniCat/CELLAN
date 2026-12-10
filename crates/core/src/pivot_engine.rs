@@ -499,7 +499,7 @@ impl TopNFilter {
 
     /// WPS includes ties at the boundary. Blank measures follow all numeric
     /// measures in either direction and can be included if the target is unreachable.
-    fn retain(&self, group: &mut Vec<(Vec<String>, Option<f64>)>) {
+    fn retain<T>(&self, group: &mut Vec<(T, Option<f64>)>) {
         group.sort_unstable_by(|(_, a), (_, b)| match (a, b) {
             (Some(a), Some(b)) => match self.kind {
                 TopNKind::Top => b.total_cmp(a),
@@ -1028,18 +1028,84 @@ impl PivotGridMeta {
     }
 
     pub fn record_written_styles(&mut self, sheet: &Sheet) {
-        let h = self.rect.2.saturating_sub(self.rect.0) + 1;
-        let w = self.rect.3.saturating_sub(self.rect.1) + 1;
+        let (r0, c0, r1, c1) = self.rect;
+        if r1 < r0 || c1 < c0 {
+            self.written_style_ids.clear();
+            self.written_stride = 0;
+            return;
+        }
+        let h = r1 - r0 + 1;
+        let w = c1 - c0 + 1;
         let total = (h as usize).saturating_mul(w as usize);
         if total == 0 || total > 2_000_000 {
             self.written_style_ids.clear();
             self.written_stride = 0;
             return;
         }
-        let mut ids = Vec::with_capacity(total);
-        for r in self.rect.0..=self.rect.2 {
-            for c in self.rect.1..=self.rect.3 {
-                ids.push(sheet.style_of(r, c));
+        let stride = w as usize;
+        let mut ids = vec![0u16; total];
+        let has_row_styles = !sheet.row_styles.is_empty();
+        let p_lo = r0 / PAGE_ROWS;
+        let p_hi = r1 / PAGE_ROWS;
+        for rel_c in 0..stride {
+            let col = c0 + rel_c as u32;
+            let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+            for pi in p_lo..=p_hi {
+                let base = pi * PAGE_ROWS;
+                let lo = r0.saturating_sub(base) as usize;
+                let hi = (r1 - base).min(PAGE_ROWS - 1) as usize;
+                match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+                    Some(StyleColumn::Uniform(sid)) => {
+                        let sid = *sid;
+                        if sid != 0 {
+                            for r_off in lo..=hi {
+                                let rel_r = (base + r_off as u32 - r0) as usize;
+                                ids[rel_r * stride + rel_c] = sid;
+                            }
+                        }
+                    }
+                    Some(StyleColumn::Sparse { rows, ids: sparse_ids }) => {
+                        let lo_w = lo / 64;
+                        let lo_b = lo % 64;
+                        let mut rank = rows[..lo_w].iter().map(|w| w.count_ones()).sum::<u32>()
+                            + (rows[lo_w] & ((1u64 << lo_b) - 1)).count_ones();
+                        for r_off in lo..=hi {
+                            let w_idx = r_off / 64;
+                            let bit = 1u64 << (r_off % 64);
+                            let sid = if (rows[w_idx] & bit) != 0 {
+                                let v = sparse_ids[rank as usize];
+                                rank += 1;
+                                v
+                            } else if has_row_styles {
+                                let abs_r = base + r_off as u32;
+                                sheet.row_styles.get(&abs_r).copied().unwrap_or(col_fb)
+                            } else {
+                                col_fb
+                            };
+                            if sid != 0 {
+                                let rel_r = (base + r_off as u32 - r0) as usize;
+                                ids[rel_r * stride + rel_c] = sid;
+                            }
+                        }
+                    }
+                    None => {
+                        if has_row_styles {
+                            for r_off in lo..=hi {
+                                let abs_r = base + r_off as u32;
+                                let sid = sheet.row_styles.get(&abs_r).copied().unwrap_or(col_fb);
+                                if sid != 0 {
+                                    let rel_r = (abs_r - r0) as usize;
+                                    ids[rel_r * stride + rel_c] = sid;
+                                }
+                            }
+                        } else if col_fb != 0 {
+                            for r_off in lo..=hi {
+                                let rel_r = (base + r_off as u32 - r0) as usize;
+                                ids[rel_r * stride + rel_c] = col_fb;
+                            }
+                        }
+                    }
+                }
             }
         }
         self.written_style_ids = ids;
@@ -1198,6 +1264,62 @@ impl PivotTableModel {
             || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))
     }
 
+    /// Lightweight clone for `compute_table*`: avoids deep-cloning 10k+ row `last_meta` arrays
+    /// while preserving the only `last_meta` inputs consumed by computation (`theme_accent_palette`, `date_styles`).
+    pub fn clone_for_compute(&self) -> Self {
+        let mut last_meta = PivotGridMeta::default();
+        last_meta.theme_accent_palette = self.last_meta.theme_accent_palette;
+        last_meta.date_styles = self.last_meta.date_styles.clone();
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            source_sheet: self.source_sheet.clone(),
+            source_sheet_id: self.source_sheet_id,
+            target_sheet: self.target_sheet,
+            anchor: self.anchor,
+            rect: self.rect,
+            spec: self.spec.clone(),
+            options: self.options.clone(),
+            last_source_rev: self.last_source_rev,
+            imported_part: self.imported_part.clone(),
+            imported_cache: self.imported_cache.clone(),
+            source_name: self.source_name.clone(),
+            modified: self.modified,
+            preserved_formats_xml: self.preserved_formats_xml.clone(),
+            preserved_cf_xml: self.preserved_cf_xml.clone(),
+            preserved_chart_formats_xml: self.preserved_chart_formats_xml.clone(),
+            last_meta,
+        }
+    }
+
+    /// Lightweight clone for `write_table_styled`: preserves `anchor` and `label_merges`
+    /// needed to clear previous label merges without deep-cloning 10k+ row metadata.
+    pub fn clone_for_write(&self) -> Self {
+        let mut last_meta = PivotGridMeta::default();
+        last_meta.anchor = self.last_meta.anchor;
+        last_meta.label_merges = self.last_meta.label_merges.clone();
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            source_sheet: self.source_sheet.clone(),
+            source_sheet_id: self.source_sheet_id,
+            target_sheet: self.target_sheet,
+            anchor: self.anchor,
+            rect: self.rect,
+            spec: self.spec.clone(),
+            options: self.options.clone(),
+            last_source_rev: self.last_source_rev,
+            imported_part: self.imported_part.clone(),
+            imported_cache: self.imported_cache.clone(),
+            source_name: self.source_name.clone(),
+            modified: self.modified,
+            preserved_formats_xml: self.preserved_formats_xml.clone(),
+            preserved_cf_xml: self.preserved_cf_xml.clone(),
+            preserved_chart_formats_xml: self.preserved_chart_formats_xml.clone(),
+            last_meta,
+        }
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         let opt_str = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
         let paths = |v: &[Vec<String>]| -> usize {
@@ -1308,24 +1430,79 @@ impl PivotTableModel {
         };
         let stride = self.last_meta.written_stride as usize;
         let (r0, c0, r1, c1) = self.last_meta.rect;
-        for r in r0..=r1 {
+        if r1 < r0 || c1 < c0 {
+            return overrides;
+        }
+        let written = &self.last_meta.written_style_ids;
+        let has_row_styles = !sheet.row_styles.is_empty();
+        let p_lo = r0 / PAGE_ROWS;
+        let p_hi = r1 / PAGE_ROWS;
+        let mut check_cell = |r: u32, c: u32, actual: u16| {
             let rel_r = (r - r0) as usize;
-            for c in c0..=c1 {
-                let rel_c = (c - c0) as usize;
-                let Some(&expected) = self.last_meta.written_style_ids.get(rel_r * stride + rel_c) else {
-                    continue;
-                };
-                let actual = sheet.style_of(r, c);
-                if actual == expected {
-                    continue;
-                }
-                let Some(key) = self.last_meta.style_key_at(r, c) else {
-                    continue;
-                };
-                if actual == 0 {
-                    overrides.remove(&key);
-                } else {
-                    overrides.insert(key, styles.get(actual).clone());
+            let rel_c = (c - c0) as usize;
+            let Some(&expected) = written.get(rel_r * stride + rel_c) else {
+                return;
+            };
+            if actual == expected {
+                return;
+            }
+            let Some(key) = self.last_meta.style_key_at(r, c) else {
+                return;
+            };
+            if actual == 0 {
+                overrides.remove(&key);
+            } else {
+                overrides.insert(key, styles.get(actual).clone());
+            }
+        };
+        for col in c0..=c1 {
+            let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+            for pi in p_lo..=p_hi {
+                let base = pi * PAGE_ROWS;
+                let lo = r0.saturating_sub(base) as usize;
+                let hi = (r1 - base).min(PAGE_ROWS - 1) as usize;
+                match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+                    Some(StyleColumn::Uniform(sid)) => {
+                        let sid = *sid;
+                        for r_off in lo..=hi {
+                            check_cell(base + r_off as u32, col, sid);
+                        }
+                    }
+                    Some(StyleColumn::Sparse { rows, ids: sparse_ids }) => {
+                        let lo_w = lo / 64;
+                        let lo_b = lo % 64;
+                        let mut rank = rows[..lo_w].iter().map(|w| w.count_ones()).sum::<u32>()
+                            + (rows[lo_w] & ((1u64 << lo_b) - 1)).count_ones();
+                        for r_off in lo..=hi {
+                            let abs_r = base + r_off as u32;
+                            let w_idx = r_off / 64;
+                            let bit = 1u64 << (r_off % 64);
+                            let actual = if (rows[w_idx] & bit) != 0 {
+                                let v = sparse_ids[rank as usize];
+                                rank += 1;
+                                v
+                            } else if has_row_styles {
+                                sheet.row_styles.get(&abs_r).copied().unwrap_or(col_fb)
+                            } else {
+                                col_fb
+                            };
+                            check_cell(abs_r, col, actual);
+                        }
+                    }
+                    None => {
+                        if has_row_styles {
+                            for r_off in lo..=hi {
+                                let abs_r = base + r_off as u32;
+                                let actual =
+                                    sheet.row_styles.get(&abs_r).copied().unwrap_or(col_fb);
+                                check_cell(abs_r, col, actual);
+                            }
+                        } else {
+                            for r_off in lo..=hi {
+                                check_cell(base + r_off as u32, col, col_fb);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2273,9 +2450,11 @@ pub fn custom_list_rank(caption: &str) -> Option<(usize, i64)> {
     if t.is_empty() {
         return None;
     }
-    let low = t.to_ascii_lowercase();
     for (li, list) in LISTS.iter().enumerate() {
-        if let Some(pos) = list.iter().position(|&item| item == t || item == low) {
+        if let Some(pos) = list
+            .iter()
+            .position(|&item| item == t || item.eq_ignore_ascii_case(t))
+        {
             return Some((li, pos as i64));
         }
     }
@@ -3572,115 +3751,157 @@ pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
     false
 }
 
-/// 统计源表某列各去重透视项的记录行数（超出 `max_rows` 行时跳过以保证超大数据表瞬时弹出）。
-pub fn distinct_field_item_counts(
+/// 单趟列式扫描源表某列得到的去重项、可选计数与日期列判定摘要（避免筛选弹窗打开时重复 3 趟全表扫描）。
+#[derive(Clone, Debug, Default)]
+pub struct DistinctFieldItemsSummary {
+    pub items: Vec<DistinctFieldItem>,
+    pub item_counts: HashMap<String, u32>,
+    pub is_date_col: bool,
+}
+
+fn collect_distinct_field_summary(
     sheet: &Sheet,
     styles: Option<&StyleTable>,
     source: (u32, u32, u32, u32),
     col: u32,
     group: &GroupBy,
-    max_rows: usize,
-) -> HashMap<String, u32> {
+    want_items: bool,
+    count_max_rows: usize,
+    want_date_check: bool,
+) -> DistinctFieldItemsSummary {
     let (r1, _, r2, _) = source;
     let first = r1.saturating_add(1);
     if first > r2 {
-        return HashMap::new();
+        return DistinctFieldItemsSummary::default();
     }
     let scan_r2 = sheet
         .used_bounds()
         .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+    let populated_rows = if first <= scan_r2 {
+        (scan_r2 - first + 1) as usize
+    } else {
+        0
+    };
+    let want_counts =
+        count_max_rows > 0 && populated_rows > 0 && populated_rows <= count_max_rows;
+    if !want_items && !want_counts && !want_date_check {
+        return DistinctFieldItemsSummary::default();
+    }
+    let total_rows = (r2 - first + 1) as usize;
     if first > scan_r2 {
-        return HashMap::new();
+        let items = if want_items {
+            vec![DistinctFieldItem {
+                key: member_key(&Value::Empty, group),
+                label: "(空白)".into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        return DistinctFieldItemsSummary {
+            items,
+            item_counts: HashMap::new(),
+            is_date_col: false,
+        };
     }
-    let populated_rows = (scan_r2 - first + 1) as usize;
-    if populated_rows > max_rows {
-        return HashMap::new();
-    }
-    let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    let mut non_empty = 0usize;
-    for r in first..=scan_r2 {
-        let v = sheet.value_ref(r, col);
-        if matches!(v.as_ref(), Value::Empty) {
-            continue;
-        }
-        non_empty += 1;
-        let k = cached_source_key(sheet, date_styles.as_ref(), r, col, group);
-        *counts.entry(k).or_insert(0) += 1;
-    }
-    let blank_rows = populated_rows.saturating_sub(non_empty);
-    if blank_rows > 0 {
-        let blank_key = member_key(&Value::Empty, group);
-        *counts.entry(blank_key).or_insert(0) += blank_rows.min(u32::MAX as usize) as u32;
-    }
-    counts
-}
 
-/// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
-pub fn distinct_field_items_with_styles(
-    sheet: &Sheet,
-    styles: Option<&StyleTable>,
-    source: (u32, u32, u32, u32),
-    col: u32,
-    group: &GroupBy,
-) -> Vec<DistinctFieldItem> {
-    let (r1, _, r2, _) = source;
-    let first = r1.saturating_add(1);
-    if first > r2 {
-        return Vec::new();
-    }
     let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
     let any_date_style = date_styles.as_ref().is_some_and(|ds| ds.has_dates());
     let any_row_date = any_date_style
         && date_styles.as_ref().is_some_and(|ds| {
             sheet.row_styles.values().any(|&sid| ds.contains(sid))
         });
-    let total_rows = (r2 - first + 1) as usize;
     let is_plain_group = *group == GroupBy::None;
+
     struct DistinctCollector<'a> {
         group: &'a GroupBy,
         is_plain: bool,
+        want_items: bool,
+        want_counts: bool,
+        want_date_check: bool,
         direct: Vec<(Option<f64>, DistinctFieldItem)>,
-        map: FxHashMap<String, (String, Option<f64>)>,
-        seen_ptrs: FxHashSet<usize>,
-        seen_text: FxHashSet<&'a str>,
-        seen_num_bits: FxHashSet<u64>,
-        seen_date_bits: FxHashSet<u64>,
-        seen_bool: [bool; 2],
-        seen_errs: Vec<crate::formula::ErrKind>,
+        direct_counts: Vec<u32>,
+        key_to_slot: FxHashMap<String, u32>,
+        seen_ptrs: FxHashMap<usize, u32>,
+        seen_text: FxHashMap<&'a str, u32>,
+        seen_num_bits: FxHashMap<u64, u32>,
+        seen_date_bits: FxHashMap<u64, u32>,
+        seen_bool: [Option<u32>; 2],
+        seen_errs: Vec<(crate::formula::ErrKind, u32)>,
         has_blank: bool,
+        date_nums: usize,
+        other_nums: usize,
     }
     impl<'a> DistinctCollector<'a> {
-        fn insert_key(&mut self, k: String) {
-            let date_info = crate::pivot::member_date(&k)
-                .and_then(|n| Some((format_date_serial_label(n)?, n)));
-            if self.is_plain {
-                let (label, serial) = match date_info {
-                    Some((formatted, s)) => (formatted, Some(s)),
-                    None => (member_caption(&k).into_owned(), None),
-                };
-                self.direct.push((serial, DistinctFieldItem { key: k, label }));
-                return;
+        #[inline]
+        fn bump_count(&mut self, slot: u32, weight: u32) {
+            if self.want_counts {
+                let c = &mut self.direct_counts[slot as usize];
+                *c = c.saturating_add(weight);
             }
-            match self.map.get_mut(&k) {
-                Some(entry) => {
-                    if entry.1.is_none()
-                        && let Some((formatted, serial)) = date_info
-                    {
-                        entry.0 = formatted;
-                        entry.1 = Some(serial);
-                    }
-                }
-                None => {
-                    let (label, serial) = match date_info {
-                        Some((formatted, s)) => (formatted, Some(s)),
-                        None => (member_caption(&k).into_owned(), None),
-                    };
-                    self.map.insert(k, (label, serial));
+        }
+        #[inline]
+        fn record_date_sample(&mut self, n: f64, is_date_style: bool) {
+            if self.want_date_check && self.date_nums + self.other_nums < 128 {
+                if is_date_style && (1.0..2_958_466.0).contains(&n) {
+                    self.date_nums += 1;
+                } else {
+                    self.other_nums += 1;
                 }
             }
         }
-        fn visit_num(&mut self, n: f64, is_date_style: bool) {
+        fn insert_key(&mut self, k: String, weight: u32) -> u32 {
+            let date_info = if self.want_items {
+                crate::pivot::member_date(&k)
+                    .and_then(|n| Some((format_date_serial_label(n)?, n)))
+            } else {
+                None
+            };
+            if self.is_plain {
+                let (label, serial) = if self.want_items {
+                    match date_info {
+                        Some((formatted, s)) => (formatted, Some(s)),
+                        None => (member_caption(&k).into_owned(), None),
+                    }
+                } else {
+                    (String::new(), None)
+                };
+                let slot = self.direct.len() as u32;
+                self.direct.push((serial, DistinctFieldItem { key: k, label }));
+                if self.want_counts {
+                    self.direct_counts.push(weight);
+                }
+                return slot;
+            }
+            if let Some(&slot) = self.key_to_slot.get(&k) {
+                if self.want_items
+                    && self.direct[slot as usize].0.is_none()
+                    && let Some((formatted, serial)) = date_info
+                {
+                    self.direct[slot as usize].0 = Some(serial);
+                    self.direct[slot as usize].1.label = formatted;
+                }
+                self.bump_count(slot, weight);
+                return slot;
+            }
+            let (label, serial) = if self.want_items {
+                match date_info {
+                    Some((formatted, s)) => (formatted, Some(s)),
+                    None => (member_caption(&k).into_owned(), None),
+                }
+            } else {
+                (String::new(), None)
+            };
+            let slot = self.direct.len() as u32;
+            self.key_to_slot.insert(k.clone(), slot);
+            self.direct.push((serial, DistinctFieldItem { key: k, label }));
+            if self.want_counts {
+                self.direct_counts.push(weight);
+            }
+            slot
+        }
+        #[inline]
+        fn visit_num(&mut self, n: f64, is_date_style: bool, weight: u32) {
+            self.record_date_sample(n, is_date_style);
             let bits = if n == 0.0 {
                 0u64
             } else if n.is_nan() {
@@ -3690,67 +3911,95 @@ pub fn distinct_field_items_with_styles(
             };
             let is_date = is_date_style && crate::formula::serial_to_date_pub(n).is_some();
             if is_date {
-                if !self.seen_date_bits.insert(bits) {
+                if let Some(&slot) = self.seen_date_bits.get(&bits) {
+                    self.bump_count(slot, weight);
                     return;
                 }
-            } else if !self.seen_num_bits.insert(bits) {
-                return;
+                let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, true);
+                let slot = self.insert_key(k, weight);
+                self.seen_date_bits.insert(bits, slot);
+            } else {
+                if let Some(&slot) = self.seen_num_bits.get(&bits) {
+                    self.bump_count(slot, weight);
+                    return;
+                }
+                let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, false);
+                let slot = self.insert_key(k, weight);
+                self.seen_num_bits.insert(bits, slot);
             }
-            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, is_date);
-            self.insert_key(k);
         }
-        fn visit_val(&mut self, v: &'a Value, is_date_style: bool) {
+        #[inline]
+        fn visit_val(&mut self, v: &'a Value, is_date_style: bool, weight: u32) {
             match v {
                 Value::Empty => {
                     self.has_blank = true;
                 }
-                Value::Number(n) => self.visit_num(*n, is_date_style),
+                Value::Number(n) => self.visit_num(*n, is_date_style, weight),
                 Value::Text(s) => {
-                    if Arc::strong_count(s) > 1 {
-                        let ptr = Arc::as_ptr(s) as *const () as usize;
-                        if !self.seen_ptrs.insert(ptr) {
-                            return;
-                        }
-                    }
-                    if !self.seen_text.insert(s.as_ref()) {
+                    let shared_ptr = (Arc::strong_count(s) > 1)
+                        .then(|| Arc::as_ptr(s) as *const () as usize);
+                    if let Some(ptr) = shared_ptr
+                        && let Some(&slot) = self.seen_ptrs.get(&ptr)
+                    {
+                        self.bump_count(slot, weight);
                         return;
                     }
-                    if self.is_plain {
+                    if let Some(&slot) = self.seen_text.get(s.as_ref()) {
+                        if let Some(ptr) = shared_ptr {
+                            self.seen_ptrs.insert(ptr, slot);
+                        }
+                        self.bump_count(slot, weight);
+                        return;
+                    }
+                    let slot = if self.is_plain {
                         let key = crate::pivot::typed_member_key(v, self.group, false);
-                        let label = if s.is_empty() {
+                        let label = if !self.want_items {
+                            String::new()
+                        } else if s.is_empty() {
                             "(空白)".to_owned()
                         } else {
                             s.to_string()
                         };
+                        let slot = self.direct.len() as u32;
                         self.direct.push((None, DistinctFieldItem { key, label }));
+                        if self.want_counts {
+                            self.direct_counts.push(weight);
+                        }
+                        slot
                     } else {
                         let k = crate::pivot::typed_member_key(v, self.group, false);
-                        self.insert_key(k);
+                        self.insert_key(k, weight)
+                    };
+                    self.seen_text.insert(s.as_ref(), slot);
+                    if let Some(ptr) = shared_ptr {
+                        self.seen_ptrs.insert(ptr, slot);
                     }
                 }
                 Value::Bool(b) => {
                     let idx = usize::from(*b);
-                    if self.seen_bool[idx] {
+                    if let Some(slot) = self.seen_bool[idx] {
+                        self.bump_count(slot, weight);
                         return;
                     }
-                    self.seen_bool[idx] = true;
                     let k = crate::pivot::typed_member_key(v, self.group, false);
-                    self.insert_key(k);
+                    let slot = self.insert_key(k, weight);
+                    self.seen_bool[idx] = Some(slot);
                 }
                 Value::Error(e) => {
-                    if self.seen_errs.contains(e) {
+                    if let Some(&(_, slot)) = self.seen_errs.iter().find(|(ek, _)| ek == e) {
+                        self.bump_count(slot, weight);
                         return;
                     }
-                    self.seen_errs.push(*e);
                     let k = crate::pivot::typed_member_key(v, self.group, false);
-                    self.insert_key(k);
+                    let slot = self.insert_key(k, weight);
+                    self.seen_errs.push((*e, slot));
                 }
             }
         }
     }
 
     let p_lo = first / PAGE_ROWS;
-    let p_hi = r2 / PAGE_ROWS;
+    let p_hi = scan_r2 / PAGE_ROWS;
     let mut est_high_card = 0usize;
     if is_plain_group
         && let Some((_, first_page)) = sheet.cells().iter_pages_in(p_lo, p_hi).next()
@@ -3759,21 +4008,27 @@ pub fn distinct_field_items_with_styles(
         && !vs.is_dict_text()
         && vs.occupied_count() > 128
     {
-        est_high_card = total_rows.min(131_072);
+        est_high_card = populated_rows.min(131_072);
     }
 
     let mut col_acc = DistinctCollector {
         group,
         is_plain: is_plain_group,
+        want_items,
+        want_counts,
+        want_date_check: want_date_check && any_date_style,
         direct: Vec::with_capacity(est_high_card),
-        map: Default::default(),
+        direct_counts: Vec::with_capacity(if want_counts { est_high_card } else { 0 }),
+        key_to_slot: Default::default(),
         seen_ptrs: Default::default(),
-        seen_text: FxHashSet::with_capacity_and_hasher(est_high_card, Default::default()),
+        seen_text: FxHashMap::with_capacity_and_hasher(est_high_card, Default::default()),
         seen_num_bits: Default::default(),
         seen_date_bits: Default::default(),
-        seen_bool: [false; 2],
+        seen_bool: [None; 2],
         seen_errs: Vec::new(),
         has_blank: false,
+        date_nums: 0,
+        other_nums: 0,
     };
     let mut non_empty_rows = 0usize;
 
@@ -3798,7 +4053,7 @@ pub fn distinct_field_items_with_styles(
         };
         let base = pi * PAGE_ROWS;
         let lo = first.saturating_sub(base) as usize;
-        let end = ((r2 - base) as usize + 1).min(slab.len());
+        let end = ((scan_r2 - base) as usize + 1).min(slab.len());
         if lo >= end {
             continue;
         }
@@ -3847,24 +4102,22 @@ pub fn distinct_field_items_with_styles(
                                 .as_ref()
                                 .is_some_and(|ds| ds.contains(sheet.style_of(base + r_off as u32, col))),
                         };
-                        col_acc.visit_num(ns.values[r_off], is_d);
+                        col_acc.visit_num(ns.values[r_off], is_d, 1);
                     }
                 }
             }
             ColSlab::Values(vs) => {
                 if let Some((codes, dict)) = vs.dict_text() {
-                    non_empty_rows += crate::store::NumberSlab::present_count_in(
-                        &vs.present,
-                        lo,
-                        end - lo,
-                    );
-                    let mut seen_codes = [false; 129];
+                    let mut code_counts = [0u32; 129];
                     for &code in &codes[lo..end] {
-                        seen_codes[code as usize] = true;
+                        code_counts[code as usize] += 1;
                     }
-                    for (code, seen) in seen_codes.iter().enumerate().take(dict.len()).skip(1) {
-                        if *seen {
-                            col_acc.visit_val(&dict[code], false);
+                    for (code, &cnt) in code_counts.iter().enumerate().take(dict.len()).skip(1) {
+                        if cnt > 0 {
+                            if !matches!(dict[code], Value::Empty) {
+                                non_empty_rows += cnt as usize;
+                            }
+                            col_acc.visit_val(&dict[code], false, cnt);
                         }
                     }
                 } else {
@@ -3892,7 +4145,7 @@ pub fn distinct_field_items_with_styles(
                                             ds.contains(sheet.style_of(base + r_off as u32, col))
                                         }),
                                     };
-                                col_acc.visit_val(v, is_d);
+                                col_acc.visit_val(v, is_d, 1);
                             }
                         }
                     }
@@ -3924,24 +4177,48 @@ pub fn distinct_field_items_with_styles(
                                         ds.contains(sheet.style_of(base + r_off as u32, col))
                                     }),
                                 };
-                            col_acc.visit_val(&cell.value, is_d);
+                            col_acc.visit_val(&cell.value, is_d, 1);
                         }
                     }
                 }
             }
         }
     }
-    let has_blank = col_acc.has_blank || non_empty_rows < total_rows;
 
-    let items: Vec<(Option<f64>, DistinctFieldItem)> = if is_plain_group {
-        col_acc.direct
+    let is_date_col = want_date_check
+        && any_date_style
+        && col_acc.date_nums > 0
+        && col_acc.date_nums * 2 >= (col_acc.date_nums + col_acc.other_nums);
+
+    let mut item_counts = if want_counts {
+        let mut counts: HashMap<String, u32> = HashMap::with_capacity(col_acc.direct.len() + 1);
+        for ((_, it), cnt) in col_acc.direct.iter().zip(&col_acc.direct_counts) {
+            if *cnt > 0 {
+                let entry = counts.entry(it.key.clone()).or_insert(0);
+                *entry = entry.saturating_add(*cnt);
+            }
+        }
+        let blank_rows = populated_rows.saturating_sub(non_empty_rows);
+        if blank_rows > 0 {
+            let blank_key = member_key(&Value::Empty, group);
+            let entry = counts.entry(blank_key).or_insert(0);
+            *entry = entry.saturating_add(blank_rows.min(u32::MAX as usize) as u32);
+        }
+        counts
     } else {
-        col_acc
-            .map
-            .into_iter()
-            .map(|(key, (label, serial))| (serial, DistinctFieldItem { key, label }))
-            .collect()
+        HashMap::new()
     };
+
+    if !want_items {
+        return DistinctFieldItemsSummary {
+            items: Vec::new(),
+            item_counts,
+            is_date_col,
+        };
+    }
+
+    let has_blank = col_acc.has_blank || non_empty_rows < total_rows;
+    let items = col_acc.direct;
     let n_items = items.len();
 
     // Only compute zh-CN sort keys for non-numeric/non-date items, batched into one flat arena
@@ -4035,7 +4312,48 @@ pub fn distinct_field_items_with_styles(
             label: "(空白)".into(),
         });
     }
-    out
+    let _ = &mut item_counts;
+    DistinctFieldItemsSummary {
+        items: out,
+        item_counts,
+        is_date_col,
+    }
+}
+
+/// 单趟列式提取源表某列的去重透视项、记录行数统计以及日期列判定（供透视表筛选弹窗一次完成）。
+pub fn distinct_field_items_with_counts_and_date(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+    count_max_rows: usize,
+) -> DistinctFieldItemsSummary {
+    collect_distinct_field_summary(sheet, styles, source, col, group, true, count_max_rows, true)
+}
+
+/// 统计源表某列各去重透视项的记录行数（超出 `max_rows` 行时跳过以保证超大数据表瞬时弹出）。
+pub fn distinct_field_item_counts(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+    max_rows: usize,
+) -> HashMap<String, u32> {
+    collect_distinct_field_summary(sheet, styles, source, col, group, false, max_rows, false)
+        .item_counts
+}
+
+/// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
+pub fn distinct_field_items_with_styles(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+) -> Vec<DistinctFieldItem> {
+    collect_distinct_field_summary(sheet, styles, source, col, group, true, 0, false).items
 }
 
 /// 返回源表某列按分组方式归一后的所有去重标签（已按拼音排序，供筛选器与切片器使用）
@@ -4051,6 +4369,7 @@ pub fn distinct_field_values(
         .collect()
 }
 
+#[cfg(test)]
 fn compare_members(
     a: &str, b: &str, sort_a: &PivotCaptionSortKey, sort_b: &PivotCaptionSortKey,
 ) -> std::cmp::Ordering {
@@ -4448,6 +4767,245 @@ impl AxisPathId {
 
 type PivotCellBucket = (Vec<RichAcc>, Vec<f64>, usize);
 
+#[inline]
+fn merge_pivot_bucket(dst: &mut PivotCellBucket, src: &PivotCellBucket) {
+    dst.2 += src.2;
+    for (d, s) in dst.0.iter_mut().zip(src.0.iter()) {
+        d.merge(s);
+    }
+    for (d, s) in dst.1.iter_mut().zip(src.1.iter()) {
+        *d += *s;
+    }
+}
+
+/// Compact per-row column-bucket storage.
+/// Avoids allocating an inner `BTreeMap`/`HashMap` for every row when `cols` is empty
+/// (the common 1-column-slot case) or when a row only populates a single column member.
+#[derive(Default)]
+enum RowCols {
+    #[default]
+    Empty,
+    Single(Vec<String>, PivotCellBucket),
+    Multi(FxHashMap<Vec<String>, PivotCellBucket>),
+}
+
+impl RowCols {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, _) => false,
+            Self::Multi(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &[String]) -> Option<&PivotCellBucket> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, b) => (k.as_slice() == key).then_some(b),
+            Self::Multi(m) => m.get(key),
+        }
+    }
+
+    #[inline]
+    fn single_bucket(&self) -> Option<&PivotCellBucket> {
+        match self {
+            Self::Single(_, b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: Vec<String>,
+        make: impl FnOnce() -> PivotCellBucket,
+    ) -> &mut PivotCellBucket {
+        match self {
+            Self::Empty => {
+                *self = Self::Single(key, make());
+                match self {
+                    Self::Single(_, b) => b,
+                    _ => unreachable!(),
+                }
+            }
+            Self::Single(existing_k, _) if *existing_k == key => match self {
+                Self::Single(_, b) => b,
+                _ => unreachable!(),
+            },
+            Self::Single(_, _) => {
+                let prev = std::mem::take(self);
+                let mut map: FxHashMap<Vec<String>, PivotCellBucket> =
+                    FxHashMap::with_capacity_and_hasher(2, Default::default());
+                if let Self::Single(k0, b0) = prev {
+                    map.insert(k0, b0);
+                }
+                *self = Self::Multi(map);
+                match self {
+                    Self::Multi(m) => m.entry(key).or_insert_with(make),
+                    _ => unreachable!(),
+                }
+            }
+            Self::Multi(m) => m.entry(key).or_insert_with(make),
+        }
+    }
+
+    fn insert_or_merge(&mut self, key: Vec<String>, bucket: PivotCellBucket) {
+        match self {
+            Self::Empty => {
+                *self = Self::Single(key, bucket);
+            }
+            Self::Single(existing_k, existing_b) if *existing_k == key => {
+                merge_pivot_bucket(existing_b, &bucket);
+            }
+            Self::Single(_, _) => {
+                let prev = std::mem::take(self);
+                let mut map: FxHashMap<Vec<String>, PivotCellBucket> =
+                    FxHashMap::with_capacity_and_hasher(2, Default::default());
+                if let Self::Single(k0, b0) = prev {
+                    map.insert(k0, b0);
+                }
+                map.insert(key, bucket);
+                *self = Self::Multi(map);
+            }
+            Self::Multi(m) => {
+                if let Some(existing) = m.get_mut(&key) {
+                    merge_pivot_bucket(existing, &bucket);
+                } else {
+                    m.insert(key, bucket);
+                }
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &RowCols, make: &impl Fn() -> PivotCellBucket) {
+        match other {
+            Self::Empty => {}
+            Self::Single(k, b) => match self {
+                Self::Empty => {
+                    let mut nb = make();
+                    merge_pivot_bucket(&mut nb, b);
+                    *self = Self::Single(k.clone(), nb);
+                }
+                Self::Single(ek, eb) if ek == k => {
+                    merge_pivot_bucket(eb, b);
+                }
+                _ => {
+                    let entry = self.get_or_insert_with(k.clone(), make);
+                    merge_pivot_bucket(entry, b);
+                }
+            },
+            Self::Multi(om) => {
+                for (k, b) in om {
+                    let entry = self.get_or_insert_with(k.clone(), make);
+                    merge_pivot_bucket(entry, b);
+                }
+            }
+        }
+    }
+
+    fn retain_keys(&mut self, pred: impl Fn(&Vec<String>) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, _) => {
+                if !pred(k) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Multi(m) => {
+                m.retain(|k, _| pred(k));
+                if m.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(&Vec<String>, &PivotCellBucket)) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, b) => f(k, b),
+            Self::Multi(m) => {
+                for (k, b) in m {
+                    f(k, b);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn total_records(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_, b) => b.2,
+            Self::Multi(m) => m.values().map(|b| b.2).sum(),
+        }
+    }
+
+    fn from_map(map: FxHashMap<Vec<String>, PivotCellBucket>) -> Self {
+        match map.len() {
+            0 => Self::Empty,
+            1 => {
+                let (k, b) = map.into_iter().next().unwrap();
+                Self::Single(k, b)
+            }
+            _ => Self::Multi(map),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RowStore {
+    rows: Vec<(Vec<String>, RowCols)>,
+    first_ord: Vec<usize>,
+    index: FxHashMap<Vec<String>, usize>,
+}
+
+impl RowStore {
+    fn reserve(&mut self, additional: usize) {
+        self.rows.reserve(additional);
+        self.first_ord.reserve(additional);
+        self.index.reserve(additional);
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index.len() == self.rows.len() {
+            return;
+        }
+        self.index.clear();
+        self.index.reserve(self.rows.len());
+        for (id, (p, _)) in self.rows.iter().enumerate() {
+            self.index.insert(p.clone(), id);
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, path: Vec<String>, ord: usize) -> usize {
+        if let Some(&id) = self.index.get(&path) {
+            if ord < self.first_ord[id] {
+                self.first_ord[id] = ord;
+            }
+            return id;
+        }
+        let id = self.rows.len();
+        self.index.insert(path.clone(), id);
+        self.rows.push((path, RowCols::Empty));
+        self.first_ord.push(ord);
+        id
+    }
+
+    #[inline]
+    fn push_unique(&mut self, path: Vec<String>, cols: RowCols, ord: usize, build_index: bool) {
+        let id = self.rows.len();
+        if build_index {
+            self.index.insert(path.clone(), id);
+        }
+        self.rows.push((path, cols));
+        self.first_ord.push(ord);
+    }
+}
+
 struct PivotChunkAgg {
     row_keys: Vec<Vec<String>>,
     col_keys: Vec<Vec<String>>,
@@ -4457,6 +5015,7 @@ struct PivotChunkAgg {
     col_paths: Vec<(AxisPathId, usize)>,
     col_first_single: Vec<usize>,
     col_first_empty: usize,
+    single_col_buckets: Vec<PivotCellBucket>,
     buckets: FxHashMap<u64, PivotCellBucket>,
     matched_row_count: usize,
 }
@@ -4700,13 +5259,11 @@ pub(crate) fn compute_table_inner(
         (accs, sums, 0)
     };
 
-    let mut data: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> = BTreeMap::new();
+    let mut data = RowStore::default();
     let track_hidden_for_subtotals = opts.subtotal_hidden_items
         && (row_hidden.iter().any(|h| !h.is_empty()) || col_hidden.iter().any(|h| !h.is_empty()));
-    let mut unfiltered_data: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
-        BTreeMap::new();
-    let mut row_first: HashMap<Vec<String>, usize> = HashMap::new();
-    let mut col_first: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut unfiltered_data = RowStore::default();
+    let mut col_first: FxHashMap<Vec<String>, usize> = Default::default();
 
     let first_row = r1.saturating_add(1);
     let source_row_count = if r2 >= first_row {
@@ -4716,15 +5273,7 @@ pub(crate) fn compute_table_inner(
     };
     let mut matched_row_count = 0usize;
 
-    let merge_bucket = |dst: &mut CellBucket, src: &CellBucket| {
-        dst.2 += src.2;
-        for (d, s) in dst.0.iter_mut().zip(src.0.iter()) {
-            d.merge(s);
-        }
-        for (d, s) in dst.1.iter_mut().zip(src.1.iter()) {
-            *d += *s;
-        }
-    };
+    let merge_bucket = merge_pivot_bucket;
 
     if track_hidden_for_subtotals {
         if first_row <= r2 {
@@ -4798,11 +5347,10 @@ pub(crate) fn compute_table_inner(
                 if !pass {
                     continue;
                 }
-                let ub = unfiltered_data
-                    .entry(rpath.clone())
-                    .or_default()
-                    .entry(cpath.clone())
-                    .or_insert_with(make_bucket);
+                let uid = unfiltered_data.get_or_insert(rpath.clone(), usize::MAX);
+                let ub = unfiltered_data.rows[uid]
+                    .1
+                    .get_or_insert_with(cpath.clone(), make_bucket);
                 ub.2 += 1;
                 for (vi, vf) in spec.values.iter().enumerate() {
                     let v = source_sheet.value_ref(r, vf.col);
@@ -4821,14 +5369,12 @@ pub(crate) fn compute_table_inner(
                 }
                 matched_row_count += 1;
                 let ord = matched_row_count;
-                row_first.entry(rpath.clone()).or_insert(ord);
-                col_first.entry(cpath.clone()).or_insert(ord);
+                if !col_first.contains_key(&cpath) {
+                    col_first.insert(cpath.clone(), ord);
+                }
 
-                let bucket = data
-                    .entry(rpath)
-                    .or_default()
-                    .entry(cpath)
-                    .or_insert_with(make_bucket);
+                let rid = data.get_or_insert(rpath, ord);
+                let bucket = data.rows[rid].1.get_or_insert_with(cpath, make_bucket);
                 bucket.2 += 1;
                 for (vi, vf) in spec.values.iter().enumerate() {
                     let v = source_sheet.value_ref(r, vf.col);
@@ -4960,6 +5506,8 @@ pub(crate) fn compute_table_inner(
                     let mut col_paths: Vec<(AxisPathId, usize)> = Vec::new();
                     let mut col_first_single: Vec<usize> = Vec::new();
                     let mut col_first_empty: usize = usize::MAX;
+                    let single_col_mode = col_encs.is_empty();
+                    let mut single_col_buckets: Vec<CellBucket> = Vec::new();
                     let mut buckets: FxHashMap<u64, CellBucket> = Default::default();
                     let mut chunk_matched = 0usize;
 
@@ -5535,8 +6083,16 @@ pub(crate) fn compute_table_inner(
                                     }
                                 };
 
-                                let bkey = ((r_idx as u64) << 32) | (c_idx as u64);
-                                let bucket = buckets.entry(bkey).or_insert_with(make_bucket);
+                                let bucket: &mut CellBucket = if single_col_mode {
+                                    let u = r_idx as usize;
+                                    if u >= single_col_buckets.len() {
+                                        single_col_buckets.resize_with(u + 1, make_bucket);
+                                    }
+                                    &mut single_col_buckets[u]
+                                } else {
+                                    let bkey = ((r_idx as u64) << 32) | (c_idx as u64);
+                                    buckets.entry(bkey).or_insert_with(make_bucket)
+                                };
                                 bucket.2 += 1;
 
                                 for vi in 0..base_val_count {
@@ -5617,6 +6173,7 @@ pub(crate) fn compute_table_inner(
                         col_paths,
                         col_first_single,
                         col_first_empty,
+                        single_col_buckets,
                         buckets,
                         matched_row_count: chunk_matched,
                     }
@@ -5662,11 +6219,37 @@ pub(crate) fn compute_table_inner(
 
             // Merge chunks in strictly ascending page order so `error` and `row_first`/`col_first`
             // are 100% deterministic and match row-by-row source order.
+            let single_col_mode = spec.cols.is_empty();
+            let non_empty_chunks = chunks
+                .iter()
+                .filter(|c| {
+                    if single_col_mode {
+                        !c.single_col_buckets.is_empty()
+                    } else {
+                        !c.buckets.is_empty()
+                    }
+                })
+                .count();
+            let need_row_index = non_empty_chunks > 1
+                || (spec.rows.len() == 1
+                    && opts.row_ext.first().is_some_and(|e| e.show_all_items));
+            let mut is_first_non_empty = true;
+
             for chunk in chunks {
                 matched_row_count += chunk.matched_row_count;
-                if chunk.buckets.is_empty() {
+                let chunk_empty = if single_col_mode {
+                    chunk.single_col_buckets.is_empty()
+                } else {
+                    chunk.buckets.is_empty()
+                };
+                if chunk_empty {
                     continue;
                 }
+                let n_chunk_rows = match spec.rows.len() {
+                    0 => 1,
+                    1 => chunk.row_keys[0].len(),
+                    _ => chunk.row_paths.len(),
+                };
                 let decode_rows = |r_idx: usize| -> (Vec<String>, usize) {
                     match spec.rows.len() {
                         0 => (Vec::new(), chunk.row_first_empty),
@@ -5685,6 +6268,45 @@ pub(crate) fn compute_table_inner(
                             (path, *first_r)
                         }
                     }
+                };
+
+                if single_col_mode {
+                    col_first
+                        .entry(Vec::new())
+                        .and_modify(|m| *m = (*m).min(chunk.col_first_empty))
+                        .or_insert(chunk.col_first_empty);
+                    if is_first_non_empty {
+                        data.reserve(chunk.single_col_buckets.len());
+                        for (r_idx, bucket) in chunk.single_col_buckets.into_iter().enumerate() {
+                            if bucket.2 == 0 {
+                                continue;
+                            }
+                            let (rpath, ord) = decode_rows(r_idx);
+                            data.push_unique(
+                                rpath,
+                                RowCols::Single(Vec::new(), bucket),
+                                ord,
+                                need_row_index,
+                            );
+                        }
+                        is_first_non_empty = false;
+                    } else {
+                        for (r_idx, bucket) in chunk.single_col_buckets.into_iter().enumerate() {
+                            if bucket.2 == 0 {
+                                continue;
+                            }
+                            let (rpath, ord) = decode_rows(r_idx);
+                            let rid = data.get_or_insert(rpath, ord);
+                            data.rows[rid].1.insert_or_merge(Vec::new(), bucket);
+                        }
+                    }
+                    continue;
+                }
+
+                let n_chunk_cols = match spec.cols.len() {
+                    0 => 1,
+                    1 => chunk.col_keys[0].len(),
+                    _ => chunk.col_paths.len(),
                 };
                 let decode_cols = |c_idx: usize| -> (Vec<String>, usize) {
                     match spec.cols.len() {
@@ -5706,38 +6328,36 @@ pub(crate) fn compute_table_inner(
                     }
                 };
 
-                let mut decoded_r: FxHashMap<u32, Vec<String>> = Default::default();
-                let mut decoded_c: FxHashMap<u32, Vec<String>> = Default::default();
-                for (bkey, bucket) in chunk.buckets {
-                    let r_idx = (bkey >> 32) as u32;
-                    let c_idx = bkey as u32;
-                    let rpath = decoded_r.entry(r_idx).or_insert_with(|| {
-                        let (p, ord) = decode_rows(r_idx as usize);
-                        row_first
-                            .entry(p.clone())
-                            .and_modify(|m| *m = (*m).min(ord))
-                            .or_insert(ord);
-                        p
-                    });
-                    let cpath = decoded_c.entry(c_idx).or_insert_with(|| {
-                        let (p, ord) = decode_cols(c_idx as usize);
+                let mut decoded_r: Vec<Option<usize>> = vec![None; n_chunk_rows];
+                let mut decoded_c: Vec<Option<Vec<String>>> = vec![None; n_chunk_cols];
+                let mut chunk_entries: Vec<(u64, CellBucket)> =
+                    chunk.buckets.into_iter().collect();
+                chunk_entries.sort_unstable_by_key(|(bkey, _)| *bkey);
+                if is_first_non_empty {
+                    data.reserve(n_chunk_rows);
+                    is_first_non_empty = false;
+                }
+                for (bkey, bucket) in chunk_entries {
+                    let r_idx = (bkey >> 32) as usize;
+                    let c_idx = (bkey as u32) as usize;
+                    let rid = match decoded_r[r_idx] {
+                        Some(id) => id,
+                        None => {
+                            let (p, ord) = decode_rows(r_idx);
+                            let id = data.get_or_insert(p, ord);
+                            decoded_r[r_idx] = Some(id);
+                            id
+                        }
+                    };
+                    let cpath = decoded_c[c_idx].get_or_insert_with(|| {
+                        let (p, ord) = decode_cols(c_idx);
                         col_first
                             .entry(p.clone())
                             .and_modify(|m| *m = (*m).min(ord))
                             .or_insert(ord);
                         p
                     });
-                    if let Some(cols_map) = data.get_mut(rpath) {
-                        if let Some(existing) = cols_map.get_mut(cpath) {
-                            merge_bucket(existing, &bucket);
-                        } else {
-                            cols_map.insert(cpath.clone(), bucket);
-                        }
-                    } else {
-                        let mut cols_map = BTreeMap::new();
-                        cols_map.insert(cpath.clone(), bucket);
-                        data.insert(rpath.clone(), cols_map);
-                    }
+                    data.rows[rid].1.insert_or_merge(cpath.clone(), bucket);
                 }
             }
         }
@@ -5783,26 +6403,49 @@ pub(crate) fn compute_table_inner(
         }
     };
 
-    // 汇总每个列路径的整列总计（供列排序与列 TopN）
-    let mut col_totals_map: HashMap<Vec<String>, CellBucket> = HashMap::new();
-    for cols_map in data.values() {
-        for (cp, b) in cols_map {
-            let entry = col_totals_map.entry(cp.clone()).or_insert_with(make_bucket);
-            merge_bucket(entry, b);
+    // 汇总每个列路径的整列总计（供列排序、列 TopN 与 Step 8 总计复用）
+    // 以及仅在存在列字段时构建每行总计向量（无列字段时直接 O(1) 读取单列桶）
+    let empty_bucket = make_bucket();
+    let mut col_totals_map: FxHashMap<Vec<String>, CellBucket> = FxHashMap::default();
+    let mut row_totals_vec: Vec<CellBucket> = Vec::new();
+    if spec.cols.is_empty() {
+        let mut all_b: Option<CellBucket> = None;
+        for (_, cols_map) in &data.rows {
+            if let Some(b) = cols_map.single_bucket() {
+                let acc = all_b.get_or_insert_with(make_bucket);
+                merge_bucket(acc, b);
+            } else {
+                cols_map.for_each(|_, b| {
+                    let acc = all_b.get_or_insert_with(make_bucket);
+                    merge_bucket(acc, b);
+                });
+            }
         }
-    }
-    // 汇总每个行路径的整行总计（供行排序与行 TopN）
-    let mut row_totals_map: HashMap<Vec<String>, CellBucket> = HashMap::new();
-    for (rp, cols_map) in &data {
-        let entry = row_totals_map.entry(rp.clone()).or_insert_with(make_bucket);
-        for b in cols_map.values() {
-            merge_bucket(entry, b);
+        if let Some(b) = all_b {
+            col_totals_map.insert(Vec::new(), b);
+        }
+    } else {
+        row_totals_vec.reserve(data.rows.len());
+        for (_, cols_map) in &data.rows {
+            let mut rtot = make_bucket();
+            cols_map.for_each(|cp, b| {
+                merge_bucket(&mut rtot, b);
+                if let Some(entry) = col_totals_map.get_mut(cp) {
+                    merge_bucket(entry, b);
+                } else {
+                    let mut nb = make_bucket();
+                    merge_bucket(&mut nb, b);
+                    col_totals_map.insert(cp.clone(), nb);
+                }
+            });
+            row_totals_vec.push(rtot);
         }
     }
     // 「显示无数据的项目」(showAll="1")：确保源数据中未隐藏的项即使筛选后无记录也能在轴上占位
     if spec.rows.len() == 1
         && opts.row_ext.first().is_some_and(|e| e.show_all_items)
     {
+        data.ensure_index();
         let items = distinct_field_items_with_styles(
             source_sheet,
             styles,
@@ -5820,9 +6463,12 @@ pub(crate) fn compute_table_inner(
                 continue;
             }
             let rp = vec![it.key];
-            row_first.entry(rp.clone()).or_insert(matched_row_count + idx + 1);
-            data.entry(rp.clone()).or_default();
-            row_totals_map.entry(rp).or_insert_with(make_bucket);
+            if !data.index.contains_key(&rp) {
+                data.push_unique(rp, RowCols::Empty, matched_row_count + idx + 1, true);
+                if !spec.cols.is_empty() {
+                    row_totals_vec.push(make_bucket());
+                }
+            }
         }
     }
     if spec.cols.len() == 1
@@ -5852,207 +6498,531 @@ pub(crate) fn compute_table_inner(
 
     // WPS ranks the children of each parent separately. Work from inner fields
     // outward so an outer field's subtotal aggregates its remaining members.
-    let ranked_paths = |totals: &HashMap<Vec<String>, CellBucket>, fields: &[AxisFieldExt]| {
-        // Keep full accepted paths for drill-through, including formatted date captions.
-        let mut allowed: Option<HashSet<Vec<String>>> = fields.iter().any(|f| f.label_filter.is_some())
-            .then(|| totals.keys().cloned().collect());
+    let ranked_indices = |items: &[(&[String], &CellBucket)], fields: &[AxisFieldExt]| -> Option<Vec<usize>> {
+        let has_label = fields.iter().any(|f| f.label_filter.is_some());
+        let has_rank_or_val = fields.iter().any(|f| {
+            f.top_n
+                .is_some_and(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count)
+                || f.value_filter.as_ref().is_some_and(|(vi, _)| *vi < total_val_count)
+        });
+        if !has_label && !has_rank_or_val {
+            return None;
+        }
+        let mut allowed: Option<Vec<usize>> = has_label.then(|| (0..items.len()).collect());
+        let path_len = items.first().map(|(p, _)| p.len()).unwrap_or(0);
         for (depth, field) in fields.iter().enumerate().rev() {
-            let top = field.top_n.filter(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count);
-            let value_filter = field.value_filter.as_ref().filter(|(vi, _)| *vi < total_val_count);
-            if top.is_none() && value_filter.is_none() { continue; }
-            let leaves = allowed.get_or_insert_with(|| totals.keys().cloned().collect());
-            let mut prefixes = HashMap::new();
-            for path in leaves.iter().filter(|p| p.len() > depth) {
-                merge_bucket(prefixes.entry(path[..=depth].to_vec()).or_insert_with(make_bucket), &totals[path]);
+            let top = field
+                .top_n
+                .filter(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count);
+            let value_filter = field
+                .value_filter
+                .as_ref()
+                .filter(|(vi, _)| *vi < total_val_count);
+            if top.is_none() && value_filter.is_none() {
+                continue;
+            }
+            let ids = allowed.get_or_insert_with(|| (0..items.len()).collect());
+            if depth + 1 == path_len && path_len > 0 {
+                // Fast leaf path: every item has a unique full path, no bucket cloning or prefix merging needed.
+                if let Some((vi, condition)) = value_filter {
+                    let prep = condition.prepare_number();
+                    ids.retain(|&id| {
+                        items[id].0.len() > depth
+                            && matches!(
+                                finish_slot(items[id].1, *vi),
+                                Value::Number(n) if prep.map_or_else(|| condition.matches_number(n), |p| p.matches(n))
+                            )
+                    });
+                }
+                if let Some(top) = top {
+                    let mut siblings: FxHashMap<&[String], Vec<(usize, Option<f64>)>> =
+                        FxHashMap::default();
+                    for &id in ids.iter() {
+                        let path = items[id].0;
+                        if path.len() <= depth {
+                            continue;
+                        }
+                        let value = match finish_slot(items[id].1, top.value_idx) {
+                            Value::Number(n) if n.is_finite() => Some(n),
+                            _ => None,
+                        };
+                        siblings.entry(&path[..depth]).or_default().push((id, value));
+                    }
+                    ids.clear();
+                    for mut group in siblings.into_values() {
+                        top.retain(&mut group);
+                        ids.extend(group.into_iter().map(|(id, _)| id));
+                    }
+                } else if value_filter.is_none() {
+                    ids.retain(|&id| items[id].0.len() > depth);
+                }
+                continue;
+            }
+            let mut prefixes: FxHashMap<&[String], CellBucket> = FxHashMap::default();
+            for &id in ids.iter() {
+                let path = items[id].0;
+                if path.len() > depth {
+                    let entry = prefixes.entry(&path[..=depth]).or_insert_with(make_bucket);
+                    merge_bucket(entry, items[id].1);
+                }
             }
             if let Some((vi, condition)) = value_filter {
-                prefixes.retain(|_, bucket| matches!(finish_slot(bucket, *vi), Value::Number(n) if condition.matches_number(n)));
+                let prep = condition.prepare_number();
+                prefixes.retain(|_, bucket| {
+                    matches!(
+                        finish_slot(bucket, *vi),
+                        Value::Number(n) if prep.map_or_else(|| condition.matches_number(n), |p| p.matches(n))
+                    )
+                });
             }
             let Some(top) = top else {
-                leaves.retain(|p| p.len() > depth && prefixes.contains_key(&p[..=depth]));
+                ids.retain(|&id| {
+                    let path = items[id].0;
+                    path.len() > depth && prefixes.contains_key(&path[..=depth])
+                });
                 continue;
             };
-            let mut siblings = HashMap::<Vec<String>, Vec<_>>::new();
+            let mut siblings: FxHashMap<&[String], Vec<(&[String], Option<f64>)>> =
+                FxHashMap::default();
             for (prefix, bucket) in prefixes {
                 let value = match finish_slot(&bucket, top.value_idx) {
                     Value::Number(n) if n.is_finite() => Some(n),
                     _ => None,
                 };
-                siblings.entry(prefix[..depth].to_vec()).or_default()
+                siblings
+                    .entry(&prefix[..depth])
+                    .or_default()
                     .push((prefix, value));
             }
-            let mut winners = HashSet::new();
+            let mut winners: FxHashSet<&[String]> = FxHashSet::default();
             for mut group in siblings.into_values() {
                 top.retain(&mut group);
                 winners.extend(group.into_iter().map(|(path, _)| path));
             }
-            leaves.retain(|p| p.len() > depth && winners.contains(&p[..=depth]));
+            ids.retain(|&id| {
+                let path = items[id].0;
+                path.len() > depth && winners.contains(&path[..=depth])
+            });
         }
         allowed
     };
-    let ranked_rows = ranked_paths(&row_totals_map, &opts.row_ext);
-    let ranked_cols = ranked_paths(&col_totals_map, &opts.col_ext);
-    if ranked_rows.is_some() || ranked_cols.is_some() {
-        data.retain(|row, columns| {
-            columns.retain(|col, _| ranked_cols.as_ref().is_none_or(|set| set.contains(col)));
-            !columns.is_empty() && ranked_rows.as_ref().is_none_or(|set| set.contains(row))
+
+    let (ranked_row_ids, ranked_rows) = {
+        let needs_check = opts.row_ext.iter().any(|f| {
+            f.label_filter.is_some()
+                || f.top_n
+                    .is_some_and(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count)
+                || f.value_filter.as_ref().is_some_and(|(vi, _)| *vi < total_val_count)
         });
-        matched_row_count = data.values().flat_map(|cols| cols.values()).map(|bucket| bucket.2).sum();
-        row_totals_map.clear();
+        if needs_check {
+            let row_items: Vec<(&[String], &CellBucket)> = (0..data.rows.len())
+                .map(|rid| {
+                    let b = if spec.cols.is_empty() {
+                        data.rows[rid].1.single_bucket().unwrap_or(&empty_bucket)
+                    } else {
+                        &row_totals_vec[rid]
+                    };
+                    (data.rows[rid].0.as_slice(), b)
+                })
+                .collect();
+            let ids = ranked_indices(&row_items, &opts.row_ext);
+            let set = ids.as_ref().map(|v| {
+                v.iter()
+                    .map(|&rid| data.rows[rid].0.clone())
+                    .collect::<HashSet<Vec<String>>>()
+            });
+            (ids, set)
+        } else {
+            (None, None)
+        }
+    };
+    let ranked_cols = {
+        let needs_check = opts.col_ext.iter().any(|f| {
+            f.label_filter.is_some()
+                || f.top_n
+                    .is_some_and(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count)
+                || f.value_filter.as_ref().is_some_and(|(vi, _)| *vi < total_val_count)
+        });
+        if needs_check {
+            let col_items: Vec<(&[String], &CellBucket)> = col_totals_map
+                .iter()
+                .map(|(k, b)| (k.as_slice(), b))
+                .collect();
+            ranked_indices(&col_items, &opts.col_ext).map(|ids| {
+                ids.into_iter()
+                    .map(|i| col_items[i].0.to_vec())
+                    .collect::<HashSet<Vec<String>>>()
+            })
+        } else {
+            None
+        }
+    };
+    if ranked_row_ids.is_some() || ranked_cols.is_some() {
+        let keep_row: Option<Vec<bool>> = ranked_row_ids.as_ref().map(|ids| {
+            let mut v = vec![false; data.rows.len()];
+            for &id in ids {
+                v[id] = true;
+            }
+            v
+        });
+        let mut new_rows = Vec::with_capacity(data.rows.len());
+        let mut new_first = Vec::with_capacity(data.first_ord.len());
+        for (rid, ((rp, mut cols), ord)) in data
+            .rows
+            .into_iter()
+            .zip(data.first_ord.into_iter())
+            .enumerate()
+        {
+            if keep_row.as_ref().is_some_and(|kr| !kr[rid]) {
+                continue;
+            }
+            if let Some(rc) = &ranked_cols {
+                cols.retain_keys(|col| rc.contains(col));
+            }
+            if !cols.is_empty() {
+                new_rows.push((rp, cols));
+                new_first.push(ord);
+            }
+        }
+        data.rows = new_rows;
+        data.first_ord = new_first;
+        data.index.clear();
+
+        matched_row_count = data.rows.iter().map(|(_, cols)| cols.total_records()).sum();
         col_totals_map.clear();
-        for (row, cols) in &data {
-            let total = row_totals_map.entry(row.clone()).or_insert_with(make_bucket);
-            for (col, bucket) in cols {
-                merge_bucket(total, bucket);
-                merge_bucket(col_totals_map.entry(col.clone()).or_insert_with(make_bucket), bucket);
+        row_totals_vec.clear();
+        if spec.cols.is_empty() {
+            let mut all_b: Option<CellBucket> = None;
+            for (_, cols_map) in &data.rows {
+                if let Some(b) = cols_map.single_bucket() {
+                    let acc = all_b.get_or_insert_with(make_bucket);
+                    merge_bucket(acc, b);
+                } else {
+                    cols_map.for_each(|_, b| {
+                        let acc = all_b.get_or_insert_with(make_bucket);
+                        merge_bucket(acc, b);
+                    });
+                }
+            }
+            if let Some(b) = all_b {
+                col_totals_map.insert(Vec::new(), b);
+            }
+        } else {
+            row_totals_vec.reserve(data.rows.len());
+            for (_, cols_map) in &data.rows {
+                let mut rtot = make_bucket();
+                cols_map.for_each(|cp, b| {
+                    merge_bucket(&mut rtot, b);
+                    if let Some(entry) = col_totals_map.get_mut(cp) {
+                        merge_bucket(entry, b);
+                    } else {
+                        let mut nb = make_bucket();
+                        merge_bucket(&mut nb, b);
+                        col_totals_map.insert(cp.clone(), nb);
+                    }
+                });
+                row_totals_vec.push(rtot);
             }
         }
     }
 
-    // 递归按层级排序路径（每层遵守各自 FieldSortMode！）
-    let sort_paths = |paths: Vec<Vec<String>>,
-                      exts: &[AxisFieldExt],
-                      first_ord: &HashMap<Vec<String>, usize>,
-                      totals: &HashMap<Vec<String>, CellBucket>|
-     -> Vec<Vec<String>> {
-        if paths.is_empty() {
-            return paths;
+    // 预计算每层密集排序键（Pinyin -> 唯一项一次排序转 u32 秩；Source/Manual/Value -> 按需仅构建实际需要的层级），
+    // 消除 O(N log N) HashMap/String/成员解析开销，并完全保持与 compare_members 一致的排序结果。
+    enum AxisSortKey {
+        Pinyin(Vec<u32>),
+        ValueDesc(Vec<f64>),
+        ValueAsc(Vec<f64>),
+        Source(Vec<usize>),
+        Manual(Vec<(usize, usize)>),
+    }
+    struct PreMember<'a> {
+        uid: u32,
+        raw: &'a str,
+        class: u8,
+        num: Option<f64>,
+        bucket: Option<(u8, f64)>,
+        caption: Option<PivotCaptionSortKey>,
+    }
+    let sort_axis_indices = |paths_ref: &[&[String]],
+                             exts: &[AxisFieldExt],
+                             first_ord: &[usize],
+                             totals: &[&CellBucket]|
+     -> Vec<usize> {
+        let n = paths_ref.len();
+        if n <= 1 {
+            return (0..n).collect();
         }
-        let depth = paths[0].len();
+        let depth = paths_ref[0].len();
         if depth == 0 {
-            return paths;
+            return (0..n).collect();
         }
-        // 预先统计每个前缀的总计值，支持任意层级按值排序
-        let mut prefix_bucket: HashMap<Vec<String>, CellBucket> = HashMap::new();
-        let mut prefix_ord: HashMap<Vec<String>, usize> = HashMap::new();
-        for p in &paths {
-            let ord = first_ord.get(p).copied().unwrap_or(usize::MAX);
-            let b = totals.get(p);
-            for d in 1..=depth {
-                let pref = p[..d].to_vec();
-                prefix_ord
-                    .entry(pref.clone())
-                    .and_modify(|m| *m = (*m).min(ord))
-                    .or_insert(ord);
-                if let Some(b) = b {
-                    let entry = prefix_bucket.entry(pref).or_insert_with(make_bucket);
-                    merge_bucket(entry, b);
-                }
-            }
-        }
-        // Precompute Pinyin sort keys once per unique label at levels using Pinyin sort,
-        // and look up prefix maps by slice (`&[String]`) to avoid O(N log N) `to_vec()` + sort_key allocs.
-        let needs_pinyin = (0..depth).any(|d| {
-            matches!(
-                exts.get(d).map(|e| e.sort).unwrap_or_default(),
-                FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
-            )
-        });
-        let mut pinyin_keys: HashMap<String, PivotCaptionSortKey> = HashMap::new();
-        if needs_pinyin {
-            for p in &paths {
-                for d in 0..depth {
-                    if matches!(
-                        exts.get(d).map(|e| e.sort).unwrap_or_default(),
-                        FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
-                    ) && !pinyin_keys.contains_key(&p[d])
-                    {
-                        let key = pivot_caption_sort_key(&member_caption(&p[d]), opts.use_custom_lists);
-                        pinyin_keys.insert(p[d].clone(), key);
+        let mut depth_keys: Vec<AxisSortKey> = Vec::with_capacity(depth);
+        for d in 0..depth {
+            let mode = exts.get(d).map(|e| e.sort).unwrap_or_default();
+            match mode {
+                FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc => {
+                    let desc = mode == FieldSortMode::PinyinDesc;
+                    let mut uniq_idx: FxHashMap<&str, u32> = FxHashMap::default();
+                    let mut uniq_raw: Vec<&str> = Vec::new();
+                    let mut item_uid: Vec<u32> = Vec::with_capacity(n);
+                    for p in paths_ref {
+                        let s = p[d].as_str();
+                        let uid = if let Some(&id) = uniq_idx.get(s) {
+                            id
+                        } else {
+                            let id = uniq_raw.len() as u32;
+                            uniq_raw.push(s);
+                            uniq_idx.insert(s, id);
+                            id
+                        };
+                        item_uid.push(uid);
                     }
-                }
-            }
-        }
-        let manual_ranks: Vec<HashMap<&str, usize>> = (0..depth)
-            .map(|d| {
-                let mut m = HashMap::new();
-                if let Some(ext) = exts.get(d)
-                    && ext.sort == FieldSortMode::Manual
-                {
-                    for (idx, key) in ext.manual_order.iter().enumerate() {
-                        m.entry(key.as_str()).or_insert(idx);
-                    }
-                }
-                m
-            })
-            .collect();
-        let mut out = paths;
-        out.sort_by(|a, b| {
-            for d in 0..depth {
-                if a[d] == b[d] {
-                    continue;
-                }
-                let mode = exts.get(d).map(|e| e.sort).unwrap_or_default();
-                let pa: &[String] = &a[..=d];
-                let pb: &[String] = &b[..=d];
-                let ord = match mode {
-                    FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc => {
-                        let order = compare_members(
-                            &a[d], &b[d], &pinyin_keys[&a[d]], &pinyin_keys[&b[d]],
-                        );
-                        if mode == FieldSortMode::PinyinDesc { order.reverse() } else { order }
-                    }
-                    FieldSortMode::ValueDesc(vi) => {
-                        let va = prefix_bucket
-                            .get(pa)
-                            .map(|bk| metric_of_bucket(bk, vi))
-                            .unwrap_or(f64::NEG_INFINITY);
-                        let vb = prefix_bucket
-                            .get(pb)
-                            .map(|bk| metric_of_bucket(bk, vi))
-                            .unwrap_or(f64::NEG_INFINITY);
-                        vb.total_cmp(&va)
-                    }
-                    FieldSortMode::ValueAsc(vi) => {
-                        let va = prefix_bucket
-                            .get(pa)
-                            .map(|bk| metric_of_bucket(bk, vi))
-                            .unwrap_or(f64::INFINITY);
-                        let vb = prefix_bucket
-                            .get(pb)
-                            .map(|bk| metric_of_bucket(bk, vi))
-                            .unwrap_or(f64::INFINITY);
-                        va.total_cmp(&vb)
-                    }
-                    FieldSortMode::Source => {
-                        let oa = prefix_ord.get(pa).copied().unwrap_or(usize::MAX);
-                        let ob = prefix_ord.get(pb).copied().unwrap_or(usize::MAX);
-                        oa.cmp(&ob)
-                    }
-                    FieldSortMode::Manual => {
-                        let ra = manual_ranks
-                            .get(d)
-                            .and_then(|m| m.get(a[d].as_str()).copied())
-                            .unwrap_or(usize::MAX);
-                        let rb = manual_ranks
-                            .get(d)
-                            .and_then(|m| m.get(b[d].as_str()).copied())
-                            .unwrap_or(usize::MAX);
-                        ra.cmp(&rb).then_with(|| {
-                            let oa = prefix_ord.get(pa).copied().unwrap_or(usize::MAX);
-                            let ob = prefix_ord.get(pb).copied().unwrap_or(usize::MAX);
-                            oa.cmp(&ob)
+                    let mut class_has_num = [false; 6];
+                    let mut class_has_non_num = [false; 6];
+                    let mut class_has_non_bucket = [false; 6];
+                    let mut pre: Vec<PreMember<'_>> = uniq_raw
+                        .iter()
+                        .enumerate()
+                        .map(|(uid, &raw)| {
+                            let class = member_class(raw);
+                            let num = member_number(raw);
+                            let bucket = if num.is_none() {
+                                crate::pivot::bucket_sort_key(raw)
+                            } else {
+                                None
+                            };
+                            let ci = (class as usize).min(5);
+                            if num.is_some() {
+                                class_has_num[ci] = true;
+                            } else {
+                                class_has_non_num[ci] = true;
+                                if bucket.is_none() {
+                                    class_has_non_bucket[ci] = true;
+                                }
+                            }
+                            PreMember {
+                                uid: uid as u32,
+                                raw,
+                                class,
+                                num,
+                                bucket,
+                                caption: None,
+                            }
                         })
+                        .collect();
+                    for m in &mut pre {
+                        let ci = (m.class as usize).min(5);
+                        let need_caption = class_has_non_num[ci]
+                            && (class_has_num[ci] || class_has_non_bucket[ci]);
+                        if need_caption {
+                            m.caption = Some(pivot_caption_sort_key(
+                                &member_caption(m.raw),
+                                opts.use_custom_lists,
+                            ));
+                        }
+                    }
+                    pre.sort_unstable_by(|a, b| {
+                        let base = a.class.cmp(&b.class).then_with(|| {
+                            match (a.num, b.num) {
+                                (Some(x), Some(y)) => x.total_cmp(&y),
+                                _ => match (a.bucket, b.bucket) {
+                                    (Some((ga, xa)), Some((gb, xb))) => ga
+                                        .cmp(&gb)
+                                        .then_with(|| xa.total_cmp(&xb))
+                                        .then_with(|| a.raw.cmp(b.raw)),
+                                    _ => a
+                                        .caption
+                                        .as_ref()
+                                        .unwrap()
+                                        .cmp(b.caption.as_ref().unwrap())
+                                        .then_with(|| a.raw.cmp(b.raw)),
+                                },
+                            }
+                        });
+                        let ord = if desc { base.reverse() } else { base };
+                        ord.then_with(|| a.raw.cmp(b.raw))
+                    });
+                    let mut uid_to_rank = vec![0u32; uniq_raw.len()];
+                    for (rank, m) in pre.iter().enumerate() {
+                        uid_to_rank[m.uid as usize] = rank as u32;
+                    }
+                    let ranks: Vec<u32> = item_uid
+                        .into_iter()
+                        .map(|uid| uid_to_rank[uid as usize])
+                        .collect();
+                    depth_keys.push(AxisSortKey::Pinyin(ranks));
+                }
+                FieldSortMode::ValueDesc(vi) | FieldSortMode::ValueAsc(vi) => {
+                    let vals: Vec<f64> = if d + 1 == depth {
+                        (0..n).map(|i| metric_of_bucket(totals[i], vi)).collect()
+                    } else {
+                        let mut pmap: FxHashMap<&[String], CellBucket> = FxHashMap::default();
+                        for i in 0..n {
+                            let entry = pmap.entry(&paths_ref[i][..=d]).or_insert_with(make_bucket);
+                            merge_bucket(entry, totals[i]);
+                        }
+                        let pvals: FxHashMap<&[String], f64> = pmap
+                            .into_iter()
+                            .map(|(k, b)| (k, metric_of_bucket(&b, vi)))
+                            .collect();
+                        (0..n).map(|i| pvals[&paths_ref[i][..=d]]).collect()
+                    };
+                    if matches!(mode, FieldSortMode::ValueDesc(_)) {
+                        depth_keys.push(AxisSortKey::ValueDesc(vals));
+                    } else {
+                        depth_keys.push(AxisSortKey::ValueAsc(vals));
+                    }
+                }
+                FieldSortMode::Source => {
+                    let ords: Vec<usize> = if d + 1 == depth {
+                        first_ord.to_vec()
+                    } else {
+                        let mut pord: FxHashMap<&[String], usize> = FxHashMap::default();
+                        for i in 0..n {
+                            pord.entry(&paths_ref[i][..=d])
+                                .and_modify(|m| *m = (*m).min(first_ord[i]))
+                                .or_insert(first_ord[i]);
+                        }
+                        (0..n).map(|i| pord[&paths_ref[i][..=d]]).collect()
+                    };
+                    depth_keys.push(AxisSortKey::Source(ords));
+                }
+                FieldSortMode::Manual => {
+                    let mut manual_map: FxHashMap<&str, usize> = FxHashMap::default();
+                    if let Some(ext) = exts.get(d) {
+                        for (idx, key) in ext.manual_order.iter().enumerate() {
+                            manual_map.entry(key.as_str()).or_insert(idx);
+                        }
+                    }
+                    let keys: Vec<(usize, usize)> = if d + 1 == depth {
+                        (0..n)
+                            .map(|i| {
+                                let mr = manual_map
+                                    .get(paths_ref[i][d].as_str())
+                                    .copied()
+                                    .unwrap_or(usize::MAX);
+                                (mr, first_ord[i])
+                            })
+                            .collect()
+                    } else {
+                        let mut pord: FxHashMap<&[String], usize> = FxHashMap::default();
+                        for i in 0..n {
+                            pord.entry(&paths_ref[i][..=d])
+                                .and_modify(|m| *m = (*m).min(first_ord[i]))
+                                .or_insert(first_ord[i]);
+                        }
+                        (0..n)
+                            .map(|i| {
+                                let mr = manual_map
+                                    .get(paths_ref[i][d].as_str())
+                                    .copied()
+                                    .unwrap_or(usize::MAX);
+                                (mr, pord[&paths_ref[i][..=d]])
+                            })
+                            .collect()
+                    };
+                    depth_keys.push(AxisSortKey::Manual(keys));
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        // 1~2 级全拼音/日期/数值快速路径：单次整数键排序，零字符串比较与分支预测失误
+        if depth == 1
+            && let AxisSortKey::Pinyin(ranks) = &depth_keys[0]
+        {
+            order.sort_unstable_by_key(|&i| ranks[i]);
+            return order;
+        }
+        if depth == 2
+            && let (AxisSortKey::Pinyin(r0), AxisSortKey::Pinyin(r1)) =
+                (&depth_keys[0], &depth_keys[1])
+        {
+            order.sort_unstable_by_key(|&i| ((r0[i] as u64) << 32) | (r1[i] as u64));
+            return order;
+        }
+        order.sort_unstable_by(|&a, &b| {
+            for (d, key) in depth_keys.iter().enumerate() {
+                let ord = match key {
+                    AxisSortKey::Pinyin(ranks) => {
+                        let o = ranks[a].cmp(&ranks[b]);
+                        if o != std::cmp::Ordering::Equal {
+                            return o;
+                        }
+                        continue;
+                    }
+                    AxisSortKey::ValueDesc(vals) => {
+                        if paths_ref[a][d] == paths_ref[b][d] {
+                            continue;
+                        }
+                        vals[b].total_cmp(&vals[a])
+                    }
+                    AxisSortKey::ValueAsc(vals) => {
+                        if paths_ref[a][d] == paths_ref[b][d] {
+                            continue;
+                        }
+                        vals[a].total_cmp(&vals[b])
+                    }
+                    AxisSortKey::Source(ords) => {
+                        if paths_ref[a][d] == paths_ref[b][d] {
+                            continue;
+                        }
+                        ords[a].cmp(&ords[b])
+                    }
+                    AxisSortKey::Manual(keys) => {
+                        if paths_ref[a][d] == paths_ref[b][d] {
+                            continue;
+                        }
+                        keys[a].cmp(&keys[b])
                     }
                 };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
-                return a[d].cmp(&b[d]);
+                return paths_ref[a][d].cmp(&paths_ref[b][d]);
             }
             std::cmp::Ordering::Equal
         });
-        out
+        order
     };
 
-    let raw_col_paths = col_totals_map.keys().cloned().collect();
-    let mut col_paths = sort_paths(raw_col_paths, &opts.col_ext, &col_first, &col_totals_map);
+    let mut col_paths: Vec<Vec<String>> = if col_totals_map.is_empty() {
+        Vec::new()
+    } else if spec.cols.is_empty() {
+        vec![Vec::new()]
+    } else {
+        let col_entries_raw: Vec<(&Vec<String>, &CellBucket)> = col_totals_map.iter().collect();
+        let col_refs: Vec<&[String]> = col_entries_raw.iter().map(|(p, _)| p.as_slice()).collect();
+        let col_ords: Vec<usize> = col_entries_raw
+            .iter()
+            .map(|(p, _)| col_first.get(*p).copied().unwrap_or(usize::MAX))
+            .collect();
+        let col_tots: Vec<&CellBucket> = col_entries_raw.iter().map(|(_, b)| *b).collect();
+        let col_order = sort_axis_indices(&col_refs, &opts.col_ext, &col_ords, &col_tots);
+        col_order
+            .into_iter()
+            .map(|i| col_entries_raw[i].0.clone())
+            .collect()
+    };
     if col_paths.is_empty() && spec.cols.is_empty() {
         col_paths.push(Vec::new());
     }
 
-    let raw_row_paths = row_totals_map.keys().cloned().collect();
-    let row_paths = sort_paths(raw_row_paths, &opts.row_ext, &row_first, &row_totals_map);
+    let row_ids: Vec<usize> = {
+        let row_refs: Vec<&[String]> = data.rows.iter().map(|(p, _)| p.as_slice()).collect();
+        let row_tots: Vec<&CellBucket> = if spec.cols.is_empty() {
+            data.rows
+                .iter()
+                .map(|(_, cm)| cm.single_bucket().unwrap_or(&empty_bucket))
+                .collect()
+        } else {
+            row_totals_vec.iter().collect()
+        };
+        sort_axis_indices(&row_refs, &opts.row_ext, &data.first_ord, &row_tots)
+    };
+    let row_paths: Vec<Vec<String>> = row_ids
+        .iter()
+        .map(|&rid| std::mem::take(&mut data.rows[rid].0))
+        .collect();
 
     // 5. 构建列槽位（支持列字段多级小计、自定义多函数小计 + 折叠）
     #[derive(Clone, Debug)]
@@ -6783,17 +7753,36 @@ pub(crate) fn compute_table_inner(
     }
 
     // 7. 组装数据行（支持多级小计 Top/Bottom/Off、自定义多函数小计、多级折叠/展开、Compact/Outline/Tabular 与 Σ 值在行轴）
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut row_kinds_data: Vec<PivotRowKind> = Vec::new();
-    let mut row_indents_data: Vec<u8> = Vec::new();
-    let mut row_paths_data: Vec<Option<Vec<String>>> = Vec::new();
-    let mut row_value_idx_data: Vec<Option<usize>> = Vec::new();
-    let mut row_subtotal_agg_data: Vec<Option<Agg>> = Vec::new();
+    let estimated_rows = if values_on_rows {
+        row_paths.len().saturating_mul(total_val_count.max(1))
+    } else {
+        row_paths.len()
+    };
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(estimated_rows);
+    let mut row_kinds_data: Vec<PivotRowKind> = Vec::with_capacity(estimated_rows);
+    let mut row_indents_data: Vec<u8> = Vec::with_capacity(estimated_rows);
+    let mut row_paths_data: Vec<Option<Vec<String>>> = Vec::with_capacity(estimated_rows);
+    let mut row_value_idx_data: Vec<Option<usize>> = Vec::with_capacity(estimated_rows);
+    let mut row_subtotal_agg_data: Vec<Option<Agg>> = Vec::with_capacity(estimated_rows);
     let compact_indent = |lvl: usize| -> u8 {
         (lvl.saturating_mul(opts.compact_indent as usize)).min(15) as u8
     };
-    // 为 ShowAs（占行/列/总计/父级百分比与索引）保留真实聚合分母
-    let mut true_row_totals: Vec<Vec<Option<f64>>> = Vec::new();
+    // 为 ShowAs（占行/列/总计/父级百分比与索引）按需保留真实聚合分母；全部为 ShowAs::Normal 时零分配
+    let has_show_as = spec.values.iter().any(|v| v.show_as != ShowAs::Normal);
+    let need_true_row_totals = spec.values.iter().any(|v| {
+        matches!(
+            v.show_as,
+            ShowAs::PercentOfRow
+                | ShowAs::PercentOfParentCol
+                | ShowAs::PercentOfParent
+                | ShowAs::Index
+        )
+    });
+    let mut true_row_totals: Vec<Vec<Option<f64>>> = if need_true_row_totals {
+        Vec::with_capacity(estimated_rows)
+    } else {
+        Vec::new()
+    };
     let mut true_parent_row_totals: HashMap<(Vec<String>, usize, usize), f64> = HashMap::new();
     let mut true_parent_col_totals: Vec<HashMap<(Vec<String>, usize), f64>> = Vec::new();
     let mut grand_total_row: Option<usize> = None;
@@ -6805,7 +7794,7 @@ pub(crate) fn compute_table_inner(
         )
     });
     let col_parent_prefixes: Vec<Vec<String>> = if need_parent_col && spec.cols.len() >= 2 {
-        let mut seen: HashSet<Vec<String>> = HashSet::new();
+        let mut seen: FxHashSet<Vec<String>> = FxHashSet::default();
         let mut prefs = Vec::new();
         for cp in col_paths_by_grid_col.iter().flatten() {
             for len in 1..cp.len() {
@@ -6819,22 +7808,38 @@ pub(crate) fn compute_table_inner(
     } else {
         Vec::new()
     };
+    let need_true_parent_col = !col_parent_prefixes.is_empty();
+    if need_true_parent_col {
+        true_parent_col_totals.reserve(estimated_rows);
+    }
+
+    // 按层缓存格式化后的行标签，避免 10k+ 行重复日期转换与 String/Arc 分配
+    let mut row_label_caches: Vec<FxHashMap<String, Value>> =
+        (0..spec.rows.len()).map(|_| FxHashMap::default()).collect();
+    let mut cached_row_label = |depth: usize, raw: &str| -> Value {
+        if let Some(v) = row_label_caches[depth].get(raw) {
+            return v.clone();
+        }
+        let v = row_label(depth, raw);
+        row_label_caches[depth].insert(raw.to_owned(), v.clone());
+        v
+    };
 
     let eval_parent_col_totals_for_cm =
-        |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> HashMap<(Vec<String>, usize), f64> {
+        |cols_map: &RowCols| -> HashMap<(Vec<String>, usize), f64> {
             let mut out = HashMap::new();
-            if col_parent_prefixes.is_empty() {
+            if !need_true_parent_col {
                 return out;
             }
             for pref in &col_parent_prefixes {
                 let mut merged = make_bucket();
                 let mut matched = false;
-                for (cp, b) in cols_map {
+                cols_map.for_each(|cp, b| {
                     if cp.starts_with(pref) {
                         merge_bucket(&mut merged, b);
                         matched = true;
                     }
-                }
+                });
                 if !matched {
                     continue;
                 }
@@ -6849,13 +7854,21 @@ pub(crate) fn compute_table_inner(
             out
         };
 
-    let eval_row_totals_for_cm = |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> Vec<Option<f64>> {
+    let eval_row_totals_for_cm = |cols_map: &RowCols| -> Vec<Option<f64>> {
+        if let Some(b) = cols_map.single_bucket() {
+            return (0..total_val_count)
+                .map(|vi| match finish_slot(b, vi) {
+                    Value::Number(n) if n.is_finite() => Some(n),
+                    _ => None,
+                })
+                .collect();
+        }
         let mut row_all = make_bucket();
         let mut matched = false;
-        for b in cols_map.values() {
+        cols_map.for_each(|_, b| {
             merge_bucket(&mut row_all, b);
             matched = true;
-        }
+        });
         if !matched {
             return vec![None; total_val_count];
         }
@@ -6867,82 +7880,113 @@ pub(crate) fn compute_table_inner(
             .collect()
     };
 
-    let eval_row_values_for_agg = |cols_map: &BTreeMap<Vec<String>, CellBucket>,
+    let fill_row_values_for_agg = |cols_map: &RowCols,
                                    row_vi: Option<usize>,
-                                   row_sub_agg: Option<Agg>|
-     -> Vec<Value> {
-        let mut vals = vec![Value::Empty; col_entries.len()];
-        for (ci, entry) in col_entries.iter().enumerate() {
+                                   row_sub_agg: Option<Agg>,
+                                   out: &mut [Value]| {
+        if cols_map.is_empty() {
+            return;
+        }
+        if spec.cols.is_empty() {
+            let Some(b) = cols_map.single_bucket() else {
+                return;
+            };
+            for (cell, entry) in out.iter_mut().zip(col_entries.iter()) {
+                let Some(vi) = row_vi.or(entry.val_idx) else {
+                    continue;
+                };
+                *cell = finish_slot_agg(b, vi, row_sub_agg);
+            }
+            return;
+        }
+        let mut row_all_cache: Option<Option<CellBucket>> = None;
+        let mut merged_slot_cache: Option<(usize, Option<CellBucket>)> = None;
+        for (cell, entry) in out.iter_mut().zip(col_entries.iter()) {
             let Some(vi) = row_vi.or(entry.val_idx) else {
                 continue;
             };
             if entry.is_grand {
-                let mut row_all = make_bucket();
-                let mut matched = false;
-                for b in cols_map.values() {
-                    merge_bucket(&mut row_all, b);
-                    matched = true;
-                }
-                if matched {
-                    vals[ci] = finish_slot_agg(&row_all, vi, row_sub_agg);
+                if let Some(b) = cols_map.single_bucket() {
+                    *cell = finish_slot_agg(b, vi, row_sub_agg);
+                } else {
+                    let cached = row_all_cache.get_or_insert_with(|| {
+                        let mut row_all = make_bucket();
+                        let mut matched = false;
+                        cols_map.for_each(|_, b| {
+                            merge_bucket(&mut row_all, b);
+                            matched = true;
+                        });
+                        matched.then_some(row_all)
+                    });
+                    if let Some(row_all) = cached {
+                        *cell = finish_slot_agg(row_all, vi, row_sub_agg);
+                    }
                 }
             } else if let Some(si) = entry.slot_idx {
-                let mut merged = make_bucket();
-                let mut matched = false;
                 let col_agg = col_slots[si].subtotal_agg();
                 match &col_slots[si] {
                     ActiveColSlot::Leaf(cp) => {
                         if let Some(b) = cols_map.get(cp) {
-                            merged = b.clone();
-                            matched = true;
+                            *cell = finish_slot_agg(b, vi, row_sub_agg.or(col_agg));
                         }
                     }
                     ActiveColSlot::Collapsed { prefix, .. }
                     | ActiveColSlot::Subtotal { prefix, .. } => {
-                        for (cp, b) in cols_map {
-                            if cp.starts_with(prefix) {
-                                merge_bucket(&mut merged, b);
-                                matched = true;
+                        let cached_bucket = match &merged_slot_cache {
+                            Some((prev_si, _)) if *prev_si == si => {
+                                merged_slot_cache.as_ref().unwrap().1.as_ref()
                             }
+                            _ => {
+                                let mut merged = make_bucket();
+                                let mut matched = false;
+                                cols_map.for_each(|cp, b| {
+                                    if cp.starts_with(prefix) {
+                                        merge_bucket(&mut merged, b);
+                                        matched = true;
+                                    }
+                                });
+                                merged_slot_cache = Some((si, matched.then_some(merged)));
+                                merged_slot_cache.as_ref().unwrap().1.as_ref()
+                            }
+                        };
+                        if let Some(b) = cached_bucket {
+                            *cell = finish_slot_agg(b, vi, row_sub_agg.or(col_agg));
                         }
                     }
                 }
-                if matched {
-                    vals[ci] = finish_slot_agg(&merged, vi, row_sub_agg.or(col_agg));
-                }
             }
         }
-        vals
     };
-    let eval_row_values_for =
-        |cols_map: &BTreeMap<Vec<String>, CellBucket>, row_vi: Option<usize>| -> Vec<Value> {
-            eval_row_values_for_agg(cols_map, row_vi, None)
-        };
 
-    let merge_cols_maps = |paths: &[Vec<String>]| -> BTreeMap<Vec<String>, CellBucket> {
-        let mut out: BTreeMap<Vec<String>, CellBucket> = BTreeMap::new();
-        for rp in paths {
-            if let Some(cm) = data.get(rp) {
-                for (cp, b) in cm {
-                    let entry = out.entry(cp.clone()).or_insert_with(make_bucket);
+    let merge_cols_maps = |ids: &[usize]| -> RowCols {
+        if spec.cols.is_empty() {
+            let mut acc: Option<CellBucket> = None;
+            for &rid in ids {
+                if let Some(b) = data.rows[rid].1.single_bucket() {
+                    let entry = acc.get_or_insert_with(make_bucket);
                     merge_bucket(entry, b);
                 }
             }
+            return match acc {
+                Some(b) => RowCols::Single(Vec::new(), b),
+                None => RowCols::Empty,
+            };
+        }
+        let mut out = RowCols::Empty;
+        for &rid in ids {
+            out.merge_from(&data.rows[rid].1, &make_bucket);
         }
         out
     };
     // 开启「分类汇总中包含隐藏项目」时，按前缀从包含手动隐藏项的 unfiltered_data 聚合小计与总计
-    let merge_prefix_for_subtotal = |prefix: &[String], fallback_paths: &[Vec<String>]| -> BTreeMap<Vec<String>, CellBucket> {
+    let merge_prefix_for_subtotal = |prefix: &[String], fallback_ids: &[usize]| -> RowCols {
         if !track_hidden_for_subtotals {
-            return merge_cols_maps(fallback_paths);
+            return merge_cols_maps(fallback_ids);
         }
-        let mut out: BTreeMap<Vec<String>, CellBucket> = BTreeMap::new();
-        for (rp, cm) in &unfiltered_data {
+        let mut out = RowCols::Empty;
+        for (rp, cm) in &unfiltered_data.rows {
             if rp.starts_with(prefix) {
-                for (cp, b) in cm {
-                    let entry = out.entry(cp.clone()).or_insert_with(make_bucket);
-                    merge_bucket(entry, b);
-                }
+                out.merge_from(cm, &make_bucket);
             }
         }
         out
@@ -6957,24 +8001,24 @@ pub(crate) fn compute_table_inner(
             )
         })
     {
-        let mut prefix_cms: HashMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
-            HashMap::new();
-        for rp in &row_paths {
-            let Some(cm) = data.get(rp) else { continue };
+        let mut prefix_cms: FxHashMap<Vec<String>, RowCols> = FxHashMap::default();
+        for (idx, rp) in row_paths.iter().enumerate() {
+            let cm = &data.rows[row_ids[idx]].1;
+            if cm.is_empty() {
+                continue;
+            }
             for depth in 1..rp.len() {
                 let pref = rp[..depth].to_vec();
-                let acc = prefix_cms.entry(pref).or_default();
-                for (cp, b) in cm {
-                    let entry = acc.entry(cp.clone()).or_insert_with(make_bucket);
-                    merge_bucket(entry, b);
-                }
+                prefix_cms.entry(pref).or_default().merge_from(cm, &make_bucket);
             }
         }
+        let mut vals_buf = vec![Value::Empty; col_entries.len()];
         for (pref, cm) in &prefix_cms {
             if values_on_rows {
                 for vi in 0..total_val_count {
-                    let vals = eval_row_values_for(cm, Some(vi));
-                    for (ci, v) in vals.iter().enumerate() {
+                    vals_buf.fill(Value::Empty);
+                    fill_row_values_for_agg(cm, Some(vi), None, &mut vals_buf);
+                    for (ci, v) in vals_buf.iter().enumerate() {
                         if let Value::Number(n) = v
                             && n.is_finite()
                         {
@@ -6984,8 +8028,9 @@ pub(crate) fn compute_table_inner(
                     }
                 }
             } else {
-                let vals = eval_row_values_for(cm, None);
-                for (ci, v) in vals.iter().enumerate() {
+                vals_buf.fill(Value::Empty);
+                fill_row_values_for_agg(cm, None, None, &mut vals_buf);
+                for (ci, v) in vals_buf.iter().enumerate() {
                     if let Value::Number(n) = v
                         && n.is_finite()
                         && let Some(vi) = col_value_idx.get(row_label_cols + ci).copied().flatten()
@@ -7003,47 +8048,50 @@ pub(crate) fn compute_table_inner(
     if values_on_rows {
         if spec.rows.is_empty() {
             // Σ 值单独位于行区：每项值字段独立成行
-            let all_cm = merge_cols_maps(&row_paths);
-            let rt = eval_row_totals_for_cm(&all_cm);
-            let pct = eval_parent_col_totals_for_cm(&all_cm);
+            let all_cm = merge_cols_maps(&row_ids);
+            let rt = need_true_row_totals.then(|| eval_row_totals_for_cm(&all_cm));
+            let pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(&all_cm));
             for vi in 0..total_val_count {
                 let mut line = vec![Value::Empty; total_cols];
                 line[0] = Value::text(val_caption(vi));
-                for (cell, v) in line[row_label_cols..]
-                    .iter_mut()
-                    .zip(eval_row_values_for(&all_cm, Some(vi)))
-                {
-                    *cell = v;
-                }
+                fill_row_values_for_agg(&all_cm, Some(vi), None, &mut line[row_label_cols..]);
                 rows.push(line);
                 row_kinds_data.push(PivotRowKind::Detail);
                 row_indents_data.push(0);
                 row_paths_data.push(Some(Vec::new()));
                 row_value_idx_data.push(Some(vi));
                 row_subtotal_agg_data.push(None);
-                true_row_totals.push(rt.clone());
-                true_parent_col_totals.push(pct.clone());
+                if let Some(rt) = &rt {
+                    true_row_totals.push(rt.clone());
+                }
+                if let Some(pct) = &pct {
+                    true_parent_col_totals.push(pct.clone());
+                }
             }
         } else if val_row_pos >= spec.rows.len() {
             // Σ 值位于行区最末（最常见：`[区域, Σ 值]` 或 `[区域, 城市, Σ 值]`）
             if spec.rows.len() == 1 {
                 let repeat_0 = opts.repeat_labels
                     || opts.row_ext.first().is_some_and(|e| e.repeat_labels);
-                for rp in &row_paths {
-                    let cm = &data[rp];
-                    let rt = eval_row_totals_for_cm(cm);
-                    let pct = eval_parent_col_totals_for_cm(cm);
+                for (idx, rp) in row_paths.iter().enumerate() {
+                    let cm = &data.rows[row_ids[idx]].1;
+                    let rt = need_true_row_totals.then(|| eval_row_totals_for_cm(cm));
+                    let pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(cm));
                     if compact || opts.report_layout == ReportLayout::Outline {
                         let mut hdr_line = vec![Value::Empty; total_cols];
-                        hdr_line[0] = row_label(0, &rp[0]);
+                        hdr_line[0] = cached_row_label(0, &rp[0]);
                         rows.push(hdr_line);
                         row_kinds_data.push(PivotRowKind::GroupHeader(0));
                         row_indents_data.push(0);
                         row_paths_data.push(Some(rp.clone()));
                         row_value_idx_data.push(None);
                         row_subtotal_agg_data.push(None);
-                        true_row_totals.push(Vec::new());
-                        true_parent_col_totals.push(HashMap::new());
+                        if need_true_row_totals {
+                            true_row_totals.push(Vec::new());
+                        }
+                        if need_true_parent_col {
+                            true_parent_col_totals.push(HashMap::new());
+                        }
                     }
                     for vi in 0..total_val_count {
                         let mut line = vec![Value::Empty; total_cols];
@@ -7051,24 +8099,23 @@ pub(crate) fn compute_table_inner(
                             line[0] = Value::text(val_caption(vi));
                         } else {
                             if (opts.report_layout == ReportLayout::Tabular && vi == 0) || repeat_0 {
-                                line[0] = row_label(0, &rp[0]);
+                                line[0] = cached_row_label(0, &rp[0]);
                             }
                             line[1] = Value::text(val_caption(vi));
                         }
-                        for (cell, v) in line[row_label_cols..]
-                            .iter_mut()
-                            .zip(eval_row_values_for(cm, Some(vi)))
-                        {
-                            *cell = v;
-                        }
+                        fill_row_values_for_agg(cm, Some(vi), None, &mut line[row_label_cols..]);
                         rows.push(line);
                         row_kinds_data.push(PivotRowKind::Detail);
                         row_indents_data.push(if compact { compact_indent(1) } else { 0 });
                         row_paths_data.push(Some(rp.clone()));
                         row_value_idx_data.push(Some(vi));
                         row_subtotal_agg_data.push(None);
-                        true_row_totals.push(rt.clone());
-                        true_parent_col_totals.push(pct.clone());
+                        if let Some(rt) = &rt {
+                            true_row_totals.push(rt.clone());
+                        }
+                        if let Some(pct) = &pct {
+                            true_parent_col_totals.push(pct.clone());
+                        }
                     }
                 }
             } else {
@@ -7095,19 +8142,23 @@ pub(crate) fn compute_table_inner(
                             row_paths_data.push(Some(path.to_vec()));
                             row_value_idx_data.push(None);
                             row_subtotal_agg_data.push(None);
-                            true_row_totals.push(Vec::new());
-                            true_parent_col_totals.push(HashMap::new());
+                            if need_true_row_totals {
+                                true_row_totals.push(Vec::new());
+                            }
+                            if need_true_parent_col {
+                                true_parent_col_totals.push(HashMap::new());
+                            }
                         }
                         PivotRowKind::GroupHeader(_) => {
                             let mut line = vec![Value::Empty; total_cols];
                             let col = if compact { 0 } else { depth };
-                            line[col] = row_label(depth, &path[depth]);
+                            line[col] = cached_row_label(depth, &path[depth]);
                             if !compact {
                                 for d in 0..depth {
                                     let repeated = opts.repeat_labels
                                         || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
                                     if repeated {
-                                        line[d] = row_label(d, &path[d]);
+                                        line[d] = cached_row_label(d, &path[d]);
                                     }
                                 }
                             }
@@ -7118,22 +8169,27 @@ pub(crate) fn compute_table_inner(
                             row_paths_data.push(Some(path.to_vec()));
                             row_value_idx_data.push(None);
                             row_subtotal_agg_data.push(None);
-                            true_row_totals.push(Vec::new());
-                            true_parent_col_totals.push(HashMap::new());
+                            if need_true_row_totals {
+                                true_row_totals.push(Vec::new());
+                            }
+                            if need_true_parent_col {
+                                true_parent_col_totals.push(HashMap::new());
+                            }
                         }
                         PivotRowKind::Detail => {
-                            let cm = &data[&row_paths[row.leaves.start]];
-                            let rt = eval_row_totals_for_cm(cm);
-                            let pct = eval_parent_col_totals_for_cm(cm);
+                            let cm = &data.rows[row_ids[row.leaves.start]].1;
+                            let rt = need_true_row_totals.then(|| eval_row_totals_for_cm(cm));
+                            let pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(cm));
                             if compact || opts.report_layout == ReportLayout::Outline {
                                 let mut gh = vec![Value::Empty; total_cols];
-                                gh[if compact { 0 } else { depth }] = row_label(depth, &path[depth]);
+                                gh[if compact { 0 } else { depth }] =
+                                    cached_row_label(depth, &path[depth]);
                                 if !compact {
                                     for d in 0..depth {
                                         let repeated = opts.repeat_labels
                                             || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
                                         if repeated {
-                                            gh[d] = row_label(d, &path[d]);
+                                            gh[d] = cached_row_label(d, &path[d]);
                                         }
                                     }
                                 }
@@ -7143,8 +8199,12 @@ pub(crate) fn compute_table_inner(
                                 row_paths_data.push(Some(path.to_vec()));
                                 row_value_idx_data.push(None);
                                 row_subtotal_agg_data.push(None);
-                                true_row_totals.push(Vec::new());
-                                true_parent_col_totals.push(HashMap::new());
+                                if need_true_row_totals {
+                                    true_row_totals.push(Vec::new());
+                                }
+                                if need_true_parent_col {
+                                    true_parent_col_totals.push(HashMap::new());
+                                }
                             }
                             for vi in 0..total_val_count {
                                 let mut line = vec![Value::Empty; total_cols];
@@ -7156,7 +8216,7 @@ pub(crate) fn compute_table_inner(
                                     if (opts.report_layout == ReportLayout::Tabular && vi == 0)
                                         || repeat_leaf
                                     {
-                                        line[depth] = row_label(depth, &path[depth]);
+                                        line[depth] = cached_row_label(depth, &path[depth]);
                                     }
                                     for d in 0..depth {
                                         let repeated = opts.repeat_labels
@@ -7166,17 +8226,17 @@ pub(crate) fn compute_table_inner(
                                             && vi == 0
                                             && !previous.starts_with(&path[..=d]);
                                         if repeated || new_tabular_group {
-                                            line[d] = row_label(d, &path[d]);
+                                            line[d] = cached_row_label(d, &path[d]);
                                         }
                                     }
                                     line[val_col_idx] = Value::text(val_caption(vi));
                                 }
-                                for (cell, v) in line[row_label_cols..]
-                                    .iter_mut()
-                                    .zip(eval_row_values_for(cm, Some(vi)))
-                                {
-                                    *cell = v;
-                                }
+                                fill_row_values_for_agg(
+                                    cm,
+                                    Some(vi),
+                                    None,
+                                    &mut line[row_label_cols..],
+                                );
                                 rows.push(line);
                                 row_kinds_data.push(PivotRowKind::Detail);
                                 row_indents_data.push(if compact {
@@ -7187,16 +8247,20 @@ pub(crate) fn compute_table_inner(
                                 row_paths_data.push(Some(path.to_vec()));
                                 row_value_idx_data.push(Some(vi));
                                 row_subtotal_agg_data.push(None);
-                                true_row_totals.push(rt.clone());
-                                true_parent_col_totals.push(pct.clone());
+                                if let Some(rt) = &rt {
+                                    true_row_totals.push(rt.clone());
+                                }
+                                if let Some(pct) = &pct {
+                                    true_parent_col_totals.push(pct.clone());
+                                }
                             }
                             previous = path;
                         }
                         PivotRowKind::Subtotal(_) => {
-                            let merged = merge_prefix_for_subtotal(path, &row_paths[row.leaves]);
+                            let merged = merge_prefix_for_subtotal(path, &row_ids[row.leaves]);
                             let cm = &merged;
-                            let rt = eval_row_totals_for_cm(cm);
-                            let pct = eval_parent_col_totals_for_cm(cm);
+                            let rt = need_true_row_totals.then(|| eval_row_totals_for_cm(cm));
+                            let pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(cm));
                             let agg_suffix = row.subtotal_agg.map(|a| a.label());
                             for vi in 0..total_val_count {
                                 let mut line = vec![Value::Empty; total_cols];
@@ -7216,7 +8280,7 @@ pub(crate) fn compute_table_inner(
                                         ))
                                     };
                                 } else if vi == 0 {
-                                    line[col] = row_label(depth, &path[depth]);
+                                    line[col] = cached_row_label(depth, &path[depth]);
                                     if !compact {
                                         line[val_col_idx] = Value::text(val_caption(vi));
                                     }
@@ -7238,16 +8302,16 @@ pub(crate) fn compute_table_inner(
                                             && vi == 0
                                             && !previous.starts_with(&path[..=d]);
                                         if repeated || new_tabular_group {
-                                            line[d] = row_label(d, &path[d]);
+                                            line[d] = cached_row_label(d, &path[d]);
                                         }
                                     }
                                 }
-                                for (cell, v) in line[row_label_cols..]
-                                    .iter_mut()
-                                    .zip(eval_row_values_for_agg(cm, Some(vi), row.subtotal_agg))
-                                {
-                                    *cell = v;
-                                }
+                                fill_row_values_for_agg(
+                                    cm,
+                                    Some(vi),
+                                    row.subtotal_agg,
+                                    &mut line[row_label_cols..],
+                                );
                                 rows.push(line);
                                 row_kinds_data.push(row.kind);
                                 row_indents_data.push(if compact {
@@ -7258,8 +8322,12 @@ pub(crate) fn compute_table_inner(
                                 row_paths_data.push(Some(path.to_vec()));
                                 row_value_idx_data.push(Some(vi));
                                 row_subtotal_agg_data.push(row.subtotal_agg);
-                                true_row_totals.push(rt.clone());
-                                true_parent_col_totals.push(pct.clone());
+                                if let Some(rt) = &rt {
+                                    true_row_totals.push(rt.clone());
+                                }
+                                if let Some(pct) = &pct {
+                                    true_parent_col_totals.push(pct.clone());
+                                }
                             }
                             previous = path;
                         }
@@ -7293,19 +8361,24 @@ pub(crate) fn compute_table_inner(
                     outer_end += 1;
                 }
                 let group_slice = &row_paths[outer_start..outer_end];
+                let group_ids = &row_ids[outer_start..outer_end];
                 if (compact || opts.report_layout == ReportLayout::Outline) && val_row_pos > 0 {
                     for d in 0..val_row_pos {
                         if !prev_outer.starts_with(&outer_pref[..=d]) {
                             let mut gh = vec![Value::Empty; total_cols];
-                            gh[if compact { 0 } else { d }] = row_label(d, &outer_pref[d]);
+                            gh[if compact { 0 } else { d }] = cached_row_label(d, &outer_pref[d]);
                             rows.push(gh);
                             row_kinds_data.push(PivotRowKind::GroupHeader(d));
                             row_indents_data.push(if compact { compact_indent(d) } else { 0 });
                             row_paths_data.push(Some(outer_pref[..=d].to_vec()));
                             row_value_idx_data.push(None);
                             row_subtotal_agg_data.push(None);
-                            true_row_totals.push(Vec::new());
-                            true_parent_col_totals.push(HashMap::new());
+                            if need_true_row_totals {
+                                true_row_totals.push(Vec::new());
+                            }
+                            if need_true_parent_col {
+                                true_parent_col_totals.push(HashMap::new());
+                            }
                         }
                     }
                 }
@@ -7323,18 +8396,20 @@ pub(crate) fn compute_table_inner(
                         row_paths_data.push(Some(outer_pref.to_vec()));
                         row_value_idx_data.push(None);
                         row_subtotal_agg_data.push(None);
-                        true_row_totals.push(Vec::new());
-                        true_parent_col_totals.push(HashMap::new());
+                        if need_true_row_totals {
+                            true_row_totals.push(Vec::new());
+                        }
+                        if need_true_parent_col {
+                            true_parent_col_totals.push(HashMap::new());
+                        }
                     }
                     let mut prev_inner: &[String] = &[];
                     for (idx, rp) in group_slice.iter().enumerate() {
-                        let cm = &data[rp];
-                        let rt = eval_row_totals_for_cm(cm);
-                        let pct = eval_parent_col_totals_for_cm(cm);
+                        let cm = &data.rows[group_ids[idx]].1;
                         let mut line = vec![Value::Empty; total_cols];
                         if compact {
                             let leaf_d = rp.len() - 1;
-                            line[0] = row_label(leaf_d, &rp[leaf_d]);
+                            line[0] = cached_row_label(leaf_d, &rp[leaf_d]);
                         } else {
                             for d in 0..val_row_pos {
                                 let repeated = opts.repeat_labels
@@ -7345,7 +8420,7 @@ pub(crate) fn compute_table_inner(
                                         && idx == 0
                                         && !prev_outer.starts_with(&rp[..=d]))
                                 {
-                                    line[d] = row_label(d, &rp[d]);
+                                    line[d] = cached_row_label(d, &rp[d]);
                                 }
                             }
                             if (opts.report_layout == ReportLayout::Tabular && idx == 0)
@@ -7358,17 +8433,12 @@ pub(crate) fn compute_table_inner(
                                     || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
                                 let is_leaf = d + 1 == rp.len();
                                 if is_leaf || repeated || !prev_inner.starts_with(&rp[..=d]) {
-                                    line[d + 1] = row_label(d, &rp[d]);
+                                    line[d + 1] = cached_row_label(d, &rp[d]);
                                 }
                             }
                         }
                         prev_inner = rp;
-                        for (cell, v) in line[row_label_cols..]
-                            .iter_mut()
-                            .zip(eval_row_values_for(cm, Some(vi)))
-                        {
-                            *cell = v;
-                        }
+                        fill_row_values_for_agg(cm, Some(vi), None, &mut line[row_label_cols..]);
                         rows.push(line);
                         row_kinds_data.push(PivotRowKind::Detail);
                         row_indents_data.push(if compact {
@@ -7379,8 +8449,12 @@ pub(crate) fn compute_table_inner(
                         row_paths_data.push(Some(rp.clone()));
                         row_value_idx_data.push(Some(vi));
                         row_subtotal_agg_data.push(None);
-                        true_row_totals.push(rt);
-                        true_parent_col_totals.push(pct);
+                        if need_true_row_totals {
+                            true_row_totals.push(eval_row_totals_for_cm(cm));
+                        }
+                        if need_true_parent_col {
+                            true_parent_col_totals.push(eval_parent_col_totals_for_cm(cm));
+                        }
                     }
                 }
                 if val_row_pos > 0 && opts.subtotal_pos != SubtotalPos::Off {
@@ -7391,9 +8465,9 @@ pub(crate) fn compute_table_inner(
                         .map(AxisFieldExt::effective_subtotal_mode)
                         .unwrap_or(SubtotalMode::Auto);
                     if sub_mode.is_enabled() {
-                        let sub_cm = merge_prefix_for_subtotal(outer_pref, group_slice);
-                        let rt = eval_row_totals_for_cm(&sub_cm);
-                        let pct = eval_parent_col_totals_for_cm(&sub_cm);
+                        let sub_cm = merge_prefix_for_subtotal(outer_pref, group_ids);
+                        let rt = need_true_row_totals.then(|| eval_row_totals_for_cm(&sub_cm));
+                        let pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(&sub_cm));
                         let agg_list: Vec<Option<Agg>> = match sub_mode.custom_aggs() {
                             Some(aggs) => aggs.iter().copied().map(Some).collect(),
                             None => vec![None],
@@ -7415,20 +8489,24 @@ pub(crate) fn compute_table_inner(
                                         val_caption(vi)
                                     ))
                                 };
-                                for (cell, v) in line[row_label_cols..]
-                                    .iter_mut()
-                                    .zip(eval_row_values_for_agg(&sub_cm, Some(vi), sub_agg))
-                                {
-                                    *cell = v;
-                                }
+                                fill_row_values_for_agg(
+                                    &sub_cm,
+                                    Some(vi),
+                                    sub_agg,
+                                    &mut line[row_label_cols..],
+                                );
                                 rows.push(line);
                                 row_kinds_data.push(PivotRowKind::Subtotal(depth));
                                 row_indents_data.push(if compact { compact_indent(depth) } else { 0 });
                                 row_paths_data.push(Some(outer_pref.to_vec()));
                                 row_value_idx_data.push(Some(vi));
                                 row_subtotal_agg_data.push(sub_agg);
-                                true_row_totals.push(rt.clone());
-                                true_parent_col_totals.push(pct.clone());
+                                if let Some(rt) = &rt {
+                                    true_row_totals.push(rt.clone());
+                                }
+                                if let Some(pct) = &pct {
+                                    true_parent_col_totals.push(pct.clone());
+                                }
                             }
                         }
                     }
@@ -7440,40 +8518,43 @@ pub(crate) fn compute_table_inner(
     } else if spec.rows.is_empty() {
         // 无行字段：输出单行汇总
         if total_val_count > 0 {
-            let all_cm = merge_prefix_for_subtotal(&[], &row_paths);
+            let all_cm = merge_prefix_for_subtotal(&[], &row_ids);
             let mut line = vec![Value::Empty; total_cols];
             if row_label_cols > 0 {
                 line[0] = Value::Text(val_caption(0).into());
             }
-            let vals = eval_row_values_for(&all_cm, None);
-            for (i, v) in vals.into_iter().enumerate() {
-                line[row_label_cols + i] = v;
-            }
+            fill_row_values_for_agg(&all_cm, None, None, &mut line[row_label_cols..]);
             rows.push(line);
             row_kinds_data.push(PivotRowKind::Detail);
             row_indents_data.push(0);
             row_paths_data.push(Some(Vec::new()));
             row_value_idx_data.push(None);
             row_subtotal_agg_data.push(None);
-            true_row_totals.push(eval_row_totals_for_cm(&all_cm));
-            true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm));
+            if need_true_row_totals {
+                true_row_totals.push(eval_row_totals_for_cm(&all_cm));
+            }
+            if need_true_parent_col {
+                true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm));
+            }
         }
     } else if spec.rows.len() == 1 {
-        for rp in &row_paths {
+        for (idx, rp) in row_paths.iter().enumerate() {
+            let cm = &data.rows[row_ids[idx]].1;
             let mut line = vec![Value::Empty; total_cols];
-            line[0] = row_label(0, &rp[0]);
-            let vals = eval_row_values_for(&data[rp], None);
-            for (i, v) in vals.into_iter().enumerate() {
-                line[row_label_cols + i] = v;
-            }
+            line[0] = cached_row_label(0, &rp[0]);
+            fill_row_values_for_agg(cm, None, None, &mut line[row_label_cols..]);
             rows.push(line);
             row_kinds_data.push(PivotRowKind::Detail);
             row_indents_data.push(0);
             row_paths_data.push(Some(rp.clone()));
             row_value_idx_data.push(None);
             row_subtotal_agg_data.push(None);
-            true_row_totals.push(eval_row_totals_for_cm(&data[rp]));
-            true_parent_col_totals.push(eval_parent_col_totals_for_cm(&data[rp]));
+            if need_true_row_totals {
+                true_row_totals.push(eval_row_totals_for_cm(cm));
+            }
+            if need_true_parent_col {
+                true_parent_col_totals.push(eval_parent_col_totals_for_cm(cm));
+            }
         }
     } else {
         let (layout, buttons) = crate::pivot_row_layout::axis_layout(
@@ -7484,6 +8565,12 @@ pub(crate) fn compute_table_inner(
             opts.subtotal_pos,
             true,
         );
+        rows.reserve(layout.len().saturating_sub(rows.len()));
+        row_kinds_data.reserve(layout.len().saturating_sub(row_kinds_data.len()));
+        row_indents_data.reserve(layout.len().saturating_sub(row_indents_data.len()));
+        row_paths_data.reserve(layout.len().saturating_sub(row_paths_data.len()));
+        row_value_idx_data.reserve(layout.len().saturating_sub(row_value_idx_data.len()));
+        row_subtotal_agg_data.reserve(layout.len().saturating_sub(row_subtotal_agg_data.len()));
         for button in buttons {
             meta.collapse_buttons.push(PivotCollapseButton {
                 row: data_start_row + button.row as u32,
@@ -7504,7 +8591,7 @@ pub(crate) fn compute_table_inner(
                     let suffix = row.subtotal_agg.map(|a| a.label()).unwrap_or("汇总");
                     Value::text(format!("{} {suffix}", fmt_row_key(depth, &path[depth])))
                 } else {
-                    row_label(depth, &path[depth])
+                    cached_row_label(depth, &path[depth])
                 };
                 if !compact {
                     for d in 0..depth {
@@ -7514,7 +8601,7 @@ pub(crate) fn compute_table_inner(
                             && !row.trailing_total
                             && !previous.starts_with(&path[..=d]);
                         if repeated || new_tabular_group {
-                            line[d] = row_label(d, &path[d]);
+                            line[d] = cached_row_label(d, &path[d]);
                         }
                     }
                 }
@@ -7523,25 +8610,28 @@ pub(crate) fn compute_table_inner(
             if matches!(row.kind, PivotRowKind::Detail | PivotRowKind::Subtotal(_)) {
                 let merged;
                 let cm = if matches!(row.kind, PivotRowKind::Subtotal(_)) && track_hidden_for_subtotals {
-                    merged = merge_prefix_for_subtotal(path, &row_paths[row.leaves]);
+                    merged = merge_prefix_for_subtotal(path, &row_ids[row.leaves]);
                     &merged
                 } else if row.leaves.len() == 1 {
-                    &data[&row_paths[row.leaves.start]]
+                    &data.rows[row_ids[row.leaves.start]].1
                 } else {
-                    merged = merge_cols_maps(&row_paths[row.leaves]);
+                    merged = merge_cols_maps(&row_ids[row.leaves]);
                     &merged
                 };
-                for (cell, value) in line[row_label_cols..]
-                    .iter_mut()
-                    .zip(eval_row_values_for_agg(cm, None, row.subtotal_agg))
-                {
-                    *cell = value;
+                fill_row_values_for_agg(cm, None, row.subtotal_agg, &mut line[row_label_cols..]);
+                if need_true_row_totals {
+                    true_row_totals.push(eval_row_totals_for_cm(cm));
                 }
-                true_row_totals.push(eval_row_totals_for_cm(cm));
-                true_parent_col_totals.push(eval_parent_col_totals_for_cm(cm));
+                if need_true_parent_col {
+                    true_parent_col_totals.push(eval_parent_col_totals_for_cm(cm));
+                }
             } else {
-                true_row_totals.push(Vec::new());
-                true_parent_col_totals.push(HashMap::new());
+                if need_true_row_totals {
+                    true_row_totals.push(Vec::new());
+                }
+                if need_true_parent_col {
+                    true_parent_col_totals.push(HashMap::new());
+                }
             }
             rows.push(line);
             row_kinds_data.push(row.kind);
@@ -7552,65 +8642,82 @@ pub(crate) fn compute_table_inner(
         }
     }
 
-    // 8. 总计行与真实整表/列聚合分母（即使隐藏总计行也保持一致）
-    let all_cm_total = merge_prefix_for_subtotal(&[], &row_paths);
-    let true_grand_totals = eval_row_totals_for_cm(&all_cm_total);
+    // 8. 总计行与真实整表/列聚合分母（即使隐藏总计行也保持一致；无隐藏项回流时直接复用 col_totals_map 避免二次扫描）
+    let need_grand_row = opts.col_grand_totals && !spec.rows.is_empty();
+    let mut true_grand_totals: Vec<Option<f64>> = Vec::new();
     let mut true_col_totals: HashMap<(usize, usize), f64> = HashMap::new();
-    if values_on_rows {
-        let all_pct = eval_parent_col_totals_for_cm(&all_cm_total);
-        for vi in 0..total_val_count {
-            let vals = eval_row_values_for(&all_cm_total, Some(vi));
-            for (ci, v) in vals.iter().enumerate() {
-                if let Value::Number(n) = v
-                    && n.is_finite()
-                {
-                    true_col_totals.insert((row_label_cols + ci, vi), *n);
+    if need_grand_row || has_show_as {
+        let all_cm_total = if !track_hidden_for_subtotals {
+            col_totals_map.retain(|_, b| b.2 > 0);
+            RowCols::from_map(col_totals_map)
+        } else {
+            merge_prefix_for_subtotal(&[], &row_ids)
+        };
+        if has_show_as {
+            true_grand_totals = eval_row_totals_for_cm(&all_cm_total);
+        }
+        if values_on_rows {
+            let all_pct = need_true_parent_col.then(|| eval_parent_col_totals_for_cm(&all_cm_total));
+            for vi in 0..total_val_count {
+                let mut gline = vec![Value::Empty; total_cols];
+                fill_row_values_for_agg(&all_cm_total, Some(vi), None, &mut gline[row_label_cols..]);
+                if has_show_as {
+                    for (ci, v) in gline[row_label_cols..].iter().enumerate() {
+                        if let Value::Number(n) = v
+                            && n.is_finite()
+                        {
+                            true_col_totals.insert((row_label_cols + ci, vi), *n);
+                        }
+                    }
+                }
+                if need_grand_row {
+                    gline[0] = Value::text(format!("{grand_caption} {}", val_caption(vi)));
+                    if grand_total_row.is_none() {
+                        grand_total_row = Some(rows.len());
+                    }
+                    rows.push(gline);
+                    row_kinds_data.push(PivotRowKind::GrandTotal);
+                    row_indents_data.push(0);
+                    row_paths_data.push(Some(Vec::new()));
+                    row_value_idx_data.push(Some(vi));
+                    row_subtotal_agg_data.push(None);
+                    if need_true_row_totals {
+                        true_row_totals.push(true_grand_totals.clone());
+                    }
+                    if let Some(pct) = &all_pct {
+                        true_parent_col_totals.push(pct.clone());
+                    }
                 }
             }
-            if opts.col_grand_totals && !spec.rows.is_empty() {
-                let mut gline = vec![Value::Empty; total_cols];
-                gline[0] = Value::text(format!("{grand_caption} {}", val_caption(vi)));
-                for (ci, v) in vals.into_iter().enumerate() {
-                    gline[row_label_cols + ci] = v;
+        } else {
+            let mut gline = vec![Value::Empty; total_cols];
+            fill_row_values_for_agg(&all_cm_total, None, None, &mut gline[row_label_cols..]);
+            if has_show_as {
+                for (ci, v) in gline[row_label_cols..].iter().enumerate() {
+                    if let Value::Number(n) = v
+                        && n.is_finite()
+                        && let Some(vi) = col_value_idx.get(row_label_cols + ci).copied().flatten()
+                    {
+                        true_col_totals.insert((row_label_cols + ci, vi), *n);
+                    }
                 }
-                if grand_total_row.is_none() {
-                    grand_total_row = Some(rows.len());
-                }
+            }
+            if need_grand_row {
+                gline[0] = Value::text(grand_caption);
+                grand_total_row = Some(rows.len());
                 rows.push(gline);
                 row_kinds_data.push(PivotRowKind::GrandTotal);
                 row_indents_data.push(0);
                 row_paths_data.push(Some(Vec::new()));
-                row_value_idx_data.push(Some(vi));
+                row_value_idx_data.push(None);
                 row_subtotal_agg_data.push(None);
-                true_row_totals.push(true_grand_totals.clone());
-                true_parent_col_totals.push(all_pct.clone());
+                if need_true_row_totals {
+                    true_row_totals.push(true_grand_totals.clone());
+                }
+                if need_true_parent_col {
+                    true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm_total));
+                }
             }
-        }
-    } else {
-        let all_col_vals = eval_row_values_for(&all_cm_total, None);
-        for (ci, v) in all_col_vals.iter().enumerate() {
-            if let Value::Number(n) = v
-                && n.is_finite()
-                && let Some(vi) = col_value_idx.get(row_label_cols + ci).copied().flatten()
-            {
-                true_col_totals.insert((row_label_cols + ci, vi), *n);
-            }
-        }
-        if opts.col_grand_totals && !spec.rows.is_empty() {
-            let mut gline = vec![Value::Empty; total_cols];
-            gline[0] = Value::text(grand_caption);
-            for (ci, v) in all_col_vals.into_iter().enumerate() {
-                gline[row_label_cols + ci] = v;
-            }
-            grand_total_row = Some(rows.len());
-            rows.push(gline);
-            row_kinds_data.push(PivotRowKind::GrandTotal);
-            row_indents_data.push(0);
-            row_paths_data.push(Some(Vec::new()));
-            row_value_idx_data.push(None);
-            row_subtotal_agg_data.push(None);
-            true_row_totals.push(true_grand_totals.clone());
-            true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm_total));
         }
     }
 
@@ -7714,14 +8821,16 @@ pub(crate) fn compute_table_inner(
         }
     }
 
-    // 12. 计算每列数值统计（供 Sparkbar 与异常高亮使用）
+    // 12. 计算每列数值统计（供 Sparkbar 与异常高亮使用；O(N) 一次求 min/max + select_nth 求 p90）
     let palette = pivot_style_palette(opts.style_name.as_deref(), opts.style_theme);
     let mut value_col_stats = Vec::new();
     for gc in row_label_cols..total_cols {
         let Some(vi) = col_value_idx.get(gc).copied().flatten() else {
             continue;
         };
-        let mut nums: Vec<f64> = Vec::new();
+        let mut nums: Vec<f64> = Vec::with_capacity(grid.rows.len());
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
         for (ri, line) in grid.rows.iter().enumerate() {
             if row_kinds_data.get(ri) != Some(&PivotRowKind::Detail) {
                 continue;
@@ -7729,17 +8838,27 @@ pub(crate) fn compute_table_inner(
             if let Some(Value::Number(n)) = line.get(gc)
                 && n.is_finite()
             {
+                if nums.is_empty() {
+                    min = *n;
+                    max = *n;
+                } else {
+                    if n.total_cmp(&min).is_lt() {
+                        min = *n;
+                    }
+                    if n.total_cmp(&max).is_gt() {
+                        max = *n;
+                    }
+                }
                 nums.push(*n);
             }
         }
         if nums.is_empty() {
             continue;
         }
-        nums.sort_by(|a, b| a.total_cmp(b));
-        let min = nums[0];
-        let max = *nums.last().unwrap();
         let max_abs = min.abs().max(max.abs());
-        let p90 = nums[((nums.len() as f64 * 0.90) as usize).min(nums.len() - 1)];
+        let p90_idx = ((nums.len() as f64 * 0.90) as usize).min(nums.len() - 1);
+        let (_, p90_ref, _) = nums.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b));
+        let p90 = *p90_ref;
         let vext = opts.val_ext.get(vi);
         let data_bar = opts.show_data_bars || vext.is_some_and(|e| e.data_bar);
         let bar_color = vext.and_then(|e| e.bar_color).unwrap_or(palette.bar_color);
@@ -8023,7 +9142,10 @@ fn apply_rich_show_as(
     true_parent_row_totals: &HashMap<(Vec<String>, usize, usize), f64>,
     true_parent_col_totals: &[HashMap<(Vec<String>, usize), f64>],
 ) {
-    if total_val_count == 0 || grid.rows.is_empty() {
+    if total_val_count == 0
+        || grid.rows.is_empty()
+        || !spec.values.iter().any(|v| v.show_as != ShowAs::Normal)
+    {
         return;
     }
     let orig = grid.rows.clone();
@@ -8442,18 +9564,20 @@ pub fn write_table_styled(
         ..CellStyle::default_dark()
     });
 
-    let filter_cells: HashSet<(u32, u32)> = computed
+    let filter_cells: FxHashSet<(u32, u32)> = computed
         .meta
         .filter_buttons
         .iter()
         .map(|b| (b.row, b.col))
         .collect();
-    let collapse_cells: HashSet<(u32, u32)> = computed
+    let collapse_cells: FxHashSet<(u32, u32)> = computed
         .meta
         .collapse_buttons
         .iter()
         .map(|b| (b.row, b.col))
         .collect();
+    let has_collapse_cells = !collapse_cells.is_empty();
+    let has_overrides = opts.preserve_formatting && !opts.cell_style_overrides.is_empty();
 
     // 记录每列最大文本视觉宽度用于自动列宽
     let page_cols = computed
@@ -8567,16 +9691,17 @@ pub fn write_table_styled(
         r += 1;
     }
 
-    // 3. 数据行（按行类型 + 列类型 + 斑马纹 + 缩进 + 数字格式精准套样式）
-    let mut style_cache: HashMap<(u8, bool, bool, u8, String), u16> = HashMap::new();
+    // 3. 数据行（按行类型 + 列类型 + 斑马纹 + 缩进 + 数字格式精准套样式；零字符串键缓存 + 列向连续样式批量写入）
+    let mut style_cache: FxHashMap<(u8, bool, bool, u8, Option<usize>), u16> = FxHashMap::default();
     let mut get_body_style = |styles: &mut StyleTable,
                               kind_code: u8,
                               is_num_col: bool,
                               banded: bool,
                               indent: u8,
+                              fmt_vi: Option<usize>,
                               fmt: &str|
      -> u16 {
-        let key = (kind_code, is_num_col, banded, indent, fmt.to_string());
+        let key = (kind_code, is_num_col, banded, indent, fmt_vi);
         if let Some(&id) = style_cache.get(&key) {
             return id;
         }
@@ -8628,6 +9753,32 @@ pub fn write_table_styled(
         id
     };
 
+    let col_vi: Vec<Option<usize>> = (0..total_cols)
+        .map(|ci| computed.meta.col_value_idx.get(ci).copied().flatten())
+        .collect();
+    let col_is_special: Vec<bool> = (0..total_cols)
+        .map(|ci| {
+            computed
+                .meta
+                .col_is_grand_total
+                .get(ci)
+                .copied()
+                .unwrap_or(false)
+                || computed
+                    .meta
+                    .col_is_subtotal
+                    .get(ci)
+                    .copied()
+                    .unwrap_or(false)
+        })
+        .collect();
+    let val_fmt_nonempty: Vec<bool> = computed
+        .value_formats
+        .iter()
+        .map(|o| o.as_deref().is_some_and(|s| !s.is_empty()))
+        .collect();
+    let mut col_style_runs: Vec<Option<(u32, u32, u16)>> = vec![None; total_cols];
+
     let mut detail_seq = 0usize;
     for (ri, line) in computed.grid.rows.iter().enumerate() {
         let rk = computed
@@ -8640,44 +9791,36 @@ pub fn write_table_styled(
         if rk == PivotRowKind::Detail {
             detail_seq += 1;
         }
+        let rel_row = (r - r0) as usize;
+        let row_vi = computed.meta.row_value_idx.get(rel_row).copied().flatten();
         for ci in 0..total_cols {
             let v = line.get(ci).cloned().unwrap_or(Value::Empty);
             let is_num_col = ci >= label_cols;
-            let is_grand_col = computed
-                .meta
-                .col_is_grand_total
-                .get(ci)
-                .copied()
-                .unwrap_or(false);
-            let is_sub_col = computed
-                .meta
-                .col_is_subtotal
-                .get(ci)
-                .copied()
-                .unwrap_or(false);
-            let fmt = if is_num_col {
-                computed
-                    .meta
-                    .value_idx_at((r - r0) as usize, ci)
-                    .and_then(|vi| computed.value_formats.get(vi))
-                    .and_then(|o| o.as_deref())
-                    .unwrap_or("")
+            let fmt_vi = if is_num_col {
+                row_vi
+                    .or(col_vi[ci])
+                    .filter(|&vi| val_fmt_nonempty.get(vi).copied().unwrap_or(false))
             } else {
-                ""
+                None
             };
+            let fmt = fmt_vi
+                .and_then(|vi| computed.value_formats.get(vi))
+                .and_then(|o| o.as_deref())
+                .unwrap_or("");
             let kind_code = match rk {
                 PivotRowKind::GrandTotal => 2,
                 PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => 1,
                 PivotRowKind::GroupHeader(_) => 4,
                 PivotRowKind::Blank => 0,
-                _ if is_grand_col || is_sub_col => 3,
+                _ if col_is_special[ci] => 3,
                 _ => 0,
             };
             let col_band = opts.banded_cols
                 && rk != PivotRowKind::Blank
                 && is_num_col
                 && ((ci - label_cols) % 2 == 1);
-            let has_collapse = collapse_cells.contains(&(r, c0 + ci as u32));
+            let col = c0 + ci as u32;
+            let has_collapse = has_collapse_cells && collapse_cells.contains(&(r, col));
             let cell_indent = if ci == 0 {
                 if has_collapse {
                     indent.saturating_add(2)
@@ -8689,10 +9832,17 @@ pub fn write_table_styled(
             } else {
                 0
             };
-            let default_st_id = get_body_style(styles, kind_code, is_num_col, is_banded_row || col_band, cell_indent, fmt);
-            let st_id = if opts.preserve_formatting
-                && !opts.cell_style_overrides.is_empty()
-                && let Some(key) = computed.meta.style_key_at(r, c0 + ci as u32)
+            let default_st_id = get_body_style(
+                styles,
+                kind_code,
+                is_num_col,
+                is_banded_row || col_band,
+                cell_indent,
+                fmt_vi,
+                fmt,
+            );
+            let st_id = if has_overrides
+                && let Some(key) = computed.meta.style_key_at(r, col)
                 && let Some(override_cs) = opts.cell_style_overrides.get(&key)
             {
                 styles.intern(override_cs.clone())
@@ -8700,30 +9850,62 @@ pub fn write_table_styled(
                 default_st_id
             };
             if matches!(v, Value::Empty) {
-                sheet.remove(r, c0 + ci as u32);
+                sheet.remove(r, col);
             } else {
-                let disp_len = match &v {
-                    Value::Number(_) if !fmt.is_empty() => crate::style::format_value(&v, fmt),
-                    other => other.display(),
-                };
-                let extra = if ci == 0 || has_collapse {
-                    18.0 + cell_indent as f32 * 8.0
-                } else {
-                    12.0
-                };
-                col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra));
+                if opts.autofit_cols && col_max_px[ci] < 260.0 {
+                    let extra = if ci == 0 || has_collapse {
+                        18.0 + cell_indent as f32 * 8.0
+                    } else {
+                        12.0
+                    };
+                    match &v {
+                        Value::Number(_) if !fmt.is_empty() => {
+                            let disp_len = crate::style::format_value(&v, fmt);
+                            col_max_px[ci] = col_max_px[ci].max(measure_px(&disp_len, extra));
+                        }
+                        other => {
+                            let px = other.with_display_str(|s| measure_px(s, extra));
+                            col_max_px[ci] = col_max_px[ci].max(px);
+                        }
+                    }
+                }
                 sheet.set(
                     r,
-                    c0 + ci as u32,
+                    col,
                     Cell {
                         value: v,
                         formula: None,
                     },
                 );
             }
-            sheet.set_style(r, c0 + ci as u32, st_id);
+            match col_style_runs[ci] {
+                Some((start_r, end_r, prev_st)) if prev_st == st_id && r == end_r + 1 => {
+                    col_style_runs[ci] = Some((start_r, r, prev_st));
+                }
+                Some((start_r, end_r, prev_st)) => {
+                    if start_r == end_r {
+                        sheet.set_style(start_r, col, prev_st);
+                    } else {
+                        sheet.set_style_rect(start_r, col, end_r, col, prev_st);
+                    }
+                    col_style_runs[ci] = Some((r, r, st_id));
+                }
+                None => {
+                    col_style_runs[ci] = Some((r, r, st_id));
+                }
+            }
         }
         r += 1;
+    }
+    for (ci, run) in col_style_runs.into_iter().enumerate() {
+        if let Some((start_r, end_r, st_id)) = run {
+            let col = c0 + ci as u32;
+            if start_r == end_r {
+                sheet.set_style(start_r, col, st_id);
+            } else {
+                sheet.set_style_rect(start_r, col, end_r, col, st_id);
+            }
+        }
     }
 
     if !computed.meta.label_merges.is_empty() {
@@ -8763,6 +9945,328 @@ pub fn write_table_styled(
             .saturating_sub(1)
             .max(max_page_rel_col),
     )
+}
+
+/// High-performance snapshot of a rectangular cell + style region for pivot delta computation.
+/// Uses flat dense storage (O(1) indexing, zero hashing) up to 2M cells, with FxHashMap fallback.
+pub struct RectCellsSnapshot(RectCellsInner);
+
+enum RectCellsInner {
+    Dense {
+        rect: (u32, u32, u32, u32),
+        width: usize,
+        cells: Vec<((u32, u32), (Cell, u16))>,
+    },
+    Sparse(FxHashMap<(u32, u32), (Cell, u16)>),
+}
+
+pub enum RectCellsIter<'a> {
+    Dense(std::slice::Iter<'a, ((u32, u32), (Cell, u16))>),
+    Sparse(std::collections::hash_map::Iter<'a, (u32, u32), (Cell, u16)>),
+}
+
+impl<'a> Iterator for RectCellsIter<'a> {
+    type Item = (&'a (u32, u32), &'a (Cell, u16));
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dense(it) => {
+                for (pos, pair) in it.by_ref() {
+                    if !pair.0.is_blank() || pair.1 != 0 {
+                        return Some((pos, pair));
+                    }
+                }
+                None
+            }
+            Self::Sparse(it) => it.next(),
+        }
+    }
+}
+
+pub struct RectCellsKeysIter<'a>(RectCellsIter<'a>);
+
+impl<'a> Iterator for RectCellsKeysIter<'a> {
+    type Item = &'a (u32, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(pos, _)| pos)
+    }
+}
+
+impl RectCellsSnapshot {
+    #[inline]
+    fn get(&self, r: u32, c: u32) -> Option<&(Cell, u16)> {
+        match &self.0 {
+            RectCellsInner::Dense {
+                rect: (r1, c1, r2, c2),
+                width,
+                cells,
+            } => {
+                if r >= *r1 && r <= *r2 && c >= *c1 && c <= *c2 && *width > 0 {
+                    let idx = (r - *r1) as usize * *width + (c - *c1) as usize;
+                    cells.get(idx).map(|(_, pair)| pair)
+                } else {
+                    None
+                }
+            }
+            RectCellsInner::Sparse(map) => map.get(&(r, c)),
+        }
+    }
+
+    pub fn iter(&self) -> RectCellsIter<'_> {
+        match &self.0 {
+            RectCellsInner::Dense { cells, .. } => RectCellsIter::Dense(cells.iter()),
+            RectCellsInner::Sparse(map) => RectCellsIter::Sparse(map.iter()),
+        }
+    }
+
+    pub fn keys(&self) -> RectCellsKeysIter<'_> {
+        RectCellsKeysIter(self.iter())
+    }
+}
+
+impl<'a> IntoIterator for &'a RectCellsSnapshot {
+    type Item = (&'a (u32, u32), &'a (Cell, u16));
+    type IntoIter = RectCellsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[inline]
+fn style_from_page_col(
+    style_col: Option<&crate::store::StyleColumn>,
+    r_off: usize,
+    row_def: Option<u16>,
+    col_def: u16,
+) -> u16 {
+    use crate::store::StyleColumn;
+    match style_col {
+        Some(StyleColumn::Uniform(id)) => *id,
+        Some(StyleColumn::Sparse { rows, ids }) => {
+            let bw = r_off / 64;
+            let bm = 1u64 << (r_off % 64);
+            if (rows[bw] & bm) != 0 {
+                let mut rank = 0usize;
+                for &pw in &rows[..bw] {
+                    rank += pw.count_ones() as usize;
+                }
+                rank += (rows[bw] & (bm - 1)).count_ones() as usize;
+                ids[rank]
+            } else {
+                row_def.unwrap_or(col_def)
+            }
+        }
+        None => row_def.unwrap_or(col_def),
+    }
+}
+
+/// Fast page-oriented snapshot of cells and effective styles in `rect`.
+pub fn capture_rect_cells_fast(sh: &Sheet, rect: (u32, u32, u32, u32)) -> RectCellsSnapshot {
+    use crate::store::{PAGE_ROWS, StyleColumn};
+    if rect.0 > rect.2 || rect.1 > rect.3 {
+        return RectCellsSnapshot(RectCellsInner::Dense {
+            rect,
+            width: 0,
+            cells: Vec::new(),
+        });
+    }
+    let h = rect.2.saturating_sub(rect.0).saturating_add(1) as usize;
+    let w = rect.3.saturating_sub(rect.1).saturating_add(1) as usize;
+    let area = h.saturating_mul(w);
+    if area > 2_000_000 {
+        let mut out: FxHashMap<(u32, u32), (Cell, u16)> = FxHashMap::default();
+        for r in rect.0..=rect.2 {
+            for c in rect.1..=rect.3 {
+                let cell = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+                let st = sh.style_of(r, c);
+                if !cell.is_blank() || st != 0 {
+                    out.insert((r, c), (cell, st));
+                }
+            }
+        }
+        return RectCellsSnapshot(RectCellsInner::Sparse(out));
+    }
+
+    let mut cells: Vec<((u32, u32), (Cell, u16))> = Vec::with_capacity(area);
+    for r in rect.0..=rect.2 {
+        for c in rect.1..=rect.3 {
+            cells.push(((r, c), (Cell::default(), 0u16)));
+        }
+    }
+    for (pos, view) in sh.iter_rect_views(rect) {
+        if !view.is_blank() {
+            let idx = (pos.row - rect.0) as usize * w + (pos.col - rect.1) as usize;
+            cells[idx].1.0 = view.to_cell();
+        }
+    }
+
+    let has_row_styles = !sh.row_styles.is_empty();
+    let has_col_styles = !sh.col_styles.is_empty();
+    let col_defaults: Vec<u16> = if has_col_styles {
+        (rect.1..=rect.3)
+            .map(|c| sh.col_styles.get(&c).copied().unwrap_or(0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let row_defaults: Vec<Option<u16>> = if has_row_styles {
+        (rect.0..=rect.2)
+            .map(|r| sh.row_styles.get(&r).copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let start_page = rect.0 / PAGE_ROWS;
+    let end_page = rect.2 / PAGE_ROWS;
+    for pi in start_page..=end_page {
+        let base = pi * PAGE_ROWS;
+        let r_lo = rect.0.max(base);
+        let r_hi = rect.2.min(base + PAGE_ROWS - 1);
+        for ci in 0..w {
+            let c = rect.1 + ci as u32;
+            let col_def = if has_col_styles { col_defaults[ci] } else { 0 };
+            match sh.styles.page_col(pi, c).map(std::sync::Arc::as_ref) {
+                Some(StyleColumn::Uniform(id)) => {
+                    if *id != 0 {
+                        for r in r_lo..=r_hi {
+                            cells[(r - rect.0) as usize * w + ci].1.1 = *id;
+                        }
+                    }
+                }
+                Some(sc @ StyleColumn::Sparse { .. }) => {
+                    for r in r_lo..=r_hi {
+                        let r_off = (r - base) as usize;
+                        let row_def = if has_row_styles {
+                            row_defaults[(r - rect.0) as usize]
+                        } else {
+                            None
+                        };
+                        let st = style_from_page_col(Some(sc), r_off, row_def, col_def);
+                        if st != 0 {
+                            cells[(r - rect.0) as usize * w + ci].1.1 = st;
+                        }
+                    }
+                }
+                None => {
+                    if has_row_styles || col_def != 0 {
+                        for r in r_lo..=r_hi {
+                            let row_def = if has_row_styles {
+                                row_defaults[(r - rect.0) as usize]
+                            } else {
+                                None
+                            };
+                            let st = row_def.unwrap_or(col_def);
+                            if st != 0 {
+                                cells[(r - rect.0) as usize * w + ci].1.1 = st;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    RectCellsSnapshot(RectCellsInner::Dense {
+        rect,
+        width: w,
+        cells,
+    })
+}
+
+/// Fast page-oriented delta builder in exact row-major `(r, c)` order.
+/// Borrows `after_sh` via `CellView` and avoids cloning unchanged cells.
+pub fn build_rect_deltas_fast(
+    sheet_idx: usize,
+    before: &RectCellsSnapshot,
+    after_sh: &Sheet,
+    rect: (u32, u32, u32, u32),
+) -> Vec<crate::undo::CellDelta> {
+    use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
+    let mut deltas = Vec::new();
+    if rect.0 > rect.2 || rect.1 > rect.3 {
+        return deltas;
+    }
+    let w = rect.3.saturating_sub(rect.1).saturating_add(1) as usize;
+    let has_row_styles = !after_sh.row_styles.is_empty();
+    let has_col_styles = !after_sh.col_styles.is_empty();
+    let col_defaults: Vec<u16> = if has_col_styles {
+        (rect.1..=rect.3)
+            .map(|c| after_sh.col_styles.get(&c).copied().unwrap_or(0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let empty_cell = Cell::default();
+    let mut page_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(w);
+    let mut page_styles: Vec<Option<&StyleColumn>> = Vec::with_capacity(w);
+
+    let start_page = rect.0 / PAGE_ROWS;
+    let end_page = rect.2 / PAGE_ROWS;
+    for pi in start_page..=end_page {
+        let base = pi * PAGE_ROWS;
+        let r_lo = rect.0.max(base);
+        let r_hi = rect.2.min(base + PAGE_ROWS - 1);
+        let page = after_sh.cells.page(pi);
+        page_slabs.clear();
+        page_styles.clear();
+        for ci in 0..w {
+            let c = rect.1 + ci as u32;
+            page_slabs.push(page.and_then(|p| p.cols.get(c)).map(std::sync::Arc::as_ref));
+            page_styles.push(after_sh.styles.page_col(pi, c).map(std::sync::Arc::as_ref));
+        }
+        for r in r_lo..=r_hi {
+            let r_off = (r - base) as usize;
+            let r_off_u32 = r_off as u32;
+            let row_def = if has_row_styles {
+                after_sh.row_styles.get(&r).copied()
+            } else {
+                None
+            };
+            for ci in 0..w {
+                let c = rect.1 + ci as u32;
+                let (b_cell, b_st) = match before.get(r, c) {
+                    Some((cell, st)) => (cell, *st),
+                    None => (&empty_cell, 0u16),
+                };
+                let col_def = if has_col_styles { col_defaults[ci] } else { 0 };
+                let a_st = style_from_page_col(page_styles[ci], r_off, row_def, col_def);
+                let a_view = page_slabs[ci].and_then(|slab| slab.get_view(r_off_u32));
+
+                let same_content = match a_view {
+                    None => b_cell.is_blank(),
+                    Some(cv) => {
+                        let af = cv.formula();
+                        if b_cell.formula.is_some() || af.is_some() {
+                            b_cell.formula.as_deref() == af
+                        } else {
+                            let av = cv.value();
+                            b_cell.value.same_stored_value(av.as_ref())
+                        }
+                    }
+                };
+                if !same_content || b_st != a_st {
+                    let a_cell = a_view.map_or_else(Cell::default, |cv| cv.to_cell());
+                    deltas.push(crate::undo::CellDelta {
+                        dynamic: None,
+                        sheet: sheet_idx,
+                        row: r,
+                        col: c,
+                        before: b_cell.clone(),
+                        after: a_cell,
+                        before_style: b_st,
+                        after_style: a_st,
+                    });
+                }
+            }
+        }
+    }
+    deltas
 }
 
 // =========================================================================

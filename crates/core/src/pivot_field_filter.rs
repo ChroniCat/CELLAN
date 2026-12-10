@@ -103,7 +103,70 @@ impl PivotPredicate {
     }
 
     pub fn matches_number(&self, value: f64) -> bool {
-        value.is_finite() && (self.rule.matches(&value.to_string()) != self.inverted)
+        if !value.is_finite() {
+            return false;
+        }
+        if let Some(prepared) = self.prepare_number() {
+            return prepared.matches(value);
+        }
+        self.rule.matches(&value.to_string()) != self.inverted
+    }
+
+    pub(crate) fn prepare_number(&self) -> Option<PreparedNumericPredicate> {
+        if self.rule.second.is_some() || self.rule.op.is_text() {
+            return None;
+        }
+        if matches!(self.rule.op, CmpOp::Eq | CmpOp::Ne)
+            && (self.rule.val.contains('*') || self.rule.val.contains('?'))
+        {
+            return None;
+        }
+        let a = self.rule.val.trim().parse::<f64>().ok()?;
+        let (lo, hi) = if self.rule.op == CmpOp::Between {
+            let b = self
+                .rule
+                .val2
+                .as_deref()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(a);
+            (a.min(b), a.max(b))
+        } else {
+            (a, a)
+        };
+        Some(PreparedNumericPredicate {
+            op: self.rule.op,
+            a: lo,
+            b: hi,
+            inverted: self.inverted,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedNumericPredicate {
+    op: CmpOp,
+    a: f64,
+    b: f64,
+    inverted: bool,
+}
+
+impl PreparedNumericPredicate {
+    #[inline]
+    pub(crate) fn matches(self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let matched = match self.op {
+            CmpOp::Eq => (value - self.a).abs() <= 1e-12 * (1.0 + value.abs().max(self.a.abs())),
+            CmpOp::Ne => (value - self.a).abs() > 1e-12 * (1.0 + value.abs().max(self.a.abs())),
+            CmpOp::Gt => value > self.a,
+            CmpOp::Ge => value >= self.a,
+            CmpOp::Lt => value < self.a,
+            CmpOp::Le => value <= self.a,
+            CmpOp::Between => value >= self.a && value <= self.b,
+            _ => true,
+        };
+        matched != self.inverted
     }
 }
 

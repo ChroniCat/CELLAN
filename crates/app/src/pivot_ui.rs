@@ -37,12 +37,13 @@ use sheetcore::pivot::{member_caption, member_is_selected, member_matches};
 use sheetcore::pivot_engine::compute_table;
 use sheetcore::pivot_engine::{
     compute_table_with_styles, detect_expanded_source_excluding,
-    distinct_field_items_with_styles, drill_down_row_indices, next_pivot_id,
-    pivot_item_matches_query, profile_source_fields, source_field_names,
-    suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot, DistinctFieldItem,
-    FieldKind, FieldProfile, FieldSortMode, PivotFilterTarget, PivotGridMeta, PivotPreset,
-    PivotRowKind, PivotSlicerSpec, PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalMode,
-    SubtotalPos, TopNFilter, TopNKind, TopNMode, ValueFieldExt, ValuesAxis, PIVOT_STYLE_GALLERY,
+    distinct_field_items_with_counts_and_date, distinct_field_items_with_styles,
+    drill_down_row_indices, next_pivot_id, pivot_item_matches_query, profile_source_fields,
+    source_field_names, suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot,
+    DistinctFieldItem, DistinctFieldItemsSummary, FieldKind, FieldProfile, FieldSortMode,
+    PivotFilterTarget, PivotGridMeta, PivotPreset, PivotRowKind, PivotSlicerSpec,
+    PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalMode, SubtotalPos, TopNFilter,
+    TopNKind, TopNMode, ValueFieldExt, ValuesAxis, PIVOT_STYLE_GALLERY,
 };
 use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::pivot_parse::parse_a1_range;
@@ -643,15 +644,24 @@ impl GroupByCacheKey {
     }
 }
 
-/// 去重字段项缓存键
+/// 去重字段项缓存键 `(doc_uid, sheet_id, cell_rev, style_rev, styles_len, is_1904, source, col, group)`
 pub(crate) type DistinctItemsCacheKey = (
     u64,
     u64,
     u64,
+    u64,
+    usize,
+    bool,
     (u32, u32, u32, u32),
     u32,
     GroupByCacheKey,
 );
+
+#[derive(Clone, Debug)]
+pub(crate) struct DistinctItemsCacheEntry {
+    pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
+    pub(crate) summary: Option<std::sync::Arc<DistinctFieldItemsSummary>>,
+}
 
 #[derive(Default)]
 pub(crate) struct PivotUiState {
@@ -693,10 +703,10 @@ pub(crate) struct PivotUiState {
     /// 隐藏数据透视图上的交互式字段筛选按钮
     pub hide_chart_field_buttons: bool,
     pub profiles_cache: Option<(u64, u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
-    /// 去重字段项缓存（`Arc` 共享，切片器与值字段设置共用，避免每帧 60fps 全表重扫与整表克隆）
+    /// 去重字段项缓存（`Arc` 共享，切片器、筛选弹窗与值字段设置共用，避免重复全表扫描与整表克隆）
     pub distinct_items_cache: std::collections::HashMap<
         DistinctItemsCacheKey,
-        std::sync::Arc<[DistinctFieldItem]>,
+        DistinctItemsCacheEntry,
     >,
     /// 最近一帧现代切片器实际虚拟化渲染的按钮行数（用于回归校验）
     pub(crate) last_slicer_rendered_rows: usize,
@@ -1464,9 +1474,26 @@ impl SheetApp {
         if self.pivot_ui.bg_rx.is_some() {
             let before = self.pivot_ui.pending_undo_pivots_before.take()
                 .and_then(|models| models.into_iter().find(|p| p.id == pivot_id));
-            self.pivot_ui.queued_refreshes.push_back(QueuedPivotRefresh {
-                document: self.doc_uid, id: pivot_id, label: label.to_owned(), record_undo, before,
-            });
+            if let Some(existing) = self
+                .pivot_ui
+                .queued_refreshes
+                .iter_mut()
+                .rev()
+                .find(|q| q.document == self.doc_uid && q.id == pivot_id)
+            {
+                if existing.before.is_none() {
+                    existing.before = before;
+                }
+                let prev_undo = existing.record_undo;
+                existing.record_undo |= record_undo;
+                if record_undo || !prev_undo {
+                    existing.label = label.to_owned();
+                }
+            } else {
+                self.pivot_ui.queued_refreshes.push_back(QueuedPivotRefresh {
+                    document: self.doc_uid, id: pivot_id, label: label.to_owned(), record_undo, before,
+                });
+            }
             return true;
         }
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
@@ -1493,7 +1520,7 @@ impl SheetApp {
             }
         });
         self.wb.pivots[pidx].ensure_ext_synced();
-        let mut model_snap = self.wb.pivots[pidx].clone();
+        let mut model_snap = self.wb.pivots[pidx].clone_for_compute();
         if let Some(name) = &model_snap.source_name {
             let named = sheetcore::pivot_parse::named_pivot_source(&self.wb, Some(src_idx), name);
             let Some((si, rect)) = named else {
@@ -1750,13 +1777,38 @@ impl SheetApp {
                     let sh = &self.wb.sheets[si];
                     sh.identity == done.source_id && sh.cell_revision() == done.source_rev
                 });
-                if !same_location || !same_source {
-                    // Recompute against today's sheet coordinates and contents. An old
-                    // snapshot's undo coordinates must not outlive a structural change.
-                    if same_location && done.pivots_before.len() == self.wb.pivots.len() {
-                        self.pivot_ui.pending_undo_pivots_before = Some(done.pivots_before);
+                let queued_idx = self
+                    .pivot_ui
+                    .queued_refreshes
+                    .iter()
+                    .position(|q| q.document == done.doc_uid && q.id == done.pivot_id);
+                if !same_location || !same_source || queued_idx.is_some() {
+                    // Recompute against today's sheet coordinates and contents, coalescing any
+                    // already-queued refresh for the same pivot so stale intermediate outputs
+                    // are never materialized and overwritten immediately.
+                    let superseded =
+                        queued_idx.and_then(|idx| self.pivot_ui.queued_refreshes.remove(idx));
+                    let record_undo =
+                        done.record_undo || superseded.as_ref().is_some_and(|q| q.record_undo);
+                    let label = superseded
+                        .as_ref()
+                        .filter(|q| q.record_undo || !done.record_undo)
+                        .map(|q| q.label.as_str())
+                        .unwrap_or(&done.label);
+                    if same_location {
+                        if done.pivots_before.len() == self.wb.pivots.len() {
+                            self.pivot_ui.pending_undo_pivots_before = Some(done.pivots_before);
+                        } else if let Some(before) =
+                            superseded.as_ref().and_then(|q| q.before.clone())
+                        {
+                            let mut models = self.wb.pivots.clone();
+                            if let Some(m) = models.iter_mut().find(|p| p.id == done.pivot_id) {
+                                *m = before;
+                                self.pivot_ui.pending_undo_pivots_before = Some(models);
+                            }
+                        }
                     }
-                    self.recompute_pivot_by_id(done.pivot_id, &done.label, done.record_undo);
+                    self.recompute_pivot_by_id(done.pivot_id, label, record_undo);
                     return;
                 }
                 self.commit_computed_pivot(
@@ -1845,7 +1897,7 @@ impl SheetApp {
             }
         }
 
-        let model_clone = self.wb.pivots[pidx].clone();
+        let model_clone = self.wb.pivots[pidx].clone_for_write();
         let new_rect = Self::write_pivot_report(
             &mut self.wb.sheets[target_sheet], &mut self.wb.styles, &model_clone, &computed,
         );
@@ -5891,20 +5943,27 @@ impl SheetApp {
         let Some(si) = self.source_sheet_index_of(model) else {
             return std::sync::Arc::from(Vec::new());
         };
-        let sheet_id = self.wb.sheets[si].identity;
-        let rev = self.wb.sheets[si].cell_revision();
-        let src = model.spec.source;
-        let grp_key = GroupByCacheKey::from_group(group);
-        let key = (self.doc_uid, sheet_id, rev, src, col, grp_key);
+        let sheet = &self.wb.sheets[si];
+        let key = (
+            self.doc_uid,
+            sheet.identity,
+            sheet.cell_revision(),
+            sheet.display_style_revision(),
+            self.wb.styles.len(),
+            self.wb.date_system.is_1904(),
+            model.spec.source,
+            col,
+            GroupByCacheKey::from_group(group),
+        );
         if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
-            return std::sync::Arc::clone(cached);
+            return std::sync::Arc::clone(&cached.items);
         }
         let items: std::sync::Arc<[DistinctFieldItem]> = std::sync::Arc::from(
             sheetcore::formula::with_date_system(self.wb.date_system, || {
                 distinct_field_items_with_styles(
-                    &self.wb.sheets[si],
+                    sheet,
                     Some(&self.wb.styles),
-                    src,
+                    model.spec.source,
                     col,
                     group,
                 )
@@ -5913,10 +5972,69 @@ impl SheetApp {
         if self.pivot_ui.distinct_items_cache.len() >= 64 {
             self.pivot_ui.distinct_items_cache.clear();
         }
-        self.pivot_ui
-            .distinct_items_cache
-            .insert(key, std::sync::Arc::clone(&items));
+        self.pivot_ui.distinct_items_cache.insert(
+            key,
+            DistinctItemsCacheEntry {
+                items: std::sync::Arc::clone(&items),
+                summary: None,
+            },
+        );
         items
+    }
+
+    pub(super) fn distinct_field_summary_for_col(
+        &mut self,
+        model: &PivotTableModel,
+        col: u32,
+        group: &GroupBy,
+        count_max_rows: usize,
+    ) -> std::sync::Arc<DistinctFieldItemsSummary> {
+        let Some(si) = self.source_sheet_index_of(model) else {
+            return std::sync::Arc::new(DistinctFieldItemsSummary::default());
+        };
+        let sheet = &self.wb.sheets[si];
+        let key = (
+            self.doc_uid,
+            sheet.identity,
+            sheet.cell_revision(),
+            sheet.display_style_revision(),
+            self.wb.styles.len(),
+            self.wb.date_system.is_1904(),
+            model.spec.source,
+            col,
+            GroupByCacheKey::from_group(group),
+        );
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key)
+            && let Some(summary) = &cached.summary
+        {
+            return std::sync::Arc::clone(summary);
+        }
+        let summary = std::sync::Arc::new(sheetcore::formula::with_date_system(
+            self.wb.date_system,
+            || {
+                distinct_field_items_with_counts_and_date(
+                    sheet,
+                    Some(&self.wb.styles),
+                    model.spec.source,
+                    col,
+                    group,
+                    count_max_rows,
+                )
+            },
+        ));
+        let items: std::sync::Arc<[DistinctFieldItem]> =
+            std::sync::Arc::from(summary.items.as_slice());
+        if self.pivot_ui.distinct_items_cache.len() >= 64 {
+            self.pivot_ui.distinct_items_cache.clear();
+        }
+        self.pivot_ui.distinct_items_cache.insert(
+            key,
+            DistinctItemsCacheEntry {
+                items,
+                summary: Some(std::sync::Arc::clone(&summary)),
+            },
+        );
+        summary
     }
 
     fn distinct_items_for_col(
@@ -9318,50 +9436,17 @@ fn union_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u3
 fn capture_rect_cells(
     sh: &Sheet,
     rect: (u32, u32, u32, u32),
-) -> std::collections::HashMap<(u32, u32), (Cell, u16)> {
-    let mut out = std::collections::HashMap::new();
-    for r in rect.0..=rect.2 {
-        for c in rect.1..=rect.3 {
-            let cell = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
-            let st = sh.style_of(r, c);
-            if !cell.is_blank() || st != 0 {
-                out.insert((r, c), (cell, st));
-            }
-        }
-    }
-    out
+) -> sheetcore::pivot_engine::RectCellsSnapshot {
+    sheetcore::pivot_engine::capture_rect_cells_fast(sh, rect)
 }
 
 fn build_rect_deltas(
     sheet_idx: usize,
-    before: &std::collections::HashMap<(u32, u32), (Cell, u16)>,
+    before: &sheetcore::pivot_engine::RectCellsSnapshot,
     after_sh: &Sheet,
     rect: (u32, u32, u32, u32),
 ) -> Vec<CellDelta> {
-    let mut deltas = Vec::new();
-    for r in rect.0..=rect.2 {
-        for c in rect.1..=rect.3 {
-            let (b_cell, b_st) = before
-                .get(&(r, c))
-                .cloned()
-                .unwrap_or_else(|| (Cell::default(), 0));
-            let a_cell = after_sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
-            let a_st = after_sh.style_of(r, c);
-            if !b_cell.same_input(&a_cell) || b_st != a_st {
-                deltas.push(CellDelta {
-                    dynamic: None,
-                    sheet: sheet_idx,
-                    row: r,
-                    col: c,
-                    before: b_cell,
-                    after: a_cell,
-                    before_style: b_st,
-                    after_style: a_st,
-                });
-            }
-        }
-    }
-    deltas
+    sheetcore::pivot_engine::build_rect_deltas_fast(sheet_idx, before, after_sh, rect)
 }
 
 fn col_custom_width(sh: &Sheet, c: u32) -> Option<f32> {

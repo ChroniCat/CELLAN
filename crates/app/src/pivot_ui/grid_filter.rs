@@ -439,12 +439,82 @@ impl FieldFilterSettings {
 }
 
 #[derive(Clone, Debug)]
+struct DateDayNode {
+    day: u32,
+    item_idx: usize,
+    has_dup_day: bool,
+    count_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DateMonthNode {
+    month: u32,
+    days: Vec<DateDayNode>,
+    count_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DateYearNode {
+    year: i32,
+    item_indices: Vec<usize>,
+    months: Vec<DateMonthNode>,
+    count_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DateTreeRow {
+    Year { yi: usize },
+    Month { yi: usize, mi: usize },
+    Day { yi: usize, mi: usize, di: usize },
+    NonDate { item_idx: usize },
+}
+
+#[derive(Clone, Debug, Default)]
+struct DateTreeCache {
+    valid: bool,
+    cached_query: String,
+    cached_date_system_1904: bool,
+    cached_expand_rev: u64,
+    flat_valid: bool,
+    counts_valid: bool,
+    cached_sel_rev: u64,
+    cached_sel_len: usize,
+    years: Vec<DateYearNode>,
+    non_dates: Vec<usize>,
+    visible_indices: Vec<usize>,
+    flat_rows: Vec<DateTreeRow>,
+    vis_sel: usize,
+    year_sel: Vec<usize>,
+    month_sel: Vec<Vec<usize>>,
+    tree_rebuilds: usize,
+    flat_rebuilds: usize,
+    count_rebuilds: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FlatChecklistCache {
+    valid: bool,
+    cached_query: String,
+    is_unfiltered: bool,
+    matched: Vec<usize>,
+    counts_valid: bool,
+    cached_sel_rev: u64,
+    cached_sel_len: usize,
+    matched_checked: usize,
+    total_sel: usize,
+    filter_rebuilds: usize,
+    count_rebuilds: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct GridFilterField {
     pub(super) target: PivotFilterTarget,
     pub(super) field_name: String,
     original: FieldFilterSettings,
     pub(super) items: Vec<DistinctFieldItem>,
     item_counts: HashMap<String, u32>,
+    item_dates: Vec<Option<(i32, u32, u32)>>,
+    has_date_items: bool,
     pub(super) selected: HashSet<String>,
     pub(super) selection_changed: bool,
     selection_rev: u64,
@@ -461,6 +531,9 @@ pub(super) struct GridFilterField {
     date_tree_mode: bool,
     expanded_years: HashSet<i32>,
     expanded_months: HashSet<(i32, u32)>,
+    date_expand_rev: u64,
+    date_cache: DateTreeCache,
+    flat_cache: FlatChecklistCache,
     pub(super) value_filter: Option<(usize, PivotPredicate)>,
     pub(super) sort_value_idx: usize,
     pub(super) filter_value_idx: usize,
@@ -489,8 +562,13 @@ impl GridFilterField {
             .as_ref()
             .map(|(i, _)| *i)
             .unwrap_or_else(|| top_n.map_or(0, |tn| tn.value_idx));
-        let has_date_tree = !is_page
-            && dates.is_some_and(|sys| items.iter().any(|it| item_date_ymd(it, sys).is_some()));
+        let item_dates: Vec<Option<(i32, u32, u32)>> = if let Some(sys) = dates {
+            items.iter().map(|it| item_date_ymd(it, sys)).collect()
+        } else {
+            Vec::new()
+        };
+        let has_date_items = item_dates.iter().any(Option::is_some);
+        let has_date_tree = !is_page && has_date_items;
         Self {
             target,
             field_name,
@@ -500,12 +578,17 @@ impl GridFilterField {
             date_tree_mode: has_date_tree,
             expanded_years: HashSet::new(),
             expanded_months: HashSet::new(),
+            date_expand_rev: 0,
+            date_cache: DateTreeCache::default(),
+            flat_cache: FlatChecklistCache::default(),
             value_filter: original.value_filter.clone(),
             page_multiple: original.page_multiple
                 || (!original.items.is_empty() && is_page && selected.len() > 1),
             original,
             items,
             item_counts,
+            item_dates,
+            has_date_items,
             selected,
             selection_changed: false,
             selection_rev: 0,
@@ -524,6 +607,221 @@ impl GridFilterField {
     fn mark_selection_changed(&mut self) {
         self.selection_changed = true;
         self.selection_rev = self.selection_rev.wrapping_add(1);
+    }
+
+    fn mark_date_expand_changed(&mut self) {
+        self.date_expand_rev = self.date_expand_rev.wrapping_add(1);
+    }
+
+    fn ensure_flat_query_cache(&mut self) {
+        if self.flat_cache.valid && self.flat_cache.cached_query == self.search {
+            return;
+        }
+        let searching = !self.search.trim().is_empty();
+        self.flat_cache.matched.clear();
+        if searching {
+            for (i, it) in self.items.iter().enumerate() {
+                if pivot_item_matches_query(it, &self.search) {
+                    self.flat_cache.matched.push(i);
+                }
+            }
+            self.flat_cache.is_unfiltered = false;
+        } else {
+            self.flat_cache.is_unfiltered = true;
+        }
+        self.flat_cache.cached_query.clear();
+        self.flat_cache.cached_query.push_str(&self.search);
+        self.flat_cache.valid = true;
+        self.flat_cache.counts_valid = false;
+        self.flat_cache.filter_rebuilds += 1;
+    }
+
+    fn ensure_flat_counts_cache(&mut self) {
+        self.ensure_flat_query_cache();
+        if self.flat_cache.counts_valid
+            && self.flat_cache.cached_sel_rev == self.selection_rev
+            && self.flat_cache.cached_sel_len == self.selected.len()
+        {
+            return;
+        }
+        let total_sel = self
+            .items
+            .iter()
+            .filter(|it| self.selected.contains(&it.key))
+            .count();
+        let matched_checked = if self.flat_cache.is_unfiltered {
+            total_sel
+        } else {
+            self.flat_cache
+                .matched
+                .iter()
+                .filter(|&&i| self.selected.contains(&self.items[i].key))
+                .count()
+        };
+        self.flat_cache.total_sel = total_sel;
+        self.flat_cache.matched_checked = matched_checked;
+        self.flat_cache.cached_sel_rev = self.selection_rev;
+        self.flat_cache.cached_sel_len = self.selected.len();
+        self.flat_cache.counts_valid = true;
+        self.flat_cache.count_rebuilds += 1;
+    }
+
+    fn ensure_date_tree_cache(&mut self, date_system: sheetcore::model::DateSystem) {
+        let is_1904 = date_system.is_1904();
+        let query_dirty = !self.date_cache.valid
+            || self.date_cache.cached_query != self.search
+            || self.date_cache.cached_date_system_1904 != is_1904;
+
+        if query_dirty {
+            if self.item_dates.len() != self.items.len()
+                || self.date_system.is_none_or(|ds| ds.is_1904() != is_1904)
+            {
+                self.item_dates = self
+                    .items
+                    .iter()
+                    .map(|it| item_date_ymd(it, date_system))
+                    .collect();
+                self.has_date_items = self.item_dates.iter().any(Option::is_some);
+            }
+            let mut tree: std::collections::BTreeMap<
+                i32,
+                std::collections::BTreeMap<u32, Vec<(u32, usize)>>,
+            > = std::collections::BTreeMap::new();
+            let mut non_dates: Vec<usize> = Vec::new();
+            let searching = !self.search.trim().is_empty();
+            for (idx, it) in self.items.iter().enumerate() {
+                if searching && !pivot_item_matches_query(it, &self.search) {
+                    continue;
+                }
+                if let Some((y, m, d)) = self.item_dates[idx] {
+                    tree.entry(y).or_default().entry(m).or_default().push((d, idx));
+                } else {
+                    non_dates.push(idx);
+                }
+            }
+            let mut years = Vec::with_capacity(tree.len());
+            let mut visible_indices = Vec::new();
+            for (year, months_map) in tree {
+                let mut year_indices = Vec::new();
+                let mut year_cnt = 0u64;
+                let mut months = Vec::with_capacity(months_map.len());
+                for (month, mut raw_days) in months_map {
+                    raw_days.sort_by_key(|&(d, idx)| (d, idx));
+                    let mut month_cnt = 0u64;
+                    let mut days = Vec::with_capacity(raw_days.len());
+                    for (pos, &(day, item_idx)) in raw_days.iter().enumerate() {
+                        let dup_prev = pos > 0 && raw_days[pos - 1].0 == day;
+                        let dup_next = pos + 1 < raw_days.len() && raw_days[pos + 1].0 == day;
+                        let item_cnt = self
+                            .item_counts
+                            .get(&self.items[item_idx].key)
+                            .copied()
+                            .unwrap_or(0);
+                        month_cnt += u64::from(item_cnt);
+                        year_indices.push(item_idx);
+                        visible_indices.push(item_idx);
+                        days.push(DateDayNode {
+                            day,
+                            item_idx,
+                            has_dup_day: dup_prev || dup_next,
+                            count_label: (item_cnt > 0)
+                                .then(|| ui_kit::format_count(u64::from(item_cnt))),
+                        });
+                    }
+                    year_cnt += month_cnt;
+                    months.push(DateMonthNode {
+                        month,
+                        days,
+                        count_label: (month_cnt > 0).then(|| ui_kit::format_count(month_cnt)),
+                    });
+                }
+                years.push(DateYearNode {
+                    year,
+                    item_indices: year_indices,
+                    months,
+                    count_label: (year_cnt > 0).then(|| ui_kit::format_count(year_cnt)),
+                });
+            }
+            visible_indices.extend(non_dates.iter().copied());
+
+            self.date_cache.years = years;
+            self.date_cache.non_dates = non_dates;
+            self.date_cache.visible_indices = visible_indices;
+            self.date_cache.cached_query.clear();
+            self.date_cache.cached_query.push_str(&self.search);
+            self.date_cache.cached_date_system_1904 = is_1904;
+            self.date_cache.valid = true;
+            self.date_cache.flat_valid = false;
+            self.date_cache.counts_valid = false;
+            self.date_cache.tree_rebuilds += 1;
+        }
+
+        if !self.date_cache.flat_valid || self.date_cache.cached_expand_rev != self.date_expand_rev {
+            let searching = !self.search.trim().is_empty();
+            self.date_cache.flat_rows.clear();
+            for (yi, ynode) in self.date_cache.years.iter().enumerate() {
+                self.date_cache.flat_rows.push(DateTreeRow::Year { yi });
+                let y_exp = searching || self.expanded_years.contains(&ynode.year);
+                if y_exp {
+                    for (mi, mnode) in ynode.months.iter().enumerate() {
+                        self.date_cache.flat_rows.push(DateTreeRow::Month { yi, mi });
+                        let m_exp =
+                            searching || self.expanded_months.contains(&(ynode.year, mnode.month));
+                        if m_exp {
+                            for di in 0..mnode.days.len() {
+                                self.date_cache
+                                    .flat_rows
+                                    .push(DateTreeRow::Day { yi, mi, di });
+                            }
+                        }
+                    }
+                }
+            }
+            for &item_idx in &self.date_cache.non_dates {
+                self.date_cache
+                    .flat_rows
+                    .push(DateTreeRow::NonDate { item_idx });
+            }
+            self.date_cache.cached_expand_rev = self.date_expand_rev;
+            self.date_cache.flat_valid = true;
+            self.date_cache.flat_rebuilds += 1;
+        }
+
+        if !self.date_cache.counts_valid
+            || self.date_cache.cached_sel_rev != self.selection_rev
+            || self.date_cache.cached_sel_len != self.selected.len()
+        {
+            let mut vis_sel = 0usize;
+            self.date_cache.year_sel.clear();
+            self.date_cache.month_sel.clear();
+            for ynode in &self.date_cache.years {
+                let mut y_cnt = 0usize;
+                let mut m_counts = Vec::with_capacity(ynode.months.len());
+                for mnode in &ynode.months {
+                    let mut m_cnt = 0usize;
+                    for dnode in &mnode.days {
+                        if self.selected.contains(&self.items[dnode.item_idx].key) {
+                            m_cnt += 1;
+                        }
+                    }
+                    y_cnt += m_cnt;
+                    m_counts.push(m_cnt);
+                }
+                vis_sel += y_cnt;
+                self.date_cache.year_sel.push(y_cnt);
+                self.date_cache.month_sel.push(m_counts);
+            }
+            for &idx in &self.date_cache.non_dates {
+                if self.selected.contains(&self.items[idx].key) {
+                    vis_sel += 1;
+                }
+            }
+            self.date_cache.vis_sel = vis_sel;
+            self.date_cache.cached_sel_rev = self.selection_rev;
+            self.date_cache.cached_sel_len = self.selected.len();
+            self.date_cache.counts_valid = true;
+            self.date_cache.count_rebuilds += 1;
+        }
     }
 
     pub(super) fn has_active_filter(&self) -> bool {
@@ -580,9 +878,87 @@ impl GridFilterField {
         }
     }
 
+    fn effective_selected_count(&self) -> usize {
+        let is_single_page =
+            matches!(self.target, PivotFilterTarget::PageFilter(_)) && !self.page_multiple;
+        if is_single_page || self.search.trim().is_empty() {
+            return self.selected.len();
+        }
+        if !self.append_search {
+            if self.flat_cache.valid
+                && self.flat_cache.cached_query == self.search
+                && self.flat_cache.counts_valid
+                && self.flat_cache.cached_sel_rev == self.selection_rev
+                && self.flat_cache.cached_sel_len == self.selected.len()
+            {
+                return self.flat_cache.matched_checked;
+            }
+            if self.date_cache.valid
+                && self.date_cache.cached_query == self.search
+                && self.date_cache.counts_valid
+                && self.date_cache.cached_sel_rev == self.selection_rev
+                && self.date_cache.cached_sel_len == self.selected.len()
+            {
+                return self.date_cache.vis_sel;
+            }
+            if self.flat_cache.valid && self.flat_cache.cached_query == self.search {
+                return self
+                    .flat_cache
+                    .matched
+                    .iter()
+                    .filter(|&&i| self.selected.contains(&self.items[i].key))
+                    .count();
+            }
+            if self.date_cache.valid && self.date_cache.cached_query == self.search {
+                return self
+                    .date_cache
+                    .visible_indices
+                    .iter()
+                    .filter(|&&i| self.selected.contains(&self.items[i].key))
+                    .count();
+            }
+            return self
+                .items
+                .iter()
+                .filter(|it| {
+                    self.selected.contains(&it.key) && pivot_item_matches_query(it, &self.search)
+                })
+                .count();
+        }
+        let base = self.pre_search_selected.as_ref().unwrap_or(&self.selected);
+        let extra = if self.flat_cache.valid && self.flat_cache.cached_query == self.search {
+            self.flat_cache
+                .matched
+                .iter()
+                .filter(|&&i| {
+                    let k = &self.items[i].key;
+                    self.selected.contains(k) && !base.contains(k)
+                })
+                .count()
+        } else if self.date_cache.valid && self.date_cache.cached_query == self.search {
+            self.date_cache
+                .visible_indices
+                .iter()
+                .filter(|&&i| {
+                    let k = &self.items[i].key;
+                    self.selected.contains(k) && !base.contains(k)
+                })
+                .count()
+        } else {
+            self.items
+                .iter()
+                .filter(|it| {
+                    self.selected.contains(&it.key)
+                        && !base.contains(&it.key)
+                        && pivot_item_matches_query(it, &self.search)
+                })
+                .count()
+        };
+        base.len() + extra
+    }
+
     fn valid(&self) -> bool {
-        let eff = self.effective_selected();
-        (!eff.is_empty() || self.items.is_empty())
+        (self.effective_selected_count() > 0 || self.items.is_empty())
             && self.date.as_ref().is_none_or(DateDraft::valid)
             && self
                 .label_filter
@@ -634,7 +1010,7 @@ impl GridFilterField {
             .map(|c| ui_kit::format_count(u64::from(c)))
     }
 
-    /// WPS 日期层次勾选树（年 → 月 → 日；支持搜索自动展开、展开/折叠全部、反选与仅此）
+    /// WPS 日期层次勾选树（年 → 月 → 日；支持搜索自动展开、展开/折叠全部、反选与仅此；全虚拟化 `show_rows`）
     fn draw_date_tree_items(
         &mut self,
         ui: &mut egui::Ui,
@@ -645,28 +1021,19 @@ impl GridFilterField {
         focus_search: &mut bool,
         allow_enter: bool,
     ) -> (bool, bool) {
-        let mut tree: std::collections::BTreeMap<
-            i32,
-            std::collections::BTreeMap<u32, Vec<(u32, usize)>>,
-        > = std::collections::BTreeMap::new();
-        let mut non_dates: Vec<usize> = Vec::new();
-        let searching = !self.search.trim().is_empty();
-        for (idx, it) in self.items.iter().enumerate() {
-            if searching && !pivot_item_matches_query(it, &self.search) {
-                continue;
+        if self.search.trim().is_empty() {
+            if self.item_dates.len() != self.items.len()
+                || self.date_system.is_none_or(|ds| ds.is_1904() != date_system.is_1904())
+            {
+                self.item_dates = self
+                    .items
+                    .iter()
+                    .map(|it| item_date_ymd(it, date_system))
+                    .collect();
+                self.has_date_items = self.item_dates.iter().any(Option::is_some);
             }
-            if let Some((y, m, d)) = item_date_ymd(it, date_system) {
-                tree.entry(y).or_default().entry(m).or_default().push((d, idx));
-            } else {
-                non_dates.push(idx);
-            }
-        }
-        if !searching && tree.is_empty() {
-            return (false, false);
-        }
-        for months in tree.values_mut() {
-            for days in months.values_mut() {
-                days.sort_by_key(|&(d, idx)| (d, idx));
+            if !self.has_date_items {
+                return (false, false);
             }
         }
         let pal = theme::palette();
@@ -680,19 +1047,26 @@ impl GridFilterField {
         );
         ui.add_space(4.0);
 
-        let visible_indices: Vec<usize> = tree
-            .values()
-            .flat_map(|ms| ms.values().flat_map(|ds| ds.iter().map(|&(_, i)| i)))
-            .chain(non_dates.iter().copied())
-            .collect();
-        let vis_sel = visible_indices
-            .iter()
-            .filter(|&&i| self.selected.contains(&self.items[i].key))
-            .count();
-        let all_on = !visible_indices.is_empty() && vis_sel == visible_indices.len();
-        let mixed_all = vis_sel > 0 && vis_sel < visible_indices.len();
-        let all_years_expanded = !tree.is_empty()
-            && tree.keys().all(|y| self.expanded_years.contains(y));
+        self.ensure_date_tree_cache(date_system);
+        let searching = !self.search.trim().is_empty();
+        if !searching && self.date_cache.years.is_empty() {
+            return (false, enter_pressed);
+        }
+
+        let vis_len = self.date_cache.visible_indices.len();
+        let vis_sel = self.date_cache.vis_sel;
+        let all_on = vis_len > 0 && vis_sel == vis_len;
+        let mixed_all = vis_sel > 0 && vis_sel < vis_len;
+        let all_years_expanded = !self.date_cache.years.is_empty()
+            && self
+                .date_cache
+                .years
+                .iter()
+                .all(|yn| self.expanded_years.contains(&yn.year));
+
+        let mut select_all_clicked = false;
+        let mut invert_clicked = false;
+        let mut toggle_expand_all_clicked = false;
 
         // 顶部快捷栏：(全选) + 展开/折叠 + 反选 + 计数
         ui.horizontal(|ui| {
@@ -704,58 +1078,84 @@ impl GridFilterField {
                 pick("(全选)", "(Select All)")
             };
             if compact_tristate_checkbox(ui, all_lbl, all_on, mixed_all) {
-                self.mark_selection_changed();
-                for &i in &visible_indices {
-                    if all_on {
-                        self.selected.remove(&self.items[i].key);
-                    } else {
-                        self.selected.insert(self.items[i].key.clone());
-                    }
-                }
+                select_all_clicked = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
-                    egui::RichText::new(format!("{}/{}", vis_sel, visible_indices.len()))
+                    egui::RichText::new(format!("{vis_sel}/{vis_len}"))
                         .size(11.0)
                         .color(pal.text_weak),
                 );
-                if !visible_indices.is_empty()
+                if vis_len > 0
                     && ui
                         .small_button(pick("反选", "Invert"))
                         .on_hover_text(pick("反选当前列表中的所有项目", "Invert selection of visible items"))
                         .clicked()
                 {
-                    self.mark_selection_changed();
-                    for &i in &visible_indices {
-                        let k = &self.items[i].key;
-                        if self.selected.contains(k) {
-                            self.selected.remove(k);
-                        } else {
-                            self.selected.insert(k.clone());
-                        }
-                    }
+                    invert_clicked = true;
                 }
-                if !searching && !tree.is_empty() {
+                if !searching && !self.date_cache.years.is_empty() {
                     let exp_lbl = if all_years_expanded {
                         pick("折叠", "Collapse")
                     } else {
                         pick("展开", "Expand")
                     };
                     if ui.small_button(exp_lbl).clicked() {
-                        if all_years_expanded {
-                            self.expanded_years.clear();
-                            self.expanded_months.clear();
-                        } else {
-                            for &y in tree.keys() {
-                                self.expanded_years.insert(y);
-                            }
-                        }
+                        toggle_expand_all_clicked = true;
                     }
                 }
             });
         });
+
+        if select_all_clicked {
+            self.mark_selection_changed();
+            for &i in &self.date_cache.visible_indices {
+                if all_on {
+                    self.selected.remove(&self.items[i].key);
+                } else {
+                    self.selected.insert(self.items[i].key.clone());
+                }
+            }
+        }
+        if invert_clicked {
+            self.mark_selection_changed();
+            for &i in &self.date_cache.visible_indices {
+                let k = &self.items[i].key;
+                if self.selected.contains(k) {
+                    self.selected.remove(k);
+                } else {
+                    self.selected.insert(k.clone());
+                }
+            }
+        }
+        if toggle_expand_all_clicked {
+            if all_years_expanded {
+                self.expanded_years.clear();
+                self.expanded_months.clear();
+            } else {
+                for ynode in &self.date_cache.years {
+                    self.expanded_years.insert(ynode.year);
+                }
+            }
+            self.mark_date_expand_changed();
+        }
+        if select_all_clicked || invert_clicked || toggle_expand_all_clicked {
+            self.ensure_date_tree_cache(date_system);
+        }
         ui.add_space(3.0);
+
+        enum DateTreeAction {
+            ToggleYearExpand(i32),
+            ToggleMonthExpand(i32, u32),
+            YearOnly(usize),
+            YearToggle(usize, bool),
+            MonthOnly(usize, usize),
+            MonthToggle(usize, usize, bool),
+            ItemOnly(usize),
+            ItemToggle(usize, bool),
+        }
+        let mut pending_action: Option<DateTreeAction> = None;
 
         let box_w = (width - 12.0).max(120.0);
         egui::Frame::NONE
@@ -768,240 +1168,241 @@ impl GridFilterField {
                 let inner_w = (box_w - 10.0).max(100.0);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                    ui_kit::style_list_scrollbar(ui);
-                    if visible_indices.is_empty() {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_w, height.min(100.0)),
-                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(pick("无匹配项", "No matching items"))
-                                        .size(12.0)
-                                        .color(pal.text_weak),
-                                );
-                            },
-                        );
-                        return;
-                    }
-                    let sc = egui::ScrollArea::vertical()
-                        .id_salt((salt, "date_tree"))
-                        .auto_shrink([false, false])
-                        .max_height(height)
-                        .min_scrolled_height(height.min(110.0))
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show(ui, |ui| {
-                            ui.set_min_width(inner_w);
-                            for (&y, months) in &tree {
-                                let y_keys: Vec<usize> = months
-                                    .values()
-                                    .flat_map(|v| v.iter().map(|&(_, i)| i))
-                                    .collect();
-                                let y_sel = y_keys
-                                    .iter()
-                                    .filter(|&&i| self.selected.contains(&self.items[i].key))
-                                    .count();
-                                let y_all = !y_keys.is_empty() && y_sel == y_keys.len();
-                                let y_mix = y_sel > 0 && y_sel < y_keys.len();
-                                let y_exp = searching || self.expanded_years.contains(&y);
-                                let y_cnt: u64 = y_keys
-                                    .iter()
-                                    .map(|&i| {
-                                        u64::from(
-                                            self.item_counts
-                                                .get(&self.items[i].key)
-                                                .copied()
-                                                .unwrap_or(0),
-                                        )
-                                    })
-                                    .sum();
-                                let y_cnt_s = (y_cnt > 0).then(|| ui_kit::format_count(y_cnt));
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if tree_caret_button(ui, y_exp) && !searching {
-                                        if y_exp {
-                                            self.expanded_years.remove(&y);
-                                        } else {
-                                            self.expanded_years.insert(y);
-                                        }
-                                    }
-                                    let y_lbl = if is_en() {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui_kit::style_list_scrollbar(ui);
+                if self.date_cache.flat_rows.is_empty() {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, height.min(100.0)),
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(pick("无匹配项", "No matching items"))
+                                    .size(12.0)
+                                    .color(pal.text_weak),
+                            );
+                        },
+                    );
+                    return;
+                }
+                let flat_len = self.date_cache.flat_rows.len();
+                let en = is_en();
+                let sc = egui::ScrollArea::vertical()
+                    .id_salt((salt, "date_tree"))
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .min_scrolled_height(height.min(110.0))
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show_rows(ui, 21.0, flat_len, |ui, row_range| {
+                        ui.set_min_width(inner_w);
+                        for row_i in row_range {
+                            match self.date_cache.flat_rows[row_i] {
+                                DateTreeRow::Year { yi } => {
+                                    let ynode = &self.date_cache.years[yi];
+                                    let y = ynode.year;
+                                    let y_len = ynode.item_indices.len();
+                                    let y_sel = self.date_cache.year_sel[yi];
+                                    let y_all = y_len > 0 && y_sel == y_len;
+                                    let y_mix = y_sel > 0 && y_sel < y_len;
+                                    let y_exp = searching || self.expanded_years.contains(&y);
+                                    let y_lbl = if en {
                                         y.to_string()
                                     } else {
                                         format!("{y}年")
                                     };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if tree_caret_button(ui, y_exp) && !searching {
+                                            pending_action =
+                                                Some(DateTreeAction::ToggleYearExpand(y));
+                                        }
+                                        let (tog, only) = pivot_checklist_row(
+                                            ui,
+                                            ("yr", y),
+                                            &y_lbl,
+                                            ynode.count_label.as_deref(),
+                                            y_all,
+                                            y_mix,
+                                            21.0,
+                                            true,
+                                        );
+                                        if only {
+                                            pending_action = Some(DateTreeAction::YearOnly(yi));
+                                        } else if tog {
+                                            pending_action =
+                                                Some(DateTreeAction::YearToggle(yi, y_all));
+                                        }
+                                    });
+                                }
+                                DateTreeRow::Month { yi, mi } => {
+                                    let ynode = &self.date_cache.years[yi];
+                                    let mnode = &ynode.months[mi];
+                                    let y = ynode.year;
+                                    let m = mnode.month;
+                                    let m_len = mnode.days.len();
+                                    let m_sel = self.date_cache.month_sel[yi][mi];
+                                    let m_all = m_len > 0 && m_sel == m_len;
+                                    let m_mix = m_sel > 0 && m_sel < m_len;
+                                    let m_exp =
+                                        searching || self.expanded_months.contains(&(y, m));
+                                    let m_lbl = if en {
+                                        format!("M{m}")
+                                    } else {
+                                        format!("{m}月")
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(16.0);
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if tree_caret_button(ui, m_exp) && !searching {
+                                            pending_action =
+                                                Some(DateTreeAction::ToggleMonthExpand(y, m));
+                                        }
+                                        let (tog, only) = pivot_checklist_row(
+                                            ui,
+                                            ("mo", y, m),
+                                            &m_lbl,
+                                            mnode.count_label.as_deref(),
+                                            m_all,
+                                            m_mix,
+                                            21.0,
+                                            true,
+                                        );
+                                        if only {
+                                            pending_action =
+                                                Some(DateTreeAction::MonthOnly(yi, mi));
+                                        } else if tog {
+                                            pending_action =
+                                                Some(DateTreeAction::MonthToggle(yi, mi, m_all));
+                                        }
+                                    });
+                                }
+                                DateTreeRow::Day { yi, mi, di } => {
+                                    let dnode = &self.date_cache.years[yi].months[mi].days[di];
+                                    let idx = dnode.item_idx;
+                                    let it = &self.items[idx];
+                                    let on = self.selected.contains(&it.key);
+                                    let day_lbl_owned: String;
+                                    let day_lbl: &str = if dnode.has_dup_day {
+                                        it.label.as_str()
+                                    } else if en {
+                                        day_lbl_owned = dnode.day.to_string();
+                                        &day_lbl_owned
+                                    } else {
+                                        day_lbl_owned = format!("{}日", dnode.day);
+                                        &day_lbl_owned
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(36.0);
+                                        let (tog, only) = pivot_checklist_row(
+                                            ui,
+                                            ("day", idx),
+                                            day_lbl,
+                                            dnode.count_label.as_deref(),
+                                            on,
+                                            false,
+                                            21.0,
+                                            true,
+                                        );
+                                        if only {
+                                            pending_action = Some(DateTreeAction::ItemOnly(idx));
+                                        } else if tog {
+                                            pending_action =
+                                                Some(DateTreeAction::ItemToggle(idx, on));
+                                        }
+                                    });
+                                }
+                                DateTreeRow::NonDate { item_idx } => {
+                                    let it = &self.items[item_idx];
+                                    let on = self.selected.contains(&it.key);
+                                    let cnt_s = self.count_label(&it.key);
                                     let (tog, only) = pivot_checklist_row(
                                         ui,
-                                        ("yr", y),
-                                        &y_lbl,
-                                        y_cnt_s.as_deref(),
-                                        y_all,
-                                        y_mix,
+                                        ("nd", item_idx),
+                                        &it.label,
+                                        cnt_s.as_deref(),
+                                        on,
+                                        false,
                                         21.0,
                                         true,
                                     );
                                     if only {
-                                        self.mark_selection_changed();
-                                        self.selected = y_keys
-                                            .iter()
-                                            .map(|&i| self.items[i].key.clone())
-                                            .collect();
+                                        pending_action = Some(DateTreeAction::ItemOnly(item_idx));
                                     } else if tog {
-                                        self.mark_selection_changed();
-                                        for &i in &y_keys {
-                                            if y_all {
-                                                self.selected.remove(&self.items[i].key);
-                                            } else {
-                                                self.selected.insert(self.items[i].key.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                                if y_exp {
-                                    for (&m, days) in months {
-                                        let m_sel = days
-                                            .iter()
-                                            .filter(|&&(_, i)| {
-                                                self.selected.contains(&self.items[i].key)
-                                            })
-                                            .count();
-                                        let m_all = !days.is_empty() && m_sel == days.len();
-                                        let m_mix = m_sel > 0 && m_sel < days.len();
-                                        let m_exp =
-                                            searching || self.expanded_months.contains(&(y, m));
-                                        let m_cnt: u64 = days
-                                            .iter()
-                                            .map(|&(_, i)| {
-                                                u64::from(
-                                                    self.item_counts
-                                                        .get(&self.items[i].key)
-                                                        .copied()
-                                                        .unwrap_or(0),
-                                                )
-                                            })
-                                            .sum();
-                                        let m_cnt_s =
-                                            (m_cnt > 0).then(|| ui_kit::format_count(m_cnt));
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(16.0);
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            if tree_caret_button(ui, m_exp) && !searching {
-                                                if m_exp {
-                                                    self.expanded_months.remove(&(y, m));
-                                                } else {
-                                                    self.expanded_months.insert((y, m));
-                                                }
-                                            }
-                                            let m_lbl = if is_en() {
-                                                format!("M{m}")
-                                            } else {
-                                                format!("{m}月")
-                                            };
-                                            let (tog, only) = pivot_checklist_row(
-                                                ui,
-                                                ("mo", y, m),
-                                                &m_lbl,
-                                                m_cnt_s.as_deref(),
-                                                m_all,
-                                                m_mix,
-                                                21.0,
-                                                true,
-                                            );
-                                            if only {
-                                                self.mark_selection_changed();
-                                                self.selected = days
-                                                    .iter()
-                                                    .map(|&(_, i)| self.items[i].key.clone())
-                                                    .collect();
-                                            } else if tog {
-                                                self.mark_selection_changed();
-                                                for &(_, i) in days {
-                                                    if m_all {
-                                                        self.selected.remove(&self.items[i].key);
-                                                    } else {
-                                                        self.selected
-                                                            .insert(self.items[i].key.clone());
-                                                    }
-                                                }
-                                            }
-                                        });
-                                        if m_exp {
-                                            for &(d, idx) in days {
-                                                let key = self.items[idx].key.clone();
-                                                let on = self.selected.contains(&key);
-                                                let day_lbl = if days
-                                                    .iter()
-                                                    .filter(|&&(dd, _)| dd == d)
-                                                    .count()
-                                                    > 1
-                                                {
-                                                    self.items[idx].label.clone()
-                                                } else if is_en() {
-                                                    d.to_string()
-                                                } else {
-                                                    format!("{d}日")
-                                                };
-                                                let cnt_s = self.count_label(&key);
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(36.0);
-                                                    let (tog, only) = pivot_checklist_row(
-                                                        ui,
-                                                        ("day", idx),
-                                                        &day_lbl,
-                                                        cnt_s.as_deref(),
-                                                        on,
-                                                        false,
-                                                        21.0,
-                                                        true,
-                                                    );
-                                                    if only {
-                                                        self.mark_selection_changed();
-                                                        self.selected = HashSet::from([key]);
-                                                    } else if tog {
-                                                        self.mark_selection_changed();
-                                                        if on {
-                                                            self.selected.remove(&key);
-                                                        } else {
-                                                            self.selected.insert(key);
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        }
+                                        pending_action =
+                                            Some(DateTreeAction::ItemToggle(item_idx, on));
                                     }
                                 }
                             }
-                            for idx in non_dates {
-                                let key = self.items[idx].key.clone();
-                                let lbl = self.items[idx].label.clone();
-                                let on = self.selected.contains(&key);
-                                let cnt_s = self.count_label(&key);
-                                let (tog, only) = pivot_checklist_row(
-                                    ui,
-                                    ("nd", idx),
-                                    &lbl,
-                                    cnt_s.as_deref(),
-                                    on,
-                                    false,
-                                    21.0,
-                                    true,
-                                );
-                                if only {
-                                    self.mark_selection_changed();
-                                    self.selected = HashSet::from([key]);
-                                } else if tog {
-                                    self.mark_selection_changed();
-                                    if on {
-                                        self.selected.remove(&key);
-                                    } else {
-                                        self.selected.insert(key);
-                                    }
-                                }
-                            }
-                        });
-                    self.last_scroll_y = sc.state.offset.y;
-                });
+                        }
+                    });
+                self.last_scroll_y = sc.state.offset.y;
+            });
+
+        if let Some(act) = pending_action {
+            match act {
+                DateTreeAction::ToggleYearExpand(y) => {
+                    if !self.expanded_years.remove(&y) {
+                        self.expanded_years.insert(y);
+                    }
+                    self.mark_date_expand_changed();
+                }
+                DateTreeAction::ToggleMonthExpand(y, m) => {
+                    if !self.expanded_months.remove(&(y, m)) {
+                        self.expanded_months.insert((y, m));
+                    }
+                    self.mark_date_expand_changed();
+                }
+                DateTreeAction::YearOnly(yi) => {
+                    self.mark_selection_changed();
+                    self.selected = self.date_cache.years[yi]
+                        .item_indices
+                        .iter()
+                        .map(|&i| self.items[i].key.clone())
+                        .collect();
+                }
+                DateTreeAction::YearToggle(yi, was_all) => {
+                    self.mark_selection_changed();
+                    for &i in &self.date_cache.years[yi].item_indices {
+                        if was_all {
+                            self.selected.remove(&self.items[i].key);
+                        } else {
+                            self.selected.insert(self.items[i].key.clone());
+                        }
+                    }
+                }
+                DateTreeAction::MonthOnly(yi, mi) => {
+                    self.mark_selection_changed();
+                    self.selected = self.date_cache.years[yi].months[mi]
+                        .days
+                        .iter()
+                        .map(|d| self.items[d.item_idx].key.clone())
+                        .collect();
+                }
+                DateTreeAction::MonthToggle(yi, mi, was_all) => {
+                    self.mark_selection_changed();
+                    for d in &self.date_cache.years[yi].months[mi].days {
+                        if was_all {
+                            self.selected.remove(&self.items[d.item_idx].key);
+                        } else {
+                            self.selected.insert(self.items[d.item_idx].key.clone());
+                        }
+                    }
+                }
+                DateTreeAction::ItemOnly(idx) => {
+                    self.mark_selection_changed();
+                    self.selected = HashSet::from([self.items[idx].key.clone()]);
+                }
+                DateTreeAction::ItemToggle(idx, was_on) => {
+                    self.mark_selection_changed();
+                    if was_on {
+                        self.selected.remove(&self.items[idx].key);
+                    } else {
+                        self.selected.insert(self.items[idx].key.clone());
+                    }
+                }
+            }
+        }
         (true, enter_pressed)
     }
 
@@ -1028,19 +1429,21 @@ impl GridFilterField {
         ui.add_space(4.0);
 
         let searching = !self.search.trim().is_empty();
-        let matched: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| pivot_item_matches_query(it, &self.search))
-            .map(|(i, _)| i)
-            .collect();
-        let matched_checked = matched
-            .iter()
-            .filter(|&&i| self.selected.contains(&self.items[i].key))
-            .count();
-        let all_matched_on = !matched.is_empty() && matched_checked == matched.len();
-        let mixed_matched = matched_checked > 0 && matched_checked < matched.len();
+        self.ensure_flat_counts_cache();
+        let is_unfiltered = self.flat_cache.is_unfiltered;
+        let matched_len = if is_unfiltered {
+            self.items.len()
+        } else {
+            self.flat_cache.matched.len()
+        };
+        let matched_checked = self.flat_cache.matched_checked;
+        let total_sel = self.flat_cache.total_sel;
+        let all_matched_on = matched_len > 0 && matched_checked == matched_len;
+        let mixed_matched = matched_checked > 0 && matched_checked < matched_len;
+
+        let mut select_all_clicked = false;
+        let mut invert_clicked = false;
+        let mut matches_only_clicked = false;
 
         // 顶部快捷操作栏：(全选) + 反选 + 仅选结果 + 选中数
         ui.horizontal(|ui| {
@@ -1052,28 +1455,16 @@ impl GridFilterField {
                 pick("全部", "(Select All)")
             };
             if compact_tristate_checkbox(ui, all_lbl, all_matched_on, mixed_matched) {
-                self.mark_selection_changed();
-                for &idx in &matched {
-                    if all_matched_on {
-                        self.selected.remove(&self.items[idx].key);
-                    } else {
-                        self.selected.insert(self.items[idx].key.clone());
-                    }
-                }
+                select_all_clicked = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let total_sel = self
-                    .items
-                    .iter()
-                    .filter(|it| self.selected.contains(&it.key))
-                    .count();
                 ui.label(
                     egui::RichText::new(format!("{}/{}", total_sel, self.items.len()))
                         .size(11.0)
                         .color(pal.text_weak),
                 );
-                if !matched.is_empty()
+                if matched_len > 0
                     && ui
                         .small_button(pick("反选", "Invert"))
                         .on_hover_text(pick(
@@ -1082,18 +1473,10 @@ impl GridFilterField {
                         ))
                         .clicked()
                 {
-                    self.mark_selection_changed();
-                    for &idx in &matched {
-                        let k = &self.items[idx].key;
-                        if self.selected.contains(k) {
-                            self.selected.remove(k);
-                        } else {
-                            self.selected.insert(k.clone());
-                        }
-                    }
+                    invert_clicked = true;
                 }
                 if searching
-                    && !matched.is_empty()
+                    && matched_len > 0
                     && ui
                         .small_button(pick("仅选结果", "Matches Only"))
                         .on_hover_text(pick(
@@ -1102,15 +1485,70 @@ impl GridFilterField {
                         ))
                         .clicked()
                 {
-                    self.mark_selection_changed();
-                    self.selected = matched
-                        .iter()
-                        .map(|&idx| self.items[idx].key.clone())
-                        .collect();
+                    matches_only_clicked = true;
                 }
             });
         });
+
+        if select_all_clicked {
+            self.mark_selection_changed();
+            if is_unfiltered {
+                if all_matched_on {
+                    self.selected.clear();
+                } else {
+                    self.selected = self.items.iter().map(|it| it.key.clone()).collect();
+                }
+            } else {
+                for &idx in &self.flat_cache.matched {
+                    if all_matched_on {
+                        self.selected.remove(&self.items[idx].key);
+                    } else {
+                        self.selected.insert(self.items[idx].key.clone());
+                    }
+                }
+            }
+        }
+        if invert_clicked {
+            self.mark_selection_changed();
+            if is_unfiltered {
+                for it in &self.items {
+                    if self.selected.contains(&it.key) {
+                        self.selected.remove(&it.key);
+                    } else {
+                        self.selected.insert(it.key.clone());
+                    }
+                }
+            } else {
+                for &idx in &self.flat_cache.matched {
+                    let k = &self.items[idx].key;
+                    if self.selected.contains(k) {
+                        self.selected.remove(k);
+                    } else {
+                        self.selected.insert(k.clone());
+                    }
+                }
+            }
+        }
+        if matches_only_clicked {
+            self.mark_selection_changed();
+            if is_unfiltered {
+                self.selected = self.items.iter().map(|it| it.key.clone()).collect();
+            } else {
+                self.selected = self
+                    .flat_cache
+                    .matched
+                    .iter()
+                    .map(|&idx| self.items[idx].key.clone())
+                    .collect();
+            }
+        }
         ui.add_space(3.0);
+
+        enum FlatRowAction {
+            Only(usize),
+            Toggle(usize, bool),
+        }
+        let mut row_action: Option<FlatRowAction> = None;
 
         let box_w = (width - 12.0).max(120.0);
         egui::Frame::NONE
@@ -1123,63 +1561,77 @@ impl GridFilterField {
                 let inner_w = (box_w - 10.0).max(100.0);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui_kit::style_list_scrollbar(ui);
-                    if matched.is_empty() {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_w, height.min(110.0)),
-                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(pick("无匹配项", "No matching items"))
-                                        .size(12.0)
-                                        .color(pal.text_weak),
-                                );
-                            },
-                        );
-                        return;
-                    }
-                    let sc = egui::ScrollArea::vertical()
-                        .id_salt(salt)
-                        .max_height(height)
-                        .min_scrolled_height(height.min(110.0))
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show_rows(ui, 22.0, matched.len(), |ui, range| {
-                            ui.set_min_width(inner_w);
-                            for row_i in range {
-                                let idx = matched[row_i];
-                                let key = self.items[idx].key.clone();
-                                let lbl = self.items[idx].label.clone();
-                                let on = self.selected.contains(&key);
-                                let cnt_s = self.count_label(&key);
-                                let (tog, only) = pivot_checklist_row(
-                                    ui,
-                                    ("it", idx),
-                                    &lbl,
-                                    cnt_s.as_deref(),
-                                    on,
-                                    false,
-                                    22.0,
-                                    true,
-                                );
-                                if only {
-                                    self.mark_selection_changed();
-                                    self.selected = HashSet::from([key]);
-                                } else if tog {
-                                    self.mark_selection_changed();
-                                    if on {
-                                        self.selected.remove(&key);
-                                    } else {
-                                        self.selected.insert(key);
-                                    }
-                                }
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui_kit::style_list_scrollbar(ui);
+                if matched_len == 0 {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, height.min(110.0)),
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(pick("无匹配项", "No matching items"))
+                                    .size(12.0)
+                                    .color(pal.text_weak),
+                            );
+                        },
+                    );
+                    return;
+                }
+                let sc = egui::ScrollArea::vertical()
+                    .id_salt(salt)
+                    .max_height(height)
+                    .min_scrolled_height(height.min(110.0))
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show_rows(ui, 22.0, matched_len, |ui, range| {
+                        ui.set_min_width(inner_w);
+                        for row_i in range {
+                            let idx = if is_unfiltered {
+                                row_i
+                            } else {
+                                self.flat_cache.matched[row_i]
+                            };
+                            let it = &self.items[idx];
+                            let on = self.selected.contains(&it.key);
+                            let cnt_s = self.count_label(&it.key);
+                            let (tog, only) = pivot_checklist_row(
+                                ui,
+                                ("it", idx),
+                                &it.label,
+                                cnt_s.as_deref(),
+                                on,
+                                false,
+                                22.0,
+                                true,
+                            );
+                            if only {
+                                row_action = Some(FlatRowAction::Only(idx));
+                            } else if tog {
+                                row_action = Some(FlatRowAction::Toggle(idx, on));
                             }
-                        });
-                    self.last_scroll_y = sc.state.offset.y;
-                });
+                        }
+                    });
+                self.last_scroll_y = sc.state.offset.y;
+            });
+
+        if let Some(act) = row_action {
+            match act {
+                FlatRowAction::Only(idx) => {
+                    self.mark_selection_changed();
+                    self.selected = HashSet::from([self.items[idx].key.clone()]);
+                }
+                FlatRowAction::Toggle(idx, was_on) => {
+                    self.mark_selection_changed();
+                    if was_on {
+                        self.selected.remove(&self.items[idx].key);
+                    } else {
+                        self.selected.insert(self.items[idx].key.clone());
+                    }
+                }
+            }
+        }
         enter_pressed
     }
 
@@ -1203,13 +1655,14 @@ impl GridFilterField {
             allow_enter,
         );
         ui.add_space(4.0);
-        let visible: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| pivot_item_matches_query(it, &self.search))
-            .map(|(i, _)| i)
-            .collect();
+        self.ensure_flat_query_cache();
+        let is_unfiltered = self.flat_cache.is_unfiltered;
+        let visible_len = if is_unfiltered {
+            self.items.len()
+        } else {
+            self.flat_cache.matched.len()
+        };
+        let mut clicked_item: Option<Option<usize>> = None;
         let box_w = (width - 12.0).max(120.0);
         egui::Frame::NONE
             .outer_margin(egui::Margin::symmetric(6, 0))
@@ -1221,94 +1674,102 @@ impl GridFilterField {
                 let inner_w = (box_w - 10.0).max(100.0);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                    ui_kit::style_list_scrollbar(ui);
-                    let list = egui::ScrollArea::vertical()
-                        .id_salt((salt, "single"))
-                        .auto_shrink([false, false])
-                        .max_height(height)
-                        .min_scrolled_height(height.min(110.0))
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show_rows(ui, 22.0, visible.len() + 1, |ui, rows| {
-                            ui.set_min_width(inner_w);
-                            for i in rows {
-                                let item = i.checked_sub(1).map(|vi| &self.items[visible[vi]]);
-                                let (on, label, cnt) = match item {
-                                    Some(it) => (
-                                        self.selected.len() == 1 && self.selected.contains(&it.key),
-                                        it.label.as_str(),
-                                        self.count_label(&it.key),
-                                    ),
-                                    None => (
-                                        self.selected.len() == self.items.len(),
-                                        pick("（全部）", "(All)"),
-                                        None,
-                                    ),
-                                };
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 22.0),
-                                    Sense::click(),
+                ui_kit::style_list_scrollbar(ui);
+                let list = egui::ScrollArea::vertical()
+                    .id_salt((salt, "single"))
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .min_scrolled_height(height.min(110.0))
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show_rows(ui, 22.0, visible_len + 1, |ui, rows| {
+                        ui.set_min_width(inner_w);
+                        for i in rows {
+                            let item_idx = i.checked_sub(1).map(|vi| {
+                                if is_unfiltered {
+                                    vi
+                                } else {
+                                    self.flat_cache.matched[vi]
+                                }
+                            });
+                            let item = item_idx.map(|idx| &self.items[idx]);
+                            let (on, label, cnt) = match item {
+                                Some(it) => (
+                                    self.selected.len() == 1 && self.selected.contains(&it.key),
+                                    it.label.as_str(),
+                                    self.count_label(&it.key),
+                                ),
+                                None => (
+                                    self.selected.len() == self.items.len(),
+                                    pick("（全部）", "(All)"),
+                                    None,
+                                ),
+                            };
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 22.0),
+                                Sense::click(),
+                            );
+                            if on {
+                                ui.painter().rect_filled(rect, 3.0, pal.accent_tint);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 3.0, pal.hover);
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let mut tr = rect.right() - 6.0;
+                            if let Some(cs) = cnt {
+                                let g = ui.painter().layout_no_wrap(
+                                    cs,
+                                    FontId::proportional(10.5),
+                                    pal.text_muted,
                                 );
-                                if on {
-                                    ui.painter().rect_filled(rect, 3.0, pal.accent_tint);
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(rect, 3.0, pal.hover);
-                                }
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                let mut tr = rect.right() - 6.0;
-                                if let Some(cs) = cnt {
-                                    let g = ui.painter().layout_no_wrap(
-                                        cs,
-                                        FontId::proportional(10.5),
-                                        pal.text_muted,
-                                    );
-                                    let cw = g.size().x;
-                                    ui.painter().galley(
-                                        Pos2::new(
-                                            rect.right() - cw - 6.0,
-                                            rect.center().y - g.size().y * 0.5,
-                                        ),
-                                        g,
-                                        pal.text_muted,
-                                    );
-                                    tr = (rect.right() - cw - 12.0).max(rect.left() + 40.0);
-                                }
-                                let fg = if on { pal.accent } else { pal.text };
-                                let wt: egui::WidgetText =
-                                    egui::RichText::new(label).size(12.0).color(fg).into();
-                                let galley = wt.into_galley(
-                                    ui,
-                                    Some(egui::TextWrapMode::Truncate),
-                                    (tr - rect.left() - 8.0).max(16.0),
-                                    egui::TextStyle::Body,
-                                );
+                                let cw = g.size().x;
                                 ui.painter().galley(
                                     Pos2::new(
-                                        rect.left() + 8.0,
-                                        rect.center().y - galley.size().y * 0.5,
+                                        rect.right() - cw - 6.0,
+                                        rect.center().y - g.size().y * 0.5,
                                     ),
-                                    galley,
-                                    fg,
+                                    g,
+                                    pal.text_muted,
                                 );
-                                if resp.clicked() {
-                                    self.selected = match item {
-                                        Some(it) => HashSet::from([it.key.clone()]),
-                                        None => {
-                                            self.items.iter().map(|it| it.key.clone()).collect()
-                                        }
-                                    };
-                                    self.mark_selection_changed();
-                                }
-                                if resp.double_clicked() {
-                                    quick_confirm = true;
-                                }
+                                tr = (rect.right() - cw - 12.0).max(rect.left() + 40.0);
                             }
-                        });
-                    self.last_scroll_y = list.state.offset.y;
-                });
+                            let fg = if on { pal.accent } else { pal.text };
+                            let wt: egui::WidgetText =
+                                egui::RichText::new(label).size(12.0).color(fg).into();
+                            let galley = wt.into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Truncate),
+                                (tr - rect.left() - 8.0).max(16.0),
+                                egui::TextStyle::Body,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    rect.left() + 8.0,
+                                    rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                fg,
+                            );
+                            if resp.clicked() {
+                                clicked_item = Some(item_idx);
+                            }
+                            if resp.double_clicked() {
+                                quick_confirm = true;
+                            }
+                        }
+                    });
+                self.last_scroll_y = list.state.offset.y;
+            });
+        if let Some(sel) = clicked_item {
+            self.selected = match sel {
+                Some(idx) => HashSet::from([self.items[idx].key.clone()]),
+                None => self.items.iter().map(|it| it.key.clone()).collect(),
+            };
+            self.mark_selection_changed();
+        }
         quick_confirm
     }
 }
@@ -1347,7 +1808,13 @@ impl SheetApp {
     ) -> Option<GridFilterField> {
         let model = Self::clone_pivot_light(&self.wb.pivots[pidx]);
         let settings = FieldFilterSettings::read(&model, target)?;
-        let mut items = self.distinct_items_for_col(&model, settings.col, &settings.group);
+        let summary = self.distinct_field_summary_for_col(
+            &model,
+            settings.col,
+            &settings.group,
+            100_000,
+        );
+        let mut items = summary.items.clone();
         // 尊重用户对透视项目设置的自定义重命名标签（保留原始 key 不变）
         let custom_captions = match target {
             PivotFilterTarget::RowField(i) => {
@@ -1367,32 +1834,11 @@ impl SheetApp {
                 }
             }
         }
-        let item_counts = self
-            .source_sheet_index_of(&model)
-            .map(|si| {
-                sheetcore::formula::with_date_system(self.wb.date_system, || {
-                    sheetcore::pivot_engine::distinct_field_item_counts(
-                        self.wb.sheet(si),
-                        Some(&self.wb.styles),
-                        model.spec.source,
-                        settings.col,
-                        &settings.group,
-                        100_000,
-                    )
-                })
-            })
-            .unwrap_or_default();
+        let item_counts = summary.item_counts.clone();
         let has_dates = settings.date_filter.is_some()
             || !matches!(target, PivotFilterTarget::PageFilter(_))
                 && settings.group == GroupBy::None
-                && self.source_sheet_index_of(&model).is_some_and(|si| {
-                    sheetcore::pivot_engine::is_date_formatted_col(
-                        self.wb.sheet(si),
-                        &self.wb.styles,
-                        model.spec.source,
-                        settings.col,
-                    )
-                });
+                && summary.is_date_col;
         let field_name = match target {
             PivotFilterTarget::RowField(i) => self.pivot_axis_field_display_name(&model, true, i),
             PivotFilterTarget::ColField(i) => self.pivot_axis_field_display_name(&model, false, i),
@@ -2037,9 +2483,7 @@ impl SheetApp {
                                     field.mark_selection_changed();
                                 }
                             });
-                        } else if let Some(ds) = field.date_system
-                            && field.items.iter().any(|it| item_date_ymd(it, ds).is_some())
-                        {
+                        } else if field.date_system.is_some() && field.has_date_items {
                             draw_date_view_toggle(ui, &mut field.date_tree_mode);
                         }
 
@@ -2125,7 +2569,7 @@ impl SheetApp {
                         // 7. 底部状态摘要 + 确定/取消
                         ui.add_space(2.0);
                         menu_separator(ui);
-                        let eff_count = field.effective_selected().len();
+                        let eff_count = field.effective_selected_count();
                         let total_items = field.items.len();
                         let valid = st.fields.iter().all(GridFilterField::valid);
                         if enter_confirm && valid {
@@ -3774,5 +4218,267 @@ mod tests {
             row_labels(&app),
             vec!["2025-10月", "2025-12月", "2025-1月", "2025-2月"]
         );
+    }
+
+    fn count_text_galleys(shape: &egui::epaint::Shape) -> usize {
+        match shape {
+            egui::epaint::Shape::Text(_) => 1,
+            egui::epaint::Shape::Vec(v) => v.iter().map(count_text_galleys).sum(),
+            _ => 0,
+        }
+    }
+
+    fn empty_filter_settings(col: u32) -> FieldFilterSettings {
+        FieldFilterSettings {
+            col,
+            group: GroupBy::None,
+            items: Vec::new(),
+            page_multiple: false,
+            sort: FieldSortMode::default(),
+            top_n: None,
+            label_filter: None,
+            date_filter: None,
+            value_filter: None,
+        }
+    }
+
+    fn render_date_tree_budget(days_count: usize) -> (usize, usize, GridFilterField) {
+        let sys = sheetcore::model::DateSystem::D1900;
+        let base_serial = 44562.0; // 2022-01-01
+        let mut items = Vec::with_capacity(days_count);
+        let mut counts = HashMap::with_capacity(days_count);
+        for i in 0..days_count {
+            let serial = base_serial + i as f64;
+            let key = format!("\u{e000}pt:d{serial}");
+            let label = sheetcore::pivot_engine::format_date_serial_label(serial)
+                .unwrap_or_else(|| serial.to_string());
+            counts.insert(key.clone(), ((i % 7) + 1) as u32);
+            items.push(DistinctFieldItem { key, label });
+        }
+        let mut field = GridFilterField::new(
+            PivotFilterTarget::RowField(0),
+            "Date".into(),
+            empty_filter_settings(0),
+            items,
+            counts,
+            Some(sys),
+        );
+        // Expand EVERY year and EVERY month so all 365..1,825 day rows are visible in the tree!
+        for &(y, m, _) in field.item_dates.iter().flatten() {
+            field.expanded_years.insert(y);
+            field.expanded_months.insert((y, m));
+        }
+        field.mark_date_expand_changed();
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut focus = false;
+        let mut last_out = egui::FullOutput::default();
+        // Run 3 steady frames without state mutation to prove cached tree/flat/count reuse
+        for _ in 0..3 {
+            last_out = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = field.draw_date_tree_items(
+                        ui,
+                        280.0,
+                        200.0,
+                        "budget_date_tree",
+                        sys,
+                        &mut focus,
+                        false,
+                    );
+                });
+            });
+        }
+        let shapes = last_out.shapes.len();
+        let galleys: usize = last_out
+            .shapes
+            .iter()
+            .map(|s| count_text_galleys(&s.shape))
+            .sum();
+        (shapes, galleys, field)
+    }
+
+    #[test]
+    fn pivot_date_tree_virtualized_o_viewport_and_cached_rebuilds() {
+        let sys = sheetcore::model::DateSystem::D1900;
+        let (shapes_365, galleys_365, field_365) = render_date_tree_budget(365);
+        let (shapes_1825, galleys_1825, mut field_1825) = render_date_tree_budget(1_825);
+
+        // 1. O(viewport) primitive budget: 5x growth in expanded visible date rows (378 -> 1,890)
+        // must keep text galleys and ClippedShapes bounded by viewport height!
+        assert!(
+            field_365.date_cache.flat_rows.len() >= 370
+                && field_1825.date_cache.flat_rows.len() >= 1_850,
+            "test fixture must expand all years/months"
+        );
+        assert!(
+            galleys_1825 < 120,
+            "expanded 1,825-day date tree must virtualize to O(viewport) galleys, got {galleys_1825}"
+        );
+        assert!(
+            galleys_1825.abs_diff(galleys_365) <= 10,
+            "date tree text galleys must not scale with N: 365 -> {galleys_365}, 1825 -> {galleys_1825}"
+        );
+        assert!(
+            shapes_1825.abs_diff(shapes_365) <= 16,
+            "date tree ClippedShapes must not scale with N: 365 -> {shapes_365}, 1825 -> {shapes_1825}"
+        );
+
+        // 2. Steady-frame cache reuse: 3 frames without mutation must build each cache layer only once!
+        assert_eq!(field_1825.date_cache.tree_rebuilds, 1);
+        assert_eq!(field_1825.date_cache.flat_rebuilds, 1);
+        assert_eq!(field_1825.date_cache.count_rebuilds, 1);
+        assert_eq!(
+            field_1825.effective_selected_count(),
+            field_1825.effective_selected().len()
+        );
+
+        // 3. Collapsing a year rebuilds ONLY flat_rows, NOT tree or selection counts
+        field_1825.expanded_years.remove(&2022);
+        field_1825.mark_date_expand_changed();
+        field_1825.ensure_date_tree_cache(sys);
+        assert_eq!(field_1825.date_cache.tree_rebuilds, 1);
+        assert_eq!(field_1825.date_cache.flat_rebuilds, 2);
+        assert_eq!(field_1825.date_cache.count_rebuilds, 1);
+        assert!(field_1825.date_cache.flat_rows.len() < 1_600);
+
+        // 4. Toggling a selection rebuilds ONLY counts, NOT tree or flat_rows
+        let drop_key = field_1825.items[0].key.clone();
+        field_1825.selected.remove(&drop_key);
+        field_1825.mark_selection_changed();
+        field_1825.ensure_date_tree_cache(sys);
+        assert_eq!(field_1825.date_cache.tree_rebuilds, 1);
+        assert_eq!(field_1825.date_cache.flat_rebuilds, 2);
+        assert_eq!(field_1825.date_cache.count_rebuilds, 2);
+        assert_eq!(
+            field_1825.effective_selected_count(),
+            field_1825.effective_selected().len()
+        );
+        assert_eq!(field_1825.effective_selected_count(), 1_824);
+
+        // 5. Changing search query invalidates and rebuilds all 3 layers accurately
+        field_1825.search = "2024".into();
+        field_1825.ensure_date_tree_cache(sys);
+        assert_eq!(field_1825.date_cache.tree_rebuilds, 2);
+        assert_eq!(field_1825.date_cache.flat_rebuilds, 3);
+        assert_eq!(field_1825.date_cache.count_rebuilds, 3);
+        assert_eq!(field_1825.date_cache.years.len(), 1);
+        assert_eq!(field_1825.date_cache.years[0].year, 2024);
+    }
+
+    fn render_flat_checklist_budget(item_count: usize) -> (usize, usize, GridFilterField) {
+        let mut items = Vec::with_capacity(item_count);
+        let mut counts = HashMap::with_capacity(item_count);
+        for i in 0..item_count {
+            let key = format!("Store_{i:04}");
+            counts.insert(key.clone(), ((i % 13) + 1) as u32);
+            items.push(DistinctFieldItem {
+                label: key.clone(),
+                key,
+            });
+        }
+        let mut field = GridFilterField::new(
+            PivotFilterTarget::RowField(1),
+            "Store".into(),
+            empty_filter_settings(1),
+            items,
+            counts,
+            None,
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut focus = false;
+        let mut last_out = egui::FullOutput::default();
+        for _ in 0..3 {
+            last_out = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = field.draw_flat_checklist(
+                        ui,
+                        280.0,
+                        200.0,
+                        "budget_flat_checklist",
+                        &mut focus,
+                        false,
+                    );
+                });
+            });
+        }
+        let shapes = last_out.shapes.len();
+        let galleys: usize = last_out
+            .shapes
+            .iter()
+            .map(|s| count_text_galleys(&s.shape))
+            .sum();
+        (shapes, galleys, field)
+    }
+
+    #[test]
+    fn pivot_flat_checklist_virtualized_o_viewport_and_cached_rebuilds() {
+        let (shapes_250, galleys_250, _) = render_flat_checklist_budget(250);
+        let (shapes_2500, galleys_2500, mut field_2500) = render_flat_checklist_budget(2_500);
+
+        // 1. O(viewport) primitive budget across 10x item growth (250 -> 2,500)
+        assert!(
+            galleys_2500 < 120,
+            "2,500-item flat checklist must virtualize to O(viewport) galleys, got {galleys_2500}"
+        );
+        assert!(
+            galleys_2500.abs_diff(galleys_250) <= 10,
+            "flat checklist galleys must not scale with N: 250 -> {galleys_250}, 2500 -> {galleys_2500}"
+        );
+        assert!(
+            shapes_2500.abs_diff(shapes_250) <= 16,
+            "flat checklist ClippedShapes must not scale with N: 250 -> {shapes_250}, 2500 -> {shapes_2500}"
+        );
+
+        // 2. Steady-frame cache reuse & unfiltered zero-alloc fast path
+        assert_eq!(field_2500.flat_cache.filter_rebuilds, 1);
+        assert_eq!(field_2500.flat_cache.count_rebuilds, 1);
+        assert!(field_2500.flat_cache.is_unfiltered);
+        assert!(field_2500.flat_cache.matched.is_empty());
+        assert_eq!(
+            field_2500.effective_selected_count(),
+            field_2500.effective_selected().len()
+        );
+
+        // 3. Selection toggle rebuilds ONLY counts (not filter scan)
+        field_2500.selected.remove("Store_0042");
+        field_2500.mark_selection_changed();
+        field_2500.ensure_flat_counts_cache();
+        assert_eq!(field_2500.flat_cache.filter_rebuilds, 1);
+        assert_eq!(field_2500.flat_cache.count_rebuilds, 2);
+        assert_eq!(field_2500.flat_cache.total_sel, 2_499);
+        assert_eq!(
+            field_2500.effective_selected_count(),
+            field_2500.effective_selected().len()
+        );
+
+        // 4. Search query rebuilds filter & counts accurately; clearing restores unfiltered fast path
+        field_2500.search = "Store_004".into();
+        field_2500.ensure_flat_counts_cache();
+        assert_eq!(field_2500.flat_cache.filter_rebuilds, 2);
+        assert_eq!(field_2500.flat_cache.count_rebuilds, 3);
+        assert!(!field_2500.flat_cache.is_unfiltered);
+        assert_eq!(field_2500.flat_cache.matched.len(), 10); // Store_0040..Store_0049
+        assert_eq!(field_2500.flat_cache.matched_checked, 9); // Store_0042 deselected
+
+        field_2500.search.clear();
+        field_2500.ensure_flat_counts_cache();
+        assert!(field_2500.flat_cache.is_unfiltered);
+        assert!(field_2500.flat_cache.matched.is_empty());
+        assert_eq!(field_2500.flat_cache.matched_checked, 2_499);
     }
 }

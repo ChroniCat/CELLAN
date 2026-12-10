@@ -173,28 +173,35 @@ pub(crate) enum PreparedDate {
 }
 
 impl PreparedDate {
+    #[inline]
     pub(crate) fn matches(self, value: &Value, sys: DateSystem) -> bool {
-        let Value::Number(n) = value else {
-            return false;
-        };
-        let Some((_, m, _)) = serial_to_date_in(sys, *n) else {
+        let Value::Number(n) = *value else {
             return false;
         };
         match self {
-            Self::Window(start, end) => *n >= start && *n < end,
-            Self::Month(month) => m == u32::from(month),
-            Self::Quarter(q) => (m - 1) / 3 + 1 == u32::from(q),
-            Self::Fixed(op, a, b) => match op {
-                K::Equal => *n == a,
-                K::NotEqual => *n != a,
-                K::Before => *n < a,
-                K::OnOrBefore => *n <= a,
-                K::After => *n > a,
-                K::OnOrAfter => *n >= a,
-                K::Between => (a..=b).contains(n),
-                K::NotBetween => !(a..=b).contains(n),
-                _ => false,
-            },
+            Self::Window(start, end) => {
+                n >= start && n < end && serial_to_date_in(sys, n).is_some()
+            }
+            Self::Fixed(op, a, b) => {
+                let cmp = match op {
+                    K::Equal => n == a,
+                    K::NotEqual => n != a,
+                    K::Before => n < a,
+                    K::OnOrBefore => n <= a,
+                    K::After => n > a,
+                    K::OnOrAfter => n >= a,
+                    K::Between => (a..=b).contains(&n),
+                    K::NotBetween => !(a..=b).contains(&n),
+                    _ => false,
+                };
+                cmp && serial_to_date_in(sys, n).is_some()
+            }
+            Self::Month(month) => {
+                serial_to_date_in(sys, n).is_some_and(|(_, m, _)| m == u32::from(month))
+            }
+            Self::Quarter(q) => {
+                serial_to_date_in(sys, n).is_some_and(|(_, m, _)| (m - 1) / 3 + 1 == u32::from(q))
+            }
         }
     }
 }

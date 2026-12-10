@@ -82,6 +82,47 @@ pub(crate) struct PivotMoreSortDialog {
     pub use_custom_lists: bool,
     // Shared across UI frames. This snapshot omits the large computed grid metadata.
     base: Arc<PivotTableModel>,
+    manual_items_rev: u64,
+    filtered_query: String,
+    filtered_rev: u64,
+    filtered_len: usize,
+    filtered_indices: Vec<usize>,
+}
+
+impl PivotMoreSortDialog {
+    fn mark_manual_items_dirty(&mut self) {
+        self.manual_items_rev = self.manual_items_rev.wrapping_add(1);
+    }
+
+    /// Returns `true` when a non-empty search query is active and `self.filtered_indices`
+    /// holds the cached matching item indices into `self.manual_items`.
+    fn ensure_filtered_indices(&mut self) -> bool {
+        let trimmed = self.manual_search.trim();
+        if trimmed.is_empty() {
+            if !self.filtered_query.is_empty() {
+                self.filtered_query.clear();
+                self.filtered_indices.clear();
+            }
+            return false;
+        }
+        if self.filtered_query != trimmed
+            || self.filtered_rev != self.manual_items_rev
+            || self.filtered_len != self.manual_items.len()
+        {
+            let q = trimmed.to_lowercase();
+            self.filtered_indices.clear();
+            for (idx, (_, lbl)) in self.manual_items.iter().enumerate() {
+                if lbl.to_lowercase().contains(&q) {
+                    self.filtered_indices.push(idx);
+                }
+            }
+            self.filtered_query.clear();
+            self.filtered_query.push_str(trimmed);
+            self.filtered_rev = self.manual_items_rev;
+            self.filtered_len = self.manual_items.len();
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1400,11 +1441,16 @@ impl SheetApp {
             manual_search: String::new(),
             use_custom_lists,
             base: Arc::new(model_snap),
+            manual_items_rev: 0,
+            filtered_query: String::new(),
+            filtered_rev: u64::MAX,
+            filtered_len: 0,
+            filtered_indices: Vec::new(),
         });
     }
 
     pub(crate) fn draw_pivot_more_sort_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.pivot_ui.more_sort.clone() else {
+        let Some(mut dlg) = self.pivot_ui.more_sort.take() else {
             return;
         };
         let en = crate::i18n::is_en();
@@ -1529,6 +1575,7 @@ impl SheetApp {
                                     let it = dlg.manual_items.remove(i);
                                     dlg.manual_items.insert(0, it);
                                     dlg.selected_manual_idx = Some(0);
+                                    dlg.mark_manual_items_dirty();
                                 }
                                 if ui
                                     .add_enabled(
@@ -1540,6 +1587,7 @@ impl SheetApp {
                                 {
                                     dlg.manual_items.swap(i, i - 1);
                                     dlg.selected_manual_idx = Some(i - 1);
+                                    dlg.mark_manual_items_dirty();
                                 }
                                 if ui
                                     .add_enabled(
@@ -1551,6 +1599,7 @@ impl SheetApp {
                                 {
                                     dlg.manual_items.swap(i, i + 1);
                                     dlg.selected_manual_idx = Some(i + 1);
+                                    dlg.mark_manual_items_dirty();
                                 }
                                 if ui
                                     .add_enabled(
@@ -1563,6 +1612,7 @@ impl SheetApp {
                                     let it = dlg.manual_items.remove(i);
                                     dlg.manual_items.push(it);
                                     dlg.selected_manual_idx = Some(dlg.manual_items.len() - 1);
+                                    dlg.mark_manual_items_dirty();
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1580,6 +1630,7 @@ impl SheetApp {
                                                 sheetcore::pivot_engine::pivot_caption_sort_key(label, use_cl)
                                             });
                                             dlg.selected_manual_idx = None;
+                                            dlg.mark_manual_items_dirty();
                                         }
                                         if ui
                                             .small_button(crate::i18n::pick("倒序", "Rev"))
@@ -1594,6 +1645,7 @@ impl SheetApp {
                                                 dlg.selected_manual_idx =
                                                     Some(total_n.saturating_sub(1 + i));
                                             }
+                                            dlg.mark_manual_items_dirty();
                                         }
                                     },
                                 );
@@ -1610,7 +1662,12 @@ impl SheetApp {
                                 );
                             }
                             ui.add_space(3.0);
-                            let q = dlg.manual_search.trim().to_lowercase();
+                            let searching = dlg.ensure_filtered_indices();
+                            let visible_count = if searching {
+                                dlg.filtered_indices.len()
+                            } else {
+                                dlg.manual_items.len()
+                            };
                             let ptr = ui
                                 .ctx()
                                 .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
@@ -1629,6 +1686,7 @@ impl SheetApp {
                                     let inner_w = (panel_w - 10.0).max(140.0);
                                     ui.set_min_width(inner_w);
                                     ui.set_max_width(inner_w);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
                                     ui_kit::style_list_scrollbar(ui);
                                     egui::ScrollArea::vertical()
                                         .id_salt("pivot_more_sort_manual_list")
@@ -1638,16 +1696,15 @@ impl SheetApp {
                                         .scroll_bar_visibility(
                                             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                         )
-                                        .show(ui, |ui| {
+                                        .show_rows(ui, 22.0, visible_count, |ui, row_range| {
                                             ui.set_min_width(inner_w);
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            for idx in 0..dlg.manual_items.len() {
+                                            for vis_i in row_range {
+                                                let idx = if searching {
+                                                    dlg.filtered_indices[vis_i]
+                                                } else {
+                                                    vis_i
+                                                };
                                                 let lbl = &dlg.manual_items[idx].1;
-                                                if !q.is_empty()
-                                                    && !lbl.to_lowercase().contains(&q)
-                                                {
-                                                    continue;
-                                                }
                                                 let is_sel = dlg.selected_manual_idx == Some(idx);
                                                 let is_dragging_me = dlg.drag_from_idx == Some(idx);
                                                 let (rect, resp) = ui.allocate_exact_size(
@@ -1757,6 +1814,7 @@ impl SheetApp {
                                 let dest = to.min(dlg.manual_items.len());
                                 dlg.manual_items.insert(dest, moved);
                                 dlg.selected_manual_idx = Some(dest);
+                                dlg.mark_manual_items_dirty();
                             }
                         });
                     });
@@ -3012,5 +3070,151 @@ impl SheetApp {
             lines.push(format!("列: {}", parts.join(" / ")));
         }
         Some(lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod perf_budget_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    fn count_galleys(shape: &egui::epaint::Shape) -> usize {
+        match shape {
+            egui::epaint::Shape::Text(_) => 1,
+            egui::epaint::Shape::Vec(v) => v.iter().map(count_galleys).sum(),
+            _ => 0,
+        }
+    }
+
+    fn dummy_pivot_model() -> PivotTableModel {
+        PivotTableModel::new(
+            "BudgetPivot".into(),
+            "Sheet1".into(),
+            None,
+            0,
+            (0, 0),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, 10, 2),
+                rows: vec![],
+                cols: vec![],
+                values: vec![],
+                filters: vec![],
+                layout: Default::default(),
+            },
+        )
+    }
+
+    fn render_more_sort_primitives(item_count: usize) -> (usize, usize) {
+        let _env = TestEnv::new(&format!("more_sort_budget_{item_count}"));
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let manual_items: Vec<(String, String)> = (0..item_count)
+            .map(|i| (format!("Store_{i:04}"), format!("Store_{i:04}")))
+            .collect();
+        let base = dummy_pivot_model();
+        app.pivot_ui.more_sort = Some(PivotMoreSortDialog {
+            pivot_id: 1,
+            is_row: true,
+            field_idx: 0,
+            field_name: "Store".into(),
+            direction: 0, // Manual sort mode with scrollable item list
+            asc_by_value: None,
+            desc_by_value: None,
+            value_captions: vec!["Sum of Sales".into()],
+            manual_items,
+            selected_manual_idx: Some(0),
+            drag_from_idx: None,
+            manual_search: String::new(),
+            use_custom_lists: true,
+            base: Arc::new(base),
+            manual_items_rev: 0,
+            filtered_query: String::new(),
+            filtered_rev: u64::MAX,
+            filtered_len: 0,
+            filtered_indices: Vec::new(),
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run(input.clone(), |ctx| {
+            app.draw_pivot_more_sort_dialog(ctx);
+        });
+        // Second settled frame so ScrollArea viewport height is finalized
+        out = ctx.run(input, |ctx| {
+            app.draw_pivot_more_sort_dialog(ctx);
+        });
+        assert!(app.pivot_ui.more_sort.is_some());
+        let clipped_shapes = out.shapes.len();
+        let text_galleys: usize = out.shapes.iter().map(|s| count_galleys(&s.shape)).sum();
+        (clipped_shapes, text_galleys)
+    }
+
+    #[test]
+    fn pivot_more_sort_dialog_virtualized_o_viewport_and_cache_invalidation() {
+        let (shapes_250, galleys_250) = render_more_sort_primitives(250);
+        let (shapes_2500, galleys_2500) = render_more_sort_primitives(2_500);
+
+        // 10x item count growth must keep both ClippedShapes and text galleys strictly O(viewport).
+        assert!(
+            galleys_2500 < 150,
+            "2,500 manual sort items must be virtualized to O(viewport) galleys, got {galleys_2500}"
+        );
+        assert!(
+            galleys_2500.abs_diff(galleys_250) <= 10,
+            "text galleys must not scale linearly with N: 250 -> {galleys_250}, 2500 -> {galleys_2500}"
+        );
+        assert!(
+            shapes_2500.abs_diff(shapes_250) <= 16,
+            "ClippedShapes must not scale linearly with N: 250 -> {shapes_250}, 2500 -> {shapes_2500}"
+        );
+
+        // Verify search cache & manual_items_rev invalidation correctness
+        let mut dlg = PivotMoreSortDialog {
+            pivot_id: 1,
+            is_row: true,
+            field_idx: 0,
+            field_name: "Store".into(),
+            direction: 0,
+            asc_by_value: None,
+            desc_by_value: None,
+            value_captions: Vec::new(),
+            manual_items: vec![
+                ("alpha".into(), "Alpha".into()),
+                ("beta".into(), "Beta".into()),
+                ("gamma".into(), "Gamma".into()),
+                ("alphabet".into(), "Alphabet".into()),
+            ],
+            selected_manual_idx: None,
+            drag_from_idx: None,
+            manual_search: String::new(),
+            use_custom_lists: true,
+            base: Arc::new(dummy_pivot_model()),
+            manual_items_rev: 0,
+            filtered_query: String::new(),
+            filtered_rev: u64::MAX,
+            filtered_len: 0,
+            filtered_indices: Vec::new(),
+        };
+        assert!(!dlg.ensure_filtered_indices());
+        assert!(dlg.filtered_indices.is_empty(), "unfiltered path must not allocate index vec");
+
+        dlg.manual_search = "alph".into();
+        assert!(dlg.ensure_filtered_indices());
+        assert_eq!(dlg.filtered_indices, vec![0, 3]);
+
+        // Reorder items and bump rev -> cache must rebuild to reflect new indices
+        dlg.manual_items.swap(0, 2);
+        dlg.manual_items_rev = dlg.manual_items_rev.wrapping_add(1);
+        assert!(dlg.ensure_filtered_indices());
+        assert_eq!(dlg.filtered_indices, vec![2, 3]);
+
+        // Clearing search returns to zero-alloc unfiltered fast path
+        dlg.manual_search.clear();
+        assert!(!dlg.ensure_filtered_indices());
+        assert!(dlg.filtered_indices.is_empty());
     }
 }
