@@ -1,6 +1,6 @@
-//! 应用主题与运行时调色板（浅色 / 护眼 / 深色 / 高对比 / 跟随系统）。
+//! 应用主题与品牌强调色运行时调色板（浅色 / 护眼 / 深色 / 高对比 / 跟随系统 × 4 套强调色）。
 //!
-//! 通过全局原子槽存储当前解析后的具体主题，使 `ui_kit` / 表格渲染 / 对话框在不改动数百处函数签名的前提下
+//! 通过全局原子槽存储当前解析后的具体主题与强调色，使 `ui_kit` / 表格渲染 / 对话框在不改动数百处函数签名的前提下
 //! 实时读取当前主题配色。
 
 use crate::win_chrome::SystemThemeState;
@@ -74,6 +74,7 @@ impl AppTheme {
         }
     }
 
+    #[allow(dead_code)]
     pub fn key(self) -> &'static str {
         match self {
             Self::Light => "light",
@@ -148,9 +149,212 @@ impl AppTheme {
     ];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AppAccent {
+    #[default]
+    Cobalt = 0,
+    Teal = 1,
+    Indigo = 2,
+    Jade = 3,
+}
+
+impl AppAccent {
+    pub const ALL: [Self; 4] = [Self::Cobalt, Self::Teal, Self::Indigo, Self::Jade];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Teal,
+            2 => Self::Indigo,
+            3 => Self::Jade,
+            _ => Self::Cobalt,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "teal" | "aurora_teal" | "aurora-teal" | "极光青碧" | "青碧" => Self::Teal,
+            "indigo" | "aurora_indigo" | "aurora-indigo" | "电光靛蓝" | "靛蓝" => {
+                Self::Indigo
+            }
+            "jade" | "crisp_jade" | "crisp-jade" | "冷翠玉绿" | "玉绿" | "emerald" | "green" => {
+                Self::Jade
+            }
+            _ => Self::Cobalt,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cobalt => "cobalt",
+            Self::Teal => "teal",
+            Self::Indigo => "indigo",
+            Self::Jade => "jade",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cobalt => crate::i18n::pick("极光钴蓝", "Aurora Cobalt"),
+            Self::Teal => crate::i18n::pick("极光青碧", "Aurora Teal"),
+            Self::Indigo => crate::i18n::pick("电光靛蓝", "Aurora Indigo"),
+            Self::Jade => crate::i18n::pick("冷翠玉绿", "Crisp Jade"),
+        }
+    }
+
+    /// 供设置面板色板圆形样本展示的代表色（独立于高对比覆写，保证 4 档强调色直观可辨）。
+    pub fn swatch_color(self, dark: bool) -> Color32 {
+        let theme = if dark { AppTheme::Dark } else { AppTheme::Light };
+        accent_spec(theme, self).accent
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccentSpec {
+    accent: Color32,
+    accent_hover: Color32,
+    accent_tint: Color32,
+    header_sel: Color32,
+    on_accent: Color32,
+    sel_bg: Color32,
+    sel_stroke: Color32,
+}
+
+fn accent_spec(theme: AppTheme, accent: AppAccent) -> AccentSpec {
+    let theme = theme.resolve();
+    if theme == AppTheme::HighContrast {
+        return AccentSpec {
+            accent: Color32::from_rgb(255, 230, 0),
+            accent_hover: Color32::from_rgb(255, 245, 90),
+            accent_tint: Color32::from_rgb(48, 42, 0),
+            header_sel: Color32::from_rgb(60, 54, 0),
+            on_accent: Color32::BLACK,
+            sel_bg: Color32::from_rgb(0, 90, 180),
+            sel_stroke: Color32::WHITE,
+        };
+    }
+    match (theme, accent) {
+        (AppTheme::Light | AppTheme::System, AppAccent::Cobalt) => AccentSpec {
+            accent: Color32::from_rgb(37, 99, 235),
+            accent_hover: Color32::from_rgb(29, 78, 216),
+            accent_tint: Color32::from_rgb(239, 246, 255),
+            header_sel: Color32::from_rgb(219, 234, 254),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(191, 219, 254),
+            sel_stroke: Color32::from_rgb(30, 58, 138),
+        },
+        (AppTheme::Dark, AppAccent::Cobalt) => AccentSpec {
+            accent: Color32::from_rgb(96, 165, 250),
+            accent_hover: Color32::from_rgb(147, 197, 253),
+            accent_tint: Color32::from_rgb(30, 50, 82),
+            header_sel: Color32::from_rgb(29, 53, 87),
+            on_accent: Color32::from_rgb(12, 20, 36),
+            sel_bg: Color32::from_rgb(38, 78, 134),
+            sel_stroke: Color32::WHITE,
+        },
+        (AppTheme::EyeCare, AppAccent::Cobalt) => AccentSpec {
+            accent: Color32::from_rgb(35, 89, 204),
+            accent_hover: Color32::from_rgb(27, 71, 168),
+            accent_tint: Color32::from_rgb(220, 235, 250),
+            header_sel: Color32::from_rgb(207, 227, 247),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(184, 213, 246),
+            sel_stroke: Color32::from_rgb(24, 52, 124),
+        },
+
+        (AppTheme::Light | AppTheme::System, AppAccent::Teal) => AccentSpec {
+            accent: Color32::from_rgb(15, 118, 110),
+            accent_hover: Color32::from_rgb(13, 95, 89),
+            accent_tint: Color32::from_rgb(230, 247, 245),
+            header_sel: Color32::from_rgb(204, 240, 236),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(178, 234, 227),
+            sel_stroke: Color32::from_rgb(17, 74, 70),
+        },
+        (AppTheme::Dark, AppAccent::Teal) => AccentSpec {
+            accent: Color32::from_rgb(45, 212, 191),
+            accent_hover: Color32::from_rgb(94, 234, 212),
+            accent_tint: Color32::from_rgb(19, 59, 56),
+            header_sel: Color32::from_rgb(22, 68, 64),
+            on_accent: Color32::from_rgb(10, 24, 22),
+            sel_bg: Color32::from_rgb(20, 90, 86),
+            sel_stroke: Color32::WHITE,
+        },
+        (AppTheme::EyeCare, AppAccent::Teal) => AccentSpec {
+            accent: Color32::from_rgb(14, 112, 104),
+            accent_hover: Color32::from_rgb(10, 89, 83),
+            accent_tint: Color32::from_rgb(204, 235, 231),
+            header_sel: Color32::from_rgb(191, 228, 223),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(170, 224, 216),
+            sel_stroke: Color32::from_rgb(14, 68, 63),
+        },
+
+        (AppTheme::Light | AppTheme::System, AppAccent::Indigo) => AccentSpec {
+            accent: Color32::from_rgb(79, 70, 229),
+            accent_hover: Color32::from_rgb(67, 56, 202),
+            accent_tint: Color32::from_rgb(238, 242, 255),
+            header_sel: Color32::from_rgb(224, 231, 255),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(199, 210, 254),
+            sel_stroke: Color32::from_rgb(49, 46, 129),
+        },
+        (AppTheme::Dark, AppAccent::Indigo) => AccentSpec {
+            accent: Color32::from_rgb(129, 140, 248),
+            accent_hover: Color32::from_rgb(165, 180, 252),
+            accent_tint: Color32::from_rgb(35, 38, 82),
+            header_sel: Color32::from_rgb(41, 45, 97),
+            on_accent: Color32::from_rgb(16, 18, 36),
+            sel_bg: Color32::from_rgb(56, 58, 138),
+            sel_stroke: Color32::WHITE,
+        },
+        (AppTheme::EyeCare, AppAccent::Indigo) => AccentSpec {
+            accent: Color32::from_rgb(67, 56, 202),
+            accent_hover: Color32::from_rgb(55, 48, 163),
+            accent_tint: Color32::from_rgb(226, 232, 251),
+            header_sel: Color32::from_rgb(213, 221, 248),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(192, 204, 248),
+            sel_stroke: Color32::from_rgb(43, 39, 118),
+        },
+
+        (AppTheme::Light | AppTheme::System, AppAccent::Jade) => AccentSpec {
+            accent: Color32::from_rgb(4, 120, 87),
+            accent_hover: Color32::from_rgb(6, 95, 70),
+            accent_tint: Color32::from_rgb(236, 253, 245),
+            header_sel: Color32::from_rgb(209, 250, 229),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(186, 230, 208),
+            sel_stroke: Color32::from_rgb(6, 78, 59),
+        },
+        (AppTheme::Dark, AppAccent::Jade) => AccentSpec {
+            accent: Color32::from_rgb(52, 211, 153),
+            accent_hover: Color32::from_rgb(110, 231, 183),
+            accent_tint: Color32::from_rgb(19, 57, 42),
+            header_sel: Color32::from_rgb(23, 69, 50),
+            on_accent: Color32::from_rgb(10, 24, 18),
+            sel_bg: Color32::from_rgb(18, 92, 68),
+            sel_stroke: Color32::WHITE,
+        },
+        (AppTheme::EyeCare, AppAccent::Jade) => AccentSpec {
+            accent: Color32::from_rgb(4, 120, 87),
+            accent_hover: Color32::from_rgb(6, 95, 70),
+            accent_tint: Color32::from_rgb(210, 242, 226),
+            header_sel: Color32::from_rgb(194, 235, 215),
+            on_accent: Color32::WHITE,
+            sel_bg: Color32::from_rgb(176, 220, 198),
+            sel_stroke: Color32::from_rgb(6, 72, 54),
+        },
+
+        (AppTheme::HighContrast, _) => unreachable!(),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub theme: AppTheme,
+    pub accent_preset: AppAccent,
     pub ribbon_bg: Color32,
     pub page_bg: Color32,
     pub card_bg: Color32,
@@ -261,11 +465,7 @@ impl ThemePalette {
 
     /// High-contrast foreground color for text placed on solid `self.accent` fills.
     pub fn on_accent(self) -> Color32 {
-        match self.theme.resolve() {
-            AppTheme::Light | AppTheme::EyeCare | AppTheme::System => Color32::WHITE,
-            AppTheme::Dark => Color32::from_rgb(10, 24, 18),
-            AppTheme::HighContrast => Color32::BLACK,
-        }
+        accent_spec(self.theme, self.accent_preset).on_accent
     }
 
     /// High-contrast foreground color for text placed on solid `self.err_fg` fills.
@@ -281,9 +481,13 @@ impl ThemePalette {
 #[cfg(not(test))]
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(not(test))]
+static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(0);
+
 #[cfg(test)]
 thread_local! {
     static TEST_ACTIVE_THEME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_ACTIVE_ACCENT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 pub fn current_theme() -> AppTheme {
@@ -309,11 +513,35 @@ pub fn set_current_theme(theme: AppTheme) {
     }
 }
 
-pub fn palette_for(theme: AppTheme) -> ThemePalette {
+pub fn current_accent() -> AppAccent {
+    #[cfg(not(test))]
+    {
+        AppAccent::from_u8(ACTIVE_ACCENT.load(Ordering::Relaxed))
+    }
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_ACCENT.with(|c| AppAccent::from_u8(c.get()))
+    }
+}
+
+pub fn set_current_accent(accent: AppAccent) {
+    #[cfg(not(test))]
+    {
+        ACTIVE_ACCENT.store(accent as u8, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_ACCENT.with(|c| c.set(accent as u8));
+    }
+}
+
+pub fn palette_for_accent(theme: AppTheme, accent: AppAccent) -> ThemePalette {
     let theme = theme.resolve();
+    let acc = accent_spec(theme, accent);
     match theme {
         AppTheme::Light | AppTheme::System => ThemePalette {
             theme: AppTheme::Light,
+            accent_preset: accent,
             ribbon_bg: Color32::WHITE,
             page_bg: Color32::from_rgb(243, 245, 248),
             card_bg: Color32::WHITE,
@@ -323,16 +551,16 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
             hover: Color32::from_rgb(238, 242, 247),
             hover_on_page: Color32::from_rgb(231, 236, 243),
             pressed: Color32::from_rgb(222, 228, 237),
-            accent: crate::ui_kit::ACCENT,
-            accent_hover: Color32::from_rgb(24, 102, 62),
-            accent_tint: Color32::from_rgb(232, 245, 238),
+            accent: acc.accent,
+            accent_hover: acc.accent_hover,
+            accent_tint: acc.accent_tint,
             text: Color32::from_rgb(26, 31, 39),
             text_weak: Color32::from_rgb(92, 100, 112),
             text_muted: Color32::from_rgb(138, 146, 158),
             grid_bg: Color32::WHITE,
             grid_line: Color32::from_rgb(226, 230, 236),
             header_bg: Color32::from_rgb(247, 248, 251),
-            header_sel: Color32::from_rgb(224, 241, 232),
+            header_sel: acc.header_sel,
             header_text: Color32::from_rgb(76, 84, 96),
             default_cell_text: Color32::from_rgb(22, 26, 33),
             dialog_bg: Color32::WHITE,
@@ -346,6 +574,7 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
         },
         AppTheme::EyeCare => ThemePalette {
             theme,
+            accent_preset: accent,
             ribbon_bg: Color32::from_rgb(236, 245, 236),
             page_bg: Color32::from_rgb(224, 237, 225),
             card_bg: Color32::from_rgb(239, 247, 239),
@@ -355,16 +584,16 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
             hover: Color32::from_rgb(212, 230, 214),
             hover_on_page: Color32::from_rgb(205, 225, 207),
             pressed: Color32::from_rgb(193, 217, 196),
-            accent: Color32::from_rgb(24, 118, 76),
-            accent_hover: Color32::from_rgb(19, 98, 63),
-            accent_tint: Color32::from_rgb(206, 234, 215),
+            accent: acc.accent,
+            accent_hover: acc.accent_hover,
+            accent_tint: acc.accent_tint,
             text: Color32::from_rgb(26, 40, 30),
             text_weak: Color32::from_rgb(72, 94, 78),
             text_muted: Color32::from_rgb(108, 130, 114),
             grid_bg: Color32::from_rgb(238, 248, 238),
             grid_line: Color32::from_rgb(202, 223, 204),
             header_bg: Color32::from_rgb(227, 240, 228),
-            header_sel: Color32::from_rgb(197, 228, 206),
+            header_sel: acc.header_sel,
             header_text: Color32::from_rgb(56, 76, 61),
             default_cell_text: Color32::from_rgb(24, 38, 28),
             dialog_bg: Color32::from_rgb(239, 247, 239),
@@ -378,6 +607,7 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
         },
         AppTheme::Dark => ThemePalette {
             theme,
+            accent_preset: accent,
             ribbon_bg: Color32::from_rgb(31, 35, 43),
             page_bg: Color32::from_rgb(24, 28, 35),
             card_bg: Color32::from_rgb(33, 37, 46),
@@ -387,16 +617,16 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
             hover: Color32::from_rgb(46, 52, 64),
             hover_on_page: Color32::from_rgb(39, 44, 55),
             pressed: Color32::from_rgb(56, 63, 78),
-            accent: Color32::from_rgb(48, 184, 122),
-            accent_hover: Color32::from_rgb(64, 202, 138),
-            accent_tint: Color32::from_rgb(26, 58, 45),
+            accent: acc.accent,
+            accent_hover: acc.accent_hover,
+            accent_tint: acc.accent_tint,
             text: Color32::from_rgb(236, 240, 246),
             text_weak: Color32::from_rgb(164, 174, 190),
             text_muted: Color32::from_rgb(118, 128, 144),
             grid_bg: Color32::from_rgb(26, 29, 36),
             grid_line: Color32::from_rgb(46, 52, 63),
             header_bg: Color32::from_rgb(34, 38, 47),
-            header_sel: Color32::from_rgb(32, 70, 54),
+            header_sel: acc.header_sel,
             header_text: Color32::from_rgb(194, 203, 216),
             default_cell_text: Color32::from_rgb(238, 242, 248),
             dialog_bg: Color32::from_rgb(33, 37, 46),
@@ -410,6 +640,7 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
         },
         AppTheme::HighContrast => ThemePalette {
             theme,
+            accent_preset: accent,
             ribbon_bg: Color32::BLACK,
             page_bg: Color32::BLACK,
             card_bg: Color32::from_rgb(12, 12, 12),
@@ -419,16 +650,16 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
             hover: Color32::from_rgb(36, 36, 36),
             hover_on_page: Color32::from_rgb(36, 36, 36),
             pressed: Color32::from_rgb(64, 64, 64),
-            accent: Color32::from_rgb(255, 230, 0),
-            accent_hover: Color32::from_rgb(255, 245, 90),
-            accent_tint: Color32::from_rgb(48, 42, 0),
+            accent: acc.accent,
+            accent_hover: acc.accent_hover,
+            accent_tint: acc.accent_tint,
             text: Color32::WHITE,
             text_weak: Color32::from_rgb(225, 225, 225),
             text_muted: Color32::from_rgb(190, 190, 190),
             grid_bg: Color32::BLACK,
             grid_line: Color32::from_rgb(130, 130, 130),
             header_bg: Color32::from_rgb(18, 18, 18),
-            header_sel: Color32::from_rgb(60, 54, 0),
+            header_sel: acc.header_sel,
             header_text: Color32::WHITE,
             default_cell_text: Color32::WHITE,
             dialog_bg: Color32::BLACK,
@@ -443,16 +674,22 @@ pub fn palette_for(theme: AppTheme) -> ThemePalette {
     }
 }
 
-#[inline]
-pub fn palette() -> ThemePalette {
-    palette_for(current_theme())
+pub fn palette_for(theme: AppTheme) -> ThemePalette {
+    palette_for_accent(theme, current_accent())
 }
 
-/// 将指定主题（若为 `System` 则先解析为具体主题）同步到 `egui::Context` 的 `Visuals` 与全局运行时调色板。
-pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
+#[inline]
+pub fn palette() -> ThemePalette {
+    palette_for_accent(current_theme(), current_accent())
+}
+
+/// 将指定主题（若为 `System` 则先解析为具体主题）与强调色同步到 `egui::Context` 的 `Visuals` 与全局运行时调色板。
+pub fn apply_app_theme_and_accent(ctx: &egui::Context, theme: AppTheme, accent: AppAccent) {
     let theme = theme.resolve();
     set_current_theme(theme);
-    let p = palette_for(theme);
+    set_current_accent(accent);
+    let p = palette_for_accent(theme, accent);
+    let acc = accent_spec(theme, accent);
     let egui_theme = if theme.is_dark() {
         egui::Theme::Dark
     } else {
@@ -469,26 +706,26 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
         v.override_text_color = if theme.is_dark() { Some(p.text) } else { None };
         match theme {
             AppTheme::Light | AppTheme::System => {
-                v.selection.bg_fill = Color32::from_rgb(186, 224, 204);
-                v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 74, 45));
+                v.selection.bg_fill = acc.sel_bg;
+                v.selection.stroke = Stroke::new(1.0_f32, acc.sel_stroke);
                 v.text_cursor.stroke = Stroke::new(1.25_f32, p.text);
                 v.hyperlink_color = Color32::from_rgb(5, 99, 193);
             }
             AppTheme::EyeCare => {
-                v.selection.bg_fill = Color32::from_rgb(176, 218, 186);
-                v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 74, 45));
+                v.selection.bg_fill = acc.sel_bg;
+                v.selection.stroke = Stroke::new(1.0_f32, acc.sel_stroke);
                 v.text_cursor.stroke = Stroke::new(1.25_f32, p.text);
                 v.hyperlink_color = Color32::from_rgb(14, 92, 168);
             }
             AppTheme::Dark => {
-                v.selection.bg_fill = Color32::from_rgb(44, 96, 148);
-                v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                v.selection.bg_fill = acc.sel_bg;
+                v.selection.stroke = Stroke::new(1.0_f32, acc.sel_stroke);
                 v.text_cursor.stroke = Stroke::new(1.25_f32, Color32::WHITE);
                 v.hyperlink_color = Color32::from_rgb(120, 186, 255);
             }
             AppTheme::HighContrast => {
-                v.selection.bg_fill = Color32::from_rgb(0, 90, 180);
-                v.selection.stroke = Stroke::new(1.5_f32, Color32::WHITE);
+                v.selection.bg_fill = acc.sel_bg;
+                v.selection.stroke = Stroke::new(1.5_f32, acc.sel_stroke);
                 v.text_cursor.stroke = Stroke::new(1.5_f32, Color32::from_rgb(255, 230, 0));
                 v.hyperlink_color = Color32::from_rgb(120, 225, 255);
             }
@@ -547,6 +784,12 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
     });
 }
 
+/// 将指定主题（若为 `System` 则先解析为具体主题）同步到 `egui::Context` 的 `Visuals` 与全局运行时调色板（沿用当前强调色）。
+#[allow(dead_code)]
+pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
+    apply_app_theme_and_accent(ctx, theme, current_accent());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,54 +812,135 @@ mod tests {
     }
 
     #[test]
-    fn all_themes_meet_wcag_contrast_and_surface_separation() {
+    fn all_themes_and_accents_meet_wcag_contrast_and_surface_separation() {
         let ctx = egui::Context::default();
-        for theme in AppTheme::ALL {
-            apply_app_theme(&ctx, theme);
-            let p = palette_for(theme);
-            assert!(
-                contrast(p.text, p.card_bg) >= 7.0,
-                "{theme:?} text/card_bg contrast too low"
-            );
-            assert!(
-                contrast(p.text, p.dialog_bg) >= 7.0,
-                "{theme:?} text/dialog_bg contrast too low"
-            );
-            assert!(
-                contrast(p.text, p.surface_subtle()) >= 7.0,
-                "{theme:?} text/surface_subtle contrast too low"
-            );
-            assert!(
-                contrast(p.text_weak, p.card_bg) >= 4.5,
-                "{theme:?} text_weak/card_bg contrast too low"
-            );
-            assert!(
-                contrast(p.text, p.title_bg) >= 7.0,
-                "{theme:?} text/title_bg contrast too low"
-            );
-            assert!(
-                contrast(p.text_weak, p.title_bg) >= 4.5,
-                "{theme:?} text_weak/title_bg contrast too low"
-            );
-            assert!(
-                contrast(p.on_accent(), p.accent) >= 4.5,
-                "{theme:?} on_accent/accent contrast too low"
-            );
-            assert!(
-                contrast(p.on_err(), p.err_fg) >= 4.5,
-                "{theme:?} on_err/err_fg contrast too low"
-            );
-            assert!(
-                contrast(p.brand_ink(), p.card_bg) >= 4.5,
-                "{theme:?} brand_ink/card_bg contrast too low"
-            );
-            let st = ctx.style();
-            assert!(
-                contrast(st.visuals.selection.bg_fill, st.visuals.selection.stroke.color) >= 4.5,
-                "{theme:?} selection contrast too low"
-            );
+        for accent in AppAccent::ALL {
+            for theme in AppTheme::ALL {
+                apply_app_theme_and_accent(&ctx, theme, accent);
+                assert_eq!(current_theme(), theme);
+                assert_eq!(current_accent(), accent);
+                let p = palette_for(theme);
+                let p_explicit = palette_for_accent(theme, accent);
+                assert_eq!(p.accent, p_explicit.accent);
+                assert_eq!(p.accent_hover, p_explicit.accent_hover);
+                assert_eq!(p.accent_tint, p_explicit.accent_tint);
+                assert_eq!(p.header_sel, p_explicit.header_sel);
+                assert_eq!(p.on_accent(), p_explicit.on_accent());
+                assert!(
+                    contrast(p.text, p.card_bg) >= 7.0,
+                    "{theme:?}/{accent:?} text/card_bg contrast too low"
+                );
+                assert!(
+                    contrast(p.text, p.dialog_bg) >= 7.0,
+                    "{theme:?}/{accent:?} text/dialog_bg contrast too low"
+                );
+                assert!(
+                    contrast(p.text, p.surface_subtle()) >= 7.0,
+                    "{theme:?}/{accent:?} text/surface_subtle contrast too low"
+                );
+                assert!(
+                    contrast(p.text_weak, p.card_bg) >= 4.5,
+                    "{theme:?}/{accent:?} text_weak/card_bg contrast too low"
+                );
+                assert!(
+                    contrast(p.text, p.title_bg) >= 7.0,
+                    "{theme:?}/{accent:?} text/title_bg contrast too low"
+                );
+                assert!(
+                    contrast(p.text_weak, p.title_bg) >= 4.5,
+                    "{theme:?}/{accent:?} text_weak/title_bg contrast too low"
+                );
+                assert!(
+                    contrast(p.on_accent(), p.accent) >= 4.5,
+                    "{theme:?}/{accent:?} on_accent/accent contrast too low ({:.2})",
+                    contrast(p.on_accent(), p.accent)
+                );
+                assert!(
+                    contrast(p.on_accent(), p.accent_hover) >= 4.5,
+                    "{theme:?}/{accent:?} on_accent/accent_hover contrast too low ({:.2})",
+                    contrast(p.on_accent(), p.accent_hover)
+                );
+                assert!(
+                    contrast(p.accent, p.card_bg) >= 4.5,
+                    "{theme:?}/{accent:?} accent/card_bg contrast too low ({:.2})",
+                    contrast(p.accent, p.card_bg)
+                );
+                assert!(
+                    contrast(p.text, p.accent_tint) >= 7.0,
+                    "{theme:?}/{accent:?} text/accent_tint contrast too low ({:.2})",
+                    contrast(p.text, p.accent_tint)
+                );
+                assert!(
+                    contrast(p.text, p.header_sel) >= 7.0,
+                    "{theme:?}/{accent:?} text/header_sel contrast too low ({:.2})",
+                    contrast(p.text, p.header_sel)
+                );
+                assert!(
+                    contrast(p.on_err(), p.err_fg) >= 4.5,
+                    "{theme:?}/{accent:?} on_err/err_fg contrast too low"
+                );
+                assert!(
+                    contrast(p.brand_ink(), p.card_bg) >= 4.5,
+                    "{theme:?}/{accent:?} brand_ink/card_bg contrast too low"
+                );
+                let st = ctx.style();
+                assert!(
+                    contrast(st.visuals.selection.bg_fill, st.visuals.selection.stroke.color) >= 4.5,
+                    "{theme:?}/{accent:?} selection contrast too low ({:.2})",
+                    contrast(st.visuals.selection.bg_fill, st.visuals.selection.stroke.color)
+                );
+            }
         }
+        apply_app_theme_and_accent(&ctx, AppTheme::Light, AppAccent::Cobalt);
+    }
+
+    #[test]
+    fn high_contrast_preserves_fixed_yellow_blue_across_all_accents_and_accent_api_roundtrips() {
+        let ctx = egui::Context::default();
+        assert_eq!(AppAccent::default(), AppAccent::Cobalt);
+        assert_eq!(AppAccent::from_u8(0), AppAccent::Cobalt);
+        assert_eq!(AppAccent::from_u8(1), AppAccent::Teal);
+        assert_eq!(AppAccent::from_u8(2), AppAccent::Indigo);
+        assert_eq!(AppAccent::from_u8(3), AppAccent::Jade);
+        assert_eq!(AppAccent::from_u8(99), AppAccent::Cobalt);
+        assert_eq!(AppAccent::from_str("cobalt"), AppAccent::Cobalt);
+        assert_eq!(AppAccent::from_str("teal"), AppAccent::Teal);
+        assert_eq!(AppAccent::from_str("indigo"), AppAccent::Indigo);
+        assert_eq!(AppAccent::from_str("jade"), AppAccent::Jade);
+        assert_eq!(AppAccent::from_str("电光靛蓝"), AppAccent::Indigo);
+
+        // Verify exact Cobalt default Light & Dark tokens
+        let light_cobalt = palette_for_accent(AppTheme::Light, AppAccent::Cobalt);
+        assert_eq!(light_cobalt.accent, Color32::from_rgb(37, 99, 235));
+        assert_eq!(light_cobalt.accent_hover, Color32::from_rgb(29, 78, 216));
+        assert_eq!(light_cobalt.accent_tint, Color32::from_rgb(239, 246, 255));
+        assert_eq!(light_cobalt.header_sel, Color32::from_rgb(219, 234, 254));
+        let dark_cobalt = palette_for_accent(AppTheme::Dark, AppAccent::Cobalt);
+        assert_eq!(dark_cobalt.accent, Color32::from_rgb(96, 165, 250));
+        assert_eq!(dark_cobalt.accent_hover, Color32::from_rgb(147, 197, 253));
+        assert_eq!(dark_cobalt.accent_tint, Color32::from_rgb(30, 50, 82));
+        assert_eq!(dark_cobalt.header_sel, Color32::from_rgb(29, 53, 87));
+        assert_eq!(dark_cobalt.on_accent(), Color32::from_rgb(12, 20, 36));
+
+        // HighContrast must stay invariant (yellow accent + blue selection) regardless of accent preset
+        for accent in AppAccent::ALL {
+            apply_app_theme_and_accent(&ctx, AppTheme::HighContrast, accent);
+            let hc = palette_for(AppTheme::HighContrast);
+            assert_eq!(hc.accent, Color32::from_rgb(255, 230, 0));
+            assert_eq!(hc.accent_hover, Color32::from_rgb(255, 245, 90));
+            assert_eq!(hc.accent_tint, Color32::from_rgb(48, 42, 0));
+            assert_eq!(hc.header_sel, Color32::from_rgb(60, 54, 0));
+            assert_eq!(hc.on_accent(), Color32::BLACK);
+            assert_eq!(ctx.style().visuals.selection.bg_fill, Color32::from_rgb(0, 90, 180));
+        }
+
+        // apply_app_theme preserves current_accent seamlessly
+        set_current_accent(AppAccent::Indigo);
         apply_app_theme(&ctx, AppTheme::Light);
+        assert_eq!(current_accent(), AppAccent::Indigo);
+        assert_eq!(palette().accent, Color32::from_rgb(79, 70, 229));
+
+        apply_app_theme_and_accent(&ctx, AppTheme::Light, AppAccent::Cobalt);
     }
 
     #[test]

@@ -534,8 +534,9 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             st.chrome.ribbon_group_w.clear();
             st.caches.stat_cache = None;
         }
-        // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比 / 跟随系统）；首次启动仅初始化视觉样式，不递增 doc_gen
+        // 运行时主题与品牌强调色实时同步（浅色 / 护眼 / 深色 / 高对比 / 跟随系统 × 4 档强调色）；首次启动仅初始化视觉样式，不递增 doc_gen
         let pref_theme = theme::AppTheme::from_u8(st.app.prefs.theme);
+        let pref_accent = theme::AppAccent::from_u8(st.app.prefs.accent);
         if pref_theme == theme::AppTheme::System
             && ctx.input(|i| {
                 i.events
@@ -546,15 +547,34 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             win_chrome::invalidate_system_theme_cache();
         }
         let resolved_theme = pref_theme.resolve();
-        if st.app.theme_applied != Some(resolved_theme as u8) {
+        let theme_accent_key = ((pref_accent as u8) << 4) | (resolved_theme as u8);
+        if st.app.theme_applied != Some(theme_accent_key) {
             let switched = st.app.theme_applied.is_some();
-            theme::apply_app_theme(ctx, resolved_theme);
+            theme::apply_app_theme_and_accent(ctx, resolved_theme, pref_accent);
             #[cfg(windows)]
-            win_chrome::apply_frame_theme(
-                resolved_theme.is_dark(),
-                theme::palette_for(resolved_theme).card_border,
-            );
-            st.app.theme_applied = Some(resolved_theme as u8);
+            {
+                let active_border =
+                    theme::palette_for_accent(resolved_theme, pref_accent).card_border;
+                let (inactive_border, backdrop) = if resolved_theme == theme::AppTheme::HighContrast
+                {
+                    (active_border, win_chrome::SystemBackdrop::None)
+                } else {
+                    (
+                        win_chrome::inactive_frame_border_color(
+                            resolved_theme.is_dark(),
+                            active_border,
+                        ),
+                        win_chrome::SystemBackdrop::Mica,
+                    )
+                };
+                let _ = win_chrome::apply_frame_theme_with_backdrop(
+                    resolved_theme.is_dark(),
+                    active_border,
+                    inactive_border,
+                    backdrop,
+                );
+            }
+            st.app.theme_applied = Some(theme_accent_key);
             if switched {
                 st.caches.cf_inputs.grid.cells.clear();
                 *st.doc_gen = st.doc_gen.wrapping_add(1);

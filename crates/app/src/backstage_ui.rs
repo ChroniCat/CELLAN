@@ -105,22 +105,45 @@ pub(crate) fn show_backstage(
                 0.0,
                 bs_pal.card_border,
             );
-            // 返回箭头
+            // 返回按钮（匹配 Fluent-2 / Lucide `arrow-left` 圆端矢量几何）
             let back = Rect::from_min_size(nav.min + Vec2::new(10.0, 10.0), Vec2::splat(32.0));
             let bresp = ui.interact(back, egui::Id::new("bs_back"), Sense::click());
+            let back_hov = ui_kit::anim_hover(ui.ctx(), bresp.id.with("hov"), bresp.hovered());
+            if back_hov > 0.0 {
+                ui.painter().rect(
+                    back,
+                    6.0,
+                    ui_kit::lerp_color(egui::Color32::TRANSPARENT, bs_pal.hover_on_page, back_hov),
+                    Stroke::new(
+                        1.0_f32,
+                        ui_kit::lerp_color(egui::Color32::TRANSPARENT, bs_pal.card_border, back_hov),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
             if bresp.hovered() {
-                ui.painter().rect_filled(back, 5.0, bs_pal.hover_on_page);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let bc = back.center();
-            let st = Stroke::new(1.4_f32, bs_pal.text);
-            ui.painter().line_segment(
-                [egui::pos2(bc.x + 5.0, bc.y - 5.0), egui::pos2(bc.x - 4.0, bc.y)],
-                st,
-            );
-            ui.painter().line_segment(
-                [egui::pos2(bc.x - 4.0, bc.y), egui::pos2(bc.x + 5.0, bc.y + 5.0)],
-                st,
-            );
+            let arrow_ink = ui_kit::lerp_color(bs_pal.text_weak, bs_pal.text, 0.72 + 0.28 * back_hov);
+            let arrow_w = 1.75_f32;
+            let arrow_st = Stroke::new(arrow_w, arrow_ink);
+            let tip = egui::pos2(bc.x - 5.0, bc.y);
+            let head_top = egui::pos2(bc.x - 0.2, bc.y - 4.8);
+            let head_bot = egui::pos2(bc.x - 0.2, bc.y + 4.8);
+            let shaft_end = egui::pos2(bc.x + 5.2, bc.y);
+            ui.painter().add(egui::epaint::Shape::Path(
+                egui::epaint::PathShape::line(vec![head_top, tip, head_bot], arrow_st),
+            ));
+            ui.painter().add(egui::epaint::Shape::Path(
+                egui::epaint::PathShape::line(vec![egui::pos2(tip.x + 0.7, bc.y), shaft_end], arrow_st),
+            ));
+            let cap_r = arrow_w * 0.5;
+            for pt in [head_top, tip, head_bot, shaft_end] {
+                ui.painter().circle_filled(pt, cap_r, arrow_ink);
+            }
+            ui_kit::a11y_name(&bresp, pick("返回", "Back"), true, None);
+            ui_kit::focus_ring(ui, &bresp, back, 6.0);
             if bresp.on_hover_text(pick("返回（Esc）", "Back (Esc)")).clicked() {
                 close = true;
             }
@@ -690,6 +713,7 @@ pub(crate) fn show_options_dialog(
             ui.add_space(6.0);
             match *opts.tab {
                 0 => {
+                    let cur_accent = theme::AppAccent::from_u8(opts.prefs.accent);
                     dlg_section(ui, pick("界面主题", "Theme"));
                     let gap = 8.0;
                     let cols = if ui.available_width() >= 450.0 { 5 } else { 2 };
@@ -702,6 +726,9 @@ pub(crate) fn show_options_dialog(
                                 let selected = opts.prefs.theme == t as u8;
                                 let (card, resp) =
                                     ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
                                 let fill = if selected {
                                     pal.accent_tint
                                 } else if resp.hovered() {
@@ -726,8 +753,8 @@ pub(crate) fn show_options_dialog(
                                     egui::pos2(card.right() - 8.0, card.top() + 23.0),
                                 );
                                 if t == theme::AppTheme::System {
-                                    let light_s = theme::palette_for(theme::AppTheme::Light);
-                                    let dark_s = theme::palette_for(theme::AppTheme::Dark);
+                                    let light_s = theme::palette_for_accent(theme::AppTheme::Light, cur_accent);
+                                    let dark_s = theme::palette_for_accent(theme::AppTheme::Dark, cur_accent);
                                     let mid_x = swatch.center().x;
                                     let left_sw = Rect::from_min_max(
                                         swatch.min,
@@ -761,7 +788,7 @@ pub(crate) fn show_options_dialog(
                                         egui::StrokeKind::Inside,
                                     );
                                 } else {
-                                    let sample = theme::palette_for(t);
+                                    let sample = theme::palette_for_accent(t, cur_accent);
                                     ui.painter().rect_filled(swatch, 2.0, sample.grid_bg);
                                     let head = Rect::from_min_size(
                                         swatch.min,
@@ -831,6 +858,107 @@ pub(crate) fn show_options_dialog(
                                     theme::AppTheme::System.resolve().label()
                                 )
                             })
+                            .size(11.0)
+                            .color(pal.text_weak),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    dlg_section(ui, pick("主题强调色", "Accent Color"));
+                    let swatch_cols = if ui.available_width() >= 420.0 { 4 } else { 2 };
+                    let swatch_w =
+                        ((ui.available_width() - gap * (swatch_cols - 1) as f32) / swatch_cols as f32).floor();
+                    for row in theme::AppAccent::ALL.chunks(swatch_cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &accent in row {
+                                let selected = cur_accent == accent;
+                                let (card, resp) =
+                                    ui.allocate_exact_size(Vec2::new(swatch_w, 34.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let fill = if selected {
+                                    pal.accent_tint
+                                } else if resp.hovered() {
+                                    pal.hover
+                                } else {
+                                    pal.card_bg
+                                };
+                                ui.painter().rect(
+                                    card,
+                                    6.0,
+                                    fill,
+                                    Stroke::new(
+                                        if selected { 1.5_f32 } else { 1.0_f32 },
+                                        if selected { pal.accent } else { pal.card_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let dot_center = egui::pos2(card.left() + 16.0, card.center().y);
+                                let dot_color = accent.swatch_color(pal.theme.is_dark());
+                                ui.painter().circle_filled(dot_center, 7.5, dot_color);
+                                ui.painter().circle_stroke(
+                                    dot_center,
+                                    7.5,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if pal.theme == theme::AppTheme::HighContrast {
+                                            pal.text
+                                        } else {
+                                            pal.card_border
+                                        },
+                                    ),
+                                );
+                                if selected {
+                                    let tick_col = theme::palette_for_accent(
+                                        if pal.theme.is_dark() {
+                                            theme::AppTheme::Dark
+                                        } else {
+                                            theme::AppTheme::Light
+                                        },
+                                        accent,
+                                    )
+                                    .on_accent();
+                                    ui.painter().add(egui::epaint::Shape::Path(
+                                        egui::epaint::PathShape::line(
+                                            vec![
+                                                egui::pos2(dot_center.x - 3.2, dot_center.y + 0.2),
+                                                egui::pos2(dot_center.x - 0.8, dot_center.y + 2.6),
+                                                egui::pos2(dot_center.x + 3.5, dot_center.y - 2.3),
+                                            ],
+                                            Stroke::new(1.6_f32, tick_col),
+                                        ),
+                                    ));
+                                }
+                                let label_r = Rect::from_min_max(
+                                    egui::pos2(card.left() + 29.0, card.top() + 2.0),
+                                    egui::pos2(card.right() - 6.0, card.bottom() - 2.0),
+                                );
+                                paint_fitted_label(
+                                    ui.painter(),
+                                    label_r,
+                                    accent.label(),
+                                    ui_kit::medium_in(ctx, 11.5),
+                                    pal.text,
+                                );
+                                ui_kit::a11y_name(&resp, accent.label(), true, Some(selected));
+                                ui_kit::focus_ring(ui, &resp, card, 6.0);
+                                if resp.clicked() && !selected {
+                                    opts.prefs.accent = accent as u8;
+                                    prefs_dirty = true;
+                                }
+                            }
+                        });
+                    }
+                    if theme::AppTheme::from_u8(opts.prefs.theme).resolve()
+                        == theme::AppTheme::HighContrast
+                    {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(pick(
+                                "高对比度模式下自动保持固定黄/蓝无障碍配色，切换回其他主题时生效所选强调色。",
+                                "High Contrast mode preserves fixed accessible yellow/blue colors; selected accent applies in other themes.",
+                            ))
                             .size(11.0)
                             .color(pal.text_weak),
                         );
@@ -968,6 +1096,100 @@ pub(crate) fn show_options_dialog(
                         .size(11.0)
                         .color(pal.text_weak),
                     );
+                    ui.add_space(8.0);
+                    dlg_section(ui, pick("画布与功能区", "Canvas & Ribbon"));
+                    let cur_density = if opts.prefs.grid_density <= 2 {
+                        opts.prefs.grid_density
+                    } else {
+                        1
+                    };
+                    let density_title = pick("画布行高密度", "Worksheet Row Density");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.label(
+                            egui::RichText::new(density_title)
+                                .size(12.0)
+                                .color(pal.text),
+                        );
+                        let density_opts: [(u8, &str); 3] = [
+                            (0, pick("紧凑", "Compact")),
+                            (1, pick("标准", "Standard")),
+                            (2, pick("舒适", "Comfortable")),
+                        ];
+                        for (code, lbl) in density_opts {
+                            let selected = cur_density == code;
+                            let btn_w = if i18n::is_en() { 86.0 } else { 64.0 };
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let fill = if selected {
+                                pal.accent_tint
+                            } else if resp.hovered() {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            ui.painter().rect(
+                                btn_rect,
+                                5.0,
+                                fill,
+                                Stroke::new(
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
+                                    if selected { pal.accent } else { pal.card_border },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                lbl,
+                                ui_kit::medium_in(ctx, 12.0),
+                                pal.text,
+                            );
+                            ui_kit::a11y_name(
+                                &resp,
+                                &format!("{density_title} {lbl}"),
+                                true,
+                                Some(selected),
+                            );
+                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            if resp.clicked() && !selected {
+                                opts.prefs.grid_density = code;
+                                prefs_dirty = true;
+                            }
+                        }
+                    });
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.paper_canvas_in_dark,
+                            pick(
+                                "深色模式下保留亮色表格纸张",
+                                "Keep light paper worksheet canvas in Dark mode",
+                            ),
+                        )
+                        .on_hover_text(pick(
+                            "深色主题下仅框架与弹窗使用深色，表格画布保留亮色纸张底色便于报表核对。",
+                            "Keeps app chrome dark while rendering the worksheet grid on a light paper background.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.compact_ribbon,
+                            pick("单行精简功能区", "Single-line simplified ribbon"),
+                        )
+                        .on_hover_text(pick(
+                            "将顶部功能区收拢为单行高频工具栏，为表格画布释放更多纵向空间。",
+                            "Collapses the ribbon into a single-line toolbar for more vertical spreadsheet space.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
                     ui.add_space(8.0);
                     dlg_section(ui, pick("编辑与浏览", "Editing & Navigation"));
                     if ui
@@ -1880,5 +2102,158 @@ mod tests {
         assert!(en_texts.contains("Theme"), "{en_texts}");
 
         i18n::set_current_lang(i18n::AppLang::ZhCn);
+    }
+
+    #[test]
+    fn options_general_tab_exposes_accent_swatches_density_paper_dark_and_compact_ribbon() {
+        use egui::accesskit::{Role, Toggled};
+
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut prefs = ui_prefs::UiPrefs::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 800.0));
+
+        let run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs, open: &mut bool| {
+            let mut tab = 0u8;
+            let mut autosave = false;
+            let mut ec = ErrorCheckOptions::default();
+            let mut manual = false;
+            let mut wb_manual = false;
+            let mut calc_iterate = false;
+            let mut calc_max_iterations = 100u32;
+            let mut calc_max_change = 0.001f64;
+            let mut actions = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open,
+                        tab: &mut tab,
+                        prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions = show_options_dialog(ctx, &mut octx);
+                },
+            );
+            (out, actions)
+        };
+
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let mut open = true;
+        let _ = run(Vec::new(), &mut prefs, &mut open);
+        let (out, _) = run(Vec::new(), &mut prefs, &mut open);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let find_btn = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            let node = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing options button `{label}`"));
+            let b = node.bounds().expect("button should have bounds");
+            (
+                egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32),
+                node.toggled(),
+            )
+        };
+
+        // 4 accent presets exist with Cobalt selected by default
+        assert_eq!(find_btn(tree, "极光钴蓝").1, Some(Toggled::True));
+        for lbl in ["极光青碧", "电光靛蓝", "冷翠玉绿"] {
+            assert_eq!(find_btn(tree, lbl).1, Some(Toggled::False));
+        }
+
+        // Click Aurora Indigo accent
+        let (indigo_pos, _) = find_btn(tree, "电光靛蓝");
+        let (_, acts_accent) = run(click(indigo_pos), &mut prefs, &mut open);
+        assert_eq!(prefs.accent, theme::AppAccent::Indigo as u8);
+        assert!(acts_accent.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        // Click Comfortable grid density ("画布行高密度 舒适")
+        let (out2, _) = run(Vec::new(), &mut prefs, &mut open);
+        let tree2 = out2.platform_output.accesskit_update.as_ref().unwrap();
+        assert_eq!(find_btn(tree2, "画布行高密度 标准").1, Some(Toggled::True));
+        let (comf_pos, _) = find_btn(tree2, "画布行高密度 舒适");
+        let (_, acts_density) = run(click(comf_pos), &mut prefs, &mut open);
+        assert_eq!(prefs.grid_density, 2);
+        assert!(acts_density.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        // Click checkboxes for paper_canvas_in_dark and compact_ribbon
+        let (out3, _) = run(Vec::new(), &mut prefs, &mut open);
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> egui::Pos2 {
+            let mut found = None;
+            fn walk(shape: &egui::epaint::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        *found = Some(t.pos + t.galley.size() * 0.5);
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk(&cs.shape, needle, &mut found);
+            }
+            found.unwrap_or_else(|| panic!("missing checkbox label `{needle}`"))
+        };
+
+        let paper_pos = find_text_center(&out3, "深色模式下保留亮色表格纸张");
+        let (_, acts_paper) = run(click(paper_pos), &mut prefs, &mut open);
+        assert!(prefs.paper_canvas_in_dark);
+        assert!(acts_paper.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        let compact_pos = find_text_center(&out3, "单行精简功能区");
+        let (_, acts_compact) = run(click(compact_pos), &mut prefs, &mut open);
+        assert!(prefs.compact_ribbon);
+        assert!(acts_compact.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        // Pressing Esc cleanly closes the Options dialog
+        let _ = run(
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut prefs,
+            &mut open,
+        );
+        assert!(!open, "Esc must close Options dialog");
     }
 }

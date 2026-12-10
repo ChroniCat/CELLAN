@@ -3001,6 +3001,7 @@ impl SheetApp {
         }
         app.app.autosave = app.app.prefs.autosave;
         theme::set_current_theme(theme::AppTheme::from_u8(app.app.prefs.theme));
+        theme::set_current_accent(theme::AppAccent::from_u8(app.app.prefs.accent));
         if !debug_flags::has_any_sc() && !cfg!(test) {
             let orphans = recovery::scan_orphaned_entries();
             if !orphans.is_empty() {
@@ -11154,13 +11155,16 @@ impl SheetApp {
                 calc_max_change: &mut self.wb.calc_max_change,
                 my_name: &self.app.my_name,
                 wheel_scroll_lines: self.app.wheel_scroll_lines,
-                has_wb_path: self.wb.path.is_some(),
+                has_wb_path: self.workspace.has_open_workbook && self.wb.path.is_some(),
             };
             backstage_ui::show_options_dialog(ctx, &mut octx)
         };
         for act in actions {
             match act {
-                backstage_ui::OptionsAction::SavePrefs => self.app.prefs.save(),
+                backstage_ui::OptionsAction::SavePrefs => {
+                    self.app.prefs.save();
+                    ctx.request_repaint();
+                }
                 backstage_ui::OptionsAction::SaveErrorCheck => {
                     self.app.ec.save();
                     self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -12637,7 +12641,10 @@ fn elide(s: &str, max_chars: usize) -> String {
             let recent_entries = self.app.recent_cache.as_deref().unwrap_or(&[]);
             let mut hctx = home_page::HomePageCtx {
                 has_open_workbook: self.workspace.has_open_workbook,
-                modal_blocking_escape: self.dialogs.collab_chart_app.about_open
+                modal_blocking_escape: self.chrome.dialog_modal
+                    || ui_kit::is_dialog_blocking(ui.ctx())
+                    || self.dialogs.collab_chart_app.options_dlg_open
+                    || self.dialogs.collab_chart_app.about_open
                     || self.dialogs.collab_chart_app.help_open
                     || self.dialogs.collab_chart_app.profile_open,
                 home_query: &mut self.app.home_query,
@@ -12650,6 +12657,10 @@ fn elide(s: &str, max_chars: usize) -> String {
             match act {
                 home_page::HomePageAction::OpenAbout => {
                     self.dialogs.collab_chart_app.about_open = true;
+                }
+                home_page::HomePageAction::OpenOptions => {
+                    self.dialogs.collab_chart_app.options_dlg_tab = 0;
+                    self.dialogs.collab_chart_app.options_dlg_open = true;
                 }
                 home_page::HomePageAction::TogglePin(p) => {
                     recent::toggle_pin(&p);
@@ -17374,3 +17385,112 @@ mod m5_equivalence_tests;
 
 #[cfg(test)]
 mod edit_contract_tests;
+
+#[cfg(test)]
+mod home_options_wiring_tests {
+    use super::*;
+    use egui::accesskit::Role;
+
+    #[test]
+    fn home_settings_opens_options_syncs_accent_and_esc_closes_options_before_returning() {
+        let _env = test_env::TestEnv::new("home-options-esc");
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = true;
+        app.app.prefs.theme = theme::AppTheme::Light as u8;
+        app.app.prefs.accent = theme::AppAccent::Cobalt as u8;
+        app.app.theme_applied = None;
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut frame),
+            )
+        };
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let _ = step(&mut app, Vec::new());
+        let out = step(&mut app, Vec::new());
+        assert_eq!(theme::current_accent(), theme::AppAccent::Cobalt);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let settings_btn = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("设置"))
+            .expect("Home page must expose 设置 button");
+        let b = settings_btn.bounds().unwrap();
+        let settings_pos = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+
+        // 1. Clicking Settings on Home opens Options dialog while staying on Home
+        let _ = step(&mut app, click(settings_pos));
+        assert!(app.dialogs.collab_chart_app.options_dlg_open);
+        assert!(app.workspace.show_start);
+
+        // 2. Render Options dialog on Home and switch Accent to Aurora Teal
+        let _ = step(&mut app, Vec::new());
+        let out_opt = step(&mut app, Vec::new());
+        let opt_tree = out_opt.platform_output.accesskit_update.as_ref().unwrap();
+        let teal_btn = opt_tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("极光青碧"))
+            .expect("Options dialog rendered on Home must expose 极光青碧 swatch");
+        let tb = teal_btn.bounds().unwrap();
+        let teal_pos = egui::pos2(((tb.x0 + tb.x1) * 0.5) as f32, ((tb.y0 + tb.y1) * 0.5) as f32);
+        let _ = step(&mut app, click(teal_pos));
+        let _ = step(&mut app, Vec::new());
+        assert_eq!(app.app.prefs.accent, theme::AppAccent::Teal as u8);
+        assert_eq!(theme::current_accent(), theme::AppAccent::Teal);
+        assert_eq!(theme::palette().accent, Color32::from_rgb(15, 118, 110));
+
+        // 3. First Esc closes Options dialog cleanly WITHOUT leaving Home (show_start stays true)
+        let esc = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = step(&mut app, esc.clone());
+        assert!(!app.dialogs.collab_chart_app.options_dlg_open);
+        assert!(
+            app.workspace.show_start,
+            "Esc closing Options dialog must NOT return to workbook on the same frame"
+        );
+
+        // 4. Second Esc (now that Options is closed) returns to workbook
+        let _ = step(&mut app, esc);
+        assert!(!app.workspace.show_start);
+
+        theme::set_current_accent(theme::AppAccent::Cobalt);
+        theme::set_current_theme(theme::AppTheme::Light);
+    }
+}

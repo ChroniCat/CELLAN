@@ -15,6 +15,7 @@ use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, updat
 
 pub(crate) enum HomePageAction {
     OpenAbout,
+    OpenOptions,
     TogglePin(PathBuf),
     RemoveRecent(PathBuf),
     PruneMissingRecent,
@@ -80,6 +81,7 @@ fn draw_home_page(
     let mut return_to_wb = false;
     let mut new_template: Option<usize> = None;
     let mut open_about = false;
+    let mut open_options = false;
 
     if ctx.home_query.is_empty() {
         if let Ok(q) = std::env::var("SC_HOME_QUERY") {
@@ -118,6 +120,7 @@ fn draw_home_page(
     let mut open_members_from_home = false;
     let mut y = rail.top() + 14.0;
     let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let rail_pad = if mini_rail { 8.0 } else { 12.0 };
     let (selected_fill, selected_ink) = if is_hc {
         (pal.text, pal.page_bg)
     } else {
@@ -130,8 +133,8 @@ fn draw_home_page(
     };
     for (label, kind) in items {
         let row = Rect::from_min_size(
-            egui::pos2(rail.left() + 12.0, y),
-            Vec2::new(rail_w - 24.0, 38.0),
+            egui::pos2(rail.left() + rail_pad, y),
+            Vec2::new(rail_w - rail_pad * 2.0, 38.0),
         );
         let r = ui.interact(row, egui::Id::new(("home_nav", kind)), Sense::click());
         let active = kind == 0;
@@ -139,6 +142,16 @@ fn draw_home_page(
         let nav_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), !active && r.hovered());
         if active {
             p.rect_filled(row, 8.0, selected_fill);
+            if !mini_rail {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(row.left() + 2.0, row.top() + 8.0),
+                        egui::pos2(row.left() + 5.0, row.bottom() - 8.0),
+                    ),
+                    1.5,
+                    if is_hc { pal.page_bg } else { pal.accent },
+                );
+            }
         } else {
             let bg = ui_kit::lerp_color(Color32::TRANSPARENT, rail_hover, nav_hov);
             if bg != Color32::TRANSPARENT {
@@ -160,7 +173,7 @@ fn draw_home_page(
             Vec2::splat(16.0),
         );
         let ic_col = if active {
-            selected_ink
+            if is_hc { selected_ink } else { pal.accent }
         } else {
             ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
         };
@@ -203,15 +216,15 @@ fn draw_home_page(
         y += 6.0;
         p.line_segment(
             [
-                egui::pos2(rail.left() + 18.0, y),
-                egui::pos2(rail.right() - 18.0, y),
+                egui::pos2(rail.left() + 16.0, y),
+                egui::pos2(rail.right() - 16.0, y),
             ],
-            Stroke::new(1.0_f32, pal.card_border),
+            Stroke::new(1.0_f32, pal.chrome_separator()),
         );
         y += 12.0;
         let back_card = Rect::from_min_size(
-            egui::pos2(rail.left() + 12.0, y),
-            Vec2::new(rail_w - 24.0, 38.0),
+            egui::pos2(rail.left() + rail_pad, y),
+            Vec2::new(rail_w - rail_pad * 2.0, 38.0),
         );
         let rb = ui.interact(back_card, egui::Id::new("home_nav_return"), Sense::click());
         let rb_hov = ui_kit::anim_hover(ui.ctx(), rb.id.with("hov"), rb.hovered());
@@ -259,19 +272,78 @@ fn draw_home_page(
         if rb.clicked() {
             return_to_wb = true;
         }
+        y += 42.0;
     }
-    // 左栏底部版本按钮（点击打开关于窗口）
+    // 左栏底部功能区：设置入口 + 关于版本卡片（固定沉底、留白舒展）
     let foot_card = Rect::from_min_size(
-        egui::pos2(rail.left() + 12.0, rail.bottom() - 54.0),
-        Vec2::new(rail_w - 24.0, 40.0),
+        egui::pos2(rail.left() + rail_pad, rail.bottom() - 52.0),
+        Vec2::new(rail_w - rail_pad * 2.0, 38.0),
     );
+    let settings_row = Rect::from_min_size(
+        egui::pos2(rail.left() + rail_pad, foot_card.top() - 44.0),
+        Vec2::new(rail_w - rail_pad * 2.0, 36.0),
+    );
+    if settings_row.top() >= y + 14.0 {
+        let sep_y = settings_row.top() - 8.0;
+        p.line_segment(
+            [
+                egui::pos2(rail.left() + 16.0, sep_y),
+                egui::pos2(rail.right() - 16.0, sep_y),
+            ],
+            Stroke::new(1.0_f32, pal.chrome_separator()),
+        );
+    }
+    let rs = ui.interact(settings_row, egui::Id::new("home_nav_settings"), Sense::click());
+    let settings_lbl = crate::i18n::pick("设置", "Settings");
+    ui_kit::a11y_name(&rs, settings_lbl, true, None);
+    let rs_hov = ui_kit::anim_hover(ui.ctx(), rs.id.with("hov"), rs.hovered());
+    let rs_bg = ui_kit::lerp_color(Color32::TRANSPARENT, rail_hover, rs_hov);
+    if rs_bg != Color32::TRANSPARENT {
+        p.rect_filled(settings_row, 8.0, rs_bg);
+    }
+    if rs.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let settings_ir = Rect::from_min_size(
+        egui::pos2(
+            if mini_rail {
+                settings_row.center().x - 8.0
+            } else {
+                settings_row.left() + 14.0
+            },
+            settings_row.center().y - 8.0,
+        ),
+        Vec2::splat(16.0),
+    );
+    ui_icons::draw_mono(
+        &p,
+        settings_ir,
+        Icon::PivotOptions,
+        ui_kit::lerp_color(pal.text_weak, pal.text, rs_hov),
+    );
+    if mini_rail {
+        rs.clone().on_hover_text(settings_lbl);
+    } else {
+        p.text(
+            egui::pos2(settings_row.left() + 38.0, settings_row.center().y),
+            Align2::LEFT_CENTER,
+            settings_lbl,
+            FontId::proportional(12.0),
+            pal.text,
+        );
+    }
+    ui_kit::focus_ring(ui, &rs, settings_row, 8.0);
+    if rs.clicked() {
+        open_options = true;
+    }
+
     let rf = ui.interact(foot_card, egui::Id::new("home_rail_about"), Sense::click());
     let rf_hov = ui_kit::anim_hover(ui.ctx(), rf.id.with("hov"), rf.hovered());
     p.rect(
         foot_card,
         8.0,
         ui_kit::lerp_color(pal.page_bg, pal.card_bg, rf_hov),
-        Stroke::new(1.0_f32, pal.card_border),
+        Stroke::new(1.0_f32, pal.chrome_separator()),
         egui::StrokeKind::Inside,
     );
     if rf.hovered() {
@@ -371,22 +443,27 @@ fn draw_home_page(
         let card_hov = ui_kit::anim_toggle(ui.ctx(), id.with("card_hov"), r.hovered());
         if compact_cards {
             let icon = [Icon::NewFile, Icon::Open, Icon::AiSparkle, Icon::Share][*kind];
-            let ink = if *kind == 0 { pal.accent } else { pal.text };
+            let (badge_bg, badge_ink) = quick_card_compact_accent(pal, *kind);
             p.rect(
                 card,
                 6.0,
                 ui_kit::lerp_color(pal.card_bg, pal.hover, card_hov),
-                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.accent, card_hov)),
+                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, badge_ink, card_hov)),
                 egui::StrokeKind::Inside,
             );
+            let badge_r = Rect::from_center_size(
+                card.left_center() + Vec2::new(19.0, 0.0),
+                Vec2::splat(24.0),
+            );
+            p.rect_filled(badge_r, 5.0, badge_bg);
             ui_icons::draw_mono(
                 &p,
-                Rect::from_center_size(card.left_center() + Vec2::new(19.0, 0.0), Vec2::splat(16.0)),
+                Rect::from_center_size(badge_r.center(), Vec2::splat(14.0)),
                 icon,
-                ink,
+                badge_ink,
             );
             let label = Rect::from_min_max(
-                card.min + Vec2::new(34.0, 0.0),
+                card.min + Vec2::new(36.0, 0.0),
                 card.max - Vec2::new(6.0, 0.0),
             );
             paint_fitted_label(&p, label, title, ui_kit::medium_in(ui.ctx(), 12.0), pal.text);
@@ -415,11 +492,7 @@ fn draw_home_page(
         egui::pos2(left, list_top),
         Vec2::new(list_w, table_card_h),
     );
-    p.rect_filled(
-        list_card.translate(Vec2::new(0.0, 2.0)),
-        10.0,
-        Color32::from_black_alpha(8),
-    );
+    paint_home_card_shadow(&p, pal, list_card, 10.0, 0.0);
     p.rect(
         list_card,
         10.0,
@@ -576,25 +649,20 @@ fn draw_home_page(
             if x.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            p.line_segment(
-                [
-                    egui::pos2(xr.center().x - 3.5, xr.center().y - 3.5),
-                    egui::pos2(xr.center().x + 3.5, xr.center().y + 3.5),
-                ],
-                Stroke::new(1.2_f32, pal.text_weak),
-            );
-            p.line_segment(
-                [
-                    egui::pos2(xr.center().x + 3.5, xr.center().y - 3.5),
-                    egui::pos2(xr.center().x - 3.5, xr.center().y + 3.5),
-                ],
-                Stroke::new(1.2_f32, pal.text_weak),
+            ui_icons::draw_mono(
+                &p,
+                Rect::from_center_size(xr.center(), Vec2::splat(12.0)),
+                Icon::Close,
+                ui_kit::lerp_color(pal.text_weak, pal.text, x_hov),
             );
             if x.clicked() {
                 ctx.home_query.clear();
             }
         }
-        if !ctx.home_query.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !ctx.home_query.is_empty()
+            && !ctx.modal_blocking_escape
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             ctx.home_query.clear();
         }
     }
@@ -815,12 +883,22 @@ fn draw_home_page(
                     .min(1.0);
                 let sz = Vec2::new(tex.size()[0] as f32 * s, tex.size()[1] as f32 * s);
                 let ir = Rect::from_center_size(box_r.center(), sz);
-                bp.rect_filled(box_r, 6.0, Color32::WHITE);
+                let thumb_frame_bg = if pal.theme == theme::AppTheme::Light {
+                    Color32::WHITE
+                } else {
+                    pal.surface_subtle()
+                };
+                let thumb_tint = match pal.theme.resolve() {
+                    theme::AppTheme::Dark => Color32::from_rgb(218, 224, 232),
+                    theme::AppTheme::EyeCare => Color32::from_rgb(242, 248, 242),
+                    _ => Color32::WHITE,
+                };
+                bp.rect_filled(box_r, 6.0, thumb_frame_bg);
                 bp.image(
                     tex.id(),
                     ir,
                     Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
+                    thumb_tint,
                 );
                 bp.rect_stroke(
                     box_r,
@@ -1040,6 +1118,9 @@ fn draw_home_page(
     if open_about {
         actions.push(HomePageAction::OpenAbout);
     }
+    if open_options {
+        actions.push(HomePageAction::OpenOptions);
+    }
     if let Some(p) = pin_wanted {
         actions.push(HomePageAction::TogglePin(p));
     } else if let Some(p) = remove_wanted {
@@ -1064,6 +1145,53 @@ fn draw_home_page(
     actions
 }
 
+fn paint_home_card_shadow(
+    p: &egui::Painter,
+    pal: theme::ThemePalette,
+    rect: Rect,
+    radius: f32,
+    hover_t: f32,
+) {
+    let hover_t = hover_t.clamp(0.0, 1.0);
+    let blur = egui::lerp(10.0_f32..=20.0_f32, hover_t).round() as u8;
+    let y_off = egui::lerp(2.0_f32..=6.0_f32, hover_t).round() as i8;
+    let mut shadow = ui_kit::card_shadow(pal, blur, y_off);
+    if shadow == egui::epaint::Shadow::NONE {
+        return;
+    }
+    if hover_t > 0.01 {
+        let [r, g, b, a] = shadow.color.to_srgba_unmultiplied();
+        let boosted = (a as f32 * egui::lerp(1.0_f32..=1.45_f32, hover_t))
+            .clamp(0.0, 96.0)
+            .round() as u8;
+        shadow.color = Color32::from_rgba_unmultiplied(r, g, b, boosted);
+    }
+    p.add(shadow.as_shape(rect, radius));
+}
+
+fn quick_card_compact_accent(pal: theme::ThemePalette, kind: usize) -> (Color32, Color32) {
+    if pal.theme == theme::AppTheme::HighContrast {
+        return (pal.hover, pal.accent);
+    }
+    match kind {
+        0 => (pal.accent_tint, pal.accent),
+        1 => (pal.warn_bg, pal.warn_fg),
+        2 => (pal.info_bg, pal.info_fg),
+        _ => (pal.accent_tint, pal.accent),
+    }
+}
+
+fn quick_card_hover_accent(pal: theme::ThemePalette, kind: usize) -> Color32 {
+    if pal.theme == theme::AppTheme::HighContrast {
+        return pal.accent;
+    }
+    match kind {
+        1 => pal.warn_fg,
+        2 => pal.info_fg,
+        _ => pal.accent,
+    }
+}
+
 /// 首页四宫格快捷卡片与 Backstage 新建卡片绘制（纯净矢量微缩插画 + 单行标题，无副标题小字）。
 pub(crate) fn paint_home_quick_card(
     p: &egui::Painter,
@@ -1073,25 +1201,19 @@ pub(crate) fn paint_home_quick_card(
     hover_t: f32,
 ) {
     let pal = theme::palette();
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
     let hover_t = hover_t.clamp(0.0, 1.0);
     let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
     let draw_card = card.translate(Vec2::new(0.0, lift));
-    if pal.theme != theme::AppTheme::HighContrast {
-        let shadow_y = egui::lerp(2.0_f32..=5.0_f32, hover_t);
-        let shadow_a = egui::lerp(8.0_f32..=20.0_f32, hover_t).round() as u8;
-        p.rect_filled(
-            draw_card.translate(Vec2::new(0.0, shadow_y)),
-            10.0,
-            Color32::from_black_alpha(shadow_a),
-        );
-    }
+    paint_home_card_shadow(p, pal, draw_card, 10.0, hover_t);
+    let hover_border = quick_card_hover_accent(pal, kind);
     p.rect(
         draw_card,
         10.0,
         pal.card_bg,
         Stroke::new(
             egui::lerp(1.0_f32..=1.5_f32, hover_t),
-            ui_kit::lerp_color(pal.card_border, pal.accent, hover_t),
+            ui_kit::lerp_color(pal.card_border, hover_border, hover_t),
         ),
         egui::StrokeKind::Inside,
     );
@@ -1101,7 +1223,7 @@ pub(crate) fn paint_home_quick_card(
     );
     let pv_clip = p.with_clip_rect(pv.intersect(p.clip_rect()));
 
-    let draw_base_grid = |pv_clip: &egui::Painter| {
+    let draw_base_grid = |pv_clip: &egui::Painter, header_fill: Color32| {
         let col_h = 15.0;
         let row_w = 22.0;
         pv_clip.rect_filled(pv, 6.0, pal.grid_bg);
@@ -1113,7 +1235,7 @@ pub(crate) fn paint_home_quick_card(
                 sw: 0,
                 se: 0,
             },
-            pal.hover,
+            header_fill,
         );
         pv_clip.rect_filled(
             Rect::from_min_size(pv.min, Vec2::new(row_w, pv.height())),
@@ -1140,35 +1262,78 @@ pub(crate) fn paint_home_quick_card(
 
     match kind {
         0 => {
-            // 空白工作簿：细网格 + 中心翠绿加号徽章
-            draw_base_grid(&pv_clip);
-            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 4.0);
-            pv_clip.circle_filled(center, 15.0, pal.accent_tint);
-            pv_clip.circle_stroke(center, 15.0, Stroke::new(1.0_f32, pal.accent));
-            let ps = Stroke::new(1.8_f32, pal.accent);
-            pv_clip.line_segment(
-                [
-                    egui::pos2(center.x - 5.5, center.y),
-                    egui::pos2(center.x + 5.5, center.y),
-                ],
-                ps,
+            // 空白工作簿：品牌强调色顶栏微洗 + A1 激活格示意 + 中心加号徽章
+            let hdr_tint = if is_hc {
+                pal.hover
+            } else {
+                pal.hover.lerp_to_gamma(pal.accent_tint, 0.55)
+            };
+            draw_base_grid(&pv_clip, hdr_tint);
+            let col_h = 15.0;
+            let row_w = 22.0;
+            let cw = (pv.width() - row_w) / 4.0;
+            let rh = (pv.height() - col_h) / 4.0;
+            let a1 = Rect::from_min_size(
+                egui::pos2(pv.left() + row_w, pv.top() + col_h),
+                Vec2::new(cw, rh),
             );
-            pv_clip.line_segment(
-                [
-                    egui::pos2(center.x, center.y - 5.5),
-                    egui::pos2(center.x, center.y + 5.5),
-                ],
-                ps,
+            pv_clip.rect_filled(a1, 1.5, pal.header_sel);
+            pv_clip.rect_stroke(a1, 1.5, Stroke::new(1.2_f32, pal.accent), egui::StrokeKind::Inside);
+
+            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 5.0);
+            pv_clip.circle_filled(center, 15.5, pal.accent_tint);
+            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.2_f32, pal.accent));
+            ui_icons::draw_mono(
+                &pv_clip,
+                Rect::from_center_size(center, Vec2::splat(16.0)),
+                Icon::Plus,
+                pal.accent,
             );
         }
         1 => {
-            // 打开本地文件：与其余三卡同构的细网格 + 居中柔和文件目录圆章（主题感知，无突兀高饱和色块）
-            draw_base_grid(&pv_clip);
-            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 4.0);
-            let badge_bg = pal.surface_subtle();
-            let badge_fg = pal.text;
-            pv_clip.circle_filled(center, 15.5, badge_bg);
-            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.0_f32, pal.card_border));
+            // 打开本地文件：温润文件夹与文档行微缩视图 + 居中目录徽章（与网格类卡片直观区分）
+            let surface = if is_hc {
+                pal.grid_bg
+            } else {
+                pal.surface_subtle().lerp_to_gamma(pal.warn_bg, 0.25)
+            };
+            pv_clip.rect_filled(pv, 6.0, surface);
+            let top_bar = Rect::from_min_size(pv.min, Vec2::new(pv.width(), 16.0));
+            pv_clip.rect_filled(
+                top_bar,
+                egui::CornerRadius {
+                    nw: 6,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                },
+                if is_hc { pal.header_bg } else { pal.warn_bg },
+            );
+            // 迷你文件夹标签页轮廓与三条文档占位行
+            let tab_w = (pv.width() * 0.34).clamp(32.0, 56.0);
+            pv_clip.rect_filled(
+                Rect::from_min_size(pv.min + Vec2::new(8.0, 4.0), Vec2::new(tab_w, 8.0)),
+                3.0,
+                if is_hc { pal.text_weak } else { pal.warn_border() },
+            );
+            let line_col = pal.grid_line;
+            for i in 0..3 {
+                let ly = pv.top() + 26.0 + i as f32 * 15.0;
+                let lw = pv.width() - 28.0 - (i as f32 * 14.0).min(36.0);
+                if lw > 12.0 && ly + 6.0 < pv.bottom() {
+                    pv_clip.rect_filled(
+                        Rect::from_min_size(egui::pos2(pv.left() + 14.0, ly), Vec2::new(lw, 5.0)),
+                        2.5,
+                        line_col,
+                    );
+                }
+            }
+            let center = egui::pos2(pv.center().x, pv.center().y + 5.0);
+            let badge_bg = if is_hc { pal.card_bg } else { pal.warn_bg };
+            let badge_border = if is_hc { pal.accent } else { pal.warn_border() };
+            let badge_fg = if is_hc { pal.accent } else { pal.warn_fg };
+            pv_clip.circle_filled(center, 16.0, badge_bg);
+            pv_clip.circle_stroke(center, 16.0, Stroke::new(1.2_f32, badge_border));
             ui_icons::draw_mono(
                 &pv_clip,
                 Rect::from_center_size(center, Vec2::splat(16.0)),
@@ -1177,26 +1342,38 @@ pub(crate) fn paint_home_quick_card(
             );
         }
         2 => {
-            // AI 助手：细网格 + 智能选区高亮 + 中心星芒徽章
-            draw_base_grid(&pv_clip);
+            // AI 助手：细网格 + 智能选区高亮 + 极光星芒徽章与柔和外环
+            let hdr_tint = if is_hc {
+                pal.hover
+            } else {
+                pal.hover.lerp_to_gamma(pal.info_bg, 0.55)
+            };
+            draw_base_grid(&pv_clip, hdr_tint);
             let col_h = 15.0;
             let row_w = 22.0;
             let cw = (pv.width() - row_w) / 4.0;
             let rh = (pv.height() - col_h) / 4.0;
             let hl = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw, pv.top() + col_h + rh),
-                Vec2::new(cw * 2.0, rh * 2.0),
+                egui::pos2(pv.left() + row_w + cw * 0.85, pv.top() + col_h + rh * 0.85),
+                Vec2::new(cw * 2.15, rh * 2.1),
             );
-            pv_clip.rect_filled(hl, 2.0, pal.info_bg);
+            pv_clip.rect_filled(hl, 3.0, pal.info_bg);
             pv_clip.rect_stroke(
                 hl,
-                2.0,
+                3.0,
                 Stroke::new(1.2_f32, pal.info_fg),
                 egui::StrokeKind::Inside,
             );
             let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 4.0);
+            if !is_hc {
+                pv_clip.circle_stroke(
+                    center,
+                    19.5,
+                    Stroke::new(1.0_f32, pal.info_border()),
+                );
+            }
             pv_clip.circle_filled(center, 15.5, pal.info_bg);
-            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.0_f32, pal.info_fg));
+            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.2_f32, pal.info_fg));
             ui_icons::draw_mono(
                 &pv_clip,
                 Rect::from_center_size(center, Vec2::splat(16.0)),
@@ -1205,36 +1382,71 @@ pub(crate) fn paint_home_quick_card(
             );
         }
         _ => {
-            // 局域网协作：细网格 + 双人实时选区光标框
-            draw_base_grid(&pv_clip);
+            // 局域网协作：细网格 + 双人实时选区光标框 + 协作共享角标
+            let hdr_tint = if is_hc {
+                pal.hover
+            } else {
+                pal.hover.lerp_to_gamma(pal.accent_tint, 0.45)
+            };
+            draw_base_grid(&pv_clip, hdr_tint);
             let col_h = 15.0;
             let row_w = 22.0;
             let cw = (pv.width() - row_w) / 4.0;
             let rh = (pv.height() - col_h) / 4.0;
+            let (col_a, col_b) = if is_hc {
+                (pal.accent, pal.info_fg)
+            } else {
+                (
+                    Color32::from_rgb(16, 185, 129),
+                    pal.accent,
+                )
+            };
+            let fill_a = if is_hc {
+                pal.accent_tint
+            } else {
+                Color32::from_rgba_unmultiplied(col_a.r(), col_a.g(), col_a.b(), 26)
+            };
+            let fill_b = if is_hc {
+                pal.info_bg
+            } else {
+                Color32::from_rgba_unmultiplied(col_b.r(), col_b.g(), col_b.b(), 26)
+            };
+
             let c_a = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw * 0.4, pv.top() + col_h + rh * 0.6),
-                Vec2::new(cw * 1.4, rh * 1.25),
+                egui::pos2(pv.left() + row_w + cw * 0.35, pv.top() + col_h + rh * 0.55),
+                Vec2::new(cw * 1.45, rh * 1.25),
             );
-            let col_a = Color32::from_rgb(16, 185, 129);
-            pv_clip.rect_filled(c_a, 2.0, Color32::from_rgba_unmultiplied(16, 185, 129, 22));
+            pv_clip.rect_filled(c_a, 2.0, fill_a);
             pv_clip.rect_stroke(c_a, 2.0, Stroke::new(1.5_f32, col_a), egui::StrokeKind::Inside);
             pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(c_a.right() - 10.0, c_a.top() - 5.0), Vec2::new(10.0, 5.0)),
+                Rect::from_min_size(egui::pos2(c_a.right() - 12.0, c_a.top() - 5.0), Vec2::new(12.0, 5.0)),
                 1.5,
                 col_a,
             );
 
             let c_b = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw * 2.1, pv.top() + col_h + rh * 1.9),
-                Vec2::new(cw * 1.4, rh * 1.25),
+                egui::pos2(pv.left() + row_w + cw * 2.0, pv.top() + col_h + rh * 1.85),
+                Vec2::new(cw * 1.45, rh * 1.25),
             );
-            let col_b = Color32::from_rgb(59, 130, 246);
-            pv_clip.rect_filled(c_b, 2.0, Color32::from_rgba_unmultiplied(59, 130, 246, 22));
+            pv_clip.rect_filled(c_b, 2.0, fill_b);
             pv_clip.rect_stroke(c_b, 2.0, Stroke::new(1.5_f32, col_b), egui::StrokeKind::Inside);
             pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(c_b.left(), c_b.top() - 5.0), Vec2::new(10.0, 5.0)),
+                Rect::from_min_size(egui::pos2(c_b.left(), c_b.top() - 5.0), Vec2::new(12.0, 5.0)),
                 1.5,
                 col_b,
+            );
+
+            let badge = Rect::from_center_size(
+                egui::pos2(pv.right() - 16.0, pv.bottom() - 14.0),
+                Vec2::splat(20.0),
+            );
+            pv_clip.circle_filled(badge.center(), 10.0, pal.card_bg);
+            pv_clip.circle_stroke(badge.center(), 10.0, Stroke::new(1.0_f32, pal.card_border));
+            ui_icons::draw_mono(
+                &pv_clip,
+                Rect::from_center_size(badge.center(), Vec2::splat(12.0)),
+                Icon::Share,
+                pal.accent,
             );
         }
     }
@@ -1269,18 +1481,11 @@ pub(crate) fn paint_template_card(
         return;
     }
     let pal = theme::palette();
+    let resolved_theme = pal.theme.resolve();
     let hover_t: f32 = if hovered { 1.0 } else { 0.0 };
     let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
     let draw_card = card.translate(Vec2::new(0.0, lift));
-    if pal.theme != theme::AppTheme::HighContrast {
-        let shadow_y = egui::lerp(2.0_f32..=5.0_f32, hover_t);
-        let shadow_a = egui::lerp(8.0_f32..=20.0_f32, hover_t).round() as u8;
-        p.rect_filled(
-            draw_card.translate(Vec2::new(0.0, shadow_y)),
-            10.0,
-            Color32::from_black_alpha(shadow_a),
-        );
-    }
+    paint_home_card_shadow(p, pal, draw_card, 10.0, hover_t);
     p.rect(
         draw_card,
         10.0,
@@ -1296,34 +1501,75 @@ pub(crate) fn paint_template_card(
         Vec2::new(draw_card.width() - 20.0, (draw_card.height() - 48.0).max(64.0)),
     );
     let pv_clip = p.with_clip_rect(pv.intersect(p.clip_rect()));
-    // 真实模板微缩电子表格预览：按 prev.cells 绘制表头色带、列头与模拟数据格
-    pv_clip.rect_filled(pv, 6.0, Color32::WHITE);
+    // 真实模板微缩电子表格预览：深色/护眼/高对比主题自适应柔和纸张与对比度
+    let pv_paper = match resolved_theme {
+        theme::AppTheme::Light | theme::AppTheme::System => Color32::WHITE,
+        theme::AppTheme::EyeCare => pal.grid_bg,
+        theme::AppTheme::Dark => pal.surface_subtle(),
+        theme::AppTheme::HighContrast => pal.grid_bg,
+    };
+    pv_clip.rect_filled(pv, 6.0, pv_paper);
     let rows_n = prev.cells.len().max(3);
     let cols_n = prev.cells.first().map(|r| r.len()).unwrap_or(4).max(3);
     let row_h = pv.height() / (rows_n as f32 + 1.0);
     let col_w = pv.width() / cols_n as f32;
-    let grid_st = Stroke::new(0.8_f32, Color32::from_rgb(218, 224, 232));
+    let grid_st = Stroke::new(0.8_f32, pal.grid_line);
     for (ri, row) in prev.cells.iter().enumerate() {
         let y0 = pv.top() + ri as f32 * row_h;
         let y1 = y0 + row_h;
         for (ci, cell) in row.iter().enumerate() {
             let x0 = pv.left() + ci as f32 * col_w;
             let cr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + col_w, y1));
-            if let Some([r, g, b]) = cell.fill {
-                pv_clip.rect_filled(cr, 0.0, Color32::from_rgb(r, g, b));
+            let rendered_fill = cell.fill.map(|[r, g, b]| {
+                let raw = Color32::from_rgb(r, g, b);
+                match resolved_theme {
+                    theme::AppTheme::Dark => {
+                        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+                        if luma > 200.0 {
+                            pal.surface_subtle().lerp_to_gamma(raw, 0.22)
+                        } else {
+                            raw.lerp_to_gamma(pal.surface_subtle(), 0.16)
+                        }
+                    }
+                    theme::AppTheme::HighContrast => {
+                        if ri == 0 {
+                            pal.header_bg
+                        } else {
+                            pal.grid_bg
+                        }
+                    }
+                    theme::AppTheme::EyeCare => {
+                        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+                        if luma > 235.0 {
+                            pal.grid_bg
+                        } else {
+                            raw
+                        }
+                    }
+                    theme::AppTheme::Light | theme::AppTheme::System => raw,
+                }
+            });
+            if let Some(fill_col) = rendered_fill {
+                pv_clip.rect_filled(cr, 0.0, fill_col);
             }
             pv_clip.rect_stroke(cr, 0.0, grid_st, egui::StrokeKind::Inside);
             if !cell.text.is_empty() {
-                let fg = match cell.fill {
-                    Some([r, g, b]) => {
-                        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-                        if luma < 140.0 {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(30, 41, 59)
+                let fg = if resolved_theme == theme::AppTheme::HighContrast {
+                    pal.text
+                } else {
+                    match rendered_fill {
+                        Some(fc) => {
+                            let luma = 0.299 * fc.r() as f32
+                                + 0.587 * fc.g() as f32
+                                + 0.114 * fc.b() as f32;
+                            if luma < 140.0 {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(26, 31, 39)
+                            }
                         }
+                        None => pal.default_cell_text,
                     }
-                    None => Color32::from_rgb(51, 65, 85),
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     cell.text.clone(),
@@ -1339,10 +1585,10 @@ pub(crate) fn paint_template_card(
             }
         }
     }
-    // 末行汇总示意浅灰带 + 竖线
+    // 末行汇总示意带 + 竖线（主题感知）
     let bot_y = pv.top() + rows_n as f32 * row_h;
     let bot_r = Rect::from_min_max(egui::pos2(pv.left(), bot_y), pv.max);
-    pv_clip.rect_filled(bot_r, 0.0, Color32::from_rgb(241, 245, 249));
+    pv_clip.rect_filled(bot_r, 0.0, pal.header_bg);
     for ci in 0..cols_n {
         let x0 = pv.left() + ci as f32 * col_w;
         pv_clip.rect_stroke(
@@ -1565,5 +1811,181 @@ mod tests {
             saw_semi_transparent_fade || crate::debug_flags::is_set("SC_SHOT"),
             "expected intermediate semi-transparent fade frames during 110ms hover transition"
         );
+    }
+
+    #[test]
+    fn home_settings_nav_emits_open_options_and_modal_blocks_escape() {
+        use egui::accesskit::Role;
+
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut query = String::new();
+        let mut thumbs = HashMap::new();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        let run_home = |events: Vec<egui::Event>,
+                        modal_blocking: bool,
+                        query: &mut String,
+                        thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
+            let mut emitted = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut hctx = HomePageCtx {
+                                has_open_workbook: true,
+                                modal_blocking_escape: modal_blocking,
+                                home_query: query,
+                                recent_entries: &[],
+                                home_thumbs: thumbs,
+                            };
+                            emitted = show_home_page(ui, &mut hctx);
+                        });
+                },
+            );
+            (out, emitted)
+        };
+
+        let _ = run_home(Vec::new(), false, &mut query, &mut thumbs);
+        let (out, _) = run_home(Vec::new(), false, &mut query, &mut thumbs);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let settings_node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("设置"))
+            .expect("Home left rail must expose 设置 / Settings button");
+        let b = settings_node.bounds().expect("Settings button must have bounds");
+        let pos = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+
+        let (_, acts) = run_home(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+            &mut query,
+            &mut thumbs,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(a, HomePageAction::OpenOptions)),
+            "clicking Settings nav item must emit HomePageAction::OpenOptions"
+        );
+
+        // When a modal (such as Options dialog) blocks Escape, Esc must NOT return to workbook or clear search
+        query = "report".to_string();
+        let (_, blocked_acts) = run_home(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+            &mut query,
+            &mut thumbs,
+        );
+        assert!(blocked_acts.is_empty());
+        assert_eq!(query, "report");
+    }
+
+    #[test]
+    fn home_template_preview_respects_dark_mode_and_uses_diffused_shadows() {
+        fn collect_fills(shapes: &[egui::epaint::Shape], fills: &mut Vec<(Rect, Color32)>, meshes: &mut usize) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Rect(rs) if rs.fill != Color32::TRANSPARENT => {
+                        fills.push((rs.rect, rs.fill));
+                    }
+                    egui::epaint::Shape::Mesh(_) => *meshes += 1,
+                    egui::epaint::Shape::Vec(v) => collect_fills(v, fills, meshes),
+                    _ => {}
+                }
+            }
+        }
+
+        let orig = theme::current_theme();
+        let previews = templates::previews();
+        let card = Rect::from_min_size(egui::pos2(20.0, 20.0), Vec2::new(224.0, 132.0));
+
+        // Dark mode: template preview surface must NOT use glaring pure Color32::WHITE and must use diffused shadow
+        theme::set_current_theme(theme::AppTheme::Dark);
+        let ctx_dark = egui::Context::default();
+        let out_dark = ctx_dark.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_template_card(ui.painter(), 1, card, &templates::ALL[1], &previews[1], true);
+                });
+            },
+        );
+        let mut dark_fills = Vec::new();
+        let mut dark_meshes = 0usize;
+        for cs in &out_dark.shapes {
+            collect_fills(std::slice::from_ref(&cs.shape), &mut dark_fills, &mut dark_meshes);
+        }
+        assert!(
+            !dark_fills.iter().any(|&(r, c)| c == Color32::WHITE && r.width() >= 180.0),
+            "Dark mode template preview must not paint glaring pure white backdrop"
+        );
+        // Diffused Shadow::as_shape emits a RectShape with blur_width > 0 (not translated hard-edge solid fill)
+        let mut has_blurred_shadow = false;
+        fn find_blur(shapes: &[egui::epaint::Shape], found: &mut bool) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Rect(rs) if rs.blur_width > 0.0 => *found = true,
+                    egui::epaint::Shape::Vec(v) => find_blur(v, found),
+                    _ => {}
+                }
+            }
+        }
+        for cs in &out_dark.shapes {
+            find_blur(std::slice::from_ref(&cs.shape), &mut has_blurred_shadow);
+        }
+        assert!(has_blurred_shadow || dark_meshes > 0, "expected real diffused shadow in Dark mode");
+
+        // HighContrast mode: must NOT emit blurred shadows
+        theme::set_current_theme(theme::AppTheme::HighContrast);
+        let ctx_hc = egui::Context::default();
+        let out_hc = ctx_hc.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_template_card(ui.painter(), 1, card, &templates::ALL[1], &previews[1], true);
+                });
+            },
+        );
+        let mut hc_blur = false;
+        for cs in &out_hc.shapes {
+            find_blur(std::slice::from_ref(&cs.shape), &mut hc_blur);
+        }
+        assert!(!hc_blur, "HighContrast mode must omit card shadows");
+
+        theme::set_current_theme(orig);
     }
 }

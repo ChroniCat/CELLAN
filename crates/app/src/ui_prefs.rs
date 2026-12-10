@@ -54,6 +54,14 @@ pub struct UiPrefs {
     pub lang: u8,
     /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比 / 4 跟随系统。
     pub theme: u8,
+    /// 品牌强调色：0 极光钴蓝 / 1 极光青碧 / 2 电光靛蓝 / 3 冷翠玉绿。
+    pub accent: u8,
+    /// 深色模式下保留亮色表格纸张画布（仅界面框架与对话框保持深色）。
+    pub paper_canvas_in_dark: bool,
+    /// 画布行高密度：0 紧凑 / 1 标准（默认）/ 2 舒适。
+    pub grid_density: u8,
+    /// 单行精简功能区模式开关。
+    pub compact_ribbon: bool,
     /// 全局界面缩放百分比（预设 100 / 110 / 125 / 150，安全夹紧 90..=150）。
     pub ui_scale_pct: u16,
     /// 记忆的窗口位置与尺寸（逻辑像素）及最大化状态。
@@ -98,6 +106,10 @@ impl Default for UiPrefs {
             local_history: true,
             lang: crate::i18n::AppLang::Auto as u8,
             theme: crate::theme::AppTheme::System as u8,
+            accent: crate::theme::AppAccent::Cobalt as u8,
+            paper_canvas_in_dark: false,
+            grid_density: 1,
+            compact_ribbon: false,
             ui_scale_pct: UI_SCALE_DEFAULT_PCT,
             win_x: None,
             win_y: None,
@@ -426,6 +438,26 @@ impl UiPrefs {
                         me.theme = crate::theme::AppTheme::from_str(v) as u8;
                     }
                 }
+                "accent" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.accent = crate::theme::AppAccent::from_u8(n) as u8;
+                    } else if !v.is_empty() {
+                        me.accent = crate::theme::AppAccent::from_str(v) as u8;
+                    }
+                }
+                "paper_canvas_in_dark" => me.paper_canvas_in_dark = v == "1",
+                "grid_density" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.grid_density = if n <= 2 { n } else { 1 };
+                    } else if !v.is_empty() {
+                        me.grid_density = match v.to_ascii_lowercase().as_str() {
+                            "compact" | "紧凑" => 0,
+                            "comfortable" | "舒适" => 2,
+                            _ => 1,
+                        };
+                    }
+                }
+                "compact_ribbon" => me.compact_ribbon = v == "1",
                 "ui_scale_pct" => {
                     if let Ok(n) = v.parse::<u16>() {
                         me.ui_scale_pct = clamp_ui_scale_pct(n);
@@ -504,6 +536,21 @@ impl UiPrefs {
         text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
         text.push_str(&format!("lang={}\n", self.lang.min(2)));
         text.push_str(&format!("stat_num_sep={}\n", if self.stat_num_sep <= 2 { self.stat_num_sep } else { 0 }));
+        text.push_str(&format!("accent={}\n", crate::theme::AppAccent::from_u8(self.accent) as u8));
+        text.push_str(if self.paper_canvas_in_dark {
+            "paper_canvas_in_dark=1\n"
+        } else {
+            "paper_canvas_in_dark=0\n"
+        });
+        text.push_str(&format!(
+            "grid_density={}\n",
+            if self.grid_density <= 2 { self.grid_density } else { 1 }
+        ));
+        text.push_str(if self.compact_ribbon {
+            "compact_ribbon=1\n"
+        } else {
+            "compact_ribbon=0\n"
+        });
         let _ = std::fs::write(p, text);
     }
 
@@ -606,6 +653,64 @@ mod tests {
         extreme.ui_scale_pct = 999;
         extreme.save_to(&file);
         assert_eq!(UiPrefs::load_from(&file).ui_scale_pct, 150);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accent_and_display_prefs_roundtrip_clamp_and_keep_legacy_ini_compat() {
+        let dir = crate::test_env::scratch("ui-prefs-accent-display");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+
+        // Verify defaults
+        let def = UiPrefs::default();
+        assert_eq!(def.accent, crate::theme::AppAccent::Cobalt as u8);
+        assert!(!def.paper_canvas_in_dark);
+        assert_eq!(def.grid_density, 1);
+        assert!(!def.compact_ribbon);
+
+        // Legacy ui.ini lacking new keys must fall back cleanly to defaults
+        std::fs::write(&file, "theme=2\nui_scale_pct=110\n").unwrap();
+        let legacy = UiPrefs::load_from(&file);
+        assert_eq!(legacy.theme, 2);
+        assert_eq!(legacy.ui_scale_pct, 110);
+        assert_eq!(legacy.accent, 0);
+        assert!(!legacy.paper_canvas_in_dark);
+        assert_eq!(legacy.grid_density, 1);
+        assert!(!legacy.compact_ribbon);
+
+        // Full roundtrip for all new fields
+        let custom = UiPrefs {
+            accent: crate::theme::AppAccent::Indigo as u8,
+            paper_canvas_in_dark: true,
+            grid_density: 2,
+            compact_ribbon: true,
+            ..UiPrefs::default()
+        };
+        custom.save_to(&file);
+        let back = UiPrefs::load_from(&file);
+        assert_eq!(back.accent, crate::theme::AppAccent::Indigo as u8);
+        assert!(back.paper_canvas_in_dark);
+        assert_eq!(back.grid_density, 2);
+        assert!(back.compact_ribbon);
+
+        // String names and out-of-range numeric clamping
+        std::fs::write(
+            &file,
+            "accent=jade\npaper_canvas_in_dark=1\ngrid_density=compact\ncompact_ribbon=1\n",
+        )
+        .unwrap();
+        let named = UiPrefs::load_from(&file);
+        assert_eq!(named.accent, crate::theme::AppAccent::Jade as u8);
+        assert!(named.paper_canvas_in_dark);
+        assert_eq!(named.grid_density, 0);
+        assert!(named.compact_ribbon);
+
+        std::fs::write(&file, "accent=99\ngrid_density=77\n").unwrap();
+        let clamped = UiPrefs::load_from(&file);
+        assert_eq!(clamped.accent, 0);
+        assert_eq!(clamped.grid_density, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

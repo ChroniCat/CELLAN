@@ -302,6 +302,14 @@ static MAX_BTN_CLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static MAX_BTN_HOVERED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RESIZE_EDGE_PX: AtomicI32 = AtomicI32::new(5);
+#[cfg(windows)]
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+#[cfg(windows)]
+static FRAME_THEME_CONFIGURED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static FRAME_ACTIVE_BORDER_COLORREF: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static FRAME_INACTIVE_BORDER_COLORREF: AtomicU32 = AtomicU32::new(0);
 
 // -----------------------------------------------------------------------------
 // Native Windows Excel-style white thick cross cell selection cursor (HCURSOR)
@@ -1043,48 +1051,214 @@ pub fn shift_key_down() -> bool {
     }
 }
 
+/// Windows 11 22H2+ DWM 系统背景材质（`DWMWA_SYSTEMBACKDROP_TYPE`），在旧版 Windows 或非 Windows 平台安全降级。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(i32)]
+#[allow(dead_code)]
+pub enum SystemBackdrop {
+    #[default]
+    Auto = 0,
+    None = 1,
+    Mica = 2,
+    Acrylic = 3,
+    MicaAlt = 4,
+}
+
+impl SystemBackdrop {
+    pub fn as_dwm_value(self) -> i32 {
+        self as i32
+    }
+
+    #[allow(dead_code)]
+    pub fn from_dwm_value(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::None),
+            2 => Some(Self::Mica),
+            3 => Some(Self::Acrylic),
+            4 => Some(Self::MicaAlt),
+            _ => None,
+        }
+    }
+}
+
+/// 返回主窗口当前是否处于前台激活焦点状态（供标题栏与非活动窗口边框降噪使用）。
+#[allow(dead_code)]
+pub fn is_window_focused() -> bool {
+    #[cfg(windows)]
+    {
+        WINDOW_FOCUSED.load(Ordering::Acquire)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// 计算非活动窗口的柔和 1px 外框色（浅色略微减淡、深色略微收敛，避免后台窗口边框喧宾夺主）。
+pub fn inactive_frame_border_color(dark: bool, active_border: egui::Color32) -> egui::Color32 {
+    let target = if dark {
+        egui::Color32::from_rgb(38, 42, 52)
+    } else {
+        egui::Color32::from_rgb(232, 236, 242)
+    };
+    active_border.lerp_to_gamma(target, 0.45)
+}
+
 /// Convert an `egui::Color32` into a Win32 `COLORREF` (`0x00BBGGRR`) for DWM attributes.
 #[cfg(windows)]
 fn to_colorref(c: egui::Color32) -> u32 {
     u32::from(c.r()) | (u32::from(c.g()) << 8) | (u32::from(c.b()) << 16)
 }
 
-/// Let the desktop compositor draw the frame, choose the corner shape, and tint
-/// the Win11 1px outer frame border subtly to match the active theme. Older Windows
-/// versions ignore unsupported attributes cleanly.
 #[cfg(windows)]
-pub fn apply_frame_theme(dark: bool, border: egui::Color32) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    };
-    let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+pub(crate) fn set_hwnd_system_backdrop(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    backdrop: SystemBackdrop,
+) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
     if hwnd.is_null() {
+        return false;
+    }
+    let val = backdrop.as_dwm_value();
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&val as *const i32).cast(),
+            std::mem::size_of_val(&val) as u32,
+        )
+    };
+    hr >= 0
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn query_hwnd_system_backdrop(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<SystemBackdrop> {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut raw: i32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&mut raw as *mut i32).cast(),
+            std::mem::size_of_val(&raw) as u32,
+        )
+    };
+    if hr >= 0 {
+        SystemBackdrop::from_dwm_value(raw)
+    } else {
+        None
+    }
+}
+
+/// 设置主窗口的 Win11 DWM 系统背景材质（不支持的旧版 Windows 上安全忽略并返回 `false`）。
+#[allow(dead_code)]
+pub fn set_system_backdrop(backdrop: SystemBackdrop) -> bool {
+    #[cfg(windows)]
+    {
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        set_hwnd_system_backdrop(hwnd, backdrop)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = backdrop;
+        false
+    }
+}
+
+/// 查询主窗口当前的 Win11 DWM 系统背景材质（不支持的旧版 Windows 或未初始化窗口返回 `None`）。
+#[allow(dead_code)]
+pub fn query_system_backdrop() -> Option<SystemBackdrop> {
+    #[cfg(windows)]
+    {
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        query_hwnd_system_backdrop(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn apply_dwm_border_for_focus(hwnd: windows_sys::Win32::Foundation::HWND, focused: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+    if hwnd.is_null() || !FRAME_THEME_CONFIGURED.load(Ordering::Acquire) {
         return;
     }
-    for (attribute, value) in [
-        (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark)),
-    ] {
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                attribute as u32,
-                (&value as *const i32).cast(),
-                std::mem::size_of_val(&value) as u32,
-            );
-        }
-    }
-    let border_ref = to_colorref(border);
+    let border_ref = if focused {
+        FRAME_ACTIVE_BORDER_COLORREF.load(Ordering::Acquire)
+    } else {
+        FRAME_INACTIVE_BORDER_COLORREF.load(Ordering::Acquire)
+    };
     unsafe {
-        DwmSetWindowAttribute(
+        let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR as u32,
             (&border_ref as *const u32).cast(),
             std::mem::size_of_val(&border_ref) as u32,
         );
     }
+}
+
+/// 完整应用 Win11 窗口外框深浅色、圆角、活动/非活动 1px 外框色与系统背景材质（旧版 Windows 自动安全降级）。
+pub fn apply_frame_theme_with_backdrop(
+    dark: bool,
+    active_border: egui::Color32,
+    inactive_border: egui::Color32,
+    backdrop: SystemBackdrop,
+) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        FRAME_ACTIVE_BORDER_COLORREF.store(to_colorref(active_border), Ordering::Release);
+        FRAME_INACTIVE_BORDER_COLORREF.store(to_colorref(inactive_border), Ordering::Release);
+        FRAME_THEME_CONFIGURED.store(true, Ordering::Release);
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return false;
+        }
+        for (attribute, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark)),
+        ] {
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    attribute as u32,
+                    (&value as *const i32).cast(),
+                    std::mem::size_of_val(&value) as u32,
+                );
+            }
+        }
+        apply_dwm_border_for_focus(hwnd, WINDOW_FOCUSED.load(Ordering::Acquire));
+        set_hwnd_system_backdrop(hwnd, backdrop)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dark, active_border, inactive_border, backdrop);
+        false
+    }
+}
+
+/// Let the desktop compositor draw the frame, choose the corner shape, and tint
+/// the Win11 1px outer frame border subtly to match the active theme. Older Windows
+/// versions ignore unsupported attributes cleanly.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn apply_frame_theme(dark: bool, border: egui::Color32) {
+    let inactive = inactive_frame_border_color(dark, border);
+    let _ = apply_frame_theme_with_backdrop(dark, border, inactive, SystemBackdrop::Mica);
 }
 
 /// 每帧由标题栏最大化按钮上报当前逻辑矩形（转为客户区物理像素），供 `WM_NCHITTEST` 识别。
@@ -1280,11 +1454,13 @@ pub fn install_snap_layouts(cc: &eframe::CreationContext<'_>) {
                 GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON, GUID_SESSION_DISPLAY_STATUS,
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetClientRect, GetWindowLongPtrW, IsIconic, SetWindowLongPtrW, SetWindowPos,
-                DEVICE_NOTIFY_WINDOW_HANDLE, GWL_STYLE, GWLP_WNDPROC, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_MAXIMIZEBOX,
-                WS_MINIMIZEBOX,
+                GetClientRect, GetForegroundWindow, GetWindowLongPtrW, IsIconic, SetWindowLongPtrW,
+                SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_STYLE, GWLP_WNDPROC,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
             };
+            let fg = GetForegroundWindow();
+            WINDOW_FOCUSED.store(fg.is_null() || fg == hwnd, Ordering::Release);
             // Ensure WS_MAXIMIZEBOX is present so Windows 11 enables Snap Layouts on HTMAXBUTTON
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let want = style | (WS_MAXIMIZEBOX as isize) | (WS_MINIMIZEBOX as isize);
@@ -1478,7 +1654,13 @@ unsafe extern "system" fn snap_wndproc(
     } else if msg == WM_ACTIVATE {
         let active_kind = (wparam & 0xFFFF) as u32;
         let minimized = ((wparam >> 16) & 0xFFFF) != 0;
-        if active_kind != WA_INACTIVE && !minimized && unsafe { IsIconic(hwnd) == 0 } {
+        let is_active = active_kind != WA_INACTIVE && !minimized && unsafe { IsIconic(hwnd) == 0 };
+        let prev_focused = WINDOW_FOCUSED.swap(is_active, Ordering::AcqRel);
+        apply_dwm_border_for_focus(hwnd, is_active);
+        if prev_focused != is_active {
+            request_egui_repaint(Duration::ZERO);
+        }
+        if is_active {
             invalidate_system_theme_cache();
             let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
             let mut client = RECT::default();
@@ -1563,6 +1745,8 @@ unsafe extern "system" fn snap_wndproc(
         SURFACE_SYNC_POSTED.store(false, Ordering::Release);
         SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
         SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+        WINDOW_FOCUSED.store(true, Ordering::Release);
+        FRAME_THEME_CONFIGURED.store(false, Ordering::Release);
         if let Some(lock) = WAKE_EGUI_CTX.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -1989,8 +2173,14 @@ mod surface_recovery_tests {
     }
 
     #[cfg(windows)]
+    static SNAP_WNDPROC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn snap_wndproc_resyncs_surface_on_display_wake_unlock_and_silent_drift() {
+        let _guard = SNAP_WNDPROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::AtomicUsize;
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2266,5 +2456,111 @@ mod surface_recovery_tests {
         let raw = query_system_theme_raw();
         let cached = cached_system_theme();
         assert_eq!(cached, raw);
+    }
+
+    #[test]
+    fn system_backdrop_enum_and_inactive_border_helpers_are_consistent() {
+        for (raw, expected) in [
+            (0, Some(SystemBackdrop::Auto)),
+            (1, Some(SystemBackdrop::None)),
+            (2, Some(SystemBackdrop::Mica)),
+            (3, Some(SystemBackdrop::Acrylic)),
+            (4, Some(SystemBackdrop::MicaAlt)),
+            (-1, None),
+            (99, None),
+        ] {
+            assert_eq!(SystemBackdrop::from_dwm_value(raw), expected);
+            if let Some(b) = expected {
+                assert_eq!(b.as_dwm_value(), raw);
+            }
+        }
+        let light_active = egui::Color32::from_rgb(218, 223, 231);
+        let light_inactive = inactive_frame_border_color(false, light_active);
+        assert!(light_inactive.r() >= light_active.r());
+        let dark_active = egui::Color32::from_rgb(55, 62, 76);
+        let dark_inactive = inactive_frame_border_color(true, dark_active);
+        assert!(dark_inactive.r() <= dark_active.r());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dwm_system_backdrop_query_set_and_focus_tracking_fallback_safely() {
+        let _guard = SNAP_WNDPROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SendMessageW,
+            SetWindowLongPtrW, UnregisterClassW, GWLP_WNDPROC, WA_ACTIVE, WA_INACTIVE,
+            WM_ACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+
+        // Null handle must gracefully return false / None
+        assert!(!set_hwnd_system_backdrop(std::ptr::null_mut(), SystemBackdrop::Mica));
+        assert_eq!(query_hwnd_system_backdrop(std::ptr::null_mut()), None);
+
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> = format!("CellanBackdropTest_{}_{}\0", std::process::id(), id)
+            .encode_utf16()
+            .collect();
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+
+        // Safe on both Win11 22H2+ (returns true and reads back) and older Windows (returns false / None)
+        if set_hwnd_system_backdrop(hwnd, SystemBackdrop::Mica) {
+            assert_eq!(query_hwnd_system_backdrop(hwnd), Some(SystemBackdrop::Mica));
+            assert!(set_hwnd_system_backdrop(hwnd, SystemBackdrop::None));
+            assert_eq!(query_hwnd_system_backdrop(hwnd), Some(SystemBackdrop::None));
+        }
+
+        // Verify WM_ACTIVATE updates WINDOW_FOCUSED cleanly via snap_wndproc
+        let prev = unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, snap_wndproc as *const () as isize)
+        };
+        let prev_orig = ORIG_WNDPROC.swap(prev, Ordering::AcqRel);
+        let prev_hwnd = SUBCLASSED_HWND.swap(hwnd as isize, Ordering::AcqRel);
+        FRAME_ACTIVE_BORDER_COLORREF.store(to_colorref(egui::Color32::from_rgb(200, 200, 200)), Ordering::Release);
+        FRAME_INACTIVE_BORDER_COLORREF.store(to_colorref(egui::Color32::from_rgb(230, 230, 230)), Ordering::Release);
+        FRAME_THEME_CONFIGURED.store(true, Ordering::Release);
+
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0) };
+        assert!(!is_window_focused());
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0) };
+        assert!(is_window_focused());
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+        }
+        ORIG_WNDPROC.store(prev_orig, Ordering::Release);
+        SUBCLASSED_HWND.store(prev_hwnd, Ordering::Release);
+        WINDOW_FOCUSED.store(true, Ordering::Release);
+        FRAME_THEME_CONFIGURED.store(false, Ordering::Release);
     }
 }
