@@ -293,6 +293,7 @@ pub(crate) trait StructuralOpsHost {
     fn drop_merge_confirmation(&mut self);
     fn cancel_layout_drags(&mut self);
     fn clear_canvas_focus_on_sheet_switch(&mut self);
+    fn remap_canvas_sheet(&mut self, new_idx: Option<usize>);
     fn clear_internal_clip(&mut self);
     fn clear_notice_tag(&mut self, tag: &str);
     fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String);
@@ -4269,6 +4270,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             switch_sheet_view(host, target);
         }
         FocusSwitch::SameIdentity(target) => {
+            host.remap_canvas_sheet(Some(target));
             *host.ctx_mut().sheet_idx = target;
         }
         FocusSwitch::Reload {
@@ -4279,7 +4281,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 remember_sheet_view_for(host, prev_id);
             }
             host.drop_merge_confirmation();
-            load_sheet_view(host, target);
+            load_replaced_sheet_view(host, target);
         }
         FocusSwitch::None => {}
     }
@@ -4839,6 +4841,18 @@ pub(crate) fn load_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
         host.cancel_layout_drags();
         host.clear_canvas_focus_on_sheet_switch();
     }
+    restore_sheet_view(host, idx);
+}
+
+/// 删除、插入或历史回放已让原槽位指向另一张表（或越界）。先装回有效视图，
+/// 再丢弃旧对象草稿；不能按普通切表路径把旧草稿提交给占用该索引的新表。
+pub(crate) fn load_replaced_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
+    host.cancel_layout_drags();
+    restore_sheet_view(host, idx);
+    host.remap_canvas_sheet(None);
+}
+
+fn restore_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
     let ctx = host.ctx_mut();
     *ctx.sheet_idx = idx;
     let (id, persisted_zoom, persisted_grid, persisted_head) = {
@@ -5643,6 +5657,7 @@ mod tests {
         fn drop_merge_confirmation(&mut self) {}
         fn cancel_layout_drags(&mut self) {}
         fn clear_canvas_focus_on_sheet_switch(&mut self) {}
+        fn remap_canvas_sheet(&mut self, _new_idx: Option<usize>) {}
         fn clear_internal_clip(&mut self) {}
         fn clear_notice_tag(&mut self, _tag: &str) {}
         fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String) {

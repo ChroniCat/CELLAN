@@ -1493,6 +1493,36 @@ impl SheetApp {
         }
     }
 
+    /// Some keeps the same sheet at a new position. None means that the original
+    /// sheet is no longer installed at its old index, so no editor may flush to it.
+    pub(crate) fn remap_canvas_sheet(&mut self, new_idx: Option<usize>) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
+        let shape_undo = &mut self.dialogs.collab_chart_app.shape_studio_pending_undo;
+        if let Some(target) = new_idx {
+            if let Some((idx, ..)) = &mut self.chart_studio.pending_undo
+                && *idx == self.sheet_idx
+            {
+                *idx = target;
+            }
+            if let Some((idx, ..)) = shape_undo
+                && *idx == self.sheet_idx
+            {
+                *idx = target;
+            }
+            return;
+        }
+        *shape_undo = None;
+        self.chart_studio.pending_undo = None;
+        self.chart_studio.inline_title_modal = None;
+        self.interaction.tb_inline_edit = None;
+        self.dialogs.collab_chart_app.tb_dlg = None;
+        self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        self.dialogs.collab_chart_app.chart_edit = None;
+        self.clear_canvas_focus();
+    }
+
     fn apply_tx_focus(&mut self, effects: &TxEffects, prev_active_id: Option<u64>) {
         if let Some((sheet, row, col)) = effects.new_focus {
             if self.wb.sheets.is_empty() {
@@ -1509,13 +1539,18 @@ impl SheetApp {
                 {
                     // Same active sheet moved to a new index (e.g. sheet move or delete of earlier tab).
                     // Keep its live selection, scroll, zoom, and multi-selection intact.
+                    self.remap_canvas_sheet(Some(target));
                     self.sheet_idx = target;
                 }
-                Some(_) => {
+                Some(prev_id) => {
                     // Switched to a different sheet (append/insert/copy or delete of active sheet).
                     // Caller already saved the prior active sheet's view by identity if it survived.
                     self.drop_merge_confirmation();
-                    self.load_sheet_view(target);
+                    if self.wb.sheets.get(self.sheet_idx).is_some_and(|s| s.identity == prev_id) {
+                        self.load_sheet_view(target);
+                    } else {
+                        crate::structural_ops::load_replaced_sheet_view(self, target);
+                    }
                     if (row, col) != (0, 0) {
                         self.doc.view.extra_sel.clear();
                         self.sel = (row, col);
@@ -1528,7 +1563,7 @@ impl SheetApp {
                         self.switch_sheet_view(target);
                     } else if self.sheet_idx >= self.wb.sheets.len() {
                         self.drop_merge_confirmation();
-                        self.load_sheet_view(target);
+                        crate::structural_ops::load_replaced_sheet_view(self, target);
                     }
                     if self.sel != (row, col) {
                         self.doc.view.extra_sel.clear();
@@ -1540,7 +1575,8 @@ impl SheetApp {
             }
         } else if self.sheet_idx >= self.wb.sheets.len() && !self.wb.sheets.is_empty() {
             self.drop_merge_confirmation();
-            self.load_sheet_view(self.wb.sheets.len() - 1);
+            let last = self.wb.sheets.len() - 1;
+            crate::structural_ops::load_replaced_sheet_view(self, last);
         }
     }
 
@@ -2214,6 +2250,59 @@ impl SelectionEditHost for SheetApp {
 #[cfg(test)]
 mod tests {
     use crate::arch_guard_tests;
+
+    #[test]
+    fn canvas_drafts_follow_sheet_moves_and_are_discarded_on_last_tab_delete() {
+        use crate::app_state::{CanvasFocus, RightSidebarSlot};
+        use sheetcore::textbox::TextBox;
+
+        let _env = crate::test_env::TestEnv::new("canvas-draft-sheet-move");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        assert!(sheetcore::sheet_ops::insert_sheet(&mut app.wb, 1, sheetcore::Sheet::new("B")));
+        for (i, text) in ["A", "B"].into_iter().enumerate() {
+            app.wb.sheet_mut(i).textboxes.push(TextBox {
+                text: text.into(),
+                ..TextBox::default()
+            });
+        }
+        let sheet_id = app.wb.sheet(0).identity;
+        let before = app.wb.sheet(0).textboxes.clone();
+        app.set_canvas_focus(CanvasFocus::shape_single(0));
+        app.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
+        app.dialogs.collab_chart_app.shape_studio_pending_undo =
+            Some((0, "设置对象格式".into(), before.clone()));
+        let assert_moved = |app: &crate::SheetApp, idx| {
+            assert_eq!(app.sheet_idx, idx);
+            assert_eq!(app.wb.sheet(idx).identity, sheet_id);
+            assert_eq!(app.canvas_focus(), &CanvasFocus::shape_single(0));
+            assert_eq!(app.active_non_ai_sidebar(), Some(RightSidebarSlot::ShapeStudio));
+            let pending = &app.dialogs.collab_chart_app.shape_studio_pending_undo;
+            assert_eq!(pending.as_ref().map(|p| p.0), Some(idx));
+        };
+        assert!(app.swap_sheet_positions(0, 1));
+        assert_moved(&app, 1);
+        assert!(app.apply_undo(false));
+        assert_moved(&app, 0);
+        assert!(app.apply_undo(true));
+        assert_moved(&app, 1);
+
+        // Removing the last tab invalidates its index, even though the surviving
+        // sheet also has a shape at position zero.
+        app.interaction.tb_inline_edit = Some((0, "A draft".into(), before));
+        let depth = app.undo.depth().0;
+        app.delete_sheet_immediate(1);
+        assert_eq!(app.wb.sheets.len(), 1);
+        assert_eq!(app.sheet_idx, 0);
+        assert_eq!(app.wb.sheet(0).textboxes[0].text, "B");
+        assert_eq!(app.undo.depth(), (depth + 1, 0));
+        assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+        assert_eq!(app.active_non_ai_sidebar(), None);
+        assert!(app.interaction.tb_inline_edit.is_none());
+        assert!(app.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
+    }
 
     #[test]
     fn guardrail_skips_test_fixtures_but_checks_the_next_production_function() {

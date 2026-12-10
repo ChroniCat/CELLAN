@@ -2203,7 +2203,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
-/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 35 文件 / 156 处）。
+/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 33 文件 / 153 处）。
 ///
 /// 未登记的新文件与已完成迁移的高频 WPS 模块（`wps_dialogs.rs`、`pivot_ui/grid_filter.rs`、
 /// `pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
@@ -2213,8 +2213,7 @@ const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/formulas.rs", 2),
     ("crates/app/src/app_dialogs/objects.rs", 7),
     ("crates/app/src/audit_ui.rs", 1),
-    ("crates/app/src/canvas_objects.rs", 1),
-    ("crates/app/src/chart_ui.rs", 22),
+    ("crates/app/src/chart_ui.rs", 21),
     ("crates/app/src/command_palette.rs", 1),
     ("crates/app/src/comments_panel.rs", 2),
     ("crates/app/src/context_menu.rs", 1),
@@ -2596,6 +2595,7 @@ fn bare_text_edit_must_use_ui_kit() {
     }
 
     for migrated in [
+        "crates/app/src/canvas_objects.rs",
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/pivot_ui/grid_filter.rs",
         "crates/app/src/pivot_ui/grid_filter/dialogs.rs",

@@ -1053,6 +1053,17 @@ pub struct ShapeCapabilities {
     pub adj2_range: Option<(f32, f32)>,
 }
 
+/// 导入时模型无法完整表达的预设形状参数。只保留预设名及规范化的 gd 名称和公式，
+/// 不携带源文档的前缀、扩展节点或其它形状属性。
+#[derive(Debug, PartialEq)]
+pub struct ImportedShapeGuides {
+    kind: ShapeKind,
+    adj1: Option<f32>,
+    adj2: Option<f32>,
+    preset: String,
+    av_lst: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextBox {
     /// cNvPr 的 id（写回时保持稳定，Excel 用它做对象标识）
@@ -1096,6 +1107,8 @@ pub struct TextBox {
     pub adj1: Option<f32>,
     /// 黄色变形控制点参数 2（如箭头头长、标注尖端 Y）
     pub adj2: Option<f32>,
+    /// 随形状克隆、撤销和新建 drawing 一起保留。重写时须先核对类型和变形参数。
+    pub imported_guides: Option<std::sync::Arc<ImportedShapeGuides>>,
     /// 0 左 / 1 中 / 2 右
     pub align: u8,
     /// 垂直对齐：0 顶 / 1 居中 / 2 底
@@ -1134,6 +1147,7 @@ impl Default for TextBox {
             flip_v: false,
             adj1: None,
             adj2: None,
+            imported_guides: None,
             align: 0,
             v_align: 0,
             wrap: true,
@@ -1446,25 +1460,30 @@ pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> 
             .or_else(|| find_tag(chunk, "cNvSpPr"))
             .and_then(|t| attr(&t, "txBox"))
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if let Some(pg) = find_tag(chunk, "a:prstGeom") {
-            if let Some(prst) = attr(&pg, "prst") {
-                tb.kind = ShapeKind::from_prst_with_arrows(
-                    &prst,
-                    is_tx,
-                    tb.head_arrow,
-                    tb.tail_arrow,
-                );
+        if let Some((pg, geom)) = sp_pr_block.as_deref().and_then(|sp| drawing_child(sp, "prstGeom"))
+            && let Some(prst) = drawing_attr(&pg, "prst")
+        {
+            tb.kind = ShapeKind::from_prst_with_arrows(&prst, is_tx, tb.head_arrow, tb.tail_arrow);
+            let (a1, a2, av_lst) = drawing_child(geom, "avLst")
+                .map(|(_, av)| parse_av_lst(av))
+                .unwrap_or_default();
+            tb.adj1 = a1;
+            tb.adj2 = a2;
+            // 多个外部预设可能共用一种本地几何（如 star12 与 star8）。
+            // 即便没有调整参数，重写阴影等样式时也须保住原预设名。
+            if prst != tb.kind.prst_geom()
+                || (!av_lst.is_empty() && av_lst != av_lst_xml(tb.kind, a1, a2))
+            {
+                tb.imported_guides = Some(std::sync::Arc::new(ImportedShapeGuides {
+                    kind: tb.kind,
+                    adj1: a1,
+                    adj2: a2,
+                    preset: prst,
+                    av_lst: if av_lst.is_empty() { "<a:avLst/>".into() } else { av_lst },
+                }));
             }
         } else if !is_tx {
             tb.kind = ShapeKind::Rect;
-        }
-        if let Some(av) = sp_pr_block
-            .as_deref()
-            .and_then(|sp| find_block(sp, "a:avLst").or_else(|| find_block(sp, "avLst")))
-        {
-            let (a1, a2) = parse_av_lst(&av);
-            tb.adj1 = a1;
-            tb.adj2 = a2;
         }
         // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退 + 填充不透明度
         let (fill, line, text_color) = resolve_shape_colors(chunk, palette);
@@ -2436,23 +2455,59 @@ fn parse_cxn_sp_node(
     })
 }
 
-// ---------------------------------------------------------------- 写
+/// 只匹配直接子元素，避免拾取文字变形或扩展节点中同名的 avLst。
+fn drawing_child<'a>(
+    xml: &'a str,
+    local: &str,
+) -> Option<(quick_xml::events::BytesStart<'a>, &'a str)> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                let span = reader.read_to_end(tag.name()).ok()?;
+                if tag.local_name().as_ref() == local {
+                    return Some((tag, &xml[span.start as usize..span.end as usize]));
+                }
+            }
+            Event::Empty(tag) if tag.local_name().as_ref() == local => return Some((tag, "")),
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
 
-fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>) {
+fn drawing_attr(tag: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    let attr = tag.try_get_attribute(key).ok()??;
+    Some(attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned())
+}
+
+fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>, String) {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(av_xml);
     let mut a1: Option<f32> = None;
     let mut a2: Option<f32> = None;
-    let mut pos = 0usize;
-    while let Some(rel) = find_tag_pos(&av_xml[pos..], "a:gd")
-        .or_else(|| find_tag_pos(&av_xml[pos..], "gd"))
-    {
-        let i = pos + rel;
-        let Some(gt) = av_xml[i..].find('>').map(|e| i + e) else {
-            break;
+    let mut guides = String::new();
+    while let Ok(event) = reader.read_event() {
+        let tag = match event {
+            Event::Start(tag) => {
+                if reader.read_to_end(tag.name()).is_err() {
+                    break;
+                }
+                tag
+            }
+            Event::Empty(tag) => tag,
+            Event::Eof => break,
+            _ => continue,
         };
-        let tag = &av_xml[i..=gt];
-        pos = gt + 1;
-        let name = attr(tag, "name").unwrap_or_default();
-        let fmla = attr(tag, "fmla").unwrap_or_default();
+        if tag.local_name().as_ref() != "gd" {
+            continue;
+        }
+        let (Some(name), Some(fmla)) = (drawing_attr(&tag, "name"), drawing_attr(&tag, "fmla")) else {
+            continue;
+        };
+        // 所有合法公式按原顺序保存，只有已知的数字常量参与本地手柄编辑。
+        guides.push_str(&format!(r#"<a:gd name="{}" fmla="{}"/>"#, esc(&name), esc(&fmla)));
         let val = fmla
             .trim()
             .strip_prefix("val")
@@ -2467,7 +2522,33 @@ fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>) {
             _ => {}
         }
     }
-    (a1, a2)
+    if !guides.is_empty() {
+        guides = format!("<a:avLst>{guides}</a:avLst>");
+    }
+    (a1, a2, guides)
+}
+
+// ---------------------------------------------------------------- 写
+
+fn adj_units(value: f32) -> i64 {
+    (value as f64 * 100_000.0).round() as i64
+}
+
+impl TextBox {
+    fn original_guides(&self) -> Option<&ImportedShapeGuides> {
+        self.imported_guides.as_deref().filter(|src| {
+            src.kind == self.kind
+                && src.adj1.map(adj_units) == self.adj1.map(adj_units)
+                && src.adj2.map(adj_units) == self.adj2.map(adj_units)
+        })
+    }
+
+    fn same_preset_geometry(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.adj1.map(adj_units) == other.adj1.map(adj_units)
+            && self.adj2.map(adj_units) == other.adj2.map(adj_units)
+            && self.original_guides() == other.original_guides()
+    }
 }
 
 fn av_lst_xml(kind: ShapeKind, adj1: Option<f32>, adj2: Option<f32>) -> String {
@@ -2479,13 +2560,13 @@ fn av_lst_xml(kind: ShapeKind, adj1: Option<f32>, adj2: Option<f32>) -> String {
     let mut inner = String::new();
     if let Some(v1) = adj1 {
         let name = if two_adj { "adj1" } else { "adj" };
-        let val = (v1 as f64 * 100_000.0).round() as i64;
+        let val = adj_units(v1);
         inner.push_str(&format!("<a:gd name=\"{name}\" fmla=\"val {val}\"/>"));
     }
     if two_adj
         && let Some(v2) = adj2
     {
-        let val = (v2 as f64 * 100_000.0).round() as i64;
+        let val = adj_units(v2);
         inner.push_str(&format!("<a:gd name=\"adj2\" fmla=\"val {val}\"/>"));
     }
     if inner.is_empty() {
@@ -2549,6 +2630,10 @@ fn fill_xml_for(tb: &TextBox) -> String {
 
 /// 一个文本框/矢量形状 → `<xdr:twoCellAnchor>` 片段
 pub fn anchor_xml(tb: &TextBox) -> String {
+    anchor_xml_in_scope(tb, "")
+}
+
+fn anchor_xml_in_scope(tb: &TextBox, local_ns: &str) -> String {
     let algn = match tb.align {
         1 => "ctr",
         2 => "r",
@@ -2563,9 +2648,13 @@ pub fn anchor_xml(tb: &TextBox) -> String {
         "{:02X}{:02X}{:02X}",
         tb.color[0], tb.color[1], tb.color[2]
     );
-    let prst = tb.kind.prst_geom();
-    let av_lst = av_lst_xml(tb.kind, tb.adj1, tb.adj2);
-    let mut sp_pr = format!("<a:prstGeom prst=\"{prst}\">{av_lst}</a:prstGeom>");
+    let mut sp_pr = if let Some(src) = tb.original_guides() {
+        format!(r#"<a:prstGeom prst="{}">{}</a:prstGeom>"#, esc(&src.preset), src.av_lst)
+    } else {
+        let prst = tb.kind.prst_geom();
+        let av_lst = av_lst_xml(tb.kind, tb.adj1, tb.adj2);
+        format!(r#"<a:prstGeom prst="{prst}">{av_lst}</a:prstGeom>"#)
+    };
     let tx_attr = if tb.kind == ShapeKind::TextBox {
         " txBox=\"1\""
     } else {
@@ -2614,7 +2703,7 @@ pub fn anchor_xml(tb: &TextBox) -> String {
         body.push_str("</a:p>");
     }
     format!(
-        "<xdr:twoCellAnchor editAs=\"oneCell\">\
+        "<xdr:twoCellAnchor editAs=\"oneCell\"{local_ns}>\
 <xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
 <xdr:to><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>\
 <xdr:sp macro=\"\" textlink=\"\">\
@@ -2671,6 +2760,14 @@ pub fn rewrite_drawing(xml: &str, list: &[TextBox]) -> String {
 }
 
 pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3]]) -> String {
+    // 外部 drawing 可能使用其他前缀，或只在被替换的锚点内声明 a。
+    // 只给新生成的锚点补命名空间，原块与根节点保持不变。
+    let root = find_tag(xml, "xdr:wsDr").or_else(|| find_tag(xml, "wsDr"));
+    let local_ns = if root.is_some_and(|tag| tag.contains("xmlns:a=") && tag.contains("xmlns:xdr=")) {
+        String::new()
+    } else {
+        format!(" {NS}")
+    };
     let mut out = String::with_capacity(xml.len() + 256);
     let mut rest = xml;
     let mut used = vec![false; list.len()];
@@ -2696,7 +2793,7 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
                     // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
                     out.push_str(&edited);
                 } else {
-                    out.push_str(&anchor_xml(&list[k]));
+                    out.push_str(&anchor_xml_in_scope(&list[k], &local_ns));
                 }
                 handled = true;
             }
@@ -2715,7 +2812,7 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
     let mut add = String::new();
     for (k, tb) in list.iter().enumerate() {
         if !used[k] {
-            add.push_str(&anchor_xml(tb));
+            add.push_str(&anchor_xml_in_scope(tb, &local_ns));
         }
     }
     if !add.is_empty() {
@@ -2828,17 +2925,10 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
         work = replace_anchor_point(&work, "to", tb.to)?;
     }
     if let Some(ref parsed) = orig {
-        let opt_f32_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => (x - y).abs() < 0.0005,
-            _ => false,
-        };
-        if parsed.kind != tb.kind
+        if !parsed.same_preset_geometry(tb)
             || (parsed.rot_deg.rem_euclid(360.0) - tb.rot_deg.rem_euclid(360.0)).abs() >= 0.05
             || parsed.flip_h != tb.flip_h
             || parsed.flip_v != tb.flip_v
-            || !opt_f32_eq(parsed.adj1, tb.adj1)
-            || !opt_f32_eq(parsed.adj2, tb.adj2)
             || parsed.shadow != tb.shadow
             || parsed.v_align != tb.v_align
             || parsed.underline != tb.underline
@@ -3089,13 +3179,8 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
     let Some(parsed) = parse_drawing_with_theme(block, palette).into_iter().next() else {
         return false;
     };
-    let opt_f32_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => (x - y).abs() < 0.0005,
-        _ => false,
-    };
     parsed.text == tb.text
-        && parsed.kind == tb.kind
+        && parsed.same_preset_geometry(tb)
         && parsed.fill == tb.fill
         && parsed.fill_alpha == tb.fill_alpha
         && parsed.line == tb.line
@@ -3106,8 +3191,6 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
         && (parsed.rot_deg.rem_euclid(360.0) - tb.rot_deg.rem_euclid(360.0)).abs() < 0.05
         && parsed.flip_h == tb.flip_h
         && parsed.flip_v == tb.flip_v
-        && opt_f32_eq(parsed.adj1, tb.adj1)
-        && opt_f32_eq(parsed.adj2, tb.adj2)
         && (parsed.size - tb.size).abs() < 0.01
         && parsed.bold == tb.bold
         && parsed.italic == tb.italic
@@ -3599,6 +3682,144 @@ mod tests {
     }
 
     #[test]
+    fn imported_shape_guides_survive_xlsx_rewrites_and_fresh_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external-guides.xlsx");
+        let mut wb = crate::Workbook::new_blank();
+        wb.sheets[0].textboxes.push(TextBox {
+            name: "外部十字箭头".into(),
+            kind: ShapeKind::QuadArrow,
+            ..Default::default()
+        });
+        wb.sheets[0].textboxes_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let part = crate::fixups::parts(&path)
+            .into_iter()
+            .find(|name| name.starts_with("xl/drawings/drawing") && name.ends_with(".xml"))
+            .unwrap();
+        let drawing = |p: &Path| {
+            String::from_utf8(crate::fixups::read_part_file(p, &part).unwrap()).unwrap()
+        };
+        // 模拟外部软件写入的三项变形参数，最后一项是本地手柄无法编辑的公式。
+        let external = drawing(&path).replace(
+            r#"<a:prstGeom prst="quadArrow"><a:avLst/></a:prstGeom>"#,
+            r#"<d:prstGeom xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main" prst="quadArrow">
+                <d:avLst><d:gd name="adj1" fmla="val 13579"/>
+                <d:gd name="adj2" fmla="val 22000"/>
+                <d:gd name="adj3" fmla="*/ adj1 2 3"/></d:avLst></d:prstGeom>"#,
+        );
+        assert!(external.contains("adj3"));
+        crate::fixups::write_parts(&path, &[(part.clone(), external.into_bytes())]).unwrap();
+        let verify = |p: &Path| {
+            let xml = drawing(p);
+            roxmltree::Document::parse(&xml).unwrap();
+            assert!(xml.contains(concat!(
+                r#"<a:avLst><a:gd name="adj1" fmla="val 13579"/>"#,
+                r#"<a:gd name="adj2" fmla="val 22000"/>"#,
+                r#"<a:gd name="adj3" fmla="*/ adj1 2 3"/></a:avLst>"#,
+            )), "{xml}");
+            let back = crate::xlsx::load(p).unwrap();
+            let shape = &back.sheets[0].textboxes[0];
+            assert_eq!(shape.kind, ShapeKind::QuadArrow);
+            assert_eq!((shape.adj1, shape.adj2), (Some(0.13579), Some(0.22)));
+            assert!(shape.shadow && shape.flip_h);
+            assert_eq!(shape.rot_deg, 90.0);
+        };
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        let shape = &mut loaded.sheets[0].textboxes[0];
+        assert_eq!(shape.kind, ShapeKind::QuadArrow);
+        assert!(!shape.capabilities().supports_adj1);
+        assert_eq!((shape.adj1, shape.adj2), (Some(0.13579), Some(0.22)));
+        shape.shadow = true;
+        shape.flip_h = true;
+        shape.rot_deg = 90.0;
+        loaded.sheets[0].textboxes_dirty = true;
+        crate::xlsx::save_atomic(&path, &loaded).unwrap();
+        verify(&path);
+
+        // 新工作簿无原始 drawing 可供回补，仍应从形状本身恢复所有参数。
+        let fresh_path = dir.path().join("fresh-guides.xlsx");
+        let mut fresh = crate::Workbook::new_blank();
+        fresh.sheets[0].textboxes = loaded.sheets[0].textboxes.clone();
+        fresh.sheets[0].textboxes_dirty = true;
+        crate::xlsx::save_atomic(&fresh_path, &fresh).unwrap();
+        verify(&fresh_path);
+    }
+
+    #[test]
+    fn shape_geometry_edits_replace_imported_guides_without_reviving_stale_values() {
+        // 原始回归场景：大括号没有 CELLAN 手柄，外部工作簿却提供两个几何参数。
+        let brace = TextBox { kind: ShapeKind::LeftBrace, ..Default::default() };
+        let brace_guides = concat!(
+            r#"<a:avLst><a:gd name="adj1" fmla="val 12500"/>"#,
+            r#"<a:gd name="adj2" fmla="val 35000"/></a:avLst>"#,
+        );
+        let original = new_drawing_xml(&[brace]).replace("<a:avLst/>", brace_guides);
+        let mut imported_brace = parse_drawing(&original).remove(0);
+        assert_eq!(imported_brace.kind, ShapeKind::LeftBrace);
+        assert_eq!((imported_brace.adj1, imported_brace.adj2), (Some(0.125), Some(0.35)));
+        imported_brace.shadow = true;
+        let shadowed = rewrite_drawing(&original, &[imported_brace]);
+        assert!(shadowed.contains(brace_guides));
+        let back = parse_drawing(&shadowed).remove(0);
+        assert!(back.shadow);
+        assert_eq!(back.kind, ShapeKind::LeftBrace);
+        assert_eq!((back.adj1, back.adj2), (Some(0.125), Some(0.35)));
+
+        let star = TextBox { kind: ShapeKind::Star8, ..Default::default() };
+        let star_xml = new_drawing_xml(&[star]).replace("prst=\"star8\"", "prst=\"star12\"");
+        for external in [
+            star_xml.clone(),
+            star_xml.replace("<a:avLst/>", ""),
+            star_xml.replace("xmlns:a=", "xmlns:d=").replace("a:", "d:"),
+        ] {
+            let mut imported_star = parse_drawing(&external).remove(0);
+            assert_eq!(imported_star.kind, ShapeKind::Star8);
+            assert_eq!(rewrite_drawing(&external, &[imported_star.clone()]), external);
+            imported_star.flip_v = true;
+            let flipped = rewrite_drawing(&external, &[imported_star.clone()]);
+            roxmltree::Document::parse(&flipped).unwrap();
+            assert!(flipped.contains(r#"<a:prstGeom prst="star12"><a:avLst/></a:prstGeom>"#));
+            assert!(parse_drawing(&flipped)[0].flip_v);
+            assert!(new_drawing_xml(&[imported_star]).contains(r#"prst="star12""#));
+        }
+        let default_box = parse_drawing(&new_drawing_xml(&[TextBox::default()])).remove(0);
+        assert_eq!(default_box.kind, ShapeKind::TextBox);
+        assert!(default_box.imported_guides.is_none());
+
+        let shape = TextBox { kind: ShapeKind::RoundedRect, ..Default::default() };
+        let guides = concat!(
+            r#"<a:avLst><a:gd name="adj1" fmla="val 25000"/>"#,
+            r#"<a:gd name="adj3" fmla="*/ adj1 2 3"/></a:avLst>"#,
+        );
+        let xml = new_drawing_xml(&[shape]).replace("<a:avLst/>", guides);
+        let mut imported = parse_drawing(&xml).remove(0);
+        assert_eq!(imported.adj1, Some(0.25));
+        assert_eq!(rewrite_drawing(&xml, &[imported.clone()]), xml);
+        imported.shadow = true;
+        assert!(rewrite_drawing(&xml, &[imported.clone()]).contains(guides));
+        // 变更仅一个 OOXML 计量单位，不能被旧的浮点宽容比较吞掉。
+        imported.shadow = false;
+        imported.adj1 = Some(0.25001);
+        let adjusted = rewrite_drawing(&xml, &[imported.clone()]);
+        assert!(adjusted.contains(r#"<a:gd name="adj" fmla="val 25001"/>"#));
+        assert!(!adjusted.contains("adj3"));
+        assert_eq!(parse_drawing(&adjusted)[0].adj1, Some(0.25001));
+
+        imported.adj1 = Some(0.25);
+        imported.kind = ShapeKind::Diamond;
+        let changed_kind = rewrite_drawing(&xml, &[imported]);
+        assert!(changed_kind.contains(r#"<a:prstGeom prst="diamond"><a:avLst/></a:prstGeom>"#));
+        assert_eq!(parse_drawing(&changed_kind)[0].adj1, None);
+        let new_shape = TextBox {
+            kind: ShapeKind::LeftBrace,
+            adj1: Some(0.25),
+            ..Default::default()
+        };
+        assert!(new_drawing_xml(&[new_shape]).contains("<a:avLst/>"));
+    }
+
+    #[test]
     fn wps_all_52_shapes_and_rich_properties_roundtrip_ooxml() {
         for (idx, &kind) in ShapeKind::ALL.iter().enumerate() {
             let (head_arrow, tail_arrow) = kind.default_arrows();
@@ -3631,6 +3852,7 @@ mod tests {
                 flip_v: idx % 3 == 1,
                 adj1,
                 adj2,
+                imported_guides: None,
                 align: (idx % 3) as u8,
                 v_align: ((idx + 1) % 3) as u8,
                 wrap: true,
@@ -3868,14 +4090,14 @@ mod tests {
                 let xml = av_lst_xml(kind, def1, Some(0.99));
                 assert!(xml.contains("name=\"adj\""), "1-adj shape {kind:?} must emit name=\"adj\": {xml}");
                 assert!(!xml.contains("name=\"adj2\""), "1-adj shape {kind:?} must not emit adj2: {xml}");
-                let (p1, p2) = parse_av_lst(&xml);
+                let (p1, p2, _) = parse_av_lst(&find_block(&xml, "a:avLst").unwrap());
                 assert!((p1.unwrap() - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
                 assert!(p2.is_none(), "1-adj shape {kind:?} parsed unexpected adj2");
             } else {
                 let xml = av_lst_xml(kind, def1, def2);
                 assert!(xml.contains("name=\"adj1\""), "2-adj shape {kind:?} must emit adj1: {xml}");
                 assert!(xml.contains("name=\"adj2\""), "2-adj shape {kind:?} must emit adj2: {xml}");
-                let (p1, p2) = parse_av_lst(&xml);
+                let (p1, p2, _) = parse_av_lst(&find_block(&xml, "a:avLst").unwrap());
                 assert!((p1.unwrap() - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
                 assert!((p2.unwrap() - def2.unwrap()).abs() < 0.001, "adj2 parse mismatch for {kind:?}");
             }

@@ -1471,6 +1471,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::clear_canvas_focus_on_sheet_switch(self);
     }
 
+    fn remap_canvas_sheet(&mut self, new_idx: Option<usize>) {
+        SheetApp::remap_canvas_sheet(self, new_idx);
+    }
+
     fn clear_internal_clip(&mut self) {
         SheetApp::clear_internal_clip(self);
     }
@@ -10986,6 +10990,10 @@ impl SheetApp {
         {
             self.flush_chart_pending_undo();
             self.chart_studio.inline_title_modal = None;
+            // 调整层级也会改变下标。图表之间切换时由编辑器按实际对象身份决定是否重载。
+            if next.chart().is_none() {
+                self.chart_studio.clear_source_editor();
+            }
         }
         if let Some(prev_ti) = self.interaction.selected_shape()
             && next.shape_primary() != Some(prev_ti)
@@ -12573,6 +12581,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         // 再调用本方法；若先调用 `close_non_ai_sidebar` 触发 flush，会把旧文档快照误写入新工作簿撤销栈并置脏 `wb.dirty`。
         self.chart_studio.pending_undo = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.clear_source_editor();
         self.dialogs.collab_chart_app.shape_studio_pending_undo = None;
         if let Some(slot) = self.app.non_ai_sidebar()
             && slot.is_doc_bound()

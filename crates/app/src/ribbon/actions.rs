@@ -446,13 +446,48 @@ impl SheetApp {
                 st.checked = self.spark_at_sel().map(|s| s.negative).unwrap_or(false)
             }
             "SparkAxis" => st.checked = self.spark_at_sel().map(|s| s.axis).unwrap_or(false),
-            // 没有选中文本框/形状时，编辑/删除与绘图工具命令不可用
-            "EditTextBox" | "DeleteTextBox" | "DrawEditText" | "DrawChangeShapeMenu"
-            | "DrawShapeStylesMenu" | "DrawShapeFillMenu" | "DrawShapeOutlineMenu"
-            | "DrawTextColorMenu" | "DrawTextSizeUp" | "DrawTextSizeDown" | "DrawAlignHMenu"
-            | "DrawAlignVMenu" | "DrawBringFront" | "DrawBringForward" | "DrawSendBackward"
-            | "DrawSendBack" | "DrawAlignMenu" | "DrawRotateMenu" | "DrawDuplicate"
-            | "DrawResetAdj" | "DrawDelete" => {
+            // 批量操作按可处理的对象启用，编辑文字只作用于主选形状。
+            "EditTextBox" | "DrawEditText" => {
+                st.enabled = self.shape_at_sel().is_some_and(|tb| tb.capabilities().supports_text);
+            }
+            "DrawShapeFillMenu" | "DrawFillNone" => {
+                st.enabled = self.tb_selected_supporting(|c| c.supports_fill).is_some();
+            }
+            "DrawArrowNone" | "DrawArrowTail" | "DrawArrowBoth" | "DrawArrowStealth"
+            | "DrawArrowOval" => {
+                st.enabled = self.tb_selected_supporting(|c| c.supports_arrows).is_some();
+            }
+            "DrawRotateMenu" => {
+                // 线条的方向由端点翻转决定，仍可水平/垂直翻转。
+                st.enabled = self.shape_at_sel().is_some();
+                if st.enabled && self.tb_selected_supporting(|c| c.supports_rotation).is_none() {
+                    st.label = Some(crate::i18n::pick("翻转", "Flip").into());
+                    st.tip = Some(crate::i18n::pick("水平或垂直翻转", "Flip horizontally or vertically").into());
+                }
+            }
+            "DrawRotCw" | "DrawRotCcw" | "DrawRotReset" => {
+                st.enabled = self.tb_selected_supporting(|c| c.supports_rotation).is_some();
+            }
+            "DrawResetAdj" => {
+                st.enabled = self.tb_selected_supporting(|c| c.supports_adj1 || c.supports_adj2).is_some();
+            }
+            "DrawTextColorMenu" | "DrawTxtColBlack" | "DrawTextSizeUp" | "DrawTextSizeDown"
+            | "DrawAlignHMenu" | "DrawAlignHL" | "DrawAlignHC" | "DrawAlignHR"
+            | "DrawAlignVMenu" | "DrawAlignVT" | "DrawAlignVM" | "DrawAlignVB"
+            | "DrawTextBold" | "DrawTextItalic" | "DrawTextUnderline" | "DrawTextWrap" => {
+                let tb = self.tb_selected_supporting(|c| c.supports_text);
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|tb| match id {
+                    "DrawTextBold" => tb.bold,
+                    "DrawTextItalic" => tb.italic,
+                    "DrawTextUnderline" => tb.underline,
+                    "DrawTextWrap" => tb.wrap,
+                    _ => false,
+                });
+            }
+            "DeleteTextBox" | "DrawChangeShapeMenu" | "DrawShapeStylesMenu" | "DrawShapeOutlineMenu"
+            | "DrawBringFront" | "DrawBringForward" | "DrawSendBackward" | "DrawSendBack"
+            | "DrawAlignMenu" | "DrawRotFlipH" | "DrawRotFlipV" | "DrawDuplicate" | "DrawDelete" => {
                 st.enabled = self.shape_at_sel().is_some();
             }
             "DrawLockMode" => {
@@ -468,26 +503,6 @@ impl SheetApp {
                 let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.shadow);
-            }
-            "DrawTextBold" => {
-                let tb = self.shape_at_sel();
-                st.enabled = tb.is_some();
-                st.checked = tb.is_some_and(|t| t.bold);
-            }
-            "DrawTextItalic" => {
-                let tb = self.shape_at_sel();
-                st.enabled = tb.is_some();
-                st.checked = tb.is_some_and(|t| t.italic);
-            }
-            "DrawTextUnderline" => {
-                let tb = self.shape_at_sel();
-                st.enabled = tb.is_some();
-                st.checked = tb.is_some_and(|t| t.underline);
-            }
-            "DrawTextWrap" => {
-                let tb = self.shape_at_sel();
-                st.enabled = tb.is_some();
-                st.checked = tb.is_some_and(|t| t.wrap);
             }
             "DrawShapeMeta" => {
                 let cnt = self.tb_selected_indices().len();
@@ -1385,17 +1400,17 @@ impl SheetApp {
             }
             a if a.starts_with("ShapeTextColor:") => {
                 if let Some(rgb) = parse_rgb_hex6(&a["ShapeTextColor:".len()..]) {
-                    self.tb_mutate_selected("设置形状文字颜色", |tb| tb.color = rgb);
+                    self.tb_mutate_selected_text("设置形状文字颜色", |tb| tb.color = rgb);
                 }
             }
             a if a.starts_with("DrawTextAlign:") => {
                 if let Ok(al) = a["DrawTextAlign:".len()..].parse::<u8>() {
-                    self.tb_mutate_selected("设置文字水平对齐", |tb| tb.align = al.min(2));
+                    self.tb_mutate_selected_text("设置文字水平对齐", |tb| tb.align = al.min(2));
                 }
             }
             a if a.starts_with("DrawTextVAlign:") => {
                 if let Ok(val) = a["DrawTextVAlign:".len()..].parse::<u8>() {
-                    self.tb_mutate_selected("设置文字垂直对齐", |tb| tb.v_align = val.min(2));
+                    self.tb_mutate_selected_text("设置文字垂直对齐", |tb| tb.v_align = val.min(2));
                 }
             }
             a if a.starts_with("DrawAlign:") => {
@@ -1416,22 +1431,22 @@ impl SheetApp {
                 self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ToggleShadow);
             }
             "DrawTextBold" => {
-                self.tb_mutate_selected("切换形状文字粗体", |tb| tb.bold = !tb.bold);
+                self.tb_mutate_selected_text("切换形状文字粗体", |tb| tb.bold = !tb.bold);
             }
             "DrawTextItalic" => {
-                self.tb_mutate_selected("切换形状文字斜体", |tb| tb.italic = !tb.italic);
+                self.tb_mutate_selected_text("切换形状文字斜体", |tb| tb.italic = !tb.italic);
             }
             "DrawTextUnderline" => {
-                self.tb_mutate_selected("切换形状文字下划线", |tb| tb.underline = !tb.underline);
+                self.tb_mutate_selected_text("切换形状文字下划线", |tb| tb.underline = !tb.underline);
             }
             "DrawTextSizeUp" => {
-                self.tb_mutate_selected("增大形状字号", |tb| tb.size = (tb.size + 1.0).min(72.0));
+                self.tb_mutate_selected_text("增大形状字号", |tb| tb.size = (tb.size + 1.0).min(72.0));
             }
             "DrawTextSizeDown" => {
-                self.tb_mutate_selected("减小形状字号", |tb| tb.size = (tb.size - 1.0).max(6.0));
+                self.tb_mutate_selected_text("减小形状字号", |tb| tb.size = (tb.size - 1.0).max(6.0));
             }
             "DrawTextWrap" => {
-                self.tb_mutate_selected("切换形状自动换行", |tb| tb.wrap = !tb.wrap);
+                self.tb_mutate_selected_text("切换形状自动换行", |tb| tb.wrap = !tb.wrap);
             }
             "DrawBringFront" => {
                 self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::BringToFront);

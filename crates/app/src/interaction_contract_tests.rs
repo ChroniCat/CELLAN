@@ -1576,6 +1576,168 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
 }
 
 // ============================================================================
+// Additional focus and chart data-source regressions
+// ============================================================================
+
+#[test]
+fn interaction_contract_chart_source_follows_document_sheet_and_chart_identity() {
+    use crate::chart_ui::ChartStudioTab;
+
+    let mut fx = DirtyFinanceSheetFixture::new("contract-chart-source-identity", 1.0);
+    let pos = fx.chart_rect(0).center();
+    let _ = fx.double_click_pos(pos, Modifiers::NONE);
+    fx.app.chart_studio.active_tab = ChartStudioTab::Data;
+    let _ = fx.settle(2);
+    let original = fx.app.wb.sheet(0).charts[0].source_range.clone();
+    assert_eq!(fx.app.chart_studio.source_edit_buf, original);
+    let old_doc = fx.app.doc_uid;
+    let mut other = fx.app.wb.sheet(0).charts[0].clone();
+    other.source_range = "A1:B4".into();
+    fx.app.chart_studio.source_edit_buf = "D8:E14".into();
+    fx.app.chart_studio.source_edit_dirty = true;
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "D8:E14", "重绘不能覆盖编辑中的输入");
+
+    fx.app.open_in_new_tab(PathBuf::new());
+    let _ = fx.settle(1);
+    assert_ne!(fx.app.doc_uid, old_doc);
+    assert!(fx.app.chart_studio.source_edit_buf.is_empty());
+    assert!(!fx.app.chart_studio.source_edit_dirty);
+    // 刻意复用相同的图表 UID 和下标，只有工作簿/工作表身份不同。
+    assert_eq!(fx.app.insert_chart_in_memory(other), Some(0));
+    let out = fx.settle(2);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:B4");
+    assert!(find_text_rect(&out.shapes, "源数据区域", true).is_some());
+
+    // 同一槽位替换图表，即便源范围相同，也必须丢弃前一个对象的草稿。
+    fx.app.chart_studio.source_edit_buf = "Z1:Z3".into();
+    fx.app.chart_studio.source_edit_dirty = true;
+    fx.app.wb.sheets[0].charts[0].uid = sheetcore::charts::ChartUid::next();
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:B4");
+    assert!(!fx.app.chart_studio.source_edit_dirty);
+    assert!(fx.app.mutate_chart_at(0, "更改图表数据区域", |chart| {
+        chart.source_range = "A1:C5".into();
+        true
+    }));
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:C5");
+    assert!(fx.app.apply_undo(false));
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:B4");
+    assert!(fx.app.apply_undo(true));
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:C5");
+
+    fx.app.switch_tab(0);
+    let _ = fx.settle(2);
+    let pos = fx.chart_rect(0).center();
+    let _ = fx.double_click_pos(pos, Modifiers::NONE);
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, original);
+    assert_eq!(fx.app.wb.sheet(0).charts[0].source_range, original);
+
+    // 改变层级但保留同一图表时，编辑中的范围必须跟随图表。
+    let mut second = fx.app.wb.sheet(0).charts[0].clone();
+    second.uid = sheetcore::charts::ChartUid::next();
+    fx.app.wb.sheets[0].charts.push(second);
+    fx.app.chart_studio.source_edit_buf = "A1:C3".into();
+    fx.app.chart_studio.source_edit_dirty = true;
+    fx.app.reorder_chart(0, true);
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Chart(1));
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "A1:C3");
+    assert!(fx.app.chart_studio.source_edit_dirty);
+}
+
+#[test]
+fn interaction_contract_chart_source_rejects_missing_sheet_and_applies_valid_range() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-source-apply", 1.0);
+    let pos = fx.chart_rect(0).center();
+    let _ = fx.double_click_pos(pos, Modifiers::NONE);
+    fx.app.chart_studio.active_tab = crate::chart_ui::ChartStudioTab::Data;
+    let out = fx.settle(2);
+    let apply = find_text_rect(&out.shapes, "应用", true).unwrap().center();
+    let original = fx.app.wb.sheet(0).charts[0].clone();
+    let history = fx.app.undo.top_undo_id();
+    fx.app.chart_studio.source_edit_buf = "'已删除的工作表'!B2:D6".into();
+    let _ = fx.click_pos(apply, Modifiers::NONE);
+    assert!(fx.app.status.contains("找不到图表数据源工作表"), "{}", fx.app.status);
+    assert_eq!(fx.app.undo.top_undo_id(), history);
+    assert_eq!(fx.app.wb.sheet(0).charts[0], original);
+
+    fx.app.chart_studio.source_edit_buf = "'明细源数据'!A1:D7".into();
+    let _ = fx.click_pos(apply, Modifiers::NONE);
+    let _ = fx.settle(1);
+    let changed = &fx.app.wb.sheet(0).charts[0];
+    assert_eq!(changed.source_range, "'明细源数据'!$A$1:$D$7");
+    assert_eq!(fx.app.chart_studio.source_edit_buf, changed.source_range);
+    assert_ne!(fx.app.undo.top_undo_id(), history);
+    assert!(fx.app.apply_undo(false));
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, original.source_range);
+
+    // 导入图表可能只有每个系列的引用。跨表时不得推断出虚构的单表范围。
+    assert!(fx.app.mutate_chart_at(0, "切换系列引用", |chart| {
+        chart.source_range.clear();
+        chart.series.truncate(1);
+        let series = &mut chart.series[0];
+        series.name_ref = "'明细源数据'!B1".into();
+        series.cat_ref = "'明细源数据'!A2:A7".into();
+        series.val_ref = "'明细源数据'!B2:B7".into();
+        series.size_ref.clear();
+        true
+    }));
+    let _ = fx.settle(1);
+    assert_eq!(fx.app.chart_studio.source_edit_buf, "'明细源数据'!A1:B7");
+    assert!(fx.app.mutate_chart_at(0, "切换系列引用", |chart| {
+        chart.series[0].val_ref = "'财务汇总'!C2:C7".into();
+        true
+    }));
+    let _ = fx.settle(1);
+    assert!(fx.app.chart_studio.source_edit_buf.is_empty());
+}
+
+#[test]
+fn interaction_contract_delete_sheet_clears_same_index_chart_focus_and_sidebar() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-sheet-identity", 1.0);
+    let mut other = fx.app.wb.sheet(0).charts[0].clone();
+    other.uid = sheetcore::charts::ChartUid::next();
+    other.title = "明细表图表".into();
+    fx.app.wb.sheets[1].charts.push(other);
+    let original_id = fx.app.wb.sheet(0).identity;
+    let other_id = fx.app.wb.sheet(1).identity;
+    let pos = fx.chart_rect(0).center();
+    let _ = fx.double_click_pos(pos, Modifiers::NONE);
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::ChartStudio), "删除前");
+    fx.app.ribbon_action("DeleteCurrentSheet", &fx.ctx);
+    fx.app.cancel_delete_sheet();
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Chart(0));
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::ChartStudio), "取消删除");
+    fx.app.ribbon_action("DeleteCurrentSheet", &fx.ctx);
+    assert!(fx.app.confirm_delete_sheet(), "{}", fx.app.status);
+
+    for (step, expected_id, redo) in [
+        ("删除", other_id, None),
+        ("撤销", original_id, Some(false)),
+        ("重做", other_id, Some(true)),
+    ] {
+        if let Some(redo) = redo {
+            fx.app.set_canvas_focus(CanvasFocus::Chart(0));
+            fx.app.open_non_ai_sidebar(RightSidebarSlot::ChartStudio);
+            assert!(fx.app.apply_undo(redo), "{step}: {}", fx.app.status);
+        }
+        assert_eq!(fx.app.wb.sheet(fx.app.sheet_idx).identity, expected_id, "{step}");
+        assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Grid, "{step}");
+        let _ = fx.settle(2);
+        fx.assert_single_sidebar_slot(None, step);
+        assert!(!crate::ribbon::ui::context_tab_visible(&fx.app, "TabSetChartTools"));
+        assert!(fx.app.chart_studio.source_edit_buf.is_empty());
+    }
+    assert_eq!(fx.app.wb.sheet(0).charts[0].title, "明细表图表");
+}
+
+// ============================================================================
 // Contract Test 4: Shared ui_kit TextEdit Context Menu + Chinese IME Enter Guard
 // ============================================================================
 
@@ -2377,6 +2539,18 @@ fn interaction_contract_dirty_sheet_capability_to_render_no_dead_controls() {
     // 2f) ShapeCapabilities UI gating in ShapeStudio: no dead controls across closed vs line vs deformable shapes
     // ArrowLine (open stroke, no fill/text/rotation/adj, supports arrows) -> Text tab auto-falls back to 0, Fill/Text/No-Outline hidden, Arrows visible
     fx.app.set_canvas_focus(CanvasFocus::shape_single(line_idx));
+    for id in ["DrawShapeFillMenu", "DrawEditText", "DrawTextBold", "DrawRotCw", "DrawResetAdj"] {
+        assert!(!fx.app.ctl_state(id).enabled, "箭头线不支持 {id}");
+    }
+    assert!(fx.app.ctl_state("DrawRotFlipH").enabled);
+    assert!(fx.app.ctl_state("DrawArrowBoth").enabled);
+    let line_before = fx.app.wb.sheet(0).textboxes[line_idx].clone();
+    let history = fx.app.undo.top_undo_id();
+    for action in ["ShapeFill:01FE03", "ShapeOutline:None", "DrawRotateCw", "DrawTextBold"] {
+        fx.app.ribbon_action(action, &fx.ctx);
+        assert_eq!(fx.app.wb.sheet(0).textboxes[line_idx], line_before, "{action}");
+        assert_eq!(fx.app.undo.top_undo_id(), history, "{action}");
+    }
     fx.app.dialogs.collab_chart_app.shape_studio_tab = 2;
     fx.app.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
     let out_line_studio = fx.settle(2);

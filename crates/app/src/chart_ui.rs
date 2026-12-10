@@ -10,7 +10,7 @@ use crate::{cell_name, chart_view, ui_kit, SheetApp};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::chart_engine::{
     analyze_selection, build_smart_chart, chart_has_visible_data_labels, chart_label_capabilities,
-    clear_all_data_labels, effective_label_position, enable_default_data_labels, infer_source_rect,
+    clear_all_data_labels, effective_label_position, enable_default_data_labels,
     pie_labels_use_callout, series_rgb, switch_row_column, theme_spec, ChartRecommendation,
     SelectionProfile,
 };
@@ -61,13 +61,24 @@ pub(crate) struct ChartCreateWizard {
     pub preview_chart: Chart,
 }
 
+// 表和图表的下标都可能被复用。ChartUid 的 PartialEq 用于内容比较，身份必须取 raw()。
+#[derive(PartialEq, Eq, Hash)]
+struct ChartSourceKey {
+    doc_uid: u64,
+    sheet_id: u64,
+    chart_uid: u64,
+    // 即使对象未切换，撤销、重做或重命名也可能改变引用。
+    range: String,
+}
+
 pub(crate) struct ChartStudioState {
     pub wizard: Option<ChartCreateWizard>,
     pub active_tab: ChartStudioTab,
     pub axis_tab: ChartAxisTab,
     pub selected_series: usize,
     pub source_edit_buf: String,
-    pub source_edit_key: Option<(usize, usize)>,
+    source_edit_key: Option<ChartSourceKey>,
+    source_edit_revision: u64,
     pub source_edit_dirty: bool,
     pub axis_bounds_warn: bool,
     pub new_ref_label: String,
@@ -92,6 +103,14 @@ pub(crate) struct ChartStudioState {
     pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
 }
 
+impl ChartStudioState {
+    pub(crate) fn clear_source_editor(&mut self) {
+        self.source_edit_key = None;
+        self.source_edit_buf.clear();
+        self.source_edit_dirty = false;
+    }
+}
+
 impl Default for ChartStudioState {
     fn default() -> Self {
         Self {
@@ -101,6 +120,7 @@ impl Default for ChartStudioState {
             selected_series: 0,
             source_edit_buf: String::new(),
             source_edit_key: None,
+            source_edit_revision: 0,
             source_edit_dirty: false,
             axis_bounds_warn: false,
             new_ref_label: "目标线".into(),
@@ -632,6 +652,24 @@ fn collect_chart_source_rects(
         }
     }
     Some(out)
+}
+
+// 多表系列无法用单个区域表示，不能把不同表的坐标拼接成一个可提交的范围。
+fn inferred_editor_range(chart: &Chart, sheets: &[sheetcore::Sheet], active: usize) -> Option<String> {
+    let refs = collect_chart_source_rects(chart, sheets, active)?;
+    if refs.len() != 1 {
+        return None;
+    }
+    let (si, areas) = refs.into_iter().next()?;
+    let bounds = areas.into_iter().reduce(|a, b| {
+        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+    })?;
+    let area = sheetcore::table::a1(bounds);
+    Some(if si == active {
+        area
+    } else {
+        format!("'{}'!{area}", sheets[si].name.replace('\'', "''"))
+    })
 }
 
 impl SheetApp {
@@ -2134,17 +2172,36 @@ impl SheetApp {
         let mut trigger_refresh_refs = false;
 
         let chart_snapshot = self.wb.sheet(self.sheet_idx).charts[ci].clone();
-        if self.chart_studio.source_edit_key != Some((self.sheet_idx, ci)) {
-            self.chart_studio.source_edit_key = Some((self.sheet_idx, ci));
-            self.chart_studio.source_edit_dirty = false;
-            self.chart_studio.axis_bounds_warn = false;
-            self.chart_studio.source_edit_buf = if !chart_snapshot.source_range.is_empty() {
-                chart_snapshot.source_range.clone()
-            } else if let Some((_, rect)) = infer_source_rect(&chart_snapshot) {
-                sheetcore::table::a1(rect)
+        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        let chart_uid = chart_snapshot.uid.raw();
+        let binding = self.chart_studio.source_edit_key.as_ref();
+        let changed = binding.is_none_or(|key| {
+            key.doc_uid != self.doc_uid || key.sheet_id != sheet_id || key.chart_uid != chart_uid
+        });
+        // 没有显式范围时只在对象或文档版本变化时解析系列引用，不在每帧扫描所有系列。
+        let refresh = if chart_snapshot.source_range.is_empty() {
+            self.chart_studio.source_edit_revision != self.doc_gen
+        } else {
+            binding.is_some_and(|key| key.range != chart_snapshot.source_range)
+        };
+        if changed || refresh {
+            let range = if chart_snapshot.source_range.is_empty() {
+                inferred_editor_range(&chart_snapshot, &self.wb.sheets, self.sheet_idx).unwrap_or_default()
             } else {
-                String::new()
+                chart_snapshot.source_range.clone()
             };
+            self.chart_studio.source_edit_revision = self.doc_gen;
+            if changed || self.chart_studio.source_edit_key.as_ref().is_none_or(|key| key.range != range) {
+                self.chart_studio.source_edit_buf.clone_from(&range);
+                self.chart_studio.source_edit_key = Some(ChartSourceKey {
+                    doc_uid: self.doc_uid,
+                    sheet_id,
+                    chart_uid,
+                    range,
+                });
+                self.chart_studio.source_edit_dirty = false;
+                self.chart_studio.axis_bounds_warn = false;
+            }
         }
 
         let pal = crate::theme::palette();
@@ -2401,10 +2458,16 @@ impl SheetApp {
             let parsed = sheetcore::charts::parse_ref_rect(&txt)
                 .or_else(|| sheetcore::table::parse_a1(&txt).map(|r| (None, r)));
             if let Some((sh_opt, rect)) = parsed {
-                let target_idx = sh_opt
-                    .as_deref()
-                    .and_then(|n| self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(n)))
-                    .unwrap_or(self.sheet_idx);
+                let target_idx = match sh_opt {
+                    None => self.sheet_idx,
+                    Some(name) => {
+                        let Some(idx) = self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(&name)) else {
+                            self.set_status_warn(pick("找不到图表数据源工作表", "Chart source sheet not found"));
+                            return;
+                        };
+                        idx
+                    }
+                };
                 let sh_name = self.wb.sheets[target_idx].name.clone();
                 let rebuilt = build_smart_chart(
                     &self.wb.sheets[target_idx],
@@ -2417,7 +2480,7 @@ impl SheetApp {
                     self.wb.date_system,
                 );
                 if !rebuilt.series.is_empty() {
-                    self.mutate_chart_at(ci, "更改图表数据区域", |ch| {
+                    if self.mutate_chart_at(ci, "更改图表数据区域", |ch| {
                         let old_colors: Vec<_> = ch.series.iter().map(|s| s.color).collect();
                         ch.series = rebuilt.series;
                         for (i, s) in ch.series.iter_mut().enumerate() {
@@ -2427,12 +2490,13 @@ impl SheetApp {
                         }
                         ch.source_range = rebuilt.source_range;
                         true
-                    });
-                    self.status = if en {
-                        format!("Rebound data range to {txt}")
-                    } else {
-                        format!("已重新绑定数据区域 {txt}")
-                    };
+                    }) {
+                        self.status = if en {
+                            format!("Rebound data range to {txt}")
+                        } else {
+                            format!("已重新绑定数据区域 {txt}")
+                        };
+                    }
                 } else {
                     self.status = pick(
                         "该区域未解析出有效数值系列",
@@ -2841,19 +2905,28 @@ impl SheetApp {
         let en = is_en();
         ui.label(egui::RichText::new(pick("源数据区域", "Source Data Range")).strong().size(12.0));
         ui.horizontal(|ui| {
-            let r_src = ui.add(
-                egui::TextEdit::singleline(&mut self.chart_studio.source_edit_buf)
-                    .desired_width(156.0)
-                    .hint_text(pick("例如 A1:D12", "e.g. A1:D12")),
-            );
+            // egui 的光标、输入法与文本撤销状态也要跟随数据源切换。
+            let editor_id = ui.make_persistent_id(("chart_source", &self.chart_studio.source_edit_key));
+            let r_src = ui.push_id(editor_id, |ui| {
+                ui_kit::singleline_input(
+                    ui,
+                    &mut self.chart_studio.source_edit_buf,
+                    156.0,
+                    pick("例如 A1:D12", "e.g. A1:D12"),
+                )
+            }).inner;
             if r_src.changed() {
                 self.chart_studio.source_edit_dirty = true;
             }
-            if r_src.lost_focus() {
+            let submitted = ui_kit::text_edit_enter_submitted(ui, &r_src);
+            if r_src.lost_focus() || submitted {
                 self.flush_chart_pending_undo();
-                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if !esc_pressed && (enter_pressed || self.chart_studio.source_edit_dirty) {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.chart_studio.clear_source_editor();
+                } else if !ui_kit::text_edit_ime_busy(ui.ctx(), r_src.id)
+                    && !ui_kit::text_edit_context_menu_open(ui.ctx(), r_src.id)
+                    && (submitted || self.chart_studio.source_edit_dirty)
+                {
                     *trigger_apply_source = true;
                     self.chart_studio.source_edit_dirty = false;
                 }

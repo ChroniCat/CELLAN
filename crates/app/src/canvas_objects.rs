@@ -871,6 +871,21 @@ impl SheetApp {
             .collect()
     }
 
+    /// 混选时优先展示主对象的值，主对象不支持该属性时改用首个支持的对象。
+    pub(crate) fn tb_selected_supporting(
+        &self,
+        supports: impl Fn(sheetcore::textbox::ShapeCapabilities) -> bool,
+    ) -> Option<&sheetcore::textbox::TextBox> {
+        let primary = self.shape_at_sel()?;
+        if supports(primary.capabilities()) {
+            return Some(primary);
+        }
+        let shapes = &self.wb.sheet(self.sheet_idx).textboxes;
+        self.interaction.selected_shapes().iter()
+            .filter_map(|&i| shapes.get(i))
+            .find(|tb| supports(tb.capabilities()))
+    }
+
     /// 单选/取消选中形状，并经由单一画布焦点入口清理冲突对象与浮层。
     pub(crate) fn tb_select_single(&mut self, idx: Option<usize>) {
         match idx {
@@ -1029,16 +1044,27 @@ impl SheetApp {
         after.push(tb);
         let idx = after.len() - 1;
         let label = format!("插入{}", kind.label());
+        let hint = if kind.capabilities().uses_line_endpoints {
+            "拖动端点调整方向和长度，在「绘图工具」中设置线型和箭头"
+        } else {
+            "拖拽手柄变形、顶部圆柄旋转、双击直接输入文字，顶栏已激活「绘图工具」"
+        };
         self.tb_commit_shapes_vec(
-            &label,
-            before,
-            after,
-            Some(format!(
-                "已插入{}（拖拽手柄变形、顶部圆柄旋转、双击直接输入文字，顶栏已激活「绘图工具」）",
-                kind.label()
-            )),
+            &label, before, after, Some(format!("已插入{}（{hint}）", kind.label())),
         );
         self.tb_select_single(Some(idx));
+    }
+
+    pub(crate) fn tb_mutate_selected_text(
+        &mut self,
+        label: &str,
+        mut edit: impl FnMut(&mut sheetcore::textbox::TextBox),
+    ) {
+        self.tb_mutate_selected(label, |tb| {
+            if tb.capabilities().supports_text {
+                edit(tb);
+            }
+        });
     }
 
     /// 开启画布原地文字编辑（双击形状或按 F2/Enter 触发，零模态阻断）。
@@ -1050,7 +1076,7 @@ impl SheetApp {
         let Some(tb) = tbs.get(idx) else {
             return;
         };
-        if tb.kind.is_line_like() {
+        if !tb.capabilities().supports_text {
             self.status = "线条对象不支持文字，可点击「设置格式」调整线型与箭头".into();
             return;
         }
@@ -1082,8 +1108,10 @@ impl SheetApp {
         if !self.object_edit_allowed("编辑文本框") {
             return;
         }
-        if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx).cloned() {
-            self.dialogs.collab_chart_app.tb_dlg = Some((idx, tb));
+        if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx)
+            && tb.capabilities().supports_text
+        {
+            self.dialogs.collab_chart_app.tb_dlg = Some((idx, tb.clone()));
         }
     }
 
@@ -1133,6 +1161,30 @@ impl SheetApp {
         self.tb_commit_shapes_vec("修改文本框", before, after, Some("文本框已更新".into()));
     }
 
+    /// 功能区和兼容格式窗口使用相同的几何默认值，开放描边必须保留可见的轮廓。
+    fn tb_change_kind(tb: &mut sheetcore::textbox::TextBox, kind: sheetcore::textbox::ShapeKind) {
+        if tb.kind == kind {
+            return;
+        }
+        let old = tb.capabilities();
+        let caps = kind.capabilities();
+        tb.imported_guides = None;
+        tb.kind = kind;
+        (tb.adj1, tb.adj2) = kind.default_adjs();
+        (tb.head_arrow, tb.tail_arrow) = kind.default_arrows();
+        if !caps.supports_rotation {
+            tb.rot_deg = 0.0;
+        }
+        if !caps.supports_fill {
+            tb.fill = None;
+        } else if !old.supports_fill && tb.fill.is_none() {
+            tb.fill = Some([0xDE, 0xEB, 0xF7]);
+        }
+        if !caps.supports_no_outline && tb.line.is_none() {
+            tb.line = Some([0x2F, 0x55, 0x97]);
+        }
+    }
+
     /// 统一分发 WPS 形状快捷工具条 / 右键菜单 / 绘图工具页签 / 格式面板命令。
     pub(crate) fn tb_apply_quick_action(&mut self, act: crate::shape_ui::ShapeQuickAction) {
         use crate::shape_ui::ShapeQuickAction;
@@ -1149,23 +1201,8 @@ impl SheetApp {
             }
             ShapeQuickAction::ChangeKind(kind) => {
                 self.tb_record_recent(kind);
-                let (def_h, def_t) = kind.default_arrows();
-                let (def_a1, def_a2) = kind.default_adjs();
                 self.tb_mutate_selected(&format!("更改形状为{}", kind.label()), |tb| {
-                    let was_open = tb.kind.is_open_stroke();
-                    tb.kind = kind;
-                    tb.adj1 = def_a1;
-                    tb.adj2 = def_a2;
-                    if kind.is_line_like() {
-                        tb.head_arrow = def_h;
-                        tb.tail_arrow = def_t;
-                        tb.fill = None;
-                        if tb.line.is_none() {
-                            tb.line = Some([0x2F, 0x55, 0x97]);
-                        }
-                    } else if was_open && !kind.is_open_stroke() && tb.fill.is_none() {
-                        tb.fill = Some([0xDE, 0xEB, 0xF7]);
-                    }
+                    Self::tb_change_kind(tb, kind);
                 });
                 self.interaction.tb_change_picker = None;
             }
@@ -1173,27 +1210,34 @@ impl SheetApp {
                 if let Some(p) = crate::shape_ui::WPS_SHAPE_PRESETS.get(pidx) {
                     let label = format!("套用样式「{}」", p.label_zh);
                     self.tb_mutate_selected(&label, |tb| {
-                        if !tb.kind.is_open_stroke() {
+                        let caps = tb.capabilities();
+                        if caps.supports_fill {
                             tb.fill = p.fill;
                             tb.fill_alpha = p.fill_alpha;
                         }
-                        tb.line = p.line;
+                        if p.line.is_some() || caps.supports_no_outline {
+                            tb.line = p.line;
+                        }
                         tb.line_width_pt = p.line_width_pt;
-                        tb.color = p.text_color;
+                        if caps.supports_text {
+                            tb.color = p.text_color;
+                        }
                         tb.shadow = p.shadow;
                     });
                 }
             }
             ShapeQuickAction::SetFill(fill) => {
                 self.tb_mutate_selected("设置形状填充", |tb| {
-                    if !tb.kind.is_open_stroke() {
+                    if tb.capabilities().supports_fill {
                         tb.fill = fill;
                     }
                 });
             }
             ShapeQuickAction::SetLine(line) => {
                 self.tb_mutate_selected("设置形状轮廓", |tb| {
-                    tb.line = line;
+                    if line.is_some() || tb.capabilities().supports_no_outline {
+                        tb.line = line;
+                    }
                 });
             }
             ShapeQuickAction::SetLineWidth(w) => {
@@ -1215,8 +1259,10 @@ impl SheetApp {
             }
             ShapeQuickAction::SetArrows(head, tail) => {
                 self.tb_mutate_selected("设置线条箭头", |tb| {
-                    tb.head_arrow = head;
-                    tb.tail_arrow = tail;
+                    if tb.capabilities().supports_arrows {
+                        tb.head_arrow = head;
+                        tb.tail_arrow = tail;
+                    }
                 });
             }
             ShapeQuickAction::ToggleShadow => {
@@ -1226,14 +1272,14 @@ impl SheetApp {
             }
             ShapeQuickAction::Rotate90Cw => {
                 self.tb_mutate_selected("向右旋转 90°", |tb| {
-                    if !tb.kind.is_line_like() {
+                    if tb.capabilities().supports_rotation {
                         tb.rot_deg = (tb.rot_deg + 90.0).rem_euclid(360.0);
                     }
                 });
             }
             ShapeQuickAction::Rotate90Ccw => {
                 self.tb_mutate_selected("向左旋转 90°", |tb| {
-                    if !tb.kind.is_line_like() {
+                    if tb.capabilities().supports_rotation {
                         tb.rot_deg = (tb.rot_deg - 90.0).rem_euclid(360.0);
                     }
                 });
@@ -1250,16 +1296,23 @@ impl SheetApp {
             }
             ShapeQuickAction::ResetRotation => {
                 self.tb_mutate_selected("重置形状旋转", |tb| {
-                    tb.rot_deg = 0.0;
-                    tb.flip_h = false;
-                    tb.flip_v = false;
+                    if tb.capabilities().supports_rotation {
+                        tb.rot_deg = 0.0;
+                        tb.flip_h = false;
+                        tb.flip_v = false;
+                    }
                 });
             }
             ShapeQuickAction::ResetAdj => {
                 self.tb_mutate_selected("恢复形状默认形态", |tb| {
+                    let caps = tb.capabilities();
                     let (a1, a2) = tb.kind.default_adjs();
-                    tb.adj1 = a1;
-                    tb.adj2 = a2;
+                    if caps.supports_adj1 {
+                        tb.adj1 = a1;
+                    }
+                    if caps.supports_adj2 {
+                        tb.adj2 = a2;
+                    }
                 });
             }
             ShapeQuickAction::BringToFront => self.tb_reorder_selected(0),
@@ -1917,13 +1970,16 @@ impl SheetApp {
                             if sidx == idx {
                                 *slot = tb_draft.clone();
                             } else {
-                                if o.fill != tb_draft.fill && !slot.kind.is_open_stroke() {
+                                let caps = slot.capabilities();
+                                if caps.supports_fill && o.fill != tb_draft.fill {
                                     slot.fill = tb_draft.fill;
                                 }
-                                if o.fill_alpha != tb_draft.fill_alpha {
+                                if caps.supports_fill && o.fill_alpha != tb_draft.fill_alpha {
                                     slot.fill_alpha = tb_draft.fill_alpha;
                                 }
-                                if o.line != tb_draft.line {
+                                if o.line != tb_draft.line
+                                    && (tb_draft.line.is_some() || caps.supports_no_outline)
+                                {
                                     slot.line = tb_draft.line;
                                 }
                                 if (o.line_width_pt - tb_draft.line_width_pt).abs() > 0.001 {
@@ -1932,17 +1988,20 @@ impl SheetApp {
                                 if o.line_dash != tb_draft.line_dash {
                                     slot.line_dash = tb_draft.line_dash;
                                 }
-                                if o.head_arrow != tb_draft.head_arrow {
+                                if caps.supports_arrows && o.head_arrow != tb_draft.head_arrow {
                                     slot.head_arrow = tb_draft.head_arrow;
                                 }
-                                if o.tail_arrow != tb_draft.tail_arrow {
+                                if caps.supports_arrows && o.tail_arrow != tb_draft.tail_arrow {
                                     slot.tail_arrow = tb_draft.tail_arrow;
                                 }
                                 if o.shadow != tb_draft.shadow {
                                     slot.shadow = tb_draft.shadow;
                                 }
-                                if (o.rot_deg - tb_draft.rot_deg).abs() > 0.01 && !slot.kind.is_line_like() {
+                                if caps.supports_rotation && (o.rot_deg - tb_draft.rot_deg).abs() > 0.01 {
                                     slot.rot_deg = tb_draft.rot_deg;
+                                }
+                                if !caps.supports_text {
+                                    continue;
                                 }
                                 if o.color != tb_draft.color {
                                     slot.color = tb_draft.color;
@@ -2014,63 +2073,57 @@ impl SheetApp {
                         for k in sheetcore::textbox::ShapeKind::ALL {
                             let lbl = if en { k.label_en() } else { k.label() };
                             if ui.selectable_label(d.kind == k, lbl).clicked() {
-                                d.kind = k;
-                                let (a1, a2) = k.default_adjs();
-                                d.adj1 = a1;
-                                d.adj2 = a2;
+                                Self::tb_change_kind(&mut d, k);
                             }
                         }
                     });
             });
-            ui_kit::field(ui, if en { "Text" } else { "文字" }, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut d.text)
-                        .desired_rows(3)
-                        .desired_width(320.0)
-                        .hint_text(if en {
-                            "Multiple lines supported"
-                        } else {
-                            "可以分多行"
-                        }),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui_kit::field(ui, if en { "Size" } else { "字号" }, |ui| {
-                    let mut v = d.size as f64;
-                    if ui_kit::spin(ui, &mut v, 6.0, 72.0, 1.0, 64.0) {
-                        d.size = v as f32;
+            let caps = d.capabilities();
+            if caps.supports_text {
+                ui_kit::field(ui, if en { "Text" } else { "文字" }, |ui| {
+                    ui_kit::multiline_input(
+                        ui, &mut d.text, 320.0, 3,
+                        if en { "Multiple lines supported" } else { "可以分多行" },
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui_kit::field(ui, if en { "Size" } else { "字号" }, |ui| {
+                        let mut v = d.size as f64;
+                        if ui_kit::spin(ui, &mut v, 6.0, 72.0, 1.0, 64.0) {
+                            d.size = v as f32;
+                        }
+                    });
+                    ui.checkbox(&mut d.bold, if en { "Bold" } else { "粗体" });
+                    ui.checkbox(&mut d.italic, if en { "Italic" } else { "斜体" });
+                    ui.checkbox(&mut d.underline, if en { "Underline" } else { "下划线" });
+                    ui.checkbox(&mut d.wrap, if en { "Wrap Text" } else { "自动换行" });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(if en { "Align" } else { "水平" }).size(12.0).weak());
+                    for (v, name) in if en {
+                        [(0u8, "Left"), (1, "Center"), (2, "Right")]
+                    } else {
+                        [(0u8, "左"), (1, "中"), (2, "右")]
+                    } {
+                        if ui.radio(d.align == v, name).clicked() {
+                            d.align = v;
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(if en { "V-Align" } else { "垂直" }).size(12.0).weak());
+                    for (v, name) in if en {
+                        [(0u8, "Top"), (1, "Mid"), (2, "Bot")]
+                    } else {
+                        [(0u8, "顶"), (1, "中"), (2, "底")]
+                    } {
+                        if ui.radio(d.v_align == v, name).clicked() {
+                            d.v_align = v;
+                        }
                     }
                 });
-                ui.checkbox(&mut d.bold, if en { "Bold" } else { "粗体" });
-                ui.checkbox(&mut d.italic, if en { "Italic" } else { "斜体" });
-                ui.checkbox(&mut d.underline, if en { "Underline" } else { "下划线" });
-                ui.checkbox(&mut d.wrap, if en { "Wrap Text" } else { "自动换行" });
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if en { "Align" } else { "水平" }).size(12.0).weak());
-                for (v, name) in if en {
-                    [(0u8, "Left"), (1, "Center"), (2, "Right")]
-                } else {
-                    [(0u8, "左"), (1, "中"), (2, "右")]
-                } {
-                    if ui.radio(d.align == v, name).clicked() {
-                        d.align = v;
-                    }
-                }
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(if en { "V-Align" } else { "垂直" }).size(12.0).weak());
-                for (v, name) in if en {
-                    [(0u8, "Top"), (1, "Mid"), (2, "Bot")]
-                } else {
-                    [(0u8, "顶"), (1, "中"), (2, "底")]
-                } {
-                    if ui.radio(d.v_align == v, name).clicked() {
-                        d.v_align = v;
-                    }
-                }
-            });
+            }
             ui.add_space(2.0);
-            let swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>| {
+            let swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>, allow_none: bool| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::Vec2::new(if en { 84.0_f32 } else { 64.0_f32 }, 20.0),
@@ -2079,7 +2132,7 @@ impl SheetApp {
                             ui.label(egui::RichText::new(title).size(12.0).weak());
                         },
                     );
-                    if ui.radio(cur.is_none(), if en { "None" } else { "无" }).clicked() {
+                    if allow_none && ui.radio(cur.is_none(), if en { "None" } else { "无" }).clicked() {
                         *cur = None;
                     }
                     for c in [
@@ -2119,12 +2172,10 @@ impl SheetApp {
                     }
                 });
             };
-            let mut fill = d.fill;
-            swatch_row(ui, if en { "Fill" } else { "填充" }, &mut fill);
-            d.fill = fill;
-            let mut line = d.line;
-            swatch_row(ui, if en { "Border" } else { "边框" }, &mut line);
-            d.line = line;
+            if caps.supports_fill {
+                swatch_row(ui, if en { "Fill" } else { "填充" }, &mut d.fill, true);
+            }
+            swatch_row(ui, if en { "Border" } else { "边框" }, &mut d.line, caps.supports_no_outline);
             ui_kit::footer(ui, |ui| {
                 if ui_kit::secondary_button(
                     ui,
@@ -2644,6 +2695,120 @@ mod drag_drop_image_tests {
         });
         let _ = ctx.run(raw_txt, |ctx| app.open_dropped_workbooks(ctx));
         assert!(app.status.contains("无法作为工作簿打开"), "{}", app.status);
+    }
+
+    #[test]
+    fn shape_ribbon_capabilities_gate_all_variants_and_mixed_selection() {
+        use sheetcore::textbox::{ShapeArrowEnd, ShapeKind};
+
+        let _env = crate::test_env::TestEnv::new("shape-ribbon-capabilities");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        // 对照 XML 控件 ID 核对全部变体，含大括号、折线等能力组合。
+        for kind in ShapeKind::ALL {
+            app.ribbon_action(&format!("InsertShape:{}", kind.tag()), &ctx);
+            let caps = kind.capabilities();
+            for (id, expected) in [
+                ("DrawShapeFillMenu", caps.supports_fill),
+                ("DrawEditText", caps.supports_text),
+                ("EditTextBox", caps.supports_text),
+                ("DrawTextColorMenu", caps.supports_text),
+                ("DrawTextBold", caps.supports_text),
+                ("DrawTextItalic", caps.supports_text),
+                ("DrawTextUnderline", caps.supports_text),
+                ("DrawTextWrap", caps.supports_text),
+                ("DrawTextSizeUp", caps.supports_text),
+                ("DrawTextSizeDown", caps.supports_text),
+                ("DrawAlignHMenu", caps.supports_text),
+                ("DrawAlignVMenu", caps.supports_text),
+                ("DrawRotCw", caps.supports_rotation),
+                ("DrawRotCcw", caps.supports_rotation),
+                ("DrawRotReset", caps.supports_rotation),
+                ("DrawRotFlipH", true),
+                ("DrawRotFlipV", true),
+                ("DrawArrowBoth", caps.supports_arrows),
+                ("DrawArrowNone", caps.supports_arrows),
+                ("DrawResetAdj", caps.supports_adj1 || caps.supports_adj2),
+                ("DrawShapeOutlineMenu", true),
+            ] {
+                assert_eq!(app.ctl_state(id).enabled, expected, "{kind:?}: {id}");
+            }
+        }
+
+        let index = |kind| ShapeKind::ALL.iter().position(|&k| k == kind).unwrap();
+        let line = index(ShapeKind::ArrowLine);
+        let rect = index(ShapeKind::Rect);
+        app.tb_select_single(Some(line));
+        app.ribbon_action("DrawFlipH", &ctx);
+        assert!(app.wb.sheet(0).textboxes[line].flip_h);
+        let before = app.wb.sheet(0).textboxes.clone();
+        let undo = app.undo.top_undo_id();
+        for action in [
+            "ShapeOutline:None", "ShapeFill:112233", "DrawRotateCw", "DrawRotateCcw",
+            "DrawResetRot", "DrawEditText", "EditTextBox", "DrawTextBold", "DrawTextItalic",
+            "DrawTextUnderline", "DrawTextWrap", "DrawTextSizeUp", "DrawTextSizeDown",
+            "ShapeTextColor:ABCDEF", "DrawTextAlign:2", "DrawTextVAlign:2",
+        ] {
+            app.ribbon_action(action, &ctx);
+            assert_eq!(app.undo.top_undo_id(), undo, "{action}");
+        }
+        assert!(app.interaction.tb_inline_edit.is_none());
+        assert!(app.dialogs.collab_chart_app.tb_dlg.is_none());
+        app.tb_select_single(Some(rect));
+        app.ribbon_action("ShapeArrows:oval:triangle", &ctx);
+        assert_eq!(app.undo.top_undo_id(), undo);
+        assert_eq!(app.wb.sheet(0).textboxes, before);
+
+        // 主选为线条时，批量样式仍能处理矩形，且不能给线条写入隐藏属性。
+        app.focus_shape_multi(Some(line), vec![line, rect]);
+        assert!(!app.ctl_state("DrawEditText").enabled);
+        for id in ["DrawShapeFillMenu", "DrawTextBold", "DrawRotCw", "DrawArrowBoth"] {
+            assert!(app.ctl_state(id).enabled, "{id}");
+        }
+        for action in ["ShapeFill:112233", "ShapeOutline:None", "DrawTextBold", "DrawRotateCw"] {
+            app.ribbon_action(action, &ctx);
+        }
+        let shapes = &app.wb.sheet(0).textboxes;
+        assert_eq!(shapes[line], before[line]);
+        assert_eq!(shapes[rect].fill, Some([0x11, 0x22, 0x33]));
+        assert_eq!(shapes[rect].line, None);
+        assert!(shapes[rect].bold);
+        assert_eq!(shapes[rect].rot_deg, 90.0);
+        let before_arrows = shapes.clone();
+        app.focus_shape_multi(Some(rect), vec![line, rect]);
+        assert!(app.ctl_state("DrawArrowBoth").enabled);
+        app.ribbon_action("ShapeArrows:oval:triangle", &ctx);
+        assert_eq!(app.wb.sheet(0).textboxes[line].head_arrow, ShapeArrowEnd::Oval);
+        assert_eq!(app.wb.sheet(0).textboxes[rect], before_arrows[rect]);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).textboxes, before_arrows);
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).textboxes[line].head_arrow, ShapeArrowEnd::Oval);
+
+        // 旧格式窗口和功能区共用的类型变更不能在换回原类型时复活导入参数。
+        let brace = SheetApp::tb_build_default_shape(ShapeKind::LeftBrace, 2, 1);
+        let xml = sheetcore::textbox::new_drawing_xml(&[brace]).replace(
+            "<a:avLst/>",
+            r#"<a:avLst><a:gd name="adj3" fmla="val 12500"/></a:avLst>"#,
+        );
+        let mut draft = sheetcore::textbox::parse_drawing(&xml).remove(0);
+        assert!(draft.imported_guides.is_some());
+        SheetApp::tb_change_kind(&mut draft, ShapeKind::LeftBrace);
+        assert!(draft.imported_guides.is_some());
+        SheetApp::tb_change_kind(&mut draft, ShapeKind::Rect);
+        draft.line = None;
+        SheetApp::tb_change_kind(&mut draft, ShapeKind::LeftBrace);
+        assert!(draft.imported_guides.is_none());
+        assert!(draft.fill.is_none() && draft.line.is_some());
+        draft.rot_deg = 90.0;
+        SheetApp::tb_change_kind(&mut draft, ShapeKind::ArrowLine);
+        assert_eq!(draft.rot_deg, 0.0);
+        assert_eq!(draft.tail_arrow, ShapeArrowEnd::Triangle);
+        SheetApp::tb_change_kind(&mut draft, ShapeKind::Rect);
+        assert_eq!((draft.head_arrow, draft.tail_arrow), (ShapeArrowEnd::None, ShapeArrowEnd::None));
     }
 
     #[test]

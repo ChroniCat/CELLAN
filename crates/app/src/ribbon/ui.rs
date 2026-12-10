@@ -2504,6 +2504,12 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
     let max_height = (bounds.height() - margin.y).clamp(1.0, 390.0);
     let (width, scroll_key) = match &p.kind {
         PopupKind::Menu(m) => {
+            // 打开调色板后可能通过快捷键切换选区，不能继续给新选区展示失效的命令。
+            if m.ctl.id.starts_with("Draw") && !app.ctl_state(&m.ctl.id).enabled {
+                app.chrome.ribbon_popup = None;
+                app.chrome.ribbon_sub = None;
+                return;
+            }
             let w = match m.ctl.id.as_str() {
                 "InsertShapesMenu" | "DrawInsertShapesMenu" | "DrawChangeShapeMenu" => 348.0,
                 "DrawShapeStylesMenu" => 224.0,
@@ -2603,7 +2609,8 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 "DrawShapeFillMenu" => {
-                                    let cur_fill = app.shape_at_sel().and_then(|tb| tb.fill);
+                                    let cur_fill = app.tb_selected_supporting(|c| c.supports_fill)
+                                        .and_then(|tb| tb.fill);
                                     if let Some(choice) = crate::shape_ui::draw_color_palette(
                                         ui,
                                         cur_fill,
@@ -2622,7 +2629,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     if let Some(choice) = crate::shape_ui::draw_color_palette(
                                         ui,
                                         cur_line,
-                                        true,
+                                        app.tb_selected_supporting(|c| c.supports_no_outline).is_some(),
                                         crate::i18n::pick("无轮廓", "No Outline"),
                                     ) {
                                         fire = Some(match choice {
@@ -2648,7 +2655,8 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     );
                                 }
                                 "DrawTextColorMenu" => {
-                                    let cur_col = app.shape_at_sel().map(|tb| tb.color);
+                                    let cur_col = app.tb_selected_supporting(|c| c.supports_text)
+                                        .map(|tb| tb.color);
                                     if let Some(Some(c)) =
                                         crate::shape_ui::draw_color_palette(ui, cur_col, false, "")
                                     {
@@ -3666,6 +3674,48 @@ mod compact_tests {
             if tab == 4 { assert!(app.dialogs.formula.watch_open); }
             else { assert_eq!(app.wb.sheet(0).formula_of(2, 0), Some("=1+2")); }
         }
+    }
+
+    #[test]
+    fn shape_ribbon_palette_tracks_selection_and_hides_unsupported_no_outline() {
+        let _env = crate::test_env::TestEnv::new("shape-ribbon-palette");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ribbon_action("InsertShape:Rect", &ctx);
+        app.ribbon_action("InsertShape:ArrowLine", &ctx);
+        let open = |app: &mut SheetApp, id: &str| {
+            let menu = app.chrome.ribbon.find_menu(id).unwrap();
+            app.chrome.ribbon_popup = Some(Popup {
+                kind: PopupKind::Menu(menu),
+                pos: egui::pos2(40.0, 50.0),
+                opened_at: 0.0,
+            });
+        };
+        let render = |app: &mut SheetApp| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 720.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| popup(app, ui));
+            })
+        };
+        let no_outline = |out: &egui::FullOutput| out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == crate::i18n::pick("无轮廓", "No Outline"))
+        });
+
+        open(&mut app, "DrawShapeOutlineMenu");
+        let _ = render(&mut app);
+        assert!(!no_outline(&render(&mut app)));
+        assert!(app.chrome.ribbon_popup.is_some());
+        app.tb_select_single(Some(0));
+        assert!(no_outline(&render(&mut app)));
+        open(&mut app, "DrawShapeFillMenu");
+        let _ = render(&mut app);
+        assert!(app.chrome.ribbon_popup.is_some());
+        app.tb_select_single(Some(1));
+        let _ = render(&mut app);
+        assert!(app.chrome.ribbon_popup.is_none());
     }
 
     #[test]
