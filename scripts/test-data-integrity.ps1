@@ -17,6 +17,24 @@ try {
 
     $verifiedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     function Invoke-RequiredTests([string[]]$Target, [string[]]$Names) {
+        # Windows limits a process command line to 32,767 UTF-16 code units.
+        # Reserve space for both the cargo invocation and the test executable.
+        if (!$Names.Count) { throw "Empty data integrity inventory for $Target" }
+        $start = 0
+        $length = 0
+        for ($i = 0; $i -lt $Names.Count; $i++) {
+            $size = $Names[$i].Length + 3
+            if ($length + $size -gt 24000 -and $i -gt $start) {
+                Invoke-RequiredBatch -Target $Target -Names $Names[$start..($i - 1)]
+                $start = $i
+                $length = 0
+            }
+            $length += $size
+        }
+        Invoke-RequiredBatch -Target $Target -Names $Names[$start..($Names.Count - 1)]
+    }
+
+    function Invoke-RequiredBatch([string[]]$Target, [string[]]$Names) {
         # libtest accepts multiple substring filters. Verify every expected name
         # in its result as cargo also exits successfully when zero tests match.
         $output = @(& $cargo test --locked --offline @Target -- --test-threads=1 @Names)
