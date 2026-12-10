@@ -752,6 +752,11 @@ fn fam_ui_medium() -> FontFamily {
     F.get_or_init(|| FontFamily::Name("ui-medium".into())).clone()
 }
 
+fn fam_ui_medium_hinted() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("ui-medium-hinted".into())).clone()
+}
+
 fn fam_ui_italic() -> FontFamily {
     static F: OnceLock<FontFamily> = OnceLock::new();
     F.get_or_init(|| FontFamily::Name("ui-italic".into())).clone()
@@ -761,8 +766,9 @@ const MASK_DEFAULT_BOLD: u8 = 1 << 0;
 const MASK_UI_BOLD: u8 = 1 << 1;
 const MASK_UI_MEDIUM: u8 = 1 << 2;
 const MASK_UI_ITALIC: u8 = 1 << 3;
+const MASK_UI_MEDIUM_HINTED: u8 = 1 << 4;
 
-/// 按 `(UI_FONTS_GEN, system_fonts::generation())` 缓存四个常用 UI 字族是否存在，
+/// 按 `(UI_FONTS_GEN, system_fonts::generation())` 缓存常用 UI 字族是否存在，
 /// 消除每次调用 `ctx.fonts(|f| f.families())` 产生的 `Vec<FontFamily>` 堆分配。
 fn font_family_mask(ctx: &egui::Context) -> u8 {
     let key = (
@@ -789,6 +795,9 @@ fn font_family_mask(ctx: &egui::Context) -> u8 {
         }
         if fams.contains(&fam_ui_italic()) {
             m |= MASK_UI_ITALIC;
+        }
+        if fams.contains(&fam_ui_medium_hinted()) {
+            m |= MASK_UI_MEDIUM_HINTED;
         }
         m
     });
@@ -825,10 +834,16 @@ pub fn ui_bold_in(ctx: &egui::Context, size: f32) -> FontId {
     }
 }
 
-/// 500~600 中黑字重（拉丁走 Segoe UI Semibold 600，中文走 500 Medium / 微软雅黑 UI）。
-/// 小字号（12~13px）按钮/页签/文件名使用单遍原生渲染，彻底杜绝亚像素双描造成的竖画重影发虚。
+/// 500~600 中黑字重（拉丁走 Segoe UI Semibold 600，中文按物理像素自动选择）。
+/// 小物理像素（`< 16px`，如 100% DPI 下 12~14pt 按钮与弹窗标题）优先走 TrueType 提示字族
+/// `ui-medium-hinted`（拉丁 Semibold + 微软雅黑 UI），避免无 hinting 思源黑体在低 DPI 笔画粘连、
+/// 与相邻雅黑正文混骨；高 DPI（150%+）或大字号（`>= 16px`）使用 `ui-medium`。
 pub fn medium_in(ctx: &egui::Context, size: f32) -> FontId {
-    if font_family_mask(ctx) & MASK_UI_MEDIUM != 0 {
+    let m = font_family_mask(ctx);
+    let phys_px = size * ctx.pixels_per_point();
+    if phys_px < 16.0 && (m & MASK_UI_MEDIUM_HINTED != 0) {
+        FontId::new(size, fam_ui_medium_hinted())
+    } else if m & MASK_UI_MEDIUM != 0 {
         FontId::new(size, fam_ui_medium())
     } else {
         FontId::proportional(size)
@@ -4184,7 +4199,9 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let enabled = ui.is_enabled();
     let fg = if !enabled {
-        disabled_color(pal)
+        // `ui.disable()` 已对 painter 注入 50% `fade_to_color` 淡化；此处传全实色正文墨色，
+        // 避免再叠加 `disabled_color` 产生二次发灰（#A6A6A6 -> #D2D2D2）。
+        pal.text
     } else {
         pal.on_accent()
     };
@@ -4267,7 +4284,9 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
         w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
         let btn = egui::Button::new(
             RichText::new(label)
-                .color(if enabled { pal.text } else { pal.text_weak })
+                // `ui.disable()` 已自动对 painter 应用单次 `fade_to_color` 淡化，
+                // 不再预先降成 `pal.text_weak` 造成二次淡化发虚。
+                .color(pal.text)
                 .size(crate::tokens::text::BODY),
         )
         .corner_radius(6.0)
@@ -4838,9 +4857,15 @@ impl Dlg {
             (screen.height() - 24.0).max(420.0)
         };
         let slide_y = (1.0 - enter) * 3.0;
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let raw_y = (pos.y + slide_y).min((screen.bottom() - 40.0).max(screen.top() + 4.0));
         let draw_pos = egui::pos2(
-            pos.x,
-            (pos.y + slide_y).min((screen.bottom() - 40.0).max(screen.top() + 4.0)),
+            (pos.x * ppp).round() / ppp,
+            if enter >= 0.999 {
+                (raw_y * ppp).round() / ppp
+            } else {
+                raw_y
+            },
         );
         let out = egui::Area::new(id.with("area"))
             .order(egui::Order::Foreground)
@@ -5756,7 +5781,8 @@ fn compact_button_impl(ui: &mut egui::Ui, label: &str, danger: bool) -> Response
     let enabled = ui.is_enabled();
     let hover_border = if danger { pal.err_fg } else { pal.accent };
     let text_col = if !enabled {
-        pal.text_weak
+        // `ui.disable()` 已注入单次 `fade_to_color` 淡化，传 `pal.text` 保持清晰实色禁用对比度。
+        pal.text
     } else if danger {
         pal.err_fg
     } else {
@@ -8305,5 +8331,66 @@ mod state_tests {
             step(vec![enter_down, enter_up], &mut buf, &mut input_id),
             "非 IME 态按 Enter 应正常触发弹窗主确定按钮"
         );
+    }
+
+    #[test]
+    fn medium_in_routes_small_physical_pixels_to_hinted_family() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let stub = egui::FontData::from_static(crate::system_fonts::FONT_SANS_MEDIUM);
+        defs.font_data.insert("sys-ui-segoe-sb".into(), stub.clone().into());
+        defs.font_data.insert("sys-ui-msyh".into(), stub.clone().into());
+        defs.font_data.insert("noto-sans".into(), stub.into());
+        defs.families.insert(
+            FontFamily::Name("ui-medium".into()),
+            vec!["sys-ui-segoe-sb".into(), "sys-ui-msyh".into()],
+        );
+        crate::system_fonts::install(&ctx, defs);
+
+        let mut small_100 = FontId::proportional(12.0);
+        let mut title_100 = FontId::proportional(14.0);
+        let mut large_100 = FontId::proportional(16.0);
+        let mut small_150 = FontId::proportional(12.0);
+
+        let raw_100 = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(1.0),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_100, |ctx| {
+            small_100 = medium_in(ctx, 12.0);
+            title_100 = medium_in(ctx, 14.0);
+            large_100 = medium_in(ctx, 16.0);
+        });
+
+        let raw_150 = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(1.5),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_150, |ctx| {
+            small_150 = medium_in(ctx, 12.0);
+        });
+
+        assert_eq!(small_100.family, fam_ui_medium_hinted());
+        assert_eq!(title_100.family, fam_ui_medium_hinted());
+        assert_eq!(large_100.family, fam_ui_medium());
+        assert_eq!(small_150.family, fam_ui_medium());
     }
 }

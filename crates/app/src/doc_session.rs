@@ -198,6 +198,8 @@ pub(crate) fn opening_zoom(sheet_percent: u16) -> f32 {
 pub(crate) struct SheetViewState {
     pub(crate) sel: (u32, u32),
     pub(crate) sel_end: (u32, u32),
+    /// 合并区反向拖选或 Tab 移动活动格后，两个端点可能无法表达整个选区。
+    pub(crate) selection_bounds: Option<(u32, u32, u32, u32)>,
     pub(crate) extra_sel: Vec<(u32, u32, u32, u32)>,
     pub(crate) scroll: Vec2,
     pub(crate) zoom: f32,
@@ -212,6 +214,7 @@ impl Default for SheetViewState {
         Self {
             sel: (0, 0),
             sel_end: (0, 0),
+            selection_bounds: None,
             extra_sel: Vec::new(),
             scroll: Vec2::ZERO,
             zoom: 1.0,

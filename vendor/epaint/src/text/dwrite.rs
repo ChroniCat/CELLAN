@@ -1162,10 +1162,14 @@ mod win_impl {
 
             let em_size_px = em_size_dips * pixels_per_point;
             if pixels_per_point <= 1.25 && em_size_px <= 20.0 {
-                // At 100%–125% DPI for UI & spreadsheet grid sizes, prefer GDI_NATURAL:
-                // snaps both horizontal AND vertical stems (crucial for crisp currency digits 0-9 & '.')
-                // onto whole integer pixels without splitting 1px vertical stems into red/blue fringes,
-                // while preserving natural proportional advance widths.
+                // At 100%–125% DPI for UI & spreadsheet grid sizes, prefer GDI_NATURAL for
+                // TrueType-hinted fonts: snaps both horizontal AND vertical stems (crucial for
+                // crisp currency digits 0-9 & '.') onto whole integer pixels without splitting
+                // 1px vertical stems into red/blue fringes, while preserving natural proportional
+                // advance widths.
+                // Unhinted fonts (no TrueType gridfit in `gasp`, e.g. Noto Sans SC / Inter) return
+                // `NATURAL_SYMMETRIC` from DirectWrite — forcing them into `GDI_NATURAL` disables
+                // vertical anti-aliasing without any bytecode hints, collapsing dense CJK counters.
                 match rec_mode {
                     DWRITE_RENDERING_MODE_ALIASED => {
                         (DWRITE_RENDERING_MODE_ALIASED, DWRITE_MEASURING_MODE_GDI_CLASSIC)
@@ -1173,6 +1177,10 @@ mod win_impl {
                     DWRITE_RENDERING_MODE_GDI_CLASSIC => (
                         DWRITE_RENDERING_MODE_GDI_CLASSIC,
                         DWRITE_MEASURING_MODE_GDI_CLASSIC,
+                    ),
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC => (
+                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                        DWRITE_MEASURING_MODE_NATURAL,
                     ),
                     _ => (
                         DWRITE_RENDERING_MODE_GDI_NATURAL,
@@ -1953,6 +1961,63 @@ mod win_impl {
                         );
                         assert!(rast.width > 0 && rast.height > 0);
                     }
+                }
+            }
+        }
+
+        #[test]
+        fn dwrite_honors_natural_symmetric_for_unhinted_fonts_and_gdi_natural_for_hinted_ui_fonts()
+        {
+            let sys = dwrite_system().expect("DirectWrite system");
+
+            // 1. Unhinted bundled NotoSansSC-Medium (no TrueType gridfit in `gasp`) must stay in
+            //    NATURAL_SYMMETRIC at 100% DPI so vertical anti-aliasing is preserved.
+            let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let subset_path = manifest_dir
+                .join("..")
+                .join("..")
+                .join("assets")
+                .join("fonts")
+                .join("subset")
+                .join("NotoSansSC-Medium.subset.ttf");
+            assert!(
+                subset_path.exists(),
+                "expected bundled font at {}",
+                subset_path.display()
+            );
+            let bytes = std::fs::read(&subset_path).expect("read NotoSansSC-Medium subset");
+            let fd = FontData::from_owned(bytes);
+            let noto_face = DWriteFace::from_font_data(&fd).expect("NotoSansSC-Medium DWriteFace");
+            for &sz in &[12.0_f32, 14.0] {
+                assert_eq!(
+                    noto_face.select_modes(sys, sz, 1.0),
+                    (
+                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    ),
+                    "unhinted NotoSansSC-Medium @ {sz}px 100% DPI should use NATURAL_SYMMETRIC"
+                );
+            }
+
+            // 2. TrueType-hinted Windows UI fonts (`segoeui.ttf`, `msyh.ttc`) must continue to
+            //    use knife-edge GDI_NATURAL at 100% DPI.
+            for (path, label) in [
+                (r"C:\Windows\Fonts\segoeui.ttf", "Segoe UI"),
+                (r"C:\Windows\Fonts\msyh.ttc", "Microsoft YaHei"),
+            ] {
+                let Some(sys_fd) = load_font_file(path, 0) else {
+                    continue;
+                };
+                let face = DWriteFace::from_font_data(&sys_fd).expect("hinted UI DWriteFace");
+                for &sz in &[12.0_f32, 14.0] {
+                    assert_eq!(
+                        face.select_modes(sys, sz, 1.0),
+                        (
+                            DWRITE_RENDERING_MODE_GDI_NATURAL,
+                            DWRITE_MEASURING_MODE_GDI_NATURAL,
+                        ),
+                        "hinted {label} @ {sz}px 100% DPI should stay in GDI_NATURAL"
+                    );
                 }
             }
         }

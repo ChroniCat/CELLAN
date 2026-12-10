@@ -553,6 +553,49 @@ impl SheetApp {
         Some(header_ref_done)
     }
 
+    fn multi_whole_axis_selection_contains(&self, is_col: bool, idx: u32) -> bool {
+        let rects = self.sel_rects();
+        let spans: Vec<(u32, u32)> = if is_col {
+            rects
+                .iter()
+                .filter(|&&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000)
+                .map(|&(_, c1, _, c2)| (c1.min(c2), c1.max(c2)))
+                .collect()
+        } else {
+            rects
+                .iter()
+                .filter(|&&(_, c1, _, c2)| c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1)
+                .map(|&(r1, _, r2, _)| (r1.min(r2), r1.max(r2)))
+                .collect()
+        };
+        let is_multi = spans.len() > 1 || spans.iter().any(|&(lo, hi)| hi > lo);
+        is_multi && spans.iter().any(|&(lo, hi)| idx >= lo && idx <= hi)
+    }
+
+    fn autofit_header_divider_on_double_click(
+        &mut self,
+        ctx: &egui::Context,
+        is_col: bool,
+        idx: u32,
+    ) {
+        if is_col {
+            self.interaction.col_drag = None;
+        } else {
+            self.interaction.row_drag = None;
+        }
+        if self.multi_whole_axis_selection_contains(is_col, idx) {
+            if is_col {
+                self.autofit_sel_cols(ctx);
+            } else {
+                self.autofit_sel_rows(ctx);
+            }
+        } else if is_col {
+            self.autofit_col(ctx, idx);
+        } else {
+            self.autofit_row(ctx, idx);
+        }
+    }
+
     pub(super) fn handle_grid_headers(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, header_ref_done: bool, secondary_in_head: bool,
@@ -983,22 +1026,7 @@ impl SheetApp {
                                 );
                             }
                             if resp.double_clicked() {
-                                self.interaction.col_drag = None;
-                                let rects = self.sel_rects();
-                                let whole_col_spans: Vec<(u32, u32)> = rects
-                                    .iter()
-                                    .filter(|&&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000)
-                                    .map(|&(_, c1, _, c2)| (c1, c2))
-                                    .collect();
-                                let multi_whole_cols = whole_col_spans.len() > 1
-                                    || whole_col_spans.iter().any(|&(c1, c2)| c2 > c1);
-                                if multi_whole_cols
-                                    && whole_col_spans.iter().any(|&(c1, c2)| c >= c1 && c <= c2)
-                                {
-                                    self.autofit_sel_cols(ui.ctx());
-                                } else {
-                                    self.autofit_col(ui.ctx(), c);
-                                }
+                                self.autofit_header_divider_on_double_click(ui.ctx(), true, c);
                             }
                             return true;
                         }
@@ -1032,13 +1060,7 @@ impl SheetApp {
                                 );
                             }
                             if resp.double_clicked() {
-                                self.interaction.row_drag = None;
-                                let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                                if sr2 > sr1 && r >= sr1 && r <= sr2 && sc1 == 0 && sc2 >= 16_383 {
-                                    self.autofit_sel_rows(ui.ctx());
-                                } else {
-                                    self.autofit_row(ui.ctx(), r);
-                                }
+                                self.autofit_header_divider_on_double_click(ui.ctx(), false, r);
                             }
                             return true;
                         }

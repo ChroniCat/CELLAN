@@ -431,10 +431,11 @@ impl SheetApp {
                     for (g, (_, c)) in galleys.into_iter().zip(fonts.iter()) {
                         let w = g.size().x;
                         let gh = g.size().y;
+                        let vpad = ((rect.height() - gh) * 0.5).clamp(1.0, 3.0);
                         let y = if st.valign == 1 {
-                            rect.min.y + 3.0
+                            rect.min.y + vpad
                         } else if st.valign == 3 {
-                            rect.max.y - 3.0 - gh
+                            rect.max.y - vpad - gh
                         } else {
                             rect.center().y - gh / 2.0
                         };
@@ -580,10 +581,11 @@ impl SheetApp {
                         }
                     };
                     let gh = g.size().y;
+                    let vpad = ((rect.height() - gh) * 0.5).clamp(1.0, 4.0);
                     let y0 = if st.valign == 1 {
-                        rect.min.y + 4.0
+                        rect.min.y + vpad
                     } else if st.valign == 3 {
-                        rect.max.y - 4.0 - gh
+                        rect.max.y - vpad - gh
                     } else {
                         rect.center().y - gh / 2.0
                     };

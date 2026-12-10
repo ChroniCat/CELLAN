@@ -446,6 +446,27 @@ pub(crate) fn enrich_ui_families(definitions: &mut egui::FontDefinitions) {
     }
     definitions.families.insert(ui_medium_key, med);
 
+    // 100%–125% 低 DPI 小物理像素（<16px，如 12px/14px 按钮与弹窗标题）中文优先走带完整 TrueType
+    // 字节码提示的 `sys-ui-msyh`（微软雅黑 UI），拉丁保持 `sys-ui-segoe-sb`（Segoe UI Semibold），
+    // 避免无 hinting 的 500 字重思源黑体在 11–13px 物理像素下与相邻雅黑正文混骨、闭合腔体发糊。
+    if definitions.font_data.contains_key("sys-ui-msyh") {
+        let ui_medium_hinted_key = egui::FontFamily::Name("ui-medium-hinted".into());
+        let mut med_hinted = Vec::with_capacity(existing_med.len() + 4);
+        push_if_present(&mut med_hinted, "sys-ui-segoe-sb", definitions);
+        push_if_present(&mut med_hinted, "sys-ui-msyh", definitions);
+        push_if_present(&mut med_hinted, "noto-sans-medium", definitions);
+        for k in &existing_med {
+            push_if_present(&mut med_hinted, k, definitions);
+        }
+        for fb in ["inter", "noto-sans"] {
+            push_if_present(&mut med_hinted, fb, definitions);
+        }
+        for k in &prop_chain {
+            push_if_present(&mut med_hinted, k, definitions);
+        }
+        definitions.families.insert(ui_medium_hinted_key, med_hinted);
+    }
+
     let ui_italic_key = egui::FontFamily::Name("ui-italic".into());
     let mut italic = Vec::with_capacity(prop_chain.len() + 4);
     push_if_present(&mut italic, "sys-ui-segoe-i", definitions);
@@ -851,6 +872,24 @@ mod tests {
         assert!(
             pos_sb < pos_med && pos_med < pos_msyh && pos_msyh < pos_noto,
             "ui-medium 回退链顺序错误: {med:?}"
+        );
+
+        let med_hinted = defs
+            .families
+            .get(&egui::FontFamily::Name("ui-medium-hinted".into()))
+            .expect("ui-medium-hinted 必须在存在 sys-ui-msyh 时注册");
+        let h_sb = med_hinted
+            .iter()
+            .position(|k| k == "sys-ui-segoe-sb")
+            .unwrap();
+        let h_msyh = med_hinted.iter().position(|k| k == "sys-ui-msyh").unwrap();
+        let h_med = med_hinted
+            .iter()
+            .position(|k| k == "noto-sans-medium")
+            .unwrap();
+        assert!(
+            h_sb < h_msyh && h_msyh < h_med,
+            "ui-medium-hinted 回退链顺序错误: {med_hinted:?}"
         );
 
         let italic = defs
