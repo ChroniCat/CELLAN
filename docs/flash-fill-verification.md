@@ -111,6 +111,14 @@ $probe = Join-Path $PWD 'target/release/examples/flash_fill_probe.exe'
 & $probe stress 1048576 --stages
 ```
 
+## 重复填充和留空检查
+
+使用 `python -B -X utf8 scripts/flash_fill_edges.py --hosts cellan cellan_totals` 连续复测 20 轮，共 1,160 个用例。逐格核对预期后，2,480 次应填均正确，560 次应留空和 120 次目标公式保护均符合预期。1,080 次有变化的操作通过撤销和重做，全部用例通过保存重开。
+
+对下方四种十万行单格样本（`--mixed`、`--prose`、`--labels`、`--formulas`）再各运行 20 次，共验证 7,799,900 次预期写入和 200,000 次默认跳过的源列汇总。各轮规律与结果一致。这些数字统计重复执行中的单元格次数，不代表不同业务单据的覆盖量。
+
+客户端测试 `m6_flash_undo_then_fresh_shortcut_fills_every_matching_row` 在混排、双标签、经办人和自然句四类双示例上各执行 20 次快捷键与撤销循环。`m6_flash_dense_auto_fill_finishes_without_fixed_wait` 另核对一万行后台任务在撤销后重新执行时的每一行。两项都从快捷键处理入口重新推断，防止误用已完成状态跳过空白目标。
+
 ## 第二轮性能复测
 
 2026-12-10 以 `bf583947` 为基线，新旧核心都使用本轮扩展的压力探针和同一 bench 配置。每种场景交替运行新旧程序各 5 次，每次使用独立进程。耗时为规划与提交之和的中位数，峰值工作集为每个进程 Windows PeakWorkingSetSize 的中位数，包含造数和历史回放。所有测试逐行核对填充、撤销、重做以及源值、源公式。两版的首选规律、写入数、汇总跳过数和是否要求确认均一致。

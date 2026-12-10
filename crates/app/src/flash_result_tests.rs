@@ -91,6 +91,76 @@ fn click_when_ready(app: &mut SheetApp, ctx: &Context, label: &str, before_press
 }
 
 #[test]
+fn m6_flash_undo_then_fresh_shortcut_fills_every_matching_row() {
+    let _env = TestEnv::new("flash-undo-then-shortcut");
+    for (source, expected) in [
+        (
+            ["张三-研发", "李四（财务）", "王五-采购", "周六（人事）"],
+            ["研发", "财务", "采购", "人事"],
+        ),
+        (
+            [
+                "姓名：张三，部门：研发",
+                "姓名:李四,部门:财务",
+                "部门：采购，姓名：王五",
+                "赵六｜部门=人事",
+            ],
+            ["研发", "财务", "采购", "人事"],
+        ),
+        (
+            [
+                "本次采购由经办人：张三，提交申请。",
+                "办公用品由经办人：李四，提交申请。",
+                "经办人：王五，已完成付款。",
+                "项目验收完成，经办人：欧阳明月。",
+            ],
+            ["张三", "李四", "王五", "欧阳明月"],
+        ),
+        (
+            [
+                "张三今天报销差旅费",
+                "王五申请采购办公用品",
+                "上午由李四出面签约",
+                "这张订单转交给陈六处理",
+            ],
+            ["张三", "王五", "李四", "陈六"],
+        ),
+    ] {
+        let ctx = Context::default();
+        let mut app = fixture(&ctx, &source, expected[0]);
+        app.wb.sheet_mut(0).set(1, 1, text(expected[1]));
+        let depth = app.undo.depth().0;
+        // Re-infer from the same two examples each time. Redo alone wouldn't exercise
+        // stale completion markers or pattern selection after Undo.
+        for round in 0..20 {
+            app.sel = (2, 1);
+            app.sel_end = app.sel;
+            app.flash_fill_from_shortcut();
+            assert_eq!(app.undo.depth(), (depth + 1, 0), "{}", app.status);
+            for (row, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    app.wb.sheet(0).value(row as u32, 1),
+                    Value::text(*value),
+                    "round {round}, source {}, {}",
+                    source[row],
+                    app.status
+                );
+            }
+            assert!(app.apply_undo(false));
+            let sh = app.wb.sheet(0);
+            for row in 0..4 {
+                assert_eq!(sh.value(row, 0), Value::text(source[row as usize]));
+                if row < 2 {
+                    assert_eq!(sh.value(row, 1), Value::text(expected[row as usize]));
+                } else {
+                    assert!(sh.input_state(row, 1).is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn m6_flash_completed_auto_repeats_without_job_and_relearns_after_edit() {
     use crate::flash_fill::{ASYNC_ROWS, Request};
     use std::time::{Duration, Instant};
@@ -779,4 +849,23 @@ fn m6_flash_dense_auto_fill_finishes_without_fixed_wait() {
     );
     assert!(app.apply_undo(false));
     assert!(app.wb.sheet(0).input_state(last, 1).is_empty());
+
+    // Undo must invalidate the completed-range shortcut even for asynchronous jobs.
+    app.sel = (1, 1);
+    app.sel_end = app.sel;
+    app.flash_fill_from_shortcut();
+    assert!(app.editor.flash_job.is_some(), "{}", app.status);
+    let retry = Instant::now();
+    while app.editor.flash_job.is_some() || app.editor.flash_pending.is_some() {
+        assert!(retry.elapsed() < Duration::from_secs(15), "{}", app.status);
+        let _ = frame(&mut app, &ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.undo.depth(), (initial.0 + 1, 0), "{}", app.status);
+    for row in 1..=last {
+        assert_eq!(
+            app.wb.sheet(0).value(row, 1),
+            Value::Number((row + 1) as f64)
+        );
+    }
 }

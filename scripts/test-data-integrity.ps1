@@ -302,6 +302,7 @@ try {
         "flash_result_tests::m6_flash_split_choice_keeps_siblings_and_selected_sources",
         "flash_result_tests::m6_flash_cancel_after_validation_before_commit",
         "flash_result_tests::m6_flash_dense_auto_fill_finishes_without_fixed_wait",
+        "flash_result_tests::m6_flash_undo_then_fresh_shortcut_fills_every_matching_row",
         "flash_result_tests::m6_flash_completed_auto_repeats_without_job_and_relearns_after_edit",
         "flash_result_tests::m6_flash_small_retry_bounds_results_unmatched_and_history",
         "flash_result_tests::m6_flash_repeat_skips_unchanged_results_but_rechecks_styles_and_ownership",
