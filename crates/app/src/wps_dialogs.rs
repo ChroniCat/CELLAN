@@ -216,6 +216,7 @@ pub(crate) fn fmt_color_dropdown(
             .fixed_pos(egui::pos2(pos_x, pos_y))
             .show(ui.ctx(), |ui| {
                 ui_kit::popup_frame(ui.style())
+                    .shadow(ui_kit::popup_shadow(pal))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         let mut automatic = false;
@@ -579,6 +580,101 @@ mod checkbox_tests {
             }
         }
         crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn mini_toolbar_inline_color_palette_emits_live_preview_and_uses_popup_shadow() {
+        let _env = crate::test_env::TestEnv::new("mini-toolbar-live-preview");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let orig_dirty = app.wb.dirty;
+        let orig_gen = app.doc_gen;
+        let orig_style = app.current_style();
+        assert!(!app.undo.can_undo());
+
+        // Verify popup_shadow respects HighContrast invariance while diffusing in normal themes
+        let hc_pal = crate::theme::palette_for(crate::theme::AppTheme::HighContrast);
+        assert_eq!(ui_kit::popup_shadow(hc_pal), egui::epaint::Shadow::NONE);
+        let light_pal = crate::theme::palette_for(crate::theme::AppTheme::Light);
+        assert!(ui_kit::popup_shadow(light_pal).blur > 0);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let menu_rect = Rect::from_min_size(egui::pos2(300.0, 260.0), Vec2::new(200.0, 260.0));
+        app.interaction.ctx_menu = Some(crate::CtxMenuState {
+            kind: crate::CtxKind::Cell,
+            pos: menu_rect.min,
+            idx: 0,
+            frame: 1,
+            key: 0,
+            sub: None,
+            sub_key: 0,
+        });
+
+        let mut t = 0.0_f64;
+        let mut run_mini = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            t += 0.25;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.interaction.ctx_rects.clear();
+                    app.interaction.ctx_rects.push(menu_rect);
+                    app.draw_mini_toolbar(ctx, menu_rect);
+                },
+            )
+        };
+
+        // Open inline fill palette directly via mini toolbar temp mode (same state toggled by arrow click)
+        let font_pop_id = egui::Id::new("wps_mini_font_pop");
+        ctx.data_mut(|d| d.insert_temp(font_pop_id, (Some(1u64), 3u8)));
+        let _ = run_mini(&mut app, vec![]);
+        let out = run_mini(&mut app, vec![]);
+        assert!(
+            app.interaction.ctx_rects.len() >= 3,
+            "inline mini-toolbar color palette must register its rect into ctx_rects"
+        );
+
+        let green_col = Color32::from_rgb(0, 176, 80);
+        fn find_swatch(shape: &egui::Shape, target: Color32) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == target && r.rect.width() <= 20.0 && r.rect.height() <= 20.0 => {
+                    Some(r.rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find_swatch(s, target)),
+                _ => None,
+            }
+        }
+        let green_center = out
+            .shapes
+            .iter()
+            .find_map(|s| find_swatch(&s.shape, green_col))
+            .expect("inline mini-toolbar palette must paint green swatch");
+
+        // Hover green swatch -> sets LiveStylePreview.fill without mutating workbook
+        let _ = run_mini(&mut app, vec![egui::Event::PointerMoved(green_center)]);
+        let prev = crate::wps_menus::active_live_style_preview(&ctx)
+            .expect("hovering mini-toolbar fill palette must emit LiveStylePreview");
+        assert_eq!(prev.fill, Some([0, 176, 80]));
+        assert!(!prev.clear_fill);
+
+        // Move pointer off palette -> expires cleanly once stale by >1 pass
+        let _ = run_mini(&mut app, vec![egui::Event::PointerMoved(egui::pos2(1100.0, 700.0))]);
+        let _ = run_mini(&mut app, vec![egui::Event::PointerMoved(egui::pos2(1100.0, 700.0))]);
+        assert!(
+            crate::wps_menus::active_live_style_preview(&ctx).is_none(),
+            "unhovering mini-toolbar palette must expire preview"
+        );
+
+        // Zero mutation invariant
+        assert_eq!(app.wb.dirty, orig_dirty);
+        assert_eq!(app.doc_gen, orig_gen);
+        assert_eq!(app.current_style(), orig_style);
+        assert!(!app.undo.can_undo());
     }
 }
 
@@ -966,6 +1062,7 @@ pub(crate) fn draw_currency_picker(
             .fixed_pos(egui::pos2(pos_x, pos_y))
             .show(ui.ctx(), |ui| {
                 ui_kit::popup_frame(ui.style())
+                    .shadow(ui_kit::popup_shadow(pal))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         let inner_w = (pop_w - 16.0).max(180.0);
@@ -1201,12 +1298,23 @@ impl SheetApp {
         let mut act: Option<String> = None;
         let mut set_font: Option<String> = None;
         let mut set_size: Option<f32> = None;
-        let mut open_color: Option<(bool, egui::Pos2)> = None;
         let mut apply_fill_direct = false;
         let mut apply_font_direct = false;
+        let mut picked_fill: Option<Option<[u8; 3]>> = None;
+        let mut picked_font: Option<[u8; 3]> = None;
+        let prev_pop_mode = pop_mode;
 
         let tr = crate::i18n::pick;
         let pal = crate::theme::palette();
+        let paint_mini_sep = |ui: &mut egui::Ui| {
+            let (sr, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
+            let x = sr.center().x;
+            ui.painter().vline(
+                x,
+                (sr.top() + 2.0)..=(sr.bottom() - 2.0),
+                Stroke::new(1.0_f32, pal.chrome_separator()),
+            );
+        };
         let mini_id = egui::Id::new("wps_mini_toolbar");
         let mini_enter = ui_kit::anim_enter(ctx, mini_id.with(session));
         egui::Area::new(mini_id)
@@ -1214,12 +1322,13 @@ impl SheetApp {
             .fixed_pos(mini_rect.min + Vec2::new(0.0, (1.0 - mini_enter) * 3.0))
             .show(ctx, |ui| {
                 ui_kit::popup_frame(ui.style())
-                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .shadow(ui_kit::popup_shadow(pal))
+                    .inner_margin(egui::Margin::symmetric(7, 5))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(w - 14.0, h - 12.0));
+                        ui.set_min_size(Vec2::new(w - 14.0, h - 10.0));
                         ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
 
-                        // Row 1: 字体(74) + 字号(40) + A+(21) + A-(21) + B(22) + I(22) + U(22) = 222 + 12 = 234
+                        // Row 1: 字体(74) + 字号(40) + A+(22) + A-(22) | B(22) + I(22) + U(22)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let flabel = if cur.font.is_empty() {
@@ -1228,12 +1337,20 @@ impl SheetApp {
                                 cur.font.as_str()
                             };
                             let (fr, fresp) = ui.allocate_exact_size(Vec2::new(74.0, 22.0), Sense::click());
+                            if fresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
                             let f_hov = ui_kit::anim_hover(ui.ctx(), fresp.id.with("hov"), fresp.hovered() || pop_mode == 1);
+                            let f_border = if pop_mode == 1 || fresp.has_focus() {
+                                pal.accent
+                            } else {
+                                ui_kit::lerp_color(pal.card_border, pal.text_muted, f_hov)
+                            };
                             ui.painter().rect(
                                 fr,
                                 4.0,
                                 ui_kit::lerp_color(pal.grid_bg, pal.hover, f_hov),
-                                Stroke::new(1.0_f32, if pop_mode == 1 { pal.accent } else { pal.card_border }),
+                                Stroke::new(1.0_f32, f_border),
                                 egui::StrokeKind::Inside,
                             );
                             let font_label = Rect::from_min_max(
@@ -1247,18 +1364,32 @@ impl SheetApp {
                                 FontId::proportional(11.0),
                                 pal.text,
                             );
-                            ui_kit::caret(ui, egui::pos2(fr.right() - 7.0, fr.center().y), pal.text_muted);
+                            if pop_mode == 1 {
+                                ui_kit::caret_up(ui, egui::pos2(fr.right() - 7.0, fr.center().y), pal.accent);
+                            } else {
+                                ui_kit::caret(ui, egui::pos2(fr.right() - 7.0, fr.center().y), pal.text_muted);
+                            }
+                            ui_kit::focus_ring(ui, &fresp, fr, 4.0);
+                            ui_kit::a11y_name(&fresp, tr("字体", "Font"), true, Some(pop_mode == 1));
                             if fresp.on_hover_text(tr("字体", "Font")).clicked() {
                                 pop_mode = if pop_mode == 1 { 0 } else { 1 };
                             }
 
                             let (sr, sresp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
+                            if sresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
                             let s_hov = ui_kit::anim_hover(ui.ctx(), sresp.id.with("hov"), sresp.hovered() || pop_mode == 2);
+                            let s_border = if pop_mode == 2 || sresp.has_focus() {
+                                pal.accent
+                            } else {
+                                ui_kit::lerp_color(pal.card_border, pal.text_muted, s_hov)
+                            };
                             ui.painter().rect(
                                 sr,
                                 4.0,
                                 ui_kit::lerp_color(pal.grid_bg, pal.hover, s_hov),
-                                Stroke::new(1.0_f32, if pop_mode == 2 { pal.accent } else { pal.card_border }),
+                                Stroke::new(1.0_f32, s_border),
                                 egui::StrokeKind::Inside,
                             );
                             ui.painter().text(
@@ -1268,7 +1399,13 @@ impl SheetApp {
                                 FontId::proportional(11.0),
                                 pal.text,
                             );
-                            ui_kit::caret(ui, egui::pos2(sr.right() - 6.0, sr.center().y), pal.text_muted);
+                            if pop_mode == 2 {
+                                ui_kit::caret_up(ui, egui::pos2(sr.right() - 6.0, sr.center().y), pal.accent);
+                            } else {
+                                ui_kit::caret(ui, egui::pos2(sr.right() - 6.0, sr.center().y), pal.text_muted);
+                            }
+                            ui_kit::focus_ring(ui, &sresp, sr, 4.0);
+                            ui_kit::a11y_name(&sresp, tr("字号", "Font Size"), true, Some(pop_mode == 2));
                             if sresp.on_hover_text(tr("字号", "Font Size")).clicked() {
                                 pop_mode = if pop_mode == 2 { 0 } else { 2 };
                             }
@@ -1279,6 +1416,7 @@ impl SheetApp {
                             if ui_kit::small_on(ui, Icon::FontShrink, false, tr("减小字号", "Decrease Font Size")).clicked() {
                                 act = Some("ShrinkFont".into());
                             }
+                            paint_mini_sep(ui);
                             if ui_kit::text_toggle(ui, "B", cur.bold, tr("加粗", "Bold"), true, false, false).clicked() {
                                 act = Some("Bold".into());
                             }
@@ -1290,7 +1428,7 @@ impl SheetApp {
                             }
                         });
 
-                        // Row 2: Fill split(33) + FontColor split(33) + Border(22) + Align L/C/R(66) + Merge(22) + %(22) + ,(22) = 220 + gaps
+                        // Row 2: Fill split + FontColor split | Border | Align L/C/R | Merge + % + ,
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 1.5;
                             // Fill color split
@@ -1299,9 +1437,23 @@ impl SheetApp {
                             if fc_r.clicked() {
                                 apply_fill_direct = true;
                             }
-                            let fa_r = ui_kit::arrow_glyph_button(ui, Vec2::new(11.0, 22.0), pal.text_weak);
-                            if fa_r.clicked() {
-                                open_color = Some((false, fa_r.rect.left_bottom()));
+                            let fa_r = ui_kit::arrow_glyph_button(
+                                ui,
+                                Vec2::new(11.0, 22.0),
+                                if pop_mode == 3 { pal.accent } else { pal.text_weak },
+                            );
+                            if pop_mode == 3 {
+                                ui.painter().rect_stroke(
+                                    fa_r.rect,
+                                    3.0,
+                                    Stroke::new(1.0_f32, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui_kit::a11y_name(&fa_r, tr("选择填充颜色", "Choose Fill Color"), true, Some(pop_mode == 3));
+                            if fa_r.on_hover_text(tr("选择填充颜色", "Choose Fill Color")).clicked() {
+                                pop_mode = if pop_mode == 3 { 0 } else { 3 };
+                                self.chrome.color_popup = None;
                             }
 
                             // Font color split
@@ -1310,14 +1462,30 @@ impl SheetApp {
                             if fcr.clicked() {
                                 apply_font_direct = true;
                             }
-                            let far = ui_kit::arrow_glyph_button(ui, Vec2::new(11.0, 22.0), pal.text_weak);
-                            if far.clicked() {
-                                open_color = Some((true, far.rect.left_bottom()));
+                            let far = ui_kit::arrow_glyph_button(
+                                ui,
+                                Vec2::new(11.0, 22.0),
+                                if pop_mode == 4 { pal.accent } else { pal.text_weak },
+                            );
+                            if pop_mode == 4 {
+                                ui.painter().rect_stroke(
+                                    far.rect,
+                                    3.0,
+                                    Stroke::new(1.0_f32, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui_kit::a11y_name(&far, tr("选择字体颜色", "Choose Font Color"), true, Some(pop_mode == 4));
+                            if far.on_hover_text(tr("选择字体颜色", "Choose Font Color")).clicked() {
+                                pop_mode = if pop_mode == 4 { 0 } else { 4 };
+                                self.chrome.color_popup = None;
                             }
 
+                            paint_mini_sep(ui);
                             if ui_kit::small_on(ui, Icon::Border, false, tr("应用边框", "Borders")).clicked() {
                                 act = Some("BordersDefault".into());
                             }
+                            paint_mini_sep(ui);
                             if ui_kit::small_on(ui, Icon::AlignL, cur.halign == 1, tr("左对齐", "Align Left")).clicked() {
                                 act = Some("AlignLeft".into());
                             }
@@ -1327,6 +1495,7 @@ impl SheetApp {
                             if ui_kit::small_on(ui, Icon::AlignR, cur.halign == 3, tr("右对齐", "Align Right")).clicked() {
                                 act = Some("AlignRight".into());
                             }
+                            paint_mini_sep(ui);
                             let merge_checked = self.ctl_state("MergeCenter").checked;
                             if ui_kit::small_on(ui, Icon::Merge, merge_checked, tr("合并居中", "Merge & Center")).clicked() {
                                 act = Some("MergeCenter".into());
@@ -1341,7 +1510,7 @@ impl SheetApp {
                     });
             });
 
-        // 内联字体/字号下拉列表（同屏保护：框体注册进 self.ctx_rects，防止点选被当成外部关闭）
+        // 内联字体 / 字号 / 调色盘浮层（同屏保护：框体注册进 self.ctx_rects，防止点选被当成外部关闭）
         if pop_mode == 1 || pop_mode == 2 {
             let pop_w = if pop_mode == 1 { 132.0 } else { 68.0 };
             let pop_pos = egui::pos2(
@@ -1354,39 +1523,112 @@ impl SheetApp {
                 .fixed_pos(egui::pos2(pop_pos.x, pop_pos.y + (1.0 - pop_enter) * 3.0))
                 .show(ctx, |ui| {
                     ui_kit::popup_frame(ui.style())
+                        .shadow(ui_kit::popup_shadow(pal))
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
-                            ui_kit::style_list_scrollbar(ui);
-                            egui::ScrollArea::vertical()
-                                .max_height(180.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                if pop_mode == 1 {
-                                    for name in sheetcore::style::FONT_CHOICES {
-                                        let lbl = if name.is_empty() {
-                                            tr("默认（思源黑体）", "Default (Source Han)")
+                            ui.scope(|ui| {
+                                let base_widgets = ui.visuals().widgets.clone();
+                                ui_kit::style_list_scrollbar(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("wps_mini_toolbar_choices_scroll")
+                                    .max_height(180.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.visuals_mut().widgets = base_widgets;
+                                        if pop_mode == 1 {
+                                            for name in sheetcore::style::FONT_CHOICES {
+                                                let lbl = if name.is_empty() {
+                                                    tr("默认（思源黑体）", "Default (Source Han)")
+                                                } else {
+                                                    *name
+                                                };
+                                                if ui_kit::popup_item(ui, lbl, true, pop_w - 8.0).clicked() {
+                                                    set_font = Some((*name).to_string());
+                                                    pop_mode = 0;
+                                                }
+                                            }
                                         } else {
-                                            *name
-                                        };
-                                        if ui_kit::popup_item(ui, lbl, true, pop_w - 8.0).clicked() {
-                                            set_font = Some((*name).to_string());
-                                            pop_mode = 0;
+                                            for sz in MINI_SIZES {
+                                                let lbl = format!("{}", sz as i32);
+                                                if ui_kit::popup_item(ui, &lbl, true, pop_w - 8.0).clicked() {
+                                                    set_size = Some(sz);
+                                                    pop_mode = 0;
+                                                }
+                                            }
                                         }
-                                    }
-                                } else {
-                                    for sz in MINI_SIZES {
-                                        let lbl = format!("{}", sz as i32);
-                                        if ui_kit::popup_item(ui, &lbl, true, pop_w - 8.0).clicked() {
-                                            set_size = Some(sz);
-                                            pop_mode = 0;
-                                        }
-                                    }
-                                }
+                                    });
                             });
                         });
                 });
             self.interaction.ctx_rects.push(pr.response.rect);
+        } else if pop_mode == 3 || pop_mode == 4 {
+            let for_font = pop_mode == 4;
+            let pop_w = 228.0_f32;
+            let est_h = 264.0_f32;
+            let anchor_x = if for_font { mini_rect.left() + 42.0 } else { mini_rect.left() + 6.0 };
+            let below_y = mini_rect.bottom() + 4.0;
+            let pop_x = anchor_x.clamp(screen.left() + 6.0, (screen.right() - pop_w - 6.0).max(screen.left() + 6.0));
+            let pop_y = if below_y + est_h <= screen.bottom() - 6.0 {
+                below_y
+            } else {
+                (mini_rect.top() - est_h - 4.0).max(screen.top() + 6.0)
+            };
+            let cur_rgb = if for_font { Some(cur.color) } else { cur.fill };
+            let recent = self.clipboard.recent_colors.clone();
+            let mut clear_clicked = false;
+            let mut picked_rgb: Option<[u8; 3]> = None;
+            let mut hovered_color: Option<wps_chrome::ColorPaletteHover> = None;
+            let pop_enter = ui_kit::anim_enter(ctx, size_pop_id.with(pop_mode));
+            let pr = egui::Area::new(size_pop_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(pop_x, pop_y + (1.0 - pop_enter) * 3.0))
+                .show(ctx, |ui| {
+                    ui_kit::popup_frame(ui.style())
+                        .shadow(ui_kit::popup_shadow(pal))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(pop_w - 20.0);
+                            let mut on_hover = |ev: wps_chrome::ColorPaletteHover| {
+                                hovered_color = Some(ev);
+                            };
+                            wps_chrome::paint_wps_color_palette_with_hover(
+                                ui,
+                                cur_rgb,
+                                &recent,
+                                Some(if for_font {
+                                    tr("自动颜色", "Automatic")
+                                } else {
+                                    tr("无填充颜色", "No Fill")
+                                }),
+                                &mut clear_clicked,
+                                &mut picked_rgb,
+                                Some(&mut on_hover),
+                            );
+                        });
+                });
+            self.interaction.ctx_rects.push(pr.response.rect);
+            if clear_clicked {
+                crate::wps_menus::clear_live_style_preview(ctx);
+                if for_font {
+                    picked_font = Some([0, 0, 0]);
+                } else {
+                    picked_fill = Some(None);
+                }
+                pop_mode = 0;
+            } else if let Some(rgb) = picked_rgb {
+                crate::wps_menus::clear_live_style_preview(ctx);
+                if for_font {
+                    picked_font = Some(rgb);
+                } else {
+                    picked_fill = Some(Some(rgb));
+                }
+                pop_mode = 0;
+            } else {
+                wps_chrome::sync_color_palette_live_preview(ctx, for_font, hovered_color);
+            }
+        } else if matches!(prev_pop_mode, 3 | 4) {
+            crate::wps_menus::clear_live_style_preview(ctx);
         }
 
         ctx.data_mut(|d| d.insert_temp(font_pop_id, (session, pop_mode)));
@@ -1406,9 +1648,11 @@ impl SheetApp {
         if apply_font_direct {
             self.apply_font_color(self.clipboard.last_font_color);
         }
-        if let Some((for_font, p)) = open_color {
-            self.chrome.color_popup_pos = Some(p);
-            self.chrome.color_popup = Some(for_font);
+        if let Some(fill_opt) = picked_fill {
+            self.apply_fill_color(fill_opt);
+        }
+        if let Some(font_rgb) = picked_font {
+            self.apply_font_color(font_rgb);
         }
     }
 
@@ -3371,6 +3615,8 @@ impl SheetApp {
                     4 => {
                         // 填充 / 图案页签：双卡片并排（左背景色板 + 自定义色，右 18 种图案 + 图案色 + 填充示例）
                         let recent = self.clipboard.recent_colors.clone();
+                        let mut hovered_fill_preview: Option<Option<[u8; 3]>> = None;
+                        let mut hovered_pattern_preview: Option<u8> = None;
                         ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(286.0);
@@ -3388,16 +3634,33 @@ impl SheetApp {
                                         },
                                     );
                                     ui.add_space(4.0);
-                                    let mut clear = wps_chrome::palette_reset(
+                                    let reset_resp = wps_chrome::palette_reset(
                                         ui,
                                         tr("无背景色", "No Color"),
                                         !fill_mixed && self.dialogs.format.fmt_state.fill.is_none(),
-                                    )
-                                    .clicked();
+                                    );
+                                    if reset_resp.hovered() {
+                                        hovered_fill_preview = Some(None);
+                                    }
+                                    let mut clear = reset_resp.clicked();
                                     ui.add_space(4.0);
                                     let mut picked = None;
                                     let selected = if fill_mixed { None } else { self.dialogs.format.fmt_state.fill };
-                                    wps_chrome::paint_wps_color_palette(ui, selected, &recent, None, &mut clear, &mut picked);
+                                    let mut on_hover = |ev: wps_chrome::ColorPaletteHover| {
+                                        hovered_fill_preview = Some(match ev {
+                                            wps_chrome::ColorPaletteHover::Reset => None,
+                                            wps_chrome::ColorPaletteHover::Color(rgb) => Some(rgb),
+                                        });
+                                    };
+                                    wps_chrome::paint_wps_color_palette_with_hover(
+                                        ui,
+                                        selected,
+                                        &recent,
+                                        None,
+                                        &mut clear,
+                                        &mut picked,
+                                        Some(&mut on_hover),
+                                    );
                                     if clear {
                                         self.dialogs.format.fmt_state.fill = None;
                                         self.dialogs.format.fmt_touched.fill = true;
@@ -3462,6 +3725,7 @@ impl SheetApp {
                                                     ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
                                                 if resp.hovered() {
                                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                    hovered_pattern_preview = Some(idx);
                                                 }
                                                 let tip = if idx == 0 {
                                                     tr("无图案", "No Pattern")
@@ -3543,11 +3807,17 @@ impl SheetApp {
                                     ui.add_space(4.0);
                                     let (sample_rect, _) =
                                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                                    let sample_fill = hovered_fill_preview.unwrap_or_else(|| {
+                                        if fill_mixed { None } else { self.dialogs.format.fmt_state.fill }
+                                    });
+                                    let sample_pat = hovered_pattern_preview.unwrap_or_else(|| {
+                                        if pat_style_mixed { 0 } else { self.dialogs.format.fmt_state.pattern_style }
+                                    });
                                     paint_pattern_preview(
                                         ui.painter(),
                                         sample_rect.shrink(1.0),
-                                        if fill_mixed { None } else { self.dialogs.format.fmt_state.fill },
-                                        if pat_style_mixed { 0 } else { self.dialogs.format.fmt_state.pattern_style },
+                                        sample_fill,
+                                        sample_pat,
                                         self.dialogs.format.fmt_state.pattern_color,
                                         pal,
                                     );

@@ -5,6 +5,11 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2
 use std::path::PathBuf;
 
 use crate::ui_icons::{self, Icon};
+#[allow(unused_imports)]
+pub(crate) use crate::wps_menus::{
+    active_live_style_preview, clear_live_style_preview,
+    request_live_style_preview_expire_if_stale, set_live_style_preview, LiveStylePreview,
+};
 use crate::{tokens, ui_kit, CtxKind, CtxMenuState, SheetApp, TabSlot, SB};
 
 /// WPS 标准 10 个主题基色（浅→深自动插值生成 6×10 矩阵）
@@ -77,7 +82,16 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
     let pal = crate::theme::palette();
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(216.0), 24.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, 4.0, pal.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("pal_reset_hov"), resp.hovered());
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(r, 4.0, bg);
     }
     let sw = Rect::from_min_size(egui::pos2(r.left() + 6.0, r.center().y - 7.0), Vec2::splat(14.0));
     let is_none = lbl.contains("无") || lbl.contains("No ");
@@ -111,6 +125,14 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
     resp
 }
 
+/// Hover event emitted by [`paint_wps_color_palette_with_hover`] when the pointer rests
+/// over either the reset ("No Fill" / "Automatic") row or a concrete color swatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorPaletteHover {
+    Reset,
+    Color([u8; 3]),
+}
+
 /// 绘制可复用的 WPS 主题色、标准色与最近使用颜色。
 pub(crate) fn paint_wps_color_palette(
     ui: &mut egui::Ui,
@@ -120,9 +142,29 @@ pub(crate) fn paint_wps_color_palette(
     clear_clicked: &mut bool,
     picked: &mut Option<[u8; 3]>,
 ) {
+    paint_wps_color_palette_with_hover(ui, selected, recent, none_label, clear_clicked, picked, None);
+}
+
+/// 绘制可复用的 WPS 主题色、标准色与最近使用颜色，并在悬停色块/重置项时回调通知调用方（用于实时预览）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_wps_color_palette_with_hover(
+    ui: &mut egui::Ui,
+    selected: Option<[u8; 3]>,
+    recent: &[[u8; 3]],
+    none_label: Option<&str>,
+    clear_clicked: &mut bool,
+    picked: &mut Option<[u8; 3]>,
+    mut on_hover: Option<&mut dyn FnMut(ColorPaletteHover)>,
+) {
     if let Some(label) = none_label {
         let selected_reset = (label.contains("无") || label.contains("No ")) && selected.is_none();
-        if palette_reset(ui, label, selected_reset).clicked() {
+        let reset_resp = palette_reset(ui, label, selected_reset);
+        if reset_resp.hovered() {
+            if let Some(cb) = on_hover.as_deref_mut() {
+                cb(ColorPaletteHover::Reset);
+            }
+        }
+        if reset_resp.clicked() {
             *clear_clicked = true;
         }
         ui.add_space(4.0);
@@ -139,8 +181,25 @@ pub(crate) fn paint_wps_color_palette(
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                     let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                     let current = selected == Some(rgb);
-                    let border = if current || resp.has_focus() || resp.hovered() { pal.accent } else { pal.card_border };
-                    ui.painter().rect(rect, 2.0, color, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if let Some(cb) = on_hover.as_deref_mut() {
+                            cb(ColorPaletteHover::Color(rgb));
+                        }
+                    }
+                    let border = if current || resp.has_focus() || resp.hovered() {
+                        pal.accent
+                    } else {
+                        pal.card_border
+                    };
+                    let stroke_w = if resp.hovered() || current { 1.4_f32 } else { 1.0_f32 };
+                    ui.painter().rect(
+                        rect,
+                        2.5,
+                        color,
+                        Stroke::new(stroke_w, border),
+                        egui::StrokeKind::Inside,
+                    );
                     if current {
                         let mark = if egui::Rgba::from(color).intensity() > 0.18 { Color32::BLACK } else { Color32::WHITE };
                         let mid = rect.center();
@@ -188,6 +247,86 @@ pub(crate) fn paint_wps_color_palette(
             color_row(ui, recent);
         }
     });
+}
+
+/// Emit or expire a transient `LiveStylePreview` from a color-palette hover event.
+pub(crate) fn sync_color_palette_live_preview(
+    ctx: &egui::Context,
+    for_font: bool,
+    hovered: Option<ColorPaletteHover>,
+) {
+    if let Some(ev) = hovered {
+        let pass = ctx.cumulative_pass_nr();
+        let preview = match (for_font, ev) {
+            (true, ColorPaletteHover::Reset) => LiveStylePreview::for_font_color([0, 0, 0], pass),
+            (true, ColorPaletteHover::Color(rgb)) => LiveStylePreview::for_font_color(rgb, pass),
+            (false, ColorPaletteHover::Reset) => LiveStylePreview::for_clear_fill(pass),
+            (false, ColorPaletteHover::Color(rgb)) => LiveStylePreview::for_fill(rgb, pass),
+        };
+        set_live_style_preview(ctx, preview);
+    } else {
+        request_live_style_preview_expire_if_stale(ctx);
+    }
+}
+
+fn titlebar_mica_active_id() -> egui::Id {
+    egui::Id::new("cellan_titlebar_mica_active")
+}
+
+/// Record whether Win11 Mica translucency is active for the title bar in `ctx` temp data
+/// (zero `SheetApp` fields).
+#[allow(dead_code)]
+pub(crate) fn set_title_bar_mica_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(titlebar_mica_active_id(), active));
+}
+
+/// Query whether Win11 Mica translucency is currently active for the title bar.
+pub(crate) fn is_title_bar_mica_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(titlebar_mica_active_id()).unwrap_or(false))
+}
+
+/// Compute the title bar fill color for the current palette and Mica state.
+///
+/// - When `mica_active == false` OR `pal.theme.resolve() == AppTheme::HighContrast`, returns
+///   the exact opaque `pal.title_bg` (preserving full opaque fallback & HighContrast invariance).
+/// - When `mica_active == true` on Light / EyeCare / Dark, returns a translucent tinted surface
+///   that lets the Win11 DWM Mica backdrop shine through while keeping tab/caption contrast crisp.
+pub(crate) fn title_bar_bg_for_mica(pal: crate::theme::ThemePalette, mica_active: bool) -> Color32 {
+    let resolved = pal.theme.resolve();
+    if !mica_active || resolved == crate::theme::AppTheme::HighContrast {
+        return pal.title_bg;
+    }
+    let [r, g, b, _] = pal.title_bg.to_srgba_unmultiplied();
+    let alpha = match resolved {
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => 168,
+        crate::theme::AppTheme::EyeCare => 184,
+        crate::theme::AppTheme::Dark => 176,
+        crate::theme::AppTheme::HighContrast => 255,
+    };
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+/// Compute the title bar button hover fill, adapting cleanly for Mica translucency while
+/// remaining opaque when Mica is inactive or in HighContrast mode.
+pub(crate) fn title_bar_hover_for_mica(pal: crate::theme::ThemePalette, mica_active: bool) -> Color32 {
+    let resolved = pal.theme.resolve();
+    let opaque = match resolved {
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => {
+            Color32::from_rgb(208, 216, 228)
+        }
+        crate::theme::AppTheme::EyeCare => Color32::from_rgb(190, 211, 193),
+        crate::theme::AppTheme::Dark => Color32::from_rgb(31, 36, 46),
+        crate::theme::AppTheme::HighContrast => pal.hover_on_page,
+    };
+    if !mica_active || resolved == crate::theme::AppTheme::HighContrast {
+        return opaque;
+    }
+    let [r, g, b, _] = opaque.to_srgba_unmultiplied();
+    let alpha = match resolved {
+        crate::theme::AppTheme::Dark => 168,
+        _ => 172,
+    };
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 fn check_outside_dismiss(ctx: &egui::Context, pass_id: egui::Id, rects: &[Rect]) -> bool {
@@ -784,6 +923,165 @@ mod sheet_tab_tests {
             "clicking dismiss icon button on narrow viewport must clear the notice banner"
         );
     }
+
+    #[test]
+    fn color_palette_hover_emits_live_preview_and_unhover_expires_without_mutation() {
+        let _env = crate::test_env::TestEnv::new("wps-color-popup-live-preview");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let orig_dirty = app.wb.dirty;
+        let orig_gen = app.doc_gen;
+        let orig_style = app.current_style();
+        assert!(!app.undo.can_undo());
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let mut t = 0.0_f64;
+        let mut draw_popup = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            t += 0.25;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_color_popup(ctx),
+            )
+        };
+
+        // 1) Fill color popup: open & hover a swatch, then hover "No Fill", then unhover
+        let find_swatch_center = |out: &egui::FullOutput, target: Color32| -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, target: Color32) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Rect(r) if r.fill == target && r.rect.width() <= 20.0 && r.rect.height() <= 20.0 => {
+                        Some(r.rect.center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|s| walk(&s.shape, target))
+        };
+
+        app.chrome.color_popup_pos = Some(egui::pos2(60.0, 80.0));
+        app.chrome.color_popup = Some(false);
+        let _ = draw_popup(&mut app, vec![]);
+        let out = draw_popup(&mut app, vec![]);
+        let red_rgb = WPS_STANDARD_COLORS[1]; // [255, 0, 0]
+        let red_col = Color32::from_rgb(red_rgb[0], red_rgb[1], red_rgb[2]);
+        let red_center = find_swatch_center(&out, red_col)
+            .expect("standard red swatch must be painted");
+
+        let _ = draw_popup(&mut app, vec![egui::Event::PointerMoved(red_center)]);
+        let prev = active_live_style_preview(&ctx).expect("hovering fill swatch must emit LiveStylePreview");
+        assert_eq!(prev.fill, Some(red_rgb));
+        assert!(!prev.clear_fill);
+
+        // Hover "No Fill" / "无填充颜色" reset button
+        let reset_label = crate::i18n::pick("无填充颜色", "No Fill");
+        let (reset_rect, _, _) = text_rect(&out, reset_label).expect("reset row visible");
+        let _ = draw_popup(&mut app, vec![egui::Event::PointerMoved(reset_rect.center())]);
+        let clear_prev = active_live_style_preview(&ctx).expect("hovering No Fill must emit clear_fill preview");
+        assert!(clear_prev.clear_fill);
+        assert_eq!(clear_prev.fill, None);
+
+        // Move pointer away -> auto-expires once stale by >1 pass
+        let _ = draw_popup(&mut app, vec![egui::Event::PointerMoved(egui::pos2(900.0, 650.0))]);
+        let _ = draw_popup(&mut app, vec![egui::Event::PointerMoved(egui::pos2(900.0, 650.0))]);
+        assert!(active_live_style_preview(&ctx).is_none(), "unhovering color popup must expire preview");
+
+        // 2) Font color popup: hover blue swatch -> font_color preview
+        app.chrome.color_popup = Some(true);
+        let _ = draw_popup(&mut app, vec![]);
+        let fout = draw_popup(&mut app, vec![]);
+        let blue_rgb = WPS_STANDARD_COLORS[7]; // [0, 112, 192]
+        let blue_col = Color32::from_rgb(blue_rgb[0], blue_rgb[1], blue_rgb[2]);
+        let blue_center = find_swatch_center(&fout, blue_col)
+            .expect("standard blue swatch must be painted");
+        let _ = draw_popup(&mut app, vec![egui::Event::PointerMoved(blue_center)]);
+        let fprev = active_live_style_preview(&ctx).expect("hovering font swatch must emit font_color preview");
+        assert_eq!(fprev.font_color, Some(blue_rgb));
+        assert_eq!(fprev.fill, None);
+
+        // Zero mutation invariant
+        assert_eq!(app.wb.dirty, orig_dirty);
+        assert_eq!(app.doc_gen, orig_gen);
+        assert_eq!(app.current_style(), orig_style);
+        assert!(!app.undo.can_undo());
+    }
+
+    #[test]
+    fn mica_title_bar_preserves_opaque_fallback_and_high_contrast_invariance() {
+        let _env = crate::test_env::TestEnv::new("wps-titlebar-mica");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Pure palette helper invariants across all 4 themes
+        for theme in crate::theme::AppTheme::ALL {
+            let pal = crate::theme::palette_for(theme);
+            let opaque_bg = title_bar_bg_for_mica(pal, false);
+            assert_eq!(opaque_bg, pal.title_bg, "mica=false must return exact opaque title_bg for {theme:?}");
+            assert_eq!(opaque_bg.a(), 255);
+
+            let mica_bg = title_bar_bg_for_mica(pal, true);
+            let mica_hov = title_bar_hover_for_mica(pal, true);
+            if theme == crate::theme::AppTheme::HighContrast {
+                assert_eq!(mica_bg, pal.title_bg, "HighContrast must stay strictly opaque even with Mica");
+                assert_eq!(mica_bg.a(), 255);
+                assert_eq!(mica_hov.a(), 255);
+            } else {
+                assert!(
+                    mica_bg.a() > 0 && mica_bg.a() < 255,
+                    "{theme:?} Mica titlebar should be translucent, got alpha={}",
+                    mica_bg.a()
+                );
+                assert!(
+                    mica_hov.a() > 0 && mica_hov.a() < 255,
+                    "{theme:?} Mica titlebar hover should be translucent, got alpha={}",
+                    mica_hov.a()
+                );
+            }
+        }
+
+        // Render verification through draw_title_bar_with_mica
+        let has_fill = |out: &egui::FullOutput, want: Color32| {
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == want && r.rect.height() >= 30.0))
+        };
+
+        for theme in [
+            crate::theme::AppTheme::Light,
+            crate::theme::AppTheme::Dark,
+            crate::theme::AppTheme::HighContrast,
+        ] {
+            crate::theme::apply_app_theme(&ctx, theme);
+            let pal = crate::theme::palette();
+
+            let out_opaque = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| app.draw_title_bar_with_mica(ctx, false),
+            );
+            assert!(
+                has_fill(&out_opaque, pal.title_bg),
+                "{theme:?} opaque titlebar must paint exact pal.title_bg"
+            );
+            assert!(!is_title_bar_mica_active(&ctx), "draw_title_bar_with_mica must restore previous ctx state");
+
+            let out_mica = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| app.draw_title_bar_with_mica(ctx, true),
+            );
+            let expected = title_bar_bg_for_mica(pal, true);
+            assert!(
+                has_fill(&out_mica, expected),
+                "{theme:?} Mica titlebar must paint title_bar_bg_for_mica(pal, true)"
+            );
+            assert!(!is_title_bar_mica_active(&ctx), "draw_title_bar_with_mica must restore previous ctx state");
+        }
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    }
 }
 
 impl SheetApp {
@@ -1309,6 +1607,7 @@ impl SheetApp {
         };
         let mut clear_clicked = false;
         let mut picked: Option<[u8; 3]> = None;
+        let mut hovered_color: Option<ColorPaletteHover> = None;
         let mut show_custom = ctx.data_mut(|d| d.get_temp::<bool>(custom_id).unwrap_or(false));
         let recent = self.clipboard.recent_colors.clone();
 
@@ -1319,15 +1618,15 @@ impl SheetApp {
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(pos.x, pos.y + (1.0 - color_enter) * 3.0))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(pal.dialog_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                    .corner_radius(8.0)
-                    .shadow(ui_kit::card_shadow(pal, 16, 6))
+                ui_kit::popup_frame(ui.style())
+                    .shadow(ui_kit::popup_shadow(pal))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(w - 20.0);
-                        paint_wps_color_palette(
+                        let mut on_hover = |ev: ColorPaletteHover| {
+                            hovered_color = Some(ev);
+                        };
+                        paint_wps_color_palette_with_hover(
                             ui,
                             cur_rgb,
                             &recent,
@@ -1338,6 +1637,7 @@ impl SheetApp {
                             }),
                             &mut clear_clicked,
                             &mut picked,
+                            Some(&mut on_hover),
                         );
                         ui.add_space(6.0);
                         menu_sep_line(ui);
@@ -1369,7 +1669,7 @@ impl SheetApp {
                                     cur = [c32.r(), c32.g(), c32.b()];
                                     ctx.data_mut(|d| d.insert_temp::<[u8; 3]>(rgb_state_id, cur));
                                 }
-                                if ui_kit::secondary_button(ui, crate::i18n::pick("应用", "Apply")).clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("应用", "Apply")).clicked() {
                                     picked = Some(cur);
                                 }
                             });
@@ -1378,6 +1678,7 @@ impl SheetApp {
             });
 
         if clear_clicked {
+            clear_live_style_preview(ctx);
             if for_font {
                 self.apply_font_color([0, 0, 0]);
             } else {
@@ -1387,6 +1688,7 @@ impl SheetApp {
             return;
         }
         if let Some(rgb) = picked {
+            clear_live_style_preview(ctx);
             if for_font {
                 self.apply_font_color(rgb);
             } else {
@@ -1396,26 +1698,36 @@ impl SheetApp {
             return;
         }
         if check_outside_dismiss(ctx, pass_id, &[area_resp.response.rect]) {
+            clear_live_style_preview(ctx);
             self.chrome.color_popup = None;
+            return;
         }
+        sync_color_palette_live_preview(ctx, for_font, hovered_color);
+    }
+
+    /// 带显式 Win11 Mica 半透明开关的顶栏绘制入口（供 `frame_pipeline.rs` 直连；
+    /// 非 Mica 或高对比模式下严格回退为不透明 `pal.title_bg`）。
+    #[allow(dead_code)]
+    pub(crate) fn draw_title_bar_with_mica(&mut self, ctx: &egui::Context, mica_active: bool) {
+        let prev = is_title_bar_mica_active(ctx);
+        set_title_bar_mica_active(ctx, mica_active);
+        self.draw_wps_title_bar(ctx);
+        set_title_bar_mica_active(ctx, prev);
     }
 
     /// WPS 38px 第 1 排顶栏：Logo + 单一「⌂ 主页」胶囊 + 文档标签条（+ 新建）+ 命令搜索 + 账户 + 窗口按钮
     pub(crate) fn draw_wps_title_bar(&mut self, ctx: &egui::Context) {
         let pal = crate::theme::palette();
         let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
-        let bg = pal.title_bg;
+        let mica_active = is_title_bar_mica_active(ctx) && !is_hc;
+        let bg = title_bar_bg_for_mica(pal, mica_active);
         let fg = pal.text;
-        let hover = match pal.theme.resolve() {
-            crate::theme::AppTheme::Light | crate::theme::AppTheme::System => {
-                Color32::from_rgb(208, 216, 228)
-            }
-            crate::theme::AppTheme::EyeCare => Color32::from_rgb(190, 211, 193),
-            crate::theme::AppTheme::Dark => Color32::from_rgb(31, 36, 46),
-            crate::theme::AppTheme::HighContrast => pal.hover_on_page,
-        };
+        let hover = title_bar_hover_for_mica(pal, mica_active);
         let tab_hover_fill = if is_hc {
             pal.hover_on_page
+        } else if mica_active {
+            let [r, g, b, _] = ui_kit::lerp_color(pal.title_bg, pal.page_bg, 0.62).to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(r, g, b, 180)
         } else {
             ui_kit::lerp_color(pal.title_bg, pal.page_bg, 0.62)
         };

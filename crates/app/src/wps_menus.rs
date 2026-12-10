@@ -8,7 +8,7 @@
 
 use std::io::Cursor;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use sheetcore::cell_name;
 use sheetcore::cf::{CfKind, CfOp, Cfvo, CfvoKind};
 use sheetcore::charts::ChartKind;
@@ -264,9 +264,353 @@ pub(crate) struct CfRuleDlgState {
     pub icon_show_value: bool,
 }
 
+/// Transient zero-mutation live style preview state stored in `egui::Context` temp data.
+///
+/// Hovering a color swatch, cell style preset, or table style writes a `LiveStylePreview`
+/// stamped with the current egui pass number (`ctx.cumulative_pass_nr()`). It auto-expires
+/// whenever `pass` is stale by more than 1 pass, so mouse-leave immediately restores the grid
+/// cleanly with zero `SheetApp` fields and zero `Workbook` / `UndoStack` / `dirty` / `Net`
+/// mutation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveStylePreview {
+    pub fill: Option<[u8; 3]>,
+    pub clear_fill: bool,
+    pub font_color: Option<[u8; 3]>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub table_style_name: Option<String>,
+    pub pass: u64,
+}
+
+impl LiveStylePreview {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fill.is_none()
+            && !self.clear_fill
+            && self.font_color.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.table_style_name.is_none()
+    }
+
+    pub(crate) fn same_visual(&self, other: &Self) -> bool {
+        self.fill == other.fill
+            && self.clear_fill == other.clear_fill
+            && self.font_color == other.font_color
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.table_style_name == other.table_style_name
+    }
+
+    pub(crate) fn for_fill(rgb: [u8; 3], pass: u64) -> Self {
+        Self {
+            fill: Some(rgb),
+            pass,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn for_clear_fill(pass: u64) -> Self {
+        Self {
+            clear_fill: true,
+            pass,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn for_font_color(rgb: [u8; 3], pass: u64) -> Self {
+        Self {
+            font_color: Some(rgb),
+            pass,
+            ..Default::default()
+        }
+    }
+
+    /// Map a WPS cell-style action ID to its pure transient `LiveStylePreview`.
+    pub(crate) fn for_cell_style(id: &str, pass: u64) -> Option<Self> {
+        let preview = match id {
+            "StyleNormal" => Self {
+                clear_fill: true,
+                font_color: Some([0, 0, 0]),
+                bold: Some(false),
+                italic: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleTitle" => Self {
+                clear_fill: true,
+                font_color: Some([31, 78, 121]),
+                bold: Some(true),
+                italic: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleHeading" => Self {
+                fill: Some([217, 226, 243]),
+                font_color: Some([31, 56, 100]),
+                bold: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleGood" => Self {
+                fill: Some([198, 239, 206]),
+                font_color: Some([0, 97, 0]),
+                bold: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleBad" => Self {
+                fill: Some([255, 199, 206]),
+                font_color: Some([156, 0, 6]),
+                bold: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleNeutral" => Self {
+                fill: Some([255, 235, 156]),
+                font_color: Some([156, 101, 0]),
+                bold: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleInput" => Self {
+                fill: Some([255, 204, 153]),
+                font_color: Some([63, 63, 118]),
+                bold: Some(false),
+                pass,
+                ..Default::default()
+            },
+            "StyleOutput" => Self {
+                fill: Some([242, 242, 242]),
+                font_color: Some([63, 63, 63]),
+                bold: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleCalc" => Self {
+                fill: Some([242, 242, 242]),
+                font_color: Some([250, 125, 0]),
+                bold: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleWarning" => Self {
+                font_color: Some([255, 0, 0]),
+                pass,
+                ..Default::default()
+            },
+            "StyleNote" => Self {
+                font_color: Some([127, 127, 127]),
+                italic: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleH1" | "StyleH2" | "StyleH3" => Self {
+                font_color: Some([31, 78, 121]),
+                bold: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleTotal" => Self {
+                font_color: Some([0, 0, 0]),
+                bold: Some(true),
+                pass,
+                ..Default::default()
+            },
+            "StyleAccentBlue20" => Self {
+                fill: Some([217, 225, 242]),
+                font_color: Some([0, 0, 0]),
+                pass,
+                ..Default::default()
+            },
+            "StyleAccentGreen20" => Self {
+                fill: Some([226, 239, 218]),
+                font_color: Some([0, 0, 0]),
+                pass,
+                ..Default::default()
+            },
+            "StyleAccentOrange20" => Self {
+                fill: Some([252, 228, 214]),
+                font_color: Some([0, 0, 0]),
+                pass,
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        Some(preview)
+    }
+
+    /// Map a WPS Format-as-Table action ID (e.g. `TableThemeGreen`) or OOXML table style name
+    /// (e.g. `TableStyleMedium7`) to a `LiveStylePreview`.
+    pub(crate) fn for_table_style(theme_or_ooxml: &str, pass: u64) -> Option<Self> {
+        let name = table_theme_ooxml_name(theme_or_ooxml)
+            .map(str::to_owned)
+            .or_else(|| theme_or_ooxml.starts_with("TableStyle").then(|| theme_or_ooxml.to_owned()))?;
+        Some(Self {
+            table_style_name: Some(name),
+            pass,
+            ..Default::default()
+        })
+    }
+
+    /// Pure render-time overlay onto a temporary cloned `CellStyle` (never mutates `Workbook`).
+    #[allow(dead_code)]
+    pub(crate) fn apply_to_style(&self, style: &mut sheetcore::style::CellStyle) {
+        if self.clear_fill {
+            style.fill = None;
+        } else if let Some(rgb) = self.fill {
+            style.fill = Some(rgb);
+        }
+        if let Some(rgb) = self.font_color {
+            style.color = rgb;
+        }
+        if let Some(b) = self.bold {
+            style.bold = b;
+        }
+        if let Some(it) = self.italic {
+            style.italic = it;
+        }
+    }
+}
+
+fn live_style_preview_id() -> egui::Id {
+    egui::Id::new("cellan_live_style_preview")
+}
+
+/// Store a transient live style preview in `egui::Context` temp data.
+///
+/// Automatically stamps `preview.pass` with `ctx.cumulative_pass_nr()` when `preview.pass == 0`,
+/// and requests a repaint only when the visual preview actually changes.
+pub(crate) fn set_live_style_preview(ctx: &egui::Context, mut preview: LiveStylePreview) {
+    let cur_pass = ctx.cumulative_pass_nr();
+    if preview.pass == 0 {
+        preview.pass = cur_pass;
+    }
+    let id = live_style_preview_id();
+    let changed = ctx.data(|d| {
+        d.get_temp::<LiveStylePreview>(id)
+            .is_none_or(|prev| {
+                !prev.same_visual(&preview)
+                    || cur_pass < prev.pass
+                    || cur_pass.saturating_sub(prev.pass) > 1
+            })
+    });
+    ctx.data_mut(|d| d.insert_temp(id, preview));
+    if changed {
+        ctx.request_repaint();
+    }
+}
+
+/// Read the active transient live style preview, automatically expiring entries whose `pass`
+/// is stale by more than 1 pass.
+#[allow(dead_code)]
+pub(crate) fn active_live_style_preview(ctx: &egui::Context) -> Option<LiveStylePreview> {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let preview = ctx.data(|d| d.get_temp::<LiveStylePreview>(live_style_preview_id()))?;
+    if !preview.is_empty() && cur_pass >= preview.pass && cur_pass - preview.pass <= 1 {
+        Some(preview)
+    } else {
+        None
+    }
+}
+
+/// Immediately clear any active transient live style preview (e.g. on click commit or popup close).
+pub(crate) fn clear_live_style_preview(ctx: &egui::Context) {
+    let id = live_style_preview_id();
+    let had = ctx.data(|d| d.get_temp::<LiveStylePreview>(id).is_some());
+    if had {
+        ctx.data_mut(|d| d.remove_temp::<LiveStylePreview>(id));
+        ctx.request_repaint();
+    }
+}
+
+/// When a hover-capable palette or gallery sees no hovered swatch on the current pass,
+/// schedule one follow-up pass if a preview from the previous pass is still lingering so
+/// it auto-expires cleanly without manual state tracking.
+pub(crate) fn request_live_style_preview_expire_if_stale(ctx: &egui::Context) {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let stale_next_pass = ctx.data(|d| {
+        d.get_temp::<LiveStylePreview>(live_style_preview_id())
+            .is_some_and(|p| !p.is_empty() && cur_pass > p.pass && cur_pass - p.pass <= 1)
+    });
+    if stale_next_pass {
+        ctx.request_repaint();
+    }
+}
+
+/// Emit a live style preview for a hovered Cell Style (`Style*`) or Table Style (`TableTheme*` / `TableStyle*`) ID.
+#[allow(dead_code)]
+pub(crate) fn emit_style_gallery_hover(ctx: &egui::Context, id: &str) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    if let Some(preview) = LiveStylePreview::for_cell_style(id, pass)
+        .or_else(|| LiveStylePreview::for_table_style(id, pass))
+    {
+        set_live_style_preview(ctx, preview);
+        true
+    } else {
+        false
+    }
+}
+
+/// Map a WPS Format-as-Table menu action ID to its OOXML table style name.
+pub(crate) fn table_theme_ooxml_name(theme: &str) -> Option<&'static str> {
+    match theme {
+        "TableThemeBlue" => Some("TableStyleMedium2"),
+        "TableThemeGreen" => Some("TableStyleMedium7"),
+        "TableThemeOrange" => Some("TableStyleMedium3"),
+        "TableThemeGray" => Some("TableStyleMedium1"),
+        "TableThemeNavy" => Some("TableStyleMedium9"),
+        "TableThemeForest" => Some("TableStyleDark4"),
+        _ => None,
+    }
+}
+
+/// Standard Cell Styles gallery presets `(action_id, zh_label, en_label)`.
+#[allow(dead_code)]
+pub(crate) const CELL_STYLE_GALLERY_ITEMS: &[(&str, &str, &str)] = &[
+    ("StyleNormal", "常规", "Normal"),
+    ("StyleBad", "差", "Bad"),
+    ("StyleGood", "好", "Good"),
+    ("StyleNeutral", "适中", "Neutral"),
+    ("StyleTitle", "标题", "Title"),
+    ("StyleHeading", "标题行", "Heading"),
+    ("StyleH1", "标题 1", "Heading 1"),
+    ("StyleH2", "标题 2", "Heading 2"),
+    ("StyleH3", "标题 3", "Heading 3"),
+    ("StyleTotal", "汇总", "Total"),
+    ("StyleInput", "输入", "Input"),
+    ("StyleOutput", "输出", "Output"),
+    ("StyleCalc", "计算", "Calculation"),
+    ("StyleWarning", "警告文本", "Warning Text"),
+    ("StyleNote", "解释性文本", "Explanatory"),
+    ("StyleAccentBlue20", "20% - 强调文字颜色 1", "20% - Accent1"),
+    ("StyleAccentGreen20", "20% - 强调文字颜色 6", "20% - Accent6"),
+    ("StyleAccentOrange20", "20% - 强调文字颜色 2", "20% - Accent2"),
+    ("StyleComma0", "千位分隔 [0]", "Comma [0]"),
+    ("StyleCurrency0", "货币 [0]", "Currency [0]"),
+];
+
+/// Standard Format-as-Table gallery presets `(action_id, zh_label, en_label)`.
+#[allow(dead_code)]
+pub(crate) const TABLE_STYLE_GALLERY_ITEMS: &[(&str, &str, &str)] = &[
+    ("TableThemeBlue", "中度商务蓝", "Medium Blue"),
+    ("TableThemeGreen", "中度清新绿", "Medium Green"),
+    ("TableThemeOrange", "中度活力橙", "Medium Orange"),
+    ("TableThemeGray", "中度经典灰", "Medium Gray"),
+    ("TableThemeNavy", "中度深海蓝", "Medium Navy"),
+    ("TableThemeForest", "深色森林绿", "Dark Forest Green"),
+];
+
 pub(crate) fn style_preset_visuals(id: &str) -> (Color32, Color32, bool) {
+    let pal = crate::theme::palette();
+    let dark = pal.theme.is_dark();
+    let no_fill_bg = pal.grid_bg;
+    let heading_fg = if dark {
+        Color32::from_rgb(130, 182, 248)
+    } else {
+        Color32::from_rgb(31, 78, 121)
+    };
     match id {
-        "StyleTitle" => (Color32::WHITE, Color32::from_rgb(31, 78, 121), true),
+        "StyleTitle" => (no_fill_bg, heading_fg, true),
         "StyleHeading" => (
             Color32::from_rgb(217, 226, 243),
             Color32::from_rgb(31, 56, 100),
@@ -278,16 +622,225 @@ pub(crate) fn style_preset_visuals(id: &str) -> (Color32, Color32, bool) {
         "StyleInput" => (Color32::from_rgb(255, 204, 153), Color32::from_rgb(63, 63, 118), false),
         "StyleOutput" => (Color32::from_rgb(242, 242, 242), Color32::from_rgb(63, 63, 63), true),
         "StyleCalc" => (Color32::from_rgb(242, 242, 242), Color32::from_rgb(250, 125, 0), true),
-        "StyleWarning" => (Color32::WHITE, Color32::from_rgb(255, 0, 0), false),
-        "StyleNote" => (Color32::WHITE, Color32::from_rgb(127, 127, 127), false),
-        "StyleH1" | "StyleH2" | "StyleH3" => (Color32::WHITE, Color32::from_rgb(31, 78, 121), true),
-        "StyleTotal" => (Color32::WHITE, Color32::from_rgb(15, 23, 42), true),
+        "StyleWarning" => (
+            no_fill_bg,
+            if dark { pal.err_fg } else { Color32::from_rgb(220, 38, 38) },
+            false,
+        ),
+        "StyleNote" => (no_fill_bg, pal.text_weak, false),
+        "StyleH1" | "StyleH2" | "StyleH3" => (no_fill_bg, heading_fg, true),
+        "StyleTotal" => (no_fill_bg, pal.text, true),
         "StyleAccentBlue20" => (Color32::from_rgb(217, 225, 242), Color32::from_rgb(31, 78, 121), false),
         "StyleAccentGreen20" => (Color32::from_rgb(226, 239, 218), Color32::from_rgb(56, 87, 35), false),
         "StyleAccentOrange20" => (Color32::from_rgb(252, 228, 214), Color32::from_rgb(198, 89, 17), false),
-        "StyleComma0" | "StyleCurrency0" => (Color32::from_rgb(248, 250, 252), Color32::from_rgb(30, 41, 59), false),
-        _ => (Color32::WHITE, Color32::from_rgb(31, 35, 41), false),
+        "StyleComma0" | "StyleCurrency0" => (pal.surface_subtle(), pal.text, false),
+        _ => (no_fill_bg, pal.text, false),
     }
+}
+
+/// Theme-aware Cell Styles gallery list with Fluent hover feedback and zero-mutation
+/// `LiveStylePreview` emission on swatch hover.
+#[allow(dead_code)]
+pub(crate) fn draw_cell_styles_gallery_popup(
+    ui: &mut egui::Ui,
+    items: &[(&str, &str)],
+    inner_w: f32,
+) -> Option<String> {
+    let pal = crate::theme::palette();
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let mut picked: Option<String> = None;
+    let mut hovered_preview: Option<LiveStylePreview> = None;
+
+    ui.scope(|ui| {
+        let base_widgets = ui.visuals().widgets.clone();
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("wps_cell_styles_gallery_scroll")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.visuals_mut().widgets = base_widgets;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for &(id, label) in items {
+                    let (bg, fg, bold) = style_preset_visuals(id);
+                    let row_w = inner_w.max(ui.available_width()).max(140.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if let Some(preview) = LiveStylePreview::for_cell_style(id, cur_pass) {
+                            hovered_preview = Some(preview);
+                        }
+                    }
+                    let row_bg = ui_kit::anim_state_bg(
+                        ui.ctx(),
+                        resp.id,
+                        true,
+                        false,
+                        resp.hovered(),
+                        resp.is_pointer_button_down_on(),
+                        pal.theme.is_dark(),
+                    );
+                    if row_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, 5.0, row_bg);
+                    }
+                    let sw = Rect::from_center_size(
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
+                        Vec2::new(28.0, 18.0),
+                    );
+                    let sw_border = if resp.hovered() || resp.has_focus() {
+                        pal.accent
+                    } else {
+                        pal.card_border
+                    };
+                    ui.painter().rect(
+                        sw,
+                        3.0,
+                        bg,
+                        Stroke::new(1.0_f32, sw_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let font = if id == "StyleNote" {
+                        ui_kit::ui_italic_in(ui.ctx(), 11.0)
+                            .unwrap_or_else(|| FontId::proportional(11.0))
+                    } else if bold {
+                        ui_kit::ui_bold_in(ui.ctx(), 11.0)
+                    } else {
+                        FontId::proportional(11.0)
+                    };
+                    ui.painter().text(sw.center(), Align2::CENTER_CENTER, "Aa", font, fg);
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 42.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(ui_kit::T_BODY),
+                        pal.text,
+                    );
+                    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                    ui_kit::a11y_name(&resp, label, true, None);
+                    if resp.clicked() {
+                        picked = Some(id.to_owned());
+                    }
+                }
+            });
+    });
+
+    if picked.is_some() {
+        clear_live_style_preview(ui.ctx());
+    } else if let Some(preview) = hovered_preview {
+        set_live_style_preview(ui.ctx(), preview);
+    } else {
+        request_live_style_preview_expire_if_stale(ui.ctx());
+    }
+    picked
+}
+
+/// Theme-aware Format-as-Table gallery list with miniature banded-table previews and
+/// zero-mutation `LiveStylePreview.table_style_name` emission on hover.
+#[allow(dead_code)]
+pub(crate) fn draw_table_styles_gallery_popup(
+    ui: &mut egui::Ui,
+    items: &[(&str, &str)],
+    inner_w: f32,
+) -> Option<String> {
+    let pal = crate::theme::palette();
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let mut picked: Option<String> = None;
+    let mut hovered_preview: Option<LiveStylePreview> = None;
+
+    ui.scope(|ui| {
+        let base_widgets = ui.visuals().widgets.clone();
+        ui_kit::style_list_scrollbar(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("wps_table_styles_gallery_scroll")
+            .max_height(260.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.visuals_mut().widgets = base_widgets;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for &(id, label) in items {
+                    let ooxml = table_theme_ooxml_name(id).unwrap_or("TableStyleMedium2");
+                    let (hdr_fill, _hdr_fg, stripe_even, stripe_odd, border_col) =
+                        sheetcore::table::table_style_palette(ooxml);
+                    let row_w = inner_w.max(ui.available_width()).max(160.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if let Some(preview) = LiveStylePreview::for_table_style(id, cur_pass) {
+                            hovered_preview = Some(preview);
+                        }
+                    }
+                    let row_bg = ui_kit::anim_state_bg(
+                        ui.ctx(),
+                        resp.id,
+                        true,
+                        false,
+                        resp.hovered(),
+                        resp.is_pointer_button_down_on(),
+                        pal.theme.is_dark(),
+                    );
+                    if row_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, 5.0, row_bg);
+                    }
+
+                    // Miniature 3-band table swatch (header + odd stripe + even stripe)
+                    let sw = Rect::from_center_size(
+                        egui::pos2(rect.left() + 24.0, rect.center().y),
+                        Vec2::new(34.0, 20.0),
+                    );
+                    let band_h = sw.height() / 3.0;
+                    let rgb32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+                    let r_hdr = Rect::from_min_max(sw.min, egui::pos2(sw.right(), sw.top() + band_h));
+                    let r_odd = Rect::from_min_max(
+                        egui::pos2(sw.left(), sw.top() + band_h),
+                        egui::pos2(sw.right(), sw.top() + band_h * 2.0),
+                    );
+                    let r_even = Rect::from_min_max(
+                        egui::pos2(sw.left(), sw.top() + band_h * 2.0),
+                        sw.max,
+                    );
+                    ui.painter().rect_filled(r_hdr, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, rgb32(hdr_fill));
+                    ui.painter().rect_filled(r_odd, 0.0, stripe_odd.map_or(pal.grid_bg, rgb32));
+                    ui.painter().rect_filled(
+                        r_even,
+                        egui::CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 },
+                        stripe_even.map_or(pal.grid_bg, rgb32),
+                    );
+                    let sw_border = if resp.hovered() || resp.has_focus() {
+                        pal.accent
+                    } else {
+                        rgb32(border_col)
+                    };
+                    ui.painter().rect_stroke(
+                        sw,
+                        2.0,
+                        Stroke::new(1.0_f32, sw_border),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 48.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(ui_kit::T_BODY),
+                        pal.text,
+                    );
+                    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                    ui_kit::a11y_name(&resp, label, true, None);
+                    if resp.clicked() {
+                        picked = Some(id.to_owned());
+                    }
+                }
+            });
+    });
+
+    if picked.is_some() {
+        clear_live_style_preview(ui.ctx());
+    } else if let Some(preview) = hovered_preview {
+        set_live_style_preview(ui.ctx(), preview);
+    } else {
+        request_live_style_preview_expire_if_stale(ui.ctx());
+    }
+    picked
 }
 
 fn quote_sheet_name(name: &str) -> String {
@@ -1890,6 +2443,8 @@ impl SheetApp {
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(ui, tr("选项", "Options"));
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.checkbox(
                             &mut self.dialogs.cell_sheet.ps_skip_blanks,
@@ -2931,54 +3486,114 @@ impl SheetApp {
         let Some(mut st) = self.dialogs.cell_sheet.fill_series_dlg.take() else { return };
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
+        let pal = crate::theme::palette();
         let mut open = true;
         let mut apply = false;
         let mut close = false;
         ui_kit::window(
             ctx,
             tr("序列", "Series"),
-            if en { 420.0_f32 } else { 370.0_f32 },
+            if en { 448.0_f32 } else { 404.0_f32 },
         )
         .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
         .show(ctx, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(tr("序列产生在", "Series in")).font(ui_kit::bold(ui_kit::T_BODY)));
-                    ui.radio_value(&mut st.by_row, true, tr("行 (R)", "Rows"));
-                    ui.radio_value(&mut st.by_row, false, tr("列 (C)", "Columns"));
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("序列方向与类型", "Direction & Type"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("序列产生在:", "Series in:"))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                    );
+                    if let Some(by_row) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(st.by_row),
+                        &[(true, tr("行 (R)", "Rows")), (false, tr("列 (C)", "Columns"))],
+                    ) {
+                        st.by_row = by_row;
+                    }
                 });
-                ui.add_space(18.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(tr("类型", "Type")).font(ui_kit::bold(ui_kit::T_BODY)));
-                    ui.radio_value(&mut st.kind, 0, tr("等差序列", "Linear"));
-                    ui.radio_value(&mut st.kind, 1, tr("等比序列", "Growth"));
-                    ui.radio_value(&mut st.kind, 2, tr("日期", "Date"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("类型:", "Type:"))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                    );
+                    if let Some(kind) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(st.kind),
+                        &[
+                            (0u8, tr("等差序列", "Linear")),
+                            (1, tr("等比序列", "Growth")),
+                            (2, tr("日期", "Date")),
+                        ],
+                    ) {
+                        st.kind = kind;
+                    }
                 });
-                ui.add_space(18.0);
+                ui.add_space(6.0);
                 ui.add_enabled_ui(st.kind == 2, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(tr("日期单位", "Date unit")).font(ui_kit::bold(ui_kit::T_BODY)));
-                        ui.radio_value(&mut st.date_unit, 0, tr("日", "Day"));
-                        ui.radio_value(&mut st.date_unit, 1, tr("工作日", "Weekday"));
-                        ui.radio_value(&mut st.date_unit, 2, tr("月", "Month"));
-                        ui.radio_value(&mut st.date_unit, 3, tr("年", "Year"));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("日期单位:", "Date unit:"))
+                                .size(ui_kit::T_BODY)
+                                .color(pal.text_weak),
+                        );
+                        if let Some(unit) = ui_kit::dialog_segmented_pills(
+                            ui,
+                            Some(st.date_unit),
+                            &[
+                                (0u8, tr("日", "Day")),
+                                (1, tr("工作日", "Weekday")),
+                                (2, tr("月", "Month")),
+                                (3, tr("年", "Year")),
+                            ],
+                        ) {
+                            if st.kind == 2 {
+                                st.date_unit = unit;
+                            }
+                        }
                     });
                 });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(tr("步长值:", "Step value:"));
-                let step_resp = ui.add(egui::TextEdit::singleline(&mut st.step).desired_width(80.0));
-                ui_kit::autofocus(ui, &step_resp);
-                ui.add_space(12.0);
-                ui.label(tr("终止值:", "Stop value:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.stop)
-                        .desired_width(90.0)
-                        .hint_text(tr("可选", "Optional")),
-                );
+
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("步长与终止值", "Step & Stop Values"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("步长值:", "Step value:"))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                    );
+                    let step_resp = ui_kit::singleline_edit(ui, &mut st.step, |te| {
+                        te.desired_width(88.0)
+                    });
+                    ui_kit::autofocus(ui, &step_resp);
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(tr("终止值:", "Stop value:"))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                    );
+                    let _ = ui_kit::singleline_input(
+                        ui,
+                        &mut st.stop,
+                        100.0,
+                        tr("可选", "Optional"),
+                    );
+                });
             });
+
             let (ok, canc) = ui_kit::footer_ok_cancel(
                 ui,
                 tr("确定", "OK"),
@@ -3684,18 +4299,25 @@ impl SheetApp {
         let mut exec_special: Option<SpecialTarget> = None;
 
         // 统一键盘控制：Esc 立即关闭，Enter 按当前模式（引用位置 / 定位条件）立即执行，防止穿透到底层网格
-        let ref_id = egui::Id::new("goto_dlg_ref_input");
-        let release_dlg_focus = |ctx: &egui::Context| {
-            if ctx.memory(|m| m.has_focus(ref_id)) {
-                ctx.memory_mut(|m| m.surrender_focus(ref_id));
+        let ref_id_key = egui::Id::new("goto_dlg_ref_widget_id");
+        let cached_ref_id = ctx.data(|d| d.get_temp::<egui::Id>(ref_id_key));
+        let ime_or_menu_busy = cached_ref_id.is_some_and(|id| {
+            ui_kit::text_edit_ime_busy(ctx, id) || ui_kit::text_edit_context_menu_open(ctx, id)
+        });
+        let release_dlg_focus = |ctx: &egui::Context, id: Option<egui::Id>| {
+            if let Some(id) = id {
+                if ctx.memory(|m| m.has_focus(id)) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
             }
             ctx.memory_mut(|m| m.stop_text_input());
         };
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            release_dlg_focus(ctx);
+        if !ime_or_menu_busy && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            release_dlg_focus(ctx, cached_ref_id);
             return;
         }
-        let enter_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let enter_pressed = !ime_or_menu_busy
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
         // 收集历史记录、已定义名称与表格名供一键点击/双击定位
         let mut quick_items: Vec<(String, String)> = Vec::new();
@@ -3743,189 +4365,263 @@ impl SheetApp {
         }
 
         let pal = crate::theme::palette();
+        let mut active_ref_id = cached_ref_id;
         ui_kit::window(
             ctx,
             tr("定位", "Go To"),
-            if en { 520.0_f32 } else { 460.0_f32 },
+            if en { 540.0_f32 } else { 480.0_f32 },
         )
         .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
         .show(ctx, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
 
             // 1) 引用位置输入区（首帧自动聚焦并全选，打字即覆盖，回车直接跳转）
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("引用位置:", "Reference:")).size(ui_kit::T_BODY).strong());
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut st.target_ref)
-                        .id(ref_id)
-                        .desired_width(ui.available_width().max(140.0))
-                        .hint_text(tr(
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("引用位置", "Reference"));
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 62.0).max(140.0);
+                    let resp = ui_kit::singleline_edit(ui, &mut st.target_ref, |te| {
+                        te.desired_width(input_w).hint_text(tr(
                             "如 B12、A1:D20,F1:F20、Sheet2!A1、R5C3 或名称/表名",
                             "e.g. B12, A1:D20,F1:F20, Sheet2!A1, R5C3, or name/table",
-                        )),
-                );
-                if st.focus_ref {
-                    resp.request_focus();
-                    let char_len = st.target_ref.chars().count();
-                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), ref_id) {
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(char_len),
-                        )));
-                        egui::TextEdit::store_state(ui.ctx(), ref_id, state);
+                        ))
+                    });
+                    active_ref_id = Some(resp.id);
+                    ctx.data_mut(|d| d.insert_temp(ref_id_key, resp.id));
+                    if st.focus_ref {
+                        resp.request_focus();
+                        let char_len = st.target_ref.chars().count();
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_len),
+                            )));
+                            egui::TextEdit::store_state(ui.ctx(), resp.id, state);
+                        }
+                        st.focus_ref = false;
                     }
-                    st.focus_ref = false;
-                }
-                if resp.changed() {
-                    st.tab = 0;
-                    st.err.clear();
-                } else if resp.gained_focus() {
-                    st.tab = 0;
+                    if resp.changed() {
+                        st.tab = 0;
+                        st.err.clear();
+                    } else if resp.gained_focus() {
+                        st.tab = 0;
+                    }
+                    if ui_kit::compact_button(ui, tr("清空", "Clear")).clicked() {
+                        st.target_ref.clear();
+                        st.tab = 0;
+                        st.err.clear();
+                        st.focus_ref = true;
+                    }
+                });
+
+                if !quick_items.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(tr(
+                            "定位历史 / 名称 / 表格（单击填入，双击直接跳转）",
+                            "History / Names / Tables (click to fill, double-click to go)",
+                        ))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
+                    );
+                    ui.add_space(3.0);
+                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.scope(|ui| {
+                            let base_widgets = ui.visuals().widgets.clone();
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("goto_quick_list")
+                                .max_height(88.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.visuals_mut().widgets = base_widgets;
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    let row_w = ui.available_width();
+                                    for (val, label) in &quick_items {
+                                        let selected = st.tab == 0 && st.target_ref == *val;
+                                        let r = ui_kit::dialog_nav_row(ui, row_w, 24.0, selected, label);
+                                        if r.clicked() {
+                                            st.target_ref = val.clone();
+                                            st.tab = 0;
+                                            st.err.clear();
+                                        }
+                                        if r.double_clicked() {
+                                            st.target_ref = val.clone();
+                                            st.tab = 0;
+                                            exec_ref = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
                 }
             });
-
-            if !quick_items.is_empty() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr(
-                        "定位历史 / 名称 / 表格（单击填入，双击直接跳转）:",
-                        "History / Names / Tables (click to fill, double-click to go):",
-                    ))
-                    .size(ui_kit::T_SMALL)
-                    .color(pal.text_weak),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("goto_quick_list")
-                    .max_height(84.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (val, label) in &quick_items {
-                            let selected = st.tab == 0 && st.target_ref == *val;
-                            let r = ui.selectable_label(selected, label);
-                            if r.clicked() {
-                                st.target_ref = val.clone();
-                                st.tab = 0;
-                                st.err.clear();
-                            }
-                            if r.double_clicked() {
-                                st.target_ref = val.clone();
-                                st.tab = 0;
-                                exec_ref = true;
-                            }
-                        }
-                    });
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
 
             // 2) WPS 风格同屏「定位条件」：无需切页签，单击选中、双击直接定位
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("定位条件", "Go To Special")).size(ui_kit::T_BODY).strong());
-                let hint = if st.tab == 1 {
-                    if en {
-                        format!(
-                            "Enter selects \"{}\" (double-click to go directly)",
-                            st.special.label()
-                        )
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui_kit::dialog_section_title(ui, tr("定位条件", "Go To Special"));
+                    ui.add_space(4.0);
+                    let hint = if st.tab == 1 {
+                        if en {
+                            format!(
+                                "Enter selects \"{}\" (double-click to go)",
+                                st.special.label()
+                            )
+                        } else {
+                            format!("回车定位「{}」（双击直达）", st.special.label())
+                        }
                     } else {
-                        format!("当前回车将定位「{}」（双击条件可直接定位）", st.special.label())
+                        tr(
+                            "单击切换条件，双击直接定位",
+                            "Click to select, double-click to go",
+                        )
+                        .into()
+                    };
+                    ui.label(RichText::new(hint).size(ui_kit::T_SMALL).color(pal.text_weak));
+                });
+                ui.add_space(5.0);
+
+                let mut draw_special_row = |ui: &mut egui::Ui, width: f32, t: SpecialTarget, text: &str| {
+                    let checked = st.tab == 1 && st.special == t;
+                    let r = ui_kit::dialog_nav_row(ui, width, 23.0, checked, text);
+                    if r.clicked() {
+                        st.special = t;
+                        st.tab = 1;
+                        st.err.clear();
+                        if let Some(id) = active_ref_id {
+                            ui.ctx().memory_mut(|m| m.surrender_focus(id));
+                        }
                     }
-                } else {
-                    tr(
-                        "单击条件立即切换，双击直接定位",
-                        "Click to select, double-click to go directly",
-                    )
-                    .into()
+                    if r.double_clicked() {
+                        st.special = t;
+                        st.tab = 1;
+                        if let Some(id) = active_ref_id {
+                            ui.ctx().memory_mut(|m| m.surrender_focus(id));
+                        }
+                        exec_special = Some(t);
+                    }
                 };
-                ui.label(RichText::new(hint).size(11.0).color(pal.text_weak));
+
+                ui.columns(2, |cols| {
+                    let left_w = cols[0].available_width();
+                    cols[0].spacing_mut().item_spacing.y = 2.0;
+                    for (t, txt) in [
+                        (SpecialTarget::Blanks, tr("空值", "Blanks")),
+                        (SpecialTarget::Constants, tr("常量", "Constants")),
+                        (SpecialTarget::Formulas, tr("公式", "Formulas")),
+                        (SpecialTarget::Errors, tr("错误值", "Errors")),
+                        (SpecialTarget::MergedCells, tr("合并单元格", "Merged cells")),
+                        (SpecialTarget::VisibleCells, tr("可见单元格 (Alt+;)", "Visible cells only (Alt+;)")),
+                        (SpecialTarget::Comments, tr("批注", "Comments")),
+                        (SpecialTarget::LastCell, tr("最后一个单元格", "Last cell")),
+                        (SpecialTarget::CurrentRegion, tr("当前区域", "Current region")),
+                    ] {
+                        draw_special_row(&mut cols[0], left_w, t, txt);
+                    }
+                    let right_w = cols[1].available_width();
+                    cols[1].spacing_mut().item_spacing.y = 2.0;
+                    for (t, txt) in [
+                        (SpecialTarget::CurrentArray, tr("当前数组", "Current array")),
+                        (SpecialTarget::Objects, tr("对象", "Objects")),
+                        (SpecialTarget::RowDifferences, tr("行内容差异单元格", "Row differences")),
+                        (SpecialTarget::ColDifferences, tr("列内容差异单元格", "Column differences")),
+                        (SpecialTarget::Precedents, tr("引用单元格", "Precedents")),
+                        (SpecialTarget::Dependents, tr("从属单元格", "Dependents")),
+                        (SpecialTarget::CondFormats, tr("条件格式", "Conditional formats")),
+                        (SpecialTarget::DataValidation, tr("数据验证", "Data validation")),
+                    ] {
+                        draw_special_row(&mut cols[1], right_w, t, txt);
+                    }
+                });
+
+                // 3) 细分选项条（按所选条件动态展示）
+                if st.tab == 1 {
+                    if matches!(st.special, SpecialTarget::Formulas | SpecialTarget::Constants) {
+                        ui.add_space(6.0);
+                        ui_kit::hairline(ui);
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr("子类型:", "Subtypes:"))
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                            );
+                            ui.checkbox(&mut st.sub_numbers, tr("数字", "Numbers"));
+                            ui.checkbox(&mut st.sub_text, tr("文本", "Text"));
+                            ui.checkbox(&mut st.sub_bools, tr("逻辑值", "Logicals"));
+                            ui.checkbox(&mut st.sub_errors, tr("错误值", "Errors"));
+                        });
+                    } else if matches!(st.special, SpecialTarget::Precedents | SpecialTarget::Dependents) {
+                        ui.add_space(6.0);
+                        ui_kit::hairline(ui);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr("追踪级别:", "Levels:"))
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                            );
+                            if let Some(all_lv) = ui_kit::dialog_segmented_pills(
+                                ui,
+                                Some(st.all_levels),
+                                &[
+                                    (false, tr("仅直接", "Direct only")),
+                                    (true, tr("所有级别", "All levels")),
+                                ],
+                            ) {
+                                st.all_levels = all_lv;
+                            }
+                        });
+                    } else if matches!(
+                        st.special,
+                        SpecialTarget::CondFormats | SpecialTarget::DataValidation
+                    ) {
+                        ui.add_space(6.0);
+                        ui_kit::hairline(ui);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr("匹配范围:", "Scope:"))
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                            );
+                            if let Some(same) = ui_kit::dialog_segmented_pills(
+                                ui,
+                                Some(st.same_only),
+                                &[
+                                    (false, tr("全部", "All")),
+                                    (true, tr("与当前单元格相同", "Same as active cell")),
+                                ],
+                            ) {
+                                st.same_only = same;
+                            }
+                        });
+                    }
+                }
             });
-            ui.add_space(4.0);
-
-            let mut draw_radio = |ui: &mut egui::Ui, t: SpecialTarget, text: &str| {
-                let checked = st.tab == 1 && st.special == t;
-                let r = ui.radio(checked, text);
-                if r.clicked() {
-                    st.special = t;
-                    st.tab = 1;
-                    st.err.clear();
-                    ui.ctx().memory_mut(|m| m.surrender_focus(ref_id));
-                }
-                if r.double_clicked() {
-                    st.special = t;
-                    st.tab = 1;
-                    ui.ctx().memory_mut(|m| m.surrender_focus(ref_id));
-                    exec_special = Some(t);
-                }
-            };
-
-            ui.columns(2, |cols| {
-                for (t, txt) in [
-                    (SpecialTarget::Blanks, tr("空值", "Blanks")),
-                    (SpecialTarget::Constants, tr("常量", "Constants")),
-                    (SpecialTarget::Formulas, tr("公式", "Formulas")),
-                    (SpecialTarget::Errors, tr("错误值", "Errors")),
-                    (SpecialTarget::MergedCells, tr("合并单元格", "Merged cells")),
-                    (SpecialTarget::VisibleCells, tr("可见单元格 (Alt+;)", "Visible cells only (Alt+;)")),
-                    (SpecialTarget::Comments, tr("批注", "Comments")),
-                    (SpecialTarget::LastCell, tr("最后一个单元格", "Last cell")),
-                    (SpecialTarget::CurrentRegion, tr("当前区域", "Current region")),
-                ] {
-                    draw_radio(&mut cols[0], t, txt);
-                }
-                for (t, txt) in [
-                    (SpecialTarget::CurrentArray, tr("当前数组", "Current array")),
-                    (SpecialTarget::Objects, tr("对象", "Objects")),
-                    (SpecialTarget::RowDifferences, tr("行内容差异单元格", "Row differences")),
-                    (SpecialTarget::ColDifferences, tr("列内容差异单元格", "Column differences")),
-                    (SpecialTarget::Precedents, tr("引用单元格", "Precedents")),
-                    (SpecialTarget::Dependents, tr("从属单元格", "Dependents")),
-                    (SpecialTarget::CondFormats, tr("条件格式", "Conditional formats")),
-                    (SpecialTarget::DataValidation, tr("数据验证", "Data validation")),
-                ] {
-                    draw_radio(&mut cols[1], t, txt);
-                }
-            });
-
-            // 3) 细分选项条（按所选条件动态展示）
-            if st.tab == 1 {
-                if matches!(st.special, SpecialTarget::Formulas | SpecialTarget::Constants) {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("子类型:", "Subtypes:")).size(12.0).color(pal.text_weak));
-                        ui.checkbox(&mut st.sub_numbers, tr("数字", "Numbers"));
-                        ui.checkbox(&mut st.sub_text, tr("文本", "Text"));
-                        ui.checkbox(&mut st.sub_bools, tr("逻辑值", "Logicals"));
-                        ui.checkbox(&mut st.sub_errors, tr("错误值", "Errors"));
-                    });
-                } else if matches!(st.special, SpecialTarget::Precedents | SpecialTarget::Dependents) {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("追踪级别:", "Levels:")).size(12.0).color(pal.text_weak));
-                        ui.radio_value(&mut st.all_levels, false, tr("仅直接", "Direct only"));
-                        ui.radio_value(&mut st.all_levels, true, tr("所有级别", "All levels"));
-                    });
-                } else if matches!(
-                    st.special,
-                    SpecialTarget::CondFormats | SpecialTarget::DataValidation
-                ) {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("匹配范围:", "Scope:")).size(12.0).color(pal.text_weak));
-                        ui.radio_value(&mut st.same_only, false, tr("全部", "All"));
-                        ui.radio_value(&mut st.same_only, true, tr("与当前单元格相同", "Same as active cell"));
-                    });
-                }
-            }
 
             if !st.err.is_empty() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(&st.err)
-                        .size(ui_kit::T_SMALL)
-                        .color(pal.err_fg),
-                );
+                egui::Frame::NONE
+                    .fill(pal.err_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.err_border()))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(&st.err)
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.err_fg),
+                        );
+                    });
             }
 
             let (ok, canc) = ui_kit::footer_ok_cancel(
@@ -3979,7 +4675,7 @@ impl SheetApp {
         if open && !close {
             self.dialogs.cell_sheet.goto_dlg = Some(st);
         } else {
-            release_dlg_focus(ctx);
+            release_dlg_focus(ctx, active_ref_id);
         }
     }
 
@@ -4182,6 +4878,8 @@ impl SheetApp {
         let Some(mut st) = self.dialogs.cell_sheet.cf_rule_dlg.take() else { return };
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
+        let pal = crate::theme::palette();
+        let current_sel_sqref = self.sel_sqref_string();
         let mut open = true;
         let mut apply = false;
         let mut close = false;
@@ -4197,226 +4895,426 @@ impl SheetApp {
             format!("新建条件格式规则：{}", st.op.title())
         };
 
-        ui_kit::window(ctx, &title, if en { 500.0_f32 } else { 440.0_f32 })
+        let has_param_section = !matches!(
+            st.op,
+            CfRuleOp::AboveAvg
+                | CfRuleOp::BelowAvg
+                | CfRuleOp::Duplicate
+                | CfRuleOp::Unique
+                | CfRuleOp::Blanks
+                | CfRuleOp::NoBlanks
+                | CfRuleOp::Errors
+                | CfRuleOp::NoErrors
+        );
+
+        ui_kit::window(ctx, &title, if en { 520.0_f32 } else { 464.0_f32 })
             .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
             .show(ctx, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(tr("规则类型:", "Rule Type:"));
-                    let op_w = if en { 276.0_f32 } else { 240.0_f32 };
-                    let op_row_w = if en { 264.0_f32 } else { 228.0_f32 };
-                    let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), op_w, |ui, close| {
-                        for op in CfRuleOp::ALL {
-                            if ui_kit::combo_option_row(ui, op.title(), st.op == op, op_row_w).clicked() {
-                                st.op = op;
-                                *close = true;
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // 1) 规则类型与应用范围卡片
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::dialog_section_title(ui, tr("规则与范围", "Rule & Scope"));
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("规则类型:", "Rule Type:"))
+                                .size(ui_kit::T_BODY)
+                                .color(pal.text_weak),
+                        );
+                        let op_w = if en { 286.0_f32 } else { 248.0_f32 };
+                        let op_row_w = if en { 274.0_f32 } else { 236.0_f32 };
+                        let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), op_w, |ui, close| {
+                            for op in CfRuleOp::ALL {
+                                if ui_kit::combo_option_row(ui, op.title(), st.op == op, op_row_w).clicked() {
+                                    st.op = op;
+                                    *close = true;
+                                }
                             }
+                        });
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("应用区域:", "Applies to:"))
+                                .size(ui_kit::T_BODY)
+                                .color(pal.text_weak),
+                        );
+                        let _ = ui_kit::singleline_input(
+                            ui,
+                            &mut st.sqref,
+                            220.0,
+                            tr("如 A1:D20", "e.g. A1:D20"),
+                        );
+                        if ui_kit::compact_button(ui, tr("当前选区", "Selection")).clicked() {
+                            st.sqref = current_sel_sqref.clone();
                         }
                     });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(tr("应用区域:", "Applies to:"));
-                    ui.add(egui::TextEdit::singleline(&mut st.sqref).desired_width(240.0));
-                });
-                ui.separator();
 
-                match st.op {
-                    CfRuleOp::Greater
-                    | CfRuleOp::Less
-                    | CfRuleOp::GreaterEq
-                    | CfRuleOp::LessEq
-                    | CfRuleOp::Equal
-                    | CfRuleOp::NotEqual => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("条件值/引用:", "Value / Ref:"));
-                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(180.0));
-                            ui_kit::autofocus(ui, &r);
-                        });
-                        ui.label(
-                            RichText::new(tr(
-                                "支持数字、带引号文本或单元格引用（如 =$B$1）",
-                                "Supports numbers, quoted text, or cell references (e.g. =$B$1).",
-                            ))
-                            .weak()
-                            .small(),
-                        );
-                    }
-                    CfRuleOp::Between | CfRuleOp::NotBetween => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("下限:", "Minimum:"));
-                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(110.0));
-                            ui_kit::autofocus(ui, &r);
-                            ui.label(tr("上限:", "Maximum:"));
-                            ui.add(egui::TextEdit::singleline(&mut st.v2).desired_width(110.0));
-                        });
-                    }
-                    CfRuleOp::TextContains
-                    | CfRuleOp::TextNotContains
-                    | CfRuleOp::TextBeginsWith
-                    | CfRuleOp::TextEndsWith => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("匹配文本:", "Text:"));
-                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(220.0));
-                            ui_kit::autofocus(ui, &r);
-                        });
-                    }
-                    CfRuleOp::TimePeriod => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("发生日期:", "Date Occurring:"));
-                            let tp_w = if en { 188.0_f32 } else { 168.0_f32 };
-                            let tp_row_w = if en { 176.0_f32 } else { 156.0_f32 };
-                            let _ = ui_kit::combo_box_custom(
-                                ui,
-                                "cf_time_period_combo",
-                                cf_time_period_label(st.period),
-                                tp_w,
-                                |ui, close| {
-                                    for p in sheetcore::cf::TimePeriod::ALL {
-                                        if ui_kit::combo_option_row(
-                                            ui,
-                                            cf_time_period_label(p),
-                                            st.period == p,
-                                            tp_row_w,
-                                        )
-                                        .clicked()
-                                        {
-                                            st.period = p;
-                                            *close = true;
+                // 2) 条件参数卡片（仅在需要参数的规则类型展示）
+                if has_param_section {
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui_kit::dialog_section_title(ui, tr("条件参数", "Rule Parameters"));
+                        ui.add_space(5.0);
+                        match st.op {
+                            CfRuleOp::Greater
+                            | CfRuleOp::Less
+                            | CfRuleOp::GreaterEq
+                            | CfRuleOp::LessEq
+                            | CfRuleOp::Equal
+                            | CfRuleOp::NotEqual => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("条件值/引用:", "Value / Ref:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
+                                        te.desired_width(200.0)
+                                    });
+                                    ui_kit::autofocus(ui, &r);
+                                });
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        "支持数字、带引号文本或单元格引用（如 =$B$1）",
+                                        "Supports numbers, quoted text, or cell references (e.g. =$B$1).",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                            }
+                            CfRuleOp::Between | CfRuleOp::NotBetween => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("下限:", "Minimum:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
+                                        te.desired_width(116.0)
+                                    });
+                                    ui_kit::autofocus(ui, &r);
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(tr("上限:", "Maximum:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let _ = ui_kit::singleline_edit(ui, &mut st.v2, |te| {
+                                        te.desired_width(116.0)
+                                    });
+                                });
+                            }
+                            CfRuleOp::TextContains
+                            | CfRuleOp::TextNotContains
+                            | CfRuleOp::TextBeginsWith
+                            | CfRuleOp::TextEndsWith => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("匹配文本:", "Text:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
+                                        te.desired_width(240.0)
+                                    });
+                                    ui_kit::autofocus(ui, &r);
+                                });
+                            }
+                            CfRuleOp::TimePeriod => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("发生日期:", "Date Occurring:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let tp_w = if en { 196.0_f32 } else { 172.0_f32 };
+                                    let tp_row_w = if en { 184.0_f32 } else { 160.0_f32 };
+                                    let _ = ui_kit::combo_box_custom(
+                                        ui,
+                                        "cf_time_period_combo",
+                                        cf_time_period_label(st.period),
+                                        tp_w,
+                                        |ui, close| {
+                                            for p in sheetcore::cf::TimePeriod::ALL {
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    cf_time_period_label(p),
+                                                    st.period == p,
+                                                    tp_row_w,
+                                                )
+                                                .clicked()
+                                                {
+                                                    st.period = p;
+                                                    *close = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            CfRuleOp::TopN | CfRuleOp::BottomN => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("排名数量 N:", "Rank N:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    ui.add(egui::DragValue::new(&mut st.top_n).range(1..=1000));
+                                    ui.add_space(8.0);
+                                    ui.checkbox(&mut st.top_percent, tr("按百分比 (%)", "% of the selected range"));
+                                });
+                            }
+                            CfRuleOp::Formula => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("公式:", "Formula:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
+                                        te.desired_width(290.0)
+                                    });
+                                    ui_kit::autofocus(ui, &r);
+                                });
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        "相对区域左上角书写，返回 TRUE 时命中（例如 =$B2>1000 或 =MOD(ROW(),2)=0）",
+                                        "Written relative to the top-left cell; applies when TRUE (e.g. =$B2>1000 or =MOD(ROW(),2)=0).",
+                                    ))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                                );
+                            }
+                            CfRuleOp::DataBar => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("正值色:", "Positive:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    for (lbl, rgb) in [
+                                        (tr("蓝", "Blue"), [99u8, 142, 198]),
+                                        (tr("绿", "Green"), [99, 190, 123]),
+                                        (tr("橙", "Orange"), [255, 166, 76]),
+                                        (tr("紫", "Purple"), [147, 112, 219]),
+                                    ] {
+                                        if ui_kit::dialog_chip(ui, st.bar_color == rgb, lbl, false, 23.0, "").clicked() {
+                                            st.bar_color = rgb;
                                         }
                                     }
-                                },
-                            );
-                        });
-                    }
-                    CfRuleOp::TopN | CfRuleOp::BottomN => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("排名数量 N:", "Rank N:"));
-                            ui.add(egui::DragValue::new(&mut st.top_n).range(1..=1000));
-                            ui.checkbox(&mut st.top_percent, tr("按百分比 (%)", "% of the selected range"));
-                        });
-                    }
-                    CfRuleOp::Formula => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("公式:", "Formula:"));
-                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(280.0));
-                            ui_kit::autofocus(ui, &r);
-                        });
-                        ui.label(
-                            RichText::new(tr(
-                                "相对区域左上角书写，返回 TRUE 时命中（例如 =$B2>1000 或 =MOD(ROW(),2)=0）",
-                                "Written relative to the top-left cell; applies when TRUE (e.g. =$B2>1000 or =MOD(ROW(),2)=0).",
-                            ))
-                            .weak()
-                            .small(),
-                        );
-                    }
-                    CfRuleOp::DataBar => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("正值色:", "Positive:"));
-                            for (lbl, rgb) in [
-                                (tr("蓝", "Blue"), [99u8, 142, 198]),
-                                (tr("绿", "Green"), [99, 190, 123]),
-                                (tr("橙", "Orange"), [255, 166, 76]),
-                                (tr("紫", "Purple"), [147, 112, 219]),
-                            ] {
-                                if ui.selectable_label(st.bar_color == rgb, lbl).clicked() {
-                                    st.bar_color = rgb;
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("负值色:", "Negative:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    for (lbl, rgb) in [
+                                        (tr("深红", "Crimson"), [220u8, 53, 69]),
+                                        (tr("珊瑚红", "Coral"), [248, 105, 107]),
+                                        (tr("琥珀", "Amber"), [217, 119, 6]),
+                                    ] {
+                                        if ui_kit::dialog_chip(ui, st.bar_neg_color == rgb, lbl, false, 23.0, "").clicked() {
+                                            st.bar_neg_color = rgb;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                let mut hide_val = !st.bar_show_value;
+                                if ui
+                                    .checkbox(
+                                        &mut hide_val,
+                                        tr("仅显示数据条（隐藏单元格数值）", "Show Bar Only (hide cell values)"),
+                                    )
+                                    .changed()
+                                {
+                                    st.bar_show_value = !hide_val;
                                 }
                             }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(tr("负值色:", "Negative:"));
-                            for (lbl, rgb) in [
-                                (tr("深红", "Crimson"), [220u8, 53, 69]),
-                                (tr("珊瑚红", "Coral"), [248, 105, 107]),
-                                (tr("琥珀", "Amber"), [217, 119, 6]),
-                            ] {
-                                if ui.selectable_label(st.bar_neg_color == rgb, lbl).clicked() {
-                                    st.bar_neg_color = rgb;
-                                }
-                            }
-                        });
-                        let mut hide_val = !st.bar_show_value;
-                        if ui
-                            .checkbox(
-                                &mut hide_val,
-                                tr("仅显示数据条（隐藏单元格数值）", "Show Bar Only (hide cell values)"),
-                            )
-                            .changed()
-                        {
-                            st.bar_show_value = !hide_val;
-                        }
-                    }
-                    CfRuleOp::ColorScale => {
-                        for (idx, lbl) in [
-                            (0u8, tr("绿-黄-红（高值绿）", "Green - Yellow - Red (High = Green)")),
-                            (1, tr("红-黄-绿（低值绿）", "Red - Yellow - Green (Low = Green)")),
-                            (2, tr("蓝-白-红", "Blue - White - Red")),
-                            (3, tr("红-白-蓝", "Red - White - Blue")),
-                            (4, tr("绿-白 2 色阶", "Green - White (2-Color)")),
-                            (5, tr("白-绿 2 色阶", "White - Green (2-Color)")),
-                        ] {
-                            ui.radio_value(&mut st.scale_preset, idx, lbl);
-                        }
-                    }
-                    CfRuleOp::IconSet => {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("图标样式:", "Icon Style:"));
-                            let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
-                            let ic_w = if en { 240.0_f32 } else { 196.0_f32 };
-                            let ic_row_w = if en { 228.0_f32 } else { 184.0_f32 };
-                            let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, ic_w, |ui, close| {
-                                for s in [
-                                    "3TrafficLights1",
-                                    "3Arrows",
-                                    "5Arrows",
-                                    "3Flags",
-                                    "3Symbols",
-                                    "4Rating",
-                                    "5Rating",
-                                    "5Quarters",
+                            CfRuleOp::ColorScale => {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let row_w = ui.available_width();
+                                for (idx, lbl, stops) in [
+                                    (0u8, tr("绿-黄-红（高值绿）", "Green - Yellow - Red (High = Green)"), [[99u8, 190, 123], [255, 235, 132], [248, 105, 107]]),
+                                    (1, tr("红-黄-绿（低值绿）", "Red - Yellow - Green (Low = Green)"), [[248, 105, 107], [255, 235, 132], [99, 190, 123]]),
+                                    (2, tr("蓝-白-红", "Blue - White - Red"), [[93, 135, 202], [255, 255, 255], [248, 105, 107]]),
+                                    (3, tr("红-白-蓝", "Red - White - Blue"), [[248, 105, 107], [255, 255, 255], [93, 135, 202]]),
+                                    (4, tr("绿-白 2 色阶", "Green - White (2-Color)"), [[99, 190, 123], [177, 222, 189], [255, 255, 255]]),
+                                    (5, tr("白-绿 2 色阶", "White - Green (2-Color)"), [[255, 255, 255], [177, 222, 189], [99, 190, 123]]),
                                 ] {
-                                    if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, ic_row_w).clicked() {
-                                        st.icon_set = s.to_string();
-                                        *close = true;
+                                    let selected = st.scale_preset == idx;
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
+                                    let bar = Rect::from_center_size(
+                                        egui::pos2(rect.left() + 30.0, rect.center().y),
+                                        Vec2::new(36.0, 12.0),
+                                    );
+                                    let seg_w = bar.width() / 3.0;
+                                    for (si, rgb) in stops.iter().enumerate() {
+                                        let sr = Rect::from_min_max(
+                                            egui::pos2(bar.left() + si as f32 * seg_w, bar.top()),
+                                            egui::pos2(bar.left() + (si + 1) as f32 * seg_w, bar.bottom()),
+                                        );
+                                        ui.painter().rect_filled(sr, 0.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                                    }
+                                    ui.painter().rect_stroke(bar, 2.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+                                    ui.painter().text(
+                                        egui::pos2(bar.right() + 10.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        lbl,
+                                        if selected { ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) },
+                                        pal.text,
+                                    );
+                                    ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                                    ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
+                                    if resp.clicked() {
+                                        st.scale_preset = idx;
                                     }
                                 }
-                            });
-                        });
-                        ui.checkbox(&mut st.icon_reverse, tr("反转图标次序", "Reverse Icon Order"));
-                        let mut hide_val = !st.icon_show_value;
-                        if ui
-                            .checkbox(
-                                &mut hide_val,
-                                tr("仅显示图标（隐藏单元格数值）", "Show Icon Only (hide cell values)"),
-                            )
-                            .changed()
-                        {
-                            st.icon_show_value = !hide_val;
+                            }
+                            CfRuleOp::IconSet => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr("图标样式:", "Icon Style:"))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                    let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
+                                    let ic_w = if en { 248.0_f32 } else { 204.0_f32 };
+                                    let ic_row_w = if en { 236.0_f32 } else { 192.0_f32 };
+                                    let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, ic_w, |ui, close| {
+                                        for s in [
+                                            "3TrafficLights1",
+                                            "3Arrows",
+                                            "5Arrows",
+                                            "3Flags",
+                                            "3Symbols",
+                                            "4Rating",
+                                            "5Rating",
+                                            "5Quarters",
+                                        ] {
+                                            if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, ic_row_w).clicked() {
+                                                st.icon_set = s.to_string();
+                                                *close = true;
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.checkbox(&mut st.icon_reverse, tr("反转图标次序", "Reverse Icon Order"));
+                                let mut hide_val = !st.icon_show_value;
+                                if ui
+                                    .checkbox(
+                                        &mut hide_val,
+                                        tr("仅显示图标（隐藏单元格数值）", "Show Icon Only (hide cell values)"),
+                                    )
+                                    .changed()
+                                {
+                                    st.icon_show_value = !hide_val;
+                                }
+                            }
+                            _ => {}
                         }
-                    }
-                    _ => {}
-                }
-
-                if st.op.uses_dxf() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(tr("突出显示格式:", "Format with:")).font(ui_kit::bold(ui_kit::T_BODY)));
-                    for (idx, lbl) in [
-                        (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
-                        (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
-                        (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
-                        (3, tr("仅浅红填充", "Light Red Fill")),
-                        (4, tr("仅红色文本", "Red Text")),
-                        (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
-                    ] {
-                        ui.radio_value(&mut st.style_idx, idx, lbl);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut st.bold, tr("加粗", "Bold"));
-                        ui.checkbox(&mut st.italic, tr("斜体", "Italic"));
                     });
                 }
-                ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
+
+                // 3) 突出显示格式卡片
+                if st.op.uses_dxf() {
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui_kit::dialog_section_title(ui, tr("突出显示格式", "Format with"));
+                        ui.add_space(5.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let row_w = ui.available_width();
+                        for (idx, lbl) in [
+                            (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
+                            (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
+                            (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
+                            (3, tr("仅浅红填充", "Light Red Fill")),
+                            (4, tr("仅红色文本", "Red Text")),
+                            (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
+                        ] {
+                            let selected = st.style_idx == idx;
+                            let dxf = preset_cf_dxf(idx, st.bold, st.italic);
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
+                            let sw = Rect::from_center_size(
+                                egui::pos2(rect.left() + 24.0, rect.center().y),
+                                Vec2::new(26.0, 16.0),
+                            );
+                            let sw_bg = dxf
+                                .fill
+                                .map_or(pal.grid_bg, |c| Color32::from_rgb(c[0], c[1], c[2]));
+                            let sw_fg = dxf.color.map_or(
+                                if dxf.fill.is_some() { Color32::from_rgb(31, 35, 41) } else { pal.text },
+                                |c| Color32::from_rgb(c[0], c[1], c[2]),
+                            );
+                            ui.painter().rect(
+                                sw,
+                                3.0,
+                                sw_bg,
+                                Stroke::new(1.0_f32, pal.card_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let sw_font = if st.bold {
+                                ui_kit::ui_bold_in(ui.ctx(), 10.5)
+                            } else if st.italic {
+                                ui_kit::ui_italic_in(ui.ctx(), 10.5).unwrap_or_else(|| FontId::proportional(10.5))
+                            } else {
+                                FontId::proportional(10.5)
+                            };
+                            ui.painter().text(sw.center(), Align2::CENTER_CENTER, "Aa", sw_font, sw_fg);
+                            ui.painter().text(
+                                egui::pos2(sw.right() + 9.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                lbl,
+                                if selected { ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) },
+                                pal.text,
+                            );
+                            ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                            ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
+                            if resp.clicked() {
+                                st.style_idx = idx;
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui_kit::hairline(ui);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui_kit::dialog_chip(ui, st.bold, tr("加粗", "Bold"), false, 23.0, "").clicked() {
+                                st.bold = !st.bold;
+                            }
+                            if ui_kit::dialog_chip(ui, st.italic, tr("斜体", "Italic"), false, 23.0, "").clicked() {
+                                st.italic = !st.italic;
+                            }
+                            ui.add_space(8.0);
+                            ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
+                        });
+                    });
+                } else {
+                    ui_kit::dialog_card_frame(pal)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
+                        });
+                }
 
                 let (ok, canc) = ui_kit::footer_ok_cancel(
                     ui,
@@ -5631,4 +6529,248 @@ fn normalize_disjoint_search_rects(
         disjoint.extend(pieces);
     }
     disjoint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_text_center(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, clip: Rect, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    clip.contains(rect.center()).then_some(rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, clip, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|s| walk(&s.shape, s.clip_rect, label))
+    }
+
+    #[test]
+    fn live_style_preview_hover_sets_and_unhover_expires_without_mutating_workbook() {
+        let _env = crate::test_env::TestEnv::new("live-style-preview-galleries");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let app = SheetApp::new_with_context(&ctx, None);
+        let orig_dirty = app.wb.dirty;
+        let orig_gen = app.doc_gen;
+        let orig_style = app.current_style();
+        assert!(!app.undo.can_undo());
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 500.0));
+        let cell_items: Vec<(&str, &str)> = vec![
+            ("StyleGood", "Good"),
+            ("StyleHeading", "Heading"),
+            ("StyleNote", "Explanatory"),
+            ("StyleNormal", "Normal"),
+        ];
+        let run_cell_gallery = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("test_cell_styles_gallery"))
+                        .fixed_pos(egui::pos2(20.0, 20.0))
+                        .show(ctx, |ui| {
+                            let _ = draw_cell_styles_gallery_popup(ui, &cell_items, 220.0);
+                        });
+                },
+            )
+        };
+
+        // Settle Area + ScrollArea layout to locate the "Good" swatch row
+        let _ = run_cell_gallery(vec![]);
+        let out = run_cell_gallery(vec![]);
+        assert!(active_live_style_preview(&ctx).is_none());
+        let good_pos = find_text_center(&out, "Good").expect("Good swatch row visible");
+
+        // Hover "Good" -> live preview becomes active with exact fill/font/bold
+        let _ = run_cell_gallery(vec![egui::Event::PointerMoved(good_pos)]);
+        let active = active_live_style_preview(&ctx).expect("hovering StyleGood must set preview");
+        assert_eq!(active.fill, Some([198, 239, 206]));
+        assert!(!active.clear_fill);
+        assert_eq!(active.font_color, Some([0, 97, 0]));
+        assert_eq!(active.bold, Some(false));
+        assert!(active.table_style_name.is_none());
+
+        // Hover "Normal" -> clear_fill=true, bold=false, italic=false
+        let normal_pos = find_text_center(&out, "Normal").expect("Normal swatch row visible");
+        let _ = run_cell_gallery(vec![egui::Event::PointerMoved(normal_pos)]);
+        let active_norm = active_live_style_preview(&ctx).expect("hovering StyleNormal must set preview");
+        assert!(active_norm.clear_fill);
+        assert_eq!(active_norm.fill, None);
+        assert_eq!(active_norm.bold, Some(false));
+        assert_eq!(active_norm.italic, Some(false));
+
+        // Unhover: move pointer outside gallery; after advancing past the 1-pass grace window it auto-expires
+        let _ = run_cell_gallery(vec![egui::Event::PointerMoved(egui::pos2(550.0, 450.0))]);
+        let _ = run_cell_gallery(vec![egui::Event::PointerMoved(egui::pos2(550.0, 450.0))]);
+        assert!(
+            active_live_style_preview(&ctx).is_none(),
+            "unhovering cell style gallery must auto-expire LiveStylePreview cleanly"
+        );
+
+        // Now test Format-as-Table gallery hover -> table_style_name
+        let table_items: Vec<(&str, &str)> = vec![
+            ("TableThemeBlue", "Medium Blue"),
+            ("TableThemeGreen", "Medium Green"),
+            ("TableThemeForest", "Dark Forest Green"),
+        ];
+        let run_table_gallery = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("test_table_styles_gallery"))
+                        .fixed_pos(egui::pos2(20.0, 20.0))
+                        .show(ctx, |ui| {
+                            let _ = draw_table_styles_gallery_popup(ui, &table_items, 220.0);
+                        });
+                },
+            )
+        };
+        let _ = run_table_gallery(vec![]);
+        let tout = run_table_gallery(vec![]);
+        let green_pos = find_text_center(&tout, "Medium Green").expect("Medium Green row visible");
+        let _ = run_table_gallery(vec![egui::Event::PointerMoved(green_pos)]);
+        let tprev = active_live_style_preview(&ctx).expect("hovering TableThemeGreen must set preview");
+        assert_eq!(tprev.table_style_name.as_deref(), Some("TableStyleMedium7"));
+
+        let forest_pos = find_text_center(&tout, "Dark Forest Green").expect("Forest row visible");
+        let _ = run_table_gallery(vec![egui::Event::PointerMoved(forest_pos)]);
+        let fprev = active_live_style_preview(&ctx).expect("hovering TableThemeForest must set preview");
+        assert_eq!(fprev.table_style_name.as_deref(), Some("TableStyleDark4"));
+
+        // Unhover table gallery -> expires on stale pass
+        let _ = run_table_gallery(vec![egui::Event::PointerMoved(egui::pos2(550.0, 450.0))]);
+        let _ = run_table_gallery(vec![egui::Event::PointerMoved(egui::pos2(550.0, 450.0))]);
+        assert!(
+            active_live_style_preview(&ctx).is_none(),
+            "unhovering table style gallery must auto-expire LiveStylePreview cleanly"
+        );
+
+        // Zero mutation invariant on Workbook / dirty / doc_gen / UndoStack
+        assert_eq!(app.wb.dirty, orig_dirty, "hover preview must never mark workbook dirty");
+        assert_eq!(app.doc_gen, orig_gen, "hover preview must never bump doc_gen");
+        assert_eq!(app.current_style(), orig_style, "hover preview must never mutate cell styles");
+        assert!(!app.undo.can_undo(), "hover preview must never push undo entries");
+    }
+
+    #[test]
+    fn live_style_preview_pass_staleness_and_apply_to_style_overlay() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 200.0));
+        let step_pass = || {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+        };
+
+        step_pass();
+        let p0 = ctx.cumulative_pass_nr();
+        set_live_style_preview(
+            &ctx,
+            LiveStylePreview {
+                fill: Some([255, 235, 156]),
+                font_color: Some([156, 101, 0]),
+                bold: Some(true),
+                italic: Some(true),
+                pass: p0,
+                ..Default::default()
+            },
+        );
+        // Same pass (delta 0): active
+        assert!(active_live_style_preview(&ctx).is_some());
+        // Next pass (delta 1): still active so grid rendered before popup sees preview
+        step_pass();
+        let p = active_live_style_preview(&ctx).expect("delta=1 pass remains active");
+        assert_eq!(p.fill, Some([255, 235, 156]));
+        // Delta 2 (> 1 pass stale): auto-expired!
+        step_pass();
+        assert!(
+            active_live_style_preview(&ctx).is_none(),
+            "preview stale by >1 pass must auto-expire"
+        );
+
+        // Pure CellStyle overlay test
+        let mut style = sheetcore::style::CellStyle {
+            fill: Some([10, 20, 30]),
+            color: [1, 2, 3],
+            bold: false,
+            italic: false,
+            ..Default::default()
+        };
+        p.apply_to_style(&mut style);
+        assert_eq!(style.fill, Some([255, 235, 156]));
+        assert_eq!(style.color, [156, 101, 0]);
+        assert!(style.bold);
+        assert!(style.italic);
+
+        let clear = LiveStylePreview::for_clear_fill(0);
+        clear.apply_to_style(&mut style);
+        assert_eq!(style.fill, None);
+    }
+
+    #[test]
+    fn style_preset_visuals_and_dialogs_adapt_across_all_themes() {
+        let _env = crate::test_env::TestEnv::new("wps-menus-dialogs-themes");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        for theme in crate::theme::AppTheme::ALL {
+            crate::theme::apply_app_theme(&ctx, theme);
+            let pal = crate::theme::palette();
+            let (norm_bg, norm_fg, _) = style_preset_visuals("StyleNormal");
+            assert_eq!(norm_bg, pal.grid_bg, "StyleNormal background should follow theme grid_bg for {theme:?}");
+            assert_eq!(norm_fg, pal.text, "StyleNormal text should follow theme text for {theme:?}");
+
+            // Paste Special
+            app.dialogs.cell_sheet.paste_special = true;
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| {
+                app.draw_paste_special_wps(c);
+            });
+            app.dialogs.cell_sheet.paste_special = false;
+
+            // Fill Series
+            app.open_fill_series_dlg();
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| {
+                app.draw_fill_series_dlg(c);
+            });
+            app.dialogs.cell_sheet.fill_series_dlg = None;
+
+            // Go To / Go To Special
+            app.open_goto_dlg(1);
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| {
+                app.draw_goto_dlg(c);
+            });
+            app.dialogs.cell_sheet.goto_dlg = None;
+
+            // CF Rule across representative ops
+            for op in [CfRuleOp::Greater, CfRuleOp::Between, CfRuleOp::Formula, CfRuleOp::DataBar, CfRuleOp::ColorScale, CfRuleOp::IconSet] {
+                app.open_cf_rule_dlg(op);
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| {
+                    app.draw_cf_rule_dlg(c);
+                });
+                app.dialogs.cell_sheet.cf_rule_dlg = None;
+            }
+        }
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    }
 }
