@@ -1085,6 +1085,44 @@ impl FragmentedSelectionFixture {
 // ============================================================================
 
 #[test]
+fn interaction_contract_reverse_merge_goto_blanks_fill_and_no_match() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-reverse-merge-goto", 1.0);
+    // B10:D12 的右下角为 C12:D12，D10:D11 是反向选区闭合后才覆盖的空格。
+    let sh = fx.app.wb.sheet_mut(0);
+    for r in 9..=11 {
+        for c in 1..=2 {
+            sh.set(r, c, cell_num(1.0));
+        }
+    }
+    sh.merge_range(11, 2, 11, 3);
+    let from = fx.cell_center(11, 2);
+    let to = fx.cell_center(9, 1);
+    fx.drag_full(from, to, Modifiers::NONE);
+    assert_eq!(fx.app.sel_rect(), (9, 1, 11, 3));
+    assert_eq!(fx.app.sel, (11, 2));
+    let before = (fx.app.sel, fx.app.sel_end, fx.app.interaction.nav_rect);
+    fx.app.select_special(crate::wps_menus::SpecialTarget::Formulas);
+    assert_eq!((fx.app.sel, fx.app.sel_end, fx.app.interaction.nav_rect), before);
+    fx.app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(fx.app.sel_rects(), vec![(9, 3, 10, 3)]);
+    assert!(fx.app.interaction.nav_rect.is_none());
+
+    fx.app.begin_edit(Some("42".into()));
+    fx.run_full_frame(vec![], Modifiers::NONE);
+    fx.press_key(Key::Enter, Modifiers { ctrl: true, command: true, ..Default::default() });
+    let sh = fx.app.wb.sheet(0);
+    for r in 9..=10 {
+        assert_eq!(sh.value(r, 3), Value::Number(42.));
+    }
+    assert_eq!(sh.value(11, 2), Value::Number(1.));
+    assert_eq!(sh.merge_at(11, 3), Some((11, 2, 11, 3)));
+    assert!(fx.app.apply_undo(false));
+    for r in 9..=10 {
+        assert_eq!(fx.app.wb.sheet(0).value(r, 3), Value::Empty);
+    }
+}
+
+#[test]
 fn interaction_contract_dirty_sheet_merge_freeze_and_whole_col_copy() {
     let mut fx = DirtyFinanceSheetFixture::new("contract-merge-freeze-col-copy", 1.0);
     let shift = Modifiers {

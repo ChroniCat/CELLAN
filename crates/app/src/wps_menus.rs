@@ -3056,7 +3056,11 @@ impl SheetApp {
         opts: SpecialOptions,
     ) {
         self.commit_edit(None);
-        self.interaction.nav_rect = None;
+        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+            return;
+        }
+        // 反向拖选时 nav_rect 保存了跨合并块的完整范围。只有定位成功并
+        // 替换选区时才能清除它，否则未命中也会截断用户的原选区。
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let si = self.sheet_idx;
@@ -3065,6 +3069,7 @@ impl SheetApp {
             SpecialTarget::CurrentRegion => {
                 let (r1, c1, r2, c2) = self.current_region_rect(self.sel.0, self.sel.1);
                 self.push_goto_history(si, self.sel.0, self.sel.1);
+                self.interaction.nav_rect = None;
                 self.sel = (r1, c1);
                 self.sel_end = (r2, c2);
                 self.doc.view.extra_sel.clear();
@@ -3091,6 +3096,7 @@ impl SheetApp {
                     mc = mc.max(k.col);
                 }
                 self.push_goto_history(si, self.sel.0, self.sel.1);
+                self.interaction.nav_rect = None;
                 self.sel = (mr, mc);
                 self.sel_end = (mr, mc);
                 self.doc.view.extra_sel.clear();
@@ -3122,6 +3128,7 @@ impl SheetApp {
                     });
                 if let Some((r1, c1, r2, c2)) = found {
                     self.push_goto_history(si, ar, ac);
+                    self.interaction.nav_rect = None;
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
                     self.doc.view.extra_sel.clear();
@@ -3247,8 +3254,8 @@ impl SheetApp {
             for (r1, c1, r2, c2) in search_rects {
                 let (r1, r2) = (r1.min(r2), r1.max(r2));
                 let (c1, c2) = (c1.min(c2), c1.max(c2));
-                let full_col = r2 >= 1_048_000;
-                let full_row = c2 >= 16_000;
+                let full_col = r1 < r2 && r2 == sheetcore::sync::MAX_ROWS - 1;
+                let full_row = c1 < c2 && c2 == sheetcore::sync::MAX_COLS - 1;
                 let nr2 = if full_col { r2.min(used_mr) } else { r2 };
                 let nc2 = if full_row { c2.min(used_mc) } else { c2 };
                 if r1 <= nr2 && c1 <= nc2 {
@@ -3336,6 +3343,7 @@ impl SheetApp {
             }
             let merge_cnt = rects.len();
             self.push_goto_history(si, active_r, active_c);
+            self.interaction.nav_rect = None;
             let rest = rects.split_off(1);
             let first = rects[0];
             self.sel = (first.0, first.1);
@@ -3624,6 +3632,7 @@ impl SheetApp {
                 out
             };
         self.push_goto_history(si, active_r, active_c);
+        self.interaction.nav_rect = None;
         let rest = merged.split_off(1);
         let first = merged[0];
         self.sel = (first.0, first.1);

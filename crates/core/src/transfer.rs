@@ -1603,6 +1603,17 @@ impl CellTransferPlan {
         })
     }
 
+    /// Whole-column streaming paste replaces column defaults and explicit
+    /// overrides together. Permission checks and the writer must agree on this.
+    pub fn replaces_full_column_styles(&self) -> bool {
+        self.policy.writes_styles()
+            && !self.skip_blanks
+            && self.write_mask.is_none()
+            && !self.dst_rows.is_filtered()
+            && self.dst_rows.first_row() == Some(0)
+            && self.dest_height() == MAX_ROWS
+    }
+
     #[inline]
     pub fn dest_height(&self) -> u32 {
         self.dst_rows.len()

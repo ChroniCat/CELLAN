@@ -3977,8 +3977,18 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         )
                         .on_hover_text(status_hover)
                         .context_menu(|ui| {
+                            // 全部取消勾选时普通帧不查询统计，右键「就绪」也不走统计图标的弹层。
+                            // 只在此菜单实际打开期间按当前选区查询，保持后台计算与缓存校验语义。
+                            let refreshed;
+                            let snapshot = if stat_mask == 0 {
+                                let (label, area) = host.selection_stats_label_cached(ui.ctx(), 0b11_1111);
+                                refreshed = cached_status_stats(host.ctx().caches, &label, stat_mask, stat_sep, area);
+                                &refreshed
+                            } else {
+                                &stat_snapshot
+                            };
                             if let Some(copied) =
-                                stats_mask_menu(ui, &mut stat_mask, &mut stat_sep, &stat_snapshot)
+                                stats_mask_menu(ui, &mut stat_mask, &mut stat_sep, snapshot)
                             {
                                 stat_copy_text = Some(copied);
                             }

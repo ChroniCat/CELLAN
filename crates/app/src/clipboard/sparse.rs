@@ -286,7 +286,9 @@ impl SheetApp {
                     return;
                 }
             }
-            dest_rows.clear(self.wb.sheet_mut(si), c, target_rect.3, &policy);
+            // Clear and write through the same streaming transaction. Full-column
+            // replacements supply their own defaults and sparse overrides below.
+            let full_column_styles = plan.replaces_full_column_styles();
             let target_sheet_name = self.wb.sheet(si).name.clone();
             let src_sh = range.book().sheet(0);
             let vis_map: Option<HashMap<u32, u32>> = range.visible_rows().map(|rows| {
@@ -309,6 +311,13 @@ impl SheetApp {
             let src_has_formulas = !policy.evaluates_formulas_to_values() && src_sh.has_formulas();
             {
                 let dst_sh = self.wb.sheet_mut(si);
+                if full_column_styles {
+                    if policy.writes_cells() {
+                        dst_sh.clear_cells_rect(r, c, target_rect.2, target_rect.3);
+                    }
+                } else {
+                    dest_rows.clear(dst_sh, c, target_rect.3, &policy);
+                }
                 for (k, view) in src_sh.iter_rect_views(clip_rect) {
                     if view.is_blank() {
                         continue;
@@ -358,7 +367,9 @@ impl SheetApp {
                     }
                 }
             }
-            if policy.writes_styles() {
+            if full_column_styles {
+                self.wb.copy_full_column_styles_from(si, c, src_sh, &range.book().styles, sc1, sc2);
+            } else if policy.writes_styles() {
                 let src_styles = &range.book().styles;
                 let mut style_map: Vec<u16> = vec![u16::MAX; src_styles.len()];
                 let mut map_sid = |wb_styles: &mut sheetcore::style::StyleTable, src_sid: u16| -> u16 {
@@ -390,9 +401,7 @@ impl SheetApp {
                     let mapped = map_sid(&mut self.wb.styles, csid);
                     let cc = c + (src_c - sc1);
                     let dst_sh = self.wb.sheet_mut(si);
-                    if !dest_rows.filtered && r == 0 && h == sheetcore::sync::MAX_ROWS {
-                        dst_sh.col_styles.insert(cc, mapped);
-                    } else if mapped != 0 {
+                    if mapped != 0 {
                         for run in dest_rows.as_mapped().runs() {
                             dst_sh.set_style_rect(run.phys_start, cc, run.phys_end, cc, mapped);
                         }

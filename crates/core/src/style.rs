@@ -468,6 +468,20 @@ impl StyleTable {
         id
     }
 
+    /// Map a sparse style from a snapshot without losing its theme, pattern or
+    /// quote prefix. The explicit default remains a clear in the target table.
+    pub fn import_sparse_style(&mut self, source: &Self, id: u16) -> u16 {
+        if id == 0 || self.ptr_eq(source) {
+            return id;
+        }
+        self.intern_with_ext(
+            source.get(id).clone(),
+            source.theme_of(id),
+            source.pattern_of(id).cloned(),
+            source.quote_of(id),
+        )
+    }
+
     /// 完整保留扩展元数据（主题色、图案填充、quotePrefix）的样式驻留。
     pub fn intern_with_ext(
         &mut self,

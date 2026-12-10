@@ -75,7 +75,12 @@ fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
     }
 }
 
-fn pivot_source_matches(pivot_source: &str, sheet_name: &str, pivot_name: &str) -> bool {
+fn pivot_source_matches(
+    pivot_source: &str,
+    mut external_names: impl Iterator<Item = impl AsRef<str>>,
+    sheet_name: &str,
+    pivot_name: &str,
+) -> bool {
     let trimmed = pivot_source.trim();
     if trimmed.is_empty() {
         return false;
@@ -84,7 +89,22 @@ fn pivot_source_matches(pivot_source: &str, sheet_name: &str, pivot_name: &str) 
         if !p.eq_ignore_ascii_case(pivot_name) {
             return false;
         }
-        let (_, sheet, quoted) = pivot_chart_location(prefix);
+        let (book, sheet, quoted) = pivot_chart_location(prefix);
+        // Renamed local files can retain the old [filename] in a PivotChart.
+        // Reject external indices, paths and registered links, but keep such local
+        // aliases. CELLAN and OOXML use [] and [0] for the current book.
+        if !matches!(book, "" | "[]" | "[0]") {
+            let Some(name) = book.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return false;
+            };
+            let name = name.replace("''", "'");
+            if name.parse::<usize>().is_ok()
+                || name.contains(['/', '\\', ':'])
+                || external_names.any(|file| file.as_ref().eq_ignore_ascii_case(&name))
+            {
+                return false;
+            }
+        }
         let sheet_unesc = if quoted {
             sheet.replace("''", "'")
         } else {
@@ -781,9 +801,20 @@ impl SheetApp {
             .position(|p| p.contains_cell(self.sheet_idx, self.sel.0, self.sel.1))
     }
 
+    /// Chart selection leaves the grid cursor in place. Resolve the actual binding
+    /// before consulting either that cursor or a previously pinned field list.
+    fn pivot_at_focus(&self) -> Option<usize> {
+        if self.interaction.selected_chart().is_some() {
+            let source = &self.chart_at_sel()?.pivot_source;
+            return self.find_pivot_for_chart_source(source);
+        }
+        self.pivot_at_sel()
+    }
+
     pub(crate) fn active_pivot_index(&self) -> Option<usize> {
-        if let Some(i) = self.pivot_at_sel() {
-            return Some(i);
+        let focused = self.pivot_at_focus();
+        if focused.is_some() || self.interaction.selected_chart().is_some() {
+            return focused;
         }
         if let Some(id) = self.pivot_ui.active_pivot_id
             && let Some(i) = self
@@ -1988,7 +2019,10 @@ impl SheetApp {
                 sh.charts
                     .iter()
                     .enumerate()
-                    .filter(|(_, ch)| pivot_source_matches(&ch.pivot_source, old_sheet_name, old_name))
+                    .filter(|(_, ch)| pivot_source_matches(
+                        &ch.pivot_source, self.wb.links.iter().map(|link| link.file_name()),
+                        old_sheet_name, old_name,
+                    ))
                     .map(move |(i, ch)| (si, i, ch.kind))
             })
             .collect();
@@ -2089,9 +2123,14 @@ impl SheetApp {
         }
         let target_sheet_name = self.wb.sheets[target_sheet].name.clone();
         let mut linked_charts = Vec::new();
+        // Only the names are needed while detaching charts. Keep the external
+        // caches and defined names out of the mutable sheet traversal.
+        let external_names: Vec<_> = self.wb.links.iter().map(|link| link.file_name()).collect();
         for sh in &mut self.wb.sheets {
             for ch in &mut sh.charts {
-                let matches = pivot_source_matches(&ch.pivot_source, &target_sheet_name, &name);
+                let matches = pivot_source_matches(
+                    &ch.pivot_source, external_names.iter(), &target_sheet_name, &name,
+                );
                 if matches {
                     let before = (
                         ch.source_range.clone(),
@@ -2233,15 +2272,17 @@ impl SheetApp {
 
     /// 根据图表的 `pivot_source` 字符串反查对应的透视表下标，供透视图字段筛选按钮使用。
     pub(crate) fn find_pivot_for_chart_source(&self, pivot_source: &str) -> Option<usize> {
-        self.wb.pivots.iter().position(|p| {
-            let tname = self
-                .wb
-                .sheets
-                .get(p.target_sheet)
-                .map(|s| s.name.as_str())
-                .unwrap_or("");
-            pivot_source_matches(pivot_source, tname, &p.name)
-        })
+        if pivot_source.trim().is_empty() {
+            return None;
+        }
+        let mut matches = self.wb.pivots.iter().enumerate().filter_map(|(i, p)| {
+            let sheet = self.wb.sheets.get(p.target_sheet)?;
+            pivot_source_matches(
+                pivot_source, self.wb.links.iter().map(|link| link.file_name()), &sheet.name, &p.name,
+            ).then_some(i)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     /// 刷新当前透视表（或整簿全部透视表），兼顾新对象模型与旧兼容路径。
@@ -2279,7 +2320,7 @@ impl SheetApp {
             }
             return;
         }
-        if let Some(idx) = self.pivot_at_sel() {
+        if let Some(idx) = self.pivot_at_focus() {
             let id = self.wb.pivots[idx].id;
             self.recompute_pivot_by_id(id, "刷新数据透视表", true);
         } else {
@@ -2781,9 +2822,51 @@ impl SheetApp {
         self.recompute_pivot_by_id(pid, "折叠透视表全部分组", true);
     }
 
+    /// The ribbon and command dispatcher must agree, including keyboard and palette calls.
+    pub(crate) fn pivot_chart_command_disabled_reason(&self, action: &str) -> Option<&'static str> {
+        if self.interaction.selected_chart().is_none()
+            || matches!(action, "PivotRefreshAll" | "PivotToggleGenerateGetPivotData")
+        {
+            return None;
+        }
+        let Some(report) = self.active_pivot() else {
+            return Some(crate::i18n::pick(
+                "找不到唯一关联的透视表，请先选中目标透视表",
+                "Select a PivotTable. The chart has no unique linked report.",
+            ));
+        };
+        if matches!(action, "PivotDrillDown" | "PivotGroupSelection" | "PivotGroupField"
+            | "PivotUngroup" | "PivotActiveFieldSettings")
+        {
+            return Some(crate::i18n::pick("请先选中透视表中的目标单元格", "Select a PivotTable cell first."));
+        }
+        // Refresh and display/filter commands address the report by ID. Dialogs
+        // and structural operations can also depend on the current sheet or view.
+        if report.target_sheet != self.sheet_idx
+            && !matches!(action, "PivotRefresh" | "PivotToggleAutoRefresh" | "PivotClearFilters"
+                | "PivotToggleFieldHeaders" | "PivotToggleDrillButtons" | "PivotToggleChartFieldButtons"
+                | "PivotExpandAll" | "PivotCollapseAll" | "PivotSelectReport"
+                | "PivotSelectLabelsAndData" | "PivotSelectLabels" | "PivotSelectValues"
+                | "PivotSelectMenu" | "PivotClearMenu" | "PivotName" | "PivotSourceRange")
+        {
+            return Some(crate::i18n::pick(
+                "请先切换到关联透视表所在工作表",
+                "Switch to the linked PivotTable's sheet first.",
+            ));
+        }
+        None
+    }
+
     /// 供「透视表分析 / 透视表设计」与右键菜单调用的快捷命令执行。
     pub(crate) fn run_pivot_command(&mut self, action: &str) -> bool {
-        if self.external_pivot_command(action) {return true}
+        if let Some(reason) = self.pivot_chart_command_disabled_reason(action) {
+            self.status = reason.into();
+            return true;
+        }
+        // A chart can be selected while the old grid cursor is on an external report.
+        if self.interaction.selected_chart().is_none() && self.external_pivot_command(action) {
+            return true;
+        }
         let pid_opt = self.active_pivot().map(|p| p.id);
         match action {
             "PivotRefresh" => {
@@ -2967,8 +3050,9 @@ impl SheetApp {
                     | "PivotSelectLabels"
                     | "PivotSelectValues" => {
                         let target_si = self.wb.pivots[index].target_sheet;
-                        if target_si != self.sheet_idx && target_si < self.wb.sheets.len() {
-                            self.load_sheet_view(target_si);
+                        if target_si != self.sheet_idx && !self.switch_sheet_view(target_si) {
+                            self.status = "无法切换到关联透视表所在工作表".into();
+                            return true;
                         }
                         let model = &self.wb.pivots[index];
                         let (r1, c1, r2, c2) = model.rect;
@@ -2989,9 +3073,13 @@ impl SheetApp {
                             "PivotSelectValues" => (data_r1, data_c1, r2, c2),
                             _ => (r1, c1, r2, c2),
                         };
+                        self.interaction.nav_rect = None;
                         self.sel = (sr1, sc1);
                         self.sel_end = (sr2, sc2);
                         self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
+                        self.clear_canvas_focus();
+                        self.ensure_visible();
                     }
                     _ => self.clear_pivot_items(index, action == "PivotClearFields"),
                 }
@@ -3982,7 +4070,7 @@ impl SheetApp {
     pub(crate) fn sync_pivot_sidebar_selection(&mut self) {
         use crate::app_state::{CloseReason, RightSidebarSlot};
         let grid_focused = self.interaction.canvas_focus().is_grid();
-        if let Some(pidx) = self.pivot_at_sel() {
+        if let Some(pidx) = self.pivot_at_focus() {
             let pid = self.wb.pivots[pidx].id;
             if self.pivot_ui.active_pivot_id != Some(pid) {
                 self.pivot_ui.active_pivot_id = Some(pid);
@@ -3995,14 +4083,14 @@ impl SheetApp {
                     self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
                 }
             }
-        } else if !self.pivot_ui.sidebar_pinned {
+        } else if !self.pivot_ui.sidebar_pinned || self.interaction.selected_chart().is_some() {
             if self.pivot_ui.active_pivot_id.is_some() {
                 self.pivot_ui.field_search.clear();
                 self.pivot_ui.drag = None;
                 self.pivot_ui.field_settings = None;
                 self.pivot_ui.grid_filter = None;
             }
-            if self.external_pivot_at(self.sel).is_none() {
+            if self.interaction.selected_chart().is_some() || self.external_pivot_at(self.sel).is_none() {
                 self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
             }
             self.pivot_ui.active_pivot_id = None;

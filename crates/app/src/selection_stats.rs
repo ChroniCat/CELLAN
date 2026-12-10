@@ -2339,6 +2339,61 @@ mod perf_tests {
     }
 
     #[test]
+    fn status_bar_ready_context_refreshes_selection_with_all_stats_disabled() {
+        let _env = crate::test_env::TestEnv::new("status-ready-context-zero-mask");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.stat_mask = 8;
+        app.app.prefs.stat_num_sep = 0;
+        for (r, c, v) in [(0, 0, 1.0), (1, 0, 2.0), (0, 1, 10.0), (1, 1, 20.0)] {
+            app.wb.sheet_mut(0).set(r, c, Cell { value: Value::Number(v), formula: None });
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut time = 1.0;
+        let mut frame = |app: &mut SheetApp, events| {
+            time += 0.1;
+            run_status_bar_frame(app, &ctx, screen, time, events)
+        };
+        let initial = frame(&mut app, vec![]);
+        assert!(find_text_rect(&initial.shapes, "求和: 3").is_some());
+        let trigger = ctx.data(|d| d.get_temp::<egui::Rect>(stat_menu_trigger_rect_id())).unwrap();
+        let _ = frame(&mut app, click_events(trigger.center()));
+        let popup = frame(&mut app, vec![]);
+        let sum = find_text_rect(&popup.shapes, "求和(S)").unwrap();
+        let _ = frame(&mut app, click_events(sum.center()));
+        assert_eq!(app.app.prefs.stat_mask, 0);
+        let _ = frame(&mut app, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!status_stats_popup_open(&ctx));
+
+        app.sel = (0, 1);
+        app.sel_end = (1, 1);
+        let bar = frame(&mut app, vec![]);
+        let pos = find_text_rect(&bar.shapes, "就绪").unwrap().center();
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(&mut app, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Secondary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let _ = frame(&mut app, vec![]);
+        let out = frame(&mut app, vec![]);
+        let sum = find_text_rect(&out.shapes, "求和(S)").expect("右键就绪应打开统计菜单");
+        let value = find_text_rect(&out.shapes, "30").expect("菜单应显示新选区 B1:B2 的求和");
+        assert!((sum.center().y - value.center().y).abs() < 5.0);
+        assert!(find_text_rect(&out.shapes, "3").is_none());
+        assert_eq!(app.app.prefs.stat_mask, 0, "查询所有统计值不能重新勾选统计项");
+    }
+
+    #[test]
     fn status_bar_wps_popup_toggles_stats_and_number_separators_with_live_values() {
         let _env = crate::test_env::TestEnv::new("status-bar-wps-popup");
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);

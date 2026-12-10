@@ -237,12 +237,12 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
         ctx.format_dlg.fmt_border_color = [0, 0, 0];
     }
     host.read_border_draft();
-    let (r1, c1, r2, c2) = host.sel_rect();
+    let rects = host.visible_rects_for_filter(&host.sel_rects());
     {
         let ctx = host.ctx_mut();
         ctx.format_dlg.fmt_orig = ctx.format_dlg.fmt_state.clone();
         ctx.format_dlg.fmt_touched = FmtTouched::default();
-        ctx.format_dlg.fmt_mixed = fmt_mixed_for_rect(ctx.wb, ctx.sheet_idx, r1, c1, r2, c2);
+        ctx.format_dlg.fmt_mixed = fmt_mixed_for_rects(ctx.wb, ctx.sheet_idx, &rects);
         ctx.format_dlg.fmt_merge_pending = None;
         ctx.format_dlg.fmt_dlg = true;
     }
@@ -277,8 +277,7 @@ pub(crate) fn open_format_dialog_on_cat(host: &mut impl CellStyleHost, cat: u8) 
     }
 }
 
-/// 比较选中矩形内各格样式，供格式对话框显示“混合”。
-/// 优先走稀疏样式存储与去重样式 ID 快路径，避免大选区（如整列/万行）逐格遍历空单元格。
+#[cfg(test)]
 pub(crate) fn fmt_mixed_for_rect(
     wb: &sheetcore::Workbook,
     sheet_idx: usize,
@@ -287,20 +286,27 @@ pub(crate) fn fmt_mixed_for_rect(
     r2: u32,
     c2: u32,
 ) -> FmtMixed {
-    let (r1, r2) = (r1.min(r2), r1.max(r2));
-    let (c1, c2) = (c1.min(c2), c1.max(c2));
+    fmt_mixed_for_rects(wb, sheet_idx, &[(r1, c1, r2, c2)])
+}
+
+/// 所有选区共用一组已比较的样式 ID。混合与否只取决于有效样式集合，重叠不改变结果。
+fn fmt_mixed_for_rects(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    rects: &[crate::selection_index::CellRect],
+) -> FmtMixed {
+    use crate::selection_index::{interval_contains, merge_intervals, normalize_rect};
+    let mut m = FmtMixed::default();
+    let Some(&rect) = rects.first() else { return m };
     let sh = wb.sheet(sheet_idx);
+    if sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty() {
+        return m;
+    }
+    let (r1, c1, _, _) = normalize_rect(rect);
     let first_id = sh.style_of(r1, c1);
     let first = wb.styles.get(first_id);
     let (first_fill, first_pat_style, first_pat_color) =
         resolve_fill_and_pattern(&wb.styles, first_id);
-    let mut m = FmtMixed::default();
-    let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
-    if area <= 1
-        || (sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty())
-    {
-        return m;
-    }
     let mut seen_ids: HashSet<u16> = HashSet::with_capacity(16);
     seen_ids.insert(first_id);
     let mut record_id = |id: u16, m: &mut FmtMixed| -> bool {
@@ -362,65 +368,97 @@ pub(crate) fn fmt_mixed_for_rect(
             && m.hidden
     };
 
-    if area > 256 {
-        let mut explicit_cells: u64 = 0;
-        let mut all_mixed = false;
-        sh.styles
-            .visit_rect_style_runs((r1, c1, r2, c2), |_col, run_r1, run_r2, id| {
-                explicit_cells = explicit_cells.saturating_add(u64::from(run_r2 - run_r1) + 1);
-                if record_id(id, &mut m) {
-                    all_mixed = true;
-                    return std::ops::ControlFlow::Break(());
-                }
-                std::ops::ControlFlow::Continue(())
-            });
-        if all_mixed || explicit_cells >= area {
-            return m;
-        }
-        if sh.row_styles.is_empty() && sh.col_styles.is_empty() {
-            let _ = record_id(0, &mut m);
-            return m;
-        }
-        if explicit_cells == 0 {
-            let total_rows = u64::from(r2 - r1) + 1;
-            let total_cols = u64::from(c2 - c1) + 1;
-            let mut styled_rows: u64 = 0;
-            for (&r, &id) in &sh.row_styles {
-                if r >= r1 && r <= r2 {
-                    styled_rows += 1;
-                    if record_id(id, &mut m) {
+    // 对整行/列仅考察显式样式间的空档。每个空档都继承行样式，只有存在无行样式的
+    // 行时才可能继承列样式。统一归并范围后再检查轴样式，避免每个选区都重扫整张表。
+    let mut styled_rows = None;
+    let mut row_ranges = Vec::new();
+    let mut col_ranges = Vec::new();
+    let mut next_row = std::collections::BTreeMap::new();
+    for &rect in rects {
+        let (r1, c1, r2, c2) = normalize_rect(rect);
+        let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
+        if area <= 256 {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    if record_id(sh.style_of(r, c), &mut m) {
                         return m;
                     }
                 }
             }
-            if styled_rows < total_rows {
-                let mut styled_cols: u64 = 0;
-                for (&c, &id) in &sh.col_styles {
-                    if c >= c1 && c <= c2 {
-                        styled_cols += 1;
-                        if record_id(id, &mut m) {
-                            return m;
-                        }
-                    }
-                }
-                if styled_cols < total_cols {
-                    let _ = record_id(0, &mut m);
-                }
+            continue;
+        }
+
+        let axes = !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
+        let mut gap = |top: u32, left: u32, bottom: u32, right: u32| {
+            let rows = styled_rows.get_or_insert_with(|| {
+                let mut rows: Vec<_> = sh.row_styles.keys().copied().collect();
+                rows.sort_unstable();
+                rows
+            });
+            let count = rows.partition_point(|&r| r <= bottom) - rows.partition_point(|&r| r < top);
+            if count > 0 {
+                row_ranges.push((top, bottom));
             }
+            if count < (bottom - top + 1) as usize {
+                col_ranges.push((left, right));
+            }
+        };
+        let mut explicit = 0u64;
+        let mut all_mixed = false;
+        next_row.clear();
+        // visit_rect_style_runs 按行页递增，每列只保存下一段空档的起点。
+        sh.styles.visit_rect_style_runs((r1, c1, r2, c2), |col, lo, hi, id| {
+            if record_id(id, &mut m) {
+                all_mixed = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            explicit += u64::from(hi - lo) + 1;
+            if axes {
+                let next = next_row.entry(col).or_insert(r1);
+                if *next < lo {
+                    gap(*next, col, lo - 1, col);
+                }
+                *next = hi + 1;
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if all_mixed {
             return m;
         }
-    }
-
-    let mut seen: u32 = 0;
-    'outer: for r in r1..=r2 {
-        for c in c1..=c2 {
-            if seen >= 20_000 {
-                break 'outer;
+        if explicit == area {
+            continue;
+        }
+        if !axes {
+            record_id(0, &mut m);
+            continue;
+        }
+        let mut left = c1;
+        for (&col, &next) in &next_row {
+            if left < col {
+                gap(r1, left, r2, col - 1);
             }
-            seen += 1;
-            let id = sh.style_of(r, c);
-            if id != first_id && record_id(id, &mut m) {
-                break 'outer;
+            if next <= r2 {
+                gap(next, col, r2, col);
+            }
+            left = col + 1;
+        }
+        if left <= c2 {
+            gap(r1, left, r2, c2);
+        }
+    }
+    if !row_ranges.is_empty() {
+        let rows = merge_intervals(row_ranges);
+        for (&row, &id) in &sh.row_styles {
+            if interval_contains(&rows, row) && record_id(id, &mut m) {
+                return m;
+            }
+        }
+    }
+    // 工作表最多 16,384 列。归并后的每一列只读取一次，不展开整列的行数。
+    for (left, right) in merge_intervals(col_ranges) {
+        for col in left..=right {
+            if record_id(sh.col_styles.get(&col).copied().unwrap_or(0), &mut m) {
+                return m;
             }
         }
     }
@@ -3948,6 +3986,55 @@ mod tests {
         assert!(host.wb.sheet(0).merges.contains(&(2, 0, 2, 1)));
         assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("行1左".into()));
         assert!(host.wb.sheet(0).value(2, 1).is_empty());
+    }
+
+    #[test]
+    fn format_dialog_mixed_styles_cover_fragmented_and_whole_axis_selections() {
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        let _env = crate::test_env::TestEnv::new("format-mixed-axis-fragments");
+        let mut host = MockCellStyleHost::new();
+        let mut style = host.wb.styles.get(0).clone();
+        style.wrap = true;
+        let wrap = host.wb.styles.intern(style.clone());
+        style.bold = true;
+        let bold = host.wb.styles.intern(style);
+        host.sel = (1, 0);
+        host.sel_end = host.sel;
+        host.extra_sel = (3..11_738).step_by(2).map(|r| (r, 0, r, 0)).collect();
+        host.wb.sheet_mut(0).set_style(11_737, 0, wrap);
+        host.wb.sheet_mut(0).set_style(10_000, 0, bold);
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_mixed.wrap);
+        assert!(!host.format_dlg.fmt_mixed.bold, "选区间隙的格式不参与比较");
+
+        // 末行的行样式在 C 列被显式样式完全遮住，在 E 列仍然生效。
+        let last = MAX_ROWS - 1;
+        let sh = host.wb.sheet_mut(0);
+        sh.set_col_style(2, wrap);
+        sh.set_col_style(4, wrap);
+        sh.set_row_style(last, bold);
+        sh.set_style(last, 2, wrap);
+        sh.set_style(0, 4, wrap);
+        host.sel = (0, 2);
+        host.sel_end = (last, 2);
+        host.extra_sel = vec![(last, 2, last, 2)];
+        open_format_dialog(&mut host);
+        assert!(!host.format_dlg.fmt_mixed.wrap && !host.format_dlg.fmt_mixed.bold);
+        host.extra_sel.push((0, 4, last, 4));
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_mixed.bold, "必须覆盖整列最后一行");
+        assert!(!host.format_dlg.fmt_mixed.wrap, "不得把被轴样式覆盖的空格当成默认样式");
+
+        // 整行样式优先于列样式，且显式默认样式仍能覆盖行样式。
+        host.sel = (last, 0);
+        host.sel_end = (last, MAX_COLS - 1);
+        host.extra_sel.clear();
+        host.wb.sheet_mut(0).set_style(last, 2, bold);
+        open_format_dialog(&mut host);
+        assert!(!host.format_dlg.fmt_mixed.wrap && !host.format_dlg.fmt_mixed.bold);
+        host.wb.sheet_mut(0).set_style(last, MAX_COLS - 1, 0);
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_mixed.wrap && host.format_dlg.fmt_mixed.bold);
     }
 
     #[test]
