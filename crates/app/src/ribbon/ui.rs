@@ -4179,7 +4179,7 @@ mod compact_tests {
                     _ => None,
                 })
                 .collect();
-            for expected in ["导入 CSV/TSV", "删除重复项", "数据验证", "快速填充", "转换与脱敏"] {
+            for expected in ["导入 CSV/TSV", "删除重复项", "数据验证", "智能填充", "转换与脱敏"] {
                 assert!(
                     texts.iter().any(|t| t == expected),
                     "width={width} 下数据页签应展开显示「{expected}」，实际：{texts:?}"

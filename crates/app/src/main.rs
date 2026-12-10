@@ -103,6 +103,9 @@ mod selection_stats;
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
 mod fill_seq;
 mod fill_ops;
+mod flash_fill;
+mod flash_ghost;
+use flash_fill::FlashFillSession;
 pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
 mod ai_sandbox;
@@ -171,6 +174,8 @@ mod xls_perf_ux_tests;
 mod edit_regression_tests;
 #[cfg(test)]
 mod wps_regression_tests;
+#[cfg(test)]
+mod flash_result_tests;
 #[cfg(test)]
 mod audit_fix_tests;
 #[cfg(test)]
@@ -1055,26 +1060,16 @@ pub(crate) struct AdvFilterDlg {
     msg: String,
 }
 
-/// 快速填充对话框
+/// 智能填充对话框
 #[derive(Clone)]
 pub(crate) struct FlashDlg {
+    target: sheet_edit_target::SheetEditTarget,
+    selection: Vec<selection_index::CellRect>,
     range: String,
     src_col: String,
     dst_col: String,
     aux_col: String,
     msg: String,
-}
-
-/// 最近一次 Ctrl+E 智能填充会话：记录示例行与本次写入行，
-/// 当用户修改任一已填充结果并再次按 Ctrl+E 时自动合并为多示例重新推断并更新其余行。
-#[derive(Clone, Debug)]
-pub(crate) struct FlashFillSession {
-    sheet_id: u64,
-    dst_col: u32,
-    r1: u32,
-    r2: u32,
-    example_rows: Vec<u32>,
-    filled_rows: Vec<(u32, String)>,
 }
 
 /// 合并计算对话框
@@ -1691,6 +1686,9 @@ impl structural_ops::StructuralOpsHost for SheetApp {
     }
 
     fn audit_on_undo(&mut self, undone_id: u64) {
+        if self.editor.last_flash_fill.as_ref().is_some_and(|s| s.owner_id == Some(undone_id)) {
+            self.editor.last_flash_fill = None;
+        }
         SheetApp::audit_on_undo(self, undone_id);
     }
 
@@ -2590,6 +2588,9 @@ impl SheetApp {
                 last_fill: None,
                 last_paste: None,
                 last_flash_fill: None,
+                flash_job: None,
+                flash_pending: None,
+                flash_ghost: None,
                 last_repeat_action: None,
                 merge_pending: None,
                 dv_alert: None,
@@ -7397,6 +7398,7 @@ impl SheetApp {
             tabs_len: self.workspace.tabs.len(),
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
+        self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
         // 阶段 0：模态门禁前的全局高频键与焦点协调
@@ -7664,6 +7666,7 @@ impl SheetApp {
                 }
             }
         }
+        if self.handle_flash_ghost_key(ctx) { return; }
         if snap.event_alt_down {
             if !self.try_open_pivot_filter_at_sel() {
                 self.dv_open_for_selection();
@@ -10294,43 +10297,26 @@ impl SheetApp {
         Ok(self.status.clone())
     }
 
-    /// 将快速填充规划应用到工作表（零整表克隆、单步撤销、保留数值/日期格式、触发重算与协作广播）
-    fn apply_flash_fill_plan(
-        &mut self,
-        si: usize,
-        plan: &sheetcore::flashfill::FlashFillPlan,
-        label: &str,
-    ) -> Result<usize, String> {
-        let coords: Vec<(u32, u32)> = plan.writes.iter().map(|w| (w.row, w.col)).collect();
-        if coords.is_empty() {
-            return Ok(0);
-        }
-        if self.keys_overlap_any_pivot(si, &coords) {
-            return Err("快速填充目标包含数据透视表单元格，操作已取消".into());
-        }
-        if !self.write_preflight(&coords, label) {
-            return Err(self.status.clone());
-        }
-        let txn = self.txn_begin(&coords);
-        for w in &plan.writes {
-            self.wb.sheet_mut(si).set(w.row, w.col, w.cell.clone());
-            if let Some(fmt) = &w.auto_format {
-                let cur_sid = self.wb.sheet(si).style_of(w.row, w.col);
-                let mut st = self.wb.styles.get(cur_sid).clone();
-                st.format = fmt.clone();
-                let new_sid = self.wb.styles.intern(st) as u16;
-                self.wb.sheet_mut(si).set_style(w.row, w.col, new_sid);
-            }
-        }
-        self.txn_end(label, txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let touched: Vec<(usize, u32, u32)> = coords.into_iter().map(|(r, c)| (si, r, c)).collect();
-        self.recalc_and_broadcast(&touched);
-        Ok(plan.writes.len())
+    fn flash_local_owner(&self, r: u32, c: u32) -> bool {
+        self.net.as_ref().is_none_or(|n| {
+            self.doc.collab.peer.as_ref().is_some_and(|p| {
+                p.cells
+                    .get(&(self.sheet_idx, r, c))
+                    .is_none_or(|op| op.site == n.site)
+            })
+        })
     }
 
-    /// 快速填充（显式区域与源/目标列，用于对话框与自动化探针）
+    fn flash_stamp(&self) -> flash_fill::Stamp {
+        flash_fill::Stamp::new(
+            self.wb.sheet(self.sheet_idx),
+            self.doc_gen,
+            self.selection_index().key(),
+            self.sel,
+            self.app.prefs.flash_fill_source_totals,
+        )
+    }
+
     fn flashfill_run(
         &mut self,
         range: &str,
@@ -10338,211 +10324,506 @@ impl SheetApp {
         dst: &str,
         aux: &str,
     ) -> Result<String, String> {
-        let Some(raw_rect) = Self::parse_rect(range) else {
-            return Err(format!("区域「{range}」看不懂"));
-        };
-        let mut rect = raw_rect;
-        if rect.2.saturating_sub(rect.0) > 200_000 {
-            if let Some((_, _, ur2, _)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                rect.2 = rect.2.min(ur2.max(rect.0));
-            } else {
-                return Err("选区内没有数据".into());
-            }
-        }
-        if rect.2.saturating_sub(rect.0) > 200_000 {
-            return Err("快速填充单次最多支持 20 万行，请缩小范围".into());
-        }
-        let src_col = Self::parse_col(src).ok_or_else(|| format!("源列「{src}」看不懂"))?;
-        let dst_col = Self::parse_col(dst).ok_or_else(|| format!("目标列「{dst}」看不懂"))?;
-        let aux_col = if aux.trim().is_empty() {
-            None
-        } else {
-            Some(Self::parse_col(aux).ok_or_else(|| format!("辅助列「{aux}」看不懂"))?)
-        };
-        let si = self.sheet_idx;
-        let plan = sheetcore::flashfill::plan_flash_fill_in_workbook(
-            &self.wb,
-            si,
-            src_col,
-            dst_col,
-            rect.0,
-            rect.2,
-            aux_col,
-        )?;
-        let filled = self.apply_flash_fill_plan(si, &plan, "快速填充")?;
-        self.editor.last_flash_fill = Some(FlashFillSession {
-            sheet_id: self.wb.sheet(si).identity,
-            dst_col: plan.dst_col,
-            r1: plan.r1,
-            r2: plan.r2,
-            example_rows: plan.example_rows,
-            filled_rows: plan.writes.iter().map(|w| (w.row, w.text.clone())).collect(),
-        });
-        self.status = format!("智能快速填充：{}（填充 {} 格）", plan.rule.label(), filled);
+        self.start_manual_flash_fill(range, src, dst, aux, false)?;
         Ok(self.status.clone())
     }
 
-    /// 快捷键 `Ctrl+E`：纯即时执行，绝不弹出干扰打字的手动填列窗口（与 WPS / Excel 一致）。
+    fn start_manual_flash_fill(
+        &mut self,
+        range: &str,
+        src: &str,
+        dst: &str,
+        aux: &str,
+        background: bool,
+    ) -> Result<(), String> {
+        let rect = Self::parse_rect(range).ok_or("请输入有效的填充区域")?;
+        let source = Self::parse_col(src).ok_or("请输入有效的源列")?;
+        let dest = Self::parse_col(dst).ok_or("请输入有效的目标列")?;
+        let aux = if aux.trim().is_empty() {
+            None
+        } else {
+            Some(Self::parse_col(aux).ok_or("请输入有效的辅助列")?)
+        };
+        let req = flash_fill::Request {
+            rect,
+            anchor: (rect.0, dest),
+            origin: flash_fill::Origin::Manual { source, dest, aux },
+            ..Default::default()
+        };
+        self.start_flash_fill(req, None, background)
+    }
+
+    pub(crate) fn start_drag_flash_fill(
+        &mut self,
+        snapshot: Workbook,
+        rect: selection_index::CellRect,
+        anchor: (u32, u32),
+        examples: Vec<u32>,
+        allowed: std::collections::HashSet<u32>,
+    ) -> Result<(), String> {
+        self.start_flash_fill(
+            flash_fill::Request {
+                rect,
+                anchor,
+                origin: flash_fill::Origin::Drag,
+                examples: Some(examples),
+                allowed: Some(allowed.into()),
+                ..Default::default()
+            },
+            Some(snapshot),
+            true,
+        )
+    }
+
     pub(crate) fn flash_fill_from_shortcut(&mut self) {
         self.flash_fill_exec(false);
     }
 
-    /// Ribbon「快速填充」：优先一键智能填充；仅在周围完全没有相邻源列时弹出参数对话框以便手工指定非相邻列。
     pub(crate) fn flash_fill_instant_or_dialog(&mut self) {
         self.flash_fill_exec(true);
     }
 
-    fn flash_fill_exec(&mut self, allow_dialog_fallback: bool) {
-        if self.edit_blocked() {
+    fn flash_fill_exec(&mut self, dialog_fallback: bool) {
+        if self.edit_blocked() || !self.finish_pending_edit() {
             return;
         }
-        self.commit_edit(None);
-        let sel_rect = self.sel_rect();
-        let anchor = self.sel;
-        let si = self.sheet_idx;
-        let sheet_id = self.wb.sheet(si).identity;
+        let sh = self.wb.sheet(self.sheet_idx);
+        let last = sh.used_bounds().map_or(0, |b| b.2);
+        let mut req = match flash_fill::Request::selected(&self.sel_rects(), self.sel, last) {
+            Ok(req) => req,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let previous = self.editor.last_flash_fill.as_ref().filter(|prev| {
+            prev.target.sheet == self.sheet_idx && prev.target.valid(self)
+        });
+        if let Some(prev) = previous
+            && self.editor.flash_job.is_none() && self.editor.flash_pending.is_none()
+            && self.interaction.selected_sheets.len() <= 1
+            && prev.completed_auto(&self.flash_stamp(), &req)
+        {
+            self.clear_flash_ghost();
+            self.status = "智能填充已完成，当前区域没有待填空格".into();
+            return;
+        }
+        if let Some(prev) = previous
+            && let Some(column) = prev.columns().find(|s| s.dst_col == req.anchor.1)
+            && let Some(retry) = column.retry(sh, &req, None, |r, c| self.flash_local_owner(r, c))
+        {
+            req = retry;
+        } else {
+            req.dialog_fallback = dialog_fallback && self.doc.view.extra_sel.is_empty();
+        }
+        if let Err(e) = self.start_flash_fill(req, None, true) {
+            self.status = e;
+        }
+    }
 
-        // 1) 二次修正迭代：若用户改了上一次 Ctrl+E 填充出的某个单元格再按 Ctrl+E，
-        //    自动把“原示例 + 用户修正格”合并为多示例重新推断，覆盖其余自动填充格。
-        if let Some(sess) = self.editor.last_flash_fill.clone() {
-            if sess.sheet_id == sheet_id
-                && sess.dst_col == anchor.1
-                && anchor.0 >= sess.r1
-                && anchor.0 <= sess.r2
+    fn start_flash_fill(
+        &mut self,
+        mut req: flash_fill::Request,
+        original: Option<Workbook>,
+        background: bool,
+    ) -> Result<(), String> {
+        self.clear_flash_ghost();
+        if self.editor.flash_job.is_some() || self.editor.flash_pending.is_some() {
+            return Err("正在识别填充规律，请先等待或取消".into());
+        }
+        if self.interaction.selected_sheets.len() > 1 {
+            return Err("智能填充请先取消工作表成组选择".into());
+        }
+        if self.edit_blocked() {
+            return Err(self.status.clone());
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        req.include_source_totals = self.app.prefs.flash_fill_source_totals;
+        if background && req.large(sh) {
+            let snapshot = original.unwrap_or_else(|| {
+                let mut wb = Workbook::new_blank();
+                wb.sheets = vec![sheetcore::flashfill::flash_fill_snapshot(sh)];
+                wb.styles = self.wb.styles.clone();
+                wb.date_system = self.wb.date_system;
+                wb
+            });
+            let target = sheet_edit_target::SheetEditTarget::current(self, self.sel);
+            self.editor.flash_job = Some(flash_fill::Job::start(
+                snapshot,
+                req,
+                target,
+                self.flash_stamp(),
+            )?);
+            self.status = "正在识别填充规律，可取消".into();
+            return Ok(());
+        }
+        let result = match original {
+            Some(wb) => req.plan_many(&wb, 0, None),
+            None => req.plan_many(&self.wb, self.sheet_idx, None),
+        };
+        self.finish_flash_plans(req, result, false)
+    }
+
+    fn poll_flash_fill(&mut self, ctx: &egui::Context) {
+        if self.editor.flash_pending.is_some() {
+            if let Err(e) = self.poll_flash_pending(ctx) {
+                self.status = e;
+            }
+            return;
+        }
+        let Some(job) = self.editor.flash_job.as_ref() else {
+            return;
+        };
+        let result = if job.target.sheet != self.sheet_idx
+            || !job.target.valid(self)
+            || job.stamp != self.flash_stamp()
+            || self.editing.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.chrome.dialog_modal
+            || self.interaction.selected_sheets.len() > 1
+        {
+            Err("工作表、数据或选区已变化，已取消智能填充".to_string())
+        } else {
+            job.poll(ctx)
+        };
+        if matches!(result, Ok(None)) {
+            return;
+        }
+        self.editor.flash_job = None;
+        let result = result.and_then(|completed| match completed {
+            Some((req, plans)) => {
+                ctx.request_repaint();
+                self.finish_flash_plans(req, plans, true)
+            }
+            None => Ok(()),
+        });
+        if let Err(e) = result {
+            self.status = e;
+        }
+    }
+
+    fn finish_flash_fill(
+        &mut self,
+        req: flash_fill::Request,
+        result: Result<sheetcore::flashfill::FlashFillPlan, String>,
+    ) -> Result<(), String> {
+        self.finish_flash_plans(req, result.map(|plan| vec![plan]), false)
+    }
+
+    fn finish_flash_plans(
+        &mut self,
+        req: flash_fill::Request,
+        result: Result<flash_fill::Plans, String>,
+        deferred: bool,
+    ) -> Result<(), String> {
+        if self.edit_blocked() {
+            return Err(self.status.clone());
+        }
+        let plans = match result {
+            Ok(plans) => plans,
+            Err(e)
+                if req.dialog_fallback
+                    && (e.contains("相邻列没有") || e.contains("选区内没有可用")) =>
             {
-                let mut corrected_rows: Vec<u32> = Vec::new();
-                let mut overwrite_rows: std::collections::HashSet<u32> =
-                    std::collections::HashSet::new();
+                let (r1, c1, r2, c2) = req.rect;
+                self.dialogs.data.ff_dlg = Some(FlashDlg {
+                    target: sheet_edit_target::SheetEditTarget::current(self, self.sel),
+                    selection: self.sel_rects(),
+                    range: format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2)),
+                    src_col: col_label(if c1 == c2 { c1.saturating_sub(1) } else { c1 }),
+                    dst_col: col_label(if c1 == c2 { c1.max(1) } else { c2 }),
+                    aux_col: String::new(),
+                    msg: "未检测到相邻数据，请指定源列和目标列".into(),
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if plans.is_empty() {
+            return Err("请选择包含示例和待填空格的区域".into());
+        }
+        let target = sheet_edit_target::SheetEditTarget::current(self, self.sel);
+        let pending = flash_fill::Pending::new(
+            target,
+            self.flash_stamp(),
+            req,
+            plans,
+            self.wb.sheet(self.sheet_idx).dv.clone(),
+        );
+        if pending.ask() || deferred {
+            self.status = if pending.ask() {
+                "多种规律符合示例，请先核对预览"
+            } else {
+                "正在检查填充结果"
+            }
+            .into();
+            self.editor.flash_pending = Some(pending);
+            return Ok(());
+        }
+        self.validate_and_apply_flash(pending, None, false)
+    }
+
+    fn poll_flash_pending(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        use flash_fill::Decision;
+        let Some(mut p) = self.editor.flash_pending.take() else {
+            return Ok(());
+        };
+        if p.target.sheet != self.sheet_idx
+            || !p.target.valid(self)
+            || p.stamp != self.flash_stamp()
+            || p.dv != self.wb.sheet(self.sheet_idx).dv
+            || self.editing.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.interaction.selected_sheets.len() > 1
+            || (!p.ask() && self.chrome.dialog_modal)
+        {
+            return Err("工作表、验证规则或选区已变化，已取消智能填充".into());
+        }
+        let action = p.present(ctx);
+        if !matches!(action, Decision::Wait) {
+            ctx.request_repaint();
+        }
+        match action {
+            Decision::Wait => {
+                self.editor.flash_pending = Some(p);
+                Ok(())
+            }
+            Decision::Cancel => Err("智能填充已取消，未写入数据".into()),
+            Decision::Inspect => {
+                let notes = p.take_warning().ok_or("验证结果已失效")?;
+                self.interaction.nav_rect = None;
+                self.apply_goto_ranges(None, &flash_fill::ranges(notes.cells))?;
+                self.status = "已选中需要确认的单元格，未写入数据".into();
+                Ok(())
+            }
+            Decision::Replan => {
+                let snapshot = if p.req.origin == flash_fill::Origin::Drag {
+                    Some(self.drag_flash_snapshot()?)
+                } else {
+                    None
+                };
+                self.start_flash_fill(p.req, snapshot, true)
+            }
+            Decision::Validate | Decision::Accept | Decision::Apply => {
+                let accepted = p.take_warning();
+                let defer = !matches!(action, Decision::Apply)
+                    && p.req.large(self.wb.sheet(self.sheet_idx));
+                self.validate_and_apply_flash(p, accepted, defer)
+            }
+        }
+    }
+
+    fn validate_and_apply_flash(
+        &mut self,
+        mut pending: flash_fill::Pending,
+        accepted: Option<flash_fill::Notices>,
+        defer: bool,
+    ) -> Result<(), String> {
+        if self.edit_blocked() {
+            return Err(self.status.clone());
+        }
+        let req = &pending.req;
+        let plans = &pending.plans;
+        for (i, plan) in plans.iter().enumerate() {
+            let part = req.part(i);
+            if let Some(overwrite) = &part.overwrite {
+                if plan
+                    .writes
+                    .iter()
+                    .any(|w| overwrite.contains(&w.row) && !self.flash_local_owner(w.row, w.col))
                 {
-                    let sh = self.wb.sheet(si);
-                    for (r, written_txt) in &sess.filled_rows {
-                        let cur = sh
-                            .get(*r, sess.dst_col)
-                            .map(|cell| {
-                                sheetcore::style::format_cell_value_display(
-                                    &cell.value,
-                                    sh.style_of(*r, sess.dst_col),
-                                    &self.wb.styles,
-                                    self.wb.date_system,
-                                )
-                            })
-                            .unwrap_or_default();
-                        if !cur.trim().is_empty() && cur != *written_txt {
-                            corrected_rows.push(*r);
-                        } else {
-                            overwrite_rows.insert(*r);
-                        }
-                    }
+                    return Err("其他成员已更新填充结果，未覆盖对方的修改".into());
                 }
-                if !corrected_rows.is_empty() {
-                    let mut refined_examples = sess.example_rows.clone();
-                    refined_examples.extend_from_slice(&corrected_rows);
-                    refined_examples.sort_unstable();
-                    refined_examples.dedup();
-                    if let Ok(plan) = sheetcore::flashfill::plan_auto_flash_fill_in_workbook(
-                        &self.wb,
-                        si,
-                        (sess.r1, sess.dst_col, sess.r2, sess.dst_col),
-                        anchor,
-                        Some(&refined_examples),
-                        Some(&overwrite_rows),
-                    ) {
-                        if !plan.writes.is_empty() {
-                            if let Ok(n) = self.apply_flash_fill_plan(si, &plan, "快速填充修正") {
-                                let mut merged_filled: std::collections::HashMap<u32, String> =
-                                    sess.filled_rows.into_iter().collect();
-                                for r in &corrected_rows {
-                                    merged_filled.remove(r);
-                                }
-                                for w in &plan.writes {
-                                    merged_filled.insert(w.row, w.text.clone());
-                                }
-                                self.editor.last_flash_fill = Some(FlashFillSession {
-                                    sheet_id,
-                                    dst_col: plan.dst_col,
-                                    r1: plan.r1,
-                                    r2: plan.r2,
-                                    example_rows: refined_examples,
-                                    filled_rows: merged_filled.into_iter().collect(),
-                                });
-                                self.status = format!(
-                                    "快速填充已按修正示例更新：{}（更新 {} 格）",
-                                    plan.rule.label(),
-                                    n
-                                );
-                                return;
-                            }
-                        }
-                    }
+                if plan.unmatched_rows.iter().any(|r| overwrite.contains(r)) {
+                    return Err("新规律无法匹配部分已填结果，已保留原值，请补充示例".into());
                 }
             }
         }
+        let drag = req.origin == flash_fill::Origin::Drag;
+        let notices = self.validate_flash_fill(plans, drag)?;
+        if !notices.cells.is_empty() && accepted.as_ref() != Some(&notices) {
+            self.status = format!("{} 个单元格需要确认，尚未写入数据", notices.cells.len());
+            pending.warning(notices);
+            self.editor.flash_pending = Some(pending);
+            return Ok(());
+        }
+        if defer {
+            pending.apply_later(accepted);
+            self.editor.flash_pending = Some(pending);
+            self.status = "即将应用智能填充，可取消".into();
+            return Ok(());
+        }
+        let refined = req.part(0).overwrite.is_some();
+        let undo_id = if drag {
+            let old = self.undo.top_undo_id();
+            self.commit_drag_flash_fill(&plans[0])?;
+            self.undo.top_undo_id().filter(|id| Some(*id) != old)
+        } else if plans.iter().any(|p| !p.writes.is_empty()) {
+            let id = self.commit_flash_batch(
+                plans,
+                if refined {
+                    "智能填充修正"
+                } else {
+                    "智能填充"
+                },
+            )?;
+            (id != 0).then_some(id)
+        } else {
+            None
+        };
+        let summary = flash_fill::describe(plans, refined);
+        self.status = if plans.len() == 1 {
+            format!("智能填充 · {} · {summary}", plans[0].rule.label())
+        } else {
+            format!("智能填充 · {summary}")
+        };
+        if undo_id.is_none() && plans.iter().all(|p| p.unmatched == 0) {
+            return Ok(());
+        }
+        let stamp = self.flash_stamp();
+        let mut previous = vec![];
+        if let Some(mut old) = self.editor.last_flash_fill.take()
+            && refined
+        {
+            previous.append(&mut old.siblings);
+            previous.push(old);
+        }
+        let mut sessions = Vec::with_capacity(plans.len());
+        for (i, plan) in pending.plans.into_iter().enumerate() {
+            let part = req.part(i);
+            let target =
+                sheet_edit_target::SheetEditTarget::current(self, (part.anchor.0, plan.dst_col));
+            let prior = previous
+                .iter()
+                .position(|s| s.dst_col == plan.dst_col)
+                .map(|idx| previous.swap_remove(idx));
+            sessions.push(FlashFillSession::new(
+                target,
+                stamp.clone(),
+                undo_id,
+                self.wb.sheet(self.sheet_idx),
+                plan,
+                part,
+                prior,
+            ));
+        }
+        let mut session = sessions.pop().unwrap();
+        session.summary = summary;
+        // A correction may only touch one column of a split. Keep the other
+        // columns available for another correction or retry in the same menu.
+        sessions.extend(previous);
+        sessions.sort_unstable_by_key(|s| s.dst_col);
+        session.siblings = sessions;
+        self.editor.last_fill = None;
+        self.editor.last_paste = None;
+        self.editor.last_flash_fill = Some(session);
+        Ok(())
+    }
 
-        // 2) 标准一键智能填充（零整表克隆）
-        match sheetcore::flashfill::plan_auto_flash_fill_in_workbook(
-            &self.wb, si, sel_rect, anchor, None, None,
-        ) {
-            Ok(plan) => {
-                if plan.writes.is_empty() {
-                    self.status =
-                        "目标列已全部填充，无需重复操作（修改任一已填格后重按 Ctrl+E 可修正）"
-                            .into();
+    fn draw_flash_result(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
+        use flash_fill::Action;
+        let Some(s) = self.editor.last_flash_fill.as_ref() else {
+            return;
+        };
+        if s.dismissed
+            || self.editor.flash_job.is_some()
+            || self.editor.flash_pending.is_some()
+            || s.target.sheet != self.sheet_idx
+            || !s.target.valid(self)
+            || self.chrome.dialog_modal
+        {
+            return;
+        }
+        let stale = s.stamp != self.flash_stamp();
+        if stale
+            && !s.columns().any(|col| {
+                col.dst_col == self.sel.1
+                    && col.contains_row(self.sel.0)
+                    && !col.unmatched.is_empty()
+            })
+        {
+            return;
+        }
+        let id = s.undo_id;
+        let action = flash_fill::badge(
+            ctx,
+            anchor,
+            self.editor.last_flash_fill.as_mut().unwrap(),
+            stale,
+        );
+        let s = self.editor.last_flash_fill.as_ref().unwrap();
+        match action {
+            Some(Action::Locate(_) | Action::Select(_)) => {
+                let (ranges, at) = if let Some(Action::Locate(back)) = action {
+                    let Some(entry) = s.neighbor(back) else {
+                        return;
+                    };
+                    (vec![(entry.0, entry.0)], Some(entry))
+                } else {
+                    let points = s.coordinates(matches!(action, Some(Action::Select(true))));
+                    if points.is_empty() {
+                        return;
+                    }
+                    (flash_fill::ranges(points), None)
+                };
+                self.interaction.nav_rect = None;
+                if let Err(e) = self.apply_goto_ranges(None, &ranges) {
+                    self.status = e;
                     return;
                 }
-                if let Ok(n) = self.apply_flash_fill_plan(si, &plan, "快速填充") {
-                    self.editor.last_flash_fill = Some(FlashFillSession {
-                        sheet_id,
-                        dst_col: plan.dst_col,
-                        r1: plan.r1,
-                        r2: plan.r2,
-                        example_rows: plan.example_rows,
-                        filled_rows: plan
-                            .writes
-                            .iter()
-                            .map(|w| (w.row, w.text.clone()))
-                            .collect(),
-                    });
-                    self.status = format!(
-                        "快速填充完成：{}（填充 {} 格）",
-                        plan.rule.label(),
-                        n
-                    );
-                }
-            }
-            Err(err) => {
-                if allow_dialog_fallback && err.contains("相邻列没有") {
-                    let (r1, c1, mut r2, mut c2) = sel_rect;
-                    if (r2 - r1 + 1) as u64 > 200_000 {
-                        if let Some((_, _, ur2, uc2)) = self.wb.sheet(si).used_bounds() {
-                            r2 = r2.min(ur2.max(r1));
-                            c2 = c2.min(uc2.max(c1));
-                        }
+                let stamp = self.flash_stamp();
+                if let Some(s) = self.editor.last_flash_fill.as_mut() {
+                    s.stamp = stamp;
+                    s.cursor = at.map(|a| a.0);
+                    if let Some(((r, c), pos, total)) = at {
+                        self.status = format!("未匹配 {pos}/{total} · {}", cell_name(r, c));
                     }
-                    self.dialogs.data.ff_dlg = Some(FlashDlg {
-                        range: format!(
-                            "{}:{}",
-                            sheetcore::model::cell_name(r1, c1),
-                            sheetcore::model::cell_name(r2, c2)
-                        ),
-                        src_col: sheetcore::model::col_label(
-                            c1.saturating_sub(if c1 == c2 && c1 > 0 { 1 } else { 0 }),
-                        ),
-                        dst_col: sheetcore::model::col_label(if c1 == c2 && c1 > 0 {
-                            c1
-                        } else {
-                            c1 + 1
-                        }),
-                        aux_col: if c2 > c1 + 1 {
-                            sheetcore::model::col_label(c2)
-                        } else {
-                            String::new()
-                        },
-                        msg: "未检测到相邻数据列，请指定源列与目标列后点击「填充」".into(),
-                    });
-                } else {
-                    self.status = err;
                 }
             }
+            Some(Action::Undo) if id.is_some() && id == self.undo.top_undo_id() => {
+                if self.apply_undo(false) {
+                    self.editor.last_flash_fill = None;
+                }
+            }
+            Some(Action::Retry) => {
+                let requests = s
+                    .columns()
+                    .filter_map(|col| {
+                        col.unmatched_request(self.wb.sheet(self.sheet_idx), |r, c| {
+                            self.flash_local_owner(r, c)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if requests.is_empty() {
+                    self.status = "没有可重试的未匹配空格".into();
+                    return;
+                }
+                let req = flash_fill::Request::combine(requests);
+                if let Err(e) = self.start_flash_fill(req, None, true) {
+                    self.status = e;
+                }
+            }
+            Some(Action::Choose(c, idx)) => {
+                let Some(col) = s.columns().find(|s| s.dst_col == c) else {
+                    return;
+                };
+                let selected = flash_fill::Request {
+                    anchor: (col.target.at.0, c),
+                    ..Default::default()
+                };
+                let retry = col.retry(
+                    self.wb.sheet(self.sheet_idx),
+                    &selected,
+                    Some(idx),
+                    |r, c| self.flash_local_owner(r, c),
+                );
+                if let Some(req) = retry
+                    && let Err(e) = self.start_flash_fill(req, None, true)
+                {
+                    self.status = e;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -11057,6 +11338,9 @@ impl SheetApp {
         if self.workspace.polling_parked_collab {
             return;
         }
+        self.clear_flash_ghost();
+        self.editor.flash_pending = None;
+        self.editor.flash_job = None;
         self.clear_canvas_focus();
     }
 
@@ -13591,6 +13875,7 @@ impl SheetApp {
             || self.dialogs.data.dv_quick
             || self.dialogs.data.dv_edit.is_some()
             || self.editor.dv_alert.is_some()
+            || self.editor.flash_pending.as_ref().is_some_and(|p| p.ask())
             || self.dialogs.cell_sheet.symbol_dlg
             || self.dialogs.formula.error_dlg
             || self.dialogs.review.proof_dlg
@@ -13723,7 +14008,7 @@ impl SheetApp {
         mix(bits1);
         let bits2: u64 = (self.dialogs.data.dv_quick as u64)
             | ((self.dialogs.data.dv_edit.is_some() as u64) << 1)
-            | ((self.editor.dv_alert.is_some() as u64) << 2)
+            | (((self.editor.dv_alert.is_some() || self.editor.flash_pending.as_ref().is_some_and(|p| p.ask())) as u64) << 2)
             | ((self.dialogs.cell_sheet.symbol_dlg as u64) << 3)
             | ((self.dialogs.formula.error_dlg as u64) << 4)
             | ((self.dialogs.review.proof_dlg as u64) << 5)
@@ -14065,6 +14350,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn run_phase2_tool_and_overlay_dialogs(&mut self, ctx: &egui::Context) {
         self.forecast_dialog(ctx);
         self.subtotal_dialog(ctx);
+        self.poll_flash_fill(ctx);
         self.flashfill_dialog(ctx);
         self.consolidate_dialog(ctx);
         self.a11y_window(ctx);
@@ -16215,6 +16501,7 @@ impl doc_io::DocIoHost for SheetApp {
             || self.app.csv_job.is_some()
             || self.dialogs.security.pw_prompt.is_some()
             || self.editor.dv_alert.is_some()
+            || self.editor.flash_pending.is_some()
             || self.editor.merge_pending.is_some()
             || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
             || self.dialogs.collab_chart_app.name_onboarding.is_some()

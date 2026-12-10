@@ -1464,11 +1464,12 @@ impl SheetApp {
 
     /// 浮动「自动填充选项」切换器
     pub(crate) fn draw_fill_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
-        let Some((cur_mode, is_open)) = self
+        self.expire_drag_flash_snapshot();
+        let Some((cur_mode, is_open, can_flash)) = self
             .editor.last_fill
             .as_ref()
             .filter(|lf| lf.sheet_idx == self.sheet_idx)
-            .map(|lf| (lf.mode, lf.popup_open))
+            .map(|lf| (lf.mode, lf.popup_open, lf.flash_guard.is_some()))
         else {
             return;
         };
@@ -1515,8 +1516,8 @@ impl SheetApp {
                 }
                 if resp
                     .on_hover_text(tr(
-                        "切换填充方式（复制 / 填充序列 / 仅格式 / 不带格式）",
-                        "Auto Fill Options (Copy / Series / Formats / Values)",
+                        "切换填充方式",
+                        "Auto Fill Options",
                     ))
                     .clicked()
                 {
@@ -1532,7 +1533,7 @@ impl SheetApp {
             let est_h = ctx
                 .data(|d| d.get_temp::<f32>(fpop_id.with("h")))
                 .unwrap_or(292.0)
-                .max(280.0);
+                .max(if can_flash { 316.0 } else { 280.0 });
             let below_space = (screen.bottom() - (btn_pos.y + 24.0) - 6.0).max(0.0);
             let above_space = (btn_pos.y - screen.top() - 6.0).max(0.0);
             let flip_up = below_space < est_h && above_space > below_space;
@@ -1554,7 +1555,8 @@ impl SheetApp {
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             for (zh, en_lbl, mode) in [
-                                ("智能填充（默认）", "Smart Fill (Default)", FillMode::Smart),
+                                ("自动填充（默认）", "Auto Fill (Default)", FillMode::Smart),
+                                ("智能填充 (Ctrl+E)", "Flash Fill (Ctrl+E)", FillMode::FlashFill),
                                 ("复制单元格", "Copy Cells", FillMode::CopyCells),
                                 ("填充序列", "Fill Series", FillMode::FillSeries),
                                 ("仅填充格式", "Fill Formatting Only", FillMode::FormatsOnly),
@@ -1565,6 +1567,9 @@ impl SheetApp {
                                 ("线性趋势", "Linear Trend", FillMode::LinearTrend),
                                 ("增长趋势", "Growth Trend", FillMode::GrowthTrend),
                             ] {
+                                if mode == FillMode::FlashFill && !can_flash {
+                                    continue;
+                                }
                                 if ui_kit::combo_option_row(ui, tr(zh, en_lbl), cur_mode == mode, inner_w - 2.0).clicked() {
                                     pick_mode = Some(mode);
                                 }

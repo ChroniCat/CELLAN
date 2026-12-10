@@ -981,6 +981,32 @@ pub(crate) fn show_options_dialog(
                     }
                     if ui
                         .checkbox(
+                            &mut opts.prefs.flash_fill_source_totals,
+                            pick("智能填充包含源列汇总公式结果（兼容 WPS）", "Include source totals in Flash Fill (WPS compatibility)"),
+                        )
+                        .on_hover_text(pick(
+                            "默认跳过源列中的纵向汇总。开启后可按汇总结果填充，仍会跳过合计标签、表格合计行和目标列已有公式。",
+                            "Use results of vertical aggregates in the source. Total labels, table totals and existing destination formulas remain protected.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.flash_fill_preview,
+                            pick("连续输入两个示例后预览智能填充", "Preview Flash Fill after two examples"),
+                        )
+                        .on_hover_text(pick(
+                            "在同一列连续输入两个示例，按 Enter 换行后查看灰色建议。再按 Enter 填充，按 Esc 取消。",
+                            "Enter two examples in the same column. After moving down, press Enter to accept the gray suggestions or Esc to dismiss.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
                             &mut opts.prefs.smooth_scroll,
                             pick("使用平滑滚动", "Enable smooth scrolling"),
                         )

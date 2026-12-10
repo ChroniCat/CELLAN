@@ -7,6 +7,8 @@ use sheetcore::model::DateSystem;
 pub enum FillMode {
     /// 智能默认：日期/内置周期/带编号文本递推，单个普通数字或文本复制，多数字做线性拟合
     Smart,
+    /// 仅供单列纵向拖拽后切换。通过 Ctrl+E 规划器从相邻列学习示例。
+    FlashFill,
     /// 复制单元格（值和格式都复制，文本带数字也不递增）
     CopyCells,
     /// 填充序列（单个数字也 +1）

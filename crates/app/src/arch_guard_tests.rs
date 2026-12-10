@@ -2130,7 +2130,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 8),
+    ("crates/app/src/main.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -2182,7 +2182,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 13), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 11), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
@@ -2203,13 +2203,13 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
-/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 27 文件 / 130 处）。
+/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 27 文件 / 126 处）。
 ///
 /// 未登记的新文件与已完成迁移的高频 WPS 模块（`wps_dialogs.rs`、`doc_io/dialogs.rs`、
 /// `page_setup.rs`、`data_dialogs_ui.rs`、`pivot_ui/options_dialog.rs`、`app_dialogs/formulas.rs`、
 /// `pivot_ui/grid_filter.rs`、`pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
 const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/app_dialogs/data.rs", 16),
+    ("crates/app/src/app_dialogs/data.rs", 12),
     ("crates/app/src/app_dialogs/objects.rs", 7),
     ("crates/app/src/audit_ui.rs", 1),
     ("crates/app/src/chart_ui.rs", 21),

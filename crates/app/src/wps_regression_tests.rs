@@ -2489,8 +2489,14 @@ fn grid_rulers_use_physical_pixel_lines_and_selected_range_tracks_the_theme() {
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
             let mut frame = eframe::Frame::_new_kittest();
             let output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            // The frozen grid uses stronger selection tints on dark and high-contrast backgrounds.
+            let alpha = match theme {
+                crate::theme::AppTheme::HighContrast => 0.22,
+                crate::theme::AppTheme::Dark => 0.18,
+                _ => 0.13,
+            };
             assert!(output.shapes.iter().any(|s| matches!(
-                &s.shape, egui::Shape::Rect(r) if r.fill == pal.accent.gamma_multiply(0.13)
+                &s.shape, egui::Shape::Rect(r) if r.fill == pal.accent.gamma_multiply(alpha)
             )), "missing range fill in {theme:?}");
             assert!(output.shapes.iter().any(|s| matches!(
                 &s.shape, egui::Shape::Rect(r) if r.stroke == Stroke::new(2.0_f32, pal.accent)
@@ -4303,26 +4309,24 @@ fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
     // 3) 二次修正迭代：先单示例填错，再改其中一格重按 Ctrl+E，应结合多示例刷新其余已填格且一步撤销
     {
         let sh = app.wb.sheet_mut(0);
-        sh.set(10, 0, Cell { value: Value::Text("A1-10-X".into()), formula: None });
-        sh.set(11, 0, Cell { value: Value::Text("B22-20-Y".into()), formula: None });
-        sh.set(12, 0, Cell { value: Value::Text("C333-30-Z".into()), formula: None });
-        sh.set(10, 1, Cell { value: Value::Text("A1-10".into()), formula: None });
+        sh.set(10, 0, Cell { value: Value::Text("张三-研发".into()), formula: None });
+        sh.set(11, 0, Cell { value: Value::Text("李四-华东-销售".into()), formula: None });
+        sh.set(12, 0, Cell { value: Value::Text("王五-华北-财务".into()), formula: None });
+        sh.set(10, 1, Cell { value: Value::Text("研发".into()), formula: None });
     }
     app.sel = (11, 1);
     app.sel_end = (11, 1);
     app.flash_fill_from_shortcut();
-    // 人工模拟用户把第 12 行修正为 "B22-20" 并把第 13 行置为旧值，再次 Ctrl+E 应自动修正第 13 行
-    app.wb.sheet_mut(0).set(11, 1, Cell { value: Value::Text("B22-20".into()), formula: None });
-    app.wb.sheet_mut(0).set(12, 1, Cell { value: Value::Text("旧错误值".into()), formula: None });
-    if let Some(sess) = app.editor.last_flash_fill.as_mut() {
-        sess.filled_rows = vec![(11, "旧错误11".into()), (12, "旧错误值".into())];
-    }
+    assert_eq!(app.wb.sheet(0).value(12, 1), Value::text("财务"));
+    // 真实的第二个示例要求保留地区，不能手工伪造上次填充记录。
+    app.wb.sheet_mut(0).set(11, 1, Cell { value: Value::text("华东-销售"), formula: None });
     app.sel = (11, 1);
     app.sel_end = (11, 1);
     app.flash_fill_from_shortcut();
-    assert_eq!(app.wb.sheet(0).value(12, 1), Value::Text("C333-30".into()));
+    assert_eq!(app.wb.sheet(0).value(12, 1), Value::text("华北-财务"), "{}", app.status);
     app.do_undo(false);
-    assert_eq!(app.wb.sheet(0).value(12, 1), Value::Text("旧错误值".into()));
+    assert_eq!(app.wb.sheet(0).value(12, 1), Value::text("财务"));
+    assert_eq!(app.wb.sheet(0).value(11, 1), Value::text("华东-销售"));
 
     // 4) 无示例按快捷键 Ctrl+E：给出明确状态提示，不弹手工对话框打断输入
     app.sel = (30, 8);

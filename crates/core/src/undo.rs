@@ -1698,7 +1698,10 @@ impl TxAction {
         else {
             return None;
         };
-        let mut touched = Vec::new();
+        let mut touched = Vec::with_capacity(deltas.len());
+        // These sets only reconcile side metadata with partially replayed cells.
+        // Ordinary batches already have an ordered touched list.
+        let track_applied = !rich.is_empty() || !overwritten_spills.is_empty() || inherited_before.is_some();
         let mut style_changes = Vec::new();
         let mut touched_spilled = false;
         let mut any_input_changed = false;
@@ -1737,7 +1740,7 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
-                let live_spill = sheet.input_state(d.row, d.col).is_spill_tail();
+                let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && !live_spill)
@@ -1757,7 +1760,9 @@ impl TxAction {
                     any_input_changed = true;
                 }
                 d.replay_with_spill(sheet, true, was_spill.then_some(false), false, &mut style_changes);
-                applied_coords.insert((d.sheet, d.row, d.col));
+                if track_applied {
+                    applied_coords.insert((d.sheet, d.row, d.col));
+                }
                 touched.push((d.sheet, d.row, d.col));
             }
         } else {
@@ -1767,7 +1772,7 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
-                let live_spill = sheet.input_state(d.row, d.col).is_spill_tail();
+                let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && live_spill)
@@ -1786,7 +1791,9 @@ impl TxAction {
                     any_input_changed = true;
                 }
                 d.replay_with_spill(sheet, false, was_spill.then_some(true), was_inherited(d), &mut style_changes);
-                applied_coords.insert((d.sheet, d.row, d.col));
+                if track_applied {
+                    applied_coords.insert((d.sheet, d.row, d.col));
+                }
                 touched.push((d.sheet, d.row, d.col));
             }
         }
@@ -1852,7 +1859,7 @@ impl TxAction {
                 mask.retain(|pos| applied_coords.contains(&(*si, pos.row, pos.col)));
             }
             let mut i = 0usize;
-            deltas.retain(|_| {
+            std::sync::Arc::make_mut(deltas).retain(|_| {
                 let keep = !excluded.contains(&i);
                 i += 1;
                 keep
@@ -5028,7 +5035,7 @@ impl UndoStack {
             coord_changed: true,
             structural,
             detached_sources: false,
-            revision_deltas: Vec::new(),
+            revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
         };

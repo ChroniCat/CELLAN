@@ -1395,7 +1395,7 @@ impl SheetApp {
             coord_changed: true,
             structural: false,
             detached_sources: false,
-            revision_deltas: Vec::new(),
+            revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
         };

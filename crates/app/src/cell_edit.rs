@@ -49,6 +49,7 @@ impl SheetApp {
     }
 
     pub(crate) fn begin_edit_at(&mut self, initial: Option<String>, spot: EditSpot) {
+        self.clear_flash_ghost();
         if self.edit_blocked() {
             return;
         }
@@ -295,12 +296,31 @@ impl SheetApp {
         let Some(dv) = sheetcore::dv::find(&sheet.dv, r, c) else {
             return Ok(());
         };
-        let existing_fmt = &wb.styles.get(sheet.style_of(r, c)).format;
+        Self::check_matched_dv_for_cell_in(
+            wb, sheet_idx, dv, r, c, buf, fill_selection, precomputed_probe, status_note,
+        )
+    }
+
+    /// A batch may have already located the first matching rule via DvIndex.
+    /// Keep single-cell and indexed checks on the same validation path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_matched_dv_for_cell_in(
+        wb: &Workbook,
+        sheet_idx: usize,
+        dv: &sheetcore::dv::DataValidation,
+        r: u32,
+        c: u32,
+        buf: &str,
+        fill_selection: bool,
+        precomputed_probe: Option<Value>,
+        status_note: &mut Option<String>,
+    ) -> Result<(), (Option<String>, Option<DvAlert>)> {
+        let existing_fmt = || &wb.styles.get(wb.sheet(sheet_idx).style_of(r, c)).format;
         let has_precomputed_probe = precomputed_probe.is_some();
         let mut candidate_formula: Option<&str> = None;
         let probe = if let Some(val) = precomputed_probe {
             val
-        } else if buf.starts_with('=') && existing_fmt.trim() != "@" {
+        } else if buf.starts_with('=') && existing_fmt().trim() != "@" {
             let expr = buf.trim_start_matches('=');
             match sheetcore::formula::parse(expr) {
                 Ok(node) => {
@@ -327,7 +347,7 @@ impl SheetApp {
                 Err(_) => Value::Text(buf.into()),
             }
         } else {
-            sheetcore::input_parse::parse_cell_input(buf, existing_fmt, wb.date_system).value
+            sheetcore::input_parse::parse_cell_input(buf, existing_fmt(), wb.date_system).value
         };
         let mut config_err: Option<String> = None;
         let ok = if dv.kind == sheetcore::dv::DvKind::List {
@@ -343,22 +363,25 @@ impl SheetApp {
                 && !matches!(probe, Value::Empty)
                 && dv.needs_formula_eval(wb.date_system)
             {
+                use sheetcore::tx::{CellWrite, TxIntent, WorkbookTx};
                 let mut cloned = wb.clone();
-                cloned.sheet_mut(sheet_idx).set(
-                    r,
-                    c,
-                    Cell {
-                        value: probe.clone(),
-                        formula: candidate_formula.map(Into::into),
-                    },
-                );
+                let cell = Cell {
+                    value: probe.clone(),
+                    formula: candidate_formula.map(Into::into),
+                };
+                let intent = TxIntent::from_cell_batch(sheet_idx, vec![CellWrite::cell(r, c, cell)]);
+                WorkbookTx::execute(&mut cloned, intent, (sheet_idx, r, c))
+                    .map_err(|e| (Some(e.message().to_owned()), None))?;
                 Some(cloned)
             } else {
                 None
             };
             let eval_wb = preview_wb.as_ref().unwrap_or(wb);
-            let mut calc = sheetcore::formula::Calc::new(eval_wb);
+            // Most validation rules have constant bounds and never call the
+            // evaluator. For formula bounds, share one evaluator per candidate.
+            let mut calc = None;
             let valid = sheetcore::dv::validate_wb(eval_wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
+                let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(eval_wb));
                 let (ar, ac) = sheetcore::dv::range_anchor(dv, rr, cc);
                 let shifted = sheetcore::cf::shift_formula(
                     f.trim_start_matches('='),
@@ -446,6 +469,11 @@ impl SheetApp {
         // 用户在警告框里点了“是”：这一笔跳过验证（一次性）
         let force = std::mem::replace(&mut self.editor.dv_force_once, false);
         let cse_requested = std::mem::replace(&mut self.editor.cse_pending, false);
+        let preview_example = (self.app.prefs.flash_fill_preview && advance == Some((1, 0))
+            && !force && !cse_requested && self.sel == self.sel_end
+            && self.editing.as_ref().is_some_and(|ed| !ed.ime_composing && !ed.buf.trim().is_empty())
+            && self.wb.sheet(self.sheet_idx).input_state(self.sel.0, self.sel.1).is_empty())
+            .then_some(self.sel);
         if let Some(ed) = self.editing.take() {
             let (r, c) = self.sel;
             if let Some(target) = self.pivot_inline_rename_target(self.sheet_idx, r, c) {
@@ -968,8 +996,130 @@ impl SheetApp {
             if let Some((dr, dc)) = advance {
                 self.advance_active(dr as i32, dc as i32);
             }
+            if let Some((row, col)) = preview_example
+                && self.flash_ghost_context_available()
+                && !self.editor.last_flash_fill.as_ref().is_some_and(|session| {
+                    session.target.sheet == self.sheet_idx && session.target.valid(self)
+                        && session.columns().any(|s| s.dst_col == col && s.contains_row(row))
+                })
+            {
+                self.editor.flash_ghost = crate::flash_ghost::Ghost::start(
+                    &self.wb, crate::sheet_edit_target::SheetEditTarget::current(self, self.sel),
+                    self.flash_stamp(), row, col,
+                );
+            }
         }
         wrote
+    }
+
+    fn flash_ghost_context_available(&self) -> bool {
+        self.app.prefs.flash_fill_preview
+            && self.editing.is_none()
+            && self.editor.dv_alert.is_none()
+            && self.interaction.dv_open.is_none()
+            && self.editor.flash_job.is_none()
+            && self.editor.flash_pending.is_none()
+            && !self.chrome.dialog_modal
+            && !self.chrome.keytips
+            && !self.chrome.palette_open
+            && self.dialogs.data.filter_popup.is_none()
+            && self.interaction.ctx_menu.is_none()
+            && self.doc.view.extra_sel.is_empty()
+            && self.sel == self.sel_end
+            && self.interaction.nav_rect.is_none()
+            && self.interaction.selected_sheets.len() <= 1
+            && matches!(
+                self.interaction.canvas_focus(),
+                crate::app_state::CanvasFocus::Grid
+            )
+            && self.interaction.fill_drag.is_none()
+            && self.interaction.cell_move.is_none()
+            && self.interaction.tb_inline_edit.is_none()
+            && self.clipboard.format_painter.is_none()
+            && !self.workspace.detached_canvas
+            && !self.doc.view.show_formulas
+    }
+
+    pub(crate) fn clear_flash_ghost(&mut self) {
+        self.editor.flash_ghost = None;
+        if self.status == crate::flash_ghost::hint() {
+            self.status.clear();
+        }
+    }
+
+    pub(crate) fn flash_ghost_current(&self) -> bool {
+        self.editor.flash_ghost.as_ref().is_some_and(|g| {
+            self.flash_ghost_context_available()
+                && g.target.sheet == self.sheet_idx
+                && g.target.valid(self)
+                && g.stamp == self.flash_stamp()
+        })
+    }
+
+    /// Consume candidate keys before the navigation snapshot is taken. Preserve
+    /// the IME text itself for the normal inline editor on the current cell.
+    pub(crate) fn guard_flash_ghost_ime(&mut self, ctx: &egui::Context) {
+        if !self.flash_ghost_current() || ctx.wants_keyboard_input() || ctx.is_context_menu_open() {
+            return;
+        }
+        let ime = ctx.input_mut(|input| {
+            if !input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))
+                )
+            }) {
+                return false;
+            }
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Escape | Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            true
+        });
+        if ime {
+            self.clear_flash_ghost();
+        }
+    }
+
+    pub(crate) fn handle_flash_ghost_key(&mut self, ctx: &egui::Context) -> bool {
+        use crate::flash_ghost::KeyAction;
+        let Some(ghost) = self.editor.flash_ghost.as_ref() else {
+            return false;
+        };
+        if !self.flash_ghost_current() {
+            self.clear_flash_ghost();
+            return false;
+        }
+        let key = match crate::flash_ghost::key_action(ctx, ghost.shown) {
+            KeyAction::Wait => return false,
+            KeyAction::Dismiss => {
+                self.clear_flash_ghost();
+                return false;
+            }
+            KeyAction::Escape => Key::Escape,
+            KeyAction::Accept => Key::Enter,
+        };
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let ready = self
+            .editor
+            .flash_ghost
+            .as_mut()
+            .and_then(|g| g.ready.take());
+        self.clear_flash_ghost();
+        if key == Key::Enter
+            && let Some((req, plan)) = ready
+            && let Err(reason) = self.finish_flash_fill(req, Ok(plan))
+        {
+            self.status = reason;
+        }
+        true
     }
 
     /// 取消编辑：丢弃缓冲、交还租约，不碰模型、不记撤销、不改 dirty。

@@ -5429,6 +5429,7 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     app.clipboard.border_brush = Some(BorderBrush::Outline);
     app.interaction.scroll_target = Some(Vec2::new(100.0, 200.0));
     app.editor.last_fill = Some(LastFillState {
+        flash_guard: None,
         src_rect: (0, 0, 0, 0),
         fill_rect: (0, 0, 2, 0),
         target: 2,

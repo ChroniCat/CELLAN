@@ -541,15 +541,22 @@ impl SheetApp {
             };
         }
 
+        let mut commit = commit;
         let commit_label = commit.label.clone();
         let should_broadcast = opts.broadcast_collab && commit.should_broadcast();
         let collab_sync = if delivery.allows_outbound_sync() {
-            commit.collab_sync.clone()
+            std::mem::take(&mut commit.collab_sync)
         } else {
             TxCollabSync::default()
         };
-        let mut effects = commit.effects.clone();
-        let deferred_recalc_cells = commit.recalc_cells();
+        // Undo consumes only the transaction delta. Transfer host effects and
+        // sync buffers instead of duplicating a whole column on the UI thread.
+        let mut effects = std::mem::take(&mut commit.effects);
+        let deferred_recalc_cells = match &mut effects.recalc {
+            RecalcScope::Cells(keys) if opts.defer_recalc => std::mem::take(keys),
+            RecalcScope::Cells(keys) => keys.clone(),
+            RecalcScope::None | RecalcScope::Full => Vec::new(),
+        };
         let entry_id = if commit.should_record_undo() {
             self.undo.push_tx(commit)
         } else {
@@ -753,7 +760,7 @@ impl SheetApp {
             .collect();
         let effects = TxEffects {
             invalidate_render_caches: true,
-            revision_deltas: deltas.clone(),
+            revision_deltas: deltas.clone().into(),
             touched_sheets: sheets,
             ..TxEffects::default()
         };
@@ -1088,9 +1095,29 @@ impl SheetApp {
         if points.is_empty() && rects.is_empty() {
             return Ok(());
         }
-        let pivots = self.excluded_pivot_rects_on_sheet(sheet);
+        let mut pivots = self.excluded_pivot_rects_on_sheet(sheet);
+        for p in &mut pivots {
+            *p = normalize_cell_rect((p.0, p.1), (p.2, p.3));
+        }
+        if pivots.is_empty() && self.wb.sheet(sheet).arrays.is_empty() {
+            return Ok(());
+        }
+        // Ctrl+E emits a strictly increasing run, possibly with hidden rows
+        // or protected holes. Binary search the actual points, never their hull.
+        let column = points.first().map(|p| p.1).filter(|&col| {
+            rects.is_empty() && points.is_sorted_by(|a, b| a.0 < b.0 && b.1 == col)
+        });
+        let in_column = |(top, left, bottom, right): crate::grid::CellRect| {
+            column.map(|col| {
+                if col < left || col > right { return 0; }
+                points.partition_point(|p| p.0 <= bottom)
+                    - points.partition_point(|p| p.0 < top)
+            })
+        };
         if !pivots.is_empty()
-            && (points.iter().any(|&key| pivots.iter().any(|&p| rect_contains_cell(p, key)))
+            && (pivots.iter().any(|&p| in_column(p).map_or_else(
+                || points.iter().any(|&key| rect_contains_cell(p, key)), |n| n != 0,
+            ))
                 || rects.iter().any(|&(r, c, bottom, right)| {
                     let rect = normalize_cell_rect((r, c), (bottom, right));
                     pivots.iter().any(|&p| crate::pivot_ui::rect_overlaps(p, rect))
@@ -1099,7 +1126,8 @@ impl SheetApp {
             self.status = format!("不能修改数据透视表结果，不能{label}");
             return Err(TxError::WriteBlocked);
         }
-        for &(_, array) in &self.wb.sheet(sheet).arrays {
+        for &(_, (top, left, bottom, right)) in &self.wb.sheet(sheet).arrays {
+            let array = normalize_cell_rect((top, left), (bottom, right));
             let mut gaps = vec![array];
             for &(r, c, bottom, right) in rects {
                 let rect = normalize_cell_rect((r, c), (bottom, right));
@@ -1113,10 +1141,12 @@ impl SheetApp {
             let remaining: u64 = gaps.iter().map(|&(r, c, b, d)| {
                 u64::from(b - r + 1) * u64::from(d - c + 1)
             }).sum();
-            let covered = points.iter().copied()
-                .filter(|&pos| rect_contains_cell(array, pos)
-                    && gaps.iter().any(|&rect| rect_contains_cell(rect, pos)))
-                .collect::<std::collections::HashSet<_>>().len() as u64;
+            let covered = in_column(array).unwrap_or_else(|| {
+                points.iter().copied()
+                    .filter(|&pos| rect_contains_cell(array, pos)
+                        && gaps.iter().any(|&rect| rect_contains_cell(rect, pos)))
+                    .collect::<std::collections::HashSet<_>>().len()
+            }) as u64;
             if covered != remaining && (covered != 0 || gaps.as_slice() != [array]) {
                 self.status = format!("不能只修改数组公式的一部分，不能{label}");
                 return Err(TxError::WriteBlocked);
@@ -1303,6 +1333,137 @@ impl SheetApp {
             defer_recalc,
             broadcast_touched,
         )
+    }
+
+    /// Check the typed candidates together. Custom formulas and lists may depend
+    /// on another target, and a drag must use the rules from before the drag.
+    pub(crate) fn validate_flash_fill(
+        &self,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
+        drag: bool,
+    ) -> Result<crate::flash_fill::Notices, String> {
+        let si = self.sheet_idx;
+        let prior = self.editor.last_fill.as_ref().filter(|_| drag);
+        let rules = prior
+            .and_then(|f| f.before_dv.as_deref())
+            .unwrap_or(&self.wb.sheet(si).dv);
+        if rules.is_empty() || plans.iter().all(|p| p.writes.is_empty()) {
+            return Ok(Default::default());
+        }
+        let index = sheetcore::dv::DvIndex::new(rules);
+        let targets: Vec<_> = plans
+            .iter()
+            .flat_map(|p| &p.writes)
+            .filter_map(|w| index.find(rules, w.row, w.col).map(|dv| (w, dv)))
+            .collect();
+        if targets.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut preview = None;
+        if drag
+            || targets.iter().any(|(_, dv)| {
+                dv.kind == sheetcore::dv::DvKind::List || dv.needs_formula_eval(self.wb.date_system)
+            })
+        {
+            let mut draft = self.wb.clone();
+            if let Some(guard) = prior.and_then(|f| f.flash_guard.as_ref()) {
+                draft.sheets[si] = guard.original.as_ref().clone();
+                draft.sheets[si].dv = rules.clone();
+            }
+            let writes = plans
+                .iter()
+                .flat_map(|p| &p.writes)
+                .map(|w| CellWrite::cell(w.row, w.col, w.cell.clone()))
+                .collect();
+            WorkbookTx::execute(
+                &mut draft,
+                TxIntent::from_cell_batch(si, writes),
+                (si, self.sel.0, self.sel.1),
+            )
+            .map_err(|e| e.message().to_owned())?;
+            preview = Some(draft);
+        }
+        let wb = preview.as_ref().unwrap_or(&self.wb);
+        let mut notices = crate::flash_fill::Notices::default();
+        // DvIndex resolves overlapping ranges to the lowest original rule
+        // index, exactly as the single-cell validator's linear lookup does.
+        for (w, dv) in targets {
+            if let Err((msg, alert)) = Self::check_matched_dv_for_cell_in(
+                wb,
+                si,
+                dv,
+                w.row,
+                w.col,
+                &w.text,
+                true,
+                Some(w.cell.value.clone()),
+                &mut None,
+            ) {
+                if let Some(reason) = msg {
+                    return Err(format!(
+                        "{} 未通过数据验证，未执行智能填充。{reason}",
+                        sheetcore::cell_name(w.row, w.col)
+                    ));
+                }
+                let alert = alert.ok_or("数据验证未完成，请检查规则")?;
+                if notices.cells.is_empty() {
+                    notices.first_message = alert.msg;
+                }
+                notices.warnings += usize::from(!alert.info_only);
+                notices.cells.push((w.row, w.col));
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Stage derived formats on a COW palette. Rejection must not leave a palette
+    /// entry behind or consume a history ID, even for a mixed content/style batch.
+    pub(crate) fn commit_flash_batch(
+        &mut self,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
+        label: &str,
+    ) -> Result<u64, String> {
+        let si = self.sheet_idx;
+        let sheet = self.wb.sheet(si);
+        let mut palette = None;
+        let mut formats = std::collections::HashMap::new();
+        let mut writes = Vec::with_capacity(plans.iter().map(|p| p.writes.len()).sum());
+        for w in plans.iter().flat_map(|p| &p.writes) {
+            if w.text.len() > 32_767 && w.text.encode_utf16().count() > 32_767 {
+                return Err("智能填充结果超过单元格长度限制，未写入数据".into());
+            }
+            let write = if let Some(fmt) = &w.auto_format {
+                let base = sheet.style_of(w.row, w.col);
+                let id = match formats.entry((base, fmt.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let styles = palette.get_or_insert_with(|| self.wb.styles.clone());
+                        *entry.insert(crate::flash_fill::derived_format(styles, base, fmt)?)
+                    }
+                };
+                CellWrite::cell_and_style(w.row, w.col, w.cell.clone(), id)
+            } else {
+                CellWrite::cell(w.row, w.col, w.cell.clone())
+            };
+            writes.push(write);
+        }
+        let previous = palette.map(|styles| std::mem::replace(&mut self.wb.styles, styles));
+        let focus = (si, self.sel.0, self.sel.1);
+        match self.execute_cell_batch_edit(CellBatchIntent::new(si, writes), label, focus) {
+            Ok(out) if out.entry_id != 0 => Ok(out.entry_id),
+            result => {
+                if let Some(styles) = previous {
+                    self.wb.styles = styles;
+                }
+                match result {
+                    Ok(_) => Ok(0),
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                        Err(self.status.clone())
+                    }
+                    Err(e) => Err(e.message().into()),
+                }
+            }
+        }
     }
 
     /// High-level single-sheet batch edit entry (`prepare -> commit -> finalize`).
@@ -1626,7 +1787,7 @@ impl SheetApp {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
             invalidate_render_caches,
-            revision_deltas,
+            revision_deltas: revision_deltas.into(),
             ..TxEffects::default()
         };
         self.apply_tx_effects(&label, &effects);
@@ -2250,6 +2411,214 @@ impl SelectionEditHost for SheetApp {
 #[cfg(test)]
 mod tests {
     use crate::arch_guard_tests;
+
+    #[test]
+    fn m6_flash_sorted_column_coverage_preserves_array_holes() {
+        let _env = crate::test_env::TestEnv::new("flash-coverage");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb
+            .sheet_mut(0)
+            .arrays
+            .push((sheetcore::CellRef::new(4, 1), (4, 1, 6, 1)));
+        for (points, ok) in [
+            (vec![(1, 1), (9, 1)], true),
+            (vec![(1, 1), (4, 1), (5, 1), (6, 1)], true),
+            (vec![(4, 1), (6, 1)], false),
+            (vec![(4, 1), (4, 1), (6, 1)], false),
+            (vec![(4, 1), (5, 2), (6, 1)], false),
+            (vec![(3, 2), (5, 2), (6, 2)], true),
+            (vec![(6, 1), (5, 1), (4, 1)], true),
+        ] {
+            assert_eq!(
+                app.check_content_coverage(0, &points, &[], "填充").is_ok(),
+                ok,
+                "{points:?}"
+            );
+        }
+        assert!(
+            app.check_content_coverage(0, &[(4, 1), (6, 1)], &[(5, 1, 5, 1)], "填充")
+                .is_ok()
+        );
+        app.wb
+            .sheet_mut(0)
+            .arrays
+            .push((sheetcore::CellRef::new(10, 0), (15, 1, 10, 0)));
+        assert!(
+            app.check_content_coverage(0, &[(11, 0)], &[], "填充")
+                .is_err()
+        );
+        assert!(
+            app.check_content_coverage(0, &[(9, 0), (16, 0)], &[], "填充")
+                .is_ok()
+        );
+        assert!(
+            app.check_content_coverage(0, &[], &[(10, 0, 15, 1)], "填充")
+                .is_ok()
+        );
+        app.wb.external_pivots.push(
+            sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+                app.wb.sheet(0).identity,
+                "费用".into(),
+                "xl/pivotTables/pivotTable1.xml".into(),
+                (25, 1, 20, 0),
+            ),
+        );
+        assert!(
+            app.check_content_coverage(0, &[(21, 0)], &[], "填充")
+                .is_err()
+        );
+        assert!(
+            app.check_content_coverage(0, &[(19, 0), (26, 0)], &[], "填充")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn m6_flash_formats_reuse_only_identical_base_and_number_format() {
+        use sheetcore::{Cell, Value};
+        let _env = crate::test_env::TestEnv::new("flash-format-reuse");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let mut bold = app.wb.styles.get(0).clone();
+        bold.bold = true;
+        let sid = app.wb.styles.intern(bold);
+        let mut percent = app.wb.styles.get(0).clone();
+        percent.format = "0%".into();
+        let pct = app.wb.styles.intern(percent);
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..=512 {
+            let rate = if r % 4 < 2 {
+                "税率10%"
+            } else {
+                "税率12.5%"
+            };
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::text(rate),
+                    formula: None,
+                },
+            );
+            if r % 2 == 1 {
+                sh.set_style(r, 1, sid);
+            }
+        }
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(0.1),
+                formula: None,
+            },
+        );
+        sh.set_style(0, 1, pct);
+        let plan =
+            sheetcore::flashfill::plan_flash_fill_in_workbook(&app.wb, 0, 0, 1, 0, 512, None)
+                .unwrap();
+        assert_eq!(plan.writes.len(), 512);
+        assert!(app.commit_flash_batch(&[plan], "智能填充").unwrap() > 0);
+        let check = |app: &crate::SheetApp| {
+            for r in 1..=512 {
+                let sh = app.wb.sheet(0);
+                let style = app.wb.styles.get(sh.style_of(r, 1));
+                assert_eq!(style.bold, r % 2 == 1);
+                assert_eq!(style.format, if r % 4 < 2 { "0%" } else { "0.0%" });
+                assert_eq!(
+                    sh.value(r, 1),
+                    Value::Number(if r % 4 < 2 { 0.1 } else { 0.125 })
+                );
+            }
+        };
+        check(&app);
+        assert!(app.apply_undo(false));
+        for r in 1..=512 {
+            assert!(app.wb.sheet(0).input_state(r, 1).is_empty());
+            assert_eq!(
+                app.wb.sheet(0).style_of(r, 1),
+                if r % 2 == 1 { sid } else { 0 }
+            );
+        }
+        assert!(app.apply_undo(true));
+        check(&app);
+    }
+
+    #[test]
+    fn m6_flash_indexed_validation_preserves_priority_and_batch_references() {
+        use sheetcore::dv::{DataValidation, DvKind, DvStyle};
+        use sheetcore::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("flash-indexed-validation");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let sh = app.wb.sheet_mut(0);
+        for (r, amount) in ["5元", "20元", "30元", "30元"].iter().enumerate() {
+            sh.set(
+                r as u32,
+                0,
+                Cell {
+                    value: Value::text(*amount),
+                    formula: None,
+                },
+            );
+        }
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(5.),
+                formula: None,
+            },
+        );
+        let bound = DataValidation {
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "10".into(),
+            ..Default::default()
+        };
+        sh.dv = vec![
+            DataValidation {
+                ranges: vec![(1, 1, 1, 1)],
+                kind: DvKind::Custom,
+                f1: "=B2+10=B3".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(2, 1, 2, 1)],
+                kind: DvKind::List,
+                f1: "=$B$4:$B$4".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(3, 1, 3, 1)],
+                error_style: DvStyle::Warning,
+                ..bound.clone()
+            },
+            // Starts earlier than all other ranges but has lower precedence.
+            DataValidation {
+                ranges: vec![(0, 1, 3, 1)],
+                ..bound
+            },
+        ];
+        let plans =
+            [
+                sheetcore::flashfill::plan_flash_fill_in_workbook(&app.wb, 0, 0, 1, 0, 3, None)
+                    .unwrap(),
+            ];
+        assert_eq!(plans[0].writes.len(), 3);
+        let before = (app.doc_gen, app.undo.depth());
+        let notices = app.validate_flash_fill(&plans, false).unwrap();
+        assert_eq!(notices.cells, [(3, 1)]);
+        assert_eq!(notices.warnings, 1);
+
+        app.wb.sheet_mut(0).dv[1].f1 = "=$B$2:$B$2".into();
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B3")));
+        app.wb.sheet_mut(0).dv[0].f1 = "=B2+11=B3".into();
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B2")));
+        app.wb.sheet_mut(0).dv[0].f1 = "=B2+10=B3".into();
+        app.wb.sheet_mut(0).dv.swap(0, 3);
+        assert!(matches!(app.validate_flash_fill(&plans, false), Err(s) if s.contains("B2")));
+        assert_eq!(before, (app.doc_gen, app.undo.depth()));
+        assert!((1..=3).all(|r| app.wb.sheet(0).input_state(r, 1).is_empty()));
+    }
 
     #[test]
     fn canvas_drafts_follow_sheet_moves_and_are_discarded_on_last_tab_delete() {

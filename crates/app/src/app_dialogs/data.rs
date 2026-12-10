@@ -695,7 +695,7 @@ impl SheetApp {
         }
     }
 
-    /// 快速填充对话框
+    /// 智能填充对话框
     pub(crate) fn flashfill_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.ff_dlg.clone() else { return };
         let en = crate::i18n::is_en();
@@ -706,12 +706,14 @@ impl SheetApp {
             self.dialogs.data.ff_dlg = None;
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-            ok = true;
+        if !d.target.valid(self) || d.target.sheet != self.sheet_idx || d.selection != self.sel_rects() {
+            self.dialogs.data.ff_dlg = None;
+            self.status = "工作表或选区已变化，已取消智能填充".into();
+            return;
         }
         ui_kit::window(
             ctx,
-            tr("智能快速填充", "Flash Fill"),
+            tr("智能填充", "Flash Fill"),
             if en { 510.0_f32 } else { 430.0_f32 },
         )
             .open(&mut open)
@@ -719,11 +721,8 @@ impl SheetApp {
             .show(ctx, |ui| {
                 let pal = theme::palette();
                 dlg_field(ui, tr("区域", "Range"), |ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut d.range)
-                            .desired_width(ui.available_width())
-                            .hint_text("A1:C20"),
-                    );
+                    let r = ui_kit::singleline_input(ui, &mut d.range, ui.available_width(), "A1:C20");
+                    ok |= ui_kit::text_edit_enter_submitted(ui, &r);
                     ui_kit::autofocus(ui, &r);
                 });
                 let avail_w = ui.available_width();
@@ -744,29 +743,24 @@ impl SheetApp {
                             );
                         },
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.src_col).desired_width(col_input_w),
-                    );
+                    let response = ui_kit::singleline_input(ui, &mut d.src_col, col_input_w, "");
+                    ok |= ui_kit::text_edit_enter_submitted(ui, &response);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(tr("目标列", "Target Col"))
                             .size(12.0)
                             .color(pal.text_weak),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.dst_col).desired_width(col_input_w),
-                    );
+                    let response = ui_kit::singleline_input(ui, &mut d.dst_col, col_input_w, "");
+                    ok |= ui_kit::text_edit_enter_submitted(ui, &response);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(tr("辅助列", "Aux Col"))
                             .size(12.0)
                             .color(pal.text_weak),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.aux_col)
-                            .desired_width(col_input_w)
-                            .hint_text(tr("可空", "Optional")),
-                    );
+                    let response = ui_kit::singleline_input(ui, &mut d.aux_col, col_input_w, tr("可空", "Optional"));
+                    ok |= ui_kit::text_edit_enter_submitted(ui, &response);
                 });
                 ui.label(
                     egui::RichText::new(tr(
@@ -797,8 +791,11 @@ impl SheetApp {
                 }
             });
         if ok {
-            match self.flashfill_run(&d.range, &d.src_col, &d.dst_col, &d.aux_col) {
-                Ok(_) => self.dialogs.data.ff_dlg = None,
+            match self.start_manual_flash_fill(&d.range, &d.src_col, &d.dst_col, &d.aux_col, true) {
+                Ok(_) => {
+                    self.dialogs.data.ff_dlg = None;
+                    ctx.request_repaint();
+                }
                 Err(e) => {
                     d.msg = e;
                     self.dialogs.data.ff_dlg = Some(d);
