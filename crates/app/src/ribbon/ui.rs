@@ -294,25 +294,25 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         } else {
             ui.ctx().data_mut(|d| d.remove_temp::<RibbonTabBarAnim>(ind_id));
         }
-        // 全部 6 组上下文页签顶部细强调条（表工具 100 / 图表工具 101 / 迷你图 102 / 透视表分析+设计 103-104 / 绘图工具 105）
-        for cr in [
-            table_ctx_rect,
-            chart_ctx_rect,
-            spark_ctx_rect,
-            pivot_ctx_rect,
-            draw_ctx_rect,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let bar = Rect::from_min_max(
-                egui::pos2(cr.left() + 4.0, cr.top()),
-                egui::pos2(cr.right() - 4.0, cr.top() + 2.5),
-            );
-            ui.painter().rect_filled(bar, 1.25, pal_tabs.accent);
-        }
     } else {
         ui.ctx().data_mut(|d| d.remove_temp::<RibbonTabBarAnim>(ind_id));
+    }
+    // 全部 6 组上下文页签顶部细强调条（表工具 100 / 图表工具 101 / 迷你图 102 / 透视表分析+设计 103-104 / 绘图工具 105，含高对比主题）
+    for cr in [
+        table_ctx_rect,
+        chart_ctx_rect,
+        spark_ctx_rect,
+        pivot_ctx_rect,
+        draw_ctx_rect,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let bar = Rect::from_min_max(
+            egui::pos2(cr.left() + 4.0, cr.top()),
+            egui::pos2(cr.right() - 4.0, cr.top() + 2.5),
+        );
+        ui.painter().rect_filled(bar, 1.25, pal_tabs.accent);
     }
     let menu_id = ui.make_persistent_id("tab_overflow");
     if hidden.is_empty() {
@@ -911,7 +911,8 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
                     ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                         ui.set_width(pop_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let mut item = |ui: &mut egui::Ui, lbl: &str, act: &'static str, enabled: bool| {
+                        let mut item = |ui: &mut egui::Ui, lbl: &str, state_id: Option<&str>, act: &'static str| {
+                            let enabled = state_id.map_or(true, |sid| host.compact_ctl_state(sid, rc.cur).enabled);
                             if ui_kit::popup_item(ui, lbl, enabled, pop_w - 16.0).clicked() && enabled {
                                 fire_action = Some(act);
                             }
@@ -919,29 +920,29 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
                         for &grp in &overflow_groups {
                             match grp {
                                 2 => {
-                                    item(ui, crate::i18n::pick("加粗", "Bold"), "Bold", true);
-                                    item(ui, crate::i18n::pick("倾斜", "Italic"), "Italic", true);
-                                    item(ui, crate::i18n::pick("下划线", "Underline"), "Underline", true);
+                                    item(ui, crate::i18n::pick("加粗", "Bold"), Some("Bold"), "Bold");
+                                    item(ui, crate::i18n::pick("倾斜", "Italic"), Some("Italic"), "Italic");
+                                    item(ui, crate::i18n::pick("下划线", "Underline"), Some("Underline"), "Underline");
                                 }
                                 3 => {
-                                    item(ui, crate::i18n::pick("自动换行", "Wrap Text"), "WrapText", true);
-                                    item(ui, crate::i18n::pick("合并后居中", "Merge & Center"), "MergeCenter", true);
+                                    item(ui, crate::i18n::pick("自动换行", "Wrap Text"), Some("WrapText"), "WrapText");
+                                    item(ui, crate::i18n::pick("合并后居中", "Merge & Center"), Some("MergeCenter"), "MergeCenter");
                                 }
                                 4 => {
-                                    item(ui, crate::i18n::pick("百分比样式", "Percent Style"), "PercentStyle", true);
-                                    item(ui, crate::i18n::pick("千位分隔样式", "Comma Style"), "CommaStyle", true);
-                                    item(ui, crate::i18n::pick("增加小数位数", "Increase Decimal"), "IncreaseDecimal", true);
-                                    item(ui, crate::i18n::pick("减少小数位数", "Decrease Decimal"), "DecreaseDecimal", true);
+                                    item(ui, crate::i18n::pick("百分比样式", "Percent Style"), Some("PercentStyle"), "PercentStyle");
+                                    item(ui, crate::i18n::pick("千位分隔样式", "Comma Style"), Some("CommaStyle"), "CommaStyle");
+                                    item(ui, crate::i18n::pick("增加小数位数", "Increase Decimal"), Some("IncreaseDecimal"), "IncreaseDecimal");
+                                    item(ui, crate::i18n::pick("减少小数位数", "Decrease Decimal"), Some("DecreaseDecimal"), "DecreaseDecimal");
                                 }
                                 5 => {
-                                    item(ui, crate::i18n::pick("筛选", "Filter"), "Filter", true);
-                                    item(ui, crate::i18n::pick("升序排序", "Sort Ascending"), "SortAscending", true);
-                                    item(ui, crate::i18n::pick("降序排序", "Sort Descending"), "SortDescending", true);
-                                    item(ui, crate::i18n::pick("插入数据透视表", "Insert PivotTable"), "InsertPivot", true);
-                                    item(ui, crate::i18n::pick("插入图表", "Insert Chart"), "ChartWizard", true);
+                                    item(ui, crate::i18n::pick("筛选", "Filter"), Some("DataFilter"), "Filter");
+                                    item(ui, crate::i18n::pick("升序排序", "Sort Ascending"), Some("SortAscending"), "SortAscending");
+                                    item(ui, crate::i18n::pick("降序排序", "Sort Descending"), Some("SortDescending"), "SortDescending");
+                                    item(ui, crate::i18n::pick("插入数据透视表", "Insert PivotTable"), Some("InsertPivot"), "InsertPivot");
+                                    item(ui, crate::i18n::pick("插入图表", "Insert Chart"), Some("ChartWizard"), "ChartWizard");
                                 }
                                 6 => {
-                                    item(ui, crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"), "ToggleSpotlight", true);
+                                    item(ui, crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"), Some("ToggleSpotlight"), "ToggleSpotlight");
                                     item(
                                         ui,
                                         if frozen {
@@ -949,8 +950,8 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
                                         } else {
                                             crate::i18n::pick("冻结窗格", "Freeze Panes")
                                         },
+                                        None,
                                         if frozen { "Unfreeze" } else { "FreezePanes" },
-                                        true,
                                     );
                                 }
                                 7 => {
@@ -4558,7 +4559,10 @@ mod compact_tests {
                     _ => None,
                 }).expect("the selected tab or its overflow trigger needs a full surface");
                 let has_accent_bar = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if r.fill == pal.accent && r.rect.width() >= 14.0 && r.rect.height() <= 2.5));
+                    if r.fill == pal.accent
+                        && r.rect.width() >= 14.0
+                        && r.rect.height() <= 2.5
+                        && r.rect.center().y > selected.center().y));
                 if width > 100.0 {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                         if t.galley.job.text == label && t.override_text_color == Some(ink)
@@ -4942,10 +4946,9 @@ mod compact_tests {
         let _env = crate::test_env::TestEnv::new("ribbon-all-6-ctx-bars");
         let orig = crate::theme::current_theme();
         let ctx = egui::Context::default();
-        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
-        let pal = crate::theme::palette();
 
         let count_top_bars = |app: &mut SheetApp| -> usize {
+            let pal = crate::theme::palette();
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 100.0))),
@@ -4982,7 +4985,6 @@ mod compact_tests {
             header_row: true,
             ..Default::default()
         });
-        assert_eq!(count_top_bars(&mut app), 1, "TableTools (100) must render top accent bar");
 
         // 2) SparklineTools (102)
         let mut app_spark = SheetApp::new_with_context(&ctx, None);
@@ -4993,18 +4995,15 @@ mod compact_tests {
             kind: sheetcore::sparkline::SparkKind::Line,
             ..Default::default()
         });
-        assert_eq!(count_top_bars(&mut app_spark), 1, "SparklineTools (102) must render top accent bar");
 
         // 3) ChartTools (101)
         let mut app_chart = SheetApp::new_with_context(&ctx, None);
         app_chart.wb.sheet_mut(0).charts.push(sheetcore::charts::Chart::default());
         app_chart.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
-        assert_eq!(count_top_bars(&mut app_chart), 1, "ChartTools (101) must render top accent bar");
 
         // 4) DrawingTools (105)
         let mut app_shape = SheetApp::new_with_context(&ctx, None);
         app_shape.tb_create_kind(10.0, 10.0, 80.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
-        assert_eq!(count_top_bars(&mut app_shape), 1, "DrawingTools (105) must render top accent bar");
 
         // 5) PivotAnalyze (103) + PivotDesign (104)
         let mut app_piv = SheetApp::new_with_context(&ctx, None);
@@ -5017,7 +5016,19 @@ mod compact_tests {
         let prect = app_piv.wb.pivots[0].rect;
         app_piv.sel = (prect.0 + 1, prect.1);
         app_piv.sel_end = app_piv.sel;
-        assert_eq!(count_top_bars(&mut app_piv), 1, "PivotAnalyze+Design (103/104) must render unified top accent bar");
+
+        for theme in [crate::theme::AppTheme::Light, crate::theme::AppTheme::HighContrast] {
+            crate::theme::apply_app_theme(&ctx, theme);
+            assert_eq!(count_top_bars(&mut app), 1, "{theme:?}: TableTools (100) must render top accent bar");
+            assert_eq!(count_top_bars(&mut app_spark), 1, "{theme:?}: SparklineTools (102) must render top accent bar");
+            assert_eq!(count_top_bars(&mut app_chart), 1, "{theme:?}: ChartTools (101) must render top accent bar");
+            assert_eq!(count_top_bars(&mut app_shape), 1, "{theme:?}: DrawingTools (105) must render top accent bar");
+            assert_eq!(
+                count_top_bars(&mut app_piv),
+                1,
+                "{theme:?}: PivotAnalyze+Design (103/104) must render unified top accent bar"
+            );
+        }
 
         crate::theme::apply_app_theme(&ctx, orig);
     }
@@ -5058,5 +5069,71 @@ mod compact_tests {
                 }
             }
         }
+
+        // 受保护工作表下，窄视口溢出菜单必须沿用 compact_ctl_state(...).enabled（例如合并后居中置灰不可点，冻结/AI 保持可用）
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+        let narrow = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 320.0));
+        let run_narrow = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(narrow),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_compact_ribbon_bar(app, ui);
+                    });
+                },
+            )
+        };
+        let out = run_narrow(&mut app, vec![]);
+        let more_pos = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, n)| {
+                (n.label() == Some("更多精简工具")).then(|| {
+                    let b = n.bounds().unwrap();
+                    egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+                })
+            })
+            .expect("narrow compact ribbon should expose overflow button");
+        for pressed in [true, false] {
+            run_narrow(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(more_pos),
+                    egui::Event::PointerButton {
+                        pos: more_pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let popup_out = run_narrow(&mut app, vec![]);
+        let popup_nodes = popup_out.platform_output.accesskit_update.unwrap().nodes;
+        let merge_node = &popup_nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("合并后居中"))
+            .expect("overflow popup should render Merge & Center")
+            .1;
+        assert!(
+            merge_node.is_disabled(),
+            "protected sheet must disable Merge & Center inside compact ribbon overflow popup"
+        );
+        let freeze_node = &popup_nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("冻结窗格"))
+            .expect("overflow popup should render Freeze Panes")
+            .1;
+        assert!(
+            !freeze_node.is_disabled(),
+            "Freeze Panes should remain enabled in compact ribbon overflow popup"
+        );
     }
 }
