@@ -411,6 +411,8 @@ try {
         "pivot_manual_move_preserves_hidden_slots_and_dialog_order",
         "pivot_first_manual_move_preserves_hidden_ranks_on_both_axes",
         "status_bar_ready_context_refreshes_selection_with_all_stats_disabled",
+        "format_dialog_bounds_keep_six_tabs_and_special_lists_usable",
+        "format_dialog_footer_stays_visible_on_short_and_scaled_screens",
         "format_dialog_ctrl_selection_mixed_wrap_first_click_and_undo",
         "format_dialog_mixed_styles_cover_fragmented_and_whole_axis_selections",
         "ai_composer_must_share_text_edit_input_guards",

@@ -1,7 +1,7 @@
 //! WPS 风格增强弹窗与浮动交互件：
 //! 1. 右键搭配的 246×60 Mini 格式工具栏（含字体/字号/颜色/对齐/合并/千分位/百分比）
 //! 2. 填充后浮动「自动填充选项」与粘贴后浮动「粘贴选项」即时切换器
-//! 3. WPS 升级版 560px `Ctrl+1` 设置单元格格式对话框（两栏数字格式、DBNum1/2/RMB 大写、跨列/分散对齐、缩小字体填充、线型边框预览）
+//! 3. WPS 升级版 660px `Ctrl+1` 设置单元格格式对话框（两栏数字格式、DBNum1/2/RMB 大写、跨列/分散对齐、缩小字体填充、线型边框预览）
 //! 4. WPS 升级版 ~920×660 左右实时分栏 `Ctrl+P` 打印预览与设置面板
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
@@ -22,9 +22,183 @@ fn format_checkbox(ui: &mut egui::Ui, label: &str, value: &mut bool, mixed: bool
     }
 }
 
+fn format_page(ui: &mut egui::Ui, tab: u8, category: u8, contents: impl FnOnce(&mut egui::Ui)) {
+    // 顶部页签和底部操作始终留在视口内。页脚含 10 + 12 点留白和 32 点按钮。
+    let page_height = (ui.available_height() - ui.spacing().item_spacing.y - 54.0).clamp(64.0, 390.0);
+    egui::ScrollArea::both()
+        .id_salt(("format_page", tab, category))
+        .max_height(page_height)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 窄窗口保留多栏控件的操作空间，允许在页内横向滚动。
+            ui.set_min_width(600.0);
+            contents(ui);
+            ui_kit::scroll_to_focused_control(ui);
+        });
+}
+
+// 横向布局中的默认竖分隔线会索取整个滚动视口的高度。
+// 先只留出宽度，再按两栏内容的实际范围绘制。
+fn format_columns(ui: &mut egui::Ui, columns: impl FnOnce(&mut egui::Ui) -> f32) {
+    let row = ui.horizontal_top(columns);
+    ui.painter().vline(row.inner, row.response.rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+}
+
+fn format_column_gap(ui: &mut egui::Ui) -> f32 {
+    ui.allocate_exact_size(Vec2::new(6.0, 0.0), Sense::hover()).0.center().x
+}
+
+fn special_format_list(
+    ui: &mut egui::Ui,
+    width: f32,
+    id: impl std::hash::Hash,
+    rows: impl FnOnce(&mut egui::Ui),
+) {
+    let pal = crate::theme::palette();
+    let (sel_bg, sel_fg) = ui_kit::active_tab_colors(pal);
+    let frame = egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(5));
+    // ScrollArea 的滚动方向不决定控件排列方向。两栏各自从上到下排版。
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        frame.show(ui, |ui| {
+            ui_kit::style_list_scrollbar(ui);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.visuals_mut().selection.bg_fill = sel_bg;
+            ui.visuals_mut().selection.stroke.color = sel_fg;
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(214.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    rows(ui);
+                    ui_kit::scroll_to_focused_control(ui);
+                });
+        });
+    });
+}
+
 #[cfg(test)]
 mod checkbox_tests {
     use super::*;
+
+    fn dialog_text(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                s.clip_rect.contains(rect.center()).then_some(rect)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn format_dialog_bounds_keep_six_tabs_and_special_lists_usable() {
+        let _env = crate::test_env::TestEnv::new("format-dialog-bounds");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.open_format_dialog();
+        let area = egui::Id::new(("dlgwin", "设置单元格格式")).with("area");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1440.0));
+        let draw = |app: &mut SheetApp, events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| app.draw_format_dialog_wps(ctx))
+        };
+        let settle = |app: &mut SheetApp| {
+            for _ in 0..4 { let _ = draw(app, vec![]); }
+            draw(app, vec![])
+        };
+        let click = |app: &mut SheetApp, label: &str| {
+            let pos = dialog_text(&settle(app), label).unwrap_or_else(|| panic!("不可见 {label}")).center();
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        let check = |app: &mut SheetApp, label: &str| {
+            let out = settle(app);
+            let rect = ctx.memory(|m| m.area_rect(area)).unwrap();
+            assert!(rect.width() <= 663.0 && rect.height() <= 590.0, "{label}: {rect:?}");
+            assert!(screen.contains_rect(rect), "{label}: {rect:?}");
+            for text in ["确定", "取消"] {
+                let button = dialog_text(&out, text).unwrap_or_else(|| panic!("{label} 缺少 {text}"));
+                assert!(rect.contains_rect(button), "{label}: {text} {button:?}");
+            }
+            out
+        };
+        for (tab, label) in ["数字", "对齐", "字体", "边框", "填充 / 图案", "保护", "数字"].into_iter().enumerate() {
+            click(&mut app, label);
+            assert_eq!(usize::from(app.dialogs.format.fmt_tab), tab % 6);
+            let out = check(&mut app, label);
+            if tab == 1 { assert!(dialog_text(&out, "对齐预览").is_some()); }
+            if tab == 4 { assert!(dialog_text(&out, "填充示例").is_some()); }
+        }
+        for category in 0..=11 {
+            app.dialogs.format.fmt_num_cat = category;
+            check(&mut app, &format!("category {category}"));
+        }
+        click(&mut app, "特殊");
+        for (gi, group) in sheetcore::number_format_catalog::SPECIAL_GROUPS.iter().enumerate() {
+            click(&mut app, group.zh_label);
+            assert_eq!(app.dialogs.format.fmt_num_special_group, gi);
+            let out = check(&mut app, group.zh_label);
+            assert!(dialog_text(&out, group.options[0].zh_label).is_some(), "{}", group.zh_label);
+        }
+        click(&mut app, "单位：万元");
+        let out = check(&mut app, "单位：万元");
+        let rect = |label| dialog_text(&out, label).unwrap_or_else(|| panic!("不可见 {label}"));
+        assert!(rect("邮政编码").bottom() < rect("中文小写数字").top());
+        assert!(rect("万").bottom() < rect("百万").top());
+        click(&mut app, "百万元");
+        assert_eq!(app.dialogs.format.fmt_state.format, "0.00,,\"百万元\"");
+        let _ = draw(&mut app, vec![egui::Event::PointerMoved(rect("百万").center()), egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -480.0), modifiers: egui::Modifiers::NONE,
+        }]);
+        let last = sheetcore::number_format_catalog::SPECIAL_GROUPS[
+            sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX
+        ].options.last().unwrap();
+        click(&mut app, last.zh_label);
+        assert_eq!(app.dialogs.format.fmt_state.format, last.code);
+        click(&mut app, "取消");
+        assert!(!app.dialogs.format.fmt_dlg);
+    }
+
+    #[test]
+    fn format_dialog_footer_stays_visible_on_short_and_scaled_screens() {
+        let _env = crate::test_env::TestEnv::new("format-dialog-compact");
+        for (width, height, scale) in [(1280.0, 720.0, 1.25), (760.0, 420.0, 1.5), (560.0, 480.0, 1.0)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+            app.open_format_dialog_on_cat(10);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let area = egui::Id::new(("dlgwin", "设置单元格格式")).with("area");
+            for tab in [0, 1, 4, 2, 3, 5, 0] {
+                app.dialogs.format.fmt_tab = tab;
+                for frame in 0..6 {
+                    let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ctx| app.draw_format_dialog_wps(ctx));
+                    if frame < 5 { continue; }
+                    let rect = ctx.memory(|m| m.area_rect(area)).unwrap();
+                    assert!(screen.expand(1.0).contains_rect(rect), "tab={tab}, {screen:?} {rect:?}");
+                    for label in ["确定", "取消"] {
+                        assert!(dialog_text(&out, label).is_some(), "{label} tab={tab}, {screen:?} {rect:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn format_dialog_ctrl_selection_mixed_wrap_first_click_and_undo() {
@@ -85,7 +259,7 @@ mod checkbox_tests {
             let _ = draw(&mut app, click(pos, egui::Modifiers::NONE));
         }
         assert!(app.dialogs.format.fmt_touched.wrap && app.dialogs.format.fmt_state.wrap);
-        // 通过模态框的默认按钮确认，避免依赖底部按钮是否在滚动区首屏内。
+        // 键盘确认与鼠标点击页脚按钮分别覆盖。
         let _ = draw(&mut app, vec![egui::Event::Key {
             key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
             modifiers: egui::Modifiers::NONE,
@@ -1355,8 +1529,9 @@ impl SheetApp {
                 ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &fmt_tabs);
                 ui.add_space(2.0);
 
-                ui.vertical(|ui| {
-                    ui.set_min_height(384.0);
+                let tab = self.dialogs.format.fmt_tab;
+                let category = if tab == 0 { self.dialogs.format.fmt_num_cat } else { 0 };
+                format_page(ui, tab, category, |ui| {
                     match self.dialogs.format.fmt_tab {
                     0 => {
                         // WPS 增强版两栏数字设置
@@ -1946,56 +2121,40 @@ impl SheetApp {
                                                 .strong()
                                                 .color(pal.text),
                                         );
-                                        let cur_grp_idx = self
+                                        let mut cur_grp_idx = self
                                             .dialogs
                                             .format
                                             .fmt_num_special_group
                                             .min(catlog::SPECIAL_GROUPS.len().saturating_sub(1));
                                         let total_w = ui.available_width();
-                                        let left_w = (total_w * 0.42).clamp(165.0, 215.0);
-                                        let right_w = (total_w - left_w - 8.0).max(180.0);
+                                        let left_w = if en { 172.0 } else { 144.0 };
+                                        let right_w = total_w - left_w - ui.spacing().item_spacing.x;
                                         ui.horizontal_top(|ui| {
-                                            // 左子栏：类型列表
-                                            egui::Frame::NONE
-                                                .fill(pal.page_bg)
-                                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::same(5))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(left_w - 12.0);
-                                                    ui_kit::style_list_scrollbar(ui);
-                                                    egui::ScrollArea::vertical()
-                                                        .id_salt("fmt_special_groups_scroll")
-                                                        .max_height(198.0)
-                                                        .auto_shrink([false, false])
-                                                        .show(ui, |ui| {
-                                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                                            ui.visuals_mut().selection.bg_fill = sel_bg;
-                                                            ui.visuals_mut().selection.stroke.color = sel_fg;
-                                                            for (gi, grp) in catlog::SPECIAL_GROUPS.iter().enumerate() {
-                                                                let selected = cur_grp_idx == gi;
-                                                                let mut lbl = egui::RichText::new(tr(grp.zh_label, grp.en_label));
-                                                                if selected {
-                                                                    lbl = lbl.color(sel_fg);
-                                                                }
-                                                                let resp = ui.add_sized(
-                                                                    Vec2::new(ui.available_width(), 22.0),
-                                                                    egui::SelectableLabel::new(selected, lbl),
-                                                                );
-                                                                if resp.clicked() {
-                                                                    self.dialogs.format.fmt_num_special_group = gi;
-                                                                    let def_opt = grp
-                                                                        .options
-                                                                        .get(grp.default_sub)
-                                                                        .or_else(|| grp.options.first());
-                                                                    if let Some(opt) = def_opt {
-                                                                        self.dialogs.format.fmt_state.format = opt.code.to_string();
-                                                                        self.dialogs.format.fmt_touched.format = true;
-                                                                    }
-                                                                }
-                                                            }
-                                                        });
-                                                });
+                                            special_format_list(ui, left_w, "fmt_special_groups_scroll", |ui| {
+                                                for (gi, grp) in catlog::SPECIAL_GROUPS.iter().enumerate() {
+                                                    let selected = cur_grp_idx == gi;
+                                                    let mut lbl = egui::RichText::new(tr(grp.zh_label, grp.en_label));
+                                                    if selected {
+                                                        lbl = lbl.color(sel_fg);
+                                                    }
+                                                    let resp = ui.add_sized(
+                                                        Vec2::new(ui.available_width(), 22.0),
+                                                        egui::SelectableLabel::new(selected, lbl),
+                                                    );
+                                                    if resp.clicked() {
+                                                        cur_grp_idx = gi;
+                                                        self.dialogs.format.fmt_num_special_group = gi;
+                                                        let def_opt = grp
+                                                            .options
+                                                            .get(grp.default_sub)
+                                                            .or_else(|| grp.options.first());
+                                                        if let Some(opt) = def_opt {
+                                                            self.dialogs.format.fmt_state.format = opt.code.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
+                                                        }
+                                                    }
+                                                }
+                                            });
 
                                             // 右子栏：当前类型的细分选项（如 单位：万/百万/千万/亿/万元/百万元/千万元/亿元/千/千元/自适应）
                                             let grp = &catlog::SPECIAL_GROUPS[cur_grp_idx];
@@ -2009,57 +2168,41 @@ impl SheetApp {
                                                     _ => sheetcore::model::Value::Number(12345.67),
                                                 }
                                             };
-                                            egui::Frame::NONE
-                                                .fill(pal.page_bg)
-                                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::same(5))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(right_w - 12.0);
-                                                    ui_kit::style_list_scrollbar(ui);
-                                                    egui::ScrollArea::vertical()
-                                                        .id_salt(("fmt_special_opts_scroll", cur_grp_idx))
-                                                        .max_height(198.0)
-                                                        .auto_shrink([false, false])
-                                                        .show(ui, |ui| {
-                                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                                            ui.visuals_mut().selection.bg_fill = sel_bg;
-                                                            ui.visuals_mut().selection.stroke.color = sel_fg;
-                                                            for opt in grp.options {
-                                                                let selected = self.dialogs.format.fmt_state.format == opt.code;
-                                                                let prev = sheetcore::style::format_value_in(
-                                                                    date_sys,
-                                                                    &sample_v,
-                                                                    opt.code,
-                                                                );
-                                                                let pcol = resolve_preview_color(
-                                                                    sheetcore::style::format_color(&sample_v, opt.code),
-                                                                    pal,
-                                                                );
-                                                                ui.horizontal(|ui| {
-                                                                    let mut lbl = egui::RichText::new(tr(opt.zh_label, opt.en_label));
-                                                                    if selected {
-                                                                        lbl = lbl.color(sel_fg);
-                                                                    }
-                                                                    if ui.selectable_label(selected, lbl).clicked() {
-                                                                        self.dialogs.format.fmt_state.format = opt.code.to_string();
-                                                                        self.dialogs.format.fmt_touched.format = true;
-                                                                    }
-                                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                egui::RichText::new(&prev)
-                                                                                    .size(ui_kit::T_SMALL)
-                                                                                    .color(if selected { pal.accent } else { pcol }),
-                                                                            )
-                                                                            .truncate(),
-                                                                        )
-                                                                        .on_hover_text(&prev);
-                                                                    });
-                                                                });
-                                                            }
+                                            special_format_list(ui, right_w, ("fmt_special_opts_scroll", cur_grp_idx), |ui| {
+                                                for opt in grp.options {
+                                                    let selected = self.dialogs.format.fmt_state.format == opt.code;
+                                                    let prev = sheetcore::style::format_value_in(
+                                                        date_sys,
+                                                        &sample_v,
+                                                        opt.code,
+                                                    );
+                                                    let pcol = resolve_preview_color(
+                                                        sheetcore::style::format_color(&sample_v, opt.code),
+                                                        pal,
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        let mut lbl = egui::RichText::new(tr(opt.zh_label, opt.en_label));
+                                                        if selected {
+                                                            lbl = lbl.color(sel_fg);
+                                                        }
+                                                        if ui.selectable_label(selected, lbl).clicked() {
+                                                            self.dialogs.format.fmt_state.format = opt.code.to_string();
+                                                            self.dialogs.format.fmt_touched.format = true;
+                                                        }
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&prev)
+                                                                        .size(ui_kit::T_SMALL)
+                                                                        .color(if selected { pal.accent } else { pcol }),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(&prev);
                                                         });
-                                                });
+                                                    });
+                                                }
+                                            });
                                         });
                                     }
                                     _ => {
@@ -2244,7 +2387,7 @@ impl SheetApp {
                     }
                     1 => {
                         // 对齐页签：左栏对齐/缩进/文本控制/合并，右栏 WPS/Excel 交互式半圆方向时钟盘
-                        ui.horizontal_top(|ui| {
+                        format_columns(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(396.0);
                                 crate::dlg_section(ui, tr("文本对齐方式", "Text Alignment"));
@@ -2362,7 +2505,7 @@ impl SheetApp {
                                 });
                             });
 
-                            ui.separator();
+                            let divider = format_column_gap(ui);
 
                             // 右栏：方向（竖排切换 + 半圆角度时钟盘 + 自由度数 spinbox -90..=90）
                             ui.vertical(|ui| {
@@ -2451,6 +2594,7 @@ impl SheetApp {
                                     }
                                 });
                             });
+                            divider
                         });
 
                         // 底部对齐效果实时小预览
@@ -2933,7 +3077,7 @@ impl SheetApp {
                     4 => {
                         // 填充 / 图案页签（对标 WPS「图案」+ Excel「填充」：左背景色，右 17 种标准 OOXML 图案样式与颜色 + 实时合成预览）
                         let recent = self.clipboard.recent_colors.clone();
-                        ui.horizontal_top(|ui| {
+                        format_columns(ui, |ui| {
                             // 左栏：背景色
                             ui.vertical(|ui| {
                                 ui.set_width(316.0);
@@ -2974,7 +3118,7 @@ impl SheetApp {
                                 });
                             });
 
-                            ui.separator();
+                            let divider = format_column_gap(ui);
 
                             // 右栏：图案样式（无 + 17 种 OOXML 图案实时预览格）+ 图案颜色 + 合并示例
                             ui.vertical(|ui| {
@@ -3112,6 +3256,7 @@ impl SheetApp {
                                     egui::StrokeKind::Inside,
                                 );
                             });
+                            divider
                         });
                     }
                     _ => {
