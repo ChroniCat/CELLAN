@@ -18,6 +18,9 @@ microlp = "0.7"
 cobyla = "1.0.4"
 quick-xml = "0.42"
 rfd = "0.17.2"
+# Parse literal host calls without evaluating model-provided Python.
+ruff_python_ast = "0.0.21"
+ruff_python_parser = "0.0.21"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.1"

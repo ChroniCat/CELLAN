@@ -2525,6 +2525,15 @@ impl SandboxHost for WorkbookBridge {
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
+            "match_keys" => match (req.param(0, "keys"), req.param(1, "candidates")) {
+                (Some(keys), Some(candidates)) if req.args.len() + req.kwargs.len() == 2 => {
+                    match crate::ai_agent::native_plan::match_keys(keys, candidates) {
+                        Ok(report) => HostResponse::ok(report),
+                        Err(error) => HostResponse::value_error(error),
+                    }
+                }
+                _ => HostResponse::type_error("match_keys(keys, candidates) 需要两个一维数组"),
+            },
             "read_text" => self.op_read_text(&req),
             "read_table" => self.op_read_table(&req),
             "image_info" => self.op_image_info(&req),
@@ -2560,7 +2569,7 @@ impl SandboxHost for WorkbookBridge {
     }
 }
 
-fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
+pub(super) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = range.split_once(':').unwrap_or((range, range));
     let (ra, ca) = parse_a1_checked(a)?;
     let (rb, cb) = parse_a1_checked(b)?;

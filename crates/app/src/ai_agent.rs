@@ -6,6 +6,7 @@
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协作编辑锁。
 
 mod checkpoint;
+pub(crate) mod native_plan;
 #[cfg(test)]
 mod business_bench;
 mod cell_edits;
@@ -705,9 +706,10 @@ impl AiState {
                 .to_string(),
         );
         lines.push(
-            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（每批约 80~100 张，单次 run_python 累计上限 500 张、128 MiB，超量须拆成多次 run_python）；Monty 1.7.0 禁止使用 yield、del、Path.relative_to（改用 os.path.relpath）及未内置库（glob/io/shutil/mimetypes/PIL/openpyxl/pandas）。"
+            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（每批约 80~100 张，单次 run_python 累计上限 500 张、128 MiB，超量须拆成多次 run_python）。"
                 .to_string(),
         );
+        lines.push(crate::ai_sandbox::runtime::prompt_hint().to_owned());
         lines.join("\n")
     }
 }
@@ -1263,6 +1265,12 @@ impl SheetApp {
                 format!("Python 沙箱失败：{summary}"),
                 json!({"ok": false, "summary": summary, "error": "run_python 缺少非空 code 参数"}),
             );
+        }
+        let sheets: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+        if let Err(error) = crate::ai_sandbox::preflight::check(
+            &code, &sheets, &self.ai.sandbox_mounts, None, &Default::default(),
+        ) {
+            return turn::preflight_error(&error);
         }
         let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
         let output_dir = self

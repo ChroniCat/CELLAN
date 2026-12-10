@@ -36,6 +36,7 @@ pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "list_files",
     "list_files_page",
     "verify_files",
+    "match_keys",
     "plan_image_batches",
     "read_text",
     "read_table",
@@ -485,6 +486,8 @@ impl OsWireResult {
 pub enum ParentMsg {
     /// Initializes a warm persistent `MontyRepl` worker session.
     StartSession,
+    /// Parse and compile only. No feed, host callbacks or REPL state changes.
+    Preflight { code: String, shadowed: std::collections::BTreeSet<String> },
     /// Executes one Python snippet inside the active `MontyRepl` session.
     Exec(ExecRequest),
     /// Discard the preceding snippet's uncommitted state before running this one.

@@ -14,6 +14,8 @@ pub mod fs_guard;
 pub mod host_ops;
 pub mod io_helpers;
 pub mod protocol;
+pub(crate) mod runtime;
+pub(crate) mod preflight;
 pub mod worker;
 
 #[cfg(test)]
@@ -645,7 +647,7 @@ impl SandboxSession {
         cancel: &SandboxCancel,
     ) -> Result<SandboxResult, SandboxError> {
         with_host_timing(config, |timing| {
-            self.exec_timed(config, host, cancel, timing)
+            self.exec_timed(config, host, cancel, timing, None)
         })
     }
 
@@ -655,6 +657,7 @@ impl SandboxSession {
         host: &mut dyn SandboxHost,
         cancel: &SandboxCancel,
         timing: &mut HostTiming,
+        preflight: Option<std::collections::BTreeSet<String>>,
     ) -> Result<SandboxResult, SandboxError> {
         validate_config(config)?;
         if cancel.is_cancelled() {
@@ -729,7 +732,9 @@ impl SandboxSession {
         );
 
         let exec_req = build_exec_request(config, host);
-        let request = if std::mem::take(&mut self.rollback_pending) {
+        let request = if let Some(shadowed) = preflight {
+            ParentMsg::Preflight { code: exec_req.code, shadowed }
+        } else if std::mem::take(&mut self.rollback_pending) {
             ParentMsg::RollbackAndExec(exec_req)
         } else {
             ParentMsg::Exec(exec_req)
@@ -1153,7 +1158,7 @@ pub fn run_sandbox_subprocess(
             &config.worker_args,
             Some(cancel),
         )?;
-        let outcome = session.exec_timed(config, host, cancel, timing);
+        let outcome = session.exec_timed(config, host, cancel, timing, None);
         // Explicitly reap before returning so the worker PID is guaranteed dead.
         drop(session);
         outcome

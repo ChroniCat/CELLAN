@@ -12,6 +12,9 @@ pub(super) struct Execution {
     blocked_groups: BTreeSet<String>,
     mounts: Option<Vec<std::path::PathBuf>>,
     pub(super) refreshed_system: Option<String>,
+    // A previous snippet can rebind a host name. Defer those calls to the
+    // actual REPL instead of applying a stale host signature.
+    pub(super) shadowed: BTreeSet<String>,
     recent: VecDeque<JsonValue>,
     mismatch_count: usize,
     stale_checks: HashSet<u64>,
@@ -33,6 +36,7 @@ pub(super) struct Timing {
     requests: usize,
     calc_start: Option<Instant>,
     model: Duration,
+    pub(super) preflight: Duration,
     python: Duration,
     host: Duration,
     pub(super) commit: Duration,
@@ -65,7 +69,7 @@ impl Timing {
     pub(super) fn as_json(&self) -> JsonValue {
         json!({"model_wait":self.model.as_millis(),"python":self.python.as_millis(),
             "host":self.host.as_millis(),"commit":self.commit.as_millis(),
-            "recalc":self.recalc.as_millis()})
+            "recalc":self.recalc.as_millis(),"preflight":self.preflight.as_millis()})
     }
     fn summary(&self) -> String {
         format!(
@@ -184,6 +188,16 @@ impl Execution {
             result["recovery"] =
                 json!({"action":"inspect_and_repair_missing_only","replay_entire_batch":false});
         }
+        self.note_batch(call, label, result, ok);
+    }
+
+    pub(super) fn note_batch(
+        &mut self,
+        call: &ToolCallSpec,
+        label: &mut String,
+        result: &mut JsonValue,
+        ok: bool,
+    ) {
         if let Some(id) = call.arguments["batch_id"].as_str()
             && let Some((done, total)) = self.groups.get_mut(id)
             && let Some(index) = call.arguments["batch_index"].as_u64()
@@ -258,7 +272,9 @@ impl Execution {
                 "batch_order" => "resume_next_batch",
                 "timeout" | "memory_limit" | "worker_lost" => "reinitialize_and_reduce_work",
                 "commit_rejected" | "room_rejected" => "inspect_workbook_before_retry",
-                "script_error" | "invalid_arguments" => "correct_arguments_or_script",
+                "python_preflight" | "script_error" | "invalid_arguments" => {
+                    "correct_arguments_or_script"
+                }
                 _ => "inspect_error_before_retry",
             };
             let code = code.to_owned();
@@ -365,6 +381,13 @@ impl Execution {
         self.time.end_calc();
         if let Some(last) = message.tool_logs.last_mut() {
             last.push_str(&format!(" · {}", self.time.summary()));
+            if !self.time.preflight.is_zero() {
+                last.push_str(&format!(
+                    " · Monty {} · 脚本预检 {} ms",
+                    crate::ai_sandbox::runtime::VERSION,
+                    self.time.preflight.as_millis()
+                ));
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ const WRITE: &str = "for i in range(batch_start,batch_end):\n    wb_set_cell(i+1
 fn begin(app: &mut SheetApp, ctx: &egui::Context, code: &str, mode: &str) {
     app.finish_ai_round(String::new(),None,Ok(vec![call("job","run_python",
         json!({"summary":"连续写入","code":code,"repeat":{"mode":mode,"total":5,"batch_size":2,"unit":"rows"}}))]),ctx);
+    super::tests::finish_calculations(app, ctx);
     assert!(
         app.ai.confirmation_label.is_some(),
         "{:?}",
@@ -232,6 +233,7 @@ fn schedule_export_resume_checks_outputs_and_never_resends_history() {
             std::fs::write(out.join("0.xlsx"), &old).unwrap();
         }
         app.ai_schedule_action(schedule::Action::Recover, &ctx);
+        super::tests::finish_calculations(&mut app, &ctx);
         assert!(
             app.ai.confirmation_label.is_some(),
             "{}",
@@ -282,6 +284,7 @@ fn schedule_unsaved_prefix_is_rebuilt_only_after_local_reconfirmation() {
     app.ai.busy = false;
     app.ai.active_round = None;
     app.ai_schedule_action(schedule::Action::Recover, &ctx);
+    super::tests::finish_calculations(&mut app, &ctx);
     assert!(
         app.ai
             .confirmation_label
@@ -354,6 +357,7 @@ fn schedule_saved_prefix_survives_continue_and_a_second_interruption() {
     app.ai.active_round = None;
     assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
     app.ai_schedule_action(schedule::Action::Recover, &ctx);
+    super::tests::finish_calculations(&mut app, &ctx);
     assert!(
         app.ai
             .confirmation_label
@@ -398,6 +402,7 @@ fn schedule_recovery_rejects_changed_sources_and_stays_offline() {
         app.wb.load_incomplete = incomplete;
         app.ai.add_sandbox_mount(app.doc_uid, attachment.clone());
         app.ai_schedule_action(schedule::Action::Recover, &ctx);
+        super::tests::finish_calculations(&mut app, &ctx);
         if !incomplete {
             app.answer_ai_confirmation(true, &ctx);
         }

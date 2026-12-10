@@ -1300,6 +1300,8 @@ fn ai_scheduled_slices_send_one_parent_result_and_no_intermediate_requests() {
     chat.poll_until(|app| !app.ai.busy);
     let message = chat.app.ai.messages.last().unwrap();
     assert!(message.tool_logs.last().unwrap().contains("2 次请求"));
+    let timing = message.tool_logs.last().unwrap();
+    assert!(timing.contains(crate::ai_sandbox::runtime::VERSION) && timing.contains("脚本预检"));
     assert_eq!(message.undo_ids.len(), 5);
     assert!(matches!(chat.listener.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }

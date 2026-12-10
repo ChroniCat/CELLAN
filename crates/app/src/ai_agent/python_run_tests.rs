@@ -302,7 +302,7 @@ fn python_room_waits_for_receipt_before_recording_success() {
             .active_round
             .as_ref()
             .and_then(|t| t.calculation.as_ref()),
-        Some(PendingCalculation::PythonSandbox { .. })
+        Some(PendingCalculation::Preflight { .. } | PendingCalculation::PythonSandbox { .. })
     ) {
         assert!(Instant::now() < deadline);
         host.poll_ai(&ctx);
