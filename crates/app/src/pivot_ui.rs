@@ -77,7 +77,7 @@ fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
 
 fn pivot_source_matches(
     pivot_source: &str,
-    links: &[sheetcore::xlinks::ExternalBook],
+    mut external_names: impl Iterator<Item = impl AsRef<str>>,
     sheet_name: &str,
     pivot_name: &str,
 ) -> bool {
@@ -100,7 +100,7 @@ fn pivot_source_matches(
             let name = name.replace("''", "'");
             if name.parse::<usize>().is_ok()
                 || name.contains(['/', '\\', ':'])
-                || links.iter().any(|link| link.file_name().eq_ignore_ascii_case(&name))
+                || external_names.any(|file| file.as_ref().eq_ignore_ascii_case(&name))
             {
                 return false;
             }
@@ -2020,7 +2020,8 @@ impl SheetApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, ch)| pivot_source_matches(
-                        &ch.pivot_source, &self.wb.links, old_sheet_name, old_name,
+                        &ch.pivot_source, self.wb.links.iter().map(|link| link.file_name()),
+                        old_sheet_name, old_name,
                     ))
                     .map(move |(i, ch)| (si, i, ch.kind))
             })
@@ -2122,11 +2123,13 @@ impl SheetApp {
         }
         let target_sheet_name = self.wb.sheets[target_sheet].name.clone();
         let mut linked_charts = Vec::new();
-        let wb = &mut self.wb;
-        for sh in &mut wb.sheets {
+        // Only the names are needed while detaching charts. Keep the external
+        // caches and defined names out of the mutable sheet traversal.
+        let external_names: Vec<_> = self.wb.links.iter().map(|link| link.file_name()).collect();
+        for sh in &mut self.wb.sheets {
             for ch in &mut sh.charts {
                 let matches = pivot_source_matches(
-                    &ch.pivot_source, &wb.links, &target_sheet_name, &name,
+                    &ch.pivot_source, external_names.iter(), &target_sheet_name, &name,
                 );
                 if matches {
                     let before = (
@@ -2274,7 +2277,9 @@ impl SheetApp {
         }
         let mut matches = self.wb.pivots.iter().enumerate().filter_map(|(i, p)| {
             let sheet = self.wb.sheets.get(p.target_sheet)?;
-            pivot_source_matches(pivot_source, &self.wb.links, &sheet.name, &p.name).then_some(i)
+            pivot_source_matches(
+                pivot_source, self.wb.links.iter().map(|link| link.file_name()), &sheet.name, &p.name,
+            ).then_some(i)
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
