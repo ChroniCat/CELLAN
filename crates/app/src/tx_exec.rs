@@ -1309,25 +1309,25 @@ impl SheetApp {
     /// on another target, and a drag must use the rules from before the drag.
     pub(crate) fn validate_flash_fill(
         &self,
-        plan: &sheetcore::flashfill::FlashFillPlan,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
         drag: bool,
-    ) -> Result<(), String> {
+    ) -> Result<crate::flash_fill::Notices, String> {
         let si = self.sheet_idx;
         let prior = self.editor.last_fill.as_ref().filter(|_| drag);
         let rules = prior
             .and_then(|f| f.before_dv.as_deref())
             .unwrap_or(&self.wb.sheet(si).dv);
-        if rules.is_empty() || plan.writes.is_empty() {
-            return Ok(());
+        if rules.is_empty() || plans.iter().all(|p| p.writes.is_empty()) {
+            return Ok(Default::default());
         }
         let index = sheetcore::dv::DvIndex::new(rules);
-        let targets: Vec<_> = plan
-            .writes
+        let targets: Vec<_> = plans
             .iter()
+            .flat_map(|p| &p.writes)
             .filter_map(|w| index.find(rules, w.row, w.col).map(|dv| (w, dv)))
             .collect();
         if targets.is_empty() {
-            return Ok(());
+            return Ok(Default::default());
         }
         let mut preview = None;
         if drag
@@ -1340,9 +1340,9 @@ impl SheetApp {
                 draft.sheets[si] = guard.original.as_ref().clone();
                 draft.sheets[si].dv = rules.clone();
             }
-            let writes = plan
-                .writes
+            let writes = plans
                 .iter()
+                .flat_map(|p| &p.writes)
                 .map(|w| CellWrite::cell(w.row, w.col, w.cell.clone()))
                 .collect();
             WorkbookTx::execute(
@@ -1354,6 +1354,7 @@ impl SheetApp {
             preview = Some(draft);
         }
         let wb = preview.as_ref().unwrap_or(&self.wb);
+        let mut notices = crate::flash_fill::Notices::default();
         for (w, _) in targets {
             if let Err((msg, alert)) = Self::check_dv_for_cell_in(
                 wb,
@@ -1365,28 +1366,35 @@ impl SheetApp {
                 Some(w.cell.value.clone()),
                 &mut None,
             ) {
-                let reason = msg.or_else(|| alert.map(|a| a.msg)).unwrap_or_default();
-                return Err(format!(
-                    "{} 未通过数据验证，未执行智能填充。{reason}",
-                    sheetcore::cell_name(w.row, w.col)
-                ));
+                if let Some(reason) = msg {
+                    return Err(format!(
+                        "{} 未通过数据验证，未执行智能填充。{reason}",
+                        sheetcore::cell_name(w.row, w.col)
+                    ));
+                }
+                let alert = alert.ok_or("数据验证未完成，请检查规则")?;
+                if notices.cells.is_empty() {
+                    notices.first_message = alert.msg;
+                }
+                notices.warnings += usize::from(!alert.info_only);
+                notices.cells.push((w.row, w.col));
             }
         }
-        Ok(())
+        Ok(notices)
     }
 
     /// Stage derived formats on a COW palette. Rejection must not leave a palette
     /// entry behind or consume a history ID, even for a mixed content/style batch.
     pub(crate) fn commit_flash_batch(
         &mut self,
-        plan: &sheetcore::flashfill::FlashFillPlan,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
         label: &str,
     ) -> Result<u64, String> {
         let si = self.sheet_idx;
         let sheet = self.wb.sheet(si);
         let mut palette = self.wb.styles.clone();
-        let mut writes = Vec::with_capacity(plan.writes.len());
-        for w in &plan.writes {
+        let mut writes = Vec::with_capacity(plans.iter().map(|p| p.writes.len()).sum());
+        for w in plans.iter().flat_map(|p| &p.writes) {
             if w.text.encode_utf16().count() > 32_767 {
                 return Err("智能填充结果超过单元格长度限制，未写入数据".into());
             }
@@ -1407,7 +1415,9 @@ impl SheetApp {
                 self.wb.styles = previous;
                 match result {
                     Ok(_) => Ok(0),
-                    Err(TxError::WriteBlocked | TxError::CollabRejected) => Err(self.status.clone()),
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => {
+                        Err(self.status.clone())
+                    }
                     Err(e) => Err(e.message().into()),
                 }
             }

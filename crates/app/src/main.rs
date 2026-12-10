@@ -104,6 +104,7 @@ use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status
 mod fill_seq;
 mod fill_ops;
 mod flash_fill;
+mod flash_ghost;
 use flash_fill::FlashFillSession;
 pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
@@ -2588,6 +2589,8 @@ impl SheetApp {
                 last_paste: None,
                 last_flash_fill: None,
                 flash_job: None,
+                flash_pending: None,
+                flash_ghost: None,
                 last_repeat_action: None,
                 merge_pending: None,
                 dv_alert: None,
@@ -7395,6 +7398,7 @@ impl SheetApp {
             tabs_len: self.workspace.tabs.len(),
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
+        self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
         // 阶段 0：模态门禁前的全局高频键与焦点协调
@@ -7662,6 +7666,7 @@ impl SheetApp {
                 }
             }
         }
+        if self.handle_flash_ghost_key(ctx) { return; }
         if snap.event_alt_down {
             if !self.try_open_pivot_filter_at_sel() {
                 self.dv_open_for_selection();
@@ -10311,7 +10316,13 @@ impl SheetApp {
         )
     }
 
-    fn flashfill_run(&mut self, range: &str, src: &str, dst: &str, aux: &str) -> Result<String, String> {
+    fn flashfill_run(
+        &mut self,
+        range: &str,
+        src: &str,
+        dst: &str,
+        aux: &str,
+    ) -> Result<String, String> {
         self.start_manual_flash_fill(range, src, dst, aux, false)?;
         Ok(self.status.clone())
     }
@@ -10387,7 +10398,8 @@ impl SheetApp {
         if let Some(prev) = self.editor.last_flash_fill.as_ref()
             && prev.target.sheet == self.sheet_idx
             && prev.target.valid(self)
-            && let Some(retry) = prev.retry(sh, &req, None, |r, c| self.flash_local_owner(r, c))
+            && let Some(column) = prev.columns().find(|s| s.dst_col == req.anchor.1)
+            && let Some(retry) = column.retry(sh, &req, None, |r, c| self.flash_local_owner(r, c))
         {
             req = retry;
         } else {
@@ -10400,11 +10412,12 @@ impl SheetApp {
 
     fn start_flash_fill(
         &mut self,
-        req: flash_fill::Request,
+        mut req: flash_fill::Request,
         original: Option<Workbook>,
         background: bool,
     ) -> Result<(), String> {
-        if self.editor.flash_job.is_some() {
+        self.clear_flash_ghost();
+        if self.editor.flash_job.is_some() || self.editor.flash_pending.is_some() {
             return Err("正在识别填充规律，请先等待或取消".into());
         }
         if self.interaction.selected_sheets.len() > 1 {
@@ -10423,18 +10436,29 @@ impl SheetApp {
                 wb
             });
             let target = sheet_edit_target::SheetEditTarget::current(self, self.sel);
-            self.editor.flash_job = Some(flash_fill::Job::start(snapshot, req, target, self.flash_stamp())?);
+            self.editor.flash_job = Some(flash_fill::Job::start(
+                snapshot,
+                req,
+                target,
+                self.flash_stamp(),
+            )?);
             self.status = "正在识别填充规律，可取消".into();
             return Ok(());
         }
         let result = match original {
-            Some(wb) => req.plan(&wb, 0, None),
-            None => req.plan(&self.wb, self.sheet_idx, None),
+            Some(wb) => req.plan_many(&wb, 0, None),
+            None => req.plan_many(&self.wb, self.sheet_idx, None),
         };
-        self.finish_flash_fill(req, result)
+        self.finish_flash_plans(req, result, false)
     }
 
     fn poll_flash_fill(&mut self, ctx: &egui::Context) {
+        if self.editor.flash_pending.is_some() {
+            if let Err(e) = self.poll_flash_pending(ctx) {
+                self.status = e;
+            }
+            return;
+        }
         let Some(job) = self.editor.flash_job.as_ref() else {
             return;
         };
@@ -10455,7 +10479,10 @@ impl SheetApp {
         }
         self.editor.flash_job = None;
         let result = result.and_then(|completed| match completed {
-            Some((req, plan)) => self.finish_flash_fill(req, plan),
+            Some((req, plans)) => {
+                ctx.request_repaint();
+                self.finish_flash_plans(req, plans, true)
+            }
             None => Ok(()),
         });
         if let Err(e) = result {
@@ -10468,12 +10495,23 @@ impl SheetApp {
         req: flash_fill::Request,
         result: Result<sheetcore::flashfill::FlashFillPlan, String>,
     ) -> Result<(), String> {
+        self.finish_flash_plans(req, result.map(|plan| vec![plan]), false)
+    }
+
+    fn finish_flash_plans(
+        &mut self,
+        req: flash_fill::Request,
+        result: Result<flash_fill::Plans, String>,
+        deferred: bool,
+    ) -> Result<(), String> {
         if self.edit_blocked() {
             return Err(self.status.clone());
         }
-        let plan = match result {
-            Ok(plan) => plan,
-            Err(e) if req.dialog_fallback && (e.contains("相邻列没有") || e.contains("选区内没有可用")) =>
+        let plans = match result {
+            Ok(plans) => plans,
+            Err(e)
+                if req.dialog_fallback
+                    && (e.contains("相邻列没有") || e.contains("选区内没有可用")) =>
             {
                 let (r1, c1, r2, c2) = req.rect;
                 self.dialogs.data.ff_dlg = Some(FlashDlg {
@@ -10489,29 +10527,128 @@ impl SheetApp {
             }
             Err(e) => return Err(e),
         };
-        if req.overwrite.is_some()
-            && plan.writes.iter().any(|w| {
-                req.overwrite.as_ref().is_some_and(|rows| rows.contains(&w.row))
-                    && !self.flash_local_owner(w.row, w.col)
-            })
-        {
-            return Err("其他成员已更新填充结果，未覆盖对方的修改".into());
+        if plans.is_empty() {
+            return Err("请选择包含示例和待填空格的区域".into());
         }
-        let refined = req.overwrite.is_some();
+        let target = sheet_edit_target::SheetEditTarget::current(self, self.sel);
+        let pending = flash_fill::Pending::new(
+            target,
+            self.flash_stamp(),
+            req,
+            plans,
+            self.wb.sheet(self.sheet_idx).dv.clone(),
+        );
+        if pending.ask() || deferred {
+            self.status = if pending.ask() {
+                "多种规律符合示例，请先核对预览"
+            } else {
+                "正在检查填充结果"
+            }
+            .into();
+            self.editor.flash_pending = Some(pending);
+            return Ok(());
+        }
+        self.validate_and_apply_flash(pending, None, false)
+    }
+
+    fn poll_flash_pending(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        use flash_fill::Decision;
+        let Some(mut p) = self.editor.flash_pending.take() else {
+            return Ok(());
+        };
+        if p.target.sheet != self.sheet_idx
+            || !p.target.valid(self)
+            || p.stamp != self.flash_stamp()
+            || p.dv != self.wb.sheet(self.sheet_idx).dv
+            || self.editing.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.interaction.selected_sheets.len() > 1
+            || (!p.ask() && self.chrome.dialog_modal)
+        {
+            return Err("工作表、验证规则或选区已变化，已取消智能填充".into());
+        }
+        let action = p.present(ctx);
+        if !matches!(action, Decision::Wait) {
+            ctx.request_repaint();
+        }
+        match action {
+            Decision::Wait => {
+                self.editor.flash_pending = Some(p);
+                Ok(())
+            }
+            Decision::Cancel => Err("智能填充已取消，未写入数据".into()),
+            Decision::Inspect => {
+                let notes = p.take_warning().ok_or("验证结果已失效")?;
+                self.interaction.nav_rect = None;
+                self.apply_goto_ranges(None, &flash_fill::ranges(notes.cells))?;
+                self.status = "已选中需要确认的单元格，未写入数据".into();
+                Ok(())
+            }
+            Decision::Replan => {
+                let snapshot = if p.req.origin == flash_fill::Origin::Drag {
+                    Some(self.drag_flash_snapshot()?)
+                } else {
+                    None
+                };
+                self.start_flash_fill(p.req, snapshot, true)
+            }
+            Decision::Validate | Decision::Accept | Decision::Apply => {
+                let accepted = p.take_warning();
+                let defer = !matches!(action, Decision::Apply)
+                    && p.req.large(self.wb.sheet(self.sheet_idx));
+                self.validate_and_apply_flash(p, accepted, defer)
+            }
+        }
+    }
+
+    fn validate_and_apply_flash(
+        &mut self,
+        mut pending: flash_fill::Pending,
+        accepted: Option<flash_fill::Notices>,
+        defer: bool,
+    ) -> Result<(), String> {
+        if self.edit_blocked() {
+            return Err(self.status.clone());
+        }
+        let req = &pending.req;
+        let plans = &pending.plans;
+        for (i, plan) in plans.iter().enumerate() {
+            let part = req.part(i);
+            if let Some(overwrite) = &part.overwrite {
+                if plan
+                    .writes
+                    .iter()
+                    .any(|w| overwrite.contains(&w.row) && !self.flash_local_owner(w.row, w.col))
+                {
+                    return Err("其他成员已更新填充结果，未覆盖对方的修改".into());
+                }
+                if plan.unmatched_rows.iter().any(|r| overwrite.contains(r)) {
+                    return Err("新规律无法匹配部分已填结果，已保留原值，请补充示例".into());
+                }
+            }
+        }
         let drag = req.origin == flash_fill::Origin::Drag;
-        if let Some(overwrite) = &req.overwrite
-            && plan.unmatched_rows.iter().any(|r| overwrite.contains(r))
-        {
-            return Err("新规律无法匹配部分已填结果，已保留原值，请补充示例".into());
+        let notices = self.validate_flash_fill(plans, drag)?;
+        if !notices.cells.is_empty() && accepted.as_ref() != Some(&notices) {
+            self.status = format!("{} 个单元格需要确认，尚未写入数据", notices.cells.len());
+            pending.warning(notices);
+            self.editor.flash_pending = Some(pending);
+            return Ok(());
         }
-        self.validate_flash_fill(&plan, drag)?;
+        if defer {
+            pending.apply_later(accepted);
+            self.editor.flash_pending = Some(pending);
+            self.status = "即将应用智能填充，可取消".into();
+            return Ok(());
+        }
+        let refined = req.part(0).overwrite.is_some();
         let undo_id = if drag {
             let old = self.undo.top_undo_id();
-            self.commit_drag_flash_fill(&plan)?;
+            self.commit_drag_flash_fill(&plans[0])?;
             self.undo.top_undo_id().filter(|id| Some(*id) != old)
-        } else if !plan.writes.is_empty() {
+        } else if plans.iter().any(|p| !p.writes.is_empty()) {
             let id = self.commit_flash_batch(
-                &plan,
+                plans,
                 if refined {
                     "智能填充修正"
                 } else {
@@ -10522,25 +10659,52 @@ impl SheetApp {
         } else {
             None
         };
-        let summary = flash_fill::summary(&plan, refined);
-        self.status = format!("智能填充 · {} · {summary}", plan.rule.label());
-        if undo_id.is_none() && plan.unmatched == 0 {
+        let summary = flash_fill::describe(plans, refined);
+        self.status = if plans.len() == 1 {
+            format!("智能填充 · {} · {summary}", plans[0].rule.label())
+        } else {
+            format!("智能填充 · {summary}")
+        };
+        if undo_id.is_none() && plans.iter().all(|p| p.unmatched == 0) {
             return Ok(());
         }
-        let target = sheet_edit_target::SheetEditTarget::current(self, req.anchor);
         let stamp = self.flash_stamp();
-        let previous = self.editor.last_flash_fill.take();
+        let mut previous = vec![];
+        if let Some(mut old) = self.editor.last_flash_fill.take()
+            && refined
+        {
+            previous.append(&mut old.siblings);
+            previous.push(old);
+        }
+        let mut sessions = Vec::with_capacity(plans.len());
+        for (i, plan) in plans.iter().enumerate() {
+            let part = req.part(i);
+            let target =
+                sheet_edit_target::SheetEditTarget::current(self, (part.anchor.0, plan.dst_col));
+            let prior = previous
+                .iter()
+                .position(|s| s.dst_col == plan.dst_col)
+                .map(|idx| previous.swap_remove(idx));
+            sessions.push(FlashFillSession::new(
+                target,
+                stamp.clone(),
+                undo_id,
+                self.wb.sheet(self.sheet_idx),
+                plan,
+                part,
+                prior,
+            ));
+        }
+        let mut session = sessions.pop().unwrap();
+        session.summary = summary;
+        // A correction may only touch one column of a split. Keep the other
+        // columns available for another correction or retry in the same menu.
+        sessions.extend(previous);
+        sessions.sort_unstable_by_key(|s| s.dst_col);
+        session.siblings = sessions;
         self.editor.last_fill = None;
         self.editor.last_paste = None;
-        self.editor.last_flash_fill = Some(FlashFillSession::new(
-            target,
-            stamp,
-            undo_id,
-            self.wb.sheet(self.sheet_idx),
-            &plan,
-            &req,
-            previous,
-        ));
+        self.editor.last_flash_fill = Some(session);
         Ok(())
     }
 
@@ -10551,21 +10715,57 @@ impl SheetApp {
         };
         if s.dismissed
             || self.editor.flash_job.is_some()
+            || self.editor.flash_pending.is_some()
             || s.target.sheet != self.sheet_idx
             || !s.target.valid(self)
-            || s.stamp != self.flash_stamp()
             || self.chrome.dialog_modal
         {
             return;
         }
-        let c = s.dst_col;
+        let stale = s.stamp != self.flash_stamp();
+        if stale
+            && !s.columns().any(|col| {
+                col.dst_col == self.sel.1
+                    && col.contains_row(self.sel.0)
+                    && !col.unmatched.is_empty()
+            })
+        {
+            return;
+        }
         let id = s.undo_id;
-        let action = flash_fill::badge(ctx, anchor, self.editor.last_flash_fill.as_mut().unwrap());
+        let action = flash_fill::badge(
+            ctx,
+            anchor,
+            self.editor.last_flash_fill.as_mut().unwrap(),
+            stale,
+        );
+        let s = self.editor.last_flash_fill.as_ref().unwrap();
         match action {
-            Some(Action::Locate(row)) => {
+            Some(Action::Locate(_) | Action::Select(_)) => {
+                let (ranges, at) = if let Some(Action::Locate(back)) = action {
+                    let Some(entry) = s.neighbor(back) else {
+                        return;
+                    };
+                    (vec![(entry.0, entry.0)], Some(entry))
+                } else {
+                    let points = s.coordinates(matches!(action, Some(Action::Select(true))));
+                    if points.is_empty() {
+                        return;
+                    }
+                    (flash_fill::ranges(points), None)
+                };
                 self.interaction.nav_rect = None;
-                if let Err(e) = self.apply_goto_ranges(None, &[((row, c), (row, c))]) {
+                if let Err(e) = self.apply_goto_ranges(None, &ranges) {
                     self.status = e;
+                    return;
+                }
+                let stamp = self.flash_stamp();
+                if let Some(s) = self.editor.last_flash_fill.as_mut() {
+                    s.stamp = stamp;
+                    s.cursor = at.map(|a| a.0);
+                    if let Some(((r, c), pos, total)) = at {
+                        self.status = format!("未匹配 {pos}/{total} · {}", cell_name(r, c));
+                    }
                 }
             }
             Some(Action::Undo) if id.is_some() && id == self.undo.top_undo_id() => {
@@ -10573,15 +10773,40 @@ impl SheetApp {
                     self.editor.last_flash_fill = None;
                 }
             }
-            Some(Action::Choose(idx)) => {
-                let s = self.editor.last_flash_fill.as_ref().unwrap();
-                let select = flash_fill::Request {
-                    anchor: (s.target.at.0, c),
+            Some(Action::Retry) => {
+                let requests = s
+                    .columns()
+                    .filter_map(|col| {
+                        col.unmatched_request(self.wb.sheet(self.sheet_idx), |r, c| {
+                            self.flash_local_owner(r, c)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if requests.is_empty() {
+                    self.status = "没有可重试的未匹配空格".into();
+                    return;
+                }
+                let req = flash_fill::Request::combine(requests);
+                if let Err(e) = self.start_flash_fill(req, None, true) {
+                    self.status = e;
+                }
+            }
+            Some(Action::Choose(c, idx)) => {
+                let Some(col) = s.columns().find(|s| s.dst_col == c) else {
+                    return;
+                };
+                let selected = flash_fill::Request {
+                    anchor: (col.target.at.0, c),
                     ..Default::default()
                 };
-                if let Some(req) = s.retry(self.wb.sheet(self.sheet_idx), &select, Some(idx), |r, c| {
-                    self.flash_local_owner(r, c)
-                }) && let Err(e) = self.start_flash_fill(req, None, true)
+                let retry = col.retry(
+                    self.wb.sheet(self.sheet_idx),
+                    &selected,
+                    Some(idx),
+                    |r, c| self.flash_local_owner(r, c),
+                );
+                if let Some(req) = retry
+                    && let Err(e) = self.start_flash_fill(req, None, true)
                 {
                     self.status = e;
                 }
@@ -11101,6 +11326,9 @@ impl SheetApp {
         if self.workspace.polling_parked_collab {
             return;
         }
+        self.clear_flash_ghost();
+        self.editor.flash_pending = None;
+        self.editor.flash_job = None;
         self.clear_canvas_focus();
     }
 
@@ -13635,6 +13863,7 @@ impl SheetApp {
             || self.dialogs.data.dv_quick
             || self.dialogs.data.dv_edit.is_some()
             || self.editor.dv_alert.is_some()
+            || self.editor.flash_pending.as_ref().is_some_and(|p| p.ask())
             || self.dialogs.cell_sheet.symbol_dlg
             || self.dialogs.formula.error_dlg
             || self.dialogs.review.proof_dlg
@@ -13767,7 +13996,7 @@ impl SheetApp {
         mix(bits1);
         let bits2: u64 = (self.dialogs.data.dv_quick as u64)
             | ((self.dialogs.data.dv_edit.is_some() as u64) << 1)
-            | ((self.editor.dv_alert.is_some() as u64) << 2)
+            | (((self.editor.dv_alert.is_some() || self.editor.flash_pending.as_ref().is_some_and(|p| p.ask())) as u64) << 2)
             | ((self.dialogs.cell_sheet.symbol_dlg as u64) << 3)
             | ((self.dialogs.formula.error_dlg as u64) << 4)
             | ((self.dialogs.review.proof_dlg as u64) << 5)
@@ -16260,6 +16489,7 @@ impl doc_io::DocIoHost for SheetApp {
             || self.app.csv_job.is_some()
             || self.dialogs.security.pw_prompt.is_some()
             || self.editor.dv_alert.is_some()
+            || self.editor.flash_pending.is_some()
             || self.editor.merge_pending.is_some()
             || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
             || self.dialogs.collab_chart_app.name_onboarding.is_some()

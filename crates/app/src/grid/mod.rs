@@ -311,7 +311,182 @@ struct VisibleCells<'a> {
     frozen_cols: &'a [u32],
 }
 
+/// Visit just the visible cells of one output column. A split pane can show
+/// the same coordinate twice, with distinct origins and clipping rectangles.
+fn flash_column_cells(
+    surface: &GridSurface<'_, '_>,
+    visible: VisibleCells<'_>,
+    col: u32,
+    mut draw: impl FnMut(u32, Rect, Rect),
+) {
+    let view = surface.view;
+    let root = surface.painter.clip_rect().intersect(view.rect);
+    for (left, cols) in [(true, visible.frozen_cols), (false, visible.body_cols)] {
+        if cols.binary_search(&col).is_err() {
+            continue;
+        }
+        let (x, x0, x1) = if left {
+            (view.x.frozen(col), view.x.header_end, view.x.body_start)
+        } else {
+            (view.x.body(col), view.x.body_start, view.rect.right())
+        };
+        for (top, rows) in [(true, visible.frozen_rows), (false, visible.body_rows)] {
+            let (y0, y1) = if top {
+                (view.y.header_end, view.y.body_start)
+            } else {
+                (view.y.body_start, view.rect.bottom())
+            };
+            let pane = root.intersect(Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)));
+            if !pane.is_positive() {
+                continue;
+            }
+            for &row in rows {
+                let y = if top {
+                    view.y.frozen(row)
+                } else {
+                    view.y.body(row)
+                };
+                let raw = Rect::from_min_size(
+                    egui::pos2(x, y),
+                    Vec2::new(view.x.axis.size(col), view.y.axis.size(row)),
+                );
+                let clip = pane.intersect(raw.shrink(1.0));
+                if clip.is_positive() {
+                    draw(row, raw, clip);
+                }
+            }
+        }
+    }
+}
 impl SheetApp {
+    fn draw_flash_guidance(
+        &mut self,
+        ctx: &egui::Context,
+        surface: &GridSurface<'_, '_>,
+        visible: VisibleCells<'_>,
+        font_zoom: f32,
+    ) {
+        let pal = crate::theme::palette();
+        if self.editor.flash_ghost.is_some() {
+            if !self.flash_ghost_current() {
+                self.clear_flash_ghost();
+            } else {
+                let ghost = self.editor.flash_ghost.as_mut().unwrap();
+                let waiting = ghost.ready.is_none();
+                if !ghost.poll(ctx) {
+                    self.clear_flash_ghost();
+                } else if let Some((_, plan)) = self
+                    .editor
+                    .flash_ghost
+                    .as_ref()
+                    .and_then(|g| g.ready.as_ref())
+                {
+                    if waiting {
+                        // Formula/list validation needs a speculative workbook transaction.
+                        // Reserve that cost for an explicit Ctrl+E request.
+                        let rules = &self.wb.sheet(self.sheet_idx).dv;
+                        if !rules.is_empty() {
+                            let index = sheetcore::dv::DvIndex::new(rules);
+                            let expensive = plan.writes.iter().any(|w| {
+                                index.find(rules, w.row, w.col).is_some_and(|dv| {
+                                    dv.kind == sheetcore::dv::DvKind::List
+                                        || dv.needs_formula_eval(self.wb.date_system)
+                                })
+                            });
+                            if expensive
+                                || !matches!(
+                                    self.validate_flash_fill(std::slice::from_ref(plan), false),
+                                    Ok(notices) if notices.cells.is_empty()
+                                )
+                            {
+                                self.clear_flash_ghost();
+                                return;
+                            }
+                        }
+                    }
+                    let mut painted = false;
+                    let col = plan.dst_col;
+                    flash_column_cells(surface, visible, col, |row, cell, clip| {
+                        let Ok(idx) = plan.writes.binary_search_by_key(&row, |w| w.row) else {
+                            return;
+                        };
+                        let write = &plan.writes[idx];
+                        let st = self
+                            .wb
+                            .styles
+                            .get(self.wb.sheet(self.sheet_idx).style_of(row, col));
+                        let size = (st.size * 4.0 / 3.0 * font_zoom * self.interaction.paint_scale)
+                            .max(5.0);
+                        let font = FontId::new(size, cell_family(&st.font));
+                        let align = cell_text_align(st.halign, &write.cell.value);
+                        let x = match align {
+                            Align2::RIGHT_CENTER => cell.right() - 3.0,
+                            Align2::CENTER_CENTER => cell.center().x,
+                            _ => cell.left() + 3.0,
+                        };
+                        let text = sheetcore::style::format_value_in(
+                            self.wb.date_system,
+                            &write.cell.value,
+                            write.auto_format.as_deref().unwrap_or(&st.format),
+                        );
+                        if text.trim().is_empty() {
+                            return;
+                        }
+                        let bounds = surface.painter.with_clip_rect(clip).text(
+                            egui::pos2(x, cell.center().y),
+                            align,
+                            text,
+                            font,
+                            pal.text_muted,
+                        );
+                        painted |= clip.intersects(bounds);
+                    });
+                    let ghost = self.editor.flash_ghost.as_mut().unwrap();
+                    let changed = ghost.shown != painted;
+                    ghost.shown = painted;
+                    if changed && painted {
+                        self.status = crate::flash_ghost::hint().into();
+                    } else if changed && self.status == crate::flash_ghost::hint() {
+                        self.status.clear();
+                    }
+                }
+            }
+        }
+        if let Some(session) = self.editor.last_flash_fill.as_ref()
+            && !session.dismissed
+            && session.target.sheet == self.sheet_idx
+            && session.target.valid(self)
+            && session.stamp == self.flash_stamp()
+        {
+            for s in session.columns().filter(|s| !s.unmatched.is_empty()) {
+                flash_column_cells(surface, visible, s.dst_col, |row, cell, clip| {
+                    if s.unmatched.binary_search(&row).is_err()
+                        || !self
+                            .wb
+                            .sheet(self.sheet_idx)
+                            .input_state(row, s.dst_col)
+                            .is_empty()
+                    {
+                        return;
+                    }
+                    let tip = cell.right_top() + Vec2::new(-1.0, 1.0);
+                    let d = (6.0 * surface.view.zoom)
+                        .clamp(4.0, 10.0)
+                        .min(cell.height() * 0.4)
+                        .min(cell.width() * 0.4);
+                    surface
+                        .painter
+                        .with_clip_rect(clip)
+                        .add(egui::Shape::convex_polygon(
+                            vec![tip - Vec2::new(d, 0.0), tip, tip + Vec2::new(0.0, d)],
+                            pal.warn_fg,
+                            Stroke::NONE,
+                        ));
+                });
+            }
+        }
+    }
+
     /// 主入口：没有比较对象时整块画；有就左右各一半
     pub(crate) fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.doc.compare.compare.is_none() || self.doc.compare.compare_window {
@@ -1645,6 +1820,10 @@ impl SheetApp {
             grid_line, grid_stroke,
         };
         self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);
+        if !readonly && !dumping && self.editing.is_none()
+            && (self.editor.flash_ghost.is_some() || self.editor.last_flash_fill.is_some()) {
+            self.draw_flash_guidance(ctx, &surface, visible, font_zoom);
+        }
         // 统一重放正文与冻结区的迷你图和条件格式图标，并落定整视口缓存键（peer_locks 移至顶层覆盖层，不破坏 viewport_hit；
         // 若本帧条件格式分帧预算截断，则不写入 viewport.key，确保下一帧补全剩余行）
         if !dumping {

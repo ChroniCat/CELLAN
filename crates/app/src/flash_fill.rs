@@ -11,6 +11,9 @@ use std::sync::{
     mpsc,
 };
 
+mod batch;
+pub(super) use batch::{Decision, Notices, Pending, Plans, describe, ranges};
+
 pub(super) const ASYNC_ROWS: u32 = 10_000;
 
 #[derive(Clone, PartialEq)]
@@ -69,9 +72,32 @@ pub(super) struct Request {
     pub candidate: usize,
     pub alternative: Option<String>,
     pub dialog_fallback: bool,
+    pub excluded: Option<Arc<HashSet<u32>>>,
+    pub parts: Vec<Request>,
+    pub retry_only: bool,
+    pub expected_rule: Option<(flashfill::Rule, Vec<u32>)>,
 }
 
 impl Request {
+    pub fn combine(mut requests: Vec<Self>) -> Self {
+        if requests.len() == 1 {
+            return requests.pop().unwrap();
+        }
+        let mut rect = requests[0].rect;
+        for req in &requests {
+            rect.0 = rect.0.min(req.rect.0);
+            rect.1 = rect.1.min(req.rect.1);
+            rect.2 = rect.2.max(req.rect.2);
+            rect.3 = rect.3.max(req.rect.3);
+        }
+        Self {
+            anchor: requests[0].anchor,
+            rect,
+            parts: requests,
+            ..Default::default()
+        }
+    }
+
     pub fn selected(rects: &[CellRect], anchor: (u32, u32), last: u32) -> Result<Self, String> {
         let mut rect = *rects.last().ok_or("请先选择目标区域")?;
         let mut allowed = None;
@@ -113,7 +139,8 @@ impl Request {
         } else {
             hi.min(last).saturating_sub(lo) + 1
         };
-        rows >= ASYNC_ROWS
+        let width = self.rect.3.saturating_sub(self.rect.1) + 1;
+        rows.saturating_mul(width.max(self.parts.len() as u32)) >= ASYNC_ROWS
     }
 
     pub fn plan(
@@ -124,6 +151,7 @@ impl Request {
     ) -> Result<FlashFillPlan, String> {
         let options = FlashFillOptions {
             allowed_rows: self.allowed.as_deref(),
+            excluded_cols: self.excluded.as_deref(),
             progress,
             candidate_index: self.candidate,
         };
@@ -159,6 +187,11 @@ impl Request {
                 return Err("可选规律已变化，请重新按 Ctrl+E".into());
             }
         }
+        if let Some((rule, sources)) = &self.expected_rule
+            && (&plan.rule != rule || &plan.source_cols != sources)
+        {
+            return Err("原填充规律或源列已变化，请核对示例后重新按 Ctrl+E".into());
+        }
         Ok(plan)
     }
 }
@@ -180,10 +213,15 @@ pub(super) struct FlashFillSession {
     // authorizes replacing a formula, a spill, or a differently typed value.
     filled: HashMap<u32, (Cell, u16)>,
     pub first_unmatched: Option<u32>,
-    unmatched: Vec<u32>,
+    pub unmatched: Vec<u32>,
+    pub siblings: Vec<FlashFillSession>,
+    excluded: Option<Arc<HashSet<u32>>>,
+    pub cursor: Option<(u32, u32)>,
+    pub previews: Vec<Vec<String>>,
     pub summary: String,
     candidates: Vec<String>,
     active: usize,
+    active_rule: (flashfill::Rule, Vec<u32>),
     pub dismissed: bool,
 }
 
@@ -223,6 +261,68 @@ pub(super) fn summary(p: &FlashFillPlan, refined: bool) -> String {
 }
 
 impl FlashFillSession {
+    pub fn columns(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.siblings.iter())
+    }
+
+    pub fn contains_row(&self, row: u32) -> bool {
+        (self.rect.0..=self.rect.2).contains(&row)
+    }
+
+    pub fn coordinates(&self, results: bool) -> Vec<(u32, u32)> {
+        let mut cells = vec![];
+        for s in self.columns() {
+            if results {
+                cells.extend(s.filled.keys().map(|&r| (r, s.dst_col)));
+            } else {
+                cells.extend(s.unmatched.iter().map(|&r| (r, s.dst_col)));
+            }
+        }
+        cells
+    }
+
+    // Each column's unmatched rows are already sorted. A jump needs at most
+    // two binary searches per column, even on a million-row sheet.
+    pub fn neighbor(&self, back: bool) -> Option<((u32, u32), usize, usize)> {
+        let mut nearest = None;
+        let mut wrap = None;
+        let mut total = 0;
+        for col in self.columns() {
+            let rows = &col.unmatched;
+            total += rows.len();
+            let c = col.dst_col;
+            let prefer = |a, b| {
+                if back {
+                    std::cmp::max(a, b)
+                } else {
+                    std::cmp::min(a, b)
+                }
+            };
+            let edge = if back { rows.last() } else { rows.first() };
+            if let Some(&r) = edge {
+                wrap = Some(wrap.map_or((r, c), |old| prefer(old, (r, c))));
+            }
+            if let Some(cursor) = self.cursor {
+                let next = if back {
+                    rows.partition_point(|&r| (r, c) < cursor)
+                        .checked_sub(1)
+                        .and_then(|i| rows.get(i))
+                } else {
+                    rows.get(rows.partition_point(|&r| (r, c) <= cursor))
+                };
+                if let Some(&r) = next {
+                    nearest = Some(nearest.map_or((r, c), |old| prefer(old, (r, c))));
+                }
+            }
+        }
+        let cell = nearest.or(wrap)?;
+        let pos = self
+            .columns()
+            .map(|s| s.unmatched.partition_point(|&r| (r, s.dst_col) <= cell))
+            .sum();
+        Some((cell, pos, total))
+    }
+
     pub fn new(
         target: SheetEditTarget,
         stamp: Stamp,
@@ -236,6 +336,11 @@ impl FlashFillSession {
             req.overwrite.as_ref()?;
             previous.as_ref()?.owner_id
         });
+        let original_allowed = if req.retry_only {
+            previous.as_ref().and_then(|s| s.allowed.clone())
+        } else {
+            req.allowed.clone()
+        };
         let mut filled = if req.overwrite.is_some() {
             previous.map(|old| old.filled).unwrap_or_default()
         } else {
@@ -247,9 +352,11 @@ impl FlashFillSession {
         for w in &p.writes {
             filled.insert(w.row, (w.cell.clone(), sheet.style_of(w.row, w.col)));
         }
-        filled.retain(|r, _| {
-            (p.r1..=p.r2).contains(r) && req.allowed.as_ref().is_none_or(|a| a.contains(r))
-        });
+        if !req.retry_only {
+            filled.retain(|r, _| {
+                (p.r1..=p.r2).contains(r) && req.allowed.as_ref().is_none_or(|a| a.contains(r))
+            });
+        }
         let mut rect = req.rect;
         rect.0 = p.r1;
         rect.2 = p.r2;
@@ -266,7 +373,7 @@ impl FlashFillSession {
             } else {
                 req.origin
             },
-            allowed: req.allowed.clone(),
+            allowed: original_allowed,
             examples: p
                 .example_rows
                 .iter()
@@ -279,11 +386,58 @@ impl FlashFillSession {
             filled,
             first_unmatched: p.first_unmatched,
             unmatched: p.unmatched_rows.clone(),
+            siblings: vec![],
+            excluded: req.excluded.clone(),
+            cursor: None,
+            previews: p.previews.clone(),
             summary: summary(p, req.overwrite.is_some()),
             candidates: p.candidates.clone(),
             active: p.candidate_index,
+            active_rule: (p.rule.clone(), p.source_cols.clone()),
             dismissed: false,
         }
+    }
+
+    pub fn unmatched_request(
+        &self,
+        sh: &Sheet,
+        local: impl Fn(u32, u32) -> bool + Copy,
+    ) -> Option<Request> {
+        if self.unmatched.is_empty() {
+            return None;
+        }
+        let c = self.dst_col;
+        let select = Request {
+            anchor: (self.target.at.0, c),
+            ..Default::default()
+        };
+        // A manual correction is new evidence. With only a source repair,
+        // keep the chosen rule even if the candidate ranking has changed.
+        let mut req = if let Some(corrected) = self.retry(sh, &select, None, local) {
+            corrected
+        } else {
+            let mut same = self.retry(sh, &select, Some(self.active), local)?;
+            same.expected_rule = Some(self.active_rule.clone());
+            same
+        };
+        let rows: HashSet<_> = self
+            .unmatched
+            .iter()
+            .copied()
+            .filter(|&r| {
+                !sh.hidden_rows.contains(&r)
+                    && !sh.hidden_rows_user.contains(&r)
+                    && local(r, c)
+                    && sh.input_state(r, c).is_empty()
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        req.allowed = Some(Arc::new(rows));
+        req.overwrite = Some(HashSet::new());
+        req.retry_only = true;
+        Some(req)
     }
 
     // An explicit new selection always bounds writes. Outside it the original
@@ -393,11 +547,13 @@ impl FlashFillSession {
             candidate: choice.unwrap_or(0),
             alternative: choice.and_then(|idx| self.candidates.get(idx).cloned()),
             dialog_fallback: false,
+            excluded: self.excluded.clone(),
+            ..Default::default()
         })
     }
 }
 
-type Completed = (Request, Result<FlashFillPlan, String>);
+type Completed = (Request, Result<Plans, String>);
 
 #[derive(Default)]
 struct Progress {
@@ -438,7 +594,7 @@ impl Job {
 
     pub fn start(
         wb: Workbook,
-        req: Request,
+        mut req: Request,
         target: SheetEditTarget,
         stamp: Stamp,
     ) -> Result<Self, String> {
@@ -454,7 +610,7 @@ impl Job {
                         .store(((done as u64) << 32) | total as u64, Ordering::Relaxed);
                     !handle.cancel.load(Ordering::Acquire)
                 };
-                let result = req.plan(&wb, 0, Some(&report));
+                let result = req.plan_many(&wb, 0, Some(&report));
                 let _ = tx.send((req, result));
             })
             .map_err(|e| format!("智能填充启动失败，{e}"))?;
@@ -476,7 +632,13 @@ impl Job {
             .show(ctx, |ui| {
                 crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("正在识别填充规律");
+                        ui.label(if fraction == 0 {
+                            "正在分析示例"
+                        } else if ratio <= 0.5 {
+                            "正在识别填充规律"
+                        } else {
+                            "正在生成填充结果"
+                        });
                         ui.add(
                             egui::ProgressBar::new(ratio)
                                 .desired_width(120.)
@@ -518,9 +680,12 @@ pub(super) fn derived_format(
     Ok(id)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Action {
-    Locate(u32),
-    Choose(usize),
+    Locate(bool),
+    Select(bool),
+    Retry,
+    Choose(u32, usize),
     Undo,
 }
 
@@ -528,6 +693,7 @@ pub(super) fn badge(
     ctx: &egui::Context,
     anchor: egui::Pos2,
     session: &mut FlashFillSession,
+    stale: bool,
 ) -> Option<Action> {
     let mut action = None;
     let tr = crate::i18n::pick;
@@ -546,24 +712,83 @@ pub(super) fn badge(
         .show(ctx, |ui| {
             ui.menu_button(tr("智能填充 ▾", "Flash Fill ▾"), |ui| {
                 ui.set_max_width(280.);
+                if stale {
+                    if ui
+                        .button(tr("仅重试未匹配行", "Retry unmatched only"))
+                        .clicked()
+                    {
+                        action = Some(Action::Retry);
+                        ui.close_menu();
+                    }
+                    if ui.button(tr("关闭填充选项", "Dismiss")).clicked() {
+                        session.dismissed = true;
+                        ui.close_menu();
+                    }
+                    return;
+                }
                 ui.label(&session.summary);
-                if let Some(row) = session.first_unmatched {
+                let missing = session.columns().map(|s| s.unmatched.len()).sum::<usize>();
+                if missing > 0 {
                     if ui
                         .button(tr("定位未匹配单元格", "Go to unmatched cell"))
                         .clicked()
                     {
-                        action = Some(Action::Locate(row));
+                        action = Some(Action::Locate(false));
                     }
+                    if missing > 1 {
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("上一处", "Previous")).clicked() {
+                                action = Some(Action::Locate(true));
+                            }
+                            if ui.button(tr("下一处", "Next")).clicked() {
+                                action = Some(Action::Locate(false));
+                            }
+                        });
+                        if ui
+                            .button(tr("选择全部未匹配单元格", "Select all unmatched"))
+                            .clicked()
+                        {
+                            action = Some(Action::Select(false));
+                        }
+                    }
+                    if ui
+                        .button(tr("仅重试未匹配行", "Retry unmatched only"))
+                        .clicked()
+                    {
+                        action = Some(Action::Retry);
+                    }
+                }
+                if session.columns().any(|s| !s.filled.is_empty())
+                    && ui
+                        .button(tr("选择本次填充结果", "Select filled cells"))
+                        .clicked()
+                {
+                    action = Some(Action::Select(true));
                 }
                 ui.separator();
                 ui.weak(tr("填充规律", "Pattern"));
-                for (i, label) in session.candidates.iter().enumerate() {
-                    if ui.selectable_label(i == session.active, label).clicked()
-                        && i != session.active
-                    {
-                        action = Some(Action::Choose(i));
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(230.)
+                    .show(ui, |ui| {
+                        for s in session.columns() {
+                            if !session.siblings.is_empty() {
+                                ui.strong(format!("{} 列", sheetcore::model::col_label(s.dst_col)));
+                            }
+                            for (i, label) in s.candidates.iter().enumerate() {
+                                if ui.selectable_label(i == s.active, label).clicked()
+                                    && i != s.active
+                                {
+                                    action = Some(Action::Choose(s.dst_col, i));
+                                }
+                                if let Some(examples) = s.previews.get(i)
+                                    && !examples.is_empty()
+                                {
+                                    ui.weak(examples.join(" · "));
+                                }
+                            }
+                        }
+                    });
                 ui.separator();
                 if session.undo_id.is_some()
                     && ui.button(tr("撤销本次填充", "Undo Flash Fill")).clicked()

@@ -69,6 +69,8 @@ pub struct UiPrefs {
     pub smooth_scroll: bool,
     /// 列记忆式键入自动补全开关（默认开启）。
     pub autocomplete: bool,
+    /// 仅预览按两条手填示例推断的结果，需用户另按 Enter 才提交。
+    pub flash_fill_preview: bool,
     /// 在公式中点选透视表数值格时自动生成 GETPIVOTDATA（默认开启，对齐 WPS/Excel）。
     pub generate_getpivotdata: bool,
     /// 最近一次自动探测成功的图形后端（`wgpu` / `glow`；空表示尚未探测或已重置）
@@ -104,6 +106,7 @@ impl Default for UiPrefs {
             update_snoozed_until: 0,
             smooth_scroll: true,
             autocomplete: true,
+            flash_fill_preview: false,
             generate_getpivotdata: true,
             gpu_backend: String::new(),
             gpu_backend_env: String::new(),
@@ -438,6 +441,7 @@ impl UiPrefs {
                 }
                 "smooth_scroll" => me.smooth_scroll = v == "1",
                 "autocomplete" => me.autocomplete = v == "1",
+                "flash_fill_preview" => me.flash_fill_preview = v == "1",
                 "generate_getpivotdata" => me.generate_getpivotdata = v == "1",
                 "gpu_backend" => {
                     me.gpu_backend = normalize_gpu_backend(v).unwrap_or("").to_string();
@@ -490,6 +494,7 @@ impl UiPrefs {
             sanitize_ini_value(&self.gpu_backend_env),
         );
         text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
+        text.push_str(if self.flash_fill_preview { "flash_fill_preview=1\n" } else { "flash_fill_preview=0\n" });
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
         text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
         text.push_str(&format!("lang={}\n", self.lang.min(2)));

@@ -1075,7 +1075,7 @@ fn m6_flash_fill_async_boundaries_cancel_and_recheck_before_commit() {
             a.wb.sheet_mut(0).hidden_rows.remove(&1);
             a.flash_fill_from_shortcut();
             let deadline = Instant::now() + Duration::from_secs(12);
-            while a.editor.flash_job.is_some() {
+            while a.editor.flash_job.is_some() || a.editor.flash_pending.is_some() {
                 assert!(Instant::now() < deadline, "{}", a.status);
                 let _ = ctx.run(Default::default(), |ctx| a.poll_flash_fill(ctx));
                 std::thread::sleep(Duration::from_millis(5));
@@ -1164,4 +1164,139 @@ fn m6_flash_fill_validation_and_replacing_original_example_are_atomic() {
     assert!(a.wb.sheet(0).input_state(3, 1).is_empty());
     assert!(a.apply_undo(false));
     assert!(a.editor.last_flash_fill.is_none());
+}
+
+fn seed_flash_split(a: &mut SheetApp) {
+    a.workspace.show_start = false;
+    a.app.prefs.name_onboarded = true;
+    let sh = a.wb.sheet_mut(0);
+    for (i, s) in [
+        "张三-研发-13812345678",
+        "李四-财务-13900001111",
+        "王五-销售-13666660000",
+        "赵六-采购-15811112222",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sh.set(i as u32, 0, literal(Value::text(s)));
+    }
+    for (c, t) in [(1, "张三"), (2, "研发"), (3, "13812345678")] {
+        sh.set(0, c, literal(Value::text(t)));
+    }
+    a.sel = (0, 1);
+    a.sel_end = (3, 3);
+}
+
+#[test]
+fn m6_flash_multi_target_range_protection_history_and_roundtrip() {
+    let env = TestEnv::new("flash-multi");
+    for (i, (start, end)) in [
+        ((0, 1), (3, 3)),
+        ((0, 0), (3, 3)),
+        ((1, 1), (3, 3)),
+        ((1, 1), (1, 3)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut a = app();
+        seed_flash_split(&mut a);
+        a.sel = start;
+        a.sel_end = end;
+        let sh = a.wb.sheet_mut(0);
+        sh.hidden_rows_user.insert(2);
+        sh.set(3, 2, formula(r#"="""#));
+        let initial = a.undo.depth();
+        a.ribbon_action("FlashFill", &egui::Context::default());
+        assert_eq!(a.undo.depth(), (initial.0 + 1, 0), "{i}: {}", a.status);
+        let sh = a.wb.sheet(0);
+        for (c, want) in [(1, "李四"), (2, "财务"), (3, "13900001111")] {
+            assert_eq!(
+                sh.value(1, c),
+                Value::text(want),
+                "case {i} {}: {}",
+                c,
+                a.status
+            );
+            assert!(sh.input_state(2, c).is_empty());
+        }
+        if end.0 == 1 {
+            assert!(sh.input_state(3, 1).is_empty());
+            assert!(sh.input_state(3, 3).is_empty());
+        } else {
+            assert_eq!(sh.value(3, 1), Value::text("赵六"));
+            assert_eq!(sh.value(3, 3), Value::text("15811112222"));
+        }
+        assert!(sh.input_state(3, 2).is_formula());
+        assert_eq!(
+            a.editor.last_flash_fill.as_ref().unwrap().columns().count(),
+            3
+        );
+        assert!(a.apply_undo(false));
+        assert!((1..=3).all(|c| a.wb.sheet(0).input_state(1, c).is_empty()));
+        assert!(a.apply_undo(true));
+        for ext in ["xls", "xlsx"] {
+            let path = env.path(&format!("split{i}.{ext}"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(reopened.sheet(0).value(1, 2), Value::text("财务"));
+            assert_eq!(reopened.sheet(0).value(1, 3), Value::text("13900001111"));
+            assert!(reopened.sheet(0).input_state(3, 2).is_formula());
+        }
+    }
+}
+
+#[test]
+fn m6_flash_multi_target_failure_is_atomic_and_tcp_replays_as_one() {
+    let env = TestEnv::new("flash-split-room");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    for a in [&mut host, &mut guest] {
+        seed_flash_split(a);
+    }
+    let conflict = |h: &SheetApp| {
+        h.lock_holder_on(0, 3, 3).is_some()
+            || h.net
+                .as_ref()
+                .unwrap()
+                .host_lock_conflict_cells(0, &[(3, 3)])
+                .is_some()
+    };
+    guest.net.as_ref().unwrap().request_lock(0, 3, 3, "Guest");
+    until(&mut host, &mut guest, |h, _| conflict(h));
+    assert_unchanged(
+        &mut host,
+        |a| {
+            a.flash_fill_from_shortcut();
+            false
+        },
+        false,
+    );
+    assert!(host.wb.sheet(0).input_state(1, 1).is_empty());
+    guest.net.as_ref().unwrap().release_lock(0, 3, 3);
+    until(&mut host, &mut guest, |h, _| !conflict(h));
+    let before = host.undo.depth();
+    let guest_before = guest.undo.depth();
+    for (i, filled) in [true, false, true].into_iter().enumerate() {
+        if i == 0 {
+            host.flash_fill_from_shortcut();
+            assert_eq!(host.undo.depth(), (before.0 + 1, 0), "{}", host.status);
+        } else {
+            assert!(host.apply_undo(filled));
+        }
+        assert_eq!(host.drain_collab_outbox_all().remaining_ops, 0);
+        until(&mut host, &mut guest, |_, g| {
+            [(1, 1, "李四"), (2, 2, "销售"), (3, 3, "15811112222")]
+                .into_iter()
+                .all(|(r, c, want)| {
+                    g.wb.sheet(0).value(r, c)
+                        == if filled {
+                            Value::text(want)
+                        } else {
+                            Value::Empty
+                        }
+                })
+        });
+        assert_eq!(guest.undo.depth(), guest_before);
+    }
 }

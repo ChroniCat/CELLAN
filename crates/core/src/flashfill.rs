@@ -909,8 +909,14 @@ pub struct FlashFillPlan {
     pub unmatched_rows: Vec<u32>,
     pub candidates: Vec<String>,
     pub candidate_index: usize,
+    /// 与候选顺序一致，每个候选至多展示三条实际行结果。
+    pub previews: Vec<Vec<String>>,
+    pub needs_confirmation: bool,
+    /// 当前规则实际读取的源列；不包含其他探测到但未使用的列。
+    pub source_cols: Vec<u32>,
 }
 
+mod evidence;
 mod planning;
 pub use planning::{
     FlashFillOptions, flash_fill_snapshot, plan_auto_flash_fill_in_workbook,

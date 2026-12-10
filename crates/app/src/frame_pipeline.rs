@@ -202,6 +202,7 @@ pub(crate) fn compute_base_dialog_modal(
 ) -> bool {
     dialogs.note.note_edit.is_some()
         || editor.dv_alert.is_some()
+        || editor.flash_pending.as_ref().is_some_and(|p| p.ask())
         || dialogs.data.sort_warn_dlg.is_some()
         || dialogs.format.fmt_dlg
         || dialogs.collab_chart_app.profile_open

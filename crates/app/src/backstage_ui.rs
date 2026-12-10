@@ -981,6 +981,19 @@ pub(crate) fn show_options_dialog(
                     }
                     if ui
                         .checkbox(
+                            &mut opts.prefs.flash_fill_preview,
+                            pick("连续输入两个示例后预览智能填充", "Preview Flash Fill after two examples"),
+                        )
+                        .on_hover_text(pick(
+                            "在同一列连续输入两个示例，按 Enter 换行后查看灰色建议。再按 Enter 填充，按 Esc 取消。",
+                            "Enter two examples in the same column. After moving down, press Enter to accept the gray suggestions or Esc to dismiss.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
                             &mut opts.prefs.smooth_scroll,
                             pick("使用平滑滚动", "Enable smooth scrolling"),
                         )

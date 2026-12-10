@@ -655,6 +655,8 @@ pub(crate) struct EditorSessionState {
     pub(crate) last_paste: Option<LastPasteState>,
     pub(crate) last_flash_fill: Option<FlashFillSession>,
     pub(crate) flash_job: Option<crate::flash_fill::Job>,
+    pub(crate) flash_pending: Option<crate::flash_fill::Pending>,
+    pub(crate) flash_ghost: Option<crate::flash_ghost::Ghost>,
     pub(crate) last_repeat_action: Option<(u64, RepeatAction)>,
     /// 合并会丢内容时的二次确认
     pub(crate) merge_pending: Option<MergePending>,
@@ -678,6 +680,8 @@ impl EditorSessionState {
         self.last_paste = None;
         self.last_flash_fill = None;
         self.flash_job = None;
+        self.flash_pending = None;
+        self.flash_ghost = None;
         self.last_repeat_action = None;
         self.merge_pending = None;
         self.dv_alert = None;

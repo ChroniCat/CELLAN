@@ -291,7 +291,7 @@ pub(super) fn infer_ranked_candidates(
         }
     }
 
-    let sample = &sample_rows[..sample_rows.len().min(24)];
+    let sample = sample_rows;
     // 即使选择了数千列，也只保留前五个不同结果的样本，避免拷贝整块选区。
     let mut scored: Vec<(i32, u32, Rule, Vec<String>)> = Vec::new();
     for (col, rule) in candidates {

@@ -1352,6 +1352,10 @@ impl SheetApp {
         Ok(last)
     }
 
+    pub(crate) fn drag_flash_snapshot(&self) -> Result<sheetcore::Workbook, String> {
+        Ok(drag_flash::prepare(&self.wb, self.current_drag_for_flash()?)?.snapshot)
+    }
+
     fn request_drag_flash_fill(&mut self) -> Result<(), String> {
         let last = self.current_drag_for_flash()?;
         let req = drag_flash::prepare(&self.wb, last)?;
