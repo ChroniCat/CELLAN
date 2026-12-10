@@ -171,11 +171,16 @@ pub(super) fn deferred_styles_change(
     clear_to_default: bool,
 ) -> bool {
     let src = source.sheet(0);
+    let full_column_styles = clear_to_default && plan.replaces_full_column_styles();
     let mut preview = styles.clone();
     let mut mapped = std::collections::HashMap::new();
     let mut map = |id| {
         *mapped.entry(id).or_insert_with(|| {
-            preview.intern_with_quote(source.styles.get(id).clone(), source.styles.quote_of(id))
+            if full_column_styles {
+                preview.import_sparse_style(&source.styles, id)
+            } else {
+                preview.intern_with_quote(source.styles.get(id).clone(), source.styles.quote_of(id))
+            }
         })
     };
     let columns: Vec<_> = (rect.1..=rect.3)
@@ -198,8 +203,8 @@ pub(super) fn deferred_styles_change(
         .collect();
     let mut count = inherited_changes(dest, plan, &columns, &rows);
     for (k, sid) in src.styles.iter_rect(rect) {
-        // The streaming writer only layers nonzero IDs onto the cleared sheet.
-        if clear_to_default && sid == 0 {
+        // Only the partial-range streaming writer skips explicit zero overrides.
+        if clear_to_default && !full_column_styles && sid == 0 {
             continue;
         }
         let Some(i) = plan.src_rows.index_of(k.row) else {
@@ -214,7 +219,13 @@ pub(super) fn deferred_styles_change(
             .or_else(|| dest.col_styles.get(&c))
             .copied()
             .unwrap_or(0);
-        let after = if sid == 0 { inherited } else { map(sid) };
+        let after = if sid != 0 {
+            map(sid)
+        } else if full_column_styles {
+            0
+        } else {
+            inherited
+        };
         if old != after {
             return true;
         }

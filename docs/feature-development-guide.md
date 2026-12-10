@@ -46,6 +46,14 @@
 5. **多变体能力矩阵防“假按钮”**：面对多类型对象（图表多图型、形状 52 种变体等），UI 控件的显隐、启用态与合法取值范围必须直接查询核心层的单一真源能力矩阵——图表查询 [chart_engine.rs](../crates/core/src/chart_engine.rs) 的 `ChartLabelCapabilities`（`chart_label_capabilities`），矢量形状查询 [textbox.rs](../crates/core/src/textbox.rs) 的 `ShapeCapabilities`（`ShapeKind::capabilities` / `TextBox::capabilities`，已在 [shape_ui.rs](../crates/app/src/shape_ui.rs) 全量接通）。对某变体不产生真实渲染或模型变化的开关（如线条对象的填充/文本/旋转、非饼图的引导线）禁止裸露为可点空壳控件。
 6. **WPS 高频入口与共享交互夹具核对**：凡改动财务高频工作流（合并标题+冻结+整列复制、万行定位空值+批填、透视表/图表/形状切换、窄列常规数字+双击自适应、状态栏统计单击复制与中文万/亿分隔），须对照 [ACCEPTANCE_CHECKLIST.md](./ACCEPTANCE_CHECKLIST.md) 的「复合交互场景回归矩阵」逐项核对，并优先复用 Headless `egui` 共享交互契约夹具（`DirtyFinanceSheetFixture` 真实财务脏表底座与 `FragmentedSelectionFixture` 万行碎片化选区底座，位于 `interaction_contract_tests`）以真实 `RawInput` 驱动多帧验证并接入 `scripts/test-data-integrity.ps1`；客户端测试一律使用 `TestEnv::new(...)` 隔离临时与配置目录。
 
+### 复合交互的测试写法
+
+- 在 `DirtyFinanceSheetFixture` 中用 `cell_center`、`drag_full` 和 `press_key` 驱动反向拖选与批填。先断言定位失败时活动格和完整选区不变，再检查成功后仅目标空格变化且可单步撤销。末端短选区与工作表真实边界分开测试。
+- 不连续格式读取和提交均基于 `sel_rects()` 与相同的筛选可见范围。小范围按有效样式比较，整行整列按样式段和继承关系判断。整列复制区分未显式设置和显式样式 0，并对照权限预检、撤销重做与保存重开。
+- 透视图测试先选另一张报表，再通过 `ribbon_action` 调用实际命令。检查绑定报表和旁观报表两边的状态。筛选先在草稿里验证，拒绝时模型与历史不变。移动可见项后清除筛选，检查隐藏成员的位置。
+- 固定焦点的多行框使用 `ui_kit::multiline_edit_with_id`。用多帧 `RawInput` 打开菜单后检查 Enter、Tab、Esc、IME 上屏和关闭后的正常提交。状态栏分别测统计图标与右键「就绪」，覆盖关闭全部统计后换选区的情况。
+- [回归矩阵第 6–12 项](ACCEPTANCE_CHECKLIST.md#三复合交互场景回归矩阵)的用例逐名登记到 `scripts/test-data-integrity.ps1`。每个测试都用独立的 `TestEnv`，无需连接真实 AI 服务。
+
 ## 各阶段怎么验证
 
 在任务 worktree 根目录使用 Windows MSVC 工具链。首次使用先执行 `cargo fetch --locked --target x86_64-pc-windows-msvc`。本地开发可指定一组关联测试，每个过滤名都必须匹配并通过。

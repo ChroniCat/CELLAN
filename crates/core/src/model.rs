@@ -3566,6 +3566,86 @@ impl Workbook {
         })
     }
 
+    /// Copy a complete column span from a clipboard snapshot. Replace column defaults
+    /// directly, then layer only differing row intersections and explicit cell runs.
+    /// Clearing a partial range to style zero here would mask the new column defaults.
+    pub fn copy_full_column_styles_from(
+        &mut self,
+        sheet_idx: usize,
+        dest: u32,
+        source: &Sheet,
+        source_styles: &crate::style::StyleTable,
+        first: u32,
+        last: u32,
+    ) {
+        use crate::sync::{MAX_COLS, MAX_ROWS};
+        assert!(first <= last && last < MAX_COLS && dest < MAX_COLS && last - first < MAX_COLS - dest);
+        let end = dest + (last - first);
+        let target = &mut self.sheets[sheet_idx];
+        let styles = &mut self.styles;
+        let mut mapped = HashMap::new();
+        let mut map = |id: u16| -> u16 {
+            *mapped.entry(id).or_insert_with(|| styles.import_sparse_style(source_styles, id))
+        };
+
+        // Remove only actual overrides. Do not synthesize 1,048,576 explicit defaults.
+        let removed = target.styles.remove_rect_recording(
+            0, dest, MAX_ROWS - 1, end, &mut target.style_edits,
+        );
+        let defaults: Vec<_> = (first..=last)
+            .map(|c| map(source.col_styles.get(&c).copied().unwrap_or(0)))
+            .collect();
+        target.set_col_styles_batch((dest..=end).zip(defaults.iter().copied()), defaults.len());
+
+        // A whole-sheet paste can swap row defaults as well. A single styled
+        // row must not turn into 16,384 individual overrides in that case.
+        if dest == 0 && end == MAX_COLS - 1 {
+            let removed_rows: Vec<_> = target.row_styles.keys()
+                .filter(|row| !source.row_styles.contains_key(*row))
+                .map(|&row| (row, 0))
+                .collect();
+            let incoming = source.row_styles.iter().map(|(&row, &id)| (row, map(id)));
+            target.set_row_styles_batch(removed_rows.into_iter().chain(incoming), source.row_styles.len());
+        }
+
+        let mut wrote = false;
+        let mut put = |r1, c1, r2, c2, id| {
+            target.styles.insert_rect(r1, c1, r2, c2, id);
+            target.style_edits.insert_rect(r1, c1, r2, c2);
+            wrote = true;
+        };
+        // A row default also affects cells outside the pasted columns. Keep it
+        // untouched and materialize just the intersections that must differ.
+        for (&row, &id) in &source.row_styles {
+            let id = map(id);
+            if target.row_styles.get(&row) != Some(&id) {
+                put(row, dest, row, end, id);
+            }
+        }
+        for (&row, &old) in &target.row_styles {
+            if !source.row_styles.contains_key(&row) {
+                for (col, &id) in (dest..=end).zip(&defaults) {
+                    if id != old {
+                        put(row, col, row, col, id);
+                    }
+                }
+            }
+        }
+        // An explicit zero is a real override of a row or column style.
+        source.styles.visit_rect_style_runs((0, first, MAX_ROWS - 1, last), |col, r1, r2, id| {
+            let col = dest + (col - first);
+            put(r1, col, r2, col, map(id));
+            std::ops::ControlFlow::Continue(())
+        });
+        if removed != 0 || wrote {
+            target.display_style_revision = next_sheet_identity();
+            if !target.loading {
+                target.edited = true;
+                target.styles_dirty = true;
+            }
+        }
+    }
+
     /// Swap a sheet's `col_styles` map in place (used to preserve pre-update column styles
     /// while materializing protected row-column intersections).
     pub fn swap_sheet_col_styles(

@@ -2901,6 +2901,7 @@ pub fn text_edit_context_menu(
 
     let mut should_close = action.is_some();
     if !should_close && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        response.request_focus();
         should_close = true;
     }
     if !should_close && state.opened_pass != pass {
@@ -2973,6 +2974,12 @@ pub fn text_edit_context_menu(
     if should_close {
         ctx.data_mut(|d| d.insert_temp(key, None::<TextCtxMenuState>));
         ctx.request_repaint();
+    } else if response.has_focus() {
+        // egui 在下一帧绘制输入框前已处理 Tab/Esc 焦点导航，须提前锁定。
+        // 关闭菜单后由 TextEdit 的默认焦点过滤器接管。
+        ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter {
+            tab: true, escape: true, horizontal_arrows: true, vertical_arrows: true,
+        }));
     }
 }
 
@@ -3008,6 +3015,14 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
             ctx.data_mut(|d| d.insert_temp(key, state));
         }
         return false;
+    }
+    // 菜单期间不得让单行框失焦、让多行框换行或触发外层默认按钮。
+    if text_edit_context_menu_open(ctx, id) {
+        ui.input_mut(|i| {
+            i.events.retain(|ev| !matches!(ev, egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Tab, pressed: true, ..
+            }));
+        });
     }
     if !ctx.memory(|m| m.had_focus_last_frame(id)) {
         ui.input_mut(|input| {
@@ -3136,7 +3151,17 @@ pub fn multiline_edit<T: egui::TextBuffer>(
     buf: &mut T,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> Response {
-    let edit_id = ui.next_auto_id();
+    multiline_edit_with_id(ui, ui.next_auto_id(), buf, configure)
+}
+
+/// 固定焦点 ID 的多行输入框。菜单打开时，按键优先交给菜单，
+/// 避免编辑器处理换行或将 Enter 传给外层的提交命令。
+pub fn multiline_edit_with_id<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
     guard_text_edit_ime(ui, edit_id);
     let mut response = ui.add(configure(egui::TextEdit::multiline(buf).id(edit_id)));
     text_edit_context_menu(ui, &mut response, buf, true, false);
@@ -7208,8 +7233,8 @@ mod state_tests {
         let _ = run_step(
             vec![
                 egui::Event::Ime(egui::ImeEvent::Commit("汇总".into())),
-                enter_down,
-                enter_up,
+                enter_down.clone(),
+                enter_up.clone(),
             ],
             &mut s1,
             &mut s2,
@@ -7266,6 +7291,14 @@ mod state_tests {
             find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut paste_pos);
         }
         let paste_pos = paste_pos.expect("singleline_input 必须自带右键粘贴菜单");
+        ctx.memory_mut(|m| m.request_focus(id1));
+        let (_, submit, _) = run_step(
+            vec![enter_down.clone(), enter_up.clone()],
+            &mut s1, &mut s2, &mut multi, &mut id1, &mut id2, &mut id_multi,
+            &mut rect1, &mut rect_multi,
+        );
+        assert!(!submit && text_edit_context_menu_open(&ctx, id1));
+        assert!(ctx.memory(|m| m.has_focus(id1)));
         for pressed in [true, false] {
             let _ = run_step(
                 vec![

@@ -27,6 +27,83 @@ mod checkbox_tests {
     use super::*;
 
     #[test]
+    fn format_dialog_ctrl_selection_mixed_wrap_first_click_and_undo() {
+        let _env = crate::test_env::TestEnv::new("format-ctrl-selection-wrap");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let mut style = app.wb.styles.get(0).clone();
+        style.wrap = true;
+        style.bold = true;
+        style.format = "0.00%".into();
+        let wrapped = app.wb.styles.intern(style);
+        app.wb.sheet_mut(0).set_style(0, 2, wrapped);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let click = |pos, modifiers| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let frame = |events, modifiers| egui::RawInput {
+            screen_rect: Some(screen), events, modifiers, ..Default::default()
+        };
+        let cols = &app.wb.sheet(0).cols;
+        let c1 = egui::pos2(crate::HEAD_W + cols.pos(2) + cols.size(2) * 0.5, crate::HEAD_H + 9.0);
+        for input in [frame(vec![], egui::Modifiers::NONE), frame(click(c1, ctrl), ctrl)] {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    app.draw_grid_pane(ui, ctx, false);
+                });
+            });
+        }
+        assert_eq!(app.sel, (0, 2));
+        assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 0, 0)]);
+        let _ = ctx.run(frame(vec![egui::Event::Key {
+            key: egui::Key::Num1, physical_key: None, pressed: true, repeat: false, modifiers: ctrl,
+        }], ctrl), |ctx| app.handle_keys(ctx));
+        assert!(app.dialogs.format.fmt_dlg);
+        let mixed = &app.dialogs.format.fmt_mixed;
+        assert!(mixed.wrap && mixed.bold && mixed.format);
+        assert!(app.dialogs.format.fmt_state.wrap, "活动格 C1 已启用自动换行");
+
+        let draw = |app: &mut SheetApp, events| {
+            ctx.run(frame(events, egui::Modifiers::NONE), |ctx| app.draw_format_dialog_wps(ctx))
+        };
+        for label in ["对齐", "自动换行"] {
+            let _ = draw(&mut app, vec![]);
+            let out = draw(&mut app, vec![]);
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("格式对话框应显示 {label}"));
+            let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = draw(&mut app, click(pos, egui::Modifiers::NONE));
+        }
+        assert!(app.dialogs.format.fmt_touched.wrap && app.dialogs.format.fmt_state.wrap);
+        // 通过模态框的默认按钮确认，避免依赖底部按钮是否在滚动区首屏内。
+        let _ = draw(&mut app, vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!app.dialogs.format.fmt_dlg);
+        let a1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
+        assert!(a1.wrap && !a1.bold, "混合复选框首次点击应统一勾选，且保留各格其他样式");
+        assert_eq!(app.wb.sheet(0).style_of(0, 1), 0);
+        assert_eq!(app.wb.sheet(0).style_of(0, 2), wrapped);
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), 0);
+        assert_eq!(app.wb.sheet(0).style_of(0, 2), wrapped);
+        assert!(app.apply_undo(true));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).wrap);
+    }
+
+    #[test]
     fn mixed_checkbox_preserves_the_draft_until_the_first_click_selects_all() {
         for original in [false, true] {
             let ctx = egui::Context::default();

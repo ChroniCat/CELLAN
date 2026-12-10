@@ -123,22 +123,17 @@ impl Drop for RibbonGuard<'_> {
 pub(crate) fn context_tab_visible(app: &SheetApp, set_id: &str) -> bool {
     let chart_sel = app.chart_at_sel();
     let chart_selected = chart_sel.is_some();
-    let pivot_chart_selected = chart_sel.is_some_and(|ch| !ch.pivot_source.is_empty());
     let shape_selected = app.shape_at_sel().is_some();
     let pic_selected = app.picture_at_sel().is_some();
     let object_selected = chart_selected || shape_selected || pic_selected;
     let pivot = app.active_pivot().is_some();
-    let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
+    let ext_pivot = !pivot && app.canvas_focus().is_grid() && app.external_pivot_at(app.sel).is_some();
     match set_id {
         "TabSetTableTools" => !object_selected && app.table_at_sel().is_some(),
         "TabSetChartTools" => chart_selected,
         "TabSetSparklineTools" => !object_selected && app.spark_at_sel().is_some(),
-        "TabSetPivotAnalyze" => {
-            (pivot || ext_pivot)
-                && !shape_selected
-                && !pic_selected
-                && (!chart_selected || pivot_chart_selected)
-        }
+        // active_pivot resolves the chart's own binding and rejects stale links.
+        "TabSetPivotAnalyze" => (pivot || ext_pivot) && !shape_selected && !pic_selected,
         "TabSetPivotDesign" => !object_selected && pivot,
         "TabSetDrawingTools" => shape_selected,
         _ => false,

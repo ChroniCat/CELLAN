@@ -2166,7 +2166,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/clipboard/paste.rs", 12),
     ("crates/app/src/clipboard/rules.rs", 2),
     ("crates/app/src/clipboard/run_history.rs", 1),
-    ("crates/app/src/clipboard/sparse.rs", 27),
+    ("crates/app/src/clipboard/sparse.rs", 26),
     ("crates/app/src/clipboard/special.rs", 5),
     ("crates/app/src/collaboration/events.rs", 10),
     ("crates/app/src/collaboration/rejoin.rs", 2),
@@ -2203,12 +2203,11 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
-/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 33 文件 / 153 处）。
+/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 32 文件 / 152 处）。
 ///
 /// 未登记的新文件与已完成迁移的高频 WPS 模块（`wps_dialogs.rs`、`pivot_ui/grid_filter.rs`、
 /// `pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
 const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/ai_agent.rs", 1),
     ("crates/app/src/app_dialogs/data.rs", 16),
     ("crates/app/src/app_dialogs/formulas.rs", 2),
     ("crates/app/src/app_dialogs/objects.rs", 7),
@@ -2556,6 +2555,20 @@ fn find_bare_text_edit_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
     hits
 }
 
+/// AI 草稿编辑器与普通输入框须共用按控件 ID 隔离的 IME 状态。
+/// 键盘事件的行为另由 ai_composer_menu_owns_enter_tab_and_escape_without_sending 验证。
+#[test]
+fn ai_composer_must_share_text_edit_input_guards() {
+    let src = fs::read_to_string(repo_root().join("crates/app/src/ai_agent.rs")).unwrap();
+    let parsed = parse_production_source(&src);
+    let fields = extract_struct_field_names(&parsed, "AiState").expect("AiState");
+    assert!(!fields.contains(&"ime_composing"), "AI 输入框不可另存一份组字状态");
+    assert!(
+        !parsed.tokens.iter().any(|t| matches!(t.kind, TokenKind::Ident("ImeEvent"))),
+        "AI 输入框的候选与上屏事件应交给 ui_kit 统一处理"
+    );
+}
+
 #[test]
 fn bare_text_edit_must_use_ui_kit() {
     let root = repo_root();
@@ -2595,6 +2608,7 @@ fn bare_text_edit_must_use_ui_kit() {
     }
 
     for migrated in [
+        "crates/app/src/ai_agent.rs",
         "crates/app/src/canvas_objects.rs",
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/pivot_ui/grid_filter.rs",

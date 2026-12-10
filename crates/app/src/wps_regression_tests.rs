@@ -1168,7 +1168,63 @@ fn ai_aborts_tool_calls_if_user_switches_tab_mid_round() {
 }
 
 #[test]
+fn ai_composer_menu_owns_enter_tab_and_escape_without_sending() {
+    let _env = crate::test_env::TestEnv::new("ai-composer-menu-keys");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.ai.open = true;
+    app.ai.cfg.base_url = "http://127.0.0.1:9/v1".into();
+    app.ai.cfg.api_key.clear();
+    app.ai.draft = "保留这份草稿".into();
+    let id = egui::Id::new("wps_ai_draft_input");
+    let tick = |a: &mut SheetApp, ev| wps_frame(a, &ctx, ev, egui::Modifiers::NONE);
+    tick(&mut app, vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    for _ in 0..3 {
+        tick(&mut app, vec![]);
+    }
+    let pos = ctx.read_response(id).unwrap().rect.center();
+    for pressed in [true, false] {
+        tick(&mut app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Secondary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    tick(&mut app, vec![]);
+    for (key, modifiers) in [
+        (Key::Enter, egui::Modifiers::NONE),
+        (Key::Enter, egui::Modifiers::SHIFT),
+        (Key::Tab, egui::Modifiers::NONE),
+        (Key::Tab, egui::Modifiers::SHIFT),
+        (Key::Escape, egui::Modifiers::NONE),
+    ] {
+        assert!(ui_kit::text_edit_context_menu_open(&ctx, id));
+        let key_event = |pressed| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        };
+        wps_frame(&mut app, &ctx, vec![key_event(true), key_event(false)], modifiers);
+        tick(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(id)), "{modifiers:?} + {key:?}");
+        assert_eq!(app.ai.draft, "保留这份草稿", "{key:?}");
+        assert!(app.ai.messages.is_empty() && !app.ai.busy, "{key:?}");
+        assert!(app.ai.open);
+    }
+    assert!(!ui_kit::text_edit_context_menu_open(&ctx, id));
+    // Shift 在同帧松开，帧末修饰键为空。按键仍应只换行。
+    tick(&mut app, vec![egui::Event::Key {
+        key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    }]);
+    assert!(app.ai.draft.contains('\n'));
+    assert!(app.ai.messages.is_empty() && !app.ai.busy);
+}
+
+#[test]
 fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
+    let _env = crate::test_env::TestEnv::new("ai-composer-ime");
     let ctx = egui::Context::default();
     let mut app = wps_app(&ctx);
     app.ai.open = true;
@@ -1176,10 +1232,10 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
     app.ai.cfg.api_key = "test-key".into();
     app.ai.draft = "请帮我用 ".into();
 
-    let enter_ev = |modifiers: egui::Modifiers| egui::Event::Key {
+    let enter_ev = |modifiers: egui::Modifiers, pressed: bool| egui::Event::Key {
         key: egui::Key::Enter,
         physical_key: Some(egui::Key::Enter),
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers,
     };
@@ -1194,7 +1250,8 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
         &ctx,
         vec![
             egui::Event::Ime(egui::ImeEvent::Preedit("vlookup".into())),
-            enter_ev(egui::Modifiers::NONE),
+            enter_ev(egui::Modifiers::NONE, true),
+            enter_ev(egui::Modifiers::NONE, false),
         ],
         egui::Modifiers::NONE,
     );
@@ -1212,7 +1269,8 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
         &ctx,
         vec![
             egui::Event::Ime(egui::ImeEvent::Commit("vlookup".into())),
-            enter_ev(egui::Modifiers::NONE),
+            enter_ev(egui::Modifiers::NONE, true),
+            enter_ev(egui::Modifiers::NONE, false),
         ],
         egui::Modifiers::NONE,
     );
@@ -1229,21 +1287,27 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
     wps_frame(
         &mut app,
         &ctx,
-        vec![enter_ev(egui::Modifiers::SHIFT)],
+        vec![enter_ev(egui::Modifiers::SHIFT, true), enter_ev(egui::Modifiers::SHIFT, false)],
         egui::Modifiers::SHIFT,
     );
     assert!(app.ai.messages.is_empty(), "Shift+Enter 应换行而不发送");
     assert_eq!(app.ai.draft, "请帮我用 vlookup\n");
 
     // 第 2c 帧：若 ime_composing 因系统输入法静默退出而卡住，普通文本事件应解锁
-    app.ai.ime_composing = true;
+    let id = egui::Id::new("wps_ai_draft_input");
+    wps_frame(
+        &mut app, &ctx,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit("d".into()))],
+        egui::Modifiers::NONE,
+    );
+    assert!(ui_kit::text_edit_ime_busy(&ctx, id));
     wps_frame(
         &mut app,
         &ctx,
         vec![egui::Event::Text("第二行".into())],
         egui::Modifiers::NONE,
     );
-    assert!(!app.ai.ime_composing, "普通文本应自动解锁卡住的 ime_composing");
+    assert!(!ui_kit::text_edit_ime_busy(&ctx, id), "普通文本应自动解锁卡住的 ime_composing");
     assert_eq!(app.ai.draft, "请帮我用 vlookup\n第二行");
 
     // 第 3 帧：非输入法状态直接按 Enter，正常发送
@@ -1251,7 +1315,7 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
     wps_frame(
         &mut app,
         &ctx,
-        vec![enter_ev(egui::Modifiers::NONE)],
+        vec![enter_ev(egui::Modifiers::NONE, true), enter_ev(egui::Modifiers::NONE, false)],
         egui::Modifiers::NONE,
     );
     assert_eq!(app.ai.messages.len(), 2, "普通 Enter 应正常提交消息");
@@ -1263,7 +1327,7 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
     wps_frame(
         &mut app,
         &ctx,
-        vec![enter_ev(egui::Modifiers::NONE)],
+        vec![enter_ev(egui::Modifiers::NONE, true), enter_ev(egui::Modifiers::NONE, false)],
         egui::Modifiers::NONE,
     );
     assert!(
@@ -5706,6 +5770,71 @@ fn general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_auto
     assert!(app.apply_undo(false));
     assert!(app.apply_undo(false));
     assert!((app.wb.sheet(0).cols.size(1) - 45.0).abs() < 0.1);
+}
+
+#[test]
+fn goto_blanks_respects_rejected_cell_edit() {
+    let _env = crate::test_env::TestEnv::new("goto-rejected-edit");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Between,
+        f1: "1".into(),
+        f2: "100".into(),
+        error_style: sheetcore::dv::DvStyle::Stop,
+        ..Default::default()
+    });
+    app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.), formula: None });
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.begin_edit(Some("999".into()));
+    let before = app.sel_rects();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert!(app.editing.is_some() || app.editor.dv_alert.is_some());
+    assert_eq!(app.sel_rects(), before);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.));
+}
+
+#[test]
+fn goto_blanks_keeps_finite_ranges_near_sheet_edges() {
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    let _env = crate::test_env::TestEnv::new("goto-blanks-near-edges");
+    let ctx = egui::Context::default();
+    for (r, c, dr, dc) in [
+        (MAX_ROWS - 1, 0, 0, 2),
+        (0, MAX_COLS - 1, 2, 0),
+        (1_048_099, 0, 2, 0),
+        (MAX_ROWS - 4, 0, 2, 0),
+        (0, 16_000, 0, 2),
+        (0, MAX_COLS - 4, 0, 2),
+    ] {
+        let mut app = wps_app(&ctx);
+        app.wb.sheet_mut(0).set(r, c, Cell { value: Value::Number(1.), formula: None });
+        app.sel = (r, c);
+        app.sel_end = (r + dr, c + dc);
+        app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+        assert_eq!(
+            app.sel_rects(), vec![(r + dr / 2, c + dc / 2, r + dr, c + dc)],
+            "有限选区不应按已用范围裁剪，{}", app.status
+        );
+    }
+    // 两个方向均完全落在已用范围外，避免被错误地裁剪为空集。
+    for (r, c, dr, dc) in [(MAX_ROWS - 1, 0, 0, 2), (0, MAX_COLS - 1, 2, 0)] {
+        let mut app = wps_app(&ctx);
+        app.sel = (r, c);
+        app.sel_end = (r + dr, c + dc);
+        app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+        assert!(app.status.contains('3'), "{}", app.status);
+        assert_eq!(app.sel_rect(), (r, c, r + dr, c + dc));
+    }
+    let mut app = wps_app(&ctx);
+    app.wb.sheet_mut(0).set(1, 5, Cell { value: Value::Number(1.), formula: None });
+    app.sel = (1, 2);
+    app.sel_end = (1, MAX_COLS - 1);
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(app.sel_rects(), vec![(1, 2, 1, 4)], "直达最右列时仍按已用范围裁剪");
 }
 
 #[test]

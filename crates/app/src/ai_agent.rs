@@ -331,7 +331,6 @@ pub struct AiState {
     pub(crate) stick_bottom_active: bool,
     pub(crate) ui_ctx: Option<egui::Context>,
     pub(crate) bound_doc_uid: Option<u64>,
-    pub(crate) ime_composing: bool,
     pub(crate) request_input_focus: bool,
     pub(super) elide_cache: std::collections::HashMap<(u32, u32, String), (String, bool)>,
     pub(super) card_heights: std::collections::HashMap<usize, (u64, f32)>,
@@ -493,7 +492,6 @@ impl Default for AiState {
             stick_bottom_active: false,
             ui_ctx: None,
             bound_doc_uid: None,
-            ime_composing: false,
             request_input_focus: false,
             elide_cache: std::collections::HashMap::new(),
             card_heights: std::collections::HashMap::new(),
@@ -3403,106 +3401,6 @@ impl SheetApp {
 
                         let te_id = egui::Id::new("wps_ai_draft_input");
                         let had_focus = ui.ctx().memory(|m| m.has_focus(te_id));
-                        let was_composing = self.ai.ime_composing;
-                        let mut ime_event_this_frame = false;
-                        let mut saw_preedit = false;
-                        let mut saw_plain_text = false;
-                        let mut raw_enter_pressed = false;
-                        if had_focus {
-                            if !ui.ctx().memory(|m| m.had_focus_last_frame(te_id)) {
-                                ui.input_mut(|input| {
-                                    let has_preedit = input.events.iter().any(|e| {
-                                        matches!(
-                                            e,
-                                            egui::Event::Ime(egui::ImeEvent::Preedit(t))
-                                                if !t.is_empty()
-                                        )
-                                    });
-                                    if has_preedit {
-                                        input.events.retain(|e| {
-                                            !matches!(e, egui::Event::Ime(egui::ImeEvent::Enabled))
-                                        });
-                                    }
-                                });
-                            }
-                            ui.input(|i| {
-                                for ev in &i.events {
-                                    match ev {
-                                        egui::Event::Ime(ime_ev) => match ime_ev {
-                                            egui::ImeEvent::Preedit(s) => {
-                                                if !s.is_empty() {
-                                                    saw_preedit = true;
-                                                    self.ai.ime_composing = true;
-                                                    ime_event_this_frame = true;
-                                                } else {
-                                                    if was_composing {
-                                                        ime_event_this_frame = true;
-                                                    }
-                                                    self.ai.ime_composing = false;
-                                                }
-                                            }
-                                            egui::ImeEvent::Commit(_) => {
-                                                ime_event_this_frame = true;
-                                                self.ai.ime_composing = false;
-                                            }
-                                            egui::ImeEvent::Disabled => {
-                                                self.ai.ime_composing = false;
-                                            }
-                                            egui::ImeEvent::Enabled => {}
-                                        },
-                                        egui::Event::Text(text) if !text.is_empty() => {
-                                            saw_plain_text = true;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                raw_enter_pressed = i.key_pressed(Key::Enter)
-                                    && !i.modifiers.shift
-                                    && !i.modifiers.alt
-                                    && !i.modifiers.command;
-                            });
-                        } else {
-                            self.ai.ime_composing = false;
-                        }
-                        let mut ime_busy =
-                            was_composing || self.ai.ime_composing || ime_event_this_frame;
-                        if saw_plain_text && !saw_preedit && self.ai.ime_composing {
-                            self.ai.ime_composing = false;
-                            ime_busy = false;
-                        }
-                        if had_focus && ime_busy {
-                            ui.input_mut(|i| {
-                                i.events.retain(|event| {
-                                    !matches!(
-                                        event,
-                                        egui::Event::Key {
-                                            key: Key::Enter
-                                                | Key::Escape
-                                                | Key::Tab
-                                                | Key::Backspace
-                                                | Key::ArrowUp
-                                                | Key::ArrowDown
-                                                | Key::ArrowLeft
-                                                | Key::ArrowRight,
-                                            ..
-                                        } | egui::Event::Key { repeat: true, .. }
-                                    )
-                                });
-                            });
-                        }
-                        let mut enter_send = false;
-                        if had_focus
-                            && !self.ai.busy
-                            && !ime_busy
-                            && raw_enter_pressed
-                            && !self.ai.draft.trim().is_empty()
-                        {
-                            ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                            });
-                            enter_send = true;
-                        }
-
                         let focus_t = ai_anim_bool(
                             ui.ctx(),
                             egui::Id::new("ai_composer_focus_t"),
@@ -3535,14 +3433,14 @@ impl SheetApp {
                                     .max_height(120.0)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        let mut resp = ui.add(
-                                            egui::TextEdit::multiline(&mut self.ai.draft)
-                                                .id(te_id)
+                                        let width = ui.available_width();
+                                        ui_kit::multiline_edit_with_id(
+                                            ui, te_id, &mut self.ai.draft, |te| te
                                                 .frame(false)
                                                 .margin(egui::Margin::ZERO)
                                                 .font(FontId::proportional(13.0))
                                                 .desired_rows(2)
-                                                .desired_width(ui.available_width())
+                                                .desired_width(width)
                                                 .return_key(Some(egui::KeyboardShortcut::new(
                                                     egui::Modifiers::SHIFT,
                                                     Key::Enter,
@@ -3555,15 +3453,7 @@ impl SheetApp {
                                                     .size(12.0)
                                                     .color(pal.text_muted),
                                                 ),
-                                        );
-                                        ui_kit::text_edit_context_menu(
-                                            ui,
-                                            &mut resp,
-                                            &mut self.ai.draft,
-                                            true,
-                                            false,
-                                        );
-                                        resp
+                                        )
                                     })
                                     .inner;
 
@@ -3724,7 +3614,16 @@ impl SheetApp {
                         {
                             te_resp.request_focus();
                         }
-                        if enter_send {
+                        if had_focus
+                            && !self.ai.busy
+                            // 以按下时的修饰键为准，Shift 可能在同一帧内已松开。
+                            && ui.input(|i| i.events.iter().any(|e| matches!(
+                                e, egui::Event::Key {
+                                    key: Key::Enter, pressed: true, repeat: false, modifiers, ..
+                                } if modifiers.is_none()
+                            )))
+                            && ui_kit::text_edit_enter_submitted(ui, &te_resp)
+                        {
                             let msg = self.ai.draft.trim().to_string();
                             if !msg.is_empty() {
                                 self.ai.draft.clear();

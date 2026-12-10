@@ -690,6 +690,14 @@ impl SheetApp {
             }
             _ => {}
         }
+        if (id.starts_with("Pivot") || matches!(id, "RefreshPivot" | "InsertSlicer"))
+            && let Some(reason) = self.pivot_chart_command_disabled_reason(
+                if id == "RefreshPivot" { "PivotRefresh" } else { id },
+            )
+        {
+            st.enabled = false;
+            st.tip = Some(reason.into());
+        }
         if crate::debug_flags::ribbon_state_matches(id) {
             eprintln!("[ribbon] 状态 {id} → {st:?}");
         }

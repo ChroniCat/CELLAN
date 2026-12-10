@@ -108,6 +108,208 @@ fn report_app(auto_refresh: bool) -> SheetApp {
 }
 
 #[test]
+fn pivot_chart_commands_resolve_bound_report_and_reject_stale_targets() {
+    use crate::app_state::CanvasFocus;
+    let _env = TestEnv::new("pivot-chart-command-target");
+    let ctx = egui::Context::default();
+    let mut app = report_app(false);
+    app.wb.sheets[0].set(2, 0, text("South"));
+    app.wb.sheets[0].set(2, 1, number(50.));
+    app.wb.pivots[0].spec.source = (0, 0, 2, 1);
+    let second = PivotTableModel::new(
+        "Other".into(), "Data".into(), Some(app.wb.sheet(0).identity),
+        1, (10, 0), app.wb.pivots[0].spec.clone(),
+    );
+    app.wb.pivots.push(second);
+    for i in 0..2 {
+        let p = &mut app.wb.pivots[i];
+        p.ensure_ext_synced();
+        p.options.row_ext[0].hidden_items = vec!["South".into()];
+        let id = p.id;
+        assert!(app.recompute_pivot_by_id_checked(id, "initialize", false));
+    }
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    assert!(app.run_pivot_command("PivotChart"));
+    let source = app.wb.sheet(1).charts[0].pivot_source.clone();
+    assert_eq!(app.find_pivot_for_chart_source(&source), Some(0));
+    app.clear_canvas_focus();
+    app.sel = (11, 0);
+    app.sel_end = app.sel;
+    app.on_pivot_cell_clicked();
+    assert_eq!(app.active_pivot_index(), Some(1));
+    app.set_canvas_focus(CanvasFocus::Chart(0));
+    app.sync_pivot_sidebar_selection();
+    assert_eq!(app.active_pivot_index(), Some(0));
+    assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"));
+    assert!(!app.ctl_state("PivotDrillDown").enabled);
+    app.wb.sheets[0].set(1, 1, number(200.));
+    app.ribbon_action("PivotRefresh", &ctx);
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Number(200.));
+    assert_eq!(app.wb.sheet(1).value(11, 1), Value::Number(100.));
+    app.ribbon_action("PivotClearFilters", &ctx);
+    assert!(app.wb.pivots[0].options.row_ext[0].hidden_items.is_empty());
+    assert_eq!(app.wb.pivots[1].options.row_ext[0].hidden_items, ["South"]);
+    app.ribbon_action("PivotToggleFieldHeaders", &ctx);
+    assert!(!app.wb.pivots[0].options.show_headers);
+    assert!(app.wb.pivots[1].options.show_headers);
+
+    // Selecting the chart's report must also discard an old navigation
+    // rectangle that contains the report, plus any disjoint selections.
+    app.interaction.nav_rect = Some((0, 0, 20, 8));
+    app.doc.view.extra_sel.push((23, 1, 24, 1));
+    let rev = app.doc.view.extra_sel_rev;
+    app.ribbon_action("PivotSelectReport", &ctx);
+    assert_eq!(app.sel_rects(), [app.wb.pivots[0].rect]);
+    assert_ne!(app.doc.view.extra_sel_rev, rev);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+    app.set_canvas_focus(CanvasFocus::Chart(0));
+    let history = app.undo.depth();
+    assert_eq!(app.find_pivot_for_chart_source("[0]Report!Sales"), Some(0));
+    // A local PivotChart may retain its original name after Save As.
+    app.wb.path = Some("Renamed.xlsx".into());
+    app.wb.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1, target: "Other.xlsx".into(), ..Default::default()
+    });
+    assert_eq!(app.find_pivot_for_chart_source("'[Local Report.xlsx]Report'!Sales"), Some(0));
+    for broken in ["", "[]Report!Missing", "[]Missing!Sales", "[1]Report!Sales", "[Other.xlsx]Report!Sales"] {
+        app.wb.sheets[1].charts[0].pivot_source = broken.into();
+        assert!(!crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"));
+        assert!(!app.ctl_state("PivotDelete").enabled);
+        for action in ["PivotClearFilters", "PivotRefresh", "PivotDelete"] {
+            app.ribbon_action(action, &ctx);
+        }
+        assert_eq!(app.wb.pivots.len(), 2);
+        assert_eq!(app.undo.depth(), history);
+    }
+    // A linked chart on another sheet may refresh its report, but operations
+    // requiring the report view must first switch to that sheet.
+    let mut chart = app.wb.sheets[1].charts.remove(0);
+    chart.pivot_source = source;
+    app.wb.sheets[0].charts.push(chart);
+    assert!(app.switch_sheet_view(0));
+    app.set_canvas_focus(CanvasFocus::Chart(0));
+    app.wb.sheets[0].set(1, 1, number(300.));
+    app.ribbon_action("PivotRefresh", &ctx);
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Number(300.));
+    assert!(!app.ctl_state("PivotDelete").enabled);
+    app.ribbon_action("PivotDelete", &ctx);
+    assert_eq!(app.wb.pivots.len(), 2);
+    app.ribbon_action("PivotSelectReport", &ctx);
+    assert_eq!(app.sheet_idx, 1);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+    assert_eq!(app.sel_rect(), app.wb.pivots[0].rect);
+}
+
+#[test]
+fn pivot_hide_last_member_rejection_preserves_model_and_history() {
+    let _env = TestEnv::new("pivot-hide-last");
+    let mut app = report_app(false);
+    app.wb.pivots[0].ensure_ext_synced();
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.on_pivot_cell_clicked();
+    let before = app.wb.pivots[0].options.clone();
+    let state = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+    app.pivot_filter_keep_or_hide_selected(false);
+    assert!(app.status.contains("无法隐藏全部项目"), "{}", app.status);
+    assert_eq!(app.wb.pivots[0].options, before);
+    assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), state);
+    assert!(app.pivot_ui.pending_undo_pivots_before.is_none());
+    app.refresh_pivots_modern(false);
+    assert_eq!(app.wb.sheet(1).value(1, 0), Value::text("North"));
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Number(100.));
+}
+
+#[test]
+fn pivot_manual_move_preserves_hidden_slots_and_dialog_order() {
+    let env = TestEnv::new("pivot-manual-hidden-slots");
+    let mut app = report_app(false);
+    for (i, label) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        app.wb.sheets[0].set(i as u32 + 1, 0, text(label));
+        app.wb.sheets[0].set(i as u32 + 1, 1, number(i as f64 + 1.));
+    }
+    let p = &mut app.wb.pivots[0];
+    p.spec.source = (0, 0, 4, 1);
+    p.ensure_ext_synced();
+    let ext = &mut p.options.row_ext[0];
+    ext.sort = FieldSortMode::Manual;
+    ext.manual_order = ["A", "B", "C", "D"].map(String::from).to_vec();
+    let pid = p.id;
+    assert!(app.recompute_pivot_by_id_checked(pid, "manual", false));
+    app.sel = (2, 0);
+    app.sel_end = app.sel;
+    app.pivot_filter_keep_or_hide_selected(false);
+    assert_eq!(app.wb.pivots[0].options.row_ext[0].hidden_items, ["B"]);
+    app.sel = (3, 0);
+    app.sel_end = app.sel;
+    assert_eq!(app.wb.sheet(1).value(3, 0), Value::text("D"));
+    app.pivot_move_selected_item(-1);
+    let expected = ["A", "B", "D", "C"];
+    assert_eq!(app.wb.pivots[0].options.row_ext[0].manual_order, expected);
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots[0].options.row_ext[0].manual_order, ["A", "B", "C", "D"]);
+    assert!(app.apply_undo(true));
+    app.pivot_open_more_sort_dialog_for_target(pid, true, 0);
+    let dlg = app.pivot_ui.more_sort.take().unwrap();
+    assert_eq!(dlg.manual_items.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), expected);
+    let history = app.undo.depth();
+    app.apply_pivot_more_sort(dlg);
+    assert_eq!(app.undo.depth(), history);
+    assert!(app.run_pivot_command("PivotClearFilters"));
+    let labels = (1..=4).map(|r| app.wb.display_cell(1, r, 0)).collect::<Vec<_>>();
+    assert_eq!(labels, expected);
+    let path = env.path("manual-sort.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.pivots[0].options.row_ext[0].manual_order, expected);
+}
+
+#[test]
+fn pivot_first_manual_move_preserves_hidden_ranks_on_both_axes() {
+    let _env = TestEnv::new("pivot-first-manual-move");
+    for is_row in [true, false] {
+        for (sort, hidden, moved, expected) in [
+            (FieldSortMode::default(), "B", "D", ["A", "B", "D", "C"]),
+            (FieldSortMode::PinyinDesc, "C", "A", ["D", "C", "A", "B"]),
+        ] {
+            let mut app = report_app(false);
+            for (i, label) in ["D", "B", "A", "C"].into_iter().enumerate() {
+                app.wb.sheets[0].set(i as u32 + 1, 0, text(label));
+                app.wb.sheets[0].set(i as u32 + 1, 1, number(i as f64 + 1.));
+            }
+            let p = &mut app.wb.pivots[0];
+            p.spec.source = (0, 0, 4, 1);
+            if !is_row {
+                p.spec.cols = std::mem::take(&mut p.spec.rows);
+            }
+            p.ensure_ext_synced();
+            let ext = if is_row { &mut p.options.row_ext[0] } else { &mut p.options.col_ext[0] };
+            ext.sort = sort;
+            ext.hidden_items = vec![hidden.to_owned()];
+            assert!(ext.manual_order.is_empty());
+            let pid = p.id;
+            assert!(app.recompute_pivot_by_id_checked(pid, "filtered", false));
+            app.pivot_move_item(0, is_row, 0, moved, -1);
+            let opts = &app.wb.pivots[0].options;
+            let ext = if is_row { &opts.row_ext[0] } else { &opts.col_ext[0] };
+            assert_eq!(ext.sort, FieldSortMode::Manual);
+            assert_eq!(ext.manual_order, expected, "row={is_row} sort={sort:?}");
+            app.pivot_open_more_sort_dialog_for_target(pid, is_row, 0);
+            let dlg = app.pivot_ui.more_sort.take().unwrap();
+            assert_eq!(dlg.manual_items.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), expected);
+            app.sel = (0, 0);
+            app.sel_end = app.sel;
+            assert!(app.run_pivot_command("PivotClearFilters"));
+            let meta = &app.wb.pivots[0].last_meta;
+            let paths = if is_row { &meta.row_paths_by_grid_row } else { &meta.col_paths_by_grid_col };
+            let labels = paths.iter().flatten().filter_map(|path| path.first()).cloned().collect::<Vec<_>>();
+            assert_eq!(labels, expected, "row={is_row} sort={sort:?}");
+        }
+    }
+}
+
+#[test]
 fn pivot_refresh_keys_keep_fixed_ranges_and_target_the_selected_report() {
     let _env = TestEnv::new("pivot-wps-refresh-keys");
     let mut app = report_app(false);

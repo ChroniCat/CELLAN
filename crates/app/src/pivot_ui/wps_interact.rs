@@ -114,6 +114,55 @@ pub(super) enum PivotCellContext {
     },
 }
 
+fn visible_axis_keys(model: &PivotTableModel, is_row: bool, field: usize) -> Vec<String> {
+    let paths = if is_row {
+        &model.last_meta.row_paths_by_grid_row
+    } else {
+        &model.last_meta.col_paths_by_grid_col
+    };
+    let mut seen = HashSet::new();
+    paths.iter().flatten().filter_map(|path| path.get(field))
+        .filter(|key| seen.insert(key.as_str())).cloned().collect()
+}
+
+/// Both the dialog and grid moves must start with the complete member list.
+/// The distinct cache is in ascending label order, including filtered members.
+/// Establish their ranks before projecting the visible order onto those slots.
+fn manual_axis_order(
+    ext: &AxisFieldExt,
+    visible: &[String],
+    distinct: &[super::DistinctFieldItem],
+    custom_lists: bool,
+) -> Vec<String> {
+    let mut remaining: HashSet<&str> = distinct.iter().map(|it| it.key.as_str()).collect();
+    if ext.sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
+        return ext.manual_order.iter().chain(visible).chain(distinct.iter().map(|it| &it.key))
+            .filter(|key| remaining.remove(key.as_str())).cloned().collect();
+    }
+    let mut full: Vec<_> = distinct.iter().map(|it| it.key.clone()).collect();
+    if custom_lists && full.len() > visible.len()
+        && matches!(ext.sort, FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc)
+    {
+        // Keep the typed numeric/date prefix and the cached collation within each rank.
+        full.sort_by_cached_key(|key| {
+            let text = sheetcore::pivot::member_number(key).is_none();
+            let rank = sheetcore::pivot_engine::custom_list_rank(&member_caption(key));
+            (text, rank.unwrap_or((usize::MAX, 0)))
+        });
+    }
+    if ext.sort == FieldSortMode::PinyinDesc {
+        full.reverse();
+    }
+    let slots: HashSet<&str> = visible.iter().map(String::as_str).collect();
+    let mut replacements = visible.iter().filter(|key| remaining.contains(key.as_str()));
+    for key in &mut full {
+        if slots.contains(key.as_str()) && let Some(next) = replacements.next() {
+            key.clone_from(next);
+        }
+    }
+    full
+}
+
 fn quote_gpd_str(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -843,26 +892,50 @@ impl SheetApp {
     }
 
     pub(crate) fn pivot_filter_keep_or_hide_selected(&mut self, keep_only: bool) {
-        if self.edit_blocked() {
-            return;
-        }
         let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
             return;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         let picked = self.selected_axis_item_keys(pidx, is_row, fi);
         if picked.is_empty() {
             self.status = "请先选中透视表中的行/列项目标签".into();
             return;
         }
-        let model_clone = self.wb.pivots[pidx].clone();
+        let model_clone = Self::clone_pivot_light(&self.wb.pivots[pidx]);
         let axis_field = if is_row {
             model_clone.spec.rows.get(fi).cloned()
         } else {
             model_clone.spec.cols.get(fi).cloned()
         };
         let Some(field) = axis_field else { return };
-        let all_items = self.distinct_items_for_col(&model_clone, field.col, &field.group);
+        let all_items = self.distinct_items_for_col_arc(&model_clone, field.col, &field.group);
         let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
+        let old = if is_row { &model_clone.options.row_ext } else { &model_clone.options.col_ext };
+        let hidden = old.get(fi).map_or(&[][..], |ext| ext.hidden_items.as_slice());
+        // Validate a draft, including the last member left after other filters.
+        // Refusal must not modify the live model or discard an unrelated undo snapshot.
+        let next: Vec<String> = if keep_only {
+            all_items.iter().filter(|it| !member_is_selected(&it.key, &picked_set))
+                .map(|it| it.key.clone()).collect()
+        } else {
+            let saved: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+            let mut next = hidden.to_vec();
+            next.extend(picked.iter().filter(|key| !member_is_selected(key, &saved)).cloned());
+            next
+        };
+        let excluded: HashSet<&str> = next.iter().map(String::as_str).collect();
+        if all_items.iter().all(|it| member_is_selected(&it.key, &excluded))
+            || (!keep_only && visible_axis_keys(&self.wb.pivots[pidx], is_row, fi)
+                .iter().all(|key| member_is_selected(key, &excluded)))
+        {
+            self.status = "至少需要保留一个可见项目，无法隐藏全部项目".into();
+            return;
+        }
+        if next == hidden {
+            return;
+        }
         self.capture_pivot_undo_before();
         let pid = self.wb.pivots[pidx].id;
         self.wb.pivots[pidx].ensure_ext_synced();
@@ -871,26 +944,9 @@ impl SheetApp {
         } else {
             &mut self.wb.pivots[pidx].options.col_ext[fi]
         };
-        if keep_only {
-            ext.hidden_items = all_items
-                .into_iter()
-                .map(|it| it.key)
-                .filter(|k| !member_is_selected(k, &picked_set))
-                .collect();
-            self.recompute_pivot_by_id(pid, "仅保留所选透视项", true);
-        } else {
-            for k in picked {
-                if !ext.hidden_items.iter().any(|h| member_matches(h, &k)) {
-                    ext.hidden_items.push(k);
-                }
-            }
-            if ext.hidden_items.len() >= all_items.len() && !all_items.is_empty() {
-                self.status = "至少需要保留一个可见项目，无法隐藏全部项目".into();
-                self.pivot_ui.pending_undo_pivots_before = None;
-                return;
-            }
-            self.recompute_pivot_by_id(pid, "隐藏所选透视项", true);
-        }
+        ext.hidden_items = next;
+        let label = if keep_only { "仅保留所选透视项" } else { "隐藏所选透视项" };
+        self.recompute_pivot_by_id(pid, label, true);
     }
 
     pub(crate) fn pivot_clear_active_field_filter(&mut self) {
@@ -1069,28 +1125,12 @@ impl SheetApp {
         item_key: &str,
         dir: i8,
     ) {
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         let model = &self.wb.pivots[pidx];
         let pid = model.id;
-        // 按当前透视表显示顺序收集该字段的唯一项列表，保证手动移动与视觉所见一致
-        let mut order: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        if is_row {
-            for p in model.last_meta.row_paths_by_grid_row.iter().flatten() {
-                if let Some(k) = p.get(field_idx)
-                    && seen.insert(k.clone())
-                {
-                    order.push(k.clone());
-                }
-            }
-        } else {
-            for p in model.last_meta.col_paths_by_grid_col.iter().flatten() {
-                if let Some(k) = p.get(field_idx)
-                    && seen.insert(k.clone())
-                {
-                    order.push(k.clone());
-                }
-            }
-        }
+        let mut order = visible_axis_keys(model, is_row, field_idx);
         let Some(pos) = order.iter().position(|k| k == item_key) else {
             return;
         };
@@ -1104,8 +1144,31 @@ impl SheetApp {
         if new_pos == pos {
             return;
         }
+        let snapshot = Self::clone_pivot_light(model);
+        let (fields, extensions) = if is_row {
+            (&snapshot.spec.rows, &snapshot.options.row_ext)
+        } else {
+            (&snapshot.spec.cols, &snapshot.options.col_ext)
+        };
+        let Some(field) = fields.get(field_idx) else { return };
+        let distinct = self.distinct_items_for_col_arc(&snapshot, field.col, &field.group);
+        let ext = extensions.get(field_idx).cloned().unwrap_or_default();
+        let mut full = manual_axis_order(&ext, &order, &distinct, snapshot.options.use_custom_lists);
         let moved = order.remove(pos);
         order.insert(new_pos, moved);
+        // Reorder only the visible slots. Filtered or collapsed members retain
+        // their exact ranks when their labels reappear.
+        let visible: HashSet<&str> = order.iter().map(String::as_str).collect();
+        let mut replacements = order.iter();
+        for key in &mut full {
+            if visible.contains(key.as_str()) {
+                key.clone_from(replacements.next().unwrap());
+            }
+        }
+        if replacements.next().is_some() {
+            self.status = "透视表项目已更改，请刷新后再排序".into();
+            return;
+        }
         self.capture_pivot_undo_before();
         self.wb.pivots[pidx].ensure_ext_synced();
         let ext = if is_row {
@@ -1114,7 +1177,7 @@ impl SheetApp {
             &mut self.wb.pivots[pidx].options.col_ext[field_idx]
         };
         ext.sort = FieldSortMode::Manual;
-        ext.manual_order = order;
+        ext.manual_order = full;
         self.recompute_pivot_by_id(pid, "手动排序透视项", true);
     }
 
@@ -1307,41 +1370,8 @@ impl SheetApp {
             })
             .collect();
 
-        let mut ordered_keys: Vec<String> = Vec::with_capacity(distinct.len());
-        let mut seen: HashSet<String> = HashSet::new();
-        if sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
-            for k in &ext.manual_order {
-                if label_by_key.contains_key(k) && seen.insert(k.clone()) {
-                    ordered_keys.push(k.clone());
-                }
-            }
-        }
-        // 其次按当前透视表渲染出的真实视觉顺序填充（切到手动排序时保持所见即所得，不跳乱顺序）
-        let live_model = &self.wb.pivots[pidx];
-        if is_row {
-            for p in live_model.last_meta.row_paths_by_grid_row.iter().flatten() {
-                if let Some(k) = p.get(field_idx)
-                    && label_by_key.contains_key(k)
-                    && seen.insert(k.clone())
-                {
-                    ordered_keys.push(k.clone());
-                }
-            }
-        } else {
-            for p in live_model.last_meta.col_paths_by_grid_col.iter().flatten() {
-                if let Some(k) = p.get(field_idx)
-                    && label_by_key.contains_key(k)
-                    && seen.insert(k.clone())
-                {
-                    ordered_keys.push(k.clone());
-                }
-            }
-        }
-        for it in &distinct {
-            if seen.insert(it.key.clone()) {
-                ordered_keys.push(it.key.clone());
-            }
-        }
+        let visible = visible_axis_keys(&self.wb.pivots[pidx], is_row, field_idx);
+        let ordered_keys = manual_axis_order(&ext, &visible, &distinct, model_snap.options.use_custom_lists);
         let manual_items: Vec<(String, String)> = ordered_keys
             .into_iter()
             .map(|k| {

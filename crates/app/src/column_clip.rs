@@ -1329,6 +1329,163 @@ mod tests {
     }
 
     #[test]
+    fn merged_full_columns_keep_inherited_and_cleared_formats_through_undo_and_reopen() {
+        let env = TestEnv::new("merged-column-sparse-formats");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut st = app.wb.styles.get(0).clone();
+        st.fill = Some([42, 105, 204]);
+        let blue = app.wb.styles.intern(st);
+        let sh = &mut app.wb.sheets[0];
+        sh.set_col_style(0, blue);
+        sh.set_col_style(7, blue);
+        sh.set(1, 0, num(123.0));
+        sh.merge_range(1, 0, 2, 0);
+        sh.set(4, 0, num(5.0));
+        sh.set(5, 0, num(6.0));
+        sh.set_style(5, 0, 0);
+        sh.set_style(6, 0, 0);
+        sh.set_style(7, 7, 0);
+        sh.set_style(7, 9, blue);
+        let check = |sh: &Sheet, c| {
+            assert_eq!(sh.merge_at(1, c), Some((1, c, 2, c)));
+            assert_eq!(sh.value(4, c), Value::Number(5.0));
+            for row in [4, 7, ROWS - 1] {
+                assert_eq!(sh.style_of(row, c), blue);
+                assert_eq!(sh.explicit_style_of(row, c), None);
+            }
+            for row in [5, 6] {
+                assert_eq!(sh.style_of(row, c), 0);
+                assert_eq!(sh.explicit_style_of(row, c), Some(0));
+            }
+            assert!(sh.styles.len() < 20, "整列不应物化为逐格格式");
+        };
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        for c in [7, 9] {
+            app.sel = (0, c);
+            app.sel_end = (ROWS - 1, c);
+            app.clip_paste(false, None);
+            check(&app.wb.sheets[0], c);
+            app.do_undo(false);
+            let sh = &app.wb.sheets[0];
+            assert!(sh.merge_at(1, c).is_none());
+            assert_eq!(sh.value(4, c), Value::Empty);
+            assert_eq!(sh.style_of(4, c), if c == 7 { blue } else { 0 });
+            assert_eq!(sh.explicit_style_of(7, c), Some(if c == 7 { 0 } else { blue }));
+            app.do_undo(true);
+            check(&app.wb.sheets[0], c);
+        }
+        let path = env.path("merged-columns.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        let sh = &reopened.sheets[0];
+        for c in [0, 7, 9] {
+            assert_eq!(sh.merge_at(1, c), Some((1, c, 2, c)));
+            assert_eq!(sh.value(5, c), Value::Number(6.0));
+            for row in [4, 7, ROWS - 1] {
+                assert_eq!(reopened.styles.get(sh.style_of(row, c)).fill, Some([42, 105, 204]));
+            }
+            for row in [5, 6] {
+                assert_eq!(reopened.styles.get(sh.style_of(row, c)).fill, None);
+            }
+        }
+        assert!(sh.styles.len() < 32);
+    }
+
+    #[test]
+    fn merged_full_columns_reconcile_row_defaults_and_check_explicit_clear_permission() {
+        let _env = TestEnv::new("merged-column-row-formats");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut st = app.wb.styles.get(0).clone();
+        st.fill = Some([42, 105, 204]);
+        st.locked = false;
+        let blue = app.wb.styles.intern(st.clone());
+        st.fill = Some([204, 105, 42]);
+        let red = app.wb.styles.intern(st);
+        let sh = &mut app.wb.sheets[0];
+        sh.set_col_style(0, blue);
+        sh.set_col_style(7, blue);
+        sh.set(1, 0, num(123.0));
+        sh.merge_range(1, 0, 2, 0);
+        sh.set_style(5, 0, 0);
+        sh.set(4, 7, num(99.0));
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        // H is unlocked and has the same column default. Only A6's explicit
+        // clear requires FormatCells, so denial must leave content and merges intact.
+        app.wb.sheets[0].protection = Some(Default::default());
+        app.sel = (0, 7);
+        app.sel_end = (ROWS - 1, 7);
+        app.clip_paste(false, None);
+        assert!(app.status.contains("受保护"), "{}", app.status);
+        assert!(app.undo.undo_label().is_none());
+        assert_eq!(app.wb.sheets[0].value(4, 7), Value::Number(99.0));
+        assert_eq!(app.wb.sheets[0].style_of(5, 7), blue);
+        assert!(app.wb.sheets[0].merge_at(1, 7).is_none());
+
+        app.wb.sheets[0].protection = None;
+        app.wb.sheets[0].set_row_style(8, red);
+        app.wb.sheets.push(Sheet::new("Target"));
+        app.wb.sheets[1].set_row_style(ROWS - 1, red);
+        app.wb.sheets[1].set_col_style(8, blue);
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        app.switch_sheet_view(1);
+        app.sel = (0, 7);
+        app.sel_end = (ROWS - 1, 8);
+        app.clip_paste(false, None);
+        let sh = &app.wb.sheets[1];
+        assert_eq!(sh.merge_at(1, 7), Some((1, 7, 2, 7)), "{}", app.status);
+        assert_eq!(sh.style_of(8, 7), red);
+        assert_eq!(sh.style_of(8, 8), red);
+        assert_eq!(sh.style_of(8, 9), 0);
+        assert_eq!(sh.style_of(7, 8), 0);
+        assert_eq!(sh.style_of(ROWS - 1, 7), blue);
+        assert_eq!(sh.style_of(ROWS - 1, 8), 0);
+        assert_eq!(sh.style_of(ROWS - 1, 9), red);
+        assert!(sh.styles.len() < 20);
+    }
+
+    #[test]
+    fn merged_full_columns_whole_sheet_keeps_sparse_axes_and_cross_book_patterns() {
+        let _env = TestEnv::new("merged-column-whole-sheet");
+        let mut source = Workbook::new_blank();
+        let mut dest = Workbook::new_blank();
+        let pattern = sheetcore::style_ext::FillPattern {
+            kind: "lightGrid".into(),
+            fg_theme: Some((4, 0.25)),
+            bg_indexed: Some(13),
+            ..Default::default()
+        };
+        let src_id = source.styles.intern_with_ext(
+            Default::default(), Default::default(), Some(pattern.clone()), true,
+        );
+        let mut old = dest.styles.get(0).clone();
+        old.bold = true;
+        let old_id = dest.styles.intern(old);
+        source.sheets[0].set_row_style(ROWS - 1, src_id);
+        source.sheets[0].set_col_style(COLS - 1, src_id);
+        source.sheets[0].set_style(ROWS - 1, COLS - 1, 0);
+        dest.sheets[0].set_row_style(1, old_id);
+        dest.sheets[0].set_col_style(1, old_id);
+        dest.copy_full_column_styles_from(0, 0, &source.sheets[0], &source.styles, 0, COLS - 1);
+        let sh = &dest.sheets[0];
+        assert_eq!(sh.style_of(1, 1), 0);
+        let mapped = sh.style_of(ROWS - 1, 0);
+        assert_eq!(mapped, sh.style_of(0, COLS - 1));
+        assert_ne!(mapped, old_id);
+        assert_eq!(dest.styles.pattern_of(mapped), Some(&pattern));
+        assert!(dest.styles.quote_of(mapped));
+        assert_eq!(sh.explicit_style_of(ROWS - 1, COLS - 1), Some(0));
+        assert_eq!(sh.styles.len(), 1);
+    }
+
+    #[test]
     fn full_columns_copy_and_paste_succeed_with_straddling_and_contained_merges() {
         let _env = TestEnv::new("whole-column-merges");
         let ctx = egui::Context::default();
