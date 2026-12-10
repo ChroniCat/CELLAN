@@ -310,6 +310,21 @@ static FRAME_THEME_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static FRAME_ACTIVE_BORDER_COLORREF: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static FRAME_INACTIVE_BORDER_COLORREF: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static MICA_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static DWM_FRAME_EXTENDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MICA_ACTIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 测试专用：在当前线程覆盖 `is_mica_active()` 返回值（传 `None` 恢复真实运行时状态）。
+#[cfg(test)]
+pub(crate) fn set_test_mica_active(active: Option<bool>) {
+    TEST_MICA_ACTIVE.with(|c| c.set(active));
+}
 
 // -----------------------------------------------------------------------------
 // Native Windows Excel-style white thick cross cell selection cursor (HCURSOR)
@@ -1080,6 +1095,136 @@ impl SystemBackdrop {
             _ => None,
         }
     }
+
+    #[inline]
+    pub fn is_mica_family(self) -> bool {
+        matches!(self, Self::Mica | Self::MicaAlt)
+    }
+}
+
+/// Windows 11 22H2 (Build 22621) 是支持 `DWMWA_SYSTEMBACKDROP_TYPE`（Mica / Mica Alt）的最低构建号。
+pub const WIN11_MICA_MIN_BUILD: u32 = 22_621;
+
+#[cfg(windows)]
+fn windows_os_version() -> (u32, u32, u32) {
+    static VER: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    *VER.get_or_init(|| {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+        }
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        let status = unsafe { RtlGetVersion(&mut info) };
+        if status == 0 {
+            (info.dw_major_version, info.dw_minor_version, info.dw_build_number)
+        } else {
+            (0, 0, 0)
+        }
+    })
+}
+
+/// 纯函数判定：给定 OS 主版本/构建号、是否 RDP 会话、是否高对比度，是否允许启用 Win11 Mica 材质。
+#[inline]
+pub(crate) fn win11_mica_supported_for(
+    major: u32,
+    build: u32,
+    is_rdp: bool,
+    high_contrast: bool,
+) -> bool {
+    major >= 10 && build >= WIN11_MICA_MIN_BUILD && !is_rdp && !high_contrast
+}
+
+/// 运行时检测当前环境是否支持 Win11 22H2+ 原生云母（Mica）背景材质：
+/// 要求 Windows 11 Build >= 22621、非远程桌面（RDP）会话且未启用系统高对比度。
+pub fn supports_win11_mica() -> bool {
+    #[cfg(windows)]
+    {
+        let (major, _minor, build) = windows_os_version();
+        let is_rdp = crate::ui_prefs::is_remote_desktop_session();
+        let high_contrast = cached_system_theme().high_contrast;
+        win11_mica_supported_for(major, build, is_rdp, high_contrast)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 返回主窗口当前是否已实际激活 Win11 云母（Mica / Mica Alt）材质（供标题栏与主页左侧栏切换半透明底色）。
+pub fn is_mica_active() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_MICA_ACTIVE.with(|c| c.get()) {
+        return overridden;
+    }
+    #[cfg(windows)]
+    {
+        MICA_ACTIVE.load(Ordering::Acquire)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 根据用户偏好与当前主题解析期望的 Win11 DWM 背景材质（标签页式窗口优先 `MicaAlt`/`DWMSBT_TABBEDWINDOW`）。
+#[allow(dead_code)]
+pub fn preferred_backdrop(mica_enabled: bool, high_contrast: bool) -> SystemBackdrop {
+    if mica_enabled && !high_contrast && supports_win11_mica() {
+        SystemBackdrop::MicaAlt
+    } else {
+        SystemBackdrop::None
+    }
+}
+
+/// 计算指定材质对应的 `DwmExtendFrameIntoClientArea` 边距（启用 Mica/Acrylic 时全玻璃 `{-1,-1,-1,-1}`，否则 `{0,0,0,0}`）。
+#[inline]
+pub(crate) fn dwm_margins_for_backdrop(backdrop: SystemBackdrop, mica_supported: bool) -> [i32; 4] {
+    if mica_supported
+        && matches!(
+            backdrop,
+            SystemBackdrop::Mica | SystemBackdrop::MicaAlt | SystemBackdrop::Acrylic
+        )
+    {
+        [-1, -1, -1, -1]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn extend_hwnd_frame_into_client_area(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    margins: [i32; 4],
+) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    if hwnd.is_null() {
+        return false;
+    }
+    let mar = MARGINS {
+        cxLeftWidth: margins[0],
+        cxRightWidth: margins[1],
+        cyTopHeight: margins[2],
+        cyBottomHeight: margins[3],
+    };
+    let hr = unsafe { DwmExtendFrameIntoClientArea(hwnd, &mar) };
+    hr >= 0
 }
 
 /// 返回主窗口当前是否处于前台激活焦点状态（供标题栏与非活动窗口边框降噪使用）。
@@ -1207,7 +1352,7 @@ fn apply_dwm_border_for_focus(hwnd: windows_sys::Win32::Foundation::HWND, focuse
     }
 }
 
-/// 完整应用 Win11 窗口外框深浅色、圆角、活动/非活动 1px 外框色与系统背景材质（旧版 Windows 自动安全降级）。
+/// 完整应用 Win11 窗口外框深浅色、圆角、活动/非活动 1px 外框色与系统背景材质（旧版 Windows / RDP / 高对比自动安全降级）。
 pub fn apply_frame_theme_with_backdrop(
     dark: bool,
     active_border: egui::Color32,
@@ -1226,6 +1371,7 @@ pub fn apply_frame_theme_with_backdrop(
         FRAME_THEME_CONFIGURED.store(true, Ordering::Release);
         let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
         if hwnd.is_null() {
+            MICA_ACTIVE.store(false, Ordering::Release);
             return false;
         }
         for (attribute, value) in [
@@ -1242,7 +1388,47 @@ pub fn apply_frame_theme_with_backdrop(
             }
         }
         apply_dwm_border_for_focus(hwnd, WINDOW_FOCUSED.load(Ordering::Acquire));
-        set_hwnd_system_backdrop(hwnd, backdrop)
+
+        let wants_glass = matches!(
+            backdrop,
+            SystemBackdrop::Mica | SystemBackdrop::MicaAlt | SystemBackdrop::Acrylic
+        );
+        if wants_glass {
+            let mica_ok = supports_win11_mica();
+            if !mica_ok {
+                MICA_ACTIVE.store(false, Ordering::Release);
+                if DWM_FRAME_EXTENDED.swap(false, Ordering::AcqRel) {
+                    let _ = extend_hwnd_frame_into_client_area(hwnd, [0, 0, 0, 0]);
+                    let _ = set_hwnd_system_backdrop(hwnd, SystemBackdrop::None);
+                }
+                return false;
+            }
+            let margins = dwm_margins_for_backdrop(backdrop, true);
+            let extended = extend_hwnd_frame_into_client_area(hwnd, margins);
+            if !extended {
+                MICA_ACTIVE.store(false, Ordering::Release);
+                return false;
+            }
+            let applied = set_hwnd_system_backdrop(hwnd, backdrop)
+                || (backdrop == SystemBackdrop::MicaAlt
+                    && set_hwnd_system_backdrop(hwnd, SystemBackdrop::Mica));
+            if applied {
+                DWM_FRAME_EXTENDED.store(true, Ordering::Release);
+                MICA_ACTIVE.store(backdrop.is_mica_family(), Ordering::Release);
+                true
+            } else {
+                let _ = extend_hwnd_frame_into_client_area(hwnd, [0, 0, 0, 0]);
+                DWM_FRAME_EXTENDED.store(false, Ordering::Release);
+                MICA_ACTIVE.store(false, Ordering::Release);
+                false
+            }
+        } else {
+            MICA_ACTIVE.store(false, Ordering::Release);
+            if DWM_FRAME_EXTENDED.swap(false, Ordering::AcqRel) {
+                let _ = extend_hwnd_frame_into_client_area(hwnd, [0, 0, 0, 0]);
+            }
+            set_hwnd_system_backdrop(hwnd, backdrop)
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1747,6 +1933,8 @@ unsafe extern "system" fn snap_wndproc(
         SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
         WINDOW_FOCUSED.store(true, Ordering::Release);
         FRAME_THEME_CONFIGURED.store(false, Ordering::Release);
+        MICA_ACTIVE.store(false, Ordering::Release);
+        DWM_FRAME_EXTENDED.store(false, Ordering::Release);
         if let Some(lock) = WAKE_EGUI_CTX.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -2482,6 +2670,47 @@ mod surface_recovery_tests {
         assert!(dark_inactive.r() <= dark_active.r());
     }
 
+    #[test]
+    fn win11_mica_detection_gates_on_build_rdp_and_high_contrast() {
+        // Requires Win11 22H2+ (build >= 22621), non-RDP, and High Contrast disabled.
+        assert!(!win11_mica_supported_for(6, 22_621, false, false));
+        assert!(!win11_mica_supported_for(10, 19_045, false, false));
+        assert!(!win11_mica_supported_for(10, 22_000, false, false));
+        assert!(win11_mica_supported_for(10, 22_621, false, false));
+        assert!(win11_mica_supported_for(10, 26_100, false, false));
+        assert!(!win11_mica_supported_for(10, 22_621, true, false));
+        assert!(!win11_mica_supported_for(10, 22_621, false, true));
+        assert!(!win11_mica_supported_for(10, 26_100, true, true));
+
+        assert!(SystemBackdrop::Mica.is_mica_family());
+        assert!(SystemBackdrop::MicaAlt.is_mica_family());
+        assert!(!SystemBackdrop::None.is_mica_family());
+        assert!(!SystemBackdrop::Auto.is_mica_family());
+        assert!(!SystemBackdrop::Acrylic.is_mica_family());
+
+        assert_eq!(dwm_margins_for_backdrop(SystemBackdrop::Mica, true), [-1, -1, -1, -1]);
+        assert_eq!(dwm_margins_for_backdrop(SystemBackdrop::MicaAlt, true), [-1, -1, -1, -1]);
+        assert_eq!(dwm_margins_for_backdrop(SystemBackdrop::MicaAlt, false), [0, 0, 0, 0]);
+        assert_eq!(dwm_margins_for_backdrop(SystemBackdrop::None, true), [0, 0, 0, 0]);
+        assert_eq!(dwm_margins_for_backdrop(SystemBackdrop::Auto, true), [0, 0, 0, 0]);
+
+        // High Contrast or user opt-out always resolves to SystemBackdrop::None.
+        assert_eq!(preferred_backdrop(false, false), SystemBackdrop::None);
+        assert_eq!(preferred_backdrop(true, true), SystemBackdrop::None);
+        if supports_win11_mica() {
+            assert_eq!(preferred_backdrop(true, false), SystemBackdrop::MicaAlt);
+        } else {
+            assert_eq!(preferred_backdrop(true, false), SystemBackdrop::None);
+        }
+
+        // Thread-local test override works without racing across parallel tests.
+        set_test_mica_active(Some(true));
+        assert!(is_mica_active());
+        set_test_mica_active(Some(false));
+        assert!(!is_mica_active());
+        set_test_mica_active(None);
+    }
+
     #[cfg(windows)]
     #[test]
     fn dwm_system_backdrop_query_set_and_focus_tracking_fallback_safely() {
@@ -2498,6 +2727,7 @@ mod surface_recovery_tests {
 
         // Null handle must gracefully return false / None
         assert!(!set_hwnd_system_backdrop(std::ptr::null_mut(), SystemBackdrop::Mica));
+        assert!(!extend_hwnd_frame_into_client_area(std::ptr::null_mut(), [-1, -1, -1, -1]));
         assert_eq!(query_hwnd_system_backdrop(std::ptr::null_mut()), None);
 
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -2532,11 +2762,16 @@ mod surface_recovery_tests {
         assert!(!hwnd.is_null());
 
         // Safe on both Win11 22H2+ (returns true and reads back) and older Windows (returns false / None)
+        let _ = extend_hwnd_frame_into_client_area(hwnd, [-1, -1, -1, -1]);
+        if set_hwnd_system_backdrop(hwnd, SystemBackdrop::MicaAlt) {
+            assert_eq!(query_hwnd_system_backdrop(hwnd), Some(SystemBackdrop::MicaAlt));
+        }
         if set_hwnd_system_backdrop(hwnd, SystemBackdrop::Mica) {
             assert_eq!(query_hwnd_system_backdrop(hwnd), Some(SystemBackdrop::Mica));
             assert!(set_hwnd_system_backdrop(hwnd, SystemBackdrop::None));
             assert_eq!(query_hwnd_system_backdrop(hwnd), Some(SystemBackdrop::None));
         }
+        let _ = extend_hwnd_frame_into_client_area(hwnd, [0, 0, 0, 0]);
 
         // Verify WM_ACTIVATE updates WINDOW_FOCUSED cleanly via snap_wndproc
         let prev = unsafe {
@@ -2562,5 +2797,7 @@ mod surface_recovery_tests {
         SUBCLASSED_HWND.store(prev_hwnd, Ordering::Release);
         WINDOW_FOCUSED.store(true, Ordering::Release);
         FRAME_THEME_CONFIGURED.store(false, Ordering::Release);
+        MICA_ACTIVE.store(false, Ordering::Release);
+        DWM_FRAME_EXTENDED.store(false, Ordering::Release);
     }
 }

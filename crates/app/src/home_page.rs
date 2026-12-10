@@ -71,7 +71,15 @@ fn draw_home_page(
 ) -> Vec<HomePageAction> {
     let p = ui.painter().clone();
     let pal = theme::palette();
-    p.rect_filled(rect, 0.0, pal.page_bg);
+    let mica_active = crate::win_chrome::is_mica_active();
+    let rail_w = home_rail_width(rect.width());
+    let mini_rail = rail_w < 100.0;
+    let rail = Rect::from_min_max(rect.min, egui::pos2(rect.left() + rail_w, rect.bottom()));
+    let main = Rect::from_min_max(egui::pos2(rail.right(), rect.top()), rect.max);
+
+    // 主区不透明铺底，左侧导航栏在 Win11 Mica 激活时使用半透明云母材质底色以透出桌面材质。
+    p.rect_filled(main, 0.0, pal.page_bg);
+    p.rect_filled(rail, 0.0, pal.rail_bg_mica(mica_active));
     let mut open_wanted: Option<PathBuf> = None;
     let mut pin_wanted: Option<PathBuf> = None;
     let mut remove_wanted: Option<PathBuf> = None;
@@ -83,6 +91,9 @@ fn draw_home_page(
     let mut open_about = false;
     let mut open_options = false;
 
+    let view_id = egui::Id::new("home_page_view_mode");
+    let mut view_mode: u8 = ui.ctx().data(|d| d.get_temp::<u8>(view_id).unwrap_or(0));
+
     if ctx.home_query.is_empty() {
         if let Ok(q) = std::env::var("SC_HOME_QUERY") {
             if !q.is_empty() {
@@ -90,19 +101,15 @@ fn draw_home_page(
             }
         }
     }
-    if ctx.has_open_workbook
-        && ctx.home_query.is_empty()
-        && !ctx.modal_blocking_escape
-        && ui.input(|i| i.key_pressed(egui::Key::Escape))
-    {
-        return_to_wb = true;
+    if !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if view_mode == 1 {
+            view_mode = 0;
+        } else if ctx.has_open_workbook && ctx.home_query.is_empty() {
+            return_to_wb = true;
+        }
     }
 
     // ---------------- 左栏与标题栏共用宽度与底色 ----------------
-    let rail_w = home_rail_width(rect.width());
-    let mini_rail = rail_w < 100.0;
-    let rail = Rect::from_min_max(rect.min, egui::pos2(rect.left() + rail_w, rect.bottom()));
-    p.rect_filled(rail, 0.0, pal.title_bg);
     p.rect_filled(
         Rect::from_min_max(
             egui::pos2(rail.right() - 1.0, rail.top()),
@@ -115,6 +122,7 @@ fn draw_home_page(
         (crate::i18n::pick("主页", "Home"), 0usize),
         (crate::i18n::pick("AI 助手", "AI Assistant"), 3),
         (crate::i18n::pick("局域网协作", "LAN Collab"), 4),
+        (crate::i18n::pick("模板库", "Templates"), 5),
     ];
     let mut open_ai_from_home = false;
     let mut open_members_from_home = false;
@@ -137,7 +145,7 @@ fn draw_home_page(
             Vec2::new(rail_w - rail_pad * 2.0, 38.0),
         );
         let r = ui.interact(row, egui::Id::new(("home_nav", kind)), Sense::click());
-        let active = kind == 0;
+        let active = (kind == 0 && view_mode == 0) || (kind == 5 && view_mode == 1);
         ui_kit::a11y_name(&r, label, true, Some(active));
         let nav_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), !active && r.hovered());
         if active {
@@ -180,6 +188,7 @@ fn draw_home_page(
         match kind {
             3 => ui_icons::draw_mono(&p, ir, Icon::AiSparkle, ic_col),
             4 => ui_icons::draw_mono(&p, ir, Icon::Share, ic_col),
+            5 => ui_icons::draw_mono(&p, ir, Icon::Table, ic_col),
             _ => ui_icons::draw_mono(&p, ir, Icon::Home, ic_col),
         }
         if mini_rail {
@@ -205,8 +214,10 @@ fn draw_home_page(
         ui_kit::tab_focus_ring(ui, &r, row, 8.0, active);
         if r.clicked() {
             match kind {
+                0 => view_mode = 0,
                 3 => open_ai_from_home = true,
                 4 => open_members_from_home = true,
+                5 => view_mode = 1,
                 _ => {}
             }
         }
@@ -383,7 +394,6 @@ fn draw_home_page(
     }
 
     // ---------------- 主区 ----------------
-    let main = Rect::from_min_max(egui::pos2(rail.right(), rect.top()), rect.max);
     let margin = if main.width() < 760.0 || main.height() < 500.0 {
         16.0
     } else {
@@ -393,6 +403,16 @@ fn draw_home_page(
     let left = main.center().x - content_w * 0.5;
     let top = main.top() + margin;
 
+    if view_mode == 1 {
+        let gallery_rect = Rect::from_min_max(
+            egui::pos2(left, top),
+            egui::pos2(left + content_w, (rect.bottom() - margin).max(top + 80.0)),
+        );
+        if let Some(ti) = draw_home_templates_gallery(ui, gallery_rect, pal, &mut view_mode) {
+            new_template = Some(ti);
+            view_mode = 0;
+        }
+    } else {
     let query = ctx.home_query.trim().to_lowercase();
     let filtered: Vec<&HomeRecentEntry> = ctx
         .recent_entries
@@ -614,17 +634,28 @@ fn draw_home_page(
             egui::pos2(sb.left() + 26.0, sb.top() + 2.0),
             egui::pos2(te_right, sb.bottom() - 2.0),
         );
-        let te = egui::TextEdit::singleline(ctx.home_query)
-            .frame(false)
-            .margin(egui::Margin::symmetric(0, 4))
-            .font(FontId::proportional(12.0))
-            .hint_text(
-                egui::RichText::new(crate::i18n::pick("搜索文件名或目录…", "Search file name or folder…"))
+        let te_resp = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(te_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    let hint = egui::RichText::new(crate::i18n::pick(
+                        "搜索文件名或目录…",
+                        "Search file name or folder…",
+                    ))
                     .size(12.0)
-                    .color(pal.text_weak),
-            );
-        let mut te_resp = ui.put(te_rect, te);
-        ui_kit::text_edit_context_menu(ui, &mut te_resp, ctx.home_query, false, false);
+                    .color(pal.text_weak);
+                    ui_kit::singleline_edit(ui, ctx.home_query, |te| {
+                        te.frame(false)
+                            .margin(egui::Margin::symmetric(0, 4))
+                            .desired_width(te_rect.width().max(1.0))
+                            .font(FontId::proportional(12.0))
+                            .hint_text(hint)
+                    })
+                },
+            )
+            .inner;
         if te_resp.has_focus() {
             p.rect_stroke(
                 sb,
@@ -701,8 +732,13 @@ fn draw_home_page(
             14.0,
             pal.text,
         );
+        let show_tpl_btn = query.is_empty() && content_area.width() >= 280.0;
+        let btn_y = cy + if show_icon { 84.0 } else { 50.0 };
         let eb = Rect::from_center_size(
-            egui::pos2(content_area.center().x, cy + if show_icon { 84.0 } else { 50.0 }),
+            egui::pos2(
+                content_area.center().x - if show_tpl_btn { 60.0 } else { 0.0 },
+                btn_y,
+            ),
             Vec2::new(112.0, 32.0),
         );
         let re = ui.interact(eb.intersect(content_area), egui::Id::new("home_empty_new"), Sense::click());
@@ -735,6 +771,38 @@ fn draw_home_page(
                 new_blank = true;
             } else {
                 ctx.home_query.clear();
+            }
+        }
+        if show_tpl_btn {
+            let tb = Rect::from_center_size(
+                egui::pos2(content_area.center().x + 60.0, btn_y),
+                Vec2::new(104.0, 32.0),
+            );
+            let rt = ui.interact(
+                tb.intersect(content_area),
+                egui::Id::new("home_empty_templates"),
+                Sense::click(),
+            );
+            let rt_hov = ui_kit::anim_hover(ui.ctx(), rt.id.with("hov"), rt.hovered());
+            ep.rect(
+                tb,
+                6.0,
+                ui_kit::lerp_color(pal.card_bg, pal.hover, rt_hov),
+                Stroke::new(
+                    1.0_f32,
+                    ui_kit::lerp_color(pal.card_border, pal.accent, rt_hov),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if rt.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tpl_lbl = crate::i18n::pick("模板库", "Templates");
+            ui_kit::paint_medium(&ep, tb.center(), Align2::CENTER_CENTER, tpl_lbl, 12.0, pal.text);
+            ui_kit::a11y_name(&rt, tpl_lbl, true, None);
+            ui_kit::focus_ring(ui, &rt, tb, 6.0);
+            if rt.clicked() {
+                view_mode = 1;
             }
         }
     } else {
@@ -1105,6 +1173,9 @@ fn draw_home_page(
             );
         }
     }
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(view_id, view_mode));
 
     if let Ok(v) = std::env::var("SC_HOME_TEMPLATE") {
         if let Ok(k) = v.parse::<usize>() {
@@ -1143,6 +1214,128 @@ fn draw_home_page(
         actions.push(HomePageAction::OpenDialog);
     }
     actions
+}
+
+/// 主页「模板库」视图：财务与核算精选模板条 + 空白/办公模板网格（响应式折叠 + 纵向滚动，窄矮视口绝不裁切）。
+fn draw_home_templates_gallery(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    pal: theme::ThemePalette,
+    view_mode: &mut u8,
+) -> Option<usize> {
+    let mut picked: Option<usize> = None;
+    let previews = templates::previews();
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::pick("模板库", "Templates"))
+                        .font(ui_kit::ui_bold_in(ui.ctx(), 20.0))
+                        .color(pal.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_kit::secondary_button(
+                        ui,
+                        crate::i18n::pick("返回主页", "Back to Home"),
+                    )
+                    .clicked()
+                    {
+                        *view_mode = 0;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::pick(
+                    "内置真实公式与财务格式的即用模板，点击卡片直接创建工作簿。",
+                    "Ready-to-use spreadsheets with live formulas and financial formatting.",
+                ))
+                .size(12.0)
+                .color(pal.text_weak),
+            );
+            ui.add_space(12.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("home_templates_gallery_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width().max(180.0);
+                    let cols = if avail_w >= 960.0 {
+                        4
+                    } else if avail_w >= 680.0 {
+                        3
+                    } else if avail_w >= 420.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let gap = if cols <= 2 { 10.0 } else { 14.0 };
+                    let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(160.0);
+                    let card_h = if avail_w < 520.0 { 132.0 } else { 144.0 };
+
+                    let mut render_section =
+                        |ui: &mut egui::Ui, heading: &str, indices: &[usize]| {
+                            ui.label(
+                                egui::RichText::new(heading)
+                                    .font(ui_kit::medium_in(ui.ctx(), 13.0))
+                                    .color(pal.text),
+                            );
+                            ui.add_space(8.0);
+                            for row_indices in indices.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                                    for &ti in row_indices {
+                                        let tpl = &templates::ALL[ti];
+                                        let (card_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(card_w, card_h),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui_kit::a11y_name(&resp, tpl.display_name(), true, None);
+                                        let hov_t = ui_kit::anim_toggle(
+                                            ui.ctx(),
+                                            egui::Id::new(("home_gallery_tpl", ti)),
+                                            resp.hovered(),
+                                        );
+                                        paint_template_card_animated(
+                                            ui.painter(),
+                                            ti,
+                                            card_r,
+                                            tpl,
+                                            &previews[ti],
+                                            hov_t,
+                                        );
+                                        ui_kit::focus_ring(ui, &resp, card_r, 10.0);
+                                        let resp = resp.on_hover_text(tpl.subtitle());
+                                        if resp.clicked() {
+                                            picked = Some(ti);
+                                        }
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        };
+
+                    render_section(
+                        ui,
+                        crate::i18n::pick("财务与核算", "Financial & Accounting"),
+                        &templates::FINANCIAL_SHOWCASE_INDICES,
+                    );
+                    ui.add_space(6.0);
+                    render_section(
+                        ui,
+                        crate::i18n::pick("空白与日常办公", "Blank & Operations"),
+                        &templates::GENERAL_TEMPLATE_INDICES,
+                    );
+                });
+        },
+    );
+    picked
 }
 
 fn paint_home_card_shadow(
@@ -1476,13 +1669,24 @@ pub(crate) fn paint_template_card(
     prev: &templates::Preview,
     hovered: bool,
 ) {
+    paint_template_card_animated(p, idx, card, t, prev, if hovered { 1.0 } else { 0.0 });
+}
+
+pub(crate) fn paint_template_card_animated(
+    p: &egui::Painter,
+    idx: usize,
+    card: Rect,
+    t: &templates::Template,
+    prev: &templates::Preview,
+    hover_t: f32,
+) {
+    let hover_t = hover_t.clamp(0.0, 1.0);
     if idx == 0 {
-        paint_home_quick_card(p, 0, card, t.display_name(), if hovered { 1.0 } else { 0.0 });
+        paint_home_quick_card(p, 0, card, t.display_name(), hover_t);
         return;
     }
     let pal = theme::palette();
     let resolved_theme = pal.theme.resolve();
-    let hover_t: f32 = if hovered { 1.0 } else { 0.0 };
     let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
     let draw_card = card.translate(Vec2::new(0.0, lift));
     paint_home_card_shadow(p, pal, draw_card, 10.0, hover_t);
@@ -1514,13 +1718,28 @@ pub(crate) fn paint_template_card(
     let row_h = pv.height() / (rows_n as f32 + 1.0);
     let col_w = pv.width() / cols_n as f32;
     let grid_st = Stroke::new(0.8_f32, pal.grid_line);
-    for (ri, row) in prev.cells.iter().enumerate() {
-        let y0 = pv.top() + ri as f32 * row_h;
-        let y1 = y0 + row_h;
-        for (ci, cell) in row.iter().enumerate() {
-            let x0 = pv.left() + ci as f32 * col_w;
-            let cr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + col_w, y1));
-            let rendered_fill = cell.fill.map(|[r, g, b]| {
+    let tabular_reg = crate::system_fonts::tabular_family_in(
+        p.ctx(),
+        false,
+        egui::FontFamily::Proportional,
+    );
+    let tabular_bold = crate::system_fonts::tabular_family_in(
+        p.ctx(),
+        true,
+        egui::FontFamily::Proportional,
+    );
+
+    let paint_mini_cell = |cr: Rect, cell: &templates::PreviewCell, is_header: bool, is_total: bool| {
+        let rendered_fill = if is_total {
+            Some(if resolved_theme == theme::AppTheme::HighContrast {
+                pal.header_bg
+            } else if resolved_theme == theme::AppTheme::Dark {
+                pal.header_bg.lerp_to_gamma(pal.accent_tint, 0.32)
+            } else {
+                pal.accent_tint.lerp_to_gamma(pal.header_bg, 0.55)
+            })
+        } else {
+            cell.fill.map(|[r, g, b]| {
                 let raw = Color32::from_rgb(r, g, b);
                 match resolved_theme {
                     theme::AppTheme::Dark => {
@@ -1532,7 +1751,7 @@ pub(crate) fn paint_template_card(
                         }
                     }
                     theme::AppTheme::HighContrast => {
-                        if ri == 0 {
+                        if is_header {
                             pal.header_bg
                         } else {
                             pal.grid_bg
@@ -1548,55 +1767,92 @@ pub(crate) fn paint_template_card(
                     }
                     theme::AppTheme::Light | theme::AppTheme::System => raw,
                 }
-            });
-            if let Some(fill_col) = rendered_fill {
-                pv_clip.rect_filled(cr, 0.0, fill_col);
-            }
-            pv_clip.rect_stroke(cr, 0.0, grid_st, egui::StrokeKind::Inside);
-            if !cell.text.is_empty() {
-                let fg = if resolved_theme == theme::AppTheme::HighContrast {
-                    pal.text
-                } else {
-                    match rendered_fill {
-                        Some(fc) => {
-                            let luma = 0.299 * fc.r() as f32
-                                + 0.587 * fc.g() as f32
-                                + 0.114 * fc.b() as f32;
-                            if luma < 140.0 {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(26, 31, 39)
-                            }
+            })
+        };
+        if let Some(fill_col) = rendered_fill {
+            pv_clip.rect_filled(cr, 0.0, fill_col);
+        }
+        pv_clip.rect_stroke(cr, 0.0, grid_st, egui::StrokeKind::Inside);
+        if !cell.text.is_empty() {
+            let fg = if resolved_theme == theme::AppTheme::HighContrast {
+                pal.text
+            } else if is_total {
+                pal.text
+            } else {
+                match rendered_fill {
+                    Some(fc) => {
+                        let luma =
+                            0.299 * fc.r() as f32 + 0.587 * fc.g() as f32 + 0.114 * fc.b() as f32;
+                        if luma < 140.0 {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(26, 31, 39)
                         }
-                        None => pal.default_cell_text,
                     }
-                };
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    cell.text.clone(),
-                    FontId::proportional(if ri == 0 { 9.0 } else { 8.5 }),
-                    fg,
-                );
-                job.wrap = egui::text::TextWrapping::truncate_at_width((cr.width() - 4.0).max(6.0));
-                let g = pv_clip.layout_job(job);
-                let pos = Align2::LEFT_CENTER
-                    .anchor_size(egui::pos2(cr.left() + 2.5, cr.center().y), g.size())
-                    .min;
-                pv_clip.with_clip_rect(cr.intersect(pv_clip.clip_rect())).galley(pos, g, fg);
-            }
+                    None => pal.default_cell_text,
+                }
+            };
+            let font_size = if is_header { 8.5 } else { 8.0 };
+            let font = if cell.is_numeric {
+                FontId::new(
+                    font_size,
+                    if cell.bold || is_total {
+                        tabular_bold.clone()
+                    } else {
+                        tabular_reg.clone()
+                    },
+                )
+            } else if is_header || is_total {
+                ui_kit::medium_in(p.ctx(), font_size)
+            } else {
+                FontId::proportional(font_size)
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(cell.text.clone(), font, fg);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((cr.width() - 4.0).max(6.0));
+            let g = pv_clip.layout_job(job);
+            let (anchor, anchor_pos) = if cell.halign == 3 || (cell.halign == 0 && cell.is_numeric) {
+                (Align2::RIGHT_CENTER, egui::pos2(cr.right() - 2.5, cr.center().y))
+            } else if cell.halign == 2 {
+                (Align2::CENTER_CENTER, cr.center())
+            } else {
+                (Align2::LEFT_CENTER, egui::pos2(cr.left() + 2.5, cr.center().y))
+            };
+            let pos = anchor.anchor_size(anchor_pos, g.size()).min;
+            pv_clip
+                .with_clip_rect(cr.intersect(pv_clip.clip_rect()))
+                .galley(pos, g, fg);
+        }
+    };
+
+    for (ri, row) in prev.cells.iter().enumerate() {
+        let y0 = pv.top() + ri as f32 * row_h;
+        let y1 = y0 + row_h;
+        for (ci, cell) in row.iter().enumerate() {
+            let x0 = pv.left() + ci as f32 * col_w;
+            let cr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + col_w, y1));
+            paint_mini_cell(cr, cell, ri == 0, false);
         }
     }
-    // 末行汇总示意带 + 竖线（主题感知）
+    // 末行汇总带：渲染模板真实格式化汇总数值（主题感知）
     let bot_y = pv.top() + rows_n as f32 * row_h;
-    let bot_r = Rect::from_min_max(egui::pos2(pv.left(), bot_y), pv.max);
-    pv_clip.rect_filled(bot_r, 0.0, pal.header_bg);
-    for ci in 0..cols_n {
-        let x0 = pv.left() + ci as f32 * col_w;
-        pv_clip.rect_stroke(
-            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x0 + col_w, pv.bottom())),
-            0.0,
-            grid_st,
-            egui::StrokeKind::Inside,
-        );
+    if prev.total_row.is_empty() {
+        let bot_r = Rect::from_min_max(egui::pos2(pv.left(), bot_y), pv.max);
+        pv_clip.rect_filled(bot_r, 0.0, pal.header_bg);
+        for ci in 0..cols_n {
+            let x0 = pv.left() + ci as f32 * col_w;
+            pv_clip.rect_stroke(
+                Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x0 + col_w, pv.bottom())),
+                0.0,
+                grid_st,
+                egui::StrokeKind::Inside,
+            );
+        }
+    } else {
+        for (ci, cell) in prev.total_row.iter().take(cols_n).enumerate() {
+            let x0 = pv.left() + ci as f32 * col_w;
+            let cr = Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x0 + col_w, pv.bottom()));
+            paint_mini_cell(cr, cell, false, true);
+        }
     }
     p.rect_stroke(
         pv,
@@ -1605,14 +1861,37 @@ pub(crate) fn paint_template_card(
         egui::StrokeKind::Inside,
     );
     let label_y = pv.bottom() + (draw_card.bottom() - pv.bottom()) * 0.5;
-    ui_kit::paint_medium(
+    let show_badge = t.category() == templates::TemplateCategory::Finance && draw_card.width() >= 170.0;
+    let badge_w = if show_badge {
+        if crate::i18n::is_en() { 46.0 } else { 34.0 }
+    } else {
+        0.0
+    };
+    let title_rect = Rect::from_min_max(
+        egui::pos2(draw_card.left() + 14.0, pv.bottom() + 2.0),
+        egui::pos2(draw_card.right() - 12.0 - if show_badge { badge_w + 6.0 } else { 0.0 }, draw_card.bottom() - 2.0),
+    );
+    paint_fitted_label(
         p,
-        egui::pos2(draw_card.left() + 14.0, label_y),
-        Align2::LEFT_CENTER,
+        title_rect,
         t.display_name(),
-        14.0,
+        ui_kit::medium_in(p.ctx(), 13.0),
         pal.text,
     );
+    if show_badge {
+        let badge_r = Rect::from_center_size(
+            egui::pos2(draw_card.right() - 12.0 - badge_w * 0.5, label_y),
+            Vec2::new(badge_w, 18.0),
+        );
+        p.rect_filled(badge_r, 9.0, pal.accent_tint);
+        p.text(
+            badge_r.center(),
+            Align2::CENTER_CENTER,
+            t.category_badge(),
+            ui_kit::medium_in(p.ctx(), 10.0),
+            pal.accent,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1987,5 +2266,169 @@ mod tests {
         assert!(!hc_blur, "HighContrast mode must omit card shadows");
 
         theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn home_left_rail_uses_mica_tint_when_active_and_opaque_fallback_otherwise() {
+        fn find_rail_fill(shapes: &[egui::epaint::Shape], rail_w: f32) -> Option<Color32> {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Rect(rs)
+                        if (rs.rect.left() - 0.0).abs() < 1.0
+                            && (rs.rect.width() - rail_w).abs() < 1.0
+                            && rs.rect.height() >= 600.0
+                            && rs.fill != Color32::TRANSPARENT =>
+                    {
+                        return Some(rs.fill);
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        if let Some(c) = find_rail_fill(v, rail_w) {
+                            return Some(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let orig = theme::current_theme();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let run_once = |th: theme::AppTheme, mica: bool| -> Color32 {
+            theme::set_current_theme(th);
+            crate::win_chrome::set_test_mica_active(Some(mica));
+            let egui_ctx = egui::Context::default();
+            let mut query = String::new();
+            let mut thumbs = HashMap::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut hctx = HomePageCtx {
+                                has_open_workbook: false,
+                                modal_blocking_escape: false,
+                                home_query: &mut query,
+                                recent_entries: &[],
+                                home_thumbs: &mut thumbs,
+                            };
+                            let _ = show_home_page(ui, &mut hctx);
+                        });
+                },
+            );
+            crate::win_chrome::set_test_mica_active(None);
+            out.shapes
+                .iter()
+                .find_map(|cs| find_rail_fill(std::slice::from_ref(&cs.shape), 224.0))
+                .expect("home left rail fill rect must be painted")
+        };
+
+        for th in [theme::AppTheme::Light, theme::AppTheme::Dark, theme::AppTheme::HighContrast] {
+            let pal = theme::palette_for(th);
+            assert_eq!(run_once(th, false), pal.title_bg);
+            let mica_fill = run_once(th, true);
+            assert_eq!(mica_fill, pal.rail_bg_mica(true));
+            if th == theme::AppTheme::HighContrast {
+                assert_eq!(mica_fill.a(), 255);
+            } else {
+                assert!(mica_fill.a() < 255, "{th:?} rail must be translucent when Mica is active");
+            }
+        }
+        theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn home_templates_nav_opens_responsive_financial_gallery_and_launches_template() {
+        use egui::accesskit::Role;
+
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut query = String::new();
+        let mut thumbs = HashMap::new();
+
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let run_frame = |size: Vec2, events: Vec<egui::Event>, query: &mut String, thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
+            let mut acts = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut hctx = HomePageCtx {
+                                has_open_workbook: false,
+                                modal_blocking_escape: false,
+                                home_query: query,
+                                recent_entries: &[],
+                                home_thumbs: thumbs,
+                            };
+                            acts = show_home_page(ui, &mut hctx);
+                        });
+                },
+            );
+            (out, acts)
+        };
+
+        let find_btn = |out: &egui::FullOutput, label: &str| -> egui::Pos2 {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            let node = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing Home button `{label}`"));
+            let b = node.bounds().unwrap();
+            egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+
+        // 1. Click left-rail "模板库" to enter the financial template gallery view.
+        let _ = run_frame(Vec2::new(1280.0, 800.0), Vec::new(), &mut query, &mut thumbs);
+        let (out_home, _) = run_frame(Vec2::new(1280.0, 800.0), Vec::new(), &mut query, &mut thumbs);
+        let tpl_nav = find_btn(&out_home, "模板库");
+        let _ = run_frame(Vec2::new(1280.0, 800.0), click(tpl_nav), &mut query, &mut thumbs);
+        let (out_gal, _) = run_frame(Vec2::new(1280.0, 800.0), Vec::new(), &mut query, &mut thumbs);
+
+        // 2. Verify all 4 financial showcase templates are exposed as interactive cards.
+        for &idx in &templates::FINANCIAL_SHOWCASE_INDICES {
+            let _ = find_btn(&out_gal, templates::ALL[idx].display_name());
+        }
+
+        // 3. Narrow & short viewport renders cleanly without panicking or clipping scroll view.
+        let _ = run_frame(Vec2::new(520.0, 360.0), Vec::new(), &mut query, &mut thumbs);
+
+        // 4. Click "月度收支预算表" (idx 3) and verify CreateFromTemplate(3) is emitted.
+        let (out_gal2, _) = run_frame(Vec2::new(1280.0, 800.0), Vec::new(), &mut query, &mut thumbs);
+        let budget_pos = find_btn(&out_gal2, "月度收支预算表");
+        let (_, acts) = run_frame(Vec2::new(1280.0, 800.0), click(budget_pos), &mut query, &mut thumbs);
+        assert!(
+            acts.iter().any(|a| matches!(a, HomePageAction::CreateFromTemplate(3))),
+            "clicking 月度收支预算表 must emit CreateFromTemplate(3)"
+        );
     }
 }

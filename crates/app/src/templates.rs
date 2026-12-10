@@ -4,10 +4,22 @@ use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::style::{Border, CellStyle};
 use std::sync::OnceLock;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateCategory {
+    Blank,
+    Finance,
+    Operations,
+}
+
 pub struct Template {
     pub name: &'static str,
     pub build: fn() -> Workbook,
 }
+
+/// 首页模板库优先展示的财务与核算模板索引（月度收支预算表、费用报销单、销售业绩统计表、库存进销存台账）。
+pub const FINANCIAL_SHOWCASE_INDICES: [usize; 4] = [3, 4, 2, 5];
+/// 其余空白与日常办公模板索引（空白工作簿、项目进度计划表、员工考勤统计表）。
+pub const GENERAL_TEMPLATE_INDICES: [usize; 3] = [0, 1, 6];
 
 impl Template {
     pub fn display_name(&self) -> &'static str {
@@ -23,6 +35,37 @@ impl Template {
             "库存进销存台账" => "Inventory Ledger",
             "员工考勤统计表" => "Attendance Tracker",
             other => other,
+        }
+    }
+
+    pub fn category(&self) -> TemplateCategory {
+        match self.name {
+            "空白工作簿" => TemplateCategory::Blank,
+            "月度收支预算表" | "费用报销单" | "销售业绩统计表" | "库存进销存台账" => {
+                TemplateCategory::Finance
+            }
+            _ => TemplateCategory::Operations,
+        }
+    }
+
+    pub fn category_badge(&self) -> &'static str {
+        match self.category() {
+            TemplateCategory::Blank => crate::i18n::pick("空白", "Blank"),
+            TemplateCategory::Finance => crate::i18n::pick("财务", "Finance"),
+            TemplateCategory::Operations => crate::i18n::pick("办公", "Office"),
+        }
+    }
+
+    pub fn subtitle(&self) -> &'static str {
+        match self.name {
+            "空白工作簿" => crate::i18n::pick("新建干净的工作表", "Start with a clean workbook"),
+            "项目进度计划表" => crate::i18n::pick("自动工期 · 进度状态汇总", "Auto duration & status rollup"),
+            "销售业绩统计表" => crate::i18n::pick("达成率 · 环比增长分析", "Target rate & MoM growth"),
+            "月度收支预算表" => crate::i18n::pick("预算对比 · 差额与超支提醒", "Budget vs. actual & variance"),
+            "费用报销单" => crate::i18n::pick("税额拆分 · 人民币大写汇总", "Tax split & RMB uppercase total"),
+            "库存进销存台账" => crate::i18n::pick("自动结存 · 库存金额预警", "Stock balance & valuation alerts"),
+            "员工考勤统计表" => crate::i18n::pick("出勤率 · 全勤自动统计", "Attendance rate & rollup"),
+            _ => "",
         }
     }
 }
@@ -504,12 +547,43 @@ fn attendance_sheet() -> Workbook {
 
 pub struct Preview {
     pub cells: Vec<Vec<PreviewCell>>,
+    pub total_row: Vec<PreviewCell>,
 }
 
 pub struct PreviewCell {
     pub text: String,
     pub fill: Option<[u8; 3]>,
     pub bold: bool,
+    pub halign: u8,
+    pub is_numeric: bool,
+}
+
+fn preview_columns_for(idx: usize) -> ([u32; 4], u32) {
+    // Pick the 4 most informative columns (label + key financial/metric figures) plus the real summary row.
+    match idx {
+        1 => ([1, 2, 6, 7], 7), // 项目进度计划表：任务名称、负责人、完成进度、状态
+        2 => ([0, 2, 3, 4], 6), // 销售业绩统计表：区域、目标业绩、实际完成、达成率
+        3 => ([0, 2, 3, 5], 7), // 月度收支预算表：分类、预算金额、实际金额、执行率
+        4 => ([2, 4, 6, 7], 6), // 费用报销单：费用类别、不含税金额、税额、价税合计
+        5 => ([1, 6, 8, 9], 6), // 库存进销存台账：货品名称、结存数量、库存金额、库存状态
+        6 => ([1, 3, 4, 7], 6), // 员工考勤统计表：姓名、应出勤、实出勤、出勤率
+        _ => ([0, 1, 2, 3], 0),
+    }
+}
+
+fn sample_preview_cell(wb: &Workbook, r: u32, c: u32) -> PreviewCell {
+    let sh = &wb.sheets[0];
+    let text = sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, r, c);
+    let st = wb.styles.get(sh.style_of(r, c));
+    let is_numeric = matches!(sh.value(r, c), Value::Number(_))
+        || crate::system_fonts::is_tabular_numeric_display(&text);
+    PreviewCell {
+        text,
+        fill: st.fill,
+        bold: st.bold,
+        halign: st.halign,
+        is_numeric,
+    }
 }
 
 pub fn previews() -> &'static [Preview] {
@@ -518,28 +592,44 @@ pub fn previews() -> &'static [Preview] {
         (0..ALL.len())
             .map(|i| {
                 let wb = build(i);
-                let sh = &wb.sheets[0];
-                let mut rows = Vec::new();
-                for r in 0..3 {
-                    let mut row = Vec::new();
-                    for c in 0..4 {
-                        let text = sheetcore::style::format_cell_display(
-                            sh,
-                            &wb.styles,
-                            wb.date_system,
-                            r,
-                            c,
-                        );
-                        let st = wb.styles.get(sh.style_of(r, c));
-                        row.push(PreviewCell {
-                            text,
-                            fill: st.fill,
-                            bold: st.bold,
-                        });
-                    }
-                    rows.push(row);
+                if i == 0 {
+                    let empty_row = || {
+                        (0..4)
+                            .map(|_| PreviewCell {
+                                text: String::new(),
+                                fill: None,
+                                bold: false,
+                                halign: 0,
+                                is_numeric: false,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    return Preview {
+                        cells: vec![empty_row(), empty_row(), empty_row()],
+                        total_row: Vec::new(),
+                    };
                 }
-                Preview { cells: rows }
+                let (cols, total_r) = preview_columns_for(i);
+                // Row 1 = table header, Rows 2..4 = first two real data rows, plus real summary row.
+                let mut rows = Vec::with_capacity(3);
+                for r in [1u32, 2, 3] {
+                    rows.push(cols.iter().map(|&c| sample_preview_cell(&wb, r, c)).collect());
+                }
+                let mut total_row: Vec<PreviewCell> = cols
+                    .iter()
+                    .map(|&c| sample_preview_cell(&wb, total_r, c))
+                    .collect();
+                // Ensure the first column of the total row shows the summary label (e.g. 合计 / 汇总)
+                // when col 0 was omitted from the 4-column preview slice.
+                if let Some(first) = total_row.first_mut() {
+                    if first.text.trim().is_empty() {
+                        first.text = sample_preview_cell(&wb, total_r, 0).text;
+                    }
+                }
+                Preview {
+                    cells: rows,
+                    total_row,
+                }
             })
             .collect()
     })
@@ -582,5 +672,37 @@ mod tests {
         let fallback = build(99);
         assert_eq!(fallback.sheets.len(), 1);
         assert!(fallback.sheets[0].is_empty());
+    }
+
+    #[test]
+    fn financial_showcase_indices_and_previews_expose_formatted_numeric_totals() {
+        let mut covered: Vec<usize> = FINANCIAL_SHOWCASE_INDICES
+            .iter()
+            .chain(GENERAL_TEMPLATE_INDICES.iter())
+            .copied()
+            .collect();
+        covered.sort_unstable();
+        covered.dedup();
+        assert_eq!(covered, (0..ALL.len()).collect::<Vec<_>>());
+
+        let prevs = previews();
+        assert_eq!(prevs.len(), ALL.len());
+        for &idx in &FINANCIAL_SHOWCASE_INDICES {
+            let tpl = &ALL[idx];
+            assert_eq!(tpl.category(), TemplateCategory::Finance);
+            assert!(!tpl.subtitle().is_empty());
+            let pv = &prevs[idx];
+            assert_eq!(pv.cells.len(), 3);
+            assert_eq!(pv.total_row.len(), 4);
+            let has_tabular_total = pv
+                .total_row
+                .iter()
+                .any(|c| c.is_numeric && crate::system_fonts::is_tabular_numeric_display(&c.text));
+            assert!(
+                has_tabular_total,
+                "financial template {} preview total_row must include formatted tabular figure",
+                tpl.name
+            );
+        }
     }
 }

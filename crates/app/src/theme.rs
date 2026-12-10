@@ -406,6 +406,41 @@ impl ThemePalette {
         }
     }
 
+    /// Win11 Mica-aware translucent title bar surface.
+    /// Returns a subtle gamma-premultiplied translucent tint when `mica_active` is enabled on non-HighContrast themes,
+    /// and falls back to exact opaque `self.title_bg` otherwise.
+    #[allow(dead_code)]
+    pub fn title_bg_mica(self, mica_active: bool) -> Color32 {
+        let resolved = self.theme.resolve();
+        if !mica_active || resolved == AppTheme::HighContrast {
+            return self.title_bg;
+        }
+        let opacity = match resolved {
+            AppTheme::Light | AppTheme::System => 0.82,
+            AppTheme::EyeCare => 0.85,
+            AppTheme::Dark => 0.80,
+            AppTheme::HighContrast => 1.0,
+        };
+        self.title_bg.gamma_multiply(opacity)
+    }
+
+    /// Win11 Mica-aware translucent navigation rail surface (Home left rail).
+    /// Slightly denser than `title_bg_mica` for crisp sidebar readability, falling back to exact
+    /// opaque `self.title_bg` when Mica is inactive or High Contrast is active.
+    pub fn rail_bg_mica(self, mica_active: bool) -> Color32 {
+        let resolved = self.theme.resolve();
+        if !mica_active || resolved == AppTheme::HighContrast {
+            return self.title_bg;
+        }
+        let opacity = match resolved {
+            AppTheme::Light | AppTheme::System => 0.87,
+            AppTheme::EyeCare => 0.89,
+            AppTheme::Dark => 0.85,
+            AppTheme::HighContrast => 1.0,
+        };
+        self.title_bg.gamma_multiply(opacity)
+    }
+
     /// Theme-aware floating card shadow color.
     pub fn shadow_color(self) -> Color32 {
         match self.theme.resolve() {
@@ -1054,5 +1089,61 @@ mod tests {
         }
         set_test_system_theme(None);
         apply_app_theme(&ctx, AppTheme::Light);
+    }
+
+    #[test]
+    fn mica_title_and_rail_surfaces_fallback_opaquely_and_preserve_contrast() {
+        for accent in AppAccent::ALL {
+            for theme in AppTheme::ALL {
+                let p = palette_for_accent(theme, accent);
+                // When Mica is inactive, both helpers must return exact opaque `title_bg`.
+                assert_eq!(p.title_bg_mica(false), p.title_bg);
+                assert_eq!(p.rail_bg_mica(false), p.title_bg);
+                assert_eq!(p.title_bg_mica(false).a(), 255);
+                assert_eq!(p.rail_bg_mica(false).a(), 255);
+
+                let t_mica = p.title_bg_mica(true);
+                let r_mica = p.rail_bg_mica(true);
+                if theme == AppTheme::HighContrast {
+                    assert_eq!(t_mica, p.title_bg);
+                    assert_eq!(r_mica, p.title_bg);
+                    assert_eq!(t_mica.a(), 255);
+                    assert_eq!(r_mica.a(), 255);
+                } else {
+                    assert!(
+                        t_mica.a() > 0 && t_mica.a() < 255,
+                        "{theme:?} title_bg_mica(true) must be translucent, got {t_mica:?}"
+                    );
+                    assert!(
+                        r_mica.a() > 0 && r_mica.a() < 255,
+                        "{theme:?} rail_bg_mica(true) must be translucent, got {r_mica:?}"
+                    );
+                    // Rail tint should be at least as dense as title bar for comfortable reading.
+                    assert!(r_mica.a() >= t_mica.a());
+                    // Must be valid premultiplied sRGBA so egui never flashes white/black.
+                    for c in [t_mica, r_mica] {
+                        assert!(c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a());
+                    }
+                    // Composited over representative Win11 Mica backdrop preserves WCAG contrast.
+                    let backdrop = if theme.is_dark() {
+                        Color32::from_rgb(32, 32, 36)
+                    } else {
+                        Color32::from_rgb(236, 239, 244)
+                    };
+                    for surface in [backdrop.blend(t_mica), backdrop.blend(r_mica)] {
+                        assert!(
+                            contrast(p.text, surface) >= 7.0,
+                            "{theme:?}/{accent:?} text over Mica surface contrast too low ({:.2})",
+                            contrast(p.text, surface)
+                        );
+                        assert!(
+                            contrast(p.text_weak, surface) >= 4.5,
+                            "{theme:?}/{accent:?} text_weak over Mica surface contrast too low ({:.2})",
+                            contrast(p.text_weak, surface)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

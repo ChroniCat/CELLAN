@@ -62,6 +62,10 @@ pub struct UiPrefs {
     pub grid_density: u8,
     /// 单行精简功能区模式开关。
     pub compact_ribbon: bool,
+    /// 财务等宽数字排版开关（默认开启：纯数值/货币/百分比/日期单元格采用等宽数字纵向对齐）。
+    pub tabular_nums: bool,
+    /// Win11 原生云母（Mica）透明材质开关（默认开启；旧版 Windows、RDP 与高对比度自动安全降级）。
+    pub mica_backdrop: bool,
     /// 全局界面缩放百分比（预设 100 / 110 / 125 / 150，安全夹紧 90..=150）。
     pub ui_scale_pct: u16,
     /// 记忆的窗口位置与尺寸（逻辑像素）及最大化状态。
@@ -110,6 +114,8 @@ impl Default for UiPrefs {
             paper_canvas_in_dark: false,
             grid_density: 1,
             compact_ribbon: false,
+            tabular_nums: true,
+            mica_backdrop: true,
             ui_scale_pct: UI_SCALE_DEFAULT_PCT,
             win_x: None,
             win_y: None,
@@ -458,6 +464,8 @@ impl UiPrefs {
                     }
                 }
                 "compact_ribbon" => me.compact_ribbon = v == "1",
+                "tabular_nums" => me.tabular_nums = v == "1",
+                "mica_backdrop" => me.mica_backdrop = v == "1",
                 "ui_scale_pct" => {
                     if let Ok(n) = v.parse::<u16>() {
                         me.ui_scale_pct = clamp_ui_scale_pct(n);
@@ -550,6 +558,16 @@ impl UiPrefs {
             "compact_ribbon=1\n"
         } else {
             "compact_ribbon=0\n"
+        });
+        text.push_str(if self.tabular_nums {
+            "tabular_nums=1\n"
+        } else {
+            "tabular_nums=0\n"
+        });
+        text.push_str(if self.mica_backdrop {
+            "mica_backdrop=1\n"
+        } else {
+            "mica_backdrop=0\n"
         });
         let _ = std::fs::write(p, text);
     }
@@ -1058,5 +1076,40 @@ mod view_tests {
         let got = UiPrefs::load_from(&file);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.name_onboarded);
+    }
+
+    #[test]
+    fn tabular_nums_and_mica_backdrop_roundtrip_and_keep_legacy_ini_compat() {
+        let dir = crate::test_env::scratch("ui-prefs-mica-tnum");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+
+        // Defaults must be enabled for both financial tabular numerals and Win11 Mica backdrop.
+        let def = UiPrefs::default();
+        assert!(def.tabular_nums);
+        assert!(def.mica_backdrop);
+
+        // Legacy ui.ini lacking the new keys must default both flags to `true`.
+        std::fs::write(&file, "theme=2\ncompact_ribbon=1\n").unwrap();
+        let legacy = UiPrefs::load_from(&file);
+        assert_eq!(legacy.theme, 2);
+        assert!(legacy.compact_ribbon);
+        assert!(legacy.tabular_nums);
+        assert!(legacy.mica_backdrop);
+
+        // Roundtrip all four boolean combinations.
+        for (tnum, mica) in [(false, false), (true, false), (false, true), (true, true)] {
+            let prefs = UiPrefs {
+                tabular_nums: tnum,
+                mica_backdrop: mica,
+                ..UiPrefs::default()
+            };
+            prefs.save_to(&file);
+            let loaded = UiPrefs::load_from(&file);
+            assert_eq!(loaded.tabular_nums, tnum);
+            assert_eq!(loaded.mica_backdrop, mica);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

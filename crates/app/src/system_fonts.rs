@@ -39,6 +39,7 @@ fn file_candidates(name: &str) -> Vec<&'static str> {
         "timesnewroman" | "times" => vec!["times.ttf"],
         "cambria" => vec!["cambria.ttc"],
         "consolas" => vec!["consola.ttf"],
+        "cascadiamono" | "cascadiacode" => vec!["CascadiaMono.ttf"],
         "segoeui" => vec!["segoeui.ttf"],
         "verdana" => vec!["verdana.ttf"],
         "tahoma" => vec!["tahoma.ttf"],
@@ -341,10 +342,177 @@ struct ActiveFonts {
     generation: u64,
     regular: HashSet<String>,
     bold: HashSet<String>,
+    has_tabular: bool,
+    has_tabular_bold: bool,
 }
 
 thread_local! {
     static ACTIVE: std::cell::RefCell<ActiveFonts> = Default::default();
+}
+
+/// 财务等宽数字常规字族名称（由 `enrich_ui_families` 自动注册，支持零回退 panic 降级）。
+pub const CELL_TABULAR_FAMILY: &str = "cell-tabular";
+/// 财务等宽数字粗体字族名称（与常规字族保持相同字宽以对齐小数点与千分位）。
+pub const CELL_TABULAR_BOLD_FAMILY: &str = "cell-tabular-bold";
+
+pub fn tabular_family() -> egui::FontFamily {
+    egui::FontFamily::Name(CELL_TABULAR_FAMILY.into())
+}
+
+pub fn tabular_bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name(CELL_TABULAR_BOLD_FAMILY.into())
+}
+
+#[allow(dead_code)]
+pub fn is_tabular_loaded(bold: bool) -> bool {
+    ACTIVE.with(|state| {
+        let st = state.borrow();
+        if bold {
+            st.has_tabular_bold
+        } else {
+            st.has_tabular
+        }
+    })
+}
+
+/// 在给定 `egui::Context` 中安全解析财务等宽数字字族；若当前上下文尚未注册 `cell-tabular`
+/// （例如裸 `egui::Context::default()` 单元测试），则无痛回退到 `fallback`，杜绝 `FontFamily not bound` panic。
+pub fn tabular_family_in(
+    ctx: &egui::Context,
+    bold: bool,
+    fallback: egui::FontFamily,
+) -> egui::FontFamily {
+    let target = if bold {
+        tabular_bold_family()
+    } else {
+        tabular_family()
+    };
+    let ctx_rev = ctx.data(|d| d.get_temp::<u64>(revision_id()));
+    let cached_hit = ctx_rev.is_some_and(|rev| {
+        ACTIVE.with(|slot| {
+            let st = slot.borrow();
+            st.revision == rev && if bold { st.has_tabular_bold } else { st.has_tabular }
+        })
+    });
+    if cached_hit || ctx.fonts(|f| f.families().contains(&target)) {
+        target
+    } else {
+        fallback
+    }
+}
+
+/// 判断已格式化的单元格显示文本是否适合采用财务等宽数字排版：
+/// - 匹配纯数值、货币（`¥ 1,284,500.00`、`USD 1,234.50`、`HK$ 8,800.00`）、会计括号负数（`(12,345.67)`）、
+///   百分比/千分比（`+18.4%`、`12.5‰`）、科学计数法（`1.23E+08`）以及纯数字日期/时间（`2026-12-11`、`09:30:00`）；
+/// - 严格排除中英文文本、含中文单位/日期（`2026年12月`、`1,000 元`）、编号（`SKU-001`、`Q1 2026`）与公式错误（`#DIV/0!`）。
+pub fn is_tabular_numeric_display(s: &str) -> bool {
+    const CURRENCY_CODES: &[&str] = &[
+        "USD", "CNY", "RMB", "EUR", "GBP", "JPY", "HKD", "TWD", "AUD", "CAD", "CHF", "SGD",
+        "KRW", "INR", "MYR", "THB", "US$", "HK$", "NT$", "CA$", "AU$", "NZ$", "CN¥", "JP¥",
+    ];
+
+    fn trim_ws(t: &str) -> &str {
+        t.trim_matches(|c: char| c.is_whitespace() || c == '\u{00A0}')
+    }
+    let mut body = trim_ws(s);
+    if body.is_empty() {
+        return false;
+    }
+
+    // Strip optional trailing ISO currency code separated by whitespace (e.g. "1,284.50 USD").
+    if let Some((head, tail)) = body.rsplit_once(|c: char| c.is_whitespace() || c == '\u{00A0}') {
+        if CURRENCY_CODES.contains(&tail) {
+            body = trim_ws(head);
+        }
+    }
+
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut has_digit = false;
+    let mut prev_was_digit = false;
+
+    while i < bytes.len() {
+        // Optional currency code at start or after whitespace / '(' / sign.
+        let at_code_boundary = i == 0
+            || matches!(
+                body[..i].chars().next_back(),
+                Some(' ' | '\u{00A0}' | '(' | '+' | '-' | '−')
+            );
+        if at_code_boundary {
+            let rest = &body[i..];
+            if let Some(&code) = CURRENCY_CODES.iter().find(|&&code| {
+                rest.starts_with(code)
+                    && match rest[code.len()..].chars().next() {
+                        None => false,
+                        Some(next) => {
+                            code.ends_with('$')
+                                || code.ends_with('¥')
+                                || next.is_whitespace()
+                                || next == '\u{00A0}'
+                                || next.is_ascii_digit()
+                                || matches!(next, '+' | '-' | '−' | '(' | '.')
+                        }
+                    }
+            }) {
+                i += code.len();
+                prev_was_digit = false;
+                continue;
+            }
+        }
+
+        let ch = body[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch.is_ascii_digit() {
+            has_digit = true;
+            prev_was_digit = true;
+            i += ch_len;
+            continue;
+        }
+        if matches!(
+            ch,
+            ',' | '.'
+                | '+'
+                | '-'
+                | '−'
+                | '('
+                | ')'
+                | '%'
+                | '‰'
+                | '/'
+                | ':'
+                | ' '
+                | '\u{00A0}'
+                | '$'
+                | '¥'
+                | '￥'
+                | '€'
+                | '£'
+                | '₩'
+                | '₹'
+                | '₽'
+                | '฿'
+        ) {
+            prev_was_digit = false;
+            i += ch_len;
+            continue;
+        }
+        if matches!(ch, 'e' | 'E') && prev_was_digit {
+            let after = &bytes[i + 1..];
+            let exp_digit_ok = match after.first() {
+                Some(b'+' | b'-') => after.get(1).is_some_and(u8::is_ascii_digit),
+                Some(b) => b.is_ascii_digit(),
+                None => false,
+            };
+            if exp_digit_ok {
+                prev_was_digit = false;
+                i += 1;
+                continue;
+            }
+        }
+        return false;
+    }
+
+    has_digit
 }
 
 pub fn is_bold_loaded(name: &str) -> bool {
@@ -391,6 +559,59 @@ fn ui_segoe_semibold() -> Option<std::sync::Arc<FontData>> {
 fn ui_segoe_italic() -> Option<std::sync::Arc<FontData>> {
     static DATA: OnceLock<Option<std::sync::Arc<FontData>>> = OnceLock::new();
     DATA.get_or_init(|| load_ttf_face("segoeuii.ttf", 0)).clone()
+}
+
+struct TabularSystemFonts {
+    regular: Option<std::sync::Arc<FontData>>,
+    bold: Option<std::sync::Arc<FontData>>,
+}
+
+fn load_ttf_face_synthetic_bold(file: &'static str, idx: u32) -> Option<std::sync::Arc<FontData>> {
+    let bytes = file_bytes(file)?;
+    let n = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
+    let index = if idx < n { idx } else { 0 };
+    ttf_parser::Face::parse(bytes, index).ok()?;
+    Some(std::sync::Arc::new(FontData {
+        synthetic_bold: true,
+        font: std::borrow::Cow::Borrowed(bytes),
+        index,
+        tweak: Default::default(),
+    }))
+}
+
+/// 按匹配对加载 Windows 清晰等宽数字系统字体（`CascadiaMono.ttf` → `consola.ttf`/`consolab.ttf` → `cour.ttf`/`courbd.ttf`），
+/// 保持常规与粗体同行字宽一致，且跨帧复用同一 `Arc<FontData>` 指针避免 `update_definitions_in_place` 重复比对。
+fn sys_tabular_fonts() -> &'static TabularSystemFonts {
+    static DATA: OnceLock<TabularSystemFonts> = OnceLock::new();
+    DATA.get_or_init(|| {
+        if let Some(reg) = load_ttf_face("CascadiaMono.ttf", 0) {
+            let bold = load_ttf_face_synthetic_bold("CascadiaMono.ttf", 0);
+            return TabularSystemFonts {
+                regular: Some(reg),
+                bold,
+            };
+        }
+        if let Some(reg) = load_ttf_face("consola.ttf", 0) {
+            let bold = load_ttf_face("consolab.ttf", 0)
+                .or_else(|| load_ttf_face_synthetic_bold("consola.ttf", 0));
+            return TabularSystemFonts {
+                regular: Some(reg),
+                bold,
+            };
+        }
+        if let Some(reg) = load_ttf_face("cour.ttf", 0) {
+            let bold = load_ttf_face("courbd.ttf", 0)
+                .or_else(|| load_ttf_face_synthetic_bold("cour.ttf", 0));
+            return TabularSystemFonts {
+                regular: Some(reg),
+                bold,
+            };
+        }
+        TabularSystemFonts {
+            regular: None,
+            bold: None,
+        }
+    })
 }
 
 /// 在 `install` 挂载字体前丰富 `ui-medium` 与 `ui-italic` 两个 UI 字族（零侵入 `main.rs`）：
@@ -482,6 +703,64 @@ pub(crate) fn enrich_ui_families(definitions: &mut egui::FontDefinitions) {
         push_if_present(&mut italic, fb, definitions);
     }
     definitions.families.insert(ui_italic_key, italic);
+
+    // 财务等宽数字字族：`cell-tabular` / `cell-tabular-bold`
+    // 优先系统清晰等宽数字字体（Cascadia Mono / Consolas / Courier New），其次内嵌 JetBrains Mono，
+    // 末尾串接 Segoe UI / Inter / 微软雅黑 / 思源黑体与默认回退链，确保货币符号与零回退 panic。
+    let tab_sys = sys_tabular_fonts();
+    if let Some(reg) = &tab_sys.regular {
+        definitions
+            .font_data
+            .entry("sys-tabular-regular".to_owned())
+            .or_insert_with(|| reg.clone());
+    }
+    if let Some(bold) = &tab_sys.bold {
+        definitions
+            .font_data
+            .entry("sys-tabular-bold".to_owned())
+            .or_insert_with(|| bold.clone());
+    }
+    let mono_chain: Vec<String> = definitions
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut tab_reg = Vec::with_capacity(mono_chain.len() + prop_chain.len() + 6);
+    push_if_present(&mut tab_reg, "sys-tabular-regular", definitions);
+    for fb in ["mono", "sys-ui-segoe", "inter", "sys-ui-msyh", "noto-sans"] {
+        push_if_present(&mut tab_reg, fb, definitions);
+    }
+    for k in &mono_chain {
+        push_if_present(&mut tab_reg, k, definitions);
+    }
+    for k in &prop_chain {
+        push_if_present(&mut tab_reg, k, definitions);
+    }
+    definitions.families.insert(tabular_family(), tab_reg);
+
+    let mut tab_bold = Vec::with_capacity(mono_chain.len() + prop_chain.len() + 8);
+    push_if_present(&mut tab_bold, "sys-tabular-bold", definitions);
+    push_if_present(&mut tab_bold, "sys-tabular-regular", definitions);
+    for fb in [
+        "mono-bold",
+        "mono",
+        "sys-ui-segoe-b",
+        "inter-bold",
+        "sys-ui-msyh-b",
+        "noto-sans-bold",
+        "sys-ui-msyh",
+        "noto-sans",
+    ] {
+        push_if_present(&mut tab_bold, fb, definitions);
+    }
+    for k in &mono_chain {
+        push_if_present(&mut tab_bold, k, definitions);
+    }
+    for k in &prop_chain {
+        push_if_present(&mut tab_bold, k, definitions);
+    }
+    definitions.families.insert(tabular_bold_family(), tab_bold);
 }
 
 fn active_ctx_id() -> egui::Id {
@@ -605,12 +884,18 @@ pub fn begin_frame(ctx: &egui::Context) {
         }
         active.regular.clear();
         active.bold.clear();
+        active.has_tabular = false;
+        active.has_tabular_bold = false;
         for family in ctx.fonts(|fonts| fonts.families()) {
             if let egui::FontFamily::Name(name) = family {
                 if let Some(font) = name.strip_prefix("sys:") {
                     active.regular.insert(font.to_owned());
                 } else if let Some(font) = name.strip_prefix("sysbold:") {
                     active.bold.insert(font.to_owned());
+                } else if name.as_ref() == CELL_TABULAR_FAMILY {
+                    active.has_tabular = true;
+                } else if name.as_ref() == CELL_TABULAR_BOLD_FAMILY {
+                    active.has_tabular_bold = true;
                 }
             }
         }
@@ -1191,5 +1476,153 @@ mod tests {
         let latest = loaded_version();
         let _ = install_if_changed_at_version(&ctx2, crate::font_defs(), Some(latest));
         assert!(!take_ready_for(&ctx2), "synced context must not spuriously re-trigger");
+    }
+
+    #[test]
+    fn is_tabular_numeric_display_matches_financial_figures_and_excludes_cjk_and_labels() {
+        for expected_true in [
+            "0",
+            "42",
+            "-123.45",
+            "1,284,500.00",
+            "¥ 1,284,500.00",
+            "¥1,284,500.00",
+            "￥ 98,765.43",
+            "$1,234.56",
+            "-$98.50",
+            "€ 45,200.00",
+            "£120.00",
+            "USD 1,284,500.00",
+            "CNY 50,000.00",
+            "HK$ 8,800.00",
+            "1,284,500.00 USD",
+            "(12,345.67)",
+            "(¥ 12,345.67)",
+            "(USD 12,345.67)",
+            "¥ (12,345.67)",
+            "+18.4%",
+            "-3.25%",
+            "100.0%",
+            "12.5‰",
+            "2026-12-11",
+            "2026/12/11 09:30:00",
+            "14:30:00",
+            "1.23E+08",
+            "-4.56e-03",
+            "3/4",
+            "1 1/2",
+        ] {
+            assert!(
+                is_tabular_numeric_display(expected_true),
+                "expected tabular numeric match for `{expected_true}`"
+            );
+        }
+
+        for expected_false in [
+            "",
+            "   ",
+            "-",
+            "()",
+            "USD",
+            "¥",
+            "资产负债表",
+            "2026年12月11日",
+            "第1季度",
+            "人民币 1,000 元",
+            "合计 12,345",
+            "SKU-001",
+            "E001",
+            "Q1 2026",
+            "Item 123",
+            "Sheet1",
+            "#DIV/0!",
+            "#REF!",
+            "#N/A",
+            "TRUE",
+            "FALSE",
+            "100px",
+            "v2.3.0",
+            "123abc",
+            "12E",
+        ] {
+            assert!(
+                !is_tabular_numeric_display(expected_false),
+                "expected non-tabular text for `{expected_false}`"
+            );
+        }
+    }
+
+    #[test]
+    fn tabular_families_register_with_zero_fallback_panic_and_equal_digit_widths() {
+        // 1. Bare uninitialized Context falls back safely without panicking.
+        let bare = egui::Context::default();
+        let _ = bare.run(Default::default(), |ctx| {
+            let fam = tabular_family_in(ctx, false, egui::FontFamily::Proportional);
+            assert_eq!(fam, egui::FontFamily::Proportional);
+            let bold_fam = tabular_family_in(ctx, true, egui::FontFamily::Proportional);
+            assert_eq!(bold_fam, egui::FontFamily::Proportional);
+            ctx.fonts(|f| {
+                let g = f.layout_no_wrap(
+                    "¥ 1,284,500.00".into(),
+                    egui::FontId::new(13.0, fam),
+                    egui::Color32::BLACK,
+                );
+                assert!(g.size().x > 0.0);
+            });
+        });
+
+        // 2. Installed Context registers both `cell-tabular` and `cell-tabular-bold` with
+        //    identical digit advance widths between digits '1'/'8' and between regular & bold.
+        let ctx = egui::Context::default();
+        install(&ctx, crate::font_defs());
+        let _ = ctx.run(Default::default(), |ctx| {
+            begin_frame(ctx);
+            assert!(is_tabular_loaded(false));
+            assert!(is_tabular_loaded(true));
+            let reg_fam = tabular_family_in(ctx, false, egui::FontFamily::Proportional);
+            let bold_fam = tabular_family_in(ctx, true, egui::FontFamily::Proportional);
+            assert_eq!(reg_fam, tabular_family());
+            assert_eq!(bold_fam, tabular_bold_family());
+
+            ctx.fonts(|f| {
+                let layout = |text: &str, fam: egui::FontFamily| {
+                    f.layout_no_wrap(
+                        text.to_owned(),
+                        egui::FontId::new(14.0, fam),
+                        egui::Color32::BLACK,
+                    )
+                };
+                let ones = layout("1,111,111.11", reg_fam.clone());
+                let eights = layout("8,888,888.88", reg_fam.clone());
+                assert!(
+                    (ones.size().x - eights.size().x).abs() < 0.5,
+                    "tabular digits must share identical advance width: ones={} vs eights={}",
+                    ones.size().x,
+                    eights.size().x
+                );
+                let bold_eights = layout("8,888,888.88", bold_fam.clone());
+                assert!(
+                    (bold_eights.size().x - eights.size().x).abs() < 0.5,
+                    "bold total rows must align vertically with regular tabular rows: bold={} vs reg={}",
+                    bold_eights.size().x,
+                    eights.size().x
+                );
+                // Currency + CJK fallback in tabular family must also layout cleanly without panic.
+                let mixed = layout("¥ (12,345.67) +18.4%", reg_fam);
+                assert!(mixed.size().x > 0.0);
+            });
+        });
+
+        // 3. Minimal FontDefinitions::default() (without embedded mono/noto) still enriches non-empty chains.
+        let mut minimal = egui::FontDefinitions::default();
+        enrich_ui_families(&mut minimal);
+        assert!(
+            !minimal.families[&tabular_family()].is_empty(),
+            "cell-tabular must never have an empty fallback chain"
+        );
+        assert!(
+            !minimal.families[&tabular_bold_family()].is_empty(),
+            "cell-tabular-bold must never have an empty fallback chain"
+        );
     }
 }

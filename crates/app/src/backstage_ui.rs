@@ -711,7 +711,12 @@ pub(crate) fn show_options_dialog(
             ];
             ui_kit::dialog_tabs(ui, opts.tab, &tab_labels);
             ui.add_space(6.0);
-            match *opts.tab {
+            let max_body_h = (ctx.screen_rect().height() - 136.0).max(240.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("options_tab_body", *opts.tab))
+                .auto_shrink([false, true])
+                .max_height(max_body_h)
+                .show(ui, |ui| match *opts.tab {
                 0 => {
                     let cur_accent = theme::AppAccent::from_u8(opts.prefs.accent);
                     dlg_section(ui, pick("界面主题", "Theme"));
@@ -1190,6 +1195,32 @@ pub(crate) fn show_options_dialog(
                     {
                         prefs_dirty = true;
                     }
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.tabular_nums,
+                            pick("财务等宽数字", "Financial Tabular Numerals"),
+                        )
+                        .on_hover_text(pick(
+                            "数值、货币、百分比与日期单元格采用等宽数字排版，确保财务报表小数点与千分位纵向对齐。",
+                            "Uses tabular numerals for numeric, currency, percentage, and date cells so decimals align vertically.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.mica_backdrop,
+                            pick("Win11 云母透明材质", "Win11 Mica Backdrop"),
+                        )
+                        .on_hover_text(pick(
+                            "在 Windows 11 22H2+ 本地桌面下为标题栏与导航侧栏启用原生云母（Mica）半透明材质；旧版系统、远程桌面与高对比度模式自动安全降级。",
+                            "Enables native Windows 11 22H2+ Mica translucent material for the title bar and navigation rail; gracefully falls back on older Windows, RDP, and High Contrast.",
+                        ))
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
                     ui.add_space(8.0);
                     dlg_section(ui, pick("编辑与浏览", "Editing & Navigation"));
                     if ui
@@ -1487,7 +1518,7 @@ pub(crate) fn show_options_dialog(
                         });
                     }
                 }
-            }
+            });
             ui.add_space(8.0);
             ui_kit::footer(ui, |ui| {
                 if ui_kit::primary_button(ui, pick("完成", "Done")).clicked() {
@@ -2255,5 +2286,115 @@ mod tests {
             &mut open,
         );
         assert!(!open, "Esc must close Options dialog");
+    }
+
+    #[test]
+    fn options_general_tab_exposes_tabular_nums_and_mica_backdrop_toggles() {
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        let egui_ctx = egui::Context::default();
+        let mut prefs = ui_prefs::UiPrefs::default();
+        assert!(prefs.tabular_nums);
+        assert!(prefs.mica_backdrop);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 820.0));
+
+        let run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs| {
+            let mut open = true;
+            let mut tab = 0u8;
+            let mut autosave = false;
+            let mut ec = ErrorCheckOptions::default();
+            let mut manual = false;
+            let mut wb_manual = false;
+            let mut calc_iterate = false;
+            let mut calc_max_iterations = 100u32;
+            let mut calc_max_change = 0.001f64;
+            let mut actions = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions = show_options_dialog(ctx, &mut octx);
+                },
+            );
+            (out, actions)
+        };
+
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> egui::Pos2 {
+            let mut found = None;
+            fn walk(shape: &egui::epaint::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        *found = Some(t.pos + t.galley.size() * 0.5);
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk(&cs.shape, needle, &mut found);
+            }
+            found.unwrap_or_else(|| panic!("missing options checkbox `{needle}`"))
+        };
+
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let _ = run(Vec::new(), &mut prefs);
+        let (out, _) = run(Vec::new(), &mut prefs);
+        let tnum_pos = find_text_center(&out, "财务等宽数字");
+        let (_, acts_tnum) = run(click(tnum_pos), &mut prefs);
+        assert!(!prefs.tabular_nums, "clicking 财务等宽数字 must toggle tabular_nums off");
+        assert!(acts_tnum.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        let (out2, _) = run(Vec::new(), &mut prefs);
+        let mica_pos = find_text_center(&out2, "Win11 云母透明材质");
+        let (_, acts_mica) = run(click(mica_pos), &mut prefs);
+        assert!(!prefs.mica_backdrop, "clicking Win11 云母透明材质 must toggle mica_backdrop off");
+        assert!(acts_mica.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        // Verify English labels render cleanly too.
+        i18n::set_current_lang(i18n::AppLang::EnUs);
+        let (en_out, _) = run(Vec::new(), &mut prefs);
+        let en_texts = collect_painted_texts(&egui_ctx, &en_out).join("\n");
+        assert!(en_texts.contains("Financial Tabular Numerals"), "{en_texts}");
+        assert!(en_texts.contains("Win11 Mica Backdrop"), "{en_texts}");
+
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
     }
 }
