@@ -96,7 +96,7 @@ impl Spec {
     }
 }
 
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Cursor {
     items: usize,
     batches: usize,
@@ -104,6 +104,8 @@ struct Cursor {
     images: u64,
     exports: u64,
     cells: u64,
+    #[serde(default)]
+    business: crate::ai_agent::business::Receipt,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -284,7 +286,7 @@ impl Board {
                     }
                     let mut next = task.clone();
                     next.disk_hash = hash;
-                    next.durable = next.done;
+                    next.durable = next.done.clone();
                     match checkpoint::save(path, &next) {
                         Ok(()) => *task = next,
                         Err(e) => self.notice = e,
@@ -486,7 +488,7 @@ impl Plan {
             uncertain_export: false,
         });
         if recovery {
-            task.done = task.durable;
+            task.done = task.durable.clone();
         }
         Ok(Self {
             id: call.id.clone(),
@@ -561,7 +563,7 @@ impl Plan {
             && let Some(saved) = &board.resume
         {
             self.task.disk_hash.clone_from(&saved.disk_hash);
-            self.task.durable = saved.durable;
+            self.task.durable = saved.durable.clone();
         }
     }
     pub(super) fn resume_after_pause(&mut self, board: &Board) {
@@ -712,6 +714,7 @@ impl Plan {
             ));
         }
         if ok {
+            t.done.business.accumulate(&result["business_check"]);
             t.done.items = self.end;
             t.done.batches += 1;
             t.done.reads += result["stats"]["files_read"].as_u64().unwrap_or(0);
@@ -721,7 +724,7 @@ impl Plan {
             self.retry = 0;
             t.next = next_size(t.spec.cap(), chunk, self.elapsed, self.peak, self.payload);
             if t.spec.mode == Mode::Export {
-                t.durable = t.done;
+                t.durable = t.done.clone();
                 t.uncertain_export = false;
             }
         } else if retry {
@@ -754,6 +757,15 @@ impl Plan {
             "elapsed_ms":self.elapsed_total,"peak_memory_bytes":self.peak_seen,"failed_attempts":self.failure_count,
             "exports":t.done.exports,"files_read":t.done.reads,"images_inserted":t.done.images,
             "cells_written":t.done.cells,"unit":t.spec.unit,"counts_are_scheduled_intervals":true});
+        if !more {
+            let mut report = t.done.business.clone();
+            if !ok {
+                report.accumulate(&result["business_check"]);
+            }
+            if let Some(check) = report.summary() {
+                result["business_check"] = check;
+            }
+        }
         if !more && result["ok"] != true {
             result["schedule"]["check_partial_effects"] = json!(true);
         }
@@ -937,6 +949,62 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ai_business_recovery_carries_only_confirmed_prefix_issues() {
+        let _env = crate::test_env::TestEnv::new("business-cursor");
+        let call = WireToolCall {
+            id: "task".into(),
+            spec: ToolCallSpec {
+                name: "run_python".into(),
+                arguments: json!({"code":"range(batch_start,batch_end)","repeat":{"total":4,"batch_size":2}}),
+            },
+        };
+        let make = |saved| {
+            Plan::new(
+                &call,
+                Location {
+                    path: None,
+                    rev: (0, 0, 0),
+                    sheet: 1,
+                    target: "S".into(),
+                    mounts: vec![],
+                    output: None,
+                },
+                saved,
+            )
+            .unwrap()
+        };
+        let mut board = Board::default();
+        let mut plan = make(None);
+        plan.end = 2;
+        let mut failed =
+            json!({"ok":false,"error_code":"timeout","business_check":{"calls":1,"issues":99}});
+        assert!(plan.record(&mut board, &mut failed, (0, 0, 0), false));
+        let mut ok = json!({"ok":true,"business_check":{"calls":1,"compared":1,"issues":3}});
+        assert!(plan.record(&mut board, &mut ok, (0, 0, 0), false));
+        plan.task.durable = plan.task.done.clone();
+        plan.task
+            .done
+            .business
+            .accumulate(&json!({"calls":1,"issues":50}));
+        let journal = serde_json::to_string(&plan.task).unwrap();
+        let mut resumed = make(Some(serde_json::from_str(&journal).unwrap()));
+        resumed.end = 4;
+        let mut last = json!({"ok":true,"business_check":{"calls":1,"compared":1,"issues":2}});
+        assert!(!resumed.record(&mut board, &mut last, (0, 0, 0), false));
+        assert_eq!(last["business_check"]["issues"], 5);
+        assert_eq!(last["business_check"]["compared"], 2);
+        let mut legacy = serde_json::to_value(&resumed.task.durable).unwrap();
+        legacy.as_object_mut().unwrap().remove("business");
+        assert!(
+            serde_json::from_value::<Cursor>(legacy)
+                .unwrap()
+                .business
+                .summary()
+                .is_none()
+        );
+    }
+
     #[test]
     fn progress_counts_every_failure_but_bounds_details() {
         let mut progress = super::Progress::default();

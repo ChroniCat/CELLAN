@@ -35,7 +35,23 @@ fn verify_release_commit() {
     }
 }
 
+fn monty_version() {
+    // Read the resolved package, not the semver requirement in Cargo.toml.
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    let lock = std::fs::read_to_string("../../Cargo.lock").expect("read workspace Cargo.lock");
+    let mut versions = lock.split("[[package]]").filter_map(|package| {
+        if !package.lines().any(|line| line.trim() == "name = \"monty\"") {
+            return None;
+        }
+        package.lines().find_map(|line| line.trim().strip_prefix("version = \"")?.strip_suffix('"'))
+    });
+    let version = versions.next().expect("missing monty package in Cargo.lock");
+    assert!(versions.next().is_none(), "ambiguous monty versions in Cargo.lock");
+    println!("cargo:rustc-env=CELLAN_MONTY_VERSION={version}");
+}
+
 fn main() {
+    monty_version();
     verify_release_commit();
     println!("cargo:rerun-if-env-changed=CELLAN_DEFAULT_UPDATE_URL");
     println!("cargo:rerun-if-env-changed=CELLAN_UPDATE_PUBKEY");

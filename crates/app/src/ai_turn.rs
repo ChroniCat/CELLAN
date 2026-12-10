@@ -309,6 +309,15 @@ fn compact_tool_observation_content(raw: &str) -> Option<String> {
                     }
                 }
             }
+            if let Some(check) = map.get("business_check") {
+                stub.insert("business_check".into(), json!({"issues":check["issues"],"needs_review":check["needs_review"]}));
+            }
+            for key in ["ledger_check", "combine_check"] {
+                if let Some(v) = map.get(key) {
+                    stub.insert(key.into(), json!({"rows":v["rows"],"issues":v["issues"],
+                        "report_verified":v["report_verified"],"stale":v["stale"],"failed":v["failed"]}));
+                }
+            }
             if stub.len() <= 1 {
                 stub.insert("preview".into(), json!(bounded(raw.to_owned(), 200)));
             }
@@ -773,7 +782,7 @@ pub(crate) fn sandbox_error_steering_hint(err_msg: &str) -> Option<&'static str>
         && (err_msg.contains("/files") || err_msg.contains("/output"))
     {
         return Some(
-            "虚拟路径说明：/files 仅在用户附带了单个文件时包含对应文件（附带的文件夹挂载在 /input、/input_2…）；/output 为仅新建导出目录，只能通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 写入，不能通过 os/pathlib 直接读写或列举。",
+            "虚拟路径说明：/files 仅在用户附带了单个文件时包含对应文件（附带的文件夹挂载在 /input、/input_2…）；/output 为仅新建导出目录，只能通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 或业务函数的 report 参数写入，不能通过 os/pathlib 直接读写或列举。",
         );
     }
 
@@ -855,7 +864,31 @@ impl Drop for PendingSandboxJob {
     }
 }
 
+struct PythonPreflight {
+    rx: mpsc::Receiver<Result<BTreeSet<String>, String>>,
+    cancel: crate::ai_sandbox::SandboxCancel,
+    revision: (u64, u64, u64),
+    started: std::time::Instant,
+    mounts: Vec<std::path::PathBuf>,
+}
+
+impl Drop for PythonPreflight {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub(super) fn preflight_error(error: &str) -> (String, JsonValue) {
+    let error: String = error.chars().take(1024).collect();
+    let hint = (error.starts_with("ModuleNotFoundError:") || error.starts_with("NotImplementedError"))
+        .then(|| sandbox_error_steering_hint(&error)).flatten()
+        .unwrap_or("请按预检错误修正脚本并重新提交，未执行任何 Python 操作。");
+    (format!("脚本预检未通过：{error}"),
+        json!({"ok":false,"error_code":"python_preflight","error":error,"hint":hint,"executed":false}))
+}
+
 enum PendingCalculation {
+    Preflight { call: WireToolCall, job: PythonPreflight },
     Schedule { job: AiToolCalculation },
     PrepareObject { job: AiToolCalculation },
     Tool {
@@ -945,6 +978,11 @@ pub(super) struct ActiveTurn {
 }
 
 impl ActiveTurn {
+    #[cfg(test)]
+    pub(super) fn restrict_to_business_evaluation(&mut self) {
+        self.execution.job_policy.evaluation_only = true;
+    }
+
     pub(super) fn start_recalculation(&mut self) { self.execution.time.start_calc(); }
     pub(super) fn end_recalculation(&mut self) { self.execution.time.end_calc(); }
 
@@ -977,6 +1015,16 @@ impl ActiveTurn {
         if let Some(system) = messages.first_mut().filter(|m| m["role"] == "system") {
             if let Some(updated) = &self.execution.refreshed_system {
                 system["content"] = json!(updated);
+            }
+            if let Some(state) = self.execution.business_plan.context()
+                && let Some(text) = system["content"].as_str()
+            {
+                let delivery = if state["complete"] == true && state["report_verified"] == true {
+                    "\n本次报告已由程序重开并逐格核验。请直接依据回执概括结果、差异和待复核项，不再读取 /output、调用 verify_files 或重复导出该报告。若用户另有独立要求，仅补做未完成部分。"
+                } else {
+                    ""
+                };
+                system["content"] = json!(format!("{text}\n业务任务清单与进度（程序记录）{state}{delivery}"));
             }
             if let Some(state) = self.execution.context(warm)
                 && let Some(text) = system["content"].as_str()
@@ -1362,6 +1410,17 @@ impl SheetApp {
             }
             return;
         }
+        let previous = self.ai.business_rules.as_ref().filter(|_| self.ai.bound_doc_uid == Some(self.doc_uid));
+        let (raw_wire, template) = match business::plan::template_action(&raw_wire, previous) {
+            Some(business::plan::TemplateAction::Reply(answer)) => {
+                self.append_ai_exchange(display_prompt, answer);
+                self.ai.last_quick_action_wire = None;
+                self.ai.status_hint = "本机业务模板".into();
+                return;
+            }
+            Some(business::plan::TemplateAction::Use { prompt, rules }) => (prompt, Some(rules)),
+            None => (raw_wire, None),
+        };
         if !self.ai.cfg.has_api_key() && let Err(err) = self.ai.cfg.endpoint() {
             self.ai.settings_error = Some(err.clone());
             self.ai.status_hint = err;
@@ -1376,6 +1435,7 @@ impl SheetApp {
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         if self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.ai.wire_history.clear();
+            self.ai.business_rules = None;
         }
         self.ai.bound_doc_uid = Some(self.doc_uid);
         self.ai.calc_base = None;
@@ -1385,13 +1445,18 @@ impl SheetApp {
         self.ai.last_quick_action_wire = wire_override
             .filter(|w| !w.trim().is_empty())
             .map(|_| (display_prompt.clone(), wire_prompt.clone()));
-        self.init_ai_turn(display_prompt, wire_prompt);
+        self.init_ai_turn(display_prompt, wire_prompt, template.as_ref());
         self.launch_ai_round();
     }
 
-    fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String) {
+    fn init_ai_turn(&mut self, display_prompt: String, wire_prompt: String, template: Option<&business::plan::Rules>) {
         self.ai.schedule_board.progress = None;
-        let messages = self.ai_prompt_messages(&wire_prompt);
+        if business::plan::Plan::forget_requested(&wire_prompt) { self.ai.business_rules = None; }
+        let mut execution = execution::Execution::default();
+        execution.business_plan = business::plan::Plan::with_rules(&wire_prompt, template.or(self.ai.business_rules.as_ref()));
+        execution.attachment_job = execution.business_plan.attachment_job(&wire_prompt, self.ai.sandbox_mounts.len());
+        let messages = self.ai_plan_messages(&wire_prompt, &execution.business_plan, execution.attachment_job, template.is_some());
+        execution.job_policy.requirements = execution.business_plan.requirements();
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
             prompt: wire_prompt,
@@ -1402,7 +1467,7 @@ impl SheetApp {
             folded_tool_counts: std::collections::BTreeMap::new(),
             overflow_compactions: 0,
             guard: TurnGuard::default(),
-            execution: Default::default(),
+            execution,
             plan: None,
             local_recovery: false,
             pending_calls: VecDeque::new(),
@@ -1422,6 +1487,12 @@ impl SheetApp {
             content_start: 0,
             reasoning_start: 0,
         });
+        self.append_ai_exchange(display_prompt, String::new());
+        self.ai.round = 1;
+        self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
+    }
+
+    fn append_ai_exchange(&mut self, display_prompt: String, answer: String) {
         let discard = (self.ai.messages.len() + 2).saturating_sub(2 * DISPLAY_TURNS);
         if discard > 0 {
             self.ai.pending_python_exports.retain_mut(|job| {
@@ -1434,7 +1505,7 @@ impl SheetApp {
         }
         for (role, content) in [
             (AiRole::User, display_prompt),
-            (AiRole::Assistant, String::new()),
+            (AiRole::Assistant, answer),
         ] {
             self.ai.messages.push(AiMessage {
                 role,
@@ -1447,26 +1518,46 @@ impl SheetApp {
                 exported_files: Vec::new(),
             });
         }
-        self.ai.round = 1;
-        self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
         self.ai.scroll_bottom = true;
         self.ai.stick_bottom_active = true;
     }
 
+    #[cfg(test)]
     fn ai_prompt_messages(&self, prompt: &str) -> Vec<JsonValue> {
+        let plan = business::plan::Plan::with_rules(prompt, self.ai.business_rules.as_ref());
+        self.ai_plan_messages(prompt, &plan, plan.attachment_job(prompt, self.ai.sandbox_mounts.len()), false)
+    }
+
+    fn ai_plan_messages(&self, prompt: &str, plan: &business::plan::Plan, job: Option<business::plan::Job>, from_template: bool) -> Vec<JsonValue> {
         let (r1, c1, r2, c2) = self.sel_rect();
-        let system = format!(
+        let mut system = if let Some(job) = job {
+            let roots = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts)
+                .into_iter().map(|m|m.virtual_path).collect::<Vec<_>>();
+            job.system(&roots)
+        } else {
+            format!(
             "{}\n当前活动工作表序号 {}/{}，选区 {}。\n{}",
             system_prompt(),
             self.sheet_idx + 1,
             self.wb.sheets.len(),
             range_label((r1, c1), (r2, c2)),
             self.ai.sandbox_context_prompt(),
-        );
+            )
+        };
+        if job.is_some() {
+            system.push_str(&plan.attachment_guidance());
+        } else if let Some(steps) = plan.prior_guidance().or_else(|| native_plan::guidance(prompt)) {
+            system.push('\n');
+            system.push_str(&steps);
+        }
         let mut messages = vec![json!({"role":"system","content":system})];
-        for (question, answer) in &self.ai.wire_history {
-            messages.push(json!({"role":"user","content":question}));
-            messages.push(json!({"role":"assistant","content":answer}));
+        // A named template is an independent task, even in a conversation
+        // about different files. Only the validated rule is carried over.
+        if !from_template {
+            for (question, answer) in &self.ai.wire_history {
+                messages.push(json!({"role":"user","content":question}));
+                messages.push(json!({"role":"assistant","content":answer}));
+            }
         }
         messages.push(json!({"role":"user","content":prompt}));
         messages
@@ -1481,8 +1572,13 @@ impl SheetApp {
         let view = turn.view;
         let selection = range_label((view.rect.0, view.rect.1), (view.rect.2, view.rect.3));
         let si = self.wb.sheets.iter().position(|sh| sh.identity == view.sheet).unwrap_or(self.sheet_idx);
-        let context = self.ai.sandbox_context_prompt();
+        let mut context = self.ai.sandbox_context_prompt();
         if let Some(turn) = self.ai.active_round.as_mut() {
+            if let Some(steps) = turn.execution.business_plan.prior_guidance().or_else(|| native_plan::guidance(&turn.prompt)) {
+                context.push('\n');
+                context.push_str(&steps);
+            }
+            turn.execution.attachment_job = None;
             turn.execution.refreshed_system = Some(format!(
                 "{}\n当前活动工作表序号 {}/{}，选区 {}。\n{context}\n附件已变化，请重新核对来源和已完成范围。",
                 system_prompt(), si + 1, self.wb.sheets.len(), selection
@@ -1522,6 +1618,7 @@ impl SheetApp {
         turn.execution.time.start_model();
         let rx = spawn_completion_round(
             turn.cfg.clone(),
+            turn.execution.attachment_job,
             messages,
             cancel.clone(),
             self.ai.ui_ctx.clone(),
@@ -1903,6 +2000,37 @@ impl SheetApp {
         }
         let calculation = self.ai.active_round.as_mut().and_then(|t| t.calculation.take());
         if let Some(mut calculation) = calculation {
+            if let PendingCalculation::Preflight { call, job } = calculation {
+                if job.revision != self.ai_calc_revision() || job.mounts != self.ai.sandbox_mounts {
+                    self.fail_ai_round("预检期间工作簿或附件已变化，脚本未执行。".into(), false);
+                    return;
+                }
+                let result = match job.rx.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => {
+                        self.ai.active_round.as_mut().unwrap().calculation =
+                            Some(PendingCalculation::Preflight { call, job });
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => Err("脚本预检中断".into()),
+                };
+                self.ai.active_round.as_mut().unwrap().execution.time.preflight += job.started.elapsed();
+                if let Ok(shadowed) = result {
+                    self.ai.active_round.as_mut().unwrap().execution.shadowed = shadowed;
+                    self.continue_ai_tools_checked(ctx, false, Some(call));
+                } else if let Err(error) = result {
+                    let (mut label, mut result) = preflight_error(&error);
+                    if self.ai.active_round.as_ref().is_some_and(|t| t.local_recovery) {
+                        self.fail_ai_round(label, false);
+                    } else {
+                        self.ai.active_round.as_mut().unwrap().execution.note_batch(&call.spec, &mut label, &mut result, false);
+                        self.record_ai_observation(call.id, label, result);
+                        self.continue_ai_tools(ctx, false);
+                    }
+                }
+                return;
+            }
             if let PendingCalculation::PythonRoom {
                 report, call, mut label, mut result, transaction, switch_sheet, stop_after_receipt,
             } = calculation
@@ -2282,7 +2410,7 @@ impl SheetApp {
                 | PendingCalculation::PrepareObject { job } => job,
                 PendingCalculation::Reorder { .. }
                 | PendingCalculation::Structure { .. }
-                | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                | PendingCalculation::Preflight { .. } | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
             };
             match self.poll_ai_calculation(job, ctx) {
                 CalcPoll::Pending(progress) => {
@@ -2330,7 +2458,7 @@ impl SheetApp {
                     }
                     PendingCalculation::Reorder { .. }
                     | PendingCalculation::Structure { .. }
-                    | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                    | PendingCalculation::Preflight { .. } | PendingCalculation::PythonRoom { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
                 },
             }
             return;
@@ -2439,9 +2567,21 @@ impl SheetApp {
                 self.next_ai_round();
                 return;
             }
+            if let Some(turn) = self.ai.active_round.as_mut()
+                && !turn.local_recovery
+                && let Some(hint) = turn.execution.recovery.reminder(&visible)
+            {
+                turn.messages.push(json!({"role":"assistant","content":visible}));
+                turn.messages.push(json!({"role":"user","content":format!("[程序核验] 上次业务步骤没有成功。{hint} 仅修复失败项。依据不足时说明缺口并结束，不要重复原调用。")}));
+                self.next_ai_round();
+                return;
+            }
             let mut visible = visible;
             let mut status = "已完成";
             if let Some(mut turn) = self.ai.active_round.take() {
+                if let Some(summary) = turn.execution.business_plan.summary() {
+                    visible.push_str(&format!("\n\n{summary}"));
+                }
                 if let Some(note) = turn.execution.completion_note() {
                     status = "本轮已结束，仍有待核对事项";
                     visible.push_str(&format!("\n\n{note}"));
@@ -2449,6 +2589,11 @@ impl SheetApp {
                 if let Some(last) = self.ai.messages.last_mut() {
                     last.content = visible.clone();
                     turn.execution.finish_log(last);
+                }
+                if !business::plan::Plan::forget_requested(&turn.prompt)
+                    && let Some(rules) = turn.execution.business_plan.confirmed_rules()
+                {
+                    self.ai.business_rules = Some(rules);
                 }
                 self.ai.remember(turn.prompt, visible);
             }
@@ -2495,8 +2640,23 @@ impl SheetApp {
                         call.id = id;
                     }
                 }
-                turn.guard.begin_batch(&calls, doc_gen);
+                // Keep the exact structured tool and call ID on the wire. Translate
+                // before preflight so approvals display the actual executable code.
                 let wire_calls: Vec<_> = calls.iter().map(WireToolCall::as_json).collect();
+                if turn.execution.attachment_job.is_some() || calls.iter().any(|c| business::plan::Job::recognizes(&c.spec.name)) {
+                    let lowered = match (turn.execution.attachment_job, calls.as_mut_slice()) {
+                        (Some(job), [call]) => job.lower(&call.spec.name, &call.spec.arguments),
+                        _ => Err("仅在附件任务中单独提交一次业务调用".into()),
+                    };
+                    match lowered {
+                        Ok(arguments) => calls[0].spec = ToolCallSpec { name: "run_python".into(), arguments },
+                        Err(reason) => {
+                            self.apply_ai_round(visible, native_reasoning, Err(reason), ctx);
+                            return;
+                        }
+                    }
+                }
+                turn.guard.begin_batch(&calls, doc_gen);
                 let mut message =
                     json!({"role":"assistant","content":visible,"tool_calls":wire_calls});
                 if let Some(reasoning) = native_reasoning {
@@ -2600,7 +2760,11 @@ impl SheetApp {
         self.validate_ai_action(TurnAction::Confirm, ctx);
     }
 
-    fn continue_ai_tools(&mut self, ctx: &egui::Context, mut approved: bool) {
+    fn continue_ai_tools(&mut self, ctx: &egui::Context, approved: bool) {
+        self.continue_ai_tools_checked(ctx, approved, None);
+    }
+
+    fn continue_ai_tools_checked(&mut self, ctx: &egui::Context, mut approved: bool, mut checked: Option<WireToolCall>) {
         if !approved && let Some(turn) = self.ai.active_round.as_mut() {
             if turn.plan.is_some() {
                 self.advance_ai_schedule(ctx);
@@ -2613,14 +2777,15 @@ impl SheetApp {
                 return;
             };
             let view = turn.view;
-            if turn.local_recovery && turn.pending_calls.is_empty() {
+            if turn.local_recovery && checked.is_none() && turn.pending_calls.is_empty() {
                 let summary = self.ai.schedule_board.progress.as_ref()
                     .map(|p| format!("{}，已执行 {} / {} {}。请核对工作簿和输出文件。",p.stage,p.done,p.total,p.unit))
                     .unwrap_or_else(|| "未恢复，请核对任务记录。".to_owned());
                 self.apply_ai_round(summary, None, Ok(Vec::new()), ctx);
                 return;
             }
-            let Some(mut call) = turn.pending_calls.pop_front() else {
+            let preflighted = checked.is_some();
+            let Some(mut call) = checked.take().or_else(|| turn.pending_calls.pop_front()) else {
                 let verdict = turn.guard.finish_batch(self.doc_gen);
                 match verdict {
                     LoopVerdict::Continue => self.next_ai_round(),
@@ -2635,6 +2800,39 @@ impl SheetApp {
                 return;
             };
             if !std::mem::take(&mut approved) {
+                if !preflighted && call.spec.name == "run_python" {
+                    if call.spec.arguments.get("repeat").is_none()
+                        && let Err(error) = turn.execution.preflight(&call.spec.arguments)
+                    {
+                        let code = if turn.execution.blocked(&call.spec.arguments) { "source_changed" } else { "batch_order" };
+                        self.record_ai_observation(call.id, format!("未执行：{error}"),
+                            json!({"ok":false,"error":error,"error_code":code,"executed":false}));
+                        continue;
+                    }
+                    // Nothing from Python is evaluated before the existing confirmation flow.
+                    let warm = turn.sandbox_session.is_some() && call.spec.arguments.get("repeat").is_none();
+                    let started = std::time::Instant::now();
+                    let prior = warm.then(|| turn.execution.shadowed.clone());
+                    let code = call.spec.arguments["code"].as_str().unwrap_or_default().to_owned();
+                    let revision = self.ai_calc_revision();
+                    let mounts = self.ai.sandbox_mounts.clone();
+                    let paths = mounts.clone();
+                    let sheets: Vec<_> = self.wb.sheets.iter().map(|s|s.name.clone()).collect();
+                    let (tx, rx) = mpsc::channel();
+                    let cancel = crate::ai_sandbox::SandboxCancel::new();
+                    let stop = cancel.clone();
+                    let wake = ctx.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::ai_sandbox::preflight::check(&code, &sheets, &paths, prior, &stop);
+                        let _ = tx.send(result);
+                        wake.request_repaint();
+                    });
+                    self.ai.active_round.as_mut().unwrap().calculation = Some(PendingCalculation::Preflight {
+                        call, job: PythonPreflight { rx, cancel, revision, started, mounts },
+                    });
+                    self.ai.status_hint = "正在预检 Python 语法、参数和来源…".into();
+                    return;
+                }
                 if let Err(error) = self.pin_ai_call(view, &mut call.spec) {
                     self.record_ai_observation(call.id, error.clone(), json!({"ok":false,"error":error}));
                     continue;
@@ -2704,18 +2902,6 @@ impl SheetApp {
                 })();
                 if staged.is_ok() && call.spec.name == "run_python" && call.spec.arguments.get("repeat").is_some() {
                     staged = self.stage_ai_schedule(&call).map(Some);
-                }
-                if staged.is_ok() && call.spec.name == "run_python"
-                    && let Err(error) = self.ai.active_round.as_mut().unwrap().execution.preflight(&call.spec.arguments)
-                {
-                    let code = if self.ai.active_round.as_ref().is_some_and(|turn| turn.execution.blocked(&call.spec.arguments)) {
-                        "source_changed"
-                    } else {
-                        "batch_order"
-                    };
-                    self.record_ai_observation(call.id, format!("未执行：{error}"),
-                        json!({"ok":false,"error":error,"error_code":code,"executed":false}));
-                    continue;
                 }
                 match staged {
                     Ok(Some(label)) => {
@@ -3622,6 +3808,7 @@ impl SheetApp {
         }).collect();
         if let Some(turn) = self.ai.active_round.as_mut() {
             if stale_session {
+                turn.execution.business_plan.invalidate();
                 turn.python_reset_pending |= turn.sandbox_session.is_some();
                 turn.sandbox_session = None;
                 turn.python_tabs = None;
@@ -3733,6 +3920,7 @@ impl SheetApp {
 
     fn record_ai_tool_result(&mut self, call: &WireToolCall, label: String, mut result: JsonValue) {
         let mut displaced_calls = VecDeque::new();
+        let mut dependent_calls = VecDeque::new();
         if call.spec.name == "edit_structure" && result["ok"] == true {
             let current = self.ai_view_now();
             if let Some(turn) = self.ai.active_round.as_mut() {
@@ -3849,6 +4037,11 @@ impl SheetApp {
                     if result["ok"] == true {"完成"} else {"暂停"},result["schedule"]["completed"],result["schedule"]["total"]);
             }
             turn.execution.note_result(&call.spec, sheet, &mut label, &mut result);
+            if call.spec.name == "run_python" && turn.execution.recovery.observe(&mut result) {
+                // Later calls in this response were planned before the failure.
+                // Return paired tool observations without executing stale steps.
+                dependent_calls = std::mem::take(&mut turn.pending_calls);
+            }
             if let Some(batch) = result.get("batch") {
                 let progress = self.ai.schedule_board.progress.get_or_insert_with(Default::default);
                 progress.unit = "批".into();
@@ -3860,6 +4053,11 @@ impl SheetApp {
             }
         }
         self.record_ai_tool_observation(&call.spec.name, call.id.clone(), label, result);
+        for skipped in dependent_calls {
+            self.record_ai_observation(skipped.id, "业务步骤失败，等待重新计划".into(),
+                json!({"ok":false,"executed":false,"error_code":"business_dependency_failed",
+                    "error":"前置业务步骤失败，本调用未执行。修正前置步骤后仅补做遗漏项。"}));
+        }
         for skipped in displaced_calls {
             self.record_ai_observation(skipped.id, "行列变更后需重新计划".into(),
                 json!({"ok":false,"error":"同批次坐标已失效，请核对新区域后重新调用"}));
@@ -3900,11 +4098,16 @@ impl SheetApp {
                 let mut stub = json!({"truncated":true});
                 for key in ["ok", "mutated_workbook", "session_reset", "session_hint",
                     "session_restored", "warnings", "error", "hint", "elapsed_ms",
-                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared"] {
-                    if let Some(value) = result.get(key)
-                        && value.to_string().len() <= 1024
-                    {
-                        stub[key] = value.clone();
+                    "error_code", "recovery", "batch", "schedule", "timing_ms", "matched", "compared", "business_check", "business_hint", "ledger_check", "combine_check"] {
+                    if let Some(value) = result.get(key) {
+                        let mut compact = value.clone();
+                        if matches!(key, "ledger_check" | "combine_check") && compact.to_string().len() > 1024
+                            && let Some(map) = compact.as_object_mut()
+                        {
+                            map.remove("selectors");
+                            map.remove("balances");
+                        }
+                        if compact.to_string().len() <= 1024 { stub[key] = compact; }
                     }
                 }
                 if let Some(files) = result.get("exported_files").and_then(JsonValue::as_array) {
@@ -3914,7 +4117,7 @@ impl SheetApp {
                     stub["file_check"] = execution::compact_file_check(check);
                 }
                 if let Some(page) = result.get("value").filter(|v| v.is_object()) {
-                    for key in ["truncated", "next_offset", "warning", "matched", "missing_count", "extra_count", "batch_count"] {
+                    for key in ["truncated", "next_offset", "warning", "matched", "compared", "status", "reason", "missing_count", "extra_count", "batch_count"] {
                         if let Some(value) = page.get(key)
                             && value.to_string().len() <= 1024
                         {
@@ -4167,10 +4370,11 @@ impl SheetApp {
                 self.ai.schedule_board.notice.clear();
                 if self.ai.bound_doc_uid != Some(self.doc_uid) {
                     self.ai.wire_history.clear();
+                    self.ai.business_rules = None;
                 }
                 self.ai.bound_doc_uid = Some(self.doc_uid);
                 self.ai.calc_base = None;
-                self.init_ai_turn(prompt.clone(), prompt);
+                self.init_ai_turn(prompt.clone(), prompt, None);
                 self.ai.busy = true;
                 self.ai.active_round.as_mut().unwrap().local_recovery = true;
                 let call = WireToolCall {
@@ -4267,6 +4471,7 @@ impl SheetApp {
         let bridge = bridge
             .with_progress(progress.clone())
             .with_cancel(worker_cancel.clone())
+            .with_job_policy(self.ai.active_round.as_ref().map(|t|t.execution.job_policy.for_attempt()).unwrap_or_default())
             .with_export_events(export_tx);
         let mut config = crate::ai_sandbox::SandboxConfig::new(code);
         config.input_mounts = input_mounts;
@@ -5377,6 +5582,95 @@ mod tests {
     }
 
     #[test]
+    fn python_preflight_refuses_invalid_script_before_confirmation() {
+        let _env = crate::test_env::TestEnv::new("preview-refusal");
+        let ctx = egui::Context::default();
+        for mode in [AiExecutionMode::Confirm, AiExecutionMode::Turbo] {
+            let mut app = pending_app(&ctx);
+            app.ai.cfg.execution_mode = mode;
+            run(&mut app, &ctx, "invalid", "wb_set_cell(1,1,100)\nwb_set_cell(row=0,col=2,value=1)");
+            assert!(app.ai.confirmation_label.is_none() && app.ai.pending_python.is_none());
+            assert!(!app.undo.can_undo());
+            assert_eq!(app.wb.sheet(0).value(0,0), Value::Empty);
+            let turn = app.ai.active_round.as_ref().unwrap();
+            assert!(turn.sandbox_session.is_none());
+            let msg = turn.messages.iter().find(|m|m["tool_call_id"]=="invalid").unwrap();
+            let result: JsonValue = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["error_code"], "python_preflight");
+            assert_eq!(result["executed"], false);
+            assert!(result["error"].as_str().unwrap().contains("行号"));
+            assert!(result["hint"].is_string());
+        }
+    }
+
+    #[test]
+    fn rejected_preflight_preserves_batch_cursor_and_warm_bindings() {
+        let _env = crate::test_env::TestEnv::new("preflight-batch");
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        run(&mut app, &ctx, "bind", "wb_set_cell = lambda x: x+1");
+        app.finish_ai_round(String::new(), None, Ok(vec![call("bad_batch", "run_python",
+            json!({"code":"wb_read_range(sheet='超时统计')","batch_id":"group","batch_index":1,"batch_count":2}))]), &ctx);
+        finish_calculations(&mut app, &ctx);
+        if let Some(cancel) = app.ai.cancel.take() { cancel.cancel(); }
+        app.ai.rx = None;
+        let turn = app.ai.active_round.as_ref().unwrap();
+        let msg = turn.messages.iter().find(|m| m["tool_call_id"]=="bad_batch").unwrap();
+        let result: JsonValue = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["batch"]["next_batch"], 1, "{result}");
+        assert_eq!(result["batch"]["completed"], 0);
+        assert_eq!(result["executed"], false);
+        assert!(!result["hint"].as_str().unwrap().contains("重置"));
+        assert!(turn.execution.completion_note().is_some());
+        run(&mut app, &ctx, "reuse", "wb_set_cell(41)");
+        let turn = app.ai.active_round.as_ref().unwrap();
+        let msg = turn.messages.iter().find(|m|m["tool_call_id"]=="reuse").unwrap();
+        let result: JsonValue = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["value"],42,"{result}");
+        app.finish_ai_round("完成".into(),None,Ok(vec![]),&ctx);
+        assert!(app.ai.busy);
+        assert!(app.ai.active_round.as_ref().unwrap().messages.last().unwrap()["content"].as_str().unwrap().contains("next_batch"));
+        app.stop_ai_generation();
+    }
+
+    #[test]
+    fn preflight_cancel_or_changed_revision_never_creates_an_approval() {
+        let _env = crate::test_env::TestEnv::new("preview-stale");
+        let ctx = egui::Context::default();
+        for cancel in [false,true] {
+            let mut app = pending_app(&ctx);
+            app.finish_ai_round(String::new(), None, Ok(vec![call("check","run_python",
+                json!({"summary":"write","code":"wb_set_cell(1,1,12)"}))]), &ctx);
+            assert!(matches!(app.ai.active_round.as_ref().unwrap().calculation, Some(PendingCalculation::Preflight{..})));
+            if cancel {app.stop_ai_generation();} else {app.doc_gen += 1;}
+            app.poll_ai(&ctx);
+            assert!(!app.ai.busy && app.ai.confirmation_label.is_none());
+            assert_eq!(app.wb.sheet(0).value(0,0), Value::Empty);
+            assert!(!app.undo.can_undo());
+        }
+    }
+
+    #[test]
+    fn match_keys_runs_in_real_worker_and_preserves_ambiguous_rows() {
+        let _env = crate::test_env::TestEnv::new("native-keys");
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+        let messages = app.ai_prompt_messages("请按货号匹配商品图片");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("match_keys") && system.contains(crate::ai_sandbox::runtime::VERSION));
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        run(&mut app, &ctx, "keys", "match_keys(['01','1','2','3','3',None], ['1','2','2','01','3'])");
+        let turn = app.ai.active_round.as_ref().unwrap();
+        let msg = turn.messages.iter().find(|m|m["tool_call_id"]=="keys").unwrap();
+        let result: JsonValue = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["value"]["indices"], json!([3,0,null,null,null,null]), "{result}");
+        assert_eq!(result["value"]["ambiguous"], json!([2]));
+        assert_eq!(result["value"]["duplicate_keys"], json!([3,4]));
+        assert!(!app.undo.can_undo());
+    }
+
+    #[test]
     fn ai_run_python_turn_confirmation_async_poll_cancel_and_undo() {
         let _env = crate::test_env::TestEnv::new("ai_run_python_turn_async");
         let ctx = egui::Context::default();
@@ -5396,6 +5690,7 @@ mod tests {
             )]),
             &ctx,
         );
+        finish_calculations(&mut app, &ctx);
         assert_eq!(
             app.ai.confirmation_label.as_deref(),
             Some("异步执行 Python 写入 A1:B1")
@@ -5438,6 +5733,7 @@ mod tests {
             )]),
             &ctx,
         );
+        finish_calculations(&mut app2, &ctx);
         assert!(app2.ai.pending_python.is_some());
         app2.answer_ai_confirmation(true, &ctx);
         assert!(matches!(

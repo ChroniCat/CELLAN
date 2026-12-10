@@ -792,6 +792,12 @@ impl StagedWorkbookPatch {
     }
 }
 
+mod business;
+mod ledgers;
+pub(crate) use ledgers::EXTENSIONS as BUSINESS_EXTENSIONS;
+mod job_rules;
+mod reuse;
+pub(crate) use job_rules::{JobPolicy, reusable_field_name};
 mod file_workflow;
 
 #[cfg(test)]
@@ -822,6 +828,10 @@ pub struct WorkbookBridge {
     total_image_bytes: usize,
     image_cache: io_helpers::ImageCache,
     file_usage: file_workflow::FileUsage,
+    business: crate::ai_agent::business::Receipt,
+    analyzed_workbook: bool,
+    jobs: ledgers::Jobs,
+    job_policy: JobPolicy,
     list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
@@ -858,6 +868,7 @@ impl WorkbookBridge {
     pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
         let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
         working_wb.decrypted = live.decrypted.clone();
+        working_wb.load_incomplete |= live.load_incomplete;
         // `calc_snapshot_workbook` omits drawing pictures, rich text, and freeze panes;
         // clone these lightweight Arc-backed fields so `export_sheet_image` and
         // `export_filtered_xlsx` preserve them faithfully.
@@ -926,12 +937,21 @@ impl WorkbookBridge {
             total_image_bytes: 0,
             image_cache: io_helpers::ImageCache::new(),
             file_usage: Default::default(),
+            business: Default::default(),
+            analyzed_workbook: false,
+            jobs: Default::default(),
+            job_policy: Default::default(),
             list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
             progress: None,
             cancel: None,
         })
+    }
+
+    pub(crate) fn with_job_policy(mut self, policy: JobPolicy) -> Self {
+        self.job_policy = policy;
+        self
     }
 
     pub(crate) fn with_export_events(mut self, tx: std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>) -> Self {
@@ -1403,15 +1423,7 @@ impl WorkbookBridge {
                 None => return HostResponse::type_error("max_cols must be an integer"),
             },
         };
-        match io_helpers::read_table_json_with_progress(
-            &mut self.mounts,
-            vpath,
-            sheet.as_deref(),
-            max_rows,
-            max_cols,
-            self.progress.as_deref(),
-            self.cancel.as_ref(),
-        ) {
+        match self.read_attachment(vpath, sheet.as_deref(), max_rows, max_cols) {
             Ok(val) => HostResponse::ok(val),
             Err(e) => e.into(),
         }
@@ -2584,6 +2596,15 @@ impl SandboxHost for WorkbookBridge {
         if self.is_cancelled() {
             return HostResponse::runtime_error("operation cancelled");
         }
+        #[cfg(test)]
+        if !self.job_policy.allows_evaluation_call(&req) {
+            return HostResponse::permission_error("调用超出业务评测范围");
+        }
+        if matches!(req.name.as_str(), "export_new_xlsx" | "export_filtered_xlsx" | "export_sheet_image")
+            && let Err(reason) = self.job_policy.requirements.allow_export()
+        {
+            return HostResponse::permission_error(reason);
+        }
         if (req.name.starts_with("wb_")
             || matches!(req.name.as_str(), "export_filtered_xlsx" | "export_sheet_image"))
             && let Err(err) = self.prepare_workbook_call(&req.name)
@@ -2594,6 +2615,17 @@ impl SandboxHost for WorkbookBridge {
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
+            "analyze_tables" => self.op_analyze_tables(&req),
+            "reconcile_ledgers" | "combine_tables" => self.op_business_job(&req),
+            "match_keys" => match (req.param(0, "keys"), req.param(1, "candidates")) {
+                (Some(keys), Some(candidates)) if req.args.len() + req.kwargs.len() == 2 => {
+                    match crate::ai_agent::native_plan::match_keys(keys, candidates) {
+                        Ok(report) => HostResponse::ok(report),
+                        Err(error) => HostResponse::value_error(error),
+                    }
+                }
+                _ => HostResponse::type_error("match_keys(keys, candidates) 需要两个一维数组"),
+            },
             "read_text" => self.op_read_text(&req),
             "read_table" => self.op_read_table(&req),
             "image_info" => self.op_image_info(&req),
@@ -2614,6 +2646,10 @@ impl SandboxHost for WorkbookBridge {
                 format!("unknown sandbox host function: '{other}'"),
             ),
         };
+        if self.analyzed_workbook && (!self.cell_edits.is_empty() || !self.sheet_ops.is_empty()) {
+            self.business.invalidate();
+            self.jobs.invalidate();
+        }
         if matches!(req.name.as_str(), "read_text" | "read_table")
             && matches!(&response, HostResponse::Ok { .. })
             && let Some(path) = req.arg_str(0, "virtual_path")
@@ -2629,7 +2665,7 @@ impl SandboxHost for WorkbookBridge {
     }
 }
 
-fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = range.split_once(':').unwrap_or((range, range));
     let (ra, ca) = parse_a1_checked(a)?;
     let (rb, cb) = parse_a1_checked(b)?;

@@ -5,9 +5,13 @@
 //! （内置死循环/连续报错熔断与轮内上下文自动折叠），
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协作编辑锁。
 
+pub(crate) mod business;
 mod checkpoint;
+pub(crate) mod native_plan;
 #[cfg(test)]
 mod business_bench;
+#[cfg(test)]
+mod model_eval;
 mod cell_edits;
 use cell_edits::ParsedEdit;
 mod config;
@@ -302,6 +306,7 @@ pub struct AiState {
     pub draft: String,
     pub messages: Vec<AiMessage>,
     wire_history: VecDeque<(String, String)>,
+    business_rules: Option<business::plan::Rules>,
     active_round: Option<ActiveTurn>,
     schedule_board: turn::schedule::Board,
     // Export completion can follow cancellation of the Python job.
@@ -472,6 +477,7 @@ impl Default for AiState {
             draft: String::new(),
             messages: if demo { demo_ai_messages() } else { Vec::new() },
             wire_history: VecDeque::new(),
+            business_rules: None,
             active_round: None,
             schedule_board: Default::default(),
             pending_python_exports: Vec::new(),
@@ -644,6 +650,7 @@ impl AiState {
         self.messages.clear();
         self.pending_python_exports.clear();
         self.wire_history.clear();
+        self.business_rules = None;
         self.active_round = None;
         self.calc_base = None;
         self.confirmation_label = None;
@@ -705,9 +712,10 @@ impl AiState {
                 .to_string(),
         );
         lines.push(
-            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（每批约 80~100 张，单次 run_python 累计上限 500 张、128 MiB，超量须拆成多次 run_python）；Monty 1.7.0 禁止使用 yield、del、Path.relative_to（改用 os.path.relpath）及未内置库（glob/io/shutil/mimetypes/PIL/openpyxl/pandas）。"
+            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（每批约 80~100 张，单次 run_python 累计上限 500 张、128 MiB，超量须拆成多次 run_python）。"
                 .to_string(),
         );
+        lines.push(crate::ai_sandbox::runtime::prompt_hint().to_owned());
         lines.join("\n")
     }
 }
@@ -852,6 +860,7 @@ use transport::RequestCancel;
 
 fn spawn_completion_round(
     cfg: AiConfig,
+    job: Option<business::plan::Job>,
     wire: Vec<JsonValue>,
     cancel: Arc<RequestCancel>,
     wake_ctx: Option<egui::Context>,
@@ -865,7 +874,11 @@ fn spawn_completion_round(
                 return;
             }
         };
-        let req_json = protocol::completion_request(&ep, &cfg.model, wire, cfg.native_tools);
+        #[cfg(test)]
+        let observations = model_eval::observations(&wire);
+        let req_json = protocol::completion_request(&ep, &cfg.model, wire, cfg.native_tools, job);
+        #[cfg(test)]
+        let req_json = model_eval::meter_request(&cfg, req_json, observations);
         let body = req_json.to_string();
         let res = transport::stream_post(
             &ep,
@@ -1263,6 +1276,12 @@ impl SheetApp {
                 format!("Python 沙箱失败：{summary}"),
                 json!({"ok": false, "summary": summary, "error": "run_python 缺少非空 code 参数"}),
             );
+        }
+        let sheets: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+        if let Err(error) = crate::ai_sandbox::preflight::check(
+            &code, &sheets, &self.ai.sandbox_mounts, None, &Default::default(),
+        ) {
+            return turn::preflight_error(&error);
         }
         let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
         let output_dir = self
@@ -2793,6 +2812,7 @@ impl SheetApp {
                                                                 != next.base_url.trim()
                                                             {
                                                                 self.ai.wire_history.clear();
+                                                                self.ai.business_rules = None;
                                                                 self.ai.active_round = None;
                                                             }
                                                             self.ai

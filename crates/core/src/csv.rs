@@ -74,6 +74,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_records_keep_blank_positions_and_reject_partial_input() {
+        let sample = "id,amount\r\n\r\n\"a\nb\",12\r\n";
+        let rows = bounded_records(sample, ',', 3, 2, 6, || true).unwrap();
+        assert_eq!(rows[1], [""]);
+        assert_eq!(rows[2], ["a\nb", "12"]);
+        for (r, c, n) in [(2, 2, 6), (3, 1, 6), (3, 2, 5)] {
+            assert!(bounded_records(sample, ',', r, c, n, || true).is_err());
+        }
+        assert!(bounded_records(sample, ',', 3, 2, 6, || false).is_err());
+        assert!(bounded_records("a,\"bad", ',', 3, 2, 6, || true).is_err());
+    }
+
+    #[test]
     fn parses_simple_csv() {
         let rows = parse_auto("姓名,部门\n张三,研发\n李四,销售\n");
         assert_eq!(rows.len(), 3);
@@ -244,6 +257,40 @@ pub fn parse_strict(text: &str, delim: char) -> Result<Vec<Vec<String>>, String>
 /// 同 `parse_strict`，但可指定引号字符（部分德语/法语 CSV 用 `'`）。
 pub fn parse_strict_q(text: &str, delim: char, quote: char) -> Result<Vec<Vec<String>>, String> {
     parse_strict_while(text, delim, quote, false, || true)
+}
+
+/// Keep empty logical records so row numbers in a diagnostic still identify the
+/// original spreadsheet row. Enforce bounds while scanning, before allocating
+/// all columns in a malformed or very wide input.
+pub fn bounded_records(
+    text: &str,
+    delim: char,
+    max_rows: usize,
+    max_cols: usize,
+    max_cells: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut width = 0;
+    visit_fields_while(
+        text, delim, '"', true,
+        || keep_going().then_some(()).ok_or_else(|| "CSV 读取已取消".to_owned()),
+        |field, last| {
+            width = width.max(row.len() + 1);
+            if rows.len() >= max_rows || width > max_cols || (rows.len() + 1).saturating_mul(width) > max_cells {
+                return Err("文本附件超出行列或单元格上限，请分区核对".to_owned());
+            }
+            row.push(field);
+            if last {
+                rows.push(std::mem::take(&mut row));
+            }
+            Ok(())
+        },
+    ).map_err(|e| match e {
+        FieldScanError::Syntax(msg) | FieldScanError::Stopped(msg) => msg,
+    })?;
+    Ok(rows)
 }
 
 /// Strict record parsing with cooperative cancellation, including inside multiline fields.

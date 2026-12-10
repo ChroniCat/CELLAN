@@ -302,7 +302,7 @@ fn python_room_waits_for_receipt_before_recording_success() {
             .active_round
             .as_ref()
             .and_then(|t| t.calculation.as_ref()),
-        Some(PendingCalculation::PythonSandbox { .. })
+        Some(PendingCalculation::Preflight { .. } | PendingCalculation::PythonSandbox { .. })
     ) {
         assert!(Instant::now() < deadline);
         host.poll_ai(&ctx);
@@ -810,4 +810,319 @@ fn verification_expires_when_python_replaces_the_read_baseline() {
     assert_eq!(app.wb.sheets.len(), 2);
     app.finish_ai_round("汇总完成".into(), None, Ok(vec![]), &ctx);
     assert!(app.ai.messages[0].content.contains("结果需复核"));
+}
+
+#[test]
+fn python_business_read_set_tracks_both_sheets_and_retains_audit_on_truncation() {
+    let _env = TestEnv::new("business-readset");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        &mut app.wb,
+        1,
+        sheetcore::model::Sheet::new("来源")
+    ));
+    for si in 0..2 {
+        for (r, c, s) in [
+            (4, 1, "编号"),
+            (4, 2, "金额"),
+            (5, 1, "01"),
+            (5, 2, if si == 0 { "100.01" } else { "100" }),
+        ] {
+            app.wb.sheet_mut(si).set(
+                r,
+                c,
+                sheetcore::model::Cell {
+                    value: sheetcore::Value::Text(s.into()),
+                    formula: None,
+                },
+            );
+        }
+    }
+    app.refresh_ai_baseline();
+    run(
+        &mut app,
+        &ctx,
+        "audit",
+        "a = analyze_tables({'range':'B5:C6'}, {'sheet':'来源','range':'B5:C6'}, True)\n'x' * 30000",
+    );
+    let result = observation(&app, "audit");
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["business_check"]["first_issue"]["left_row"], 6);
+    assert_eq!(result["business_check"]["first_issue"]["delta_cents"], 1);
+    assert_eq!(result["business_check"]["issues"], 1);
+    assert!(app.ai.active_round.as_ref().unwrap().python_reads.len() >= 2);
+    assert!(!app.undo.can_undo());
+    app.wb.sheet_mut(1).set(5, 2, number(5.0));
+    app.doc_gen += 1;
+    assert!(
+        app.ai_turn_conflict(app.ai.active_round.as_ref().unwrap())
+            .is_some()
+    );
+}
+
+#[test]
+fn python_business_ambiguous_or_same_source_never_matches() {
+    let env = TestEnv::new("business-ambiguous");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let root = env.path("source");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("a.csv");
+    std::fs::write(&path, "\u{feff}编号,金额\n01,12.01\n").unwrap();
+    std::fs::write(
+        root.join("b.csv"),
+        "\u{feff}编号,金额,金额\n01,12.01,15.00\n",
+    )
+    .unwrap();
+    app.ai.add_sandbox_mount(app.doc_uid, root);
+    app.ai.add_sandbox_mount(app.doc_uid, path);
+    run(
+        &mut app,
+        &ctx,
+        "compare",
+        r#"
+a = {'path':'/input/a.csv'}
+b = {'path':'/input/b.csv'}
+alias = analyze_tables(a, {'path':'/files/a.csv'}, True)
+ambiguous = analyze_tables(a, b, True)
+a['key_col'], a['amount_col'] = 1, 2
+b['key_col'], b['amount_col'], b['header_row'] = 'A', 'B', 1
+explicit = analyze_tables(a,b,True)
+verify_files(['/input/a.csv','/input/b.csv','/files/a.csv'], kind='reads')
+[alias['status'], ambiguous['status'], explicit['matched']]
+"#,
+    );
+    let result = observation(&app, "compare");
+    assert_eq!(
+        result["value"],
+        json!(["needs_review", "needs_review", true]),
+        "{result}"
+    );
+    assert_eq!(result["business_check"]["needs_review"], 2);
+    assert_eq!(result["business_check"]["compared"], 1);
+    assert_eq!(result["file_check"]["matched"], true);
+    assert!(!app.undo.can_undo());
+}
+
+#[test]
+fn python_business_combine_verifies_files_and_preserves_effects_on_error() {
+    let env = TestEnv::new("combine-verify");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let root = env.path("records");
+    let out = env.path("reports");
+    std::fs::create_dir_all(root.join("subset")).unwrap();
+    for (name, data) in [
+        ("subset/a.csv", "订单编号,金额\n001,1.25\n"),
+        ("subset/b.csv", "金额,订单号\n1.50,=A1\n"),
+        ("excluded.csv", "编号,交付日\n003,明天\n"),
+    ] {
+        std::fs::write(root.join(name), format!("\u{feff}{data}")).unwrap();
+    }
+    app.ai.add_sandbox_mount(app.doc_uid, root);
+    app.ai.sandbox_output_dir = Some(out.clone());
+    for (id, code) in [
+        (
+            "miss",
+            "combine_tables({'folder':'/input/subset'},'wrong.xlsx',verify_all=True)",
+        ),
+        ("wrong", "combine_tables({'folder':'/input'},'wrong.xlsx')"),
+        (
+            "repeat",
+            "combine_tables([{'folder':'/input/subset'},{'path':'/input/subset/a.csv'}],'wrong.xlsx')",
+        ),
+    ] {
+        run(&mut app, &ctx, id, code);
+        let r = observation(&app, id);
+        assert_eq!(r["combine_check"]["failed"], true, "{r}");
+        assert!(!out.join("wrong.xlsx").exists());
+    }
+    run(
+        &mut app,
+        &ctx,
+        "merged",
+        "c=combine_tables({'folder':'/input/subset'},report='combined.xlsx')\n'x' * 30000",
+    );
+    let r = observation(&app, "merged");
+    assert_eq!(r["truncated"], true, "{r}");
+    assert_eq!(r["combine_check"]["report_verified"], true, "{r}");
+    assert_eq!(r["combine_check"]["folder_verified"], true);
+    assert_eq!(r["combine_check"]["coverage_verified"], false);
+    let path = out.join("combined.xlsx");
+    let before = std::fs::read(&path).unwrap();
+    let wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(wb.sheets.len(), 3);
+    assert_eq!(wb.sheet(0).value(2, 0), Value::Number(2.0));
+    assert_eq!(wb.sheet(0).value(2, 1), Value::Number(2.0));
+    assert_eq!(wb.sheet(0).value(2, 2), Value::Text("=A1".into()));
+    run(
+        &mut app,
+        &ctx,
+        "overwrite",
+        "combine_tables({'folder':'/input/subset'},'combined.xlsx')",
+    );
+    assert_eq!(observation(&app, "overwrite")["ok"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    run(
+        &mut app,
+        &ctx,
+        "later",
+        "combine_tables({'folder':'/input/subset'},'done.xlsx')\n1/0",
+    );
+    let r = observation(&app, "later");
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["combine_check"]["report_verified"], true, "{r}");
+    assert_eq!(r["exported_files"][0]["relative_path"], "done.xlsx");
+    assert!(!app.undo.can_undo());
+}
+
+#[test]
+fn python_business_rejects_aliased_sources_and_unselected_sheets() {
+    let env = TestEnv::new("ledger-alias");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let root = env.path("records");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.csv"), "\u{feff}订单号,金额\n001,10\n").unwrap();
+    std::fs::hard_link(root.join("a.csv"), root.join("alias.csv")).unwrap();
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        &mut app.wb,
+        1,
+        sheetcore::model::Sheet::new("Other")
+    ));
+    for si in 0..2 {
+        for (r, c, v) in [
+            (0, 0, "订单号"),
+            (0, 1, "金额"),
+            (1, 0, "001"),
+            (1, 1, "10"),
+        ] {
+            app.wb.sheet_mut(si).set(
+                r,
+                c,
+                sheetcore::model::Cell {
+                    value: Value::Text(v.into()),
+                    formula: None,
+                },
+            );
+        }
+    }
+    let file = root.join("current.xlsx");
+    sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+    app.wb.path = Some(file);
+    app.ai.add_sandbox_mount(app.doc_uid, root);
+    app.refresh_ai_baseline();
+    for (id, code) in [
+        (
+            "alias",
+            "reconcile_ledgers({'path':'/input/a.csv'},{'path':'/input/alias.csv'})",
+        ),
+        (
+            "multi",
+            "reconcile_ledgers({'path':'/input/current.xlsx'},{'path':'/input/a.csv'})",
+        ),
+        (
+            "self",
+            "reconcile_ledgers({'sheet':'Other','range':'A1:B2'},{'path':'/input/current.xlsx','sheet':'Other'})",
+        ),
+    ] {
+        run(&mut app, &ctx, id, code);
+        let r = observation(&app, id);
+        assert_eq!(r["ledger_check"]["failed"], true, "{id}: {r}");
+        assert!(
+            r.to_string().contains(if id == "multi" {
+                "多张工作表"
+            } else {
+                "重复或重叠"
+            }),
+            "{r}"
+        );
+    }
+    run(
+        &mut app,
+        &ctx,
+        "stale",
+        "r = reconcile_ledgers({'range':'A1:B2'},{'sheet':'Other','range':'A1:B2'})\nwb_set_cell(2,2,999)",
+    );
+    let r = observation(&app, "stale");
+    assert_eq!(r["ledger_check"]["stale"], true, "{r}");
+}
+
+#[test]
+fn python_business_failed_delivery_is_not_replayed_with_rewritten_arguments() {
+    let env = TestEnv::new("replay-biz");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let dir = env.path("files");
+    let out = env.path("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(
+            dir.join(format!("{name}.csv")),
+            format!("\u{feff}订单号,金额\n{name},10\n"),
+        )
+        .unwrap();
+    }
+    app.ai.add_sandbox_mount(app.doc_uid, dir);
+    app.ai.sandbox_output_dir = Some(out.clone());
+    run(
+        &mut app,
+        &ctx,
+        "post",
+        "combine_tables({'folder':'/input'},report='done.xlsx')\n1/0",
+    );
+    let r = observation(&app, "post");
+    assert_eq!(r["ok"], false);
+    assert_eq!(
+        r["recovery"]["action"], "inspect_and_repair_missing_only",
+        "{r}"
+    );
+    run(
+        &mut app,
+        &ctx,
+        "retry",
+        "combine_tables([{'path':'/input/a.csv'},{'path':'/input/b.csv'}],report='second.xlsx')",
+    );
+    let r = observation(&app, "retry");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["combine_check"]["repair"], "keep_delivery");
+    assert!(out.join("done.xlsx").exists() && !out.join("second.xlsx").exists());
+    run(
+        &mut app,
+        &ctx,
+        "read",
+        "combine_tables({'folder':'/input'})",
+    );
+    assert_eq!(observation(&app, "read")["ok"], true);
+
+    // A second, independent report succeeds. A later preflight fails without
+    // a PythonReport, and must still protect this delivery against renaming.
+    let exec = &mut app.ai.active_round.as_mut().unwrap().execution;
+    exec.business_plan = business::plan::Plan::from_prompt("合并文件夹并导出");
+    run(
+        &mut app,
+        &ctx,
+        "one",
+        "combine_tables([{'path':'/input/b.csv'},{'path':'/input/a.csv'}],report='one.xlsx')",
+    );
+    assert_eq!(observation(&app, "one")["ok"], true);
+    run(&mut app, &ctx, "invalid", "if :");
+    assert_eq!(observation(&app, "invalid")["ok"], false);
+    run(
+        &mut app,
+        &ctx,
+        "again",
+        "combine_tables([{'path':'/input/b.csv'},{'path':'/input/a.csv'}],report='again.xlsx')",
+    );
+    assert_eq!(
+        observation(&app, "again")["combine_check"]["repair"],
+        "keep_delivery"
+    );
+    assert!(out.join("one.xlsx").exists() && !out.join("again.xlsx").exists());
 }

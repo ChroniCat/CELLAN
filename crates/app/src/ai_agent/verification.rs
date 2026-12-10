@@ -71,7 +71,7 @@ fn decimal_units(raw: &str) -> Option<i128> {
     Some(if raw.starts_with('-') { -units } else { units })
 }
 
-fn expected_cents(v: &JsonValue) -> Result<i128, String> {
+pub(super) fn expected_cents(v: &JsonValue) -> Result<i128, String> {
     let raw = match v {
         JsonValue::String(s) if s.len() <= 32 => s.trim().to_owned(),
         JsonValue::Number(n) => n.to_string(),

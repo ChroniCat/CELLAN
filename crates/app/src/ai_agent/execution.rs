@@ -6,12 +6,19 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Execution {
+    pub(super) recovery: business::repair::Recovery,
+    pub(super) job_policy: crate::ai_sandbox::host_ops::JobPolicy,
+    pub(super) business_plan: business::plan::Plan,
+    pub(super) attachment_job: Option<business::plan::Job>,
     // Each group stores a contiguous, confirmed prefix. No need to retain Python
     // sources, entire file lists or a record per row for a long-running job.
     groups: BTreeMap<String, (u64, u64)>,
     blocked_groups: BTreeSet<String>,
     mounts: Option<Vec<std::path::PathBuf>>,
     pub(super) refreshed_system: Option<String>,
+    // A previous snippet can rebind a host name. Defer those calls to the
+    // actual REPL instead of applying a stale host signature.
+    pub(super) shadowed: BTreeSet<String>,
     recent: VecDeque<JsonValue>,
     mismatch_count: usize,
     stale_checks: HashSet<u64>,
@@ -22,6 +29,7 @@ pub(super) struct Execution {
     python_used: bool,
     verify_mismatch: HashSet<u64>,
     file_mismatch: bool,
+    business_review: bool,
     schedule_interrupted: bool,
     reminded: bool,
     pub(super) time: Timing,
@@ -33,6 +41,7 @@ pub(super) struct Timing {
     requests: usize,
     calc_start: Option<Instant>,
     model: Duration,
+    pub(super) preflight: Duration,
     python: Duration,
     host: Duration,
     pub(super) commit: Duration,
@@ -65,7 +74,7 @@ impl Timing {
     pub(super) fn as_json(&self) -> JsonValue {
         json!({"model_wait":self.model.as_millis(),"python":self.python.as_millis(),
             "host":self.host.as_millis(),"commit":self.commit.as_millis(),
-            "recalc":self.recalc.as_millis()})
+            "recalc":self.recalc.as_millis(),"preflight":self.preflight.as_millis()})
     }
     fn summary(&self) -> String {
         format!(
@@ -95,6 +104,7 @@ impl Execution {
         }
         let changed = self.mounts.replace(paths.to_vec()).is_some();
         if changed {
+            self.business_plan.invalidate();
             self.blocked_groups.extend(self.groups.keys().cloned());
         }
         changed
@@ -162,6 +172,15 @@ impl Execution {
         result: &mut JsonValue,
     ) {
         let ok = result["ok"] == true && result.get("error").is_none();
+        // A schedule returns the last slice. It cannot prove the entire job.
+        if result["schedule"].is_object() {
+            for key in ["ledger_check", "combine_check"] {
+                if result[key].is_object() {
+                    result[key]["multiple"] = json!(true);
+                }
+            }
+        }
+        self.business_plan.observe(&call.name, result);
         if ok && call.name == "verify_workbook_result" {
             let key = Self::check_key(sheet, &call.arguments);
             self.stale_checks.remove(&key);
@@ -175,6 +194,16 @@ impl Execution {
             return;
         }
         self.python_used = true;
+        for key in ["ledger_check", "combine_check"] {
+            if let Some(check) = result.get(key) {
+                self.business_review |= check["issues"].as_u64().unwrap_or(0) > 0
+                    || check["stale"] == true || check["multiple"] == true;
+            }
+        }
+        if let Some(check) = result.get("business_check") {
+            self.business_review |= ["issues","needs_review"].iter()
+                .any(|&k| check[k].as_u64().unwrap_or(0)>0);
+        }
         if result["schedule"]["check_partial_effects"] == true {
             self.schedule_interrupted = true;
         }
@@ -184,6 +213,16 @@ impl Execution {
             result["recovery"] =
                 json!({"action":"inspect_and_repair_missing_only","replay_entire_batch":false});
         }
+        self.note_batch(call, label, result, ok);
+    }
+
+    pub(super) fn note_batch(
+        &mut self,
+        call: &ToolCallSpec,
+        label: &mut String,
+        result: &mut JsonValue,
+        ok: bool,
+    ) {
         if let Some(id) = call.arguments["batch_id"].as_str()
             && let Some((done, total)) = self.groups.get_mut(id)
             && let Some(index) = call.arguments["batch_index"].as_u64()
@@ -209,6 +248,10 @@ impl Execution {
         self.exported = exports;
         self.writes = writes;
         if failed {
+            // Failures before Python starts or in sibling tools have no PythonReport.
+            if self.business_plan.needs_ledger() || self.business_plan.needs_combine() {
+                self.job_policy.observe(&[], true, true);
+            }
             self.failed += 1;
         } else {
             self.completed += 1;
@@ -231,6 +274,9 @@ impl Execution {
                 .or_else(|| result["matched"].as_bool())
             {
                 receipt["matched"] = json!(matched);
+            }
+            if let Some(check) = result.get("business_check") {
+                receipt["business_check"] = check.clone();
             }
             if let Some(summary) = result.get("schedule") {
                 receipt["schedule"] = json!({"completed":summary["completed"].as_u64(),"total":summary["total"].as_u64()});
@@ -258,13 +304,21 @@ impl Execution {
                 "batch_order" => "resume_next_batch",
                 "timeout" | "memory_limit" | "worker_lost" => "reinitialize_and_reduce_work",
                 "commit_rejected" | "room_rejected" => "inspect_workbook_before_retry",
-                "script_error" | "invalid_arguments" => "correct_arguments_or_script",
+                "python_preflight" | "script_error" | "invalid_arguments" => {
+                    "correct_arguments_or_script"
+                }
                 _ => "inspect_error_before_retry",
             };
             let code = code.to_owned();
             result["error_code"] = json!(code);
-            result["recovery"] = json!({"action":action, "completed_steps":self.completed,
-                "undo_entries":writes,"files_created":exports, "preserve_existing_exports":exports > 0});
+            if !result["recovery"].is_object() {
+                result["recovery"] = json!({"action":action});
+            }
+            let recovery = &mut result["recovery"];
+            recovery["completed_steps"] = json!(self.completed);
+            recovery["undo_entries"] = json!(writes);
+            recovery["files_created"] = json!(exports);
+            recovery["preserve_existing_exports"] = json!(exports > 0);
             if result["schedule"]["check_partial_effects"] == true {
                 result["recovery"]["action"] = json!("inspect_and_repair_missing_only");
                 result["recovery"]["replay_entire_batch"] = json!(false);
@@ -290,6 +344,7 @@ impl Execution {
 
     pub(super) fn completion_note(&self) -> Option<String> {
         let mut warnings = Vec::new();
+        if let Some(hint) = self.recovery.hint() { warnings.push(hint); }
         if self.schedule_interrupted {
             warnings.push("连续计划中断，请先核对已提交内容及遗漏项");
         }
@@ -305,10 +360,17 @@ impl Execution {
         if !self.stale_checks.is_empty() {
             warnings.push("核对后数据或表结构已变化，结果需复核");
         }
+        if self.business_review {
+            warnings.push("表格分析曾发现差异或未确认项，请按原始行号和字段核实");
+        }
         if self.file_mismatch {
             warnings.push("文件核对曾发现差异，请核实遗漏项");
         }
-        (!warnings.is_empty()).then(|| format!("程序核对提示：{}。", warnings.join("，")))
+        let existing = (!warnings.is_empty()).then(|| format!("程序核对提示：{}。", warnings.join("，")));
+        match (existing, self.business_plan.completion_note()) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     fn check_key(sheet: Option<u64>, args: &JsonValue) -> u64 {
@@ -355,8 +417,9 @@ impl Execution {
             json!({"completed_steps":self.completed,"failed_attempts":self.failed,
             "undo_entries":self.writes,"files_created":self.exported,"batches":groups,
             "python_session":self.session(warm),
+            "business_repair":self.recovery.context(),
             "recent_steps":self.recent, "verification_mismatch":!self.verify_mismatch.is_empty(),
-            "verification_stale":!self.stale_checks.is_empty(),"file_discrepancies":self.mismatch_count}),
+            "verification_stale":!self.stale_checks.is_empty(),"business_review":self.business_review,"file_discrepancies":self.mismatch_count}),
         )
     }
 
@@ -365,6 +428,13 @@ impl Execution {
         self.time.end_calc();
         if let Some(last) = message.tool_logs.last_mut() {
             last.push_str(&format!(" · {}", self.time.summary()));
+            if !self.time.preflight.is_zero() {
+                last.push_str(&format!(
+                    " · Monty {} · 脚本预检 {} ms",
+                    crate::ai_sandbox::runtime::VERSION,
+                    self.time.preflight.as_millis()
+                ));
+            }
         }
     }
 }

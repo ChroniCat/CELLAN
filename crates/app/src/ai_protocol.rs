@@ -8,12 +8,18 @@ pub(super) fn completion_request(
     model: &str,
     messages: Vec<JsonValue>,
     native_tools: bool,
+    job: Option<super::business::plan::Job>,
 ) -> JsonValue {
-    let tools = tool_definitions();
+    let tools = job.map_or_else(tool_definitions, |job| job.definitions());
     let mut body = json!({"model":model.trim(),"stream":true,"temperature":0.2});
     if native_tools {
         body["messages"] = messages.into();
         body["tools"] = tools.into();
+        if job.is_some() {
+            // Business approvals are sequential. Do not ask the model to emit
+            // sibling calls that depend on an inspection it has not seen yet.
+            body["parallel_tool_calls"] = json!(false);
+        }
         // DeepSeek's thinking mode requires reasoning even for completed earlier turns.
         if ep.https && ep.port == 443 && ep.host.eq_ignore_ascii_case("api.deepseek.com") {
             body["thinking"] = json!({"type":"disabled"});
@@ -196,9 +202,14 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "同一用户任务内采用热会话（REPL），正常连续调用会保留已定义的变量与导入（若遇超时、崩溃或挂载变更则自动重置），但首次使用或重置后仍须在脚本顶部显式 import 所需标准库。",
                 "脚本失败或工作簿提交被拒时回退本次变量修改，已经导出的文件仍保留，请核对 exported_files，若 session_reset 为 true 须重新初始化。协作中的内嵌图片请按单表提交，行高、浮动图片和工作表结构调整请另行执行。",
                 "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少不必要的往返。",
-                "可用标准库：os（仅只读查询）、fnmatch、csv、decimal、re、json、datetime、time、random、pathlib、math、statistics、collections、itertools。",
-                "语法与库限制（Monty 1.7.0 沙箱）：禁止使用 yield（改用 list 收集返回）、del（改用 dict.pop(k, None) 或切片/推导式）、Path.relative_to / is_relative_to / parents（改用 os.path.relpath(str(p), '/input') 或 removeprefix）；未内置 glob/io/shutil/mimetypes 及第三方库 PIL/openpyxl/pandas/xlrd，请直接使用内置宿主函数。",
-                "虚拟路径范围：仅当已附带单个文件时存在 /files/<文件名>；已附带文件夹位于 /input、/input_2…；/output 仅支持通过 export_* 函数新建导出，不可直接 os/pathlib 读写，严禁覆盖或删除已有文件。",
+                "os 仅支持获授权的只读查询。yield、del 和 os.path.relpath 等用法请先查阅运行时能力。",
+                "可用语法及库以系统消息中的运行时探测结果为准。若收到 python_preflight 错误，按提示修正后重试，原脚本未执行。",
+                "批量业务优先一次调用 combine_tables(sources, report=None, verify_all=False) 对齐并合并明细，或 reconcile_ledgers(left, right, mode='strict', report=None, limit=8, verify_all=False) 核销左侧订单和右侧回款。来源为 analyze_tables 字典或字典列表，也可用 {'folder':'/input/订单'} 递归取目录内表格，多工作表附件明确指定 sheet。汇总可逐份指定 columns={'订单号':'B','金额':'D'}。核销可加 party_col，strict 逐笔，one_to_many 分次，many_to_one 合并，auto 同时允许两种。按同键同币种处理，双方多笔或往来方冲突须复核。最多 128 份、25 万原始行、200 万格，跨分区自动按完整业务键归并。核实 partitions 和 partitioned_rows。",
+                "明确应收实收、应付实付、含税或未税时用 reconcile_ledgers，检查 amount_flow、tax_basis。不能将税额、退款、冲销列当作普通金额。失败看 recovery.action 和 source_index，读取指定来源的字段后仅修正错误映射，不重做已交付报告。用户明确要求沿用规则时核对本轮来源和实际列号。",
+                "要求所有挂载表格时用 verify_all=True 对照全部文件，folder 只证明选定目录。仅在明确要求新建文件时传 report='核对.xlsx'，全报告最多 20 万格，包含来源和原行号。检查 ledger_check 或 combine_check 的 complete、issues、stale、report_verified。预览和样本不能证明已导出，已创建的文件不可重复导出。",
+                "只读 analyze_tables(left, right=None, reconcile=False, limit=8) 一次识别表头、合计行和字段对应。每侧为字典，当前工作簿用 {'sheet':'销售','range':'used'} 或 A1 区域，附件用 {'path':'/input/回款.xlsx','sheet':'明细'}。可指定原表 header_row、header_depth(1或2)、key_col、amount_col、currency_col（列为原表字母或1起序号）。附件每表上限5万行、500列、50万格，当前区域5万格。逐笔对账传 reconcile=True，两侧明确指定或自动匹配唯一列，limit=1至20。只核对明细，币种未指定且无币种列时须说明按同币种假设。根据 status、compared、reconciliation.issue_counts 和 examples 汇报，差额为左减右的分。needs_review 或 business_check.stale 时先确认原因或重新核对，不得宣称一致。",
+                "只读编号匹配 match_keys(keys, candidates) 接受两个最多 50000 项的一维数组，文本保留前导零且区分大小写。indices 按 keys 顺序给出双侧唯一匹配的 candidates 零基下标，否则为 None。missing、ambiguous、duplicate_keys、blank 为目标零基下标，duplicate_candidates、blank_candidates 为来源零基下标。",
+                "虚拟路径范围：仅当已附带单个文件时存在 /files/<文件名>；已附带文件夹位于 /input、/input_2…；/output 仅支持通过 export_* 函数或业务函数的 report 参数新建导出，不可直接 os/pathlib 读写，严禁覆盖或删除已有文件。",
                 "可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串按纯文本原样写入）：",
                 "1) 读取与检查：list_files(virtual_dir=None, recursive=False, exts=None, include_dirs=False)（数组最多 5000 项，如 list_files('/input', recursive=True, include_dirs=True)，每项含 path/name/stem/ext/size/mtime/is_dir）；完整遍历请用 list_files_page(virtual_dir=None, recursive=False, exts=None, include_dirs=False, offset=0, limit=5000)，逐页处理 entries，保持筛选条件不变，按 next_offset 续查直到 None。若 warning 非空则分子目录复查，无法核全时须告知用户。图片扫描用 exts 筛选且无需包含目录。其他读取函数有 read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')。",
                 "2) 写入与排版：wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)；",
@@ -449,6 +460,10 @@ impl StreamAssembler {
         // this read so an actual marker or error after the final choice is still observed.
         // A tool result can change the workbook. Keep reading until [DONE] or clean EOF
         // in that case, so a later service error can still discard the whole tool batch.
+        #[cfg(test)]
+        if self.finish_reason.is_some() && super::model_eval::awaiting_usage() {
+            return Ok(false);
+        }
         Ok(self.finish_reason.is_some()
             && !self.has_tool_call()
             && self.line_pos == self.line_buf.len()
@@ -557,6 +572,8 @@ impl StreamAssembler {
             return Ok(());
         }
         let value: JsonValue = serde_json::from_str(&data).map_err(|_| "模型流返回了无效 JSON")?;
+        #[cfg(test)]
+        super::model_eval::meter_response(&value);
         if value["type"].as_str() == Some("error") {
             return Err(format!(
                 "模型服务在生成过程中返回错误：{}",
@@ -1100,6 +1117,26 @@ mod tests {
     }
 
     #[test]
+    fn ai_business_context_only_sends_relevant_tools_for_both_wire_formats() {
+        let ep = super::super::parse_endpoint("http://127.0.0.1:9999/v1").unwrap();
+        let prompt = "核对所有附件中的应付和实付，考虑分次付款，导出报告.xlsx";
+        let plan = super::super::business::plan::Plan::from_prompt(prompt);
+        let job = plan.attachment_job(prompt, 1).unwrap();
+        for native in [true, false] {
+            let messages = vec![json!({"role":"system","content":job.system(&["/input".into()])}),
+                json!({"role":"user","content":prompt})];
+            let compact = completion_request(&ep, "test", messages.clone(), native, Some(job));
+            let full = completion_request(&ep, "test", messages, native, None);
+            let body = compact.to_string();
+            assert!(body.len() * 2 < full.to_string().len());
+            assert!(body.contains("reconcile_ledgers") && body.contains("inspect_sources"));
+            assert!(!body.contains("manage_comments") && !body.contains("wb_insert_images"));
+            assert!(full.to_string().contains("inspect_workbook"));
+            assert_eq!(compact["messages"][1]["content"], prompt);
+        }
+    }
+
+    #[test]
     fn ai_thinking_parameter_is_scoped_to_official_deepseek_endpoint() {
         for (url, official) in [
             ("https://API.DEEPSEEK.COM/v1", true),
@@ -1112,6 +1149,7 @@ mod tests {
                 "test-model",
                 vec![json!({"role":"user","content":"hello"})],
                 true,
+                None,
             );
             assert_eq!(
                 request["thinking"]["type"].as_str(),
@@ -1251,7 +1289,7 @@ mod tests {
             "yield",
             "del",
             "仅当已附带单个文件时存在 /files/<文件名>",
-            "/output 仅支持通过 export_* 函数新建导出，不可直接 os/pathlib 读写",
+            "/output 仅支持通过 export_* 函数或业务函数的 report 参数新建导出，不可直接 os/pathlib 读写",
             "export_new_xlsx(rel_path, sheets_data)",
             r#"sheets_data={"Sheet1":"#,
             "export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)",

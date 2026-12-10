@@ -177,6 +177,8 @@ pub(super) fn ai_sort_key(args: &JsonValue, c1: u32, c2: u32) -> Result<u32, Str
 pub(crate) fn python_code_may_export_disk(code: &str) -> bool {
     const EXPORT_HINTS: &[&str] = &[
         "export_new_xlsx",
+        "reconcile_ledgers",
+        "combine_tables",
         "export_filtered_xlsx",
         "export_sheet_image",
         "/output",
