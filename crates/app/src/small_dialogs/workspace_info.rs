@@ -49,34 +49,40 @@ pub(crate) fn draw_undo_history_popup(
                 let pal = theme::palette();
                 let cur_hover: Option<usize> =
                     ui.data(|d| d.get_temp(egui::Id::new("undo_hist_hover")));
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (idx, lbl) in labels.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 22.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                hover_idx = Some(idx);
+                ui.scope(|ui| {
+                    let base_widgets = ui.visuals().widgets.clone();
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("undo_hist_scroll")
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.visuals_mut().widgets = base_widgets;
+                            for (idx, lbl) in labels.iter().enumerate() {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    hover_idx = Some(idx);
+                                }
+                                let highlighted = cur_hover.is_some_and(|h| idx <= h);
+                                if highlighted {
+                                    ui.painter().rect_filled(r, 3.0, pal.accent_tint);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    crate::i18n::tr_dyn(lbl),
+                                    FontId::proportional(11.0),
+                                    pal.text,
+                                );
+                                if resp.clicked() {
+                                    pick = Some(idx + 1);
+                                }
                             }
-                            let highlighted = cur_hover.is_some_and(|h| idx <= h);
-                            if highlighted {
-                                ui.painter().rect_filled(r, 3.0, pal.accent_tint);
-                            }
-                            ui.painter().text(
-                                egui::pos2(r.left() + 8.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                crate::i18n::tr_dyn(lbl),
-                                FontId::proportional(11.0),
-                                pal.text,
-                            );
-                            if resp.clicked() {
-                                pick = Some(idx + 1);
-                            }
-                        }
-                    });
+                        });
+                });
                 ui.data_mut(|d| d.insert_temp(egui::Id::new("undo_hist_hover"), hover_idx));
                 ui.separator();
                 let n = hover_idx.map(|h| h + 1).unwrap_or(1);
@@ -237,13 +243,13 @@ pub(crate) fn account_window(
             );
             let ac = egui::pos2(card_r.left() + 30.0, card_r.center().y);
             p.circle_filled(ac, 20.5, pal.accent_tint);
-            p.circle_filled(ac, 17.5, ui_kit::BRAND_NAVY);
+            p.circle_filled(ac, 17.5, pal.accent);
             p.text(
                 ac,
                 egui::Align2::CENTER_CENTER,
                 &initial,
                 ui_kit::ui_bold_in(ctx, 14.0),
-                Color32::WHITE,
+                pal.on_accent(),
             );
             let name_clip = Rect::from_min_max(
                 egui::pos2(card_r.left() + 60.0, card_r.top() + 8.0),
@@ -258,27 +264,24 @@ pub(crate) fn account_window(
                 pal.text,
             );
 
-            ui.add_space(6.0);
-            let (lbl_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 18.0), Sense::hover());
-            ui_kit::paint_medium(
-                ui.painter(),
-                egui::pos2(lbl_r.left(), lbl_r.center().y),
-                egui::Align2::LEFT_CENTER,
-                tr("显示名称", "Display Name"),
-                12.0,
-                pal.text,
-            );
-            let resp = ui_kit::text_input(
-                ui,
-                profile_draft,
-                tr("输入显示名称", "Enter display name"),
-            );
-            ui_kit::autofocus(ui, &resp);
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                save = true;
-            }
+            ui.add_space(8.0);
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("显示名称", "Display Name"));
+                ui.add_space(6.0);
+                let resp = ui_kit::text_input(
+                    ui,
+                    profile_draft,
+                    tr("输入显示名称", "Enter display name"),
+                );
+                ui_kit::autofocus(ui, &resp);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+            });
             if !profile_msg.is_empty() {
-                ui.colored_label(pal.err_fg, profile_msg);
+                ui.add_space(8.0);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, profile_msg, "");
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 open = false;
@@ -447,42 +450,17 @@ pub(crate) fn draw_status_history_popup(
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("×").size(14.0).color(pal.text_weak),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(tr("关闭", "Close"))
-                            .clicked()
-                        {
+                        if ui_kit::close_icon_button(ui, tr("关闭", "Close")).clicked() {
                             close_now = true;
                         }
                         if !entries.is_empty() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("清空", "Clear"))
-                                            .size(11.0)
-                                            .color(pal.text_weak),
-                                    )
-                                    .frame(false),
-                                )
+                            if ui_kit::compact_danger_button(ui, tr("清空", "Clear"))
                                 .on_hover_text(tr("清空全部历史消息", "Clear all message history"))
                                 .clicked()
                             {
                                 action = Some(StatusHistoryPopupAction::Clear);
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("复制全部", "Copy All"))
-                                            .size(11.0)
-                                            .color(pal.info_fg),
-                                    )
-                                    .frame(false),
-                                )
+                            if ui_kit::compact_button(ui, tr("复制全部", "Copy All"))
                                 .on_hover_text(tr(
                                     "复制所有历史消息到剪贴板",
                                     "Copy all messages to clipboard",
@@ -506,99 +484,107 @@ pub(crate) fn draw_status_history_popup(
                     });
                     ui.add_space(10.0);
                 } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("status_history_scroll")
-                        .max_height(240.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            for (idx, entry) in entries.iter().rev().enumerate() {
-                                let (fg, bg) = match entry.level {
-                                    StatusLevel::Error => (pal.err_fg, pal.err_bg),
-                                    StatusLevel::Warn => (pal.warn_fg, pal.warn_bg),
-                                    StatusLevel::Info => (pal.info_fg, pal.card_bg),
-                                };
-                                egui::Frame::NONE
-                                    .fill(bg)
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if entry.level == StatusLevel::Info {
-                                            pal.card_border
-                                        } else {
-                                            fg.gamma_multiply(0.35)
-                                        },
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let (ir, _) = ui.allocate_exact_size(
-                                                Vec2::splat(13.0),
-                                                Sense::hover(),
-                                            );
-                                            draw_status_level_icon(ui.painter(), ir, entry.level, fg);
-                                            let level_lbl = if en {
-                                                match entry.level {
-                                                    StatusLevel::Info => "Info",
-                                                    StatusLevel::Warn => "Warning",
-                                                    StatusLevel::Error => "Error",
-                                                }
-                                            } else {
-                                                entry.level.label()
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(level_lbl)
-                                                    .font(ui_kit::medium_in(ctx, 11.0))
-                                                    .color(fg),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&entry.timestamp)
-                                                    .size(11.0)
-                                                    .color(pal.text_weak),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let copy_id =
-                                                        egui::Id::new(("status_hist_copy", idx));
-                                                    if ui
-                                                        .push_id(copy_id, |ui| {
-                                                            ui.add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(tr(
-                                                                        "复制", "Copy",
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(pal.info_fg),
-                                                                )
-                                                                .frame(false),
-                                                            )
-                                                        })
-                                                        .inner
-                                                        .clicked()
-                                                    {
-                                                        action = Some(
-                                                            StatusHistoryPopupAction::CopyOne(
-                                                                entry.text.clone(),
-                                                            ),
-                                                        );
+                    ui.scope(|ui| {
+                        let base_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("status_history_scroll")
+                            .max_height(240.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = base_widgets;
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for (idx, entry) in entries.iter().rev().enumerate() {
+                                    let (fg, bg) = match entry.level {
+                                        StatusLevel::Error => (pal.err_fg, pal.err_bg),
+                                        StatusLevel::Warn => (pal.warn_fg, pal.warn_bg),
+                                        StatusLevel::Info => (pal.info_fg, pal.card_bg),
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(bg)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            match entry.level {
+                                                StatusLevel::Info => pal.card_border,
+                                                StatusLevel::Warn => pal.warn_border(),
+                                                StatusLevel::Error => pal.err_border(),
+                                            },
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let (ir, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(13.0),
+                                                    Sense::hover(),
+                                                );
+                                                draw_status_level_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    entry.level,
+                                                    fg,
+                                                );
+                                                let level_lbl = if en {
+                                                    match entry.level {
+                                                        StatusLevel::Info => "Info",
+                                                        StatusLevel::Warn => "Warning",
+                                                        StatusLevel::Error => "Error",
                                                     }
-                                                },
+                                                } else {
+                                                    entry.level.label()
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(level_lbl)
+                                                        .font(ui_kit::medium_in(ctx, 11.0))
+                                                        .color(fg),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&entry.timestamp)
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let copy_id = egui::Id::new((
+                                                            "status_hist_copy",
+                                                            idx,
+                                                        ));
+                                                        if ui
+                                                            .push_id(copy_id, |ui| {
+                                                                ui_kit::compact_button(
+                                                                    ui,
+                                                                    tr("复制", "Copy"),
+                                                                )
+                                                            })
+                                                            .inner
+                                                            .clicked()
+                                                        {
+                                                            action = Some(
+                                                                StatusHistoryPopupAction::CopyOne(
+                                                                    entry.text.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&entry.text)
+                                                        .size(11.5)
+                                                        .color(pal.text),
+                                                )
+                                                .wrap(),
                                             );
                                         });
-                                        ui.add_space(2.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&entry.text)
-                                                    .size(11.5)
-                                                    .color(pal.text),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                            }
-                        });
+                                }
+                            });
+                    });
                 }
             });
         });
@@ -668,7 +654,7 @@ pub(crate) fn merge_confirm_window(
             let pal = theme::palette();
             egui::Frame::NONE
                 .fill(pal.warn_bg)
-                .stroke(Stroke::new(1.0_f32, pal.warn_fg.gamma_multiply(0.42)))
+                .stroke(Stroke::new(1.0_f32, pal.warn_border()))
                 .corner_radius(egui::CornerRadius::same(7))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -716,12 +702,7 @@ pub(crate) fn merge_confirm_window(
                     });
                 });
             ui.add_space(8.0);
-            egui::Frame::NONE
-                .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let shown = super::elide_middle(anchor_display, 36);
                     let keep_lbl = if join_only {
@@ -948,8 +929,8 @@ pub(crate) fn delete_sheet_confirm_window(
                         ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
                         let w = &mut ui.visuals_mut().widgets;
                         let bg_idle = pal.err_fg;
-                        let bg_hov = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.14);
-                        let bg_act = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.24);
+                        let bg_hov = ui_kit::lerp_color(pal.err_fg, pal.text, 0.14);
+                        let bg_act = ui_kit::lerp_color(pal.err_fg, pal.text, 0.24);
                         w.inactive.weak_bg_fill = bg_idle;
                         w.inactive.bg_fill = bg_idle;
                         w.inactive.bg_stroke = Stroke::NONE;
@@ -1018,53 +999,47 @@ pub(crate) fn name_onboarding_window(
                 .wrap(),
             );
             ui.add_space(8.0);
-            egui::Frame::NONE
-                .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                .corner_radius(egui::CornerRadius::same(7))
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr("当前默认名：", "Current default:"))
-                                .size(12.0)
-                                .color(pal.text_weak),
-                        );
-                        let disp = super::elide_middle(current_default, 32);
-                        ui.label(
-                            egui::RichText::new(disp)
-                                .font(ui_kit::medium_in(ctx, 12.0))
-                                .color(pal.text),
-                        )
-                        .on_hover_text(current_default);
-                    });
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr("当前默认名：", "Current default:"))
+                            .size(12.0)
+                            .color(pal.text_weak),
+                    );
+                    let disp = super::elide_middle(current_default, 32);
+                    ui.label(
+                        egui::RichText::new(disp)
+                            .font(ui_kit::medium_in(ctx, 12.0))
+                            .color(pal.text),
+                    )
+                    .on_hover_text(current_default);
                 });
+            });
             ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(tr("你的显示名", "Your Display Name"))
-                    .font(ui_kit::medium_in(ctx, 12.0))
-                    .color(pal.text),
-            );
-            ui.add_space(3.0);
-            let resp = ui_kit::text_input(
-                ui,
-                &mut dlg.draft,
-                tr(
-                    "输入姓名或昵称（例如：王敏、李明）",
-                    "Enter your name or nickname (e.g., Alex, Jordan)",
-                ),
-            );
-            ui_kit::autofocus(ui, &resp);
-            if resp.changed() {
-                dlg.error.clear();
-            }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
-            }
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::dialog_section_title(ui, tr("你的显示名", "Your Display Name"));
+                ui.add_space(6.0);
+                let resp = ui_kit::text_input(
+                    ui,
+                    &mut dlg.draft,
+                    tr(
+                        "输入姓名或昵称（例如：王敏、李明）",
+                        "Enter your name or nickname (e.g., Alex, Jordan)",
+                    ),
+                );
+                ui_kit::autofocus(ui, &resp);
+                if resp.changed() {
+                    dlg.error.clear();
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
+                }
+            });
             if !dlg.error.is_empty() {
-                ui.add_space(4.0);
-                ui.colored_label(pal.err_fg, &dlg.error);
+                ui.add_space(8.0);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, &dlg.error, "");
             }
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 choice = Some(NameOnboardingChoice::Cancel);
@@ -1412,58 +1387,63 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
                     ),
                 ]
             };
-            egui::ScrollArea::vertical()
-                .max_height(390.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let w = ui.available_width();
-                    for (sec_idx, (title, items)) in sections.iter().enumerate() {
-                        if sec_idx > 0 {
-                            ui.add_space(10.0);
+            ui.scope(|ui| {
+                let base_widgets = ui.visuals().widgets.clone();
+                ui_kit::style_list_scrollbar(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("help_shortcuts_scroll")
+                    .max_height(390.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.visuals_mut().widgets = base_widgets;
+                        for (sec_idx, (title, items)) in sections.iter().enumerate() {
+                            if sec_idx > 0 {
+                                ui.add_space(8.0);
+                            }
+                            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui_kit::dialog_section_title(ui, *title);
+                                ui.add_space(4.0);
+                                let w = ui.available_width();
+                                for (desc, key) in *items {
+                                    let (rr, _) =
+                                        ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::hover());
+                                    let rp = ui.painter();
+                                    rp.text(
+                                        egui::pos2(rr.left() + 4.0, rr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        *desc,
+                                        FontId::proportional(12.0),
+                                        pal.text,
+                                    );
+                                    let kf = FontId::monospace(11.0);
+                                    let kw = (rp
+                                        .layout_no_wrap(
+                                            (*key).to_string(),
+                                            kf.clone(),
+                                            Color32::PLACEHOLDER,
+                                        )
+                                        .size()
+                                        .x
+                                        + 16.0)
+                                        .max(64.0);
+                                    let kb = Rect::from_min_size(
+                                        egui::pos2(rr.right() - kw - 4.0, rr.center().y - 10.0),
+                                        Vec2::new(kw, 20.0),
+                                    );
+                                    rp.rect(
+                                        kb,
+                                        4.0,
+                                        pal.page_bg,
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    rp.text(kb.center(), Align2::CENTER_CENTER, *key, kf, pal.text);
+                                }
+                            });
                         }
-                        ui.label(
-                            egui::RichText::new(*title)
-                                .font(ui_kit::medium_in(ctx, 12.0))
-                                .color(pal.accent),
-                        );
-                        ui.add_space(4.0);
-                        for (desc, key) in *items {
-                            let (rr, _) =
-                                ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::hover());
-                            let rp = ui.painter();
-                            rp.text(
-                                egui::pos2(rr.left() + 4.0, rr.center().y),
-                                Align2::LEFT_CENTER,
-                                *desc,
-                                FontId::proportional(12.0),
-                                pal.text,
-                            );
-                            let kf = FontId::monospace(11.0);
-                            let kw = (rp
-                                .layout_no_wrap(
-                                    (*key).to_string(),
-                                    kf.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                                .size()
-                                .x
-                                + 16.0)
-                                .max(64.0);
-                            let kb = Rect::from_min_size(
-                                egui::pos2(rr.right() - kw - 4.0, rr.center().y - 10.0),
-                                Vec2::new(kw, 20.0),
-                            );
-                            rp.rect(
-                                kb,
-                                4.0,
-                                pal.card_bg,
-                                Stroke::new(1.0_f32, pal.card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            rp.text(kb.center(), Align2::CENTER_CENTER, *key, kf, pal.text);
-                        }
-                    }
-                });
+                    });
+            });
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }

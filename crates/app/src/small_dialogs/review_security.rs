@@ -208,81 +208,91 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
         )
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(
-                        &mut ctx.review.zh_preview_all_sheets,
-                        tr("所有工作表", "All sheets"),
-                    )
-                    .changed()
-                {
-                    ctx.review.zh_preview_sheet = None;
-                    variant_changed = true;
-                }
-                if ctx.review.zh_preview_all_sheets {
-                    let all_lbl = tr("全部表", "All sheets");
-                    let label = match ctx.review.zh_preview_sheet {
-                        Some(i) => ctx.wb.sheet(i).name.clone(),
-                        None => all_lbl.to_string(),
-                    };
-                    let sheet_names: Vec<String> =
-                        ctx.wb.sheets.iter().map(|s| s.name.clone()).collect();
-                    let combo_w = if en { 130.0_f32 } else { 116.0_f32 };
-                    let opt_w = if en { 118.0_f32 } else { 104.0_f32 };
-                    ui_kit::combo_box_custom(ui, "zh_prev_sheet", &label, combo_w, |ui, close| {
-                        if ui_kit::combo_option_row(
-                            ui,
-                            all_lbl,
-                            ctx.review.zh_preview_sheet.is_none(),
-                            opt_w,
+            let pal = theme::palette();
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_kit::dialog_section_title(ui, tr("转换范围与目标", "Scope & Target"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut ctx.review.zh_preview_all_sheets,
+                            tr("所有工作表", "All sheets"),
                         )
-                        .clicked()
-                        {
-                            ctx.review.zh_preview_sheet = None;
-                            variant_changed = true;
-                            *close = true;
-                        }
-                        for (i, name) in sheet_names.iter().enumerate() {
+                        .changed()
+                    {
+                        ctx.review.zh_preview_sheet = None;
+                        variant_changed = true;
+                    }
+                    if ctx.review.zh_preview_all_sheets {
+                        let all_lbl = tr("全部表", "All sheets");
+                        let label = match ctx.review.zh_preview_sheet {
+                            Some(i) => ctx.wb.sheet(i).name.clone(),
+                            None => all_lbl.to_string(),
+                        };
+                        let sheet_names: Vec<String> =
+                            ctx.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                        let combo_w = if en { 130.0_f32 } else { 116.0_f32 };
+                        let opt_w = if en { 118.0_f32 } else { 104.0_f32 };
+                        ui_kit::combo_box_custom(ui, "zh_prev_sheet", &label, combo_w, |ui, close| {
                             if ui_kit::combo_option_row(
                                 ui,
-                                name,
-                                ctx.review.zh_preview_sheet == Some(i),
+                                all_lbl,
+                                ctx.review.zh_preview_sheet.is_none(),
                                 opt_w,
                             )
                             .clicked()
                             {
-                                ctx.review.zh_preview_sheet = Some(i);
+                                ctx.review.zh_preview_sheet = None;
                                 variant_changed = true;
                                 *close = true;
                             }
-                        }
-                    });
-                }
-                ui.separator();
-                ui.label(tr("目标:", "Target:"));
-                variant_changed |= ui
-                    .radio_value(
-                        &mut ctx.review.zh_preview_variant,
-                        sheetcore::zhconv::Variant::Generic,
-                        tr("通用繁体", "Generic Traditional"),
-                    )
-                    .changed();
-                variant_changed |= ui
-                    .radio_value(
-                        &mut ctx.review.zh_preview_variant,
-                        sheetcore::zhconv::Variant::Taiwan,
-                        tr("台湾正体", "Taiwan Traditional"),
-                    )
-                    .changed();
-                variant_changed |= ui
-                    .radio_value(
-                        &mut ctx.review.zh_preview_variant,
-                        sheetcore::zhconv::Variant::HongKong,
-                        tr("香港繁体", "Hong Kong Traditional"),
-                    )
-                    .changed();
+                            for (i, name) in sheet_names.iter().enumerate() {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    name,
+                                    ctx.review.zh_preview_sheet == Some(i),
+                                    opt_w,
+                                )
+                                .clicked()
+                                {
+                                    ctx.review.zh_preview_sheet = Some(i);
+                                    variant_changed = true;
+                                    *close = true;
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(tr("目标:", "Target:"))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                    );
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::Generic,
+                            tr("通用繁体", "Generic Traditional"),
+                        )
+                        .changed();
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::Taiwan,
+                            tr("台湾正体", "Taiwan Traditional"),
+                        )
+                        .changed();
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::HongKong,
+                            tr("香港繁体", "Hong Kong Traditional"),
+                        )
+                        .changed();
+                });
             });
-            ui.add_space(3.0);
             let summary = if en {
                 format!(
                     "{} cell(s) {} will be changed (only differences shown)",
@@ -306,65 +316,84 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
             };
             ui.label(
                 egui::RichText::new(summary)
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
             );
-            ui.add_space(2.0);
             if ctx.review.zh_preview.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr(
-                        "选区里没有需要转换的内容。",
-                        "No text needs conversion.",
-                    ))
-                    .size(12.0),
-                );
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "选区里没有需要转换的内容。",
+                            "No text needs conversion.",
+                        ))
+                        .size(12.0)
+                        .color(pal.text_weak),
+                    );
+                });
             } else {
                 let all_sheets = ctx.review.zh_preview_all_sheets;
-                egui::ScrollArea::vertical()
-                    .max_height(330.0)
-                    .auto_shrink([false, true])
-                    .show_rows(
-                        ui,
-                        20.0,
-                        ctx.review.zh_preview.len(),
-                        |ui, row_range| {
-                            for idx in row_range {
-                                let (si, r, c, ref old, ref new) = ctx.review.zh_preview[idx];
-                                ui.horizontal(|ui| {
-                                    let addr = if all_sheets {
-                                        let name = &ctx.wb.sheet(si).name;
-                                        format!("{name}!{}", cell_name(r, c))
-                                    } else {
-                                        cell_name(r, c)
-                                    };
-                                    ui.add_sized(
-                                        [110.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(addr).size(11.0).monospace(),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_sized(
-                                        [220.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(old.as_str())
+                let base_widgets = ui.visuals().widgets.clone();
+                ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("zh_preview_scroll")
+                        .max_height(330.0)
+                        .auto_shrink([false, false])
+                        .show_rows(
+                            ui,
+                            20.0,
+                            ctx.review.zh_preview.len(),
+                            |ui, row_range| {
+                                ui.visuals_mut().widgets = base_widgets.clone();
+                                for idx in row_range {
+                                    let (si, r, c, ref old, ref new) = ctx.review.zh_preview[idx];
+                                    ui.horizontal(|ui| {
+                                        let addr = if all_sheets {
+                                            let name = &ctx.wb.sheet(si).name;
+                                            format!("{name}!{}", cell_name(r, c))
+                                        } else {
+                                            cell_name(r, c)
+                                        };
+                                        ui.add_sized(
+                                            [110.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(addr)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [210.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(old.as_str())
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("→")
                                                 .size(11.0)
-                                                .color(theme::palette().text_weak),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(egui::RichText::new("→").size(11.0));
-                                    ui.add_sized(
-                                        [220.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(new.as_str()).size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            }
-                        },
-                    );
+                                                .color(pal.text_muted),
+                                        );
+                                        ui.add_sized(
+                                            [210.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(new.as_str())
+                                                    .size(11.0)
+                                                    .color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                });
             }
             let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                 ui,
@@ -713,65 +742,70 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         ui_kit::window(
             egui_ctx,
             tr("排版校对", "Text Proofing"),
-            if en { 660.0_f32 } else { 600.0_f32 },
+            if en { 680.0_f32 } else { 620.0_f32 },
         )
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_only_sel,
-                        tr("只查选区", "Selection only"),
-                    )
-                    .on_hover_text(tr("不勾就查整张表", "Unchecked scans the entire sheet"))
-                    .changed();
-                if ui
-                    .checkbox(&mut ctx.prefs.proof_group, tr("按类型分组", "Group by type"))
-                    .changed()
-                {
-                    ctx.prefs.save();
-                    changed = true;
-                }
+            let pal = theme::palette();
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_kit::dialog_section_title(ui, tr("校对范围与规则", "Scope & Rules"));
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_only_sel,
+                            tr("只查选区", "Selection only"),
+                        )
+                        .on_hover_text(tr("不勾就查整张表", "Unchecked scans the entire sheet"))
+                        .changed();
+                    if ui
+                        .checkbox(&mut ctx.prefs.proof_group, tr("按类型分组", "Group by type"))
+                        .changed()
+                    {
+                        ctx.prefs.save();
+                        changed = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr("检查项：", "Rules:"))
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.text_weak),
+                    );
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_rules.double_space,
+                            tr("多个空格", "Multiple spaces"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_rules.edge_space,
+                            tr("首尾空格", "Leading/trailing spaces"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_rules.full_width,
+                            tr("全角字母数字", "Fullwidth alphanumeric"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_rules.repeat_punct,
+                            tr("重复标点", "Repeated punctuation"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut ctx.review.proof_rules.half_punct,
+                            tr("中文里的半角标点", "Halfwidth punctuation in CJK"),
+                        )
+                        .changed();
+                });
             });
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(tr("检查项：", "Rules:"))
-                        .size(11.0)
-                        .color(theme::palette().text_weak),
-                );
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_rules.double_space,
-                        tr("多个空格", "Multiple spaces"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_rules.edge_space,
-                        tr("首尾空格", "Leading/trailing spaces"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_rules.full_width,
-                        tr("全角字母数字", "Fullwidth alphanumeric"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_rules.repeat_punct,
-                        tr("重复标点", "Repeated punctuation"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut ctx.review.proof_rules.half_punct,
-                        tr("中文里的半角标点", "Halfwidth punctuation in CJK"),
-                    )
-                    .changed();
-            });
-            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(if en {
                     format!(
@@ -784,15 +818,18 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         ctx.review.proof_list.len()
                     )
                 })
-                .size(11.0)
-                .color(theme::palette().text_weak),
+                .size(ui_kit::T_SMALL)
+                .color(pal.text_weak),
             );
-            ui.add_space(2.0);
             if ctx.review.proof_list.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr("没有发现排版问题。", "No proofing issues found."))
-                        .size(12.0),
-                );
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr("没有发现排版问题。", "No proofing issues found."))
+                            .size(12.0)
+                            .color(pal.text_weak),
+                    );
+                });
             } else {
                 enum ProofRow {
                     Header(sheetcore::proof::ProofKind, usize),
@@ -850,121 +887,118 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     rows_view.extend(order_idx.into_iter().map(ProofRow::Item));
                 }
                 let sc_proof_rect = debug_flags::is_set("SC_PROOF_RECT");
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .auto_shrink([false, true])
-                    .show_rows(ui, 22.0, rows_view.len(), |ui, row_range| {
-                        for vr in row_range {
-                            match rows_view[vr] {
-                                ProofRow::Header(kind, n) => {
-                                    let hdr_txt = if en {
-                                        format!("{} ({n})", proof_kind_detail(kind))
-                                    } else {
-                                        format!("{}（{n}）", kind.detail())
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(hdr_txt)
-                                            .font(ui_kit::medium_in(egui_ctx, 11.0))
-                                            .color(theme::palette().accent),
-                                    );
-                                }
-                                ProofRow::Item(idx) => {
-                                    let it = &ctx.review.proof_list[idx];
-                                    let row_resp = ui.horizontal(|ui| {
-                                        if ui
-                                            .add_sized(
-                                                [64.0, 20.0],
-                                                egui::Button::new(
-                                                    egui::RichText::new(cell_name(
-                                                        it.row, it.col,
-                                                    ))
-                                                    .size(11.0)
-                                                    .monospace(),
+                let base_widgets = ui.visuals().widgets.clone();
+                ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("proof_list_scroll")
+                        .max_height(320.0)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 22.0, rows_view.len(), |ui, row_range| {
+                            ui.visuals_mut().widgets = base_widgets.clone();
+                            for vr in row_range {
+                                match rows_view[vr] {
+                                    ProofRow::Header(kind, n) => {
+                                        let hdr_txt = if en {
+                                            format!("{} ({n})", proof_kind_detail(kind))
+                                        } else {
+                                            format!("{}（{n}）", kind.detail())
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(hdr_txt)
+                                                .font(ui_kit::medium_in(egui_ctx, 11.0))
+                                                .color(pal.accent),
+                                        );
+                                    }
+                                    ProofRow::Item(idx) => {
+                                        let it = &ctx.review.proof_list[idx];
+                                        let row_resp = ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized(
+                                                    [64.0, 20.0],
+                                                    egui::Link::new(
+                                                        egui::RichText::new(cell_name(
+                                                            it.row, it.col,
+                                                        ))
+                                                        .size(11.0)
+                                                        .monospace(),
+                                                    ),
                                                 )
-                                                .frame(false),
-                                            )
+                                                .on_hover_text(tr(
+                                                    "双击定位并修正此单元格",
+                                                    "Double-click to fix this cell in place",
+                                                ))
+                                                .clicked()
+                                            {
+                                                jump = Some((it.row, it.col));
+                                            }
+                                            let snippet = if en
+                                                && it.kind == sheetcore::proof::ProofKind::FullWidth
+                                            {
+                                                it.text
+                                                    .strip_prefix("含 ")
+                                                    .map(|rest| format!("Contains {rest}"))
+                                                    .unwrap_or_else(|| it.text.clone())
+                                            } else {
+                                                it.text.clone()
+                                            };
+                                            ui.add_sized(
+                                                [150.0, 20.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(snippet).size(11.0),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(proof_kind_detail(it.kind))
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                        });
+                                        let resp = row_resp
+                                            .response
+                                            .interact(egui::Sense::click())
                                             .on_hover_text(tr(
                                                 "双击定位并修正此单元格",
-                                                "Double-click to fix this cell in place",
-                                            ))
-                                            .clicked()
-                                        {
-                                            jump = Some((it.row, it.col));
-                                        }
-                                        let snippet = if en
-                                            && it.kind == sheetcore::proof::ProofKind::FullWidth
-                                        {
-                                            it.text
-                                                .strip_prefix("含 ")
-                                                .map(|rest| format!("Contains {rest}"))
-                                                .unwrap_or_else(|| it.text.clone())
-                                        } else {
-                                            it.text.clone()
-                                        };
-                                        ui.add_sized(
-                                            [150.0, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(snippet).size(11.0),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(proof_kind_detail(it.kind))
-                                                .size(11.0)
-                                                .color(theme::palette().text_weak),
-                                        );
-                                    });
-                                    let resp = row_resp
-                                        .response
-                                        .interact(egui::Sense::click())
-                                        .on_hover_text(tr(
-                                            "双击定位并修正此单元格",
-                                            "Double-click: jump to and fix this cell",
-                                        ));
-                                    if sc_proof_rect {
-                                        let r = resp.rect;
-                                        eprintln!(
-                                            "[rect] {} center=({:.0},{:.0}) ppp={:.2} screen={:?}",
-                                            cell_name(it.row, it.col),
-                                            r.center().x,
-                                            r.center().y,
-                                            ui.ctx().pixels_per_point(),
-                                            ui.ctx().input(|i| i.pointer.latest_pos())
-                                        );
-                                        if resp.clicked() || resp.double_clicked() {
+                                                "Double-click: jump to and fix this cell",
+                                            ));
+                                        if sc_proof_rect {
+                                            let r = resp.rect;
                                             eprintln!(
-                                                "[row] {} click={} dbl={}",
+                                                "[rect] {} center=({:.0},{:.0}) ppp={:.2} screen={:?}",
                                                 cell_name(it.row, it.col),
-                                                resp.clicked(),
-                                                resp.double_clicked()
+                                                r.center().x,
+                                                r.center().y,
+                                                ui.ctx().pixels_per_point(),
+                                                ui.ctx().input(|i| i.pointer.latest_pos())
                                             );
+                                            if resp.clicked() || resp.double_clicked() {
+                                                eprintln!(
+                                                    "[row] {} click={} dbl={}",
+                                                    cell_name(it.row, it.col),
+                                                    resp.clicked(),
+                                                    resp.double_clicked()
+                                                );
+                                            }
                                         }
-                                    }
-                                    if resp.double_clicked() {
-                                        jump = Some((it.row, it.col));
-                                        fix_cells.push((it.row, it.col));
+                                        if resp.double_clicked() {
+                                            jump = Some((it.row, it.col));
+                                            fix_cells.push((it.row, it.col));
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
+                        });
+                });
             }
             let has_issues = !ctx.review.proof_list.is_empty();
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    let pal = theme::palette();
                     let act_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| -> egui::Response {
-                        ui.add_enabled(
-                            enabled,
-                            egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(12.0)
-                                    .color(if enabled { pal.text } else { pal.text_weak }),
-                            )
-                            .corner_radius(6.0)
-                            .min_size(egui::vec2(64.0, 32.0)),
-                        )
+                        ui.add_enabled_ui(enabled, |ui| ui_kit::secondary_button(ui, label))
+                            .inner
                     };
                     if act_btn(ui, tr("修正全部", "Fix All"), has_issues)
                         .on_hover_text(tr(
@@ -1250,6 +1284,8 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         )
         .open(&mut open)
         .show(egui_ctx, |ui| {
+            let pal = theme::palette();
+            ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
                 egui::RichText::new(if en {
                     format!(
@@ -1262,86 +1298,106 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         ctx.formula_dlg.error_list.len()
                     )
                 })
-                .size(11.0)
-                .color(theme::palette().text_weak),
+                .size(ui_kit::T_SMALL)
+                .color(pal.text_weak),
             );
-            ui.add_space(4.0);
             if ctx.formula_dlg.error_list.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr("没有发现错误。", "No errors found.")).size(12.0),
-                );
-            }
-            if !ctx.formula_dlg.error_list.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .auto_shrink([false, true])
-                    .show_rows(
-                        ui,
-                        20.0,
-                        ctx.formula_dlg.error_list.len(),
-                        |ui, row_range| {
-                            for idx in row_range {
-                                let it = &ctx.formula_dlg.error_list[idx];
-                                ui.horizontal(|ui| {
-                                    let addr = cell_name(it.row, it.col);
-                                    if ui
-                                        .add_sized(
-                                            [64.0, 20.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(addr).size(11.0).monospace(),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        jump = Some((it.row, it.col));
-                                    }
-                                    ui.add_sized(
-                                        [120.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(if it.text.is_empty() {
-                                                "-"
-                                            } else {
-                                                it.text.as_str()
-                                            })
-                                            .size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(issue_kind_detail(it.kind))
-                                            .size(11.0)
-                                            .color(theme::palette().text_weak),
-                                    );
-                                });
-                            }
-                        },
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr("没有发现错误。", "No errors found."))
+                            .size(12.0)
+                            .color(pal.text_weak),
                     );
+                });
+            } else {
+                let base_widgets = ui.visuals().widgets.clone();
+                ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("error_list_scroll")
+                        .max_height(320.0)
+                        .auto_shrink([false, false])
+                        .show_rows(
+                            ui,
+                            20.0,
+                            ctx.formula_dlg.error_list.len(),
+                            |ui, row_range| {
+                                ui.visuals_mut().widgets = base_widgets.clone();
+                                for idx in row_range {
+                                    let it = &ctx.formula_dlg.error_list[idx];
+                                    ui.horizontal(|ui| {
+                                        let addr = cell_name(it.row, it.col);
+                                        if ui
+                                            .add_sized(
+                                                [64.0, 20.0],
+                                                egui::Link::new(
+                                                    egui::RichText::new(addr)
+                                                        .size(11.0)
+                                                        .monospace(),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            jump = Some((it.row, it.col));
+                                        }
+                                        ui.add_sized(
+                                            [120.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(if it.text.is_empty() {
+                                                    "-"
+                                                } else {
+                                                    it.text.as_str()
+                                                })
+                                                .size(11.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(issue_kind_detail(it.kind))
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                });
             }
-            ui.add_space(6.0);
             let has_num_as_text = ctx
                 .formula_dlg
                 .error_list
                 .iter()
                 .any(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                if has_num_as_text && ui.button(tr("转换为数字", "Convert to Number")).clicked() {
-                    convert_nums = true;
-                }
-                if ui.button(tr("忽略此单元格", "Ignore Cell")).clicked() {
-                    ignore_sel = true;
-                }
-                if ui.button(tr("忽略全部", "Ignore All")).clicked() {
-                    ignore_all = true;
-                }
-                if ui.button(tr("重置忽略", "Reset Ignored")).clicked() {
-                    reset_ignored = true;
-                }
-                if ui.button(tr("重新检查", "Recheck")).clicked() {
-                    ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
-                }
-            });
+            ui_kit::dialog_card_frame(pal)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        if has_num_as_text
+                            && ui_kit::compact_button(ui, tr("转换为数字", "Convert to Number"))
+                                .clicked()
+                        {
+                            convert_nums = true;
+                        }
+                        if ui_kit::compact_button(ui, tr("忽略此单元格", "Ignore Cell")).clicked()
+                        {
+                            ignore_sel = true;
+                        }
+                        if ui_kit::compact_button(ui, tr("忽略全部", "Ignore All")).clicked() {
+                            ignore_all = true;
+                        }
+                        if ui_kit::compact_button(ui, tr("重置忽略", "Reset Ignored")).clicked() {
+                            reset_ignored = true;
+                        }
+                        if ui_kit::compact_button(ui, tr("重新检查", "Recheck")).clicked() {
+                            ctx.formula_dlg.error_list =
+                                scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+                        }
+                    });
+                });
             ui_kit::footer_split(
                 ui,
                 |ui| {
@@ -1720,71 +1776,89 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
     ui_kit::window(
         egui_ctx,
         tr("错误检查选项", "Error Checking Options"),
-        if en { 500.0_f32 } else { 470.0_f32 },
+        if en { 516.0_f32 } else { 488.0_f32 },
     )
     .open(&mut open)
     .show(egui_ctx, |ui| {
-        if ui
-            .checkbox(
-                &mut ctx.ec.background,
-                tr(
-                    "启用后台错误检查（在单元格左上角显示标记）",
-                    "Enable background error checking (mark top-left corner of cell)",
-                ),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [if en { 104.0_f32 } else { 80.0_f32 }, 20.0_f32],
-                egui::Label::new(tr("标记颜色:", "Indicator color:")),
-            );
-            for (zh_name, en_name, rgb) in [
-                ("绿", "Green", [40u8, 160, 40]),
-                ("红", "Red", [200, 40, 40]),
-                ("蓝", "Blue", [40, 80, 200]),
-                ("橙", "Orange", [210, 120, 20]),
-            ] {
-                let on = ctx.ec.color == rgb;
-                if ui.selectable_label(on, tr(zh_name, en_name)).clicked() {
-                    ctx.ec.color = rgb;
-                    changed = true;
+        let pal = theme::palette();
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui_kit::dialog_section_title(ui, tr("后台错误检查", "Background Error Checking"));
+            if ui
+                .checkbox(
+                    &mut ctx.ec.background,
+                    tr(
+                        "启用后台错误检查（在单元格左上角显示标记）",
+                        "Enable background error checking (mark top-left corner of cell)",
+                    ),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [if en { 104.0_f32 } else { 80.0_f32 }, 20.0_f32],
+                    egui::Label::new(
+                        egui::RichText::new(tr("标记颜色:", "Indicator color:"))
+                            .color(pal.text_weak),
+                    ),
+                );
+                for (zh_name, en_name, rgb) in [
+                    ("绿", "Green", [40u8, 160, 40]),
+                    ("红", "Red", [200, 40, 40]),
+                    ("蓝", "Blue", [40, 80, 200]),
+                    ("橙", "Orange", [210, 120, 20]),
+                ] {
+                    let on = ctx.ec.color == rgb;
+                    if ui_kit::dialog_chip(ui, on, tr(zh_name, en_name), false, 22.0, "").clicked()
+                    {
+                        ctx.ec.color = rgb;
+                        changed = true;
+                    }
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        r,
+                        3.0,
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                        Stroke::new(1.0_f32, pal.card_border),
+                        egui::StrokeKind::Inside,
+                    );
                 }
-                let (r, _) =
-                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(r, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            });
+        });
+        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui_kit::dialog_section_title(ui, tr("检查规则", "Error Checking Rules"));
+            if ui
+                .checkbox(
+                    &mut ctx.ec.check_errors,
+                    tr(
+                        "公式错误（#DIV/0!、#N/A、#NAME? 等）",
+                        "Cells containing formula errors (#DIV/0!, #N/A, #NAME?, etc.)",
+                    ),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut ctx.ec.check_text,
+                    tr(
+                        "数字以文本形式存储",
+                        "Numbers formatted as text or preceded by an apostrophe",
+                    ),
+                )
+                .changed()
+            {
+                changed = true;
             }
         });
-        ui.add_space(4.0);
-        ui.separator();
-        super::dlg_section(ui, tr("检查规则", "Error Checking Rules"));
-        if ui
-            .checkbox(
-                &mut ctx.ec.check_errors,
-                tr(
-                    "公式错误（#DIV/0!、#N/A、#NAME? 等）",
-                    "Cells containing formula errors (#DIV/0!, #N/A, #NAME?, etc.)",
-                ),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-        if ui
-            .checkbox(
-                &mut ctx.ec.check_text,
-                tr(
-                    "数字以文本形式存储",
-                    "Numbers formatted as text or preceded by an apostrophe",
-                ),
-            )
-            .changed()
-        {
-            changed = true;
-        }
         ui_kit::footer_split(
             ui,
             |ui| {
@@ -1883,238 +1957,262 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     } else {
         tr("保护工作表", "Protect Sheet")
     };
-    ui_kit::window(egui_ctx, title, if en { 460.0_f32 } else { 400.0_f32 })
+    ui_kit::window(egui_ctx, title, if en { 480.0_f32 } else { 424.0_f32 })
         .open(&mut open)
         .show(egui_ctx, |ui| {
             let pal = theme::palette();
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(if d.unprotect {
-                    tr(
-                        "输入保护密码（未设密码可直接确定）",
-                        "Enter password to unprotect sheet (leave blank if none)",
-                    )
-                } else {
-                    tr(
-                        "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码",
-                        "Locked cells cannot be edited while protected. Leave password blank to protect without a password.",
-                    )
-                })
-                .size(11.0)
-                .color(pal.text_weak),
-            );
-            ui.add_space(6.0);
-            protect_field(ui, en, tr("密码", "Password"), |ui| {
-                let pw_resp = ui_kit::password_input(
-                    ui,
-                    "protect_sheet_pw",
-                    &mut d.pw,
-                    if d.unprotect {
-                        tr("输入保护密码", "Enter password")
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_kit::dialog_section_title(ui, tr("工作表密码", "Sheet Password"));
+                ui.label(
+                    egui::RichText::new(if d.unprotect {
+                        tr(
+                            "输入保护密码（未设密码可直接确定）",
+                            "Enter password to unprotect sheet (leave blank if none)",
+                        )
                     } else {
-                        tr("留空表示不设密码", "Leave blank for no password")
-                    },
+                        tr(
+                            "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码",
+                            "Locked cells cannot be edited while protected. Leave password blank to protect without a password.",
+                        )
+                    })
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
                 );
-                ui_kit::autofocus(ui, &pw_resp);
+                protect_field(ui, en, tr("密码", "Password"), |ui| {
+                    let pw_resp = ui_kit::password_input(
+                        ui,
+                        "protect_sheet_pw",
+                        &mut d.pw,
+                        if d.unprotect {
+                            tr("输入保护密码", "Enter password")
+                        } else {
+                            tr("留空表示不设密码", "Leave blank for no password")
+                        },
+                    );
+                    ui_kit::autofocus(ui, &pw_resp);
+                });
+                if !d.unprotect {
+                    protect_field(ui, en, tr("确认密码", "Confirm password"), |ui| {
+                        ui_kit::password_input(
+                            ui,
+                            "protect_sheet_confirm",
+                            &mut d.confirm,
+                            tr("再次输入密码", "Re-enter password"),
+                        );
+                    });
+                }
             });
             if !d.unprotect {
-                protect_field(ui, en, tr("确认密码", "Confirm password"), |ui| {
-                    ui_kit::password_input(
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
                         ui,
-                        "protect_sheet_confirm",
-                        &mut d.confirm,
-                        tr("再次输入密码", "Re-enter password"),
+                        tr(
+                            "允许此工作表的所有用户进行：",
+                            "Allow all users of this worksheet to:",
+                        ),
                     );
-                });
-                ui.add_space(6.0);
-                super::dlg_section(
-                    ui,
-                    tr(
-                        "允许此工作表的所有用户进行：",
-                        "Allow all users of this worksheet to:",
-                    ),
-                );
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        use sheetcore::protection::ProtPerms as P;
-                        let row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
-                            ui.checkbox(v, label);
-                        };
-                        let P {
-                            select_locked,
-                            select_unlocked,
-                            format_cells,
-                            format_columns,
-                            format_rows,
-                            insert_columns,
-                            insert_rows,
-                            delete_columns,
-                            delete_rows,
-                            insert_links,
-                            sort,
-                            auto_filter,
-                            pivot_tables,
-                            edit_objects,
-                            edit_scenarios,
-                        } = &mut d.perms;
-                        row(ui, tr("选定锁定单元格", "Select locked cells"), select_locked);
-                        row(
-                            ui,
-                            tr("选定未锁定的单元格", "Select unlocked cells"),
-                            select_unlocked,
-                        );
-                        row(ui, tr("设置单元格格式", "Format cells"), format_cells);
-                        row(ui, tr("设置列格式", "Format columns"), format_columns);
-                        row(ui, tr("设置行格式", "Format rows"), format_rows);
-                        row(ui, tr("插入列", "Insert columns"), insert_columns);
-                        row(ui, tr("插入行", "Insert rows"), insert_rows);
-                        row(ui, tr("删除列", "Delete columns"), delete_columns);
-                        row(ui, tr("删除行", "Delete rows"), delete_rows);
-                        row(ui, tr("插入超链接", "Insert hyperlinks"), insert_links);
-                        row(ui, tr("排序", "Sort"), sort);
-                        row(ui, tr("使用自动筛选", "Use AutoFilter"), auto_filter);
-                        row(
-                            ui,
-                            tr("使用数据透视表", "Use PivotTable and PivotChart"),
-                            pivot_tables,
-                        );
-                        row(ui, tr("编辑对象", "Edit objects"), edit_objects);
-                        row(ui, tr("编辑方案", "Edit scenarios"), edit_scenarios);
+                    let base_widgets = ui.visuals().widgets.clone();
+                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("protect_perms_scroll")
+                            .max_height(180.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = base_widgets;
+                                use sheetcore::protection::ProtPerms as P;
+                                let row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
+                                    ui.checkbox(v, label);
+                                };
+                                let P {
+                                    select_locked,
+                                    select_unlocked,
+                                    format_cells,
+                                    format_columns,
+                                    format_rows,
+                                    insert_columns,
+                                    insert_rows,
+                                    delete_columns,
+                                    delete_rows,
+                                    insert_links,
+                                    sort,
+                                    auto_filter,
+                                    pivot_tables,
+                                    edit_objects,
+                                    edit_scenarios,
+                                } = &mut d.perms;
+                                row(ui, tr("选定锁定单元格", "Select locked cells"), select_locked);
+                                row(
+                                    ui,
+                                    tr("选定未锁定的单元格", "Select unlocked cells"),
+                                    select_unlocked,
+                                );
+                                row(ui, tr("设置单元格格式", "Format cells"), format_cells);
+                                row(ui, tr("设置列格式", "Format columns"), format_columns);
+                                row(ui, tr("设置行格式", "Format rows"), format_rows);
+                                row(ui, tr("插入列", "Insert columns"), insert_columns);
+                                row(ui, tr("插入行", "Insert rows"), insert_rows);
+                                row(ui, tr("删除列", "Delete columns"), delete_columns);
+                                row(ui, tr("删除行", "Delete rows"), delete_rows);
+                                row(ui, tr("插入超链接", "Insert hyperlinks"), insert_links);
+                                row(ui, tr("排序", "Sort"), sort);
+                                row(ui, tr("使用自动筛选", "Use AutoFilter"), auto_filter);
+                                row(
+                                    ui,
+                                    tr("使用数据透视表", "Use PivotTable and PivotChart"),
+                                    pivot_tables,
+                                );
+                                row(ui, tr("编辑对象", "Edit objects"), edit_objects);
+                                row(ui, tr("编辑方案", "Edit scenarios"), edit_scenarios);
+                            });
                     });
-                ui.separator();
-                super::dlg_section(
-                    ui,
-                    tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
-                );
-                let mut add_pr = false;
-                let mut del_pr: Option<usize> = None;
-                ui.horizontal(|ui| {
-                    let btn_w = if en { 132.0_f32 } else { 96.0_f32 };
-                    let gap = ui.spacing().item_spacing.x;
-                    let name_w = (ui.available_width() - btn_w - gap).max(100.0);
-                    let mut title_resp = ui.add(
-                        egui::TextEdit::singleline(&mut d.new_range_title)
-                            .hint_text(tr(
+                });
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
+                    );
+                    let mut add_pr = false;
+                    let mut del_pr: Option<usize> = None;
+                    ui.horizontal(|ui| {
+                        let btn_w = if en { 132.0_f32 } else { 104.0_f32 };
+                        let gap = ui.spacing().item_spacing.x;
+                        let name_w = (ui.available_width() - btn_w - gap).max(100.0);
+                        let _ = ui_kit::singleline_edit(ui, &mut d.new_range_title, |te| {
+                            te.hint_text(tr(
                                 "区域名称（留空自动命名）",
                                 "Range title (auto-named if blank)",
                             ))
-                            .desired_width(name_w),
-                    );
-                    ui_kit::text_edit_context_menu(
-                        ui,
-                        &mut title_resp,
-                        &mut d.new_range_title,
-                        false,
-                        false,
-                    );
-                    if ui
-                        .add_sized(
-                            [btn_w, 24.0_f32],
-                            egui::Button::new(tr("添加当前选区", "Add Selection")),
-                        )
-                        .clicked()
-                    {
-                        add_pr = true;
-                    }
-                });
-                ui.add_space(4.0);
-                ui_kit::password_input(
-                    ui,
-                    "protect_range_pw_add",
-                    &mut d.range_password,
-                    tr("区域密码（可选）", "Range password (optional)"),
-                );
-                for (i, pr) in d.ranges.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
-                        if ui.small_button(tr("删除", "Delete")).clicked() {
-                            del_pr = Some(i);
+                            .desired_width(name_w)
+                        });
+                        if ui_kit::compact_button(ui, tr("添加当前选区", "Add Selection"))
+                            .clicked()
+                        {
+                            add_pr = true;
                         }
                     });
-                }
-                if add_pr {
-                    let title = if d.new_range_title.trim().is_empty() {
-                        if en {
-                            format!("Range{}", d.ranges.len() + 1)
-                        } else {
-                            format!("区域{}", d.ranges.len() + 1)
-                        }
-                    } else {
-                        d.new_range_title.trim().to_string()
-                    };
-                    d.ranges.push(sheetcore::protection::ProtectedRange::new(
-                        title,
-                        vec![cur_rect],
-                        &d.range_password,
-                    ));
-                    d.new_range_title.clear();
-                    d.range_password.clear();
-                }
-                if let Some(i) = del_pr {
-                    d.ranges.remove(i);
-                }
-            } else if !d.ranges.is_empty() && !ctx.has_net && !ctx.room_lost {
-                ui.separator();
-                super::dlg_section(
-                    ui,
-                    tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
-                );
-                ui_kit::password_input(
-                    ui,
-                    "protect_range_pw_unlock",
-                    &mut d.range_password,
-                    tr("输入区域密码", "Enter range password"),
-                );
-                for (idx, pr) in d.ranges.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} ({})", pr.title, pr.sqref_string()));
-                        if allowed_flags.get(idx).copied().unwrap_or(false) {
-                            ui.label(tr("已允许编辑", "Unlocked"));
-                        } else if ui.small_button(tr("解锁此区域", "Unlock Range")).clicked() {
-                            if pr.verify(&d.range_password) {
-                                ctx.range_grants.push((d.scope.0, d.scope.1, pr.clone()));
-                                *ctx.status = if en {
-                                    format!("Unlocked editable range \"{}\"", pr.title)
-                                } else {
-                                    format!("已允许编辑区域「{}」", pr.title)
-                                };
-                                d.err.clear();
-                                open = false;
-                            } else {
-                                d.err = tr(
-                                    "区域密码不正确或需要 Windows 身份授权",
-                                    "Incorrect range password or Windows authorization required",
-                                )
-                                .into();
-                            }
-                        }
-                    });
-                }
-            }
-            ui.separator();
-            ui.checkbox(
-                &mut d.lock_wb_structure,
-                tr(
-                    "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
-                    "Protect workbook structure (prevent adding, deleting, renaming, moving, or hiding sheets)",
-                ),
-            );
-            if ctx.wb.protection.is_some() || d.lock_wb_structure {
-                ui.add_space(4.0);
-                protect_field(ui, en, tr("工作簿密码", "Workbook password"), |ui| {
                     ui_kit::password_input(
                         ui,
-                        "protect_wb_pw",
-                        &mut d.wb_pw,
-                        tr("工作簿密码（可选）", "Workbook password (optional)"),
+                        "protect_range_pw_add",
+                        &mut d.range_password,
+                        tr("区域密码（可选）", "Range password (optional)"),
                     );
+                    for (i, pr) in d.ranges.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui_kit::compact_danger_button(ui, tr("删除", "Delete"))
+                                        .clicked()
+                                    {
+                                        del_pr = Some(i);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    if add_pr {
+                        let title = if d.new_range_title.trim().is_empty() {
+                            if en {
+                                format!("Range{}", d.ranges.len() + 1)
+                            } else {
+                                format!("区域{}", d.ranges.len() + 1)
+                            }
+                        } else {
+                            d.new_range_title.trim().to_string()
+                        };
+                        d.ranges.push(sheetcore::protection::ProtectedRange::new(
+                            title,
+                            vec![cur_rect],
+                            &d.range_password,
+                        ));
+                        d.new_range_title.clear();
+                        d.range_password.clear();
+                    }
+                    if let Some(i) = del_pr {
+                        d.ranges.remove(i);
+                    }
+                });
+            } else if !d.ranges.is_empty() && !ctx.has_net && !ctx.room_lost {
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
+                    );
+                    ui_kit::password_input(
+                        ui,
+                        "protect_range_pw_unlock",
+                        &mut d.range_password,
+                        tr("输入区域密码", "Enter range password"),
+                    );
+                    for (idx, pr) in d.ranges.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} ({})", pr.title, pr.sqref_string()));
+                            if allowed_flags.get(idx).copied().unwrap_or(false) {
+                                ui.label(
+                                    egui::RichText::new(tr("已允许编辑", "Unlocked"))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.accent),
+                                );
+                            } else if ui_kit::compact_button(ui, tr("解锁此区域", "Unlock Range"))
+                                .clicked()
+                            {
+                                if pr.verify(&d.range_password) {
+                                    ctx.range_grants.push((d.scope.0, d.scope.1, pr.clone()));
+                                    *ctx.status = if en {
+                                        format!("Unlocked editable range \"{}\"", pr.title)
+                                    } else {
+                                        format!("已允许编辑区域「{}」", pr.title)
+                                    };
+                                    d.err.clear();
+                                    open = false;
+                                } else {
+                                    d.err = tr(
+                                        "区域密码不正确或需要 Windows 身份授权",
+                                        "Incorrect range password or Windows authorization required",
+                                    )
+                                    .into();
+                                }
+                            }
+                        });
+                    }
                 });
             }
+            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_kit::dialog_section_title(ui, tr("工作簿结构", "Workbook Structure"));
+                ui.checkbox(
+                    &mut d.lock_wb_structure,
+                    tr(
+                        "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
+                        "Protect workbook structure (prevent adding, deleting, renaming, moving, or hiding sheets)",
+                    ),
+                );
+                if ctx.wb.protection.is_some() || d.lock_wb_structure {
+                    protect_field(ui, en, tr("工作簿密码", "Workbook password"), |ui| {
+                        ui_kit::password_input(
+                            ui,
+                            "protect_wb_pw",
+                            &mut d.wb_pw,
+                            tr("工作簿密码（可选）", "Workbook password (optional)"),
+                        );
+                    });
+                }
+            });
             if !d.err.is_empty() {
-                ui.add_space(4.0);
-                ui.colored_label(pal.err_fg, &d.err);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.err, "");
             }
             let (ok_clicked, cancel_clicked) =
                 ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
@@ -2351,6 +2449,7 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
     .show(egui_ctx, |ui| {
         let n = list.len();
         let a11y_pal = theme::palette();
+        ui.spacing_mut().item_spacing.y = 8.0;
         let (text, color) = if n == 0 {
             (
                 tr(
@@ -2370,60 +2469,71 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                 a11y_pal.err_fg,
             )
         };
-        ui.label(
-            egui::RichText::new(text)
-                .font(ui_kit::medium_in(egui_ctx, 12.0))
-                .color(color),
-        );
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .max_height(260.0)
-            .auto_shrink([false, true])
+        ui_kit::dialog_card_frame(a11y_pal)
+            .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
-                egui::Grid::new("a11y_grid")
-                    .num_columns(4)
-                    .spacing([10.0, 4.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        let hdr = |ui: &mut egui::Ui, label: &str| {
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .font(ui_kit::medium_in(egui_ctx, 11.0))
-                                    .color(a11y_pal.text_weak),
-                            );
-                        };
-                        hdr(ui, tr("工作表", "Sheet"));
-                        hdr(ui, tr("位置", "Cell"));
-                        hdr(ui, tr("问题", "Issue"));
-                        hdr(ui, tr("建议", "Recommendation"));
-                        ui.end_row();
-                        for it in &list {
-                            ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
-                            match it.at {
-                                Some((r, c)) => {
-                                    if ui.link(cell_name(r, c)).clicked() {
-                                        jump = Some((it.sheet, (r, c)));
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(text)
+                        .font(ui_kit::medium_in(egui_ctx, 12.0))
+                        .color(color),
+                );
+            });
+        let base_widgets = ui.visuals().widgets.clone();
+        ui_kit::dialog_list_frame(a11y_pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui_kit::style_list_scrollbar(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("a11y_list_scroll")
+                .max_height(260.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.visuals_mut().widgets = base_widgets;
+                    egui::Grid::new("a11y_grid")
+                        .num_columns(4)
+                        .spacing([10.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let hdr = |ui: &mut egui::Ui, label: &str| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .font(ui_kit::medium_in(egui_ctx, 11.0))
+                                        .color(a11y_pal.text_weak),
+                                );
+                            };
+                            hdr(ui, tr("工作表", "Sheet"));
+                            hdr(ui, tr("位置", "Cell"));
+                            hdr(ui, tr("问题", "Issue"));
+                            hdr(ui, tr("建议", "Recommendation"));
+                            ui.end_row();
+                            for it in &list {
+                                ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
+                                match it.at {
+                                    Some((r, c)) => {
+                                        if ui.link(cell_name(r, c)).clicked() {
+                                            jump = Some((it.sheet, (r, c)));
+                                        }
+                                    }
+                                    None => {
+                                        ui.label("—");
                                     }
                                 }
-                                None => {
-                                    ui.label("—");
-                                }
+                                let issue_txt = if en {
+                                    format!("{}: {}", a11y_kind_label(it.kind), a11y_issue_detail_en(it))
+                                } else {
+                                    format!("{}：{}", it.kind.label(), it.detail)
+                                };
+                                ui.label(egui::RichText::new(issue_txt).size(11.0));
+                                ui.label(
+                                    egui::RichText::new(a11y_kind_advice(it.kind))
+                                        .size(11.0)
+                                        .color(a11y_pal.text_weak),
+                                );
+                                ui.end_row();
                             }
-                            let issue_txt = if en {
-                                format!("{}: {}", a11y_kind_label(it.kind), a11y_issue_detail_en(it))
-                            } else {
-                                format!("{}：{}", it.kind.label(), it.detail)
-                            };
-                            ui.label(egui::RichText::new(issue_txt).size(11.0));
-                            ui.label(
-                                egui::RichText::new(a11y_kind_advice(it.kind))
-                                    .size(11.0)
-                                    .weak(),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
+                        });
+                });
+        });
         ui_kit::footer_split(
             ui,
             |ui| {
