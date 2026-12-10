@@ -4787,6 +4787,14 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
         r = nr;
         moved += 1;
     }
+    // A merge taller than the viewport can contain both the start and the
+    // nominal page destination. Avoid snapping back to its anchor forever.
+    if down && !extend && moved > 0
+        && let Some((_, _, bottom, _)) = host.merge_rect_at(sel.0, sel.1)
+        && r <= bottom
+    {
+        r = axis_step_visible(&rows, bottom, MAX_ROWS - 1, true);
+    }
     let (r, c) = if extend { (r, c) } else { host.merge_anchor_at(r, c) };
     if extend {
         // The same closure and protection checks as Shift+Arrow, before scrolling.

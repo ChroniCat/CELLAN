@@ -1208,6 +1208,12 @@ fn interaction_contract_reverse_merge_survives_sheet_switch() {
     assert_eq!(fx.app.sel_rect(), (9, 0, 11, 3), "扩至 A10 后仍须包括 D 列");
     fx.press_key(Key::Home, Modifiers { shift: true, ..ctrl });
     assert_eq!(fx.app.sel_rect(), (0, 0, 11, 5), "Ctrl+Shift+Home 应闭合 A1:F1 标题");
+    fx.app.wb.sheet_mut(0).merge_range(9, 7, 299, 7);
+    fx.app.navigate_grid_to((9, 7), false);
+    fx.press_key(Key::PageDown, Modifiers::NONE);
+    assert_eq!(fx.app.sel, (300, 7), "PageDown must leave a merge taller than the viewport");
+    fx.press_key(Key::PageUp, Modifiers::NONE);
+    assert_eq!(fx.app.sel, (9, 7), "PageUp must land on the anchor");
 }
 
 #[test]
