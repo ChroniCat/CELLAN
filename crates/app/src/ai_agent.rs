@@ -894,12 +894,14 @@ fn system_prompt() -> &'static str {
         "用提供的工具读取或修改工作簿。只支持文本调用的模型可以在正文使用 <tool_call> 包裹含 name、arguments 的 JSON 对象。",
         "计算需求优先使用 Excel 公式；涉及读取已挂载文件夹的图片/Excel/CSV、复杂批量清洗聚合或保留样式拆分导出新文件时，可调用 run_python 在隔离沙箱中执行脚本。",
         "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，目录遍历优先 list_files_page，按 next_offset 续查，多格写入优先批量使用 wb_set_cells，批量插图优先使用 wb_insert_images，避免无谓拆成多轮让用户重复确认。",
-        "检查写入后的计算结果和公式错误，仅在用户要求的范围内修复。",
+        "长任务分为检查、分批执行、结果核对。大量图片先用 plan_image_batches，每批独立调用 run_python 并填写 batch_id、batch_index、batch_count。按程序记录的 next_batch 继续，禁止重复已完成批次或已导出的文件。Python 会话 warm 可复用变量，reset 须重建变量和清单，已提交操作仍保留。",
+        "每批可用 verify_files 核对实际处理文件。写入或汇总后用 verify_workbook_result 对照来源行数、图片、金额，matched=false 时说明差异和未完成项，禁止把调用成功当作核对通过。检查公式错误，仅在用户要求的范围内修复。",
         "任务结束时用简明中文汇总操作和结果。"
     )
 }
 
 mod sheet_results;
+mod verification;
 pub(crate) use sheet_results::AiToolOutput;
 use sheet_results::{AiCalcBase, AiToolCalculation, CalcPoll, WorkbookToolView, WrittenCells};
 
@@ -1215,6 +1217,7 @@ impl SheetApp {
                 }
             }
             "style_range" => self.tool_style_range(&tc.arguments).into(),
+            "verify_workbook_result" => self.start_ai_verification(ctx, tc.arguments.clone()),
             "profile_columns" => self.start_ai_profile(ctx, tc.arguments.clone()),
             name if workbook_commands::TOOLS.contains(&name) =>
                 self.ai_workbook_command(name, &tc.arguments).into(),
@@ -5487,7 +5490,8 @@ impl SheetApp {
 }
 
 fn classify_tool_log(log: &str) -> (Icon, bool) {
-    let is_err = ["失败", "未执行", "拒绝", "错误", "无效", "不支持", "为空"]
+    let log = log.rsplit_once(" · 模型等待 ").map_or(log, |(step, _)| step);
+    let is_err = ["失败", "未执行", "拒绝", "错误", "无效", "不支持", "为空", "核对发现差异", "核对有差异"]
         .iter()
         .any(|w| log.contains(w));
     if is_err {

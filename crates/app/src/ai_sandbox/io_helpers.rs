@@ -651,6 +651,21 @@ pub fn image_info_json_with_progress(
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<JsonValue, GuardError> {
+    let (header, file_size) = mounted_image_header(mounts, virtual_path, progress, cancel)?;
+    Ok(json!({
+        "width": header.width,
+        "height": header.height,
+        "format": header.ext,
+        "size": file_size,
+    }))
+}
+
+fn mounted_image_header(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(ImageHeader, usize), GuardError> {
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
@@ -694,12 +709,42 @@ pub fn image_info_json_with_progress(
         ));
     }
     touch_progress(progress);
-    Ok(json!({
-        "width": w,
-        "height": h,
-        "format": fmt_str,
-        "size": file_size,
-    }))
+    Ok((
+        ImageHeader {
+            format: fmt,
+            ext: fmt_str,
+            width: w,
+            height: h,
+        },
+        file_size as usize,
+    ))
+}
+
+/// Plan from the mounted file header, never from model-supplied size metadata.
+/// Native, unscaled images are stored byte-for-byte. For other inputs reserve
+/// an estimated pixel payload plus encoding overhead; insertion always rechecks
+/// the actual encoded size, including repeated placements.
+pub(super) fn image_placement_estimate(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    max_dim_px: u32,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(usize, bool), GuardError> {
+    let (header, file_size) = mounted_image_header(mounts, virtual_path, progress, cancel)?;
+    if header.can_reuse_source(max_dim_px) {
+        return Ok((file_size, false));
+    }
+    let scale = header.width.max(header.height).max(max_dim_px);
+    let scaled = |n: u32| (n * max_dim_px).div_ceil(scale) as usize;
+    let pixels = scaled(header.width) * scaled(header.height);
+    // JPEG is converted to RGB8; PNG can carry up to four 16-bit channels.
+    let bytes_per_pixel = if header.format == ImageFormat::Jpeg {
+        3
+    } else {
+        8
+    };
+    Ok((pixels * bytes_per_pixel + 64 * 1024, true))
 }
 
 /// Decode, validate, and optionally downscale/transcode an image from a read-only mount
@@ -931,7 +976,7 @@ fn charge_image_budget(
             guard_err(
                 HostExcType::ValueError,
                 format!(
-                    "total inserted image payload exceeds {} MiB limit",
+                    "IMAGE_BYTES_LIMIT: total inserted image payload exceeds {} MiB limit. Use plan_image_batches(paths), split across run_python calls or reduce max_dim_px.",
                     super::host_ops::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
                 ),
             )

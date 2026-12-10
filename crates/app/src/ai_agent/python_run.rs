@@ -22,6 +22,7 @@ pub(crate) struct PythonReport {
     reads: Vec<(usize, Rect, u64)>,
     tabs: bool,
     files: Vec<CreatedOutputFile>,
+    file_check: Option<JsonValue>,
     root: Option<PathBuf>,
     warning: Option<&'static str>,
 }
@@ -32,9 +33,16 @@ impl PythonReport {
             reads: bridge.range_reads().collect(),
             tabs: bridge.read_tabs(),
             files: bridge.exported_files().to_vec(),
+            file_check: bridge.file_verification(),
             root: bridge.output_root().map(Path::to_owned),
             warning: bridge.list_files_warning(),
         }
+    }
+
+    pub(super) fn files_mismatch(&self) -> bool {
+        self.file_check
+            .as_ref()
+            .is_some_and(|v| v["matched"] == false)
     }
 
     pub(crate) fn annotate(
@@ -47,6 +55,14 @@ impl PythonReport {
         if let Some(warning) = self.warning {
             result["warnings"] = json!([warning]);
             label.push_str("（目录列表已截断，请继续分页）");
+        }
+        if (result["ok"] == true || result["error_code"] == "file_mismatch")
+            && let Some(check) = self.file_check
+        {
+            if check["matched"] == false {
+                label.push_str("（文件核对有差异）");
+            }
+            result["file_check"] = check;
         }
         if result["ok"] != true {
             if !self.files.is_empty() {

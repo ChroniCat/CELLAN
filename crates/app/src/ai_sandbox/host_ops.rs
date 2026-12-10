@@ -202,6 +202,10 @@ impl StagedWorkbookPatch {
         self.cell_edits.values().any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
     }
 
+    pub(crate) fn discard_sheet_switch(&mut self) {
+        self.final_active_sheet = None;
+    }
+
     pub(crate) fn requested_sheet_switch(&self) -> bool {
         self.final_active_sheet.is_some()
     }
@@ -719,6 +723,8 @@ impl StagedWorkbookPatch {
     }
 }
 
+mod file_workflow;
+
 #[cfg(test)]
 mod image_batch_tests;
 
@@ -746,6 +752,7 @@ pub struct WorkbookBridge {
     final_active_sheet: Option<usize>,
     total_image_bytes: usize,
     image_cache: io_helpers::ImageCache,
+    file_usage: file_workflow::FileUsage,
     list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
@@ -849,6 +856,7 @@ impl WorkbookBridge {
             final_active_sheet: None,
             total_image_bytes: 0,
             image_cache: io_helpers::ImageCache::new(),
+            file_usage: Default::default(),
             list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
@@ -1133,6 +1141,7 @@ impl WorkbookBridge {
     fn apply_staged_cell(&mut self, si: usize, r: u32, c: u32, edit: StagedCellEdit) {
         if let Some(ref cell) = edit.cell {
             self.working_wb.sheet_mut(si).set(r, c, cell.clone());
+            self.file_usage.remove_embedded((si, r, c));
         }
         if edit.has_style() {
             let sid = self.working_wb.sheet(si).style_of(r, c);
@@ -1970,6 +1979,7 @@ impl WorkbookBridge {
                     ..Default::default()
                 },
             );
+            self.file_usage.record_image(vpath, Some((si, r, c)));
             self.total_image_bytes += byte_len;
             self.stats.images_inserted += 1;
             if let Some(p) = &self.progress {
@@ -2049,6 +2059,7 @@ impl WorkbookBridge {
             picture,
             contain_dims,
         });
+        self.file_usage.record_image(vpath, None);
         self.total_image_bytes += byte_len;
         self.stats.images_inserted += 1;
         if let Some(p) = &self.progress {
@@ -2069,7 +2080,7 @@ impl WorkbookBridge {
     fn op_wb_insert_image(&mut self, req: &HostRequest) -> HostResponse {
         if self.stats.images_inserted >= MAX_IMAGES_PER_SCRIPT {
             return HostResponse::value_error(format!(
-                "image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script)"
+                "IMAGE_COUNT_LIMIT: image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script). Use plan_image_batches(paths) and a separate run_python call per batch."
             ));
         }
         let Some(row_v) = req.param(0, "row") else {
@@ -2170,7 +2181,7 @@ impl WorkbookBridge {
         }
         if self.stats.images_inserted.saturating_add(items.len()) > MAX_IMAGES_PER_SCRIPT {
             return HostResponse::value_error(format!(
-                "image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script)"
+                "IMAGE_COUNT_LIMIT: image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script). Use plan_image_batches(paths) and a separate run_python call per batch."
             ));
         }
 
@@ -2509,6 +2520,7 @@ impl SandboxHost for WorkbookBridge {
         let before = self.exported_files().len();
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
+            "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
             "read_text" => self.op_read_text(&req),
             "read_table" => self.op_read_table(&req),
             "image_info" => self.op_image_info(&req),
@@ -2529,6 +2541,12 @@ impl SandboxHost for WorkbookBridge {
                 format!("unknown sandbox host function: '{other}'"),
             ),
         };
+        if matches!(req.name.as_str(), "read_text" | "read_table")
+            && matches!(&response, HostResponse::Ok { .. })
+            && let Some(path) = req.arg_str(0, "virtual_path")
+        {
+            self.file_usage.record_read(path);
+        }
         if let (Some(tx), Some(root)) = (&self.export_events, self.output_root()) {
             for output in &self.exported_files()[before..] {
                 let _ = tx.send((root.to_owned(), output.clone()));

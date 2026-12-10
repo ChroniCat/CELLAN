@@ -424,3 +424,390 @@ fn python_snapshot_tracks_live_layout_and_same_script_source_changes() {
     );
     app.stop_ai_generation();
 }
+
+#[test]
+fn python_batches_resume_after_failure_and_do_not_replay_committed_steps() {
+    let _env = TestEnv::new("python-batch-journal");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let batch = |id: &str, index: usize, code: &str| {
+        call(
+            id,
+            "run_python",
+            json!({"summary":"处理明细","code":code,"batch_id":"photos","batch_index":index,"batch_count":2}),
+        )
+    };
+    for (id, n, code) in [
+        ("gap", 2, "wb_set_cell(1,1,999)"),
+        ("first", 1, "v=10\nwb_set_cell(1,1,v)"),
+        ("duplicate", 1, "v+=500\nwb_set_cell(1,1,v)"),
+        ("failed", 2, "v+=30\nwb_set_cell(2,1,v)\n1/0"),
+        ("finished", 2, "v+=10\nwb_set_cell(2,1,v)"),
+    ] {
+        app.finish_ai_round(String::new(), None, Ok(vec![batch(id, n, code)]), &ctx);
+        finish_calculations(&mut app, &ctx);
+        if let Some(cancel) = app.ai.cancel.take() {
+            cancel.cancel();
+        }
+        app.ai.rx = None;
+        let result = observation(&app, id);
+        match id {
+            "gap" | "duplicate" => {
+                assert_eq!(result["error_code"], "batch_order");
+                assert_eq!(result["executed"], false);
+                assert_eq!(result["recovery"]["action"], "resume_next_batch");
+            }
+            "first" => assert_eq!(result["batch"]["next_batch"], 2),
+            "failed" => {
+                assert_eq!(result["error_code"], "script_error");
+                assert_eq!(result["session_restored"], true);
+                assert_eq!(result["batch"]["completed"], 1);
+                assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+            }
+            _ => {
+                assert!(result["batch"]["next_batch"].is_null());
+                assert_eq!(result["batch"]["completed"], 2);
+                for key in ["model_wait", "python", "host", "commit", "recalc"] {
+                    assert!(result["timing_ms"][key].is_number(), "{key}: {result}");
+                }
+            }
+        }
+    }
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
+    assert_eq!(app.undo.depth(), (2, 0));
+    app.finish_ai_round("完成".into(), None, Ok(Vec::new()), &ctx);
+    assert_eq!(app.ai.messages[0].content, "完成");
+    assert!(
+        app.ai.messages[0]
+            .tool_logs
+            .last()
+            .unwrap()
+            .contains("模型等待")
+    );
+}
+
+#[test]
+fn python_retry_reports_warm_or_reset_without_replaying_history() {
+    let env = TestEnv::new("python-retry-state");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let turn = app.ai.active_round.as_mut().unwrap();
+    turn.cfg = app.ai.cfg.clone();
+    turn.messages = vec![
+        json!({"role":"system","content":"测试"}),
+        json!({"role":"user","content":"运行"}),
+    ];
+    turn.turn_start_idx = 2;
+    run(
+        &mut app,
+        &ctx,
+        "init",
+        "subtotal=123\nwb_set_cell(1,1,subtotal)",
+    );
+    for warm in [true, false] {
+        app.fail_ai_round("网络中断".into(), true);
+        if !warm {
+            let dir = env.path("new_input");
+            std::fs::create_dir_all(&dir).unwrap();
+            app.ai.add_sandbox_mount(app.doc_uid, dir);
+        }
+        app.retry_failed_ai_round();
+        assert!(app.ai.busy, "{}", app.ai.status_hint);
+        if let Some(cancel) = app.ai.cancel.take() {
+            cancel.cancel();
+        }
+        app.ai.rx = None;
+        let turn = app.ai.active_round.as_ref().unwrap();
+        assert_eq!(turn.sandbox_session.is_some(), warm);
+        let snapshot = turn.completion_messages(warm);
+        let state = snapshot[0]["content"].as_str().unwrap();
+        assert!(state.contains(if warm {
+            r#""python_session":"warm""#
+        } else {
+            r#""python_session":"reset""#
+        }));
+        assert!(state.contains(r#""tool":"run_python""#));
+        if !warm {
+            assert!(state.contains("附件已变化"));
+            assert!(state.contains("/input"));
+            assert!(!state.contains("new_input"));
+        }
+        assert_eq!(turn.messages[0]["content"], "测试");
+        assert_eq!(app.undo.depth(), (1, 0));
+        if warm {
+            run(&mut app, &ctx, "check", "subtotal");
+            assert_eq!(observation(&app, "check")["value"], 123);
+        }
+    }
+    app.stop_ai_generation();
+}
+
+#[test]
+fn python_unfinished_batches_survive_compaction_and_prompt_only_once() {
+    let _env = TestEnv::new("python-pending-steps");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    app.finish_ai_round(String::new(), None, Ok(vec![call("first","run_python",
+        json!({"code":"total=1","summary":"第一批","batch_id":"demo","batch_index":1,"batch_count":3}))]),&ctx);
+    finish_calculations(&mut app, &ctx);
+    if let Some(cancel) = app.ai.cancel.take() {
+        cancel.cancel();
+    }
+    app.ai.rx = None;
+    let turn = app.ai.active_round.as_mut().unwrap();
+    turn.messages = vec![
+        json!({"role":"system","content":"测试"}),
+        json!({"role":"user","content":"开始"}),
+    ];
+    turn.turn_start_idx = 2;
+    assert!(
+        turn.completion_messages(true)[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(r#""next_batch":2"#)
+    );
+    app.finish_ai_round("完成".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.active_round.is_some());
+    if let Some(cancel) = app.ai.cancel.take() {
+        cancel.cancel();
+    }
+    app.ai.rx = None;
+    app.finish_ai_round("无法继续".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.active_round.is_none());
+    assert!(app.ai.messages[0].content.contains("尚未全部完成"));
+    assert!(app.ai.status_hint.contains("待核对"));
+}
+
+#[test]
+fn verify_workbook_result_pins_sheet_recalculates_and_rechecks_before_write() {
+    let _env = TestEnv::new("agent-verify-amount");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    app.wb.sheet_mut(0).set(0, 0, number(12.0));
+    app.wb.sheet_mut(0).set(
+        1,
+        0,
+        Cell {
+            formula: Some("=A1+1".into()),
+            value: Value::Number(999.),
+        },
+    );
+    app.wb.calc_manual = true;
+    app.wb.calc_pending = true;
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        &mut app.wb,
+        1,
+        sheetcore::model::Sheet::new("Other")
+    ));
+    app.refresh_ai_baseline();
+    assert!(app.switch_sheet_view(1));
+    let args =
+        json!({"range":"A1:A2","expected_rows":2,"amount_col":"A","expected_amount":"25.00"});
+    app.finish_ai_round(
+        String::new(),
+        None,
+        Ok(vec![call("verify", "verify_workbook_result", args)]),
+        &ctx,
+    );
+    finish_calculations(&mut app, &ctx);
+    let report = observation(&app, "verify");
+    assert_eq!(report["matched"], true, "{report}");
+    assert_eq!(report["actual"]["amount_sum_cents"], 2500);
+    assert_eq!(report["sheet"], app.wb.sheet(0).name);
+    assert!(!app.undo.can_undo());
+    if let Some(cancel) = app.ai.cancel.take() {
+        cancel.cancel();
+    }
+    app.ai.rx = None;
+    app.wb.sheet_mut(0).set(0, 0, number(45.0));
+    app.doc_gen += 1;
+    app.finish_ai_round(
+        String::new(),
+        None,
+        Ok(vec![call(
+            "write",
+            "run_python",
+            json!({"code":"wb_set_cell(1,2,25)","summary":"写入合计"}),
+        )]),
+        &ctx,
+    );
+    finish_calculations(&mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+    assert!(
+        app.ai.messages[0]
+            .error
+            .as_ref()
+            .is_some_and(|s| s.contains("核对结果"))
+    );
+}
+
+#[test]
+fn python_file_check_survives_large_output_and_marks_unmatched_files() {
+    let env = TestEnv::new("agent-file-check");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    let dir = env.path("input");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("one.txt"), "file").unwrap();
+    app.ai.add_sandbox_mount(app.doc_uid, dir);
+    run(
+        &mut app,
+        &ctx,
+        "audit",
+        "read_text('/input/one.txt')\nverify_files(['/input/one.txt','/input/two.txt'],kind='reads')\n'x'*30000",
+    );
+    let report = observation(&app, "audit");
+    assert_eq!(report["truncated"], true, "{report}");
+    assert_eq!(report["file_check"]["matched"], false);
+    assert_eq!(report["file_check"]["reads"]["missing_count"], 1);
+    app.finish_ai_round("完成".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.messages[0].content.contains("文件核对"));
+}
+
+#[test]
+fn python_batch_ledger_distinguishes_empty_retry_partial_success_and_changed_inputs() {
+    let env = TestEnv::new("batch-file-check");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        &mut app.wb,
+        1,
+        sheetcore::model::Sheet::new("Other")
+    ));
+    app.refresh_ai_baseline();
+    let src = env.path("one");
+    std::fs::create_dir_all(&src).unwrap();
+    app.ai.add_sandbox_mount(app.doc_uid, src);
+    for (id, index, code) in [
+        (
+            "empty",
+            1,
+            "pending=123\nwb_manage_sheet('switch','Other')\nverify_files(['/input/a.png'])",
+        ),
+        (
+            "partial",
+            1,
+            "wb_set_cell(1,1,10)\nverify_files(['/input/a.png'])",
+        ),
+        ("replay", 1, "wb_set_cell(1,1,20)"),
+        ("changed", 2, "wb_set_cell(2,1,30)"),
+        ("blocked", 2, "wb_set_cell(2,1,40)"),
+    ] {
+        if id == "changed" {
+            let other = env.path("two");
+            std::fs::create_dir_all(&other).unwrap();
+            app.ai.add_sandbox_mount(app.doc_uid, other);
+        }
+        let args = json!({"summary":"插图","code":code,"batch_id":"photos","batch_index":index,"batch_count":2});
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(id, "run_python", args)]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        if let Some(cancel) = app.ai.cancel.take() {
+            cancel.cancel();
+        }
+        app.ai.rx = None;
+        let obs = observation(&app, id);
+        match id {
+            "empty" => {
+                assert_eq!(app.sheet_idx, 0);
+                assert_eq!(obs["error_code"], "file_mismatch", "{obs}");
+                assert_eq!(obs["session_restored"], true);
+                assert_eq!(obs["batch"]["next_batch"], 1);
+            }
+            "partial" => {
+                assert_eq!(obs["batch"]["next_batch"], 2);
+                assert_eq!(obs["recovery"]["replay_entire_batch"], false);
+                assert!(classify_tool_log(app.ai.messages[0].tool_logs.last().unwrap()).1);
+            }
+            "replay" => assert_eq!(obs["error_code"], "batch_order"),
+            _ => {
+                assert_eq!(obs["error_code"], "source_changed");
+                assert_eq!(obs["recovery"]["action"], "recheck_inputs_before_resuming");
+            }
+        }
+    }
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.finish_ai_round("核对附件".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.active_round.is_none());
+    assert!(app.ai.messages[0].content.contains("原批组已暂停"));
+}
+
+#[test]
+fn python_large_plan_keeps_batch_count_and_failed_checks_stay_scoped() {
+    let _env = TestEnv::new("batch-summary");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.record_ai_observation(
+        "plan".into(),
+        "计划".into(),
+        json!({"ok":true,"value":{
+            "batches":vec![json!({"start":1,"end":99});1500],"batch_count":1500,"estimated":true
+        }}),
+    );
+    assert_eq!(observation(&app, "plan")["value"]["batch_count"], 1500);
+    app.wb.sheet_mut(0).set(0, 0, number(1.));
+    app.wb.sheet_mut(0).set(0, 1, number(2.));
+    for (id, range, amount, col) in [("a", "A1", 2, "A"), ("b", "B1", 2, "B")] {
+        let args = json!({"range":range,"amount_col":col,"expected_amount":amount});
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(id, "verify_workbook_result", args)]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        if let Some(cancel) = app.ai.cancel.take() {
+            cancel.cancel();
+        }
+        app.ai.rx = None;
+        assert_eq!(observation(&app, id)["matched"], id == "b");
+    }
+    app.finish_ai_round("已核对".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.messages[0].content.contains("未解决的差异"));
+}
+
+#[test]
+fn verification_expires_when_python_replaces_the_read_baseline() {
+    let _env = TestEnv::new("verification-baseline");
+    let ctx = egui::Context::default();
+    let mut app = pending_app(&ctx);
+    app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    app.wb.sheet_mut(0).set(0, 0, number(10.0));
+    let original = app.wb.sheet(0).name.clone();
+    let args = json!({"sheet":original,"range":"A1","amount_col":"A","expected_amount":10});
+    app.finish_ai_round(
+        String::new(),
+        None,
+        Ok(vec![call("before", "verify_workbook_result", args)]),
+        &ctx,
+    );
+    finish_calculations(&mut app, &ctx);
+    if let Some(cancel) = app.ai.cancel.take() {
+        cancel.cancel();
+    }
+    app.ai.rx = None;
+    assert_eq!(observation(&app, "before")["matched"], true);
+    run(
+        &mut app,
+        &ctx,
+        "edit",
+        "wb_set_cell(1,1,20)\nwb_manage_sheet('create','Other')",
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(20.0));
+    assert_eq!(app.wb.sheets.len(), 2);
+    app.finish_ai_round("汇总完成".into(), None, Ok(vec![]), &ctx);
+    assert!(app.ai.messages[0].content.contains("结果需复核"));
+}

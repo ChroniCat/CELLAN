@@ -94,6 +94,15 @@ fn tool_definitions() -> Vec<JsonValue> {
             vec![],
         ),
         (
+            "verify_workbook_result",
+            "只读核对已写入区域，返回 actual、matched、differences 和少量差异行。range 最多 10 万行、100 万格。header=true 跳过首行，列用绝对列字母或从 1 开始的整数。按数据行核对图片，浮图取左上锚点，金额按分核对。expected_amount 必须配 amount_col。请按原始来源填写预期，matched=false 时报告差异。",
+            json!({"sheet":string,"range":string,"header":boolean,
+                "image_col":{"type":["integer","string"]},"amount_col":{"type":["integer","string"]},
+                "expected_rows":{"type":"integer","minimum":0},"expected_data_cells":{"type":"integer","minimum":0},
+                "expected_image_rows":{"type":"integer","minimum":0},"expected_amount":{"type":["number","string"]}}),
+            vec!["range"],
+        ),
+        (
             "profile_columns",
             "按列统计数据类型、空值、数值合计、平均值和极值，最多 64 列。sample 使用前 4000 行，exact 扫描整个区域。header=true 排除表头。金额对账使用 exact，输出包含 next_columns_range 时按该范围续读。",
             json!({"sheet":string,"range":string,"mode":{"type":"string","enum":["sample","exact"]},"header":boolean}),
@@ -195,6 +204,7 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "2) 写入与排版：wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)；",
                 "wb_set_cells(edits, sheet=None)（批量写入首选，示例：edits=[{\"row\":2,\"col\":1,\"value\":\"文本\",\"formula\":\"=SUM(B2:B10)\",\"format\":\"0.00\",\"bold\":True,\"fill_hex\":\"#EEF5FF\"}]，也接受 \"cell\":\"A2\"）；",
                 "wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)。",
+                "大量图片先调用 plan_image_batches(paths, batch_size=100, max_dim_px=1200)，paths 是最多 5000 个虚拟路径或目录条目。保留清单与计划变量，每个 batches 项用零基切片 paths[start:end] 分别执行一次 run_python，转码估算超额须继续拆批。每批插图后用 verify_files(paths, kind='images') 核对本脚本插图次数，kind='reads' 核对成功读取的表或文本文件。只传当前批预期文件。核对在最后一次相关操作后执行。",
                 "3) 插图：批量插图（尤其是超过 50 张图片时）优先使用并发批量函数 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（示例：items=[{\"row\":2,\"col\":2,\"virtual_path\":\"/input/a.jpg\"}]，也接受 \"cell\":\"B2\"；每批约 80~100 张，单次 run_python 累计上限 500 张且处理后总大小不超过 128 MiB，重复图片按插入次数计入额度；超量须拆为多次 run_python）；",
                 "单张插图可用 wb_insert_image(row, col, virtual_path, sheet=None, fit=\"contain\", max_dim_px=1200)——fit=\"contain\"（默认，保持图片原始纵横比居中贴合单元格且不变形）、fit=\"embed\"（WPS/Excel 单元格内嵌 DISPIMG 图片，随行排序筛选）、fit=\"stretch\"（拉伸填满单元格）。",
                 "4) 仅新建导出（写入 /output，不覆盖已有文件）：export_new_xlsx(rel_path, sheets_data)（示例：sheets_data={\"Sheet1\": [[\"列1\",\"列2\"], [\"A\", 100]]}）；",
@@ -203,6 +213,9 @@ fn tool_definitions() -> Vec<JsonValue> {
             ),
             json!({
                 "code": {"type": "string", "description": "要在隔离沙箱中执行的 Python 3 脚本源码"},
+                "batch_id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,40}$","description":"分批时三项一起提供，同组保持不变，例如 photos1；计划和初始化脚本不带批次"},
+                "batch_index": {"type":"integer","minimum":1,"description":"从 1 顺序执行，只重试未完成的批次"},
+                "batch_count": {"type":"integer","minimum":1,"maximum":5000,"description":"同组总批数，拆分未完成的批次时允许增加"},
                 "summary": {"type": "string", "description": "简明中文说明脚本将读取什么、写入哪些工作表/输出文件，展示在确认卡片或执行日志中"}
             }),
             vec!["code", "summary"],
@@ -1227,6 +1240,8 @@ mod tests {
             "list_files('/input', recursive=True, include_dirs=True)",
             "list_files_page(virtual_dir=None, recursive=False, exts=None, include_dirs=False, offset=0, limit=5000)",
             "next_offset",
+            "plan_image_batches(paths, batch_size=100, max_dim_px=1200)",
+            "verify_files(paths, kind='images')",
             "128 MiB",
             "os.path.relpath",
             "yield",

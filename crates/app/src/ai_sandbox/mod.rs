@@ -261,6 +261,52 @@ impl fmt::Display for SandboxError {
 
 impl std::error::Error for SandboxError {}
 
+/// Measure only the parent callback, excluding the worker's IPC round trip.
+/// Keep sub-millisecond calls in the sum until the final conversion.
+#[derive(Default)]
+struct HostTiming(Duration);
+
+impl HostTiming {
+    fn call(&mut self, host: &mut dyn SandboxHost, op: HostRequest) -> HostResponse {
+        let started = Instant::now();
+        let reply = host.handle_call(op);
+        self.0 += started.elapsed();
+        reply
+    }
+}
+
+fn with_host_timing(
+    config: &SandboxConfig,
+    run: impl FnOnce(&mut HostTiming) -> Result<SandboxResult, SandboxError>,
+) -> Result<SandboxResult, SandboxError> {
+    if let Some(progress) = &config.progress {
+        progress.set_host_elapsed_ms(0);
+    }
+    let started = Instant::now();
+    let mut timing = HostTiming::default();
+    let mut outcome = run(&mut timing);
+    let host_ms = timing.0.as_millis() as u64;
+    if let Some(progress) = &config.progress {
+        progress.set_host_elapsed_ms(host_ms);
+    }
+    match &mut outcome {
+        Ok(SandboxResult { stats, .. })
+        | Err(SandboxError::MemoryLimitExceeded { stats, .. })
+        | Err(SandboxError::ScriptError { stats, .. })
+        | Err(SandboxError::WorkerFailed { stats, .. }) => {
+            // Some IPC failures have no worker telemetry.
+            if stats.elapsed_ms == 0 && host_ms > 0 {
+                stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            }
+            stats.host_elapsed_ms = host_ms;
+        }
+        Err(
+            SandboxError::Cancelled | SandboxError::Timeout { .. } | SandboxError::InvalidConfig(_),
+        ) => {}
+    }
+    outcome
+}
+
 /// Persistent warm `--sandbox-worker` subprocess backed by `MontyRepl`.
 ///
 /// Variables, functions, and imports persist across successful `exec()` calls.
@@ -554,12 +600,24 @@ impl SandboxSession {
         self.input_mounts == input_mounts
     }
 
-    /// Returns `true` if the warm worker subprocess is alive and ready for another `exec()`.
+    /// Checks the session handles without querying the worker's exit status.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.process.guard.is_some()
             && self.process.child_stdin.is_some()
             && self.process.child_stdout.is_some()
+    }
+
+    /// A worker may have exited while the UI was awaiting a network retry.
+    /// Leave all handles with the session for its normal background teardown.
+    #[must_use]
+    pub(crate) fn ready_for_retry(&mut self) -> bool {
+        self.is_alive()
+            && self
+                .process
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 
     /// Called if Python succeeded but its staged workbook patch was rejected.
@@ -585,6 +643,18 @@ impl SandboxSession {
         config: &SandboxConfig,
         host: &mut dyn SandboxHost,
         cancel: &SandboxCancel,
+    ) -> Result<SandboxResult, SandboxError> {
+        with_host_timing(config, |timing| {
+            self.exec_timed(config, host, cancel, timing)
+        })
+    }
+
+    fn exec_timed(
+        &mut self,
+        config: &SandboxConfig,
+        host: &mut dyn SandboxHost,
+        cancel: &SandboxCancel,
+        timing: &mut HostTiming,
     ) -> Result<SandboxResult, SandboxError> {
         validate_config(config)?;
         if cancel.is_cancelled() {
@@ -715,7 +785,7 @@ impl SandboxSession {
                                 guard.terminate();
                                 return Ok(Err(SandboxError::Cancelled));
                             }
-                            let reply = host.handle_call(op);
+                            let reply = timing.call(host, op);
                             if cancel.is_cancelled() {
                                 record_kill_reason(&kill_reason, KILL_CANCELLED);
                                 guard.terminate();
@@ -1070,22 +1140,24 @@ pub fn run_sandbox_subprocess(
     host: &mut dyn SandboxHost,
     cancel: &SandboxCancel,
 ) -> Result<SandboxResult, SandboxError> {
-    validate_config(config)?;
-    if cancel.is_cancelled() {
-        return Err(SandboxError::Cancelled);
-    }
+    with_host_timing(config, |timing| {
+        validate_config(config)?;
+        if cancel.is_cancelled() {
+            return Err(SandboxError::Cancelled);
+        }
 
-    let mut session = SandboxSession::spawn_internal(
-        config.input_mounts.clone(),
-        config.limits.max_process_memory_bytes,
-        config.worker_exe.as_deref(),
-        &config.worker_args,
-        Some(cancel),
-    )?;
-    let outcome = session.exec(config, host, cancel);
-    // Explicitly shut down & reap before returning so worker PID is guaranteed dead on return.
-    drop(session);
-    outcome
+        let mut session = SandboxSession::spawn_internal(
+            config.input_mounts.clone(),
+            config.limits.max_process_memory_bytes,
+            config.worker_exe.as_deref(),
+            &config.worker_args,
+            Some(cancel),
+        )?;
+        let outcome = session.exec_timed(config, host, cancel, timing);
+        // Explicitly reap before returning so the worker PID is guaranteed dead.
+        drop(session);
+        outcome
+    })
 }
 
 /// Runs the exact same worker + IPC protocol in-process over in-memory byte pipes
@@ -1095,6 +1167,17 @@ pub fn run_sandbox_in_process(
     config: &SandboxConfig,
     host: &mut dyn SandboxHost,
     cancel: &SandboxCancel,
+) -> Result<SandboxResult, SandboxError> {
+    with_host_timing(config, |timing| {
+        run_in_process_timed(config, host, cancel, timing)
+    })
+}
+
+fn run_in_process_timed(
+    config: &SandboxConfig,
+    host: &mut dyn SandboxHost,
+    cancel: &SandboxCancel,
+    timing: &mut HostTiming,
 ) -> Result<SandboxResult, SandboxError> {
     validate_config(config)?;
     if cancel.is_cancelled() {
@@ -1208,7 +1291,7 @@ pub fn run_sandbox_in_process(
             match msg {
                 WorkerMsg::HostCall { id, op } => {
                     progress.inc_host_calls();
-                    let reply = host.handle_call(op);
+                    let reply = timing.call(host, op);
                     progress.touch_activity();
                     send_host_reply(&mut parent_writer, id, reply, &mounts).map_err(|e| {
                         SandboxError::WorkerFailed {
@@ -2389,6 +2472,12 @@ except BaseException:
             "DEFAULT_HOST_FUNCTIONS must register wb_insert_images"
         );
 
+        let legacy_stats: SandboxStats = serde_json::from_value(json!({
+            "elapsed_ms": 7, "suspensions": 2, "host_calls": 1, "os_calls": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy_stats.host_elapsed_ms, 0);
+
         let limits = SandboxLimits::default();
         assert_eq!(limits.wall_timeout_ms, 300_000);
         assert_eq!(limits.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
@@ -2580,6 +2669,31 @@ except BaseException:
     }
 
     #[test]
+    fn core_retry_checks_worker_exit_without_consuming_cleanup_handles() {
+        let _env = TestEnv::new("sbx_retry_exit");
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        sess.enable_background_cleanup();
+        assert!(sess.ready_for_retry());
+        write_frame(
+            sess.process.child_stdin.as_mut().unwrap(),
+            &ParentMsg::Shutdown,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sess.ready_for_retry() {
+            assert!(Instant::now() < deadline, "worker did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sess.is_alive(),
+            "pipes should still be owned by the session"
+        );
+        let child = sess.process.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(sess.process.stderr_handle.is_some());
+    }
+
+    #[test]
     fn core_background_cleanup_returns_before_stderr_join_and_reaps_worker() {
         use std::sync::mpsc;
 
@@ -2712,6 +2826,61 @@ except BaseException:
     }
 
     #[test]
+    fn core_host_time_counts_failed_calls_and_resets_across_warm_executions() {
+        struct ProbeHost(SandboxCancel);
+        impl SandboxHost for ProbeHost {
+            fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+                thread::sleep(Duration::from_millis(20));
+                match req.name.as_str() {
+                    "plan_image_batches" => HostResponse::ok_none(),
+                    "verify_files" => {
+                        if req.arg_i64(0, "cancel") == Some(1) {
+                            self.0.cancel();
+                        }
+                        HostResponse::value_error("probe failed")
+                    }
+                    _ => panic!("unexpected host call"),
+                }
+            }
+        }
+
+        let _env = TestEnv::new("sbx_host_elapsed");
+        let progress = Arc::new(SandboxProgress::new());
+        let cancel = SandboxCancel::new();
+        let mut host = ProbeHost(cancel.clone());
+        let mut cfg = SandboxConfig::new(
+            "plan_image_batches()\ntry:\n    verify_files()\nexcept ValueError:\n    pass\n42",
+        );
+        cfg.progress = Some(Arc::clone(&progress));
+        let out = run_sandbox_in_process(&cfg, &mut host, &cancel).unwrap();
+        assert_eq!(out.value, json!(42));
+        assert_eq!(out.stats.host_calls, 2);
+        assert!(out.stats.host_elapsed_ms >= 30);
+        assert!(out.stats.host_elapsed_ms <= out.stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), out.stats.host_elapsed_ms);
+
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        cfg.code = "verify_files()".into();
+        let err = sess.exec(&cfg, &mut host, &cancel).unwrap_err();
+        let SandboxError::ScriptError { stats, .. } = err else {
+            panic!("expected uncaught host error");
+        };
+        assert!(stats.host_elapsed_ms >= 15);
+        assert!(stats.host_elapsed_ms <= stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), stats.host_elapsed_ms);
+
+        cfg.code = "42".into();
+        let out = sess.exec(&cfg, &mut host, &cancel).unwrap();
+        assert_eq!(out.stats.host_elapsed_ms, 0);
+        assert_eq!(progress.host_elapsed_ms(), 0);
+
+        cfg.code = "verify_files(1)".into();
+        let err = sess.exec(&cfg, &mut host, &cancel).unwrap_err();
+        assert!(matches!(err, SandboxError::Cancelled));
+        assert!(progress.host_elapsed_ms() >= 15);
+    }
+
+    #[test]
     fn core_subprocess_active_host_calls_survive_past_idle_timeout() {
         let _env = TestEnv::new("sbx_core_idle_alive");
         let progress = Arc::new(SandboxProgress::new());
@@ -2743,6 +2912,9 @@ total
             t0.elapsed()
         );
         assert_eq!(out.value, json!(15));
+        assert!(out.stats.host_elapsed_ms >= 500);
+        assert!(out.stats.host_elapsed_ms <= out.stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), out.stats.host_elapsed_ms);
         let snap = progress.snapshot();
         assert_eq!(snap.host_calls, 6);
         assert_eq!(snap.cells_written, 60);

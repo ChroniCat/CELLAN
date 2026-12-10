@@ -35,6 +35,8 @@ pub const MAX_PREAMBLE_SKIP_BYTES: usize = 8 * 1024;
 pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "list_files",
     "list_files_page",
+    "verify_files",
+    "plan_image_batches",
     "read_text",
     "read_table",
     "image_info",
@@ -85,6 +87,7 @@ pub struct SandboxProgress {
     images_inserted: AtomicUsize,
     files_exported: AtomicUsize,
     host_calls: AtomicUsize,
+    host_elapsed_ms: AtomicU64,
     last_activity_ms: AtomicU64,
 }
 
@@ -104,6 +107,7 @@ impl SandboxProgress {
             images_inserted: AtomicUsize::new(0),
             files_exported: AtomicUsize::new(0),
             host_calls: AtomicUsize::new(0),
+            host_elapsed_ms: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
         }
     }
@@ -112,6 +116,17 @@ impl SandboxProgress {
     #[must_use]
     pub fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Time in completed host callbacks for this execution, including errors.
+    /// Available even when cancellation or timeout yields no `SandboxStats`.
+    #[must_use]
+    pub fn host_elapsed_ms(&self) -> u64 {
+        self.host_elapsed_ms.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_host_elapsed_ms(&self, elapsed_ms: u64) {
+        self.host_elapsed_ms.store(elapsed_ms, Ordering::Release);
     }
 
     /// Milliseconds elapsed since `started_at` at the most recent activity heartbeat.
@@ -417,7 +432,11 @@ impl HostResponse {
 /// Execution telemetry collected from a sandbox run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxStats {
+    /// Total wall time, including host callbacks, IPC and OS service.
     pub elapsed_ms: u64,
+    /// Parent-measured subset of `elapsed_ms` spent in direct host callbacks.
+    #[serde(default)]
+    pub host_elapsed_ms: u64,
     pub suspensions: usize,
     pub host_calls: usize,
     pub os_calls: usize,

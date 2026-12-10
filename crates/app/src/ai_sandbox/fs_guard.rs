@@ -452,6 +452,20 @@ impl ReadOnlyMounts {
         scrub_host_paths(msg, &self.scrub_prefixes)
     }
 
+    /// Normalize an expected manifest name without reopening its file. A listed
+    /// file may no longer exist by the time the script checks for missing work.
+    pub(super) fn manifest_path(&self, path: &str) -> Result<String, GuardError> {
+        let checked = validate_virtual_query_path(path)?;
+        let normalized = normalize_virtual_path(&checked).into_owned();
+        if self.find_mount_index(&normalized).is_none() {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                "expected an attached virtual file path",
+            ));
+        }
+        Ok(normalized)
+    }
+
     /// Queries metadata for a single virtual path strictly within mounted directories.
     #[allow(dead_code)]
     pub fn stat(&mut self, virtual_path: &str) -> Result<VirtualFileEntry, GuardError> {
