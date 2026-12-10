@@ -8,7 +8,7 @@ use sheetcore::chart_engine::{
     compute_error_bar_deltas, compute_funnel, compute_histogram, compute_insight_summary,
     compute_treemap, compute_trendline, compute_waterfall, effective_label_position,
     format_chart_number, format_percent, layout_pie_callouts, pie_labels_use_callout,
-    resolve_reference_line, series_rgb, theme_spec, AxisScale, ChartThemeSpec, ResolvedRefLine,
+    resolve_reference_line, theme_spec, AxisScale, ChartThemeSpec, ResolvedRefLine,
     WaterfallBarKind,
 };
 use sheetcore::charts::{
@@ -39,8 +39,119 @@ fn rgba(c: [u8; 3], a: u8) -> Color32 {
 }
 
 #[inline]
-fn series_color(chart: &Chart, idx: usize) -> Color32 {
-    rgb(series_rgb(chart, idx))
+fn effective_series_rgb(chart: &Chart, th: &ChartThemeSpec, idx: usize) -> [u8; 3] {
+    if let Some(c) = chart.series.get(idx).and_then(|s| s.color) {
+        return c;
+    }
+    th.palette[idx % th.palette.len()]
+}
+
+#[inline]
+fn series_color_in(chart: &Chart, th: &ChartThemeSpec, idx: usize) -> Color32 {
+    rgb(effective_series_rgb(chart, th, idx))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverFocusTarget {
+    Series(usize),
+    PieSlice(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeriesFocus {
+    target: HoverFocusTarget,
+    t: f32,
+}
+
+impl SeriesFocus {
+    #[inline]
+    fn is_focused_series(self, si: usize) -> bool {
+        self.target == HoverFocusTarget::Series(si)
+    }
+
+    #[inline]
+    fn is_focused_slice(self, pi: usize) -> bool {
+        self.target == HoverFocusTarget::PieSlice(pi)
+    }
+
+    #[inline]
+    fn dim_factor(self) -> f32 {
+        let min_alpha = if crate::theme::current_theme() == crate::theme::AppTheme::HighContrast {
+            0.34
+        } else {
+            0.24
+        };
+        1.0 - (1.0 - min_alpha) * self.t.clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn apply_series_color(self, si: usize, col: Color32) -> Color32 {
+        if self.is_focused_series(si) {
+            col
+        } else {
+            col.gamma_multiply(self.dim_factor())
+        }
+    }
+
+    #[inline]
+    fn apply_slice_color(self, pi: usize, col: Color32) -> Color32 {
+        if self.is_focused_slice(pi) {
+            col
+        } else {
+            col.gamma_multiply(self.dim_factor())
+        }
+    }
+}
+
+/// 计算柱形/条形图单端圆角：仅圆角数据值末端，坐标轴基线端严格保持 0px 直角紧贴坐标轴。
+/// - 垂直柱形（非堆积）：向上延伸圆角 `nw/ne`，向下延伸圆角 `sw/se`。
+/// - 水平条形（非堆积）：向右延伸圆角 `ne/se`，向左延伸圆角 `nw/sw`。
+fn single_end_bar_corner_radius(
+    bar_r: Rect,
+    vertical: bool,
+    positive_dir: bool,
+    enabled: bool,
+    base_radius: u8,
+) -> egui::CornerRadius {
+    if !enabled || base_radius == 0 {
+        return egui::CornerRadius::ZERO;
+    }
+    let max_r = (bar_r.width().min(bar_r.height()) * 0.5).floor().max(0.0) as u8;
+    let r = base_radius.min(max_r);
+    if r == 0 {
+        return egui::CornerRadius::ZERO;
+    }
+    if vertical {
+        if positive_dir {
+            egui::CornerRadius {
+                nw: r,
+                ne: r,
+                sw: 0,
+                se: 0,
+            }
+        } else {
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r,
+                se: r,
+            }
+        }
+    } else if positive_dir {
+        egui::CornerRadius {
+            nw: 0,
+            ne: r,
+            sw: 0,
+            se: r,
+        }
+    } else {
+        egui::CornerRadius {
+            nw: r,
+            ne: 0,
+            sw: r,
+            se: 0,
+        }
+    }
 }
 
 #[inline]
@@ -264,40 +375,204 @@ fn horizontal_bar_label_anchor(
     }
 }
 
-/// 解析渲染时生效的图表配色：保留所有显式出版主题原样，同时在深色/高对比应用模式下
-/// 让透明背景图表及默认 `CellanModern` 主题优雅适配深色画布，避免深色文字或刺眼白卡片。
-fn effective_chart_theme(chart: &Chart) -> ChartThemeSpec {
-    let mut th = theme_spec(chart.style.theme);
+/// 将深色画布上过暗的浅色主题系列色温和提亮，保持色相与辨识度，避免暗底吞色。
+fn lift_color_for_dark_surface(c: [u8; 3], high_contrast: bool) -> [u8; 3] {
+    let r = c[0] as f32;
+    let g = c[1] as f32;
+    let b = c[2] as f32;
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let min_lum = if high_contrast { 132.0 } else { 104.0 };
+    if lum >= min_lum {
+        return c;
+    }
+    let max_ch = r.max(g).max(b);
+    let min_ch = r.min(g).min(b);
+    let target = if max_ch - min_ch < 16.0 {
+        [220.0f32, 226.0, 236.0]
+    } else {
+        let scale = 245.0 / max_ch.max(1.0);
+        [
+            (r * scale).clamp(90.0, 250.0),
+            (g * scale).clamp(90.0, 250.0),
+            (b * scale).clamp(90.0, 250.0),
+        ]
+    };
+    let target_lum = 0.299 * target[0] + 0.587 * target[1] + 0.114 * target[2];
+    let t = ((min_lum - lum) / (target_lum - lum).max(1.0)).clamp(0.0, 0.92);
+    [
+        (r + (target[0] - r) * t).round().clamp(0.0, 255.0) as u8,
+        (g + (target[1] - g) * t).round().clamp(0.0, 255.0) as u8,
+        (b + (target[2] - b) * t).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// 单色主题在深色画布上反转明度阶梯，保留清晰灰度区分度。
+fn invert_monochrome_for_dark(c: [u8; 3], high_contrast: bool) -> [u8; 3] {
+    let inv = 255u8.saturating_sub(c[0]);
+    let lo = if high_contrast { 136u8 } else { 104u8 };
+    let v = lo + ((inv as u32 * (238 - lo) as u32) / 255) as u8;
+    [v, v, v]
+}
+
+/// 解析渲染时生效的图表配色：
+/// - 在浅色 / 护眼模式下严格保留全部 8 套出版主题原色；
+/// - 在深色 / 高对比模式下，保留 `DarkBi` 原样不变，将所有 7 套浅色图表主题的卡片、
+///   绘图区、网格、坐标轴、文本及过暗系列色优雅适配至深色画布；
+/// - SVG / PDF / OOXML 导出与打印仍直接调用 `sheetcore::chart_engine::theme_spec`，
+///   不受界面深色模式影响，确保导出出版纯净性。
+pub(crate) fn effective_chart_theme_for_id(
+    theme_id: ChartThemeId,
+    transparent_bg: bool,
+) -> ChartThemeSpec {
+    let mut th = theme_spec(theme_id);
     let pal = crate::theme::palette();
     if pal.theme.is_dark() && !th.is_dark {
-        if chart.style.transparent_bg {
+        let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+        if is_hc {
+            let bg_c = if transparent_bg { pal.grid_bg } else { pal.card_bg };
+            let plot_c = if transparent_bg {
+                pal.grid_bg
+            } else {
+                pal.surface_subtle()
+            };
+            th.bg = [bg_c.r(), bg_c.g(), bg_c.b()];
+            th.plot_bg = [plot_c.r(), plot_c.g(), plot_c.b()];
+            th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
+            th.grid = [96, 96, 96];
+            th.minor_grid = [58, 58, 58];
+            th.axis_line = [210, 210, 210];
+        } else if transparent_bg {
             th.bg = [pal.grid_bg.r(), pal.grid_bg.g(), pal.grid_bg.b()];
             th.plot_bg = th.bg;
             th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
             th.grid = [58, 68, 86];
             th.minor_grid = [42, 49, 64];
             th.axis_line = [116, 128, 150];
-            th.title_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
-            th.subtitle_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
-            th.text_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
-            th.muted_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
-            th.is_dark = true;
-        } else if chart.style.theme == ChartThemeId::CellanModern {
+        } else {
             let sub = pal.surface_subtle();
-            th.bg = [pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b()];
-            th.plot_bg = [sub.r(), sub.g(), sub.b()];
-            th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
-            th.grid = [54, 64, 82];
-            th.minor_grid = [40, 48, 62];
-            th.axis_line = [108, 122, 144];
-            th.title_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
-            th.subtitle_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
-            th.text_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
-            th.muted_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
-            th.is_dark = true;
+            match theme_id {
+                ChartThemeId::Financial => {
+                    th.bg = [36, 35, 34];
+                    th.plot_bg = [30, 29, 28];
+                    th.border = [64, 61, 56];
+                    th.grid = [62, 59, 54];
+                    th.minor_grid = [46, 44, 41];
+                    th.axis_line = [122, 118, 112];
+                }
+                ChartThemeId::Executive => {
+                    th.bg = [28, 33, 44];
+                    th.plot_bg = [23, 28, 38];
+                    th.border = [52, 62, 78];
+                    th.grid = [50, 60, 78];
+                    th.minor_grid = [37, 45, 60];
+                    th.axis_line = [108, 124, 148];
+                }
+                ChartThemeId::Morandi => {
+                    th.bg = [38, 36, 35];
+                    th.plot_bg = [32, 31, 30];
+                    th.border = [68, 64, 60];
+                    th.grid = [64, 60, 56];
+                    th.minor_grid = [48, 45, 43];
+                    th.axis_line = [126, 120, 114];
+                }
+                ChartThemeId::Monochrome => {
+                    th.bg = [32, 32, 34];
+                    th.plot_bg = [26, 26, 28];
+                    th.border = [62, 62, 66];
+                    th.grid = [58, 58, 62];
+                    th.minor_grid = [44, 44, 47];
+                    th.axis_line = [120, 120, 126];
+                }
+                _ => {
+                    th.bg = [pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b()];
+                    th.plot_bg = [sub.r(), sub.g(), sub.b()];
+                    th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
+                    th.grid = [54, 64, 82];
+                    th.minor_grid = [40, 48, 62];
+                    th.axis_line = [108, 122, 144];
+                }
+            }
         }
+        th.title_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
+        th.subtitle_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
+        th.text_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
+        th.muted_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
+
+        if theme_id == ChartThemeId::Monochrome {
+            for c in &mut th.palette {
+                *c = invert_monochrome_for_dark(*c, is_hc);
+            }
+            th.pos_color = invert_monochrome_for_dark(th.pos_color, is_hc);
+            th.neg_color = invert_monochrome_for_dark(th.neg_color, is_hc);
+            th.total_color = invert_monochrome_for_dark(th.total_color, is_hc);
+        } else {
+            for c in &mut th.palette {
+                *c = lift_color_for_dark_surface(*c, is_hc);
+            }
+            th.pos_color = lift_color_for_dark_surface(th.pos_color, is_hc);
+            th.neg_color = lift_color_for_dark_surface(th.neg_color, is_hc);
+            th.total_color = lift_color_for_dark_surface(th.total_color, is_hc);
+        }
+        th.is_dark = true;
     }
     th
+}
+
+fn effective_chart_theme(chart: &Chart) -> ChartThemeSpec {
+    effective_chart_theme_for_id(chart.style.theme, chart.style.transparent_bg)
+}
+
+#[inline]
+fn chart_title_font(ctx: Option<&egui::Context>) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(14.5),
+        |c| crate::ui_kit::ui_bold_in(c, 14.5),
+    )
+}
+
+#[inline]
+fn chart_subtitle_font() -> FontId {
+    FontId::proportional(11.0)
+}
+
+#[inline]
+fn chart_legend_font(ctx: Option<&egui::Context>) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(11.0),
+        |c| crate::ui_kit::medium_in(c, 11.0),
+    )
+}
+
+#[inline]
+fn chart_badge_font(ctx: Option<&egui::Context>) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(11.0),
+        |c| crate::ui_kit::medium_in(c, 11.0),
+    )
+}
+
+#[inline]
+fn chart_axis_title_font(ctx: Option<&egui::Context>) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(11.0),
+        |c| crate::ui_kit::medium_in(c, 11.0),
+    )
+}
+
+#[inline]
+fn chart_emphasis_small_font(ctx: Option<&egui::Context>) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(10.0),
+        |c| crate::ui_kit::medium_in(c, 10.0),
+    )
+}
+
+#[inline]
+fn chart_kpi_value_font(ctx: Option<&egui::Context>, size: f32) -> FontId {
+    ctx.map_or_else(
+        || FontId::proportional(size),
+        |c| crate::ui_kit::ui_bold_in(c, size),
+    )
 }
 
 fn measure_text_w(painter: Option<&egui::Painter>, text: &str, font: &FontId) -> f32 {
@@ -687,15 +962,35 @@ pub(crate) fn compute_chart_layout_in(
     chart: &Chart,
     sys: DateSystem,
 ) -> ChartLayout {
+    let ctx_opt = painter.map(|p| p.ctx());
     let mut inner = rect.shrink(10.0);
     let mut title_rect = None;
     if !chart.title.is_empty() {
-        let tr = Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.min.y + 20.0));
+        let title_font = chart_title_font(ctx_opt);
+        let title_h = painter
+            .map(|p| {
+                p.layout_no_wrap(chart.title.clone(), title_font.clone(), Color32::WHITE)
+                    .size()
+                    .y
+                    .ceil()
+                    .max(20.0)
+            })
+            .unwrap_or(21.0);
+        let tr = Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.min.y + title_h));
         title_rect = Some(tr);
-        inner.min.y += 22.0;
+        inner.min.y += title_h + 2.0;
     }
     if !chart.subtitle.is_empty() {
-        inner.min.y += 16.0;
+        let sub_h = painter
+            .map(|p| {
+                p.layout_no_wrap(chart.subtitle.clone(), chart_subtitle_font(), Color32::WHITE)
+                    .size()
+                    .y
+                    .ceil()
+                    .max(15.0)
+            })
+            .unwrap_or(16.0);
+        inner.min.y += sub_h + 2.0;
     }
     if chart.analytics.show_summary_bar {
         inner.max.y -= 18.0;
@@ -705,7 +1000,17 @@ pub(crate) fn compute_chart_layout_in(
     let mut legend_items = Vec::new();
     let show_legend = chart.legend && !chart.series.is_empty() && !matches!(chart.kind, ChartKind::Unknown);
     if show_legend {
-        let leg_font = FontId::proportional(11.0);
+        let leg_font = chart_legend_font(ctx_opt);
+        let leg_row_h = painter
+            .map(|p| {
+                p.layout_no_wrap("Ag".to_string(), leg_font.clone(), Color32::WHITE)
+                    .size()
+                    .y
+                    .ceil()
+                    .max(16.0)
+                    + 2.0
+            })
+            .unwrap_or(18.0);
         // 按图型构建图例：饼/环/漏斗/树图展示分类色块，瀑布展示增/减/汇总，直方图展示频数/帕累托，其余展示系列
         let mut raw_entries: Vec<(usize, String, Color32, bool, bool, LegendSwatch)> = Vec::new();
         if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
@@ -810,7 +1115,7 @@ pub(crate) fn compute_chart_layout_in(
                 } else {
                     s.name.clone()
                 };
-                raw_entries.push((si, lbl, series_color(chart, 0), false, true, LegendSwatch::Box));
+                raw_entries.push((si, lbl, series_color_in(chart, &th, 0), false, true, LegendSwatch::Box));
                 if chart.analytics.show_pareto_line {
                     raw_entries.push((
                         si + 1,
@@ -840,7 +1145,7 @@ pub(crate) fn compute_chart_layout_in(
                 } else {
                     s.name.clone()
                 };
-                let color = series_color(chart, i);
+                let color = series_color_in(chart, &th, i);
                 let sk = s.effective_kind(chart.kind);
                 let swatch = match sk {
                     ChartKind::Line | ChartKind::LineStacked | ChartKind::Radar => {
@@ -878,8 +1183,10 @@ pub(crate) fn compute_chart_layout_in(
                 for (idx, lbl, color, hidden, is_pie_slice, swatch) in raw_entries {
                     let max_txt_w = (lw - swatch.width_with_gap() - 10.0).max(24.0);
                     let (trunc, _) = truncate_to_width(painter, &lbl, &leg_font, max_txt_w);
-                    let item_r =
-                        Rect::from_min_size(Pos2::new(lx, ly), Vec2::new(lw - 8.0, 16.0));
+                    let item_r = Rect::from_min_size(
+                        Pos2::new(lx, ly),
+                        Vec2::new(lw - 8.0, (leg_row_h - 2.0).max(16.0)),
+                    );
                     legend_items.push(LegendEntry {
                         index: idx,
                         rect: item_r,
@@ -889,8 +1196,8 @@ pub(crate) fn compute_chart_layout_in(
                         is_pie_slice,
                         swatch,
                     });
-                    ly += 18.0;
-                    if ly > inner.max.y - 16.0 {
+                    ly += leg_row_h;
+                    if ly > inner.max.y - (leg_row_h - 2.0).max(16.0) {
                         break;
                     }
                 }
@@ -938,7 +1245,7 @@ pub(crate) fn compute_chart_layout_in(
                     ));
                 }
                 rows.retain(|r| !r.is_empty());
-                let row_h = 18.0f32;
+                let row_h = leg_row_h;
                 let total_h = rows.len() as f32 * row_h;
                 let start_y = if is_top {
                     inner.min.y
@@ -951,8 +1258,10 @@ pub(crate) fn compute_chart_layout_in(
                     let mut x = (inner.center().x - row_w * 0.5).max(inner.min.x + 2.0);
                     let ly = start_y + ri as f32 * row_h;
                     for (idx, trunc, color, hidden, is_pie_slice, swatch, item_w) in row {
-                        let item_r =
-                            Rect::from_min_size(Pos2::new(x, ly), Vec2::new(item_w, 16.0));
+                        let item_r = Rect::from_min_size(
+                            Pos2::new(x, ly),
+                            Vec2::new(item_w, (leg_row_h - 2.0).max(16.0)),
+                        );
                         legend_items.push(LegendEntry {
                             index: idx,
                             rect: item_r,
@@ -1107,8 +1416,11 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
     let cr = 6.0f32;
     if !chart.style.transparent_bg {
         if chart.style.show_card_shadow {
-            let shadow = rect.translate(Vec2::new(0.0, 2.0));
-            cv.rect_filled(shadow, cr, Color32::from_rgba_unmultiplied(15, 23, 42, 18));
+            let pal = crate::theme::palette();
+            let shadow = crate::ui_kit::card_shadow(pal, 10, 2);
+            if shadow != egui::epaint::Shadow::NONE {
+                cv.add(shadow.as_shape(rect, cr).into());
+            }
         }
         cv.rect_filled(rect, cr, rgb(th.bg));
         cv.rect_stroke(rect, cr, Stroke::new(1.0_f32, rgb(th.border)), egui::StrokeKind::Inside);
@@ -1131,31 +1443,10 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
     }
 
     let layout = compute_chart_layout_in(Some(cv.painter), rect, chart, sys);
+    let ctx = cv.painter.ctx();
 
-    // 标题 & 副标题 & 右上角首末变化徽章
-    if let Some(tr) = layout.title_rect {
-        cv.text(
-            Pos2::new(tr.center().x, tr.min.y + 1.0),
-            Align2::CENTER_TOP,
-            &chart.title,
-            FontId::proportional(14.0),
-            rgb(th.title_fg),
-        );
-    }
-    if !chart.subtitle.is_empty() {
-        let sy = layout
-            .title_rect
-            .map(|r| r.max.y + 1.0)
-            .unwrap_or(rect.min.y + 10.0);
-        cv.text(
-            Pos2::new(rect.center().x, sy),
-            Align2::CENTER_TOP,
-            &chart.subtitle,
-            FontId::proportional(11.0),
-            rgb(th.subtitle_fg),
-        );
-    }
-    if chart.analytics.show_growth_badge
+    // 预计算右上角首末变化徽章几何，以便主标题避让不重叠
+    let growth_badge = if chart.analytics.show_growth_badge
         && let Some(sum) = compute_insight_summary(chart, sys)
         && let Some(g) = sum.growth_pct
     {
@@ -1163,14 +1454,74 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
         let badge_col = if up { th.pos_color } else { th.neg_color };
         let arrow = if up { "▲" } else { "▼" };
         let txt = format!("{arrow} {:+.1}%", g * 100.0);
-        let badge_font = FontId::proportional(11.0);
-        let bw = (measure_text_w(Some(cv.painter), &txt, &badge_font) + 14.0).clamp(58.0, 110.0);
+        let badge_font = chart_badge_font(Some(ctx));
+        let bw = (measure_text_w(Some(cv.painter), &txt, &badge_font) + 14.0).clamp(58.0, 118.0);
         let badge_r = Rect::from_min_size(
             Pos2::new(rect.max.x - bw - 10.0, rect.min.y + 8.0),
-            Vec2::new(bw, 18.0),
+            Vec2::new(bw, 19.0),
         );
-        cv.rect_filled(badge_r, 9.0, rgba(badge_col, 34));
-        cv.rect_stroke(badge_r, 9.0, Stroke::new(1.0_f32, rgba(badge_col, 130)), egui::StrokeKind::Inside);
+        Some((badge_r, badge_col, txt, badge_font))
+    } else {
+        None
+    };
+
+    // 标题 & 副标题 & 右上角首末变化徽章（字重层级：主标题 Bold，徽章/图例 Medium，副标题 Regular）
+    if let Some(tr) = layout.title_rect {
+        let title_font = chart_title_font(Some(ctx));
+        let badge_reserve = growth_badge
+            .as_ref()
+            .map_or(0.0f32, |(br, _, _, _)| (br.width() + 12.0) * 2.0);
+        let max_title_w = if tr.width() > badge_reserve + 64.0 {
+            tr.width() - badge_reserve
+        } else {
+            (tr.width() - growth_badge.as_ref().map_or(0.0, |(br, _, _, _)| br.width() + 10.0))
+                .max(36.0)
+        };
+        let (title_txt, title_w) =
+            truncate_to_width(Some(cv.painter), &chart.title, &title_font, max_title_w);
+        let title_x = if let Some((br, _, _, _)) = &growth_badge
+            && tr.center().x + title_w * 0.5 > br.min.x - 6.0
+        {
+            (br.min.x - 6.0 - title_w * 0.5).max(tr.min.x + title_w * 0.5)
+        } else {
+            tr.center().x
+        };
+        cv.text(
+            Pos2::new(title_x, tr.min.y + 0.5),
+            Align2::CENTER_TOP,
+            title_txt,
+            title_font,
+            rgb(th.title_fg),
+        );
+    }
+    if !chart.subtitle.is_empty() {
+        let sy = layout
+            .title_rect
+            .map(|r| r.max.y + 2.0)
+            .unwrap_or(rect.min.y + 10.0);
+        let sub_font = chart_subtitle_font();
+        let (sub_txt, _) = truncate_to_width(
+            Some(cv.painter),
+            &chart.subtitle,
+            &sub_font,
+            (rect.width() - 24.0).max(40.0),
+        );
+        cv.text(
+            Pos2::new(rect.center().x, sy),
+            Align2::CENTER_TOP,
+            sub_txt,
+            sub_font,
+            rgb(th.subtitle_fg),
+        );
+    }
+    if let Some((badge_r, badge_col, txt, badge_font)) = growth_badge {
+        cv.rect_filled(badge_r, 9.5, rgba(badge_col, 34));
+        cv.rect_stroke(
+            badge_r,
+            9.5,
+            Stroke::new(1.0_f32, rgba(badge_col, 130)),
+            egui::StrokeKind::Inside,
+        );
         cv.text(
             badge_r.center(),
             Align2::CENTER_CENTER,
@@ -1196,7 +1547,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
     }
 
     // 图例（按图型绘制色块 / 折线+标记 / 散点标记；饼/环图显示各扇区分类；隐藏系列淡化加删除线）
-    let leg_font = FontId::proportional(11.0);
+    let leg_font = chart_legend_font(Some(ctx));
     for entry in &layout.legend_items {
         let item_r = entry.rect;
         let c = entry.color;
@@ -1261,17 +1612,19 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
     }
 
     match chart.kind {
-        ChartKind::Pie | ChartKind::Doughnut => paint_pie(cv, layout.inner, plot, chart, &th, sys),
-        ChartKind::Radar => paint_radar(cv, layout.inner, plot, chart, &th, sys),
+        ChartKind::Pie | ChartKind::Doughnut => {
+            paint_pie(cv, layout.inner, plot, chart, &th, sys, None, false)
+        }
+        ChartKind::Radar => paint_radar(cv, layout.inner, plot, chart, &th, sys, None, false),
         ChartKind::Waterfall => paint_waterfall(cv, layout.inner, plot, chart, &th, sys),
         ChartKind::Funnel => paint_funnel(cv, plot, chart, &th, sys),
         ChartKind::Treemap => paint_treemap(cv, plot, chart, &th, sys),
         ChartKind::Histogram => paint_histogram(cv, layout.inner, plot, chart, &th, sys),
         ChartKind::BoxWhisker => paint_box_whisker(cv, layout.inner, plot, chart, &th, sys),
         ChartKind::Scatter | ChartKind::Bubble => {
-            paint_scatter_bubble(cv, layout.inner, plot, chart, &th, sys)
+            paint_scatter_bubble(cv, layout.inner, plot, chart, &th, sys, None, false)
         }
-        _ => paint_cartesian(cv, layout.inner, plot, chart, &th, sys),
+        _ => paint_cartesian(cv, layout.inner, plot, chart, &th, sys, None, false),
     }
 }
 
@@ -1285,6 +1638,7 @@ fn paint_plot_frame_and_y_grid(
     sc: &AxisScale,
     y_ax: &AxisConfig,
     sys: DateSystem,
+    plot_only: bool,
 ) {
     if !chart.style.transparent_bg {
         cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
@@ -1309,7 +1663,7 @@ fn paint_plot_frame_and_y_grid(
             let ym = plot.max.y - plot.height() * sc.norm(mid_v);
             cv.line_segment([Pos2::new(plot.min.x, ym), Pos2::new(plot.max.x, ym)], minor_stroke);
         }
-        if !y_ax.hidden {
+        if !plot_only && !y_ax.hidden {
             cv.text(
                 Pos2::new(plot.min.x - 6.0, y),
                 Align2::RIGHT_CENTER,
@@ -1334,13 +1688,17 @@ fn paint_plot_frame_and_y_grid(
             Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
     }
+    if plot_only {
+        return;
+    }
+    let axis_title_font = chart_axis_title_font(Some(cv.painter.ctx()));
     let x_ax = chart.effective_x_axis();
     if !x_ax.title.is_empty() {
         cv.text(
             Pos2::new(plot.center().x, plot.max.y + 19.0),
             Align2::CENTER_TOP,
             &x_ax.title,
-            FontId::proportional(11.0),
+            axis_title_font.clone(),
             rgb(th.text_fg),
         );
     }
@@ -1350,7 +1708,7 @@ fn paint_plot_frame_and_y_grid(
             Pos2::new(inner.min.x + 2.0, plot.min.y - 8.0),
             Align2::LEFT_BOTTOM,
             &y_ax.title,
-            FontId::proportional(11.0),
+            axis_title_font,
             rgb(th.text_fg),
         );
     }
@@ -1694,6 +2052,7 @@ fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisSca
     (sc1, sc2, totals)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_secondary_axis(
     cv: &mut ChartCanvas<'_>,
     inner: Rect,
@@ -1702,12 +2061,16 @@ fn paint_secondary_axis(
     th: &ChartThemeSpec,
     sc2: &AxisScale,
     sys: DateSystem,
+    plot_only: bool,
 ) {
     if chart.has_secondary_axis() {
         cv.line_segment(
             [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
             Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
+        if plot_only {
+            return;
+        }
         for &t in &sc2.ticks {
             let y = plot.max.y - plot.height() * sc2.norm(t);
             cv.text(
@@ -1723,13 +2086,14 @@ fn paint_secondary_axis(
                 Pos2::new(inner.max.x - 2.0, plot.min.y - 8.0),
                 Align2::RIGHT_BOTTOM,
                 &chart.y2_axis.title,
-                FontId::proportional(11.0),
+                chart_axis_title_font(Some(cv.painter.ctx())),
                 rgb(th.text_fg),
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_cartesian(
     cv: &mut ChartCanvas<'_>,
     inner: Rect,
@@ -1737,6 +2101,8 @@ fn paint_cartesian(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focus: Option<SeriesFocus>,
+    plot_only: bool,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -1774,28 +2140,34 @@ fn paint_cartesian(
             &totals,
             th,
             sys,
+            focus,
+            plot_only,
         );
         return;
     }
 
-    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc1, &y1_cfg, sys);
-    paint_category_labels(cv, plot, cats, n, th);
+    let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
+    if !trans_focus_only {
+        paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc1, &y1_cfg, sys, plot_only);
+        if !plot_only {
+            paint_category_labels(cv, plot, cats, n, th);
+        }
+        // 次 Y 轴（右侧）
+        paint_secondary_axis(cv, inner, plot, chart, th, &sc2, sys, plot_only);
 
-    // 次 Y 轴（右侧）
-    paint_secondary_axis(cv, inner, plot, chart, th, &sc2, sys);
-
-    if !chart.ref_lines.is_empty() {
-        let primary_vals: Vec<f64> = vis
-            .iter()
-            .filter(|(_, s)| !s.secondary)
-            .flat_map(|(_, s)| s.vals.iter().copied())
-            .collect();
-        let secondary_vals: Vec<f64> = vis
-            .iter()
-            .filter(|(_, s)| s.secondary)
-            .flat_map(|(_, s)| s.vals.iter().copied())
-            .collect();
-        paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
+        if !chart.ref_lines.is_empty() {
+            let primary_vals: Vec<f64> = vis
+                .iter()
+                .filter(|(_, s)| !s.secondary)
+                .flat_map(|(_, s)| s.vals.iter().copied())
+                .collect();
+            let secondary_vals: Vec<f64> = vis
+                .iter()
+                .filter(|(_, s)| s.secondary)
+                .flat_map(|(_, s)| s.vals.iter().copied())
+                .collect();
+            paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
+        }
     }
 
     let xy = scatter_scales(chart, &vis);
@@ -1823,210 +2195,401 @@ fn paint_cartesian(
     let mut line_acc = vec![0.0f64; n];
     let max_buckets = (plot.width().ceil() as usize).clamp(64, 2048);
 
-    // 先画柱形与面积，再画折线（避免柱形遮挡折线）
+    // 先画柱形与面积，再画折线（避免柱形遮挡折线）；非堆积交互聚焦时优先画淡化系列、最后把聚焦系列置顶绘制
+    let use_focus_zorder = focus.is_some() && !chart.kind.is_stacked();
+    let z_passes: usize = if use_focus_zorder { 2 } else { 1 };
     for pass in 0..2 {
-        for (vis_i, &(si, s)) in vis.iter().enumerate() {
-            let skind = s.effective_kind(chart.kind);
-            let is_line_pass = matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble);
-            if (pass == 0 && is_line_pass) || (pass == 1 && !is_line_pass) {
-                continue;
-            }
-            let sc = if s.secondary { &sc2 } else { &sc1 };
-            if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
-                if let Some((xsc, _, _, smax)) = &xy {
-                    paint_xy_series(
-                        cv,
-                        plot,
-                        chart,
-                        si,
-                        s,
-                        xsc,
-                        sc,
-                        *smax,
-                        skind == ChartKind::Bubble,
-                        th,
-                        sys,
-                        &mut deferred_labels,
-                    );
-                }
-                continue;
-            }
-            let col = series_color(chart, si);
-            let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
-            let zero_y = plot.max.y - plot.height() * sc.zero_norm();
-            let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
-            let ser_name = series_label_name(s, si);
-
-            if matches!(
-                skind,
-                ChartKind::Line
-                    | ChartKind::LineStacked
-                    | ChartKind::Area
-                    | ChartKind::AreaStacked
-                    | ChartKind::AreaStacked100
-            ) {
-                let is_area = matches!(
+        for z_pass in 0..z_passes {
+            for (vis_i, &(si, s)) in vis.iter().enumerate() {
+                let skind = s.effective_kind(chart.kind);
+                let is_line_pass = matches!(
                     skind,
-                    ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100
+                    ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble
                 );
-                // 百万点走降采样（含堆积/百分比堆积）；中小型数据集保留精确 Gap/Zero/Span 分段与平滑/阶梯控制
-                if s.vals.len() > max_buckets * 2 {
-                    let pts = if skind.is_stacked() {
-                        for (i, &raw) in s.vals.iter().enumerate().take(n) {
-                            if raw.is_finite() {
-                                let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-                                let v = if skind.is_percent_stacked() {
-                                    raw / denom
-                                } else {
-                                    raw
-                                };
-                                line_acc[i] += v;
-                            }
-                        }
-                        decimate_line_points(&line_acc[..s.vals.len().min(n)], n, sc.min, sc.max, plot)
-                    } else {
-                        decimate_line_points(&s.vals, n, sc.min, sc.max, plot)
-                    };
-                    if is_area && pts.len() >= 2 {
-                        paint_area_mesh(cv, &pts, zero_y, col);
+                if (pass == 0 && is_line_pass) || (pass == 1 && !is_line_pass) {
+                    continue;
+                }
+                let is_focused = focus.is_some_and(|f| f.is_focused_series(si));
+                let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
+                if use_focus_zorder && ((z_pass == 0 && is_focused) || (z_pass == 1 && !is_focused))
+                {
+                    continue;
+                }
+                if trans_focus_only && is_dimmed && !skind.is_stacked() {
+                    continue;
+                }
+                let sc = if s.secondary { &sc2 } else { &sc1 };
+                if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
+                    if let Some((xsc, _, _, smax)) = &xy {
+                        paint_xy_series(
+                            cv,
+                            plot,
+                            chart,
+                            si,
+                            s,
+                            xsc,
+                            sc,
+                            *smax,
+                            skind == ChartKind::Bubble,
+                            th,
+                            sys,
+                            &mut deferred_labels,
+                            focus,
+                        );
                     }
-                    let lw = if s.line_width > 0.0 { s.line_width } else { 2.0 };
-                    cv.dashed_polyline(&pts, Stroke::new(lw, col), s.dash);
-                    if has_data_labels {
-                        let len = s.vals.len().min(n);
-                        let stride = (len / 24).max(1);
-                        let mut i = 0usize;
-                        while i < len {
-                            let raw = s.vals[i];
-                            if raw.is_finite() {
-                                let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-                                let plot_v = if skind.is_stacked() { line_acc[i] } else { raw };
-                                let p = Pos2::new(plot.min.x + (i as f32 + 0.5) * slot, y_of(plot_v));
-                                let cat_s = cat_label_name(s, i);
-                                let val_s = format_chart_number(raw, val_fmt, sys);
-                                let pct_s = skind.is_stacked().then(|| format_percent(raw.abs() / denom));
-                                let txt = compose_data_label(
-                                    chart,
-                                    caps,
-                                    Some(&ser_name),
-                                    Some(&cat_s),
-                                    Some(&val_s),
-                                    pct_s.as_deref(),
-                                    " · ",
-                                );
-                                if !txt.is_empty() {
-                                    let (lp, al) = point_label_anchor(p, pos_code, 6.0);
-                                    deferred_labels.push((lp, al, txt, rgb(th.text_fg)));
+                    continue;
+                }
+                let base_col = series_color_in(chart, th, si);
+                let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
+                let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
+                    f.apply_series_color(si, rgb(th.text_fg))
+                });
+                let skip_draw_this_stacked = trans_focus_only && is_dimmed;
+                let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
+                let zero_y = plot.max.y - plot.height() * sc.zero_norm();
+                let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
+                let ser_name = series_label_name(s, si);
+
+                if matches!(
+                    skind,
+                    ChartKind::Line
+                        | ChartKind::LineStacked
+                        | ChartKind::Area
+                        | ChartKind::AreaStacked
+                        | ChartKind::AreaStacked100
+                ) {
+                    let is_area = matches!(
+                        skind,
+                        ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100
+                    );
+                    let focus_lw_boost = if is_focused {
+                        0.7 * focus.map_or(0.0, |f| f.t)
+                    } else {
+                        0.0
+                    };
+                    // 百万点走降采样（含堆积/百分比堆积）；中小型数据集保留精确 Gap/Zero/Span 分段与平滑/阶梯控制
+                    if s.vals.len() > max_buckets * 2 {
+                        let pts = if skind.is_stacked() {
+                            for (i, &raw) in s.vals.iter().enumerate().take(n) {
+                                if raw.is_finite() {
+                                    let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                                    let v = if skind.is_percent_stacked() {
+                                        raw / denom
+                                    } else {
+                                        raw
+                                    };
+                                    line_acc[i] += v;
                                 }
                             }
-                            i += stride;
+                            decimate_line_points(
+                                &line_acc[..s.vals.len().min(n)],
+                                n,
+                                sc.min,
+                                sc.max,
+                                plot,
+                            )
+                        } else {
+                            decimate_line_points(&s.vals, n, sc.min, sc.max, plot)
+                        };
+                        if !skip_draw_this_stacked {
+                            if is_area && pts.len() >= 2 {
+                                paint_area_mesh(cv, &pts, zero_y, col);
+                            }
+                            let lw =
+                                (if s.line_width > 0.0 { s.line_width } else { 2.0 })
+                                    + focus_lw_boost;
+                            cv.dashed_polyline(&pts, Stroke::new(lw, col), s.dash);
+                            if has_data_labels {
+                                let len = s.vals.len().min(n);
+                                let stride = (len / 24).max(1);
+                                let mut i = 0usize;
+                                while i < len {
+                                    let raw = s.vals[i];
+                                    if raw.is_finite() {
+                                        let denom =
+                                            totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                                        let plot_v =
+                                            if skind.is_stacked() { line_acc[i] } else { raw };
+                                        let p = Pos2::new(
+                                            plot.min.x + (i as f32 + 0.5) * slot,
+                                            y_of(plot_v),
+                                        );
+                                        let cat_s = cat_label_name(s, i);
+                                        let val_s = format_chart_number(raw, val_fmt, sys);
+                                        let pct_s = skind
+                                            .is_stacked()
+                                            .then(|| format_percent(raw.abs() / denom));
+                                        let txt = compose_data_label(
+                                            chart,
+                                            caps,
+                                            Some(&ser_name),
+                                            Some(&cat_s),
+                                            Some(&val_s),
+                                            pct_s.as_deref(),
+                                            " · ",
+                                        );
+                                        if !txt.is_empty() {
+                                            let (lp, al) = point_label_anchor(p, pos_code, 6.0);
+                                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                                        }
+                                    }
+                                    i += stride;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut segments: Vec<Vec<(usize, Pos2, f64)>> = vec![Vec::new()];
+                        for (i, &raw) in s.vals.iter().enumerate().take(n) {
+                            let v_opt = if raw.is_finite() {
+                                Some(raw)
+                            } else if chart.style.blank_policy == BlankPolicy::Zero {
+                                Some(0.0)
+                            } else {
+                                None
+                            };
+                            match v_opt {
+                                Some(raw_v) => {
+                                    let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                                    let v = if skind.is_percent_stacked() {
+                                        line_acc[i] += raw_v / denom;
+                                        line_acc[i]
+                                    } else if skind.is_stacked() {
+                                        line_acc[i] += raw_v;
+                                        line_acc[i]
+                                    } else {
+                                        raw_v
+                                    };
+                                    let p =
+                                        Pos2::new(plot.min.x + (i as f32 + 0.5) * slot, y_of(v));
+                                    segments.last_mut().unwrap().push((i, p, raw_v));
+                                }
+                                None => {
+                                    if chart.style.blank_policy == BlankPolicy::Gap
+                                        && !segments.last().unwrap().is_empty()
+                                    {
+                                        segments.push(Vec::new());
+                                    }
+                                }
+                            }
+                        }
+                        if !skip_draw_this_stacked {
+                            let lw =
+                                (if s.line_width > 0.0 { s.line_width } else { 2.2 })
+                                    + focus_lw_boost;
+                            let m_radius = if is_focused { 3.6 } else { 3.2 };
+                            let marker_bg = if is_dimmed {
+                                rgb(th.plot_bg)
+                            } else {
+                                rgb(th.bg)
+                            };
+                            for seg in &segments {
+                                if seg.is_empty() {
+                                    continue;
+                                }
+                                let raw_pts: Vec<Pos2> = seg.iter().map(|x| x.1).collect();
+                                let draw_pts = if s.stepped {
+                                    stepped_points(&raw_pts)
+                                } else if s.smooth {
+                                    smooth_catmull_rom(&raw_pts, plot)
+                                } else {
+                                    raw_pts.clone()
+                                };
+                                if is_area && draw_pts.len() >= 2 {
+                                    paint_area_mesh(cv, &draw_pts, zero_y, col);
+                                }
+                                cv.dashed_polyline(&draw_pts, Stroke::new(lw, col), s.dash);
+                                let draw_markers = s.marker != MarkerStyle::None
+                                    && (s.marker != MarkerStyle::Auto
+                                        || (slot >= 12.0 && seg.len() <= 48));
+                                if draw_markers {
+                                    for &(_, p, _) in seg {
+                                        cv.marker(p, m_radius, s.marker, col, marker_bg);
+                                    }
+                                }
+                                if has_data_labels {
+                                    let stride = (seg.len() / 64).max(1);
+                                    for &(idx, p, rv) in seg.iter().step_by(stride) {
+                                        let denom =
+                                            totals.get(idx).copied().unwrap_or(1.0).max(1e-12);
+                                        let cat_s = cat_label_name(s, idx);
+                                        let val_s = format_chart_number(rv, val_fmt, sys);
+                                        let pct_s = skind
+                                            .is_stacked()
+                                            .then(|| format_percent(rv.abs() / denom));
+                                        let txt = compose_data_label(
+                                            chart,
+                                            caps,
+                                            Some(&ser_name),
+                                            Some(&cat_s),
+                                            Some(&val_s),
+                                            pct_s.as_deref(),
+                                            " · ",
+                                        );
+                                        if !txt.is_empty() {
+                                            let (lp, al) = point_label_anchor(p, pos_code, 6.0);
+                                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
-                    let mut segments: Vec<Vec<(usize, Pos2, f64)>> = vec![Vec::new()];
-                    for (i, &raw) in s.vals.iter().enumerate().take(n) {
-                        let v_opt = if raw.is_finite() {
-                            Some(raw)
-                        } else if chart.style.blank_policy == BlankPolicy::Zero {
-                            Some(0.0)
-                        } else {
-                            None
-                        };
-                        match v_opt {
-                            Some(raw_v) => {
-                                let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-                                let v = if skind.is_percent_stacked() {
-                                    line_acc[i] += raw_v / denom;
-                                    line_acc[i]
-                                } else if skind.is_stacked() {
-                                    line_acc[i] += raw_v;
-                                    line_acc[i]
-                                } else {
-                                    raw_v
-                                };
-                                let p = Pos2::new(plot.min.x + (i as f32 + 0.5) * slot, y_of(v));
-                                segments.last_mut().unwrap().push((i, p, raw_v));
-                            }
-                            None => {
-                                if chart.style.blank_policy == BlankPolicy::Gap
-                                    && !segments.last().unwrap().is_empty()
+                    // 柱形（簇状 / 堆积 / 百分比堆积）
+                    if n > max_buckets * 2 {
+                        let mut mesh = egui::Mesh::default();
+                        let len = s.vals.len().min(n).max(1);
+                        if skind.is_stacked() {
+                            let bslot = plot.width() / max_buckets as f32;
+                            let bw = bslot.max(1.0);
+                            for b in 0..max_buckets {
+                                let start = b * len / max_buckets;
+                                let end = ((b + 1) * len / max_buckets).min(len);
+                                let mut peak_span: Option<(usize, f64, f64, f64)> = None;
+                                for i in start..end {
+                                    let raw = s.vals[i];
+                                    if !raw.is_finite() {
+                                        continue;
+                                    }
+                                    let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                                    let v = if skind.is_percent_stacked() {
+                                        raw / denom
+                                    } else {
+                                        raw
+                                    };
+                                    let (v0, v1) = if v >= 0.0 {
+                                        let a = pos_acc[i];
+                                        pos_acc[i] += v;
+                                        (a, pos_acc[i])
+                                    } else {
+                                        let a = neg_acc[i];
+                                        neg_acc[i] += v;
+                                        (neg_acc[i], a)
+                                    };
+                                    if peak_span
+                                        .is_none_or(|(_, _, p0, p1)| (v1 - v0).abs() > (p1 - p0).abs())
+                                    {
+                                        peak_span = Some((i, raw, v0, v1));
+                                    }
+                                }
+                                if !skip_draw_this_stacked
+                                    && let Some((pi, raw, v0, v1)) = peak_span
                                 {
-                                    segments.push(Vec::new());
+                                    let y0 = y_of(v0);
+                                    let y1 = y_of(v1);
+                                    let x = plot.min.x + bslot * b as f32;
+                                    let bar_r = Rect::from_min_max(
+                                        Pos2::new(x, y0.min(y1)),
+                                        Pos2::new(x + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
+                                    );
+                                    mesh.add_colored_rect(bar_r, col);
+                                    if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
+                                        let denom =
+                                            totals.get(pi).copied().unwrap_or(1.0).max(1e-12);
+                                        let cat_s = cat_label_name(s, pi);
+                                        let val_s = format_chart_number(raw, val_fmt, sys);
+                                        let pct_s = format_percent(raw.abs() / denom);
+                                        let txt = compose_data_label(
+                                            chart,
+                                            caps,
+                                            Some(&ser_name),
+                                            Some(&cat_s),
+                                            Some(&val_s),
+                                            Some(&pct_s),
+                                            " · ",
+                                        );
+                                        if !txt.is_empty() {
+                                            let (lp, al, fg) = vertical_bar_label_anchor(
+                                                bar_r,
+                                                raw >= 0.0,
+                                                true,
+                                                pos_code,
+                                                base_col,
+                                                lbl_text_fg,
+                                            );
+                                            let fg = focus
+                                                .map_or(fg, |f| f.apply_series_color(si, fg));
+                                            deferred_labels.push((lp, al, txt, fg));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    let lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
-                    for seg in &segments {
-                        if seg.is_empty() {
-                            continue;
-                        }
-                        let raw_pts: Vec<Pos2> = seg.iter().map(|x| x.1).collect();
-                        let draw_pts = if s.stepped {
-                            stepped_points(&raw_pts)
-                        } else if s.smooth {
-                            smooth_catmull_rom(&raw_pts, plot)
                         } else {
-                            raw_pts.clone()
-                        };
-                        if is_area && draw_pts.len() >= 2 {
-                            paint_area_mesh(cv, &draw_pts, zero_y, col);
-                        }
-                        cv.dashed_polyline(&draw_pts, Stroke::new(lw, col), s.dash);
-                        let draw_markers = s.marker != MarkerStyle::None
-                            && (s.marker != MarkerStyle::Auto || (slot >= 12.0 && seg.len() <= 48));
-                        if draw_markers {
-                            for &(_, p, _) in seg {
-                                cv.marker(p, 3.2, s.marker, col, rgb(th.bg));
-                            }
-                        }
-                        if has_data_labels {
-                            let stride = (seg.len() / 64).max(1);
-                            for &(idx, p, rv) in seg.iter().step_by(stride) {
-                                let denom = totals.get(idx).copied().unwrap_or(1.0).max(1e-12);
-                                let cat_s = cat_label_name(s, idx);
-                                let val_s = format_chart_number(rv, val_fmt, sys);
-                                let pct_s = skind.is_stacked().then(|| format_percent(rv.abs() / denom));
-                                let txt = compose_data_label(
-                                    chart,
-                                    caps,
-                                    Some(&ser_name),
-                                    Some(&cat_s),
-                                    Some(&val_s),
-                                    pct_s.as_deref(),
-                                    " · ",
-                                );
-                                if !txt.is_empty() {
-                                    let (lp, al) = point_label_anchor(p, pos_code, 6.0);
-                                    deferred_labels.push((lp, al, txt, rgb(th.text_fg)));
+                            let b_pos =
+                                bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
+                            let b_cnt = bar_vis_indices.len().max(1);
+                            let bslot = plot.width() / max_buckets as f32;
+                            let bw = (bslot / b_cnt as f32).max(1.0);
+                            for b in 0..max_buckets {
+                                let start = b * len / max_buckets;
+                                let end = ((b + 1) * len / max_buckets).min(len);
+                                let mut peak = 0.0f64;
+                                let mut peak_i = start;
+                                let mut found = false;
+                                for (off, &v) in s.vals[start..end].iter().enumerate() {
+                                    if v.is_finite() && (!found || v.abs() > peak.abs()) {
+                                        peak = v;
+                                        peak_i = start + off;
+                                        found = true;
+                                    }
                                 }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // 柱形（簇状 / 堆积 / 百分比堆积）
-                if n > max_buckets * 2 {
-                    let mut mesh = egui::Mesh::default();
-                    let len = s.vals.len().min(n).max(1);
-                    if skind.is_stacked() {
-                        let bslot = plot.width() / max_buckets as f32;
-                        let bw = bslot.max(1.0);
-                        for b in 0..max_buckets {
-                            let start = b * len / max_buckets;
-                            let end = ((b + 1) * len / max_buckets).min(len);
-                            let mut peak_span: Option<(usize, f64, f64, f64)> = None;
-                            for i in start..end {
-                                let raw = s.vals[i];
-                                if !raw.is_finite() {
+                                if !found {
                                     continue;
                                 }
-                                let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-                                let v = if skind.is_percent_stacked() {
-                                    raw / denom
-                                } else {
-                                    raw
-                                };
+                                let vy = y_of(peak);
+                                let x = plot.min.x + bslot * b as f32 + bw * b_pos as f32;
+                                let bar_r = Rect::from_min_size(
+                                    Pos2::new(x, zero_y.min(vy)),
+                                    Vec2::new(bw, (vy - zero_y).abs().max(1.0)),
+                                );
+                                mesh.add_colored_rect(bar_r, col);
+                                if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
+                                    let cat_s = cat_label_name(s, peak_i);
+                                    let val_s = format_chart_number(peak, val_fmt, sys);
+                                    let txt = compose_data_label(
+                                        chart,
+                                        caps,
+                                        Some(&ser_name),
+                                        Some(&cat_s),
+                                        Some(&val_s),
+                                        None,
+                                        " · ",
+                                    );
+                                    if !txt.is_empty() {
+                                        let (lp, al, fg) = vertical_bar_label_anchor(
+                                            bar_r,
+                                            peak >= 0.0,
+                                            false,
+                                            pos_code,
+                                            base_col,
+                                            lbl_text_fg,
+                                        );
+                                        let fg =
+                                            focus.map_or(fg, |f| f.apply_series_color(si, fg));
+                                        deferred_labels.push((lp, al, txt, fg));
+                                    }
+                                }
+                            }
+                        }
+                        if !mesh.is_empty() {
+                            cv.add(egui::Shape::mesh(mesh));
+                        }
+                    } else {
+                        let b_pos =
+                            bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
+                        let b_cnt = bar_vis_indices.len().max(1);
+                        let lbl_stride = (n / 64).max(1);
+                        for (i, &raw) in s.vals.iter().enumerate().take(n) {
+                            if !raw.is_finite() {
+                                continue;
+                            }
+                            let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                            let v = if skind.is_percent_stacked() {
+                                raw / denom
+                            } else {
+                                raw
+                            };
+                            let (bar_r, bar_cr) = if skind.is_stacked() {
                                 let (v0, v1) = if v >= 0.0 {
                                     let a = pos_acc[i];
                                     pos_acc[i] += v;
@@ -2036,264 +2599,205 @@ fn paint_cartesian(
                                     neg_acc[i] += v;
                                     (neg_acc[i], a)
                                 };
-                                if peak_span.is_none_or(|(_, _, p0, p1)| (v1 - v0).abs() > (p1 - p0).abs()) {
-                                    peak_span = Some((i, raw, v0, v1));
-                                }
-                            }
-                            if let Some((pi, raw, v0, v1)) = peak_span {
+                                let bw = (slot * group_fill).max(2.0);
+                                let bx = plot.min.x + i as f32 * slot + (slot - bw) * 0.5;
                                 let y0 = y_of(v0);
                                 let y1 = y_of(v1);
-                                let x = plot.min.x + bslot * b as f32;
-                                let bar_r = Rect::from_min_max(
-                                    Pos2::new(x, y0.min(y1)),
-                                    Pos2::new(x + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
+                                (
+                                    Rect::from_min_max(
+                                        Pos2::new(bx, y0.min(y1)),
+                                        Pos2::new(bx + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
+                                    ),
+                                    egui::CornerRadius::ZERO,
+                                )
+                            } else {
+                                let group_w = slot * group_fill;
+                                let inner_gap = if b_cnt > 1 && group_w > b_cnt as f32 * 4.5 {
+                                    2.0f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                                } else if b_cnt > 1 && group_w > b_cnt as f32 * 2.5 {
+                                    1.5f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                                } else {
+                                    0.0
+                                };
+                                let total_gap = inner_gap * (b_cnt.saturating_sub(1)) as f32;
+                                let bw = ((group_w - total_gap) / b_cnt as f32).max(1.5);
+                                let bx = plot.min.x
+                                    + i as f32 * slot
+                                    + (slot - group_w) * 0.5
+                                    + (bw + inner_gap) * b_pos as f32;
+                                let vy = y_of(v);
+                                let r = Rect::from_min_max(
+                                    Pos2::new(bx, zero_y.min(vy)),
+                                    Pos2::new(bx + bw, zero_y.max(vy).max(zero_y.min(vy) + 1.0)),
                                 );
-                                mesh.add_colored_rect(bar_r, col);
-                                if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
-                                    let denom = totals.get(pi).copied().unwrap_or(1.0).max(1e-12);
-                                    let cat_s = cat_label_name(s, pi);
-                                    let val_s = format_chart_number(raw, val_fmt, sys);
-                                    let pct_s = format_percent(raw.abs() / denom);
-                                    let txt = compose_data_label(
-                                        chart,
-                                        caps,
-                                        Some(&ser_name),
-                                        Some(&cat_s),
-                                        Some(&val_s),
-                                        Some(&pct_s),
-                                        " · ",
-                                    );
-                                    if !txt.is_empty() {
-                                        let (lp, al, fg) = vertical_bar_label_anchor(
-                                            bar_r,
-                                            raw >= 0.0,
-                                            true,
-                                            pos_code,
-                                            col,
-                                            rgb(th.text_fg),
-                                        );
-                                        deferred_labels.push((lp, al, txt, fg));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let b_pos = bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
-                        let b_cnt = bar_vis_indices.len().max(1);
-                        let bslot = plot.width() / max_buckets as f32;
-                        let bw = (bslot / b_cnt as f32).max(1.0);
-                        for b in 0..max_buckets {
-                            let start = b * len / max_buckets;
-                            let end = ((b + 1) * len / max_buckets).min(len);
-                            let mut peak = 0.0f64;
-                            let mut peak_i = start;
-                            let mut found = false;
-                            for (off, &v) in s.vals[start..end].iter().enumerate() {
-                                if v.is_finite() && (!found || v.abs() > peak.abs()) {
-                                    peak = v;
-                                    peak_i = start + off;
-                                    found = true;
-                                }
-                            }
-                            if !found {
+                                let extends_up = if (vy - zero_y).abs() < 1e-3 {
+                                    (v >= 0.0) ^ sc.reverse
+                                } else {
+                                    vy < zero_y
+                                };
+                                let cr = single_end_bar_corner_radius(
+                                    r,
+                                    true,
+                                    extends_up,
+                                    chart.style.rounded_bars,
+                                    4,
+                                );
+                                (r, cr)
+                            };
+                            if skip_draw_this_stacked {
                                 continue;
                             }
-                            let vy = y_of(peak);
-                            let x = plot.min.x + bslot * b as f32 + bw * b_pos as f32;
-                            let bar_r = Rect::from_min_size(
-                                Pos2::new(x, zero_y.min(vy)),
-                                Vec2::new(bw, (vy - zero_y).abs().max(1.0)),
-                            );
-                            mesh.add_colored_rect(bar_r, col);
-                            if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
-                                let cat_s = cat_label_name(s, peak_i);
-                                let val_s = format_chart_number(peak, val_fmt, sys);
+                            cv.rect_filled(bar_r, bar_cr, col);
+                            if has_data_labels && i % lbl_stride == 0 {
+                                let cat_s = cat_label_name(s, i);
+                                let val_s = format_chart_number(raw, val_fmt, sys);
+                                let pct_s = skind
+                                    .is_stacked()
+                                    .then(|| format_percent(raw.abs() / denom));
                                 let txt = compose_data_label(
                                     chart,
                                     caps,
                                     Some(&ser_name),
                                     Some(&cat_s),
                                     Some(&val_s),
-                                    None,
+                                    pct_s.as_deref(),
                                     " · ",
                                 );
                                 if !txt.is_empty() {
                                     let (lp, al, fg) = vertical_bar_label_anchor(
                                         bar_r,
-                                        peak >= 0.0,
-                                        false,
+                                        raw >= 0.0,
+                                        skind.is_stacked(),
                                         pos_code,
-                                        col,
-                                        rgb(th.text_fg),
+                                        base_col,
+                                        lbl_text_fg,
                                     );
+                                    let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
                                     deferred_labels.push((lp, al, txt, fg));
                                 }
                             }
                         }
                     }
-                    if !mesh.is_empty() {
-                        cv.add(egui::Shape::mesh(mesh));
-                    }
-                } else {
-                    let b_pos = bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
-                    let b_cnt = bar_vis_indices.len().max(1);
-                    let cr = if chart.style.rounded_bars && !skind.is_stacked() {
-                        3.0
-                    } else {
-                        0.0
-                    };
-                    let lbl_stride = (n / 64).max(1);
-                    for (i, &raw) in s.vals.iter().enumerate().take(n) {
-                        if !raw.is_finite() {
+                }
+
+                // 误差线（超大序列按像素步长抽稀，避免绘制数十万条重叠短线）
+                if !skip_draw_this_stacked
+                    && let Some(eb) = &s.error_bars
+                {
+                    let deltas = compute_error_bar_deltas(&s.vals, eb);
+                    let base_ecol = eb.color.map(rgb).unwrap_or(rgb(th.axis_line));
+                    let ecol = focus.map_or(base_ecol, |f| f.apply_series_color(si, base_ecol));
+                    let estroke = Stroke::new(1.2_f32, ecol);
+                    let eb_step = (n / max_buckets).max(1);
+                    for (i, (&v, &d)) in s
+                        .vals
+                        .iter()
+                        .zip(deltas.iter())
+                        .enumerate()
+                        .take(n)
+                        .step_by(eb_step)
+                    {
+                        if !v.is_finite() || d <= 0.0 {
                             continue;
                         }
-                        let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-                        let v = if skind.is_percent_stacked() {
-                            raw / denom
-                        } else {
-                            raw
-                        };
-                        let bar_r = if skind.is_stacked() {
-                            let (v0, v1) = if v >= 0.0 {
-                                let a = pos_acc[i];
-                                pos_acc[i] += v;
-                                (a, pos_acc[i])
-                            } else {
-                                let a = neg_acc[i];
-                                neg_acc[i] += v;
-                                (neg_acc[i], a)
-                            };
-                            let bw = (slot * group_fill).max(2.0);
-                            let bx = plot.min.x + i as f32 * slot + (slot - bw) * 0.5;
-                            let y0 = y_of(v0);
-                            let y1 = y_of(v1);
-                            Rect::from_min_max(
-                                Pos2::new(bx, y0.min(y1)),
-                                Pos2::new(bx + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
-                            )
-                        } else {
-                            let group_w = slot * group_fill;
-                            let inner_gap = if b_cnt > 1 && group_w > b_cnt as f32 * 4.5 {
-                                2.0f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
-                            } else if b_cnt > 1 && group_w > b_cnt as f32 * 2.5 {
-                                1.5f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
-                            } else {
-                                0.0
-                            };
-                            let total_gap = inner_gap * (b_cnt.saturating_sub(1)) as f32;
-                            let bw = ((group_w - total_gap) / b_cnt as f32).max(1.5);
-                            let bx = plot.min.x
-                                + i as f32 * slot
-                                + (slot - group_w) * 0.5
-                                + (bw + inner_gap) * b_pos as f32;
-                            let vy = y_of(v);
-                            Rect::from_min_max(
-                                Pos2::new(bx, zero_y.min(vy)),
-                                Pos2::new(bx + bw, zero_y.max(vy).max(zero_y.min(vy) + 1.0)),
-                            )
-                        };
-                        cv.rect_filled(bar_r, cr, col);
-                        if has_data_labels && i % lbl_stride == 0 {
-                            let cat_s = cat_label_name(s, i);
-                            let val_s = format_chart_number(raw, val_fmt, sys);
-                            let pct_s = skind.is_stacked().then(|| format_percent(raw.abs() / denom));
-                            let txt = compose_data_label(
-                                chart,
-                                caps,
-                                Some(&ser_name),
-                                Some(&cat_s),
-                                Some(&val_s),
-                                pct_s.as_deref(),
-                                " · ",
-                            );
-                            if !txt.is_empty() {
-                                let (lp, al, fg) = vertical_bar_label_anchor(
-                                    bar_r,
-                                    raw >= 0.0,
-                                    skind.is_stacked(),
-                                    pos_code,
-                                    col,
-                                    rgb(th.text_fg),
+                        let cx = plot.min.x + (i as f32 + 0.5) * slot;
+                        let y_hi = y_of(v + d);
+                        let y_lo = y_of(v - d);
+                        let y_mid = y_of(v);
+                        match eb.dir {
+                            sheetcore::charts::ErrorBarDir::Both => {
+                                cv.line_segment(
+                                    [Pos2::new(cx, y_hi), Pos2::new(cx, y_lo)],
+                                    estroke,
                                 );
-                                deferred_labels.push((lp, al, txt, fg));
+                                cv.line_segment(
+                                    [Pos2::new(cx - 3.0, y_hi), Pos2::new(cx + 3.0, y_hi)],
+                                    estroke,
+                                );
+                                cv.line_segment(
+                                    [Pos2::new(cx - 3.0, y_lo), Pos2::new(cx + 3.0, y_lo)],
+                                    estroke,
+                                );
+                            }
+                            sheetcore::charts::ErrorBarDir::Plus => {
+                                cv.line_segment(
+                                    [Pos2::new(cx, y_mid), Pos2::new(cx, y_hi)],
+                                    estroke,
+                                );
+                                cv.line_segment(
+                                    [Pos2::new(cx - 3.0, y_hi), Pos2::new(cx + 3.0, y_hi)],
+                                    estroke,
+                                );
+                            }
+                            sheetcore::charts::ErrorBarDir::Minus => {
+                                cv.line_segment(
+                                    [Pos2::new(cx, y_mid), Pos2::new(cx, y_lo)],
+                                    estroke,
+                                );
+                                cv.line_segment(
+                                    [Pos2::new(cx - 3.0, y_lo), Pos2::new(cx + 3.0, y_lo)],
+                                    estroke,
+                                );
                             }
                         }
                     }
                 }
-            }
 
-            // 误差线（超大序列按像素步长抽稀，避免绘制数十万条重叠短线）
-            if let Some(eb) = &s.error_bars {
-                let deltas = compute_error_bar_deltas(&s.vals, eb);
-                let ecol = eb.color.map(rgb).unwrap_or(rgb(th.axis_line));
-                let estroke = Stroke::new(1.2_f32, ecol);
-                let eb_step = (n / max_buckets).max(1);
-                for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n).step_by(eb_step) {
-                    if !v.is_finite() || d <= 0.0 {
-                        continue;
-                    }
-                    let cx = plot.min.x + (i as f32 + 0.5) * slot;
-                    let y_hi = y_of(v + d);
-                    let y_lo = y_of(v - d);
-                    let y_mid = y_of(v);
-                    match eb.dir {
-                        sheetcore::charts::ErrorBarDir::Both => {
-                            cv.line_segment([Pos2::new(cx, y_hi), Pos2::new(cx, y_lo)], estroke);
-                            cv.line_segment([Pos2::new(cx - 3.0, y_hi), Pos2::new(cx + 3.0, y_hi)], estroke);
-                            cv.line_segment([Pos2::new(cx - 3.0, y_lo), Pos2::new(cx + 3.0, y_lo)], estroke);
-                        }
-                        sheetcore::charts::ErrorBarDir::Plus => {
-                            cv.line_segment([Pos2::new(cx, y_mid), Pos2::new(cx, y_hi)], estroke);
-                            cv.line_segment([Pos2::new(cx - 3.0, y_hi), Pos2::new(cx + 3.0, y_hi)], estroke);
-                        }
-                        sheetcore::charts::ErrorBarDir::Minus => {
-                            cv.line_segment([Pos2::new(cx, y_mid), Pos2::new(cx, y_lo)], estroke);
-                            cv.line_segment([Pos2::new(cx - 3.0, y_lo), Pos2::new(cx + 3.0, y_lo)], estroke);
-                        }
-                    }
-                }
-            }
-
-            // 趋势线（回归拟合 + 方程 & R² 徽章）
-            for tl in &s.trendlines {
-                let raw: Vec<(f64, f64)> = s
-                    .vals
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| (i as f64, v))
-                    .collect();
-                if let Some(comp) = compute_trendline(&raw, tl) {
-                    let tcol = tl.color.map(rgb).unwrap_or(col);
-                    let tpts: Vec<Pos2> = comp
-                        .points
-                        .iter()
-                        .map(|&(tx, ty)| {
-                            let sx = (plot.min.x + ((tx + 0.5) as f32 / n as f32) * plot.width())
-                                .clamp(plot.min.x, plot.max.x);
-                            let sy = y_of(ty).clamp(plot.min.y, plot.max.y);
-                            Pos2::new(sx, sy)
-                        })
-                        .collect();
-                    cv.dashed_polyline(&tpts, Stroke::new(1.7_f32, tcol), tl.dash);
-                    if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
-                        let mut txt = String::new();
-                        if tl.show_equation {
-                            txt.push_str(&comp.equation);
-                        }
-                        if tl.show_r2
-                            && let Some(r2) = comp.r_squared
-                        {
-                            if !txt.is_empty() {
-                                txt.push_str("  ");
+                // 趋势线（回归拟合 + 方程 & R² 徽章）
+                if !skip_draw_this_stacked {
+                    for tl in &s.trendlines {
+                        let raw: Vec<(f64, f64)> = s
+                            .vals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| (i as f64, v))
+                            .collect();
+                        if let Some(comp) = compute_trendline(&raw, tl) {
+                            let base_tcol = tl.color.map(rgb).unwrap_or(base_col);
+                            let tcol =
+                                focus.map_or(base_tcol, |f| f.apply_series_color(si, base_tcol));
+                            let tpts: Vec<Pos2> = comp
+                                .points
+                                .iter()
+                                .map(|&(tx, ty)| {
+                                    let sx = (plot.min.x
+                                        + ((tx + 0.5) as f32 / n as f32) * plot.width())
+                                    .clamp(plot.min.x, plot.max.x);
+                                    let sy = y_of(ty).clamp(plot.min.y, plot.max.y);
+                                    Pos2::new(sx, sy)
+                                })
+                                .collect();
+                            cv.dashed_polyline(&tpts, Stroke::new(1.7_f32, tcol), tl.dash);
+                            if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
+                                let mut txt = String::new();
+                                if tl.show_equation {
+                                    txt.push_str(&comp.equation);
+                                }
+                                if tl.show_r2
+                                    && let Some(r2) = comp.r_squared
+                                {
+                                    if !txt.is_empty() {
+                                        txt.push_str("  ");
+                                    }
+                                    txt.push_str(&format!("R²={r2:.3}"));
+                                }
+                                let last = tpts[tpts.len() - 1];
+                                let anchor_p = Pos2::new(
+                                    last.x.clamp(
+                                        (plot.min.x + 80.0).min(plot.max.x - 4.0),
+                                        plot.max.x - 4.0,
+                                    ),
+                                    (last.y - 6.0).clamp(plot.min.y + 12.0, plot.max.y - 6.0),
+                                );
+                                cv.text(
+                                    anchor_p,
+                                    Align2::RIGHT_BOTTOM,
+                                    txt,
+                                    FontId::proportional(10.0),
+                                    tcol,
+                                );
                             }
-                            txt.push_str(&format!("R²={r2:.3}"));
                         }
-                        let last = tpts[tpts.len() - 1];
-                        let anchor_p = Pos2::new(
-                            last.x.clamp((plot.min.x + 80.0).min(plot.max.x - 4.0), plot.max.x - 4.0),
-                            (last.y - 6.0).clamp(plot.min.y + 12.0, plot.max.y - 6.0),
-                        );
-                        cv.text(anchor_p, Align2::RIGHT_BOTTOM, txt, FontId::proportional(10.0), tcol);
                     }
                 }
             }
@@ -2302,14 +2806,15 @@ fn paint_cartesian(
 
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
-        let bounds = inner.union(plot);
+        let bounds = if plot_only { plot } else { inner.union(plot) };
         for (lp, al, txt, fg) in deferred_labels {
             placer.try_place_text(cv, lp, al, txt, label_font.clone(), fg, bounds, 1.5);
         }
     }
 
     // 极值自动高亮（针对首个可见系列标出 Max / Min 气泡）
-    if chart.analytics.highlight_extrema
+    if !plot_only
+        && chart.analytics.highlight_extrema
         && let Some(&(si, s)) = vis.first()
     {
         let mut best_max: Option<(usize, f64)> = None;
@@ -2326,7 +2831,8 @@ fn paint_cartesian(
             }
         }
         let sc = if s.secondary { &sc2 } else { &sc1 };
-        let col = series_color(chart, si);
+        let _col = series_color_in(chart, th, si);
+        let extrema_font = chart_emphasis_small_font(Some(cv.painter.ctx()));
         for (tag, item, badge_c) in [
             ("高", best_max, th.pos_color),
             ("低", best_min, th.neg_color),
@@ -2338,12 +2844,11 @@ fn paint_cartesian(
                 );
                 cv.circle_filled(p, 4.5, rgb(badge_c));
                 cv.circle_stroke(p, 4.5, Stroke::new(1.5_f32, rgb(th.bg)));
-                let _ = col;
                 cv.text(
                     Pos2::new(p.x, (p.y - 7.0).max(plot.min.y + 10.0)),
                     Align2::CENTER_BOTTOM,
                     format!("{tag}: {}", format_chart_number(v, &y1_cfg.num_fmt, sys)),
-                    FontId::proportional(10.0),
+                    extrema_font.clone(),
                     rgb(badge_c),
                 );
             }
@@ -2355,8 +2860,8 @@ fn paint_area_mesh(cv: &mut ChartCanvas<'_>, pts: &[Pos2], zero_y: f32, col: Col
     if pts.len() < 2 {
         return;
     }
-    let top_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105);
-    let bot_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 16);
+    let top_fill = col.gamma_multiply(105.0 / 255.0);
+    let bot_fill = col.gamma_multiply(16.0 / 255.0);
     let mut mesh = egui::Mesh::default();
     let uv = egui::epaint::WHITE_UV;
     for w in pts.windows(2) {
@@ -2388,67 +2893,85 @@ fn paint_horizontal_bars(
     totals: &[f64],
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focus: Option<SeriesFocus>,
+    plot_only: bool,
 ) {
-    if !chart.style.transparent_bg {
-        cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
-    }
+    let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let tick_font = FontId::proportional(10.0);
-    let mut last_tick_right = f32::NEG_INFINITY;
-    for &t in &sc.ticks {
-        let x = plot.min.x + plot.width() * sc.norm(t);
-        cv.dashed_segment(
-            Pos2::new(x, plot.min.y),
-            Pos2::new(x, plot.max.y),
-            Stroke::new(1.0_f32, rgb(th.grid)),
-            LineDash::Dot,
-        );
-        let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
-        let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
-        if x - lw * 0.5 >= last_tick_right + 4.0 {
-            cv.text(
-                Pos2::new(x, plot.max.y + 4.0),
-                Align2::CENTER_TOP,
-                lbl,
-                tick_font.clone(),
-                rgb(th.muted_fg),
-            );
-            last_tick_right = x + lw * 0.5;
+    if !trans_focus_only {
+        if !chart.style.transparent_bg {
+            cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
         }
-    }
-    cv.line_segment(
-        [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
-        Stroke::new(1.1_f32, rgb(th.axis_line)),
-    );
-    cv.line_segment(
-        [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
-        Stroke::new(1.1_f32, rgb(th.axis_line)),
-    );
-    let x_ax = chart.effective_x_axis();
-    if !x_ax.title.is_empty() {
-        cv.text(
-            Pos2::new(plot.center().x, plot.max.y + 19.0),
-            Align2::CENTER_TOP,
-            &x_ax.title,
-            FontId::proportional(11.0),
-            rgb(th.text_fg),
+        let mut last_tick_right = f32::NEG_INFINITY;
+        for &t in &sc.ticks {
+            let x = plot.min.x + plot.width() * sc.norm(t);
+            cv.dashed_segment(
+                Pos2::new(x, plot.min.y),
+                Pos2::new(x, plot.max.y),
+                Stroke::new(1.0_f32, rgb(th.grid)),
+                LineDash::Dot,
+            );
+            if !plot_only {
+                let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
+                let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
+                if x - lw * 0.5 >= last_tick_right + 4.0 {
+                    cv.text(
+                        Pos2::new(x, plot.max.y + 4.0),
+                        Align2::CENTER_TOP,
+                        lbl,
+                        tick_font.clone(),
+                        rgb(th.muted_fg),
+                    );
+                    last_tick_right = x + lw * 0.5;
+                }
+            }
+        }
+        cv.line_segment(
+            [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
+            Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
+        cv.line_segment(
+            [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
+            Stroke::new(1.1_f32, rgb(th.axis_line)),
+        );
+        if sc.min < 0.0 && sc.max > 0.0 {
+            let zx = plot.min.x + plot.width() * sc.zero_norm();
+            cv.line_segment(
+                [Pos2::new(zx, plot.min.y), Pos2::new(zx, plot.max.y)],
+                Stroke::new(1.1_f32, rgb(th.axis_line)),
+            );
+        }
+        if !plot_only {
+            let x_ax = chart.effective_x_axis();
+            if !x_ax.title.is_empty() {
+                cv.text(
+                    Pos2::new(plot.center().x, plot.max.y + 19.0),
+                    Align2::CENTER_TOP,
+                    &x_ax.title,
+                    chart_axis_title_font(Some(cv.painter.ctx())),
+                    rgb(th.text_fg),
+                );
+            }
+        }
     }
     let zero_x = plot.min.x + plot.width() * sc.zero_norm();
     let row_slot = plot.height() / n.max(1) as f32;
-    let max_rows_lbl = (plot.height() / 14.0).floor().max(2.0) as usize;
-    let step_lbl = n.div_ceil(max_rows_lbl).max(1);
-    let max_cat_w = (plot.min.x - inner.min.x - 8.0).max(28.0);
-    for (i, c) in cats.iter().enumerate().take(n) {
-        if i % step_lbl == 0 {
-            let y = plot.min.y + (i as f32 + 0.5) * row_slot;
-            let (lbl, _) = truncate_to_width(Some(cv.painter), c, &tick_font, max_cat_w);
-            cv.text(
-                Pos2::new(plot.min.x - 5.0, y),
-                Align2::RIGHT_CENTER,
-                lbl,
-                tick_font.clone(),
-                rgb(th.text_fg),
-            );
+    if !plot_only {
+        let max_rows_lbl = (plot.height() / 14.0).floor().max(2.0) as usize;
+        let step_lbl = n.div_ceil(max_rows_lbl).max(1);
+        let max_cat_w = (plot.min.x - inner.min.x - 8.0).max(28.0);
+        for (i, c) in cats.iter().enumerate().take(n) {
+            if i % step_lbl == 0 {
+                let y = plot.min.y + (i as f32 + 0.5) * row_slot;
+                let (lbl, _) = truncate_to_width(Some(cv.painter), c, &tick_font, max_cat_w);
+                cv.text(
+                    Pos2::new(plot.min.x - 5.0, y),
+                    Align2::RIGHT_CENTER,
+                    lbl,
+                    tick_font.clone(),
+                    rgb(th.text_fg),
+                );
+            }
         }
     }
     let stacked = chart.kind.is_stacked();
@@ -2465,7 +2988,13 @@ fn paint_horizontal_bars(
         let mut neg_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
         let bslot = plot.height() / max_h_buckets as f32;
         for (vi, &(si, s)) in vis.iter().enumerate() {
-            let col = series_color(chart, si);
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
+            let skip_draw_this = trans_focus_only && is_dimmed;
+            let base_col = series_color_in(chart, th, si);
+            let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
+            let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
+                f.apply_series_color(si, rgb(th.text_fg))
+            });
             let val_fmt = chart_value_label_fmt(chart, s, raw_y1_fmt);
             let ser_name = series_label_name(s, si);
             let len = s.vals.len().min(n).max(1);
@@ -2495,7 +3024,9 @@ fn paint_horizontal_bars(
                             peak_span = Some((i, raw, v0, v1));
                         }
                     }
-                    if let Some((pi, raw, v0, v1)) = peak_span {
+                    if !skip_draw_this
+                        && let Some((pi, raw, v0, v1)) = peak_span
+                    {
                         let y = plot.min.y + bslot * b as f32;
                         let x0 = plot.min.x + plot.width() * sc.norm(v0);
                         let x1 = plot.min.x + plot.width() * sc.norm(v1);
@@ -2524,14 +3055,18 @@ fn paint_horizontal_bars(
                                     raw >= 0.0,
                                     true,
                                     pos_code,
-                                    col,
-                                    rgb(th.text_fg),
+                                    base_col,
+                                    lbl_text_fg,
                                 );
+                                let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
                                 deferred_labels.push((lp, al, txt, fg));
                             }
                         }
                     }
                 } else {
+                    if skip_draw_this {
+                        continue;
+                    }
                     let mut peak = 0.0f64;
                     let mut peak_i = start;
                     let mut found = false;
@@ -2571,9 +3106,10 @@ fn paint_horizontal_bars(
                                 peak >= 0.0,
                                 false,
                                 pos_code,
-                                col,
-                                rgb(th.text_fg),
+                                base_col,
+                                lbl_text_fg,
                             );
+                            let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
                             deferred_labels.push((lp, al, txt, fg));
                         }
                     }
@@ -2585,7 +3121,7 @@ fn paint_horizontal_bars(
         }
         if !deferred_labels.is_empty() {
             let mut placer = LabelPlacer::new(64);
-            let bounds = inner.union(plot);
+            let bounds = if plot_only { plot } else { inner.union(plot) };
             for (lp, al, txt, fg) in deferred_labels {
                 placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
             }
@@ -2594,7 +3130,6 @@ fn paint_horizontal_bars(
     }
     let mut pos_acc = vec![0.0f64; n];
     let mut neg_acc = vec![0.0f64; n];
-    let cr = if chart.style.rounded_bars && !stacked { 2.5 } else { 0.0 };
     let s_cnt = vis.len().max(1);
     let group_h = row_slot * group_fill;
     let inner_gap = if !stacked && s_cnt > 1 && group_h > s_cnt as f32 * 4.5 {
@@ -2606,71 +3141,114 @@ fn paint_horizontal_bars(
     };
     let total_inner_gap = inner_gap * (s_cnt.saturating_sub(1)) as f32;
     let lbl_stride = (n / 64).max(1);
-    for (vi, &(si, s)) in vis.iter().enumerate() {
-        let col = series_color(chart, si);
-        let val_fmt = chart_value_label_fmt(chart, s, raw_y1_fmt);
-        let ser_name = series_label_name(s, si);
-        for (i, &raw) in s.vals.iter().enumerate().take(n) {
-            if !raw.is_finite() {
+    let use_focus_zorder = focus.is_some() && !stacked;
+    let z_passes: usize = if use_focus_zorder { 2 } else { 1 };
+    for z_pass in 0..z_passes {
+        for (vi, &(si, s)) in vis.iter().enumerate() {
+            let is_focused = focus.is_some_and(|f| f.is_focused_series(si));
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
+            if use_focus_zorder && ((z_pass == 0 && is_focused) || (z_pass == 1 && !is_focused)) {
                 continue;
             }
-            let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
-            let v = if pct { raw / denom } else { raw };
-            let r = if stacked {
-                let (v0, v1) = if v >= 0.0 {
-                    let a = pos_acc[i];
-                    pos_acc[i] += v;
-                    (a, pos_acc[i])
+            if trans_focus_only && is_dimmed && !stacked {
+                continue;
+            }
+            let skip_draw_this_stacked = trans_focus_only && is_dimmed;
+            let base_col = series_color_in(chart, th, si);
+            let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
+            let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
+                f.apply_series_color(si, rgb(th.text_fg))
+            });
+            let val_fmt = chart_value_label_fmt(chart, s, raw_y1_fmt);
+            let ser_name = series_label_name(s, si);
+            for (i, &raw) in s.vals.iter().enumerate().take(n) {
+                if !raw.is_finite() {
+                    continue;
+                }
+                let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
+                let v = if pct { raw / denom } else { raw };
+                let (r, bar_cr) = if stacked {
+                    let (v0, v1) = if v >= 0.0 {
+                        let a = pos_acc[i];
+                        pos_acc[i] += v;
+                        (a, pos_acc[i])
+                    } else {
+                        let a = neg_acc[i];
+                        neg_acc[i] += v;
+                        (neg_acc[i], a)
+                    };
+                    let bh = group_h.max(2.0);
+                    let y = plot.min.y + i as f32 * row_slot + (row_slot - bh) * 0.5;
+                    let x0 = plot.min.x + plot.width() * sc.norm(v0);
+                    let x1 = plot.min.x + plot.width() * sc.norm(v1);
+                    (
+                        Rect::from_min_max(
+                            Pos2::new(x0.min(x1), y),
+                            Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bh),
+                        ),
+                        egui::CornerRadius::ZERO,
+                    )
                 } else {
-                    let a = neg_acc[i];
-                    neg_acc[i] += v;
-                    (neg_acc[i], a)
-                };
-                let bh = group_h.max(2.0);
-                let y = plot.min.y + i as f32 * row_slot + (row_slot - bh) * 0.5;
-                let x0 = plot.min.x + plot.width() * sc.norm(v0);
-                let x1 = plot.min.x + plot.width() * sc.norm(v1);
-                Rect::from_min_max(Pos2::new(x0.min(x1), y), Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bh))
-            } else {
-                let bh = ((group_h - total_inner_gap) / s_cnt as f32).max(2.0);
-                let y = plot.min.y
-                    + i as f32 * row_slot
-                    + (row_slot - group_h) * 0.5
-                    + (bh + inner_gap) * vi as f32;
-                let vx = plot.min.x + plot.width() * sc.norm(v);
-                Rect::from_min_max(Pos2::new(zero_x.min(vx), y), Pos2::new(zero_x.max(vx).max(zero_x.min(vx) + 1.0), y + bh))
-            };
-            cv.rect_filled(r, cr, col);
-            if has_data_labels && i % lbl_stride == 0 {
-                let cat_s = cat_label_name(s, i);
-                let val_s = format_chart_number(raw, val_fmt, sys);
-                let pct_s = stacked.then(|| format_percent(raw.abs() / denom));
-                let txt = compose_data_label(
-                    chart,
-                    caps,
-                    Some(&ser_name),
-                    Some(&cat_s),
-                    Some(&val_s),
-                    pct_s.as_deref(),
-                    " · ",
-                );
-                if !txt.is_empty() {
-                    let (lp, al, fg) = horizontal_bar_label_anchor(
-                        r,
-                        raw >= 0.0,
-                        stacked,
-                        pos_code,
-                        col,
-                        rgb(th.text_fg),
+                    let bh = ((group_h - total_inner_gap) / s_cnt as f32).max(2.0);
+                    let y = plot.min.y
+                        + i as f32 * row_slot
+                        + (row_slot - group_h) * 0.5
+                        + (bh + inner_gap) * vi as f32;
+                    let vx = plot.min.x + plot.width() * sc.norm(v);
+                    let r = Rect::from_min_max(
+                        Pos2::new(zero_x.min(vx), y),
+                        Pos2::new(zero_x.max(vx).max(zero_x.min(vx) + 1.0), y + bh),
                     );
-                    deferred_labels.push((lp, al, txt, fg));
+                    let extends_right = if (vx - zero_x).abs() < 1e-3 {
+                        (v >= 0.0) ^ sc.reverse
+                    } else {
+                        vx > zero_x
+                    };
+                    let cr = single_end_bar_corner_radius(
+                        r,
+                        false,
+                        extends_right,
+                        chart.style.rounded_bars,
+                        3,
+                    );
+                    (r, cr)
+                };
+                if skip_draw_this_stacked {
+                    continue;
+                }
+                cv.rect_filled(r, bar_cr, col);
+                if has_data_labels && i % lbl_stride == 0 {
+                    let cat_s = cat_label_name(s, i);
+                    let val_s = format_chart_number(raw, val_fmt, sys);
+                    let pct_s = stacked.then(|| format_percent(raw.abs() / denom));
+                    let txt = compose_data_label(
+                        chart,
+                        caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        pct_s.as_deref(),
+                        " · ",
+                    );
+                    if !txt.is_empty() {
+                        let (lp, al, fg) = horizontal_bar_label_anchor(
+                            r,
+                            raw >= 0.0,
+                            stacked,
+                            pos_code,
+                            base_col,
+                            lbl_text_fg,
+                        );
+                        let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
+                        deferred_labels.push((lp, al, txt, fg));
+                    }
                 }
             }
         }
     }
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
-        let bounds = inner.union(plot);
+        let bounds = if plot_only { plot } else { inner.union(plot) };
         for (lp, al, txt, fg) in deferred_labels {
             placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
         }
@@ -2700,13 +3278,12 @@ fn paint_waterfall(
     }
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(dmin, dmax, &y_ax, true, 5);
-    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys);
+    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
     let cats: Vec<String> = bars.iter().map(|b| b.label.clone()).collect();
     paint_category_labels(cv, plot, &cats, bars.len(), th);
 
     let slot = plot.width() / bars.len() as f32;
     let bw = (slot * 0.62).max(4.0);
-    let cr = if chart.style.rounded_bars { 3.0 } else { 0.0 };
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
@@ -2727,7 +3304,20 @@ fn paint_waterfall(
             Pos2::new(bx, ya.min(yb)),
             Pos2::new(bx + bw, ya.max(yb).max(ya.min(yb) + 2.0)),
         );
-        cv.rect_filled(r, cr, col);
+        let bar_cr = match b.kind {
+            WaterfallBarKind::Total => {
+                single_end_bar_corner_radius(r, true, yb <= ya, chart.style.rounded_bars, 3)
+            }
+            _ => {
+                if chart.style.rounded_bars {
+                    let rad = 3u8.min((r.width().min(r.height()) * 0.5).floor().max(0.0) as u8);
+                    egui::CornerRadius::same(rad)
+                } else {
+                    egui::CornerRadius::ZERO
+                }
+            }
+        };
+        cv.rect_filled(r, bar_cr, col);
         // 虚线桥连接下一柱起点
         if i + 1 < bars.len() {
             let next_bx = plot.min.x + (i + 1) as f32 * slot + (slot - bw) * 0.5;
@@ -2923,7 +3513,7 @@ fn paint_treemap(
         let fg = contrast_text_color(col);
         let sub_fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 215);
         let max_w = (r.width() - 6.0).max(16.0);
-        let title_font = FontId::proportional(11.0);
+        let title_font = chart_legend_font(Some(cv.painter.ctx()));
         let sub_font = FontId::proportional(10.0);
 
         match (!line1.is_empty(), !line2.is_empty() && r.height() >= 30.0) {
@@ -2985,13 +3575,12 @@ fn paint_histogram(
     let total_c = bins.iter().map(|b| b.count).sum::<usize>().max(1) as f64;
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(0.0, max_c, &y_ax, true, 5);
-    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys);
+    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
     let cats: Vec<String> = bins.iter().map(|b| b.label.clone()).collect();
     paint_category_labels(cv, plot, &cats, bins.len(), th);
 
     let slot = plot.width() / bins.len() as f32;
-    let col = series_color(chart, 0);
-    let cr = if chart.style.rounded_bars { 2.0 } else { 0.0 };
+    let col = series_color_in(chart, th, 0);
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
@@ -3008,7 +3597,8 @@ fn paint_histogram(
         let bw = (slot - 3.0).max(2.0);
         let vy = plot.max.y - plot.height() * sc.norm(b.count as f64);
         let r = Rect::from_min_max(Pos2::new(bx, vy), Pos2::new(bx + bw, plot.max.y));
-        cv.rect_filled(r, cr, col);
+        let bar_cr = single_end_bar_corner_radius(r, true, !sc.reverse, chart.style.rounded_bars, 3);
+        cv.rect_filled(r, bar_cr, col);
         if has_data_labels {
             let cnt_s = b.count.to_string();
             let pct_s = format_percent(b.count as f64 / total_c);
@@ -3080,7 +3670,7 @@ fn paint_box_whisker(
     }
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(lo, hi, &y_ax, false, 5);
-    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys);
+    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
     let cats: Vec<String> = boxes.iter().map(|b| b.label.clone()).collect();
     paint_category_labels(cv, plot, &cats, boxes.len(), th);
 
@@ -3194,6 +3784,7 @@ fn scatter_scales(chart: &Chart, vis: &[(usize, &Series)]) -> Option<(AxisScale,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_scatter_bubble(
     cv: &mut ChartCanvas<'_>,
     inner: Rect,
@@ -3201,6 +3792,8 @@ fn paint_scatter_bubble(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focus: Option<SeriesFocus>,
+    plot_only: bool,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -3210,55 +3803,82 @@ fn paint_scatter_bubble(
         .collect();
     let Some((xsc, ysc, y2sc, smax)) = scatter_scales(chart, &vis) else { return; };
     let x_ax = chart.effective_x_axis();
-    paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &ysc, &chart.effective_y_axis(), sys);
-    paint_secondary_axis(cv, inner, plot, chart, th, &y2sc, sys);
+    let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let tick_font = FontId::proportional(10.0);
-    let mut last_tick_right = f32::NEG_INFINITY;
-    for &tx in &xsc.ticks {
-        let x = plot.min.x + plot.width() * xsc.norm(tx);
-        if x_ax.show_major_grid {
-            cv.dashed_segment(
-                Pos2::new(x, plot.min.y),
-                Pos2::new(x, plot.max.y),
-                Stroke::new(1.0_f32, rgb(th.grid)),
-                LineDash::Dot,
-            );
-        }
-        let lbl = format_chart_number(tx, &x_ax.num_fmt, sys);
-        let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
-        if x - lw * 0.5 >= last_tick_right + 4.0 {
-            cv.text(
-                Pos2::new(x, plot.max.y + 4.0),
-                Align2::CENTER_TOP,
-                lbl,
-                tick_font.clone(),
-                rgb(th.muted_fg),
-            );
-            last_tick_right = x + lw * 0.5;
+    if !trans_focus_only {
+        paint_plot_frame_and_y_grid(
+            cv,
+            inner,
+            plot,
+            chart,
+            th,
+            &ysc,
+            &chart.effective_y_axis(),
+            sys,
+            plot_only,
+        );
+        paint_secondary_axis(cv, inner, plot, chart, th, &y2sc, sys, plot_only);
+        let mut last_tick_right = f32::NEG_INFINITY;
+        for &tx in &xsc.ticks {
+            let x = plot.min.x + plot.width() * xsc.norm(tx);
+            if x_ax.show_major_grid {
+                cv.dashed_segment(
+                    Pos2::new(x, plot.min.y),
+                    Pos2::new(x, plot.max.y),
+                    Stroke::new(1.0_f32, rgb(th.grid)),
+                    LineDash::Dot,
+                );
+            }
+            if !plot_only {
+                let lbl = format_chart_number(tx, &x_ax.num_fmt, sys);
+                let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
+                if x - lw * 0.5 >= last_tick_right + 4.0 {
+                    cv.text(
+                        Pos2::new(x, plot.max.y + 4.0),
+                        Align2::CENTER_TOP,
+                        lbl,
+                        tick_font.clone(),
+                        rgb(th.muted_fg),
+                    );
+                    last_tick_right = x + lw * 0.5;
+                }
+            }
         }
     }
 
     let mut deferred_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
-    for &(si, s) in &vis {
-        let yscale = if s.secondary { &y2sc } else { &ysc };
-        paint_xy_series(
-            cv,
-            plot,
-            chart,
-            si,
-            s,
-            &xsc,
-            yscale,
-            smax,
-            chart.kind == ChartKind::Bubble,
-            th,
-            sys,
-            &mut deferred_labels,
-        );
+    let z_passes: usize = if focus.is_some() { 2 } else { 1 };
+    for z_pass in 0..z_passes {
+        for &(si, s) in &vis {
+            let is_focused = focus.is_some_and(|f| f.is_focused_series(si));
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
+            if focus.is_some() && ((z_pass == 0 && is_focused) || (z_pass == 1 && !is_focused)) {
+                continue;
+            }
+            if trans_focus_only && is_dimmed {
+                continue;
+            }
+            let yscale = if s.secondary { &y2sc } else { &ysc };
+            paint_xy_series(
+                cv,
+                plot,
+                chart,
+                si,
+                s,
+                &xsc,
+                yscale,
+                smax,
+                chart.kind == ChartKind::Bubble,
+                th,
+                sys,
+                &mut deferred_labels,
+                focus,
+            );
+        }
     }
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
-        let bounds = inner.union(plot);
+        let bounds = if plot_only { plot } else { inner.union(plot) };
         for (lp, al, txt, fg) in deferred_labels {
             placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
         }
@@ -3279,9 +3899,14 @@ fn paint_xy_series(
     th: &ChartThemeSpec,
     sys: DateSystem,
     deferred_labels: &mut Vec<(Pos2, Align2, String, Color32)>,
+    focus: Option<SeriesFocus>,
 ) {
-    let rgb_c = series_rgb(chart, si);
-    let col = rgb(rgb_c);
+    let base_col = series_color_in(chart, th, si);
+    let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
+    let is_focused = focus.is_some_and(|f| f.is_focused_series(si));
+    let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
+        f.apply_series_color(si, rgb(th.text_fg))
+    });
     let need_trend = !s.trendlines.is_empty();
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
@@ -3338,11 +3963,16 @@ fn paint_xy_series(
         let r = if is_bubble {
             let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
             let rad = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
-            cv.circle_filled(Pos2::new(px, py), rad, rgba(rgb_c, 130));
-            cv.circle_stroke(Pos2::new(px, py), rad, Stroke::new(1.4_f32, col));
+            cv.circle_filled(Pos2::new(px, py), rad, col.gamma_multiply(130.0 / 255.0));
+            cv.circle_stroke(
+                Pos2::new(px, py),
+                rad,
+                Stroke::new(if is_focused { 1.8_f32 } else { 1.4_f32 }, col),
+            );
             rad
         } else {
-            cv.marker(Pos2::new(px, py), 3.8, marker_style, col, col);
+            let mrad = if is_focused { 4.3 } else { 3.8 };
+            cv.marker(Pos2::new(px, py), mrad, marker_style, col, col);
             4.0
         };
         if has_data_labels && i % lbl_stride == 0 {
@@ -3365,13 +3995,14 @@ fn paint_xy_series(
             if !txt.is_empty() {
                 let offset = if is_bubble { r + 3.0 } else { 6.0 };
                 let (lp, al) = point_label_anchor(Pos2::new(px, py), pos_code, offset);
-                deferred_labels.push((lp, al, txt, rgb(th.text_fg)));
+                deferred_labels.push((lp, al, txt, lbl_text_fg));
             }
         }
     }
     for tl in &s.trendlines {
         if let Some(comp) = compute_trendline(&raw_xy, tl) {
-            let tcol = tl.color.map(rgb).unwrap_or(col);
+            let base_tcol = tl.color.map(rgb).unwrap_or(base_col);
+            let tcol = focus.map_or(base_tcol, |f| f.apply_series_color(si, base_tcol));
             let tpts: Vec<Pos2> = comp
                 .points
                 .iter()
@@ -3413,6 +4044,7 @@ fn paint_xy_series(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_radar(
     cv: &mut ChartCanvas<'_>,
     inner: Rect,
@@ -3420,6 +4052,8 @@ fn paint_radar(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focus: Option<SeriesFocus>,
+    plot_only: bool,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -3443,32 +4077,42 @@ fn paint_radar(
         .max(1e-9);
     let center = plot.center();
     let radius = plot.width().min(plot.height()) * 0.37;
-    let web = Stroke::new(0.8_f32, rgb(th.grid));
-    for ring in 1..=4 {
-        let r = radius * ring as f32 / 4.0;
-        let mut pts = Vec::with_capacity(n + 1);
-        for k in 0..=n {
-            let a = -std::f32::consts::FRAC_PI_2
-                + std::f32::consts::TAU * (k % n) as f32 / n as f32;
-            pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
-        }
-        cv.add(egui::Shape::line(pts, web));
-    }
+    let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let cats: &[String] = vis.first().map(|(_, s)| s.cats.as_slice()).unwrap_or(&[]);
-    for k in 0..n {
-        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-        let tip = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
-        cv.line_segment([center, tip], web);
-        if let Some(lbl) = cats.get(k)
-            && !lbl.is_empty()
-        {
-            cv.text(
-                Pos2::new(center.x + (radius + 12.0) * a.cos(), center.y + (radius + 12.0) * a.sin()),
-                Align2::CENTER_CENTER,
-                lbl,
-                FontId::proportional(10.0),
-                rgb(th.text_fg),
-            );
+    if !trans_focus_only {
+        if plot_only && !chart.style.transparent_bg {
+            cv.circle_filled(center, radius + 4.5, rgb(th.bg));
+        }
+        let web = Stroke::new(0.8_f32, rgb(th.grid));
+        for ring in 1..=4 {
+            let r = radius * ring as f32 / 4.0;
+            let mut pts = Vec::with_capacity(n + 1);
+            for k in 0..=n {
+                let a = -std::f32::consts::FRAC_PI_2
+                    + std::f32::consts::TAU * (k % n) as f32 / n as f32;
+                pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+            }
+            cv.add(egui::Shape::line(pts, web));
+        }
+        for k in 0..n {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
+            let tip = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+            cv.line_segment([center, tip], web);
+            if !plot_only
+                && let Some(lbl) = cats.get(k)
+                && !lbl.is_empty()
+            {
+                cv.text(
+                    Pos2::new(
+                        center.x + (radius + 12.0) * a.cos(),
+                        center.y + (radius + 12.0) * a.sin(),
+                    ),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    FontId::proportional(10.0),
+                    rgb(th.text_fg),
+                );
+            }
         }
     }
     let caps = chart_label_capabilities(chart);
@@ -3476,76 +4120,100 @@ fn paint_radar(
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let raw_y1_fmt = chart.effective_y_axis().num_fmt;
     let mut deferred_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
-    for &(si, s) in &vis {
-        let rgb_c = series_rgb(chart, si);
-        let col = rgb(rgb_c);
-        let ser_name = series_label_name(s, si);
-        let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
-        let mut pts = Vec::with_capacity(n);
-        for k in 0..n {
-            let v = s.vals.get(k).copied().unwrap_or(0.0);
-            let frac = if v.is_finite() {
-                (v / max_v).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-            let p = Pos2::new(
-                center.x + radius * frac * a.cos(),
-                center.y + radius * frac * a.sin(),
-            );
-            pts.push(p);
-            if has_data_labels && v.is_finite() {
-                let cat_s = cats
-                    .get(k)
-                    .filter(|c| !c.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("维度 {}", k + 1));
-                let val_s = format_chart_number(v, val_fmt, sys);
-                let txt = compose_data_label(
-                    chart,
-                    caps,
-                    Some(&ser_name),
-                    Some(&cat_s),
-                    Some(&val_s),
-                    None,
-                    " · ",
+    let z_passes: usize = if focus.is_some() { 2 } else { 1 };
+    for z_pass in 0..z_passes {
+        for &(si, s) in &vis {
+            let is_focused = focus.is_some_and(|f| f.is_focused_series(si));
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
+            if focus.is_some() && ((z_pass == 0 && is_focused) || (z_pass == 1 && !is_focused)) {
+                continue;
+            }
+            if trans_focus_only && is_dimmed {
+                continue;
+            }
+            let base_col = series_color_in(chart, th, si);
+            let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
+            let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
+                f.apply_series_color(si, rgb(th.text_fg))
+            });
+            let ser_name = series_label_name(s, si);
+            let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
+            let mut pts = Vec::with_capacity(n);
+            for k in 0..n {
+                let v = s.vals.get(k).copied().unwrap_or(0.0);
+                let frac = if v.is_finite() {
+                    (v / max_v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
+                let p = Pos2::new(
+                    center.x + radius * frac * a.cos(),
+                    center.y + radius * frac * a.sin(),
                 );
-                if !txt.is_empty() {
-                    let (lp, al) = if pos_code.is_empty() {
-                        (
-                            Pos2::new(p.x + 10.0 * a.cos(), p.y + 10.0 * a.sin()),
-                            Align2::CENTER_CENTER,
-                        )
-                    } else {
-                        point_label_anchor(p, pos_code, 7.0)
-                    };
-                    deferred_labels.push((lp, al, txt, rgb(th.text_fg)));
+                pts.push(p);
+                if has_data_labels && v.is_finite() && !plot_only {
+                    let cat_s = cats
+                        .get(k)
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("维度 {}", k + 1));
+                    let val_s = format_chart_number(v, val_fmt, sys);
+                    let txt = compose_data_label(
+                        chart,
+                        caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        None,
+                        " · ",
+                    );
+                    if !txt.is_empty() {
+                        let (lp, al) = if pos_code.is_empty() {
+                            (
+                                Pos2::new(p.x + 10.0 * a.cos(), p.y + 10.0 * a.sin()),
+                                Align2::CENTER_CENTER,
+                            )
+                        } else {
+                            point_label_anchor(p, pos_code, 7.0)
+                        };
+                        deferred_labels.push((lp, al, txt, lbl_text_fg));
+                    }
                 }
             }
-        }
-        let alpha = if chart.radar_style == "filled" { 90 } else { 28 };
-        if pts.len() >= 3 {
-            let fill = rgba(rgb_c, alpha);
-            let mut mesh = egui::Mesh::default();
-            let uv = egui::epaint::WHITE_UV;
-            mesh.vertices.push(egui::epaint::Vertex { pos: center, uv, color: fill });
-            for &p in &pts {
-                mesh.vertices.push(egui::epaint::Vertex { pos: p, uv, color: fill });
+            let alpha = if chart.radar_style == "filled" { 90 } else { 28 };
+            if pts.len() >= 3 {
+                let fill = col.gamma_multiply(alpha as f32 / 255.0);
+                let mut mesh = egui::Mesh::default();
+                let uv = egui::epaint::WHITE_UV;
+                mesh.vertices.push(egui::epaint::Vertex { pos: center, uv, color: fill });
+                for &p in &pts {
+                    mesh.vertices.push(egui::epaint::Vertex { pos: p, uv, color: fill });
+                }
+                for k in 0..pts.len() {
+                    mesh.indices.extend_from_slice(&[
+                        0,
+                        (k + 1) as u32,
+                        ((k + 1) % pts.len() + 1) as u32,
+                    ]);
+                }
+                cv.add(egui::Shape::mesh(mesh));
             }
-            for k in 0..pts.len() {
-                mesh.indices.extend_from_slice(&[0, (k + 1) as u32, ((k + 1) % pts.len() + 1) as u32]);
+            if pts.len() >= 2 {
+                let mut closed = pts.clone();
+                closed.push(pts[0]);
+                let lw = if is_focused {
+                    2.0 + 0.65 * focus.map_or(0.0, |f| f.t)
+                } else {
+                    2.0
+                };
+                cv.add(egui::Shape::line(closed, Stroke::new(lw, col)));
             }
-            cv.add(egui::Shape::mesh(mesh));
-        }
-        if pts.len() >= 2 {
-            let mut closed = pts.clone();
-            closed.push(pts[0]);
-            cv.add(egui::Shape::line(closed, Stroke::new(2.0_f32, col)));
-        }
-        if chart.radar_style != "filled" {
-            for &p in &pts {
-                cv.marker(p, 2.8, MarkerStyle::Circle, col, rgb(th.bg));
+            if chart.radar_style != "filled" {
+                let mrad = if is_focused { 3.3 } else { 2.8 };
+                for &p in &pts {
+                    cv.marker(p, mrad, MarkerStyle::Circle, col, rgb(th.bg));
+                }
             }
         }
     }
@@ -3607,6 +4275,7 @@ fn add_annular_slice(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_pie(
     cv: &mut ChartCanvas<'_>,
     inner_bounds: Rect,
@@ -3614,6 +4283,8 @@ fn paint_pie(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focus: Option<SeriesFocus>,
+    plot_only: bool,
 ) {
     let rings: Vec<(usize, &sheetcore::charts::Series)> = if chart.kind == ChartKind::Doughnut {
         let vis: Vec<_> = chart
@@ -3668,6 +4339,10 @@ fn paint_pie(
     } else {
         0.0_f32
     };
+    let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
+    if plot_only && !chart.style.transparent_bg {
+        cv.circle_filled(center, radius + exp_px + 1.5, rgb(th.bg));
+    }
     let raw_y_fmt = chart.effective_y_axis().num_fmt;
     let mut dividers: Vec<(Pos2, f32, f32, f32)> = Vec::new();
     let mut outer_total = 0.0_f64;
@@ -3709,16 +4384,20 @@ fn paint_pie(
             }
             let mid = start + sweep * 0.5_f32;
             let scenter = Pos2::new(center.x + exp_px * mid.cos(), center.y + exp_px * mid.sin());
-            let color = s
+            let base_color = s
                 .point_colors
                 .iter()
                 .find(|&&(pi, _)| pi == i)
                 .map(|&(_, c)| rgb(c))
                 .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
-            add_annular_slice(&mut mesh, scenter, r_in, r_out, start, sweep, color);
-            dividers.push((scenter, start, r_in, r_out));
-            ring_div_count += 1;
-            if any_label && sweep >= 0.05_f32 {
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_slice(i));
+            let color = focus.map_or(base_color, |f| f.apply_slice_color(i, base_color));
+            if !(trans_focus_only && is_dimmed) {
+                add_annular_slice(&mut mesh, scenter, r_in, r_out, start, sweep, color);
+                dividers.push((scenter, start, r_in, r_out));
+                ring_div_count += 1;
+            }
+            if any_label && sweep >= 0.05_f32 && !(trans_focus_only && is_dimmed) {
                 let cat_s = s
                     .cats
                     .get(i)
@@ -3737,7 +4416,7 @@ fn paint_pie(
                     " ",
                 );
                 if !txt.is_empty() {
-                    if show_callout && is_outer {
+                    if show_callout && is_outer && !plot_only {
                         callout_inputs.push((i, mid, txt));
                     } else if inside_slice {
                         let r_lbl = if pos_code == "inEnd" {
@@ -3751,14 +4430,19 @@ fn paint_pie(
                             scenter.x + r_lbl * mid.cos(),
                             scenter.y + r_lbl * mid.sin(),
                         );
-                        inside_labels.push((lp, txt, contrast_text_color(color)));
+                        let fg = contrast_text_color(base_color);
+                        let fg = focus.map_or(fg, |f| f.apply_slice_color(i, fg));
+                        inside_labels.push((lp, txt, fg));
                     }
                 }
             }
             start += sweep;
         }
-        if rem_sweep > 0.001_f32 {
-            add_annular_slice(&mut mesh, center, r_in, r_out, start, rem_sweep, rgb(th.muted_fg));
+        if rem_sweep > 0.001_f32 && !trans_focus_only {
+            let rem_col = focus.map_or(rgb(th.muted_fg), |f| {
+                rgb(th.muted_fg).gamma_multiply(f.dim_factor())
+            });
+            add_annular_slice(&mut mesh, center, r_in, r_out, start, rem_sweep, rem_col);
         }
         if ring_div_count <= 1 {
             dividers.truncate(dividers.len().saturating_sub(ring_div_count));
@@ -3789,7 +4473,7 @@ fn paint_pie(
             placer.try_place_text(cv, lp, Align2::CENTER_CENTER, txt, lbl_font.clone(), fg, bounds, 1.5);
         }
     }
-    if !callout_inputs.is_empty() && plot.width() >= 84.0_f32 {
+    if !plot_only && !callout_inputs.is_empty() && plot.width() >= 84.0_f32 {
         let callouts = layout_pie_callouts(
             &callout_inputs,
             center.x,
@@ -3834,18 +4518,26 @@ fn paint_pie(
         } else {
             chart.analytics.center_kpi_title.as_str()
         };
+        let kpi_font = chart_kpi_value_font(
+            Some(cv.painter.ctx()),
+            (inner * 0.34_f32).round().clamp(11.0_f32, 18.0_f32),
+        );
+        let max_kpi_w = (inner * 1.72_f32).max(24.0_f32);
+        let (val_trunc, _) = truncate_to_width(Some(cv.painter), &val_s, &kpi_font, max_kpi_w);
         cv.text(
             Pos2::new(center.x, center.y - 4.0_f32),
             Align2::CENTER_CENTER,
-            val_s,
-            FontId::proportional((inner * 0.34_f32).round().clamp(11.0_f32, 18.0_f32)),
+            val_trunc,
+            kpi_font,
             rgb(th.title_fg),
         );
+        let sub_font = FontId::proportional(10.0_f32);
+        let (sub_trunc, _) = truncate_to_width(Some(cv.painter), sub, &sub_font, max_kpi_w);
         cv.text(
             Pos2::new(center.x, center.y + 11.0_f32),
             Align2::CENTER_CENTER,
-            sub,
-            FontId::proportional(10.0_f32),
+            sub_trunc,
+            sub_font,
             rgb(th.muted_fg),
         );
     }
@@ -3966,7 +4658,7 @@ fn paint_chart_quick_bar(
         ("复制", ChartQuickAction::Duplicate),
         ("删除", ChartQuickAction::Delete),
     ];
-    let pill_font = FontId::proportional(11.0);
+    let pill_font = crate::ui_kit::medium_in(painter.ctx(), 11.0);
     let pill_h = 22.0f32;
     let pad_x = 3.0f32;
     let pad_y = 3.0f32;
@@ -4043,11 +4735,11 @@ fn paint_chart_quick_bar(
                 hovered = true;
             }
             let p = ui.painter();
-            p.rect_filled(
-                bar_r.translate(Vec2::new(0.0, 1.5)),
-                6.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 32),
-            );
+            let pal = crate::theme::palette();
+            let qshadow = crate::ui_kit::card_shadow(pal, 10, 3);
+            if qshadow != egui::epaint::Shadow::NONE {
+                p.add(qshadow.as_shape(bar_r, 6.0));
+            }
             p.rect_filled(bar_r, 6.0, Color32::from_rgba_unmultiplied(24, 34, 52, 236));
             p.rect_stroke(
                 bar_r,
@@ -4090,6 +4782,539 @@ fn paint_chart_quick_bar(
     (hovered, action)
 }
 
+fn chart_supports_series_focus(chart: &Chart) -> bool {
+    match chart.kind {
+        ChartKind::Pie | ChartKind::Doughnut => chart
+            .series
+            .iter()
+            .find(|s| !s.hidden)
+            .or_else(|| chart.series.first())
+            .is_some_and(|s| s.vals.iter().filter(|v| v.is_finite() && **v > 0.0).count() >= 2),
+        ChartKind::Waterfall
+        | ChartKind::Funnel
+        | ChartKind::Treemap
+        | ChartKind::Histogram
+        | ChartKind::BoxWhisker
+        | ChartKind::Unknown => false,
+        _ => chart.series.iter().filter(|s| !s.hidden).count() >= 2,
+    }
+}
+
+/// 命中测试绘图区内当前悬停的具体系列（或饼/环扇区），供交互式系列聚焦淡化与富 Tooltip 联动。
+fn detect_plot_hover_focus(
+    plot: Rect,
+    chart: &Chart,
+    pp: Pos2,
+) -> Option<HoverFocusTarget> {
+    if !chart_supports_series_focus(chart) {
+        return None;
+    }
+    let vis: Vec<(usize, &Series)> = chart
+        .series
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.hidden)
+        .collect();
+    if vis.is_empty() {
+        return None;
+    }
+
+    // 1. 散点 / 气泡 / 组合图中的散点系列优先命中
+    if let Some((xsc, mut primary, mut secondary, _)) = scatter_scales(chart, &vis) {
+        if chart.kind == ChartKind::Combo {
+            (primary, secondary, _) = compute_cartesian_scales(chart, &vis);
+        }
+        let mut best: Option<(f32, usize)> = None;
+        for &(si, s) in &vis {
+            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) {
+                continue;
+            }
+            let ysc = if s.secondary { &secondary } else { &primary };
+            for (_, x, y) in xy_points(s) {
+                let pos = Pos2::new(
+                    plot.min.x + plot.width() * xsc.norm(x),
+                    plot.max.y - plot.height() * ysc.norm(y),
+                );
+                let dist = pos.distance(pp);
+                if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, si));
+                }
+            }
+        }
+        if let Some((_, si)) = best {
+            return Some(HoverFocusTarget::Series(si));
+        }
+    }
+
+    match chart.kind {
+        ChartKind::Pie | ChartKind::Doughnut => {
+            let s = vis[0].1;
+            let total: f64 = s.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
+            if total <= 0.0 {
+                return None;
+            }
+            let show_callout = pie_labels_use_callout(chart);
+            let rad = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
+            let inner = if chart.kind == ChartKind::Doughnut {
+                rad * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0)
+            } else {
+                0.0
+            };
+            let d = pp - plot.center();
+            let dist = d.length();
+            if dist > rad + 8.0 || (inner > 0.0 && dist < (inner - 4.0).max(0.0)) {
+                return None;
+            }
+            let mut ang = d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2
+                - (chart.style.first_slice_ang as f32).to_radians();
+            while ang < 0.0 {
+                ang += std::f32::consts::TAU;
+            }
+            ang %= std::f32::consts::TAU;
+            let mut acc = 0.0f32;
+            for (i, &v) in s.vals.iter().enumerate() {
+                if !v.is_finite() || v <= 0.0 {
+                    continue;
+                }
+                let sw = (v / total) as f32 * std::f32::consts::TAU;
+                if ang >= acc && ang <= acc + sw {
+                    return Some(HoverFocusTarget::PieSlice(i));
+                }
+                acc += sw;
+            }
+            None
+        }
+        ChartKind::Radar => {
+            let n = vis
+                .iter()
+                .map(|(_, s)| s.vals.len().max(s.cats.len()))
+                .max()
+                .unwrap_or(0);
+            if n < 3 {
+                return None;
+            }
+            let max_v = vis
+                .iter()
+                .flat_map(|(_, s)| s.vals.iter().copied())
+                .filter(|v| v.is_finite())
+                .fold(0.0f64, f64::max)
+                .max(1e-9);
+            let center = plot.center();
+            let radius = plot.width().min(plot.height()) * 0.37;
+            let d = pp - center;
+            if d.length() > radius + 24.0 {
+                return None;
+            }
+            let mut ang = d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2;
+            while ang < 0.0 {
+                ang += std::f32::consts::TAU;
+            }
+            let sector = std::f32::consts::TAU / n as f32;
+            let k = ((ang / sector).round() as usize) % n;
+            let spoke_a = -std::f32::consts::FRAC_PI_2 + sector * k as f32;
+            let mut best: Option<(f32, usize)> = None;
+            for &(si, s) in &vis {
+                let Some(&v) = s.vals.get(k) else { continue };
+                if !v.is_finite() {
+                    continue;
+                }
+                let frac = (v / max_v).clamp(0.0, 1.0) as f32;
+                let pt = Pos2::new(
+                    center.x + radius * frac * spoke_a.cos(),
+                    center.y + radius * frac * spoke_a.sin(),
+                );
+                let dist = pt.distance(pp);
+                if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, si));
+                }
+            }
+            best.map(|(_, si)| HoverFocusTarget::Series(si))
+        }
+        ChartKind::Scatter
+        | ChartKind::Bubble
+        | ChartKind::Waterfall
+        | ChartKind::Funnel
+        | ChartKind::Treemap
+        | ChartKind::Histogram
+        | ChartKind::BoxWhisker
+        | ChartKind::Unknown => None,
+        _ => {
+            let n = vis
+                .iter()
+                .map(|(_, s)| s.vals.len().max(s.cats.len()))
+                .max()
+                .unwrap_or(0);
+            if n == 0 {
+                return None;
+            }
+            let stacked = chart.kind.is_stacked();
+            let pct_stacked = chart.kind.is_percent_stacked();
+            let is_horiz = chart.kind.is_horizontal();
+            let idx = if is_horiz {
+                let step = plot.height() / n as f32;
+                ((pp.y - plot.min.y) / step)
+                    .floor()
+                    .clamp(0.0, (n - 1) as f32) as usize
+            } else {
+                let step = plot.width() / n as f32;
+                ((pp.x - plot.min.x) / step)
+                    .floor()
+                    .clamp(0.0, (n - 1) as f32) as usize
+            };
+            let abs_total: f64 = vis
+                .iter()
+                .filter(|(_, s)| !s.secondary)
+                .filter_map(|(_, s)| s.vals.get(idx).copied().filter(|v| v.is_finite()))
+                .map(f64::abs)
+                .sum::<f64>()
+                .max(1e-12);
+            let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
+            let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
+            let key = chart_hover_fingerprint(chart, plot, 5);
+            hover_cache_get_or(
+                key,
+                || {
+                    let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
+                    HoverCachePayload::Cartesian(sc1, sc2)
+                },
+                |payload| {
+                    let HoverCachePayload::Cartesian(sc1, sc2) = payload else {
+                        return None;
+                    };
+                    if stacked {
+                        if is_horiz {
+                            let row_slot = plot.height() / n as f32;
+                            let bh = (row_slot * group_fill).max(2.0);
+                            let y = plot.min.y + idx as f32 * row_slot + (row_slot - bh) * 0.5;
+                            let mut pos_acc = 0.0f64;
+                            let mut neg_acc = 0.0f64;
+                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                                let Some(&raw) = s.vals.get(idx) else { continue };
+                                if !raw.is_finite() {
+                                    continue;
+                                }
+                                let v = if pct_stacked { raw / abs_total } else { raw };
+                                let (v0, v1) = if v >= 0.0 {
+                                    let a = pos_acc;
+                                    pos_acc += v;
+                                    (a, pos_acc)
+                                } else {
+                                    let a = neg_acc;
+                                    neg_acc += v;
+                                    (neg_acc, a)
+                                };
+                                let x0 = plot.min.x + plot.width() * sc1.norm(v0);
+                                let x1 = plot.min.x + plot.width() * sc1.norm(v1);
+                                if pp.x >= x0.min(x1) - 2.0
+                                    && pp.x <= x0.max(x1) + 2.0
+                                    && pp.y >= y - 3.0
+                                    && pp.y <= y + bh + 3.0
+                                {
+                                    return Some(HoverFocusTarget::Series(si));
+                                }
+                            }
+                            None
+                        } else if matches!(
+                            chart.kind,
+                            ChartKind::ColumnStacked | ChartKind::ColumnStacked100
+                        ) {
+                            let slot = plot.width() / n as f32;
+                            let bw = (slot * group_fill).max(2.0);
+                            let bx = plot.min.x + idx as f32 * slot + (slot - bw) * 0.5;
+                            let mut pos_acc = 0.0f64;
+                            let mut neg_acc = 0.0f64;
+                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                                let Some(&raw) = s.vals.get(idx) else { continue };
+                                if !raw.is_finite() {
+                                    continue;
+                                }
+                                let v = if pct_stacked { raw / abs_total } else { raw };
+                                let (v0, v1) = if v >= 0.0 {
+                                    let a = pos_acc;
+                                    pos_acc += v;
+                                    (a, pos_acc)
+                                } else {
+                                    let a = neg_acc;
+                                    neg_acc += v;
+                                    (neg_acc, a)
+                                };
+                                let y0 = plot.max.y - plot.height() * sc1.norm(v0);
+                                let y1 = plot.max.y - plot.height() * sc1.norm(v1);
+                                if pp.y >= y0.min(y1) - 2.0
+                                    && pp.y <= y0.max(y1) + 2.0
+                                    && pp.x >= bx - 3.0
+                                    && pp.x <= bx + bw + 3.0
+                                {
+                                    return Some(HoverFocusTarget::Series(si));
+                                }
+                            }
+                            None
+                        } else {
+                            let mut acc = 0.0f64;
+                            let mut best: Option<(f32, usize)> = None;
+                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                                let Some(&raw) = s.vals.get(idx) else { continue };
+                                if !raw.is_finite() {
+                                    continue;
+                                }
+                                let v = if pct_stacked { raw / abs_total } else { raw };
+                                let prev_acc = acc;
+                                acc += v;
+                                let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
+                                let y1 = plot.max.y - plot.height() * sc1.norm(acc);
+                                if matches!(
+                                    chart.kind,
+                                    ChartKind::AreaStacked | ChartKind::AreaStacked100
+                                ) && pp.y >= y0.min(y1) - 3.0
+                                    && pp.y <= y0.max(y1) + 3.0
+                                {
+                                    return Some(HoverFocusTarget::Series(si));
+                                }
+                                let d = (pp.y - y1).abs();
+                                if d <= 26.0 && best.is_none_or(|b| d < b.0) {
+                                    best = Some((d, si));
+                                }
+                            }
+                            best.map(|(_, si)| HoverFocusTarget::Series(si))
+                        }
+                    } else if is_horiz {
+                        let row_slot = plot.height() / n as f32;
+                        let s_cnt = vis.len().max(1);
+                        let group_h = row_slot * group_fill;
+                        let inner_gap = if s_cnt > 1 && group_h > s_cnt as f32 * 4.5 {
+                            2.0f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
+                        } else if s_cnt > 1 && group_h > s_cnt as f32 * 2.5 {
+                            1.5f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
+                        } else {
+                            0.0
+                        };
+                        let total_inner_gap = inner_gap * (s_cnt.saturating_sub(1)) as f32;
+                        let bh = ((group_h - total_inner_gap) / s_cnt as f32).max(2.0);
+                        let zero_x = plot.min.x + plot.width() * sc1.zero_norm();
+                        for (vi, &(si, s)) in vis.iter().enumerate() {
+                            let Some(&v) = s.vals.get(idx) else { continue };
+                            if !v.is_finite() {
+                                continue;
+                            }
+                            let y = plot.min.y
+                                + idx as f32 * row_slot
+                                + (row_slot - group_h) * 0.5
+                                + (bh + inner_gap) * vi as f32;
+                            let vx = plot.min.x + plot.width() * sc1.norm(v);
+                            let r = Rect::from_min_max(
+                                Pos2::new(zero_x.min(vx) - 4.0, y - 2.0),
+                                Pos2::new(zero_x.max(vx) + 4.0, y + bh + 2.0),
+                            );
+                            if r.contains(pp) {
+                                return Some(HoverFocusTarget::Series(si));
+                            }
+                        }
+                        None
+                    } else {
+                        // 非堆积垂直柱形 / 折线 / 面积 / 组合图
+                        let slot = plot.width() / n as f32;
+                        let bar_vis_indices: Vec<usize> = vis
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, s))| {
+                                matches!(s.effective_kind(chart.kind), ChartKind::Column)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let b_cnt = bar_vis_indices.len().max(1);
+                        let group_w = slot * group_fill;
+                        let inner_gap = if b_cnt > 1 && group_w > b_cnt as f32 * 4.5 {
+                            2.0f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                        } else if b_cnt > 1 && group_w > b_cnt as f32 * 2.5 {
+                            1.5f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                        } else {
+                            0.0
+                        };
+                        let total_gap = inner_gap * (b_cnt.saturating_sub(1)) as f32;
+                        let bw = ((group_w - total_gap) / b_cnt as f32).max(1.5);
+                        let mut best_line: Option<(f32, usize)> = None;
+                        for (vis_i, &(si, s)) in vis.iter().enumerate() {
+                            let sk = s.effective_kind(chart.kind);
+                            let sc = if s.secondary { sc2 } else { sc1 };
+                            if sk == ChartKind::Column {
+                                let Some(&v) = s.vals.get(idx) else { continue };
+                                if !v.is_finite() {
+                                    continue;
+                                }
+                                let b_pos =
+                                    bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
+                                let bx = plot.min.x
+                                    + idx as f32 * slot
+                                    + (slot - group_w) * 0.5
+                                    + (bw + inner_gap) * b_pos as f32;
+                                let zero_y = plot.max.y - plot.height() * sc.zero_norm();
+                                let vy = plot.max.y - plot.height() * sc.norm(v);
+                                let bar_hit = Rect::from_min_max(
+                                    Pos2::new(bx - 2.0, zero_y.min(vy) - 4.0),
+                                    Pos2::new(bx + bw + 2.0, zero_y.max(vy) + 4.0),
+                                );
+                                if bar_hit.contains(pp) {
+                                    return Some(HoverFocusTarget::Series(si));
+                                }
+                            } else if matches!(sk, ChartKind::Line | ChartKind::Area) {
+                                // 在相邻两点间做线性插值，使指针沿折线任意位置悬停均可精确命中
+                                let cx = plot.min.x + (idx as f32 + 0.5) * slot;
+                                let py_opt = s.vals.get(idx).copied().filter(|v| v.is_finite()).map(|v0| {
+                                    let y0 = plot.max.y - plot.height() * sc.norm(v0);
+                                    let neighbor = if pp.x >= cx {
+                                        idx.checked_add(1).filter(|&ni| ni < n)
+                                    } else {
+                                        idx.checked_sub(1)
+                                    };
+                                    if let Some(ni) = neighbor
+                                        && let Some(&v1) = s.vals.get(ni)
+                                        && v1.is_finite()
+                                    {
+                                        let nx = plot.min.x + (ni as f32 + 0.5) * slot;
+                                        let y1 = plot.max.y - plot.height() * sc.norm(v1);
+                                        let denom = (nx - cx).abs().max(1e-3);
+                                        let frac = ((pp.x - cx).abs() / denom).clamp(0.0, 1.0);
+                                        y0 + (y1 - y0) * frac
+                                    } else {
+                                        y0
+                                    }
+                                });
+                                if let Some(py) = py_opt {
+                                    let d = (pp.y - py).abs();
+                                    if d <= 24.0 && best_line.is_none_or(|b| d < b.0) {
+                                        best_line = Some((d, si));
+                                    }
+                                }
+                            }
+                        }
+                        best_line.map(|(_, si)| HoverFocusTarget::Series(si))
+                    }
+                },
+            )
+        }
+    }
+}
+
+/// 绘制交互式系列聚焦淡化层：柔和淡化非悬停系列、置顶突出聚焦系列，并同步强调对应图例项。
+fn paint_focused_plot_overlay(
+    painter: &egui::Painter,
+    layout: &ChartLayout,
+    chart: &Chart,
+    th: &ChartThemeSpec,
+    sys: DateSystem,
+    focus: SeriesFocus,
+) {
+    // 1. 图例同步聚焦/淡化
+    let veil_bg = rgb(th.bg).gamma_multiply(0.58 * focus.t);
+    for entry in &layout.legend_items {
+        let is_focused = match focus.target {
+            HoverFocusTarget::Series(si) => !entry.is_pie_slice && entry.index == si,
+            HoverFocusTarget::PieSlice(pi) => entry.is_pie_slice && entry.index == pi,
+        };
+        if is_focused {
+            let c = entry.color;
+            painter.rect_filled(
+                entry.rect.expand(2.5),
+                4.0,
+                c.gamma_multiply(0.14 * focus.t),
+            );
+            painter.rect_stroke(
+                entry.rect.expand(2.5),
+                4.0,
+                Stroke::new(1.0_f32, c.gamma_multiply(0.55 * focus.t)),
+                egui::StrokeKind::Inside,
+            );
+        } else if !entry.hidden {
+            painter.rect_filled(entry.rect.expand(1.0), 3.0, veil_bg);
+        }
+    }
+
+    // 2. 绘图区系列淡化与聚焦置顶重绘（仅覆盖绘图区内部，绝不重复绘制外侧坐标刻度与标题）
+    let plot = layout.plot;
+    if plot.width() < 24.0 || plot.height() < 20.0 {
+        return;
+    }
+    match chart.kind {
+        ChartKind::Pie | ChartKind::Doughnut => {
+            if !matches!(focus.target, HoverFocusTarget::PieSlice(_)) {
+                return;
+            }
+            let mut cv = ChartCanvas {
+                painter,
+                shapes: Vec::with_capacity(48),
+            };
+            if chart.style.transparent_bg {
+                let show_callout = pie_labels_use_callout(chart);
+                let radius = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
+                cv.circle_filled(
+                    plot.center(),
+                    radius + 4.0,
+                    rgb(th.bg).gamma_multiply(0.60 * focus.t),
+                );
+            }
+            paint_pie(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
+            painter.extend(cv.shapes);
+        }
+        ChartKind::Radar => {
+            if !matches!(focus.target, HoverFocusTarget::Series(_)) {
+                return;
+            }
+            let mut cv = ChartCanvas {
+                painter,
+                shapes: Vec::with_capacity(48),
+            };
+            if chart.style.transparent_bg {
+                let radius = plot.width().min(plot.height()) * 0.37;
+                cv.circle_filled(
+                    plot.center(),
+                    radius + 4.5,
+                    rgb(th.bg).gamma_multiply(0.60 * focus.t),
+                );
+            }
+            paint_radar(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
+            painter.extend(cv.shapes);
+        }
+        ChartKind::Scatter | ChartKind::Bubble => {
+            if !matches!(focus.target, HoverFocusTarget::Series(_)) {
+                return;
+            }
+            let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
+            let clipped = painter.with_clip_rect(plot_clip);
+            let mut cv = ChartCanvas {
+                painter: &clipped,
+                shapes: Vec::with_capacity(64),
+            };
+            if chart.style.transparent_bg {
+                cv.rect_filled(plot, 2.0, rgb(th.plot_bg).gamma_multiply(0.60 * focus.t));
+            }
+            paint_scatter_bubble(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
+            clipped.extend(cv.shapes);
+        }
+        ChartKind::Waterfall
+        | ChartKind::Funnel
+        | ChartKind::Treemap
+        | ChartKind::Histogram
+        | ChartKind::BoxWhisker
+        | ChartKind::Unknown => {}
+        _ => {
+            if !matches!(focus.target, HoverFocusTarget::Series(_)) {
+                return;
+            }
+            let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
+            let clipped = painter.with_clip_rect(plot_clip);
+            let mut cv = ChartCanvas {
+                painter: &clipped,
+                shapes: Vec::with_capacity(64),
+            };
+            if chart.style.transparent_bg {
+                cv.rect_filled(plot, 2.0, rgb(th.plot_bg).gamma_multiply(0.60 * focus.t));
+            }
+            paint_cartesian(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
+            clipped.extend(cv.shapes);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_chart_overlay_local(
     painter: &egui::Painter,
@@ -4107,6 +5332,7 @@ fn paint_chart_overlay_local(
     }
     let layout = compute_chart_layout_in(Some(painter), rect, chart, sys);
     let th = effective_chart_theme(chart);
+    let supports_focus = chart_supports_series_focus(chart);
 
     // 1. 双击标题判定
     if let (Some(dp), Some(tr)) = (double_clicked_pos, layout.title_rect)
@@ -4115,20 +5341,34 @@ fn paint_chart_overlay_local(
         out.title_double_clicked = true;
     }
 
-    // 2. 可点击图例交互（系列图例：单击切换隐藏/显示，双击单独聚焦；饼/环分类图例仅高亮）
+    // 2. 可点击图例交互（系列图例：单击切换隐藏/显示，双击单独聚焦；悬停触发平滑系列聚焦）
+    let mut legend_hover_target: Option<HoverFocusTarget> = None;
     for entry in &layout.legend_items {
         let item_r = entry.rect;
         if let Some(pp) = pointer_pos
             && item_r.contains(pp)
         {
-            let c = entry.color;
-            painter.rect_filled(
-                item_r.expand(2.0),
-                3.0,
-                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26),
-            );
             if !entry.is_pie_slice {
                 out.hovered = true;
+                if supports_focus && !entry.hidden {
+                    legend_hover_target = Some(HoverFocusTarget::Series(entry.index));
+                } else {
+                    let c = entry.color;
+                    painter.rect_filled(
+                        item_r.expand(2.0),
+                        3.0,
+                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26),
+                    );
+                }
+            } else if supports_focus && matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
+                legend_hover_target = Some(HoverFocusTarget::PieSlice(entry.index));
+            } else {
+                let c = entry.color;
+                painter.rect_filled(
+                    item_r.expand(2.0),
+                    3.0,
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26),
+                );
             }
         }
         if !entry.is_pie_slice {
@@ -4144,18 +5384,50 @@ fn paint_chart_overlay_local(
         }
     }
 
-    // 3. 实时十字准线 + 富 BI Tooltip
-    if suppress_tooltip {
-        return out;
+    // 3. 探测绘图区悬停系列，并在交互模式下平滑淡化非聚焦系列
+    let plot_pp = (!suppress_tooltip)
+        .then_some(pointer_pos)
+        .flatten()
+        .filter(|pp| layout.plot.contains(*pp) && out.quick_action.is_none());
+    let plot_hover_target = plot_pp.and_then(|pp| detect_plot_hover_focus(layout.plot, chart, pp));
+    let hovered_target = legend_hover_target.or(plot_hover_target);
+
+    if supports_focus {
+        let focus_id = egui::Id::new(("chart_series_focus", chart.uid.raw()));
+        let mem_id = focus_id.with("target");
+        let focus_t = crate::ui_kit::anim_hover(painter.ctx(), focus_id, hovered_target.is_some());
+        let active_target = if let Some(tgt) = hovered_target {
+            painter.ctx().data_mut(|d| d.insert_temp(mem_id, tgt));
+            Some(tgt)
+        } else if focus_t > 0.005 {
+            painter.ctx().data(|d| d.get_temp::<HoverFocusTarget>(mem_id))
+        } else {
+            None
+        };
+        if let Some(target) = active_target
+            && focus_t > 0.005
+        {
+            paint_focused_plot_overlay(
+                painter,
+                &layout,
+                chart,
+                &th,
+                sys,
+                SeriesFocus { target, t: focus_t },
+            );
+        }
     }
-    let Some(pp) = pointer_pos else {
+
+    // 4. 实时十字准线 + 富 BI Tooltip
+    let Some(pp) = plot_pp else {
         return out;
     };
-    if !layout.plot.contains(pp) || out.quick_action.is_some() {
-        return out;
-    }
     out.hovered = true;
-    paint_hover_tooltip(painter, rect, layout.plot, chart, pp, &th, sys);
+    let focused_series_hint = match plot_hover_target {
+        Some(HoverFocusTarget::Series(si)) => Some(si),
+        _ => None,
+    };
+    paint_hover_tooltip(painter, rect, layout.plot, chart, pp, &th, sys, focused_series_hint);
     out
 }
 
@@ -4245,6 +5517,7 @@ fn hover_cache_get_or<R>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_hover_tooltip(
     painter: &egui::Painter,
     card: Rect,
@@ -4253,6 +5526,7 @@ fn paint_hover_tooltip(
     pp: Pos2,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    focused_series_hint: Option<usize>,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -4265,7 +5539,7 @@ fn paint_hover_tooltip(
     }
     let fmt = chart.effective_y_axis().num_fmt;
     let mut header = String::new();
-    let mut rows: Vec<(Option<Color32>, String)> = Vec::new();
+    let mut rows: Vec<(Option<Color32>, String, bool)> = Vec::new();
 
     if let Some((xsc, mut primary, mut secondary, _)) = scatter_scales(chart, &vis) {
         if chart.kind == ChartKind::Combo {
@@ -4287,7 +5561,7 @@ fn paint_hover_tooltip(
             }
         }
         if let Some((_, si, _, pos, x, y, sz)) = best {
-            let c = series_color(chart, si);
+            let c = series_color_in(chart, th, si);
             painter.circle_stroke(pos, 7.0, Stroke::new(2.0_f32, c));
             header = chart.series[si].name.clone();
             let mut line = format!(
@@ -4300,7 +5574,7 @@ fn paint_hover_tooltip(
             {
                 line.push_str(&format!("  体量={}", format_chart_number(sv, "", sys)));
             }
-            rows.push((Some(c), line));
+            rows.push((Some(c), line, true));
         }
     }
     match chart.kind {
@@ -4314,7 +5588,8 @@ fn paint_hover_tooltip(
             let c = plot.center();
             let d = pp - c;
             let dist = d.length();
-            let rad = plot.width().min(plot.height()) * 0.42;
+            let show_callout = pie_labels_use_callout(chart);
+            let rad = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
             if dist > rad + 8.0 {
                 return;
             }
@@ -4343,6 +5618,7 @@ fn paint_hover_tooltip(
                             format_chart_number(v, &fmt, sys),
                             format_percent(v / total)
                         ),
+                        true,
                     ));
                     break;
                 }
@@ -4372,6 +5648,7 @@ fn paint_hover_tooltip(
                             rows.push((
                                 Some(rgb(th.palette[i % th.palette.len()])),
                                 format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
+                                true,
                             ));
                             break;
                         }
@@ -4391,12 +5668,13 @@ fn paint_hover_tooltip(
                     rows.push((
                         Some(rgb(th.palette[idx as usize % th.palette.len()])),
                         format!("规模: {}", format_chart_number(st.value, &fmt, sys)),
+                        true,
                     ));
                     if let Some(c) = st.step_conv {
-                        rows.push((None, format!("较上步转化: {}", format_percent(c))));
+                        rows.push((None, format!("较上步转化: {}", format_percent(c)), false));
                     }
                     if let Some(tc) = st.total_conv {
-                        rows.push((None, format!("总体转化率: {}", format_percent(tc))));
+                        rows.push((None, format!("总体转化率: {}", format_percent(tc)), false));
                     }
                 }
             }
@@ -4433,6 +5711,7 @@ fn paint_hover_tooltip(
                         rows.push((
                             Some(rgb(col)),
                             format!("变动: {:+}", b.delta),
+                            true,
                         ));
                         rows.push((
                             None,
@@ -4441,6 +5720,7 @@ fn paint_hover_tooltip(
                                 format_chart_number(b.y_start, &fmt, sys),
                                 format_chart_number(b.y_end, &fmt, sys)
                             ),
+                            false,
                         ));
                     }
                 },
@@ -4464,8 +5744,8 @@ fn paint_hover_tooltip(
                         let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bins.len() - 1) as f32) as usize;
                         let b = &bins[idx];
                         header = format!("区间 {}", b.label);
-                        rows.push((Some(series_color(chart, 0)), format!("频数: {}", b.count)));
-                        rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct))));
+                        rows.push((Some(series_color_in(chart, th, 0)), format!("频数: {}", b.count), true));
+                        rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct)), false));
                     }
                 },
             );
@@ -4482,9 +5762,9 @@ fn paint_hover_tooltip(
                         let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (boxes.len() - 1) as f32) as usize;
                         let b = &boxes[idx];
                         header = b.label.clone();
-                        rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys))));
-                        rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys))));
-                        rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len())));
+                        rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys)), false));
+                        rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys)), true));
+                        rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len()), false));
                     }
                 },
             );
@@ -4531,7 +5811,14 @@ fn paint_hover_tooltip(
                         .filter(|c| !c.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("维度 {}", k + 1));
-                    for &(si, s) in vis.iter().take(8) {
+                    let mut radar_ordered = vis.clone();
+                    if let Some(hsi) = focused_series_hint
+                        && let Some(pos) = radar_ordered.iter().position(|(si, _)| *si == hsi)
+                    {
+                        let item = radar_ordered.remove(pos);
+                        radar_ordered.insert(0, item);
+                    }
+                    for (si, s) in radar_ordered.into_iter().take(8) {
                         let Some(&v) = s.vals.get(k) else { continue };
                         if !v.is_finite() {
                             continue;
@@ -4541,9 +5828,10 @@ fn paint_hover_tooltip(
                             center.x + radius * frac * spoke_a.cos(),
                             center.y + radius * frac * spoke_a.sin(),
                         );
-                        let c = series_color(chart, si);
-                        painter.circle_filled(pt, 4.5, c);
-                        painter.circle_stroke(pt, 5.5, Stroke::new(1.5_f32, rgb(th.bg)));
+                        let c = series_color_in(chart, th, si);
+                        let is_cur = focused_series_hint == Some(si);
+                        painter.circle_filled(pt, if is_cur { 5.0 } else { 4.2 }, c);
+                        painter.circle_stroke(pt, if is_cur { 6.0 } else { 5.2 }, Stroke::new(1.5_f32, rgb(th.bg)));
                         let name = if s.name.is_empty() {
                             format!("系列 {}", si + 1)
                         } else {
@@ -4552,11 +5840,13 @@ fn paint_hover_tooltip(
                         rows.push((
                             Some(c),
                             format!(
-                                "{}: {} ({})",
+                                "{}{}: {} ({})",
                                 name,
+                                if is_cur { " (当前)" } else { "" },
                                 format_chart_number(v, &fmt, sys),
                                 format_percent(v / max_v)
                             ),
+                            is_cur,
                         ));
                     }
                 }
@@ -4615,7 +5905,7 @@ fn paint_hover_tooltip(
                 .sum::<f64>()
                 .max(1e-12);
 
-            let mut hovered_seg_si: Option<usize> = None;
+            let mut hovered_seg_si: Option<usize> = focused_series_hint;
             let key = chart_hover_fingerprint(chart, plot, 5);
             hover_cache_get_or(
                 key,
@@ -4722,7 +6012,7 @@ fn paint_hover_tooltip(
                                 acc += v;
                                 let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
                                 let y1 = plot.max.y - plot.height() * sc1.norm(acc);
-                                let c = series_color(chart, si);
+                                let c = series_color_in(chart, th, si);
                                 let pt = Pos2::new(cx, y1);
                                 painter.circle_filled(pt, 4.0, c);
                                 painter.circle_stroke(pt, 5.0, Stroke::new(1.5_f32, rgb(th.bg)));
@@ -4759,11 +6049,14 @@ fn paint_hover_tooltip(
                             {
                                 let sc = if s.secondary { sc2 } else { sc1 };
                                 let py = plot.max.y - plot.height() * sc.norm(v);
-                                let c = series_color(chart, si);
-                                painter.circle_filled(Pos2::new(cx, py), 4.5, c);
+                                let base_c = series_color_in(chart, th, si);
+                                let is_dim = hovered_seg_si.is_some_and(|h| h != si);
+                                let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
+                                let r_dot = if hovered_seg_si == Some(si) { 5.0 } else { 4.2 };
+                                painter.circle_filled(Pos2::new(cx, py), r_dot, c);
                                 painter.circle_stroke(
                                     Pos2::new(cx, py),
-                                    5.5,
+                                    r_dot + 1.0,
                                     Stroke::new(1.5_f32, rgb(th.bg)),
                                 );
                             }
@@ -4783,11 +6076,14 @@ fn paint_hover_tooltip(
                                     + idx as f32 * row_slot
                                     + (row_slot - group_h) * 0.5
                                     + bh * (vi as f32 + 0.5);
-                                let c = series_color(chart, si);
-                                painter.circle_filled(Pos2::new(vx, py), 4.0, c);
+                                let base_c = series_color_in(chart, th, si);
+                                let is_dim = hovered_seg_si.is_some_and(|h| h != si);
+                                let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
+                                let r_dot = if hovered_seg_si == Some(si) { 4.8 } else { 3.8 };
+                                painter.circle_filled(Pos2::new(vx, py), r_dot, c);
                                 painter.circle_stroke(
                                     Pos2::new(vx, py),
-                                    5.0,
+                                    r_dot + 1.0,
                                     Stroke::new(1.5_f32, rgb(th.bg)),
                                 );
                             }
@@ -4835,7 +6131,8 @@ fn paint_hover_tooltip(
                 } else {
                     s.name.as_str()
                 };
-                let mut line = if hovered_seg_si == Some(si) {
+                let is_cur = hovered_seg_si == Some(si);
+                let mut line = if is_cur {
                     format!("{sname} (当前): {}", format_chart_number(v, sfmt, sys))
                 } else {
                     format!("{sname}: {}", format_chart_number(v, sfmt, sys))
@@ -4856,12 +6153,13 @@ fn paint_hover_tooltip(
                     let arrow = if pct >= 0.0 { "▲" } else { "▼" };
                     line.push_str(&format!("  {arrow}{:+.1}%", pct));
                 }
-                rows.push((Some(series_color(chart, si)), line));
+                rows.push((Some(series_color_in(chart, th, si)), line, is_cur));
             }
             if stacked && !rows.is_empty() {
                 rows.push((
                     None,
                     format!("堆叠总计: {}", format_chart_number(slice_sum, &fmt, sys)),
+                    false,
                 ));
             }
         }
@@ -4870,15 +6168,17 @@ fn paint_hover_tooltip(
     if rows.is_empty() {
         return;
     }
+    let pal = crate::theme::palette();
     let bg = if th.is_dark {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 242)
+        Color32::from_rgba_unmultiplied(15, 23, 42, 244)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 246)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 248)
     };
     let border = rgb(th.border);
     let fg = rgb(th.title_fg);
     let row_fg = rgb(th.text_fg);
-    let font_h = FontId::proportional(11.0);
+    let font_h = crate::ui_kit::medium_in(painter.ctx(), 11.5);
+    let font_r_em = crate::ui_kit::medium_in(painter.ctx(), 11.0);
     let font_r = FontId::proportional(11.0);
     let max_tip_w = (card.width() - 12.0).clamp(110.0, 260.0);
     let pad_x = 8.0f32;
@@ -4893,13 +6193,15 @@ fn paint_hover_tooltip(
         .map_or(72.0f32, |g| g.size().x + pad_x * 2.0);
     let mut content_h = pad_y * 2.0 + header_g.as_ref().map_or(0.0f32, |g| g.size().y + 5.0);
     let mut g_rows = Vec::with_capacity(rows.len());
-    for (dot, txt) in rows {
+    for (dot, txt, emphasized) in rows {
         let lead = if dot.is_some() { 12.0 } else { 0.0 };
         let avail = (max_tip_w - pad_x * 2.0 - lead).max(52.0);
-        let g = painter.layout(txt, font_r.clone(), row_fg, avail);
+        let r_font = if emphasized { font_r_em.clone() } else { font_r.clone() };
+        let r_col = if emphasized { fg } else { row_fg };
+        let g = painter.layout(txt, r_font, r_col, avail);
         content_w = content_w.max(g.size().x + pad_x * 2.0 + lead);
         content_h += g.size().y + 3.0;
-        g_rows.push((dot, g));
+        g_rows.push((dot, g, r_col));
     }
     let tip_w = content_w.clamp(104.0, max_tip_w);
     let tip_h = content_h.max(28.0);
@@ -4913,11 +6215,10 @@ fn paint_hover_tooltip(
         (card.max.y - tip_h - 4.0).max(card.min.y + 4.0),
     );
     let tip_r = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(tip_w, tip_h));
-    painter.rect_filled(
-        tip_r.translate(Vec2::new(0.0, 2.0)),
-        6.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 28),
-    );
+    let tshadow = crate::ui_kit::card_shadow(pal, 10, 3);
+    if tshadow != egui::epaint::Shadow::NONE {
+        painter.add(tshadow.as_shape(tip_r, 6.0));
+    }
     painter.rect_filled(tip_r, 6.0, bg);
     painter.rect_stroke(tip_r, 6.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
 
@@ -4927,7 +6228,7 @@ fn paint_hover_tooltip(
         painter.galley(Pos2::new(tip_r.min.x + pad_x, cy), hg, fg);
         cy += hh + 5.0;
     }
-    for (dot, g) in g_rows {
+    for (dot, g, r_col) in g_rows {
         let gh = g.size().y;
         let first_line_h = if g.rows.is_empty() {
             14.0
@@ -4939,7 +6240,7 @@ fn paint_hover_tooltip(
             painter.circle_filled(Pos2::new(x + 3.5, cy + first_line_h * 0.5), 3.5, c);
             x += 12.0;
         }
-        painter.galley(Pos2::new(x, cy), g, row_fg);
+        painter.galley(Pos2::new(x, cy), g, r_col);
         cy += gh + 3.0;
     }
 }
@@ -5270,5 +6571,423 @@ mod tests {
             let d_pct = render_digest(&ctx, Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 280.0)), &ch);
             assert!(d_pct.texts.iter().any(|(t, _, _)| t.contains("40%") || t.contains("60%")), "{kind:?} should show share %");
         }
+    }
+
+    #[test]
+    fn single_end_rounded_bars_keep_axis_baseline_strictly_square() {
+        let _env = crate::test_env::TestEnv::new("chart-single-end-rounded-bars");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 320.0));
+        let bar_col = [37, 99, 235];
+
+        // 1) Non-stacked vertical column chart with both positive and negative values
+        let mut col_chart = Chart {
+            kind: ChartKind::Column,
+            legend: false,
+            series: vec![Series {
+                name: "Delta".into(),
+                cats: vec!["Pos".into(), "Neg".into()],
+                vals: vec![80.0, -60.0],
+                color: Some(bar_col),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        col_chart.style.rounded_bars = true;
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let shapes = build_chart_shapes(&painter, rect, &col_chart);
+            let bars: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == rgb(bar_col) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bars.len(), 2, "expected 2 vertical bars");
+            let pos_bar = bars[0];
+            assert!(
+                pos_bar.corner_radius.nw > 0
+                    && pos_bar.corner_radius.ne > 0
+                    && pos_bar.corner_radius.sw == 0
+                    && pos_bar.corner_radius.se == 0,
+                "positive vertical bar must round only top corners, got {:?}",
+                pos_bar.corner_radius
+            );
+            let neg_bar = bars[1];
+            assert!(
+                neg_bar.corner_radius.nw == 0
+                    && neg_bar.corner_radius.ne == 0
+                    && neg_bar.corner_radius.sw > 0
+                    && neg_bar.corner_radius.se > 0,
+                "negative vertical bar must round only bottom corners, got {:?}",
+                neg_bar.corner_radius
+            );
+        });
+
+        // 2) Non-stacked horizontal bar chart with positive and negative values
+        let mut hbar_chart = col_chart.clone();
+        hbar_chart.kind = ChartKind::Bar;
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let shapes = build_chart_shapes(&painter, rect, &hbar_chart);
+            let bars: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == rgb(bar_col) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bars.len(), 2, "expected 2 horizontal bars");
+            let pos_bar = bars[0];
+            assert!(
+                pos_bar.corner_radius.ne > 0
+                    && pos_bar.corner_radius.se > 0
+                    && pos_bar.corner_radius.nw == 0
+                    && pos_bar.corner_radius.sw == 0,
+                "positive horizontal bar must round only right corners, got {:?}",
+                pos_bar.corner_radius
+            );
+            let neg_bar = bars[1];
+            assert!(
+                neg_bar.corner_radius.nw > 0
+                    && neg_bar.corner_radius.sw > 0
+                    && neg_bar.corner_radius.ne == 0
+                    && neg_bar.corner_radius.se == 0,
+                "negative horizontal bar must round only left corners, got {:?}",
+                neg_bar.corner_radius
+            );
+        });
+
+        // 3) Stacked charts & rounded_bars=false must keep strictly 0px square corners
+        for (kind, rounded) in [
+            (ChartKind::ColumnStacked, true),
+            (ChartKind::BarStacked, true),
+            (ChartKind::Column, false),
+            (ChartKind::Bar, false),
+        ] {
+            let mut ch = col_chart.clone();
+            ch.kind = kind;
+            ch.style.rounded_bars = rounded;
+            let _ = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let shapes = build_chart_shapes(&painter, rect, &ch);
+                let bars: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.fill == rgb(bar_col) => Some(r),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!bars.is_empty());
+                for b in bars {
+                    assert_eq!(
+                        b.corner_radius,
+                        egui::CornerRadius::ZERO,
+                        "{kind:?} (rounded={rounded}) must have square corners"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn card_shadow_uses_diffused_blur_and_is_suppressed_in_high_contrast() {
+        let _env = crate::test_env::TestEnv::new("chart-diffused-card-shadow");
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 260.0));
+        let mut chart = sample_label_test_chart(ChartKind::Column);
+        chart.style.show_card_shadow = true;
+        chart.style.transparent_bg = false;
+
+        for app_th in [crate::theme::AppTheme::Light, crate::theme::AppTheme::Dark] {
+            crate::theme::set_current_theme(app_th);
+            let _ = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let shapes = build_chart_shapes(&painter, rect, &chart);
+                let blurred_shadows: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.blur_width > 0.0 => Some(r),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    blurred_shadows.len(),
+                    1,
+                    "{app_th:?} must emit exactly 1 real diffused card shadow shape"
+                );
+            });
+        }
+
+        crate::theme::set_current_theme(crate::theme::AppTheme::HighContrast);
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let shapes = build_chart_shapes(&painter, rect, &chart);
+            let any_shadow = shapes
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.blur_width > 0.0));
+            assert!(
+                !any_shadow,
+                "HighContrast must emit zero card shadow shapes"
+            );
+        });
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn typography_hierarchy_synchronizes_layout_and_prevents_clipping() {
+        let _env = crate::test_env::TestEnv::new("chart-typography-hierarchy");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 280.0));
+        let mut chart = sample_label_test_chart(ChartKind::Column);
+        chart.title = "Quarterly Revenue and Operating Margin Overview 2026".into();
+        chart.subtitle = "Unit: USD Millions · Consolidated".into();
+        chart.legend = true;
+        chart.legend_pos = "b".into();
+        chart.analytics.show_growth_badge = true;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let title_f = chart_title_font(Some(ctx));
+            let sub_f = chart_subtitle_font();
+            let leg_f = chart_legend_font(Some(ctx));
+            assert_ne!(
+                title_f.family, sub_f.family,
+                "chart main title must use ui_bold_in family distinct from regular subtitle"
+            );
+            assert!(title_f.size > sub_f.size);
+            assert_ne!(
+                leg_f.family, sub_f.family,
+                "legend font must use medium_in weight distinct from regular proportional"
+            );
+
+            let layout = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let shapes = build_chart_shapes(&painter, rect, &chart);
+            let title_rect = layout.title_rect.expect("title rect present");
+            // Every rendered text shape must stay horizontally within the card rect (zero overflow)
+            for sh in &shapes {
+                if let egui::Shape::Text(t) = sh {
+                    let b = t.visual_bounding_rect();
+                    assert!(
+                        b.min.x >= rect.min.x - 1.0 && b.max.x <= rect.max.x + 1.0,
+                        "text {:?} overflowed card horizontally: {:?} vs {:?}",
+                        t.galley.text(),
+                        b,
+                        rect
+                    );
+                }
+            }
+            assert!(
+                layout.plot.min.y > title_rect.max.y,
+                "plot must start strictly below title_rect"
+            );
+        });
+    }
+
+    #[test]
+    fn interactive_series_focus_dims_non_hovered_series_on_legend_and_plot_hover() {
+        let _env = crate::test_env::TestEnv::new("chart-interactive-series-focus");
+        crate::theme::set_current_theme(crate::theme::AppTheme::HighContrast);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 320.0));
+        let c0 = [37, 99, 235];
+        let c1 = [245, 158, 11];
+        let mut chart = Chart {
+            kind: ChartKind::Column,
+            title: "Focus Demo".into(),
+            legend: true,
+            legend_pos: "t".into(),
+            series: vec![
+                Series {
+                    name: "Alpha".into(),
+                    cats: vec!["Q1".into(), "Q2".into()],
+                    vals: vec![100.0, 140.0],
+                    color: Some(c0),
+                    ..Default::default()
+                },
+                Series {
+                    name: "Beta".into(),
+                    cats: vec!["Q1".into(), "Q2".into()],
+                    vals: vec![80.0, 120.0],
+                    color: Some(c1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        chart.style.rounded_bars = true;
+
+        // 1) Hover legend entry 0 -> Series 0 full opacity, Series 1 dimmed (alpha < 255)
+        let _ = ctx.run(Default::default(), |ctx| {
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("focus_leg_test"));
+            let painter = ctx.layer_painter(layer);
+            let layout = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let leg0_pt = layout.legend_items[0].rect.center();
+            let out = paint_chart_interactive_overlay(
+                &painter,
+                rect,
+                &chart,
+                Some(leg0_pt),
+                None,
+                None,
+                false,
+                DateSystem::D1900,
+            );
+            assert!(out.hovered);
+            let shapes: Vec<egui::Shape> = ctx.graphics(|g| {
+                g.get(layer)
+                    .map(|l| l.all_entries().map(|e| e.shape.clone()).collect())
+                    .unwrap_or_default()
+            });
+            let mut saw_full_c0 = false;
+            let mut saw_dimmed_c1 = false;
+            let dim_c1 = rgb(c1).gamma_multiply(
+                SeriesFocus {
+                    target: HoverFocusTarget::Series(0),
+                    t: 1.0,
+                }
+                .dim_factor(),
+            );
+            for sh in &shapes {
+                if let egui::Shape::Rect(r) = sh {
+                    if r.fill == rgb(c0) {
+                        saw_full_c0 = true;
+                    }
+                    if r.fill == dim_c1 && r.fill.a() < 255 && r.fill.a() > 0 {
+                        saw_dimmed_c1 = true;
+                    }
+                }
+            }
+            assert!(saw_full_c0, "hovered series 0 must render at full opacity");
+            assert!(saw_dimmed_c1, "non-hovered series 1 must render with reduced alpha");
+        });
+
+        // 2) Hover directly over Series 1 bar in plot -> Series 1 full opacity, Series 0 dimmed
+        let _ = ctx.run(Default::default(), |ctx| {
+            let base_painter = ctx.layer_painter(egui::LayerId::background());
+            let base_shapes = build_chart_shapes(&base_painter, rect, &chart);
+            let s1_bar_center = base_shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == rgb(c1) => Some(r.rect.center()),
+                    _ => None,
+                })
+                .expect("series 1 bar center");
+
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("focus_plot_test"));
+            let painter = ctx.layer_painter(layer);
+            let out = paint_chart_interactive_overlay(
+                &painter,
+                rect,
+                &chart,
+                Some(s1_bar_center),
+                None,
+                None,
+                false,
+                DateSystem::D1900,
+            );
+            assert!(out.hovered);
+            let shapes: Vec<egui::Shape> = ctx.graphics(|g| {
+                g.get(layer)
+                    .map(|l| l.all_entries().map(|e| e.shape.clone()).collect())
+                    .unwrap_or_default()
+            });
+            let dim_c0 = rgb(c0).gamma_multiply(
+                SeriesFocus {
+                    target: HoverFocusTarget::Series(1),
+                    t: 1.0,
+                }
+                .dim_factor(),
+            );
+            let mut saw_full_c1 = false;
+            let mut saw_dimmed_c0 = false;
+            for sh in &shapes {
+                if let egui::Shape::Rect(r) = sh {
+                    if r.fill == rgb(c1) {
+                        saw_full_c1 = true;
+                    }
+                    if r.fill == dim_c0 && r.fill.a() < 255 && r.fill.a() > 0 {
+                        saw_dimmed_c0 = true;
+                    }
+                }
+            }
+            assert!(saw_full_c1, "plot-hovered series 1 must render at full opacity");
+            assert!(saw_dimmed_c0, "non-hovered series 0 must render with reduced alpha");
+        });
+
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn dark_and_high_contrast_adapt_all_light_chart_themes_preserving_darkbi_and_export() {
+        let _env = crate::test_env::TestEnv::new("chart-dark-mode-all-themes");
+        let lum = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+
+        // Light / EyeCare must keep every theme verbatim
+        for app_th in [crate::theme::AppTheme::Light, crate::theme::AppTheme::EyeCare] {
+            crate::theme::set_current_theme(app_th);
+            for &tid in ChartThemeId::all() {
+                let raw = theme_spec(tid);
+                let eff = effective_chart_theme_for_id(tid, false);
+                assert_eq!(eff.bg, raw.bg, "{app_th:?} {tid:?} bg must stay untouched");
+                assert_eq!(eff.plot_bg, raw.plot_bg);
+                assert_eq!(eff.title_fg, raw.title_fg);
+                assert_eq!(eff.palette, raw.palette);
+            }
+        }
+
+        // Dark & HighContrast must adapt all 7 light themes while keeping DarkBi & SVG export untouched
+        let mut svg_sample = sample_label_test_chart(ChartKind::Column);
+        svg_sample.style.theme = ChartThemeId::Financial;
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let svg_light = sheetcore::chart_svg::render_chart_svg(&svg_sample, 640.0, 400.0, DateSystem::D1900);
+
+        for app_th in [crate::theme::AppTheme::Dark, crate::theme::AppTheme::HighContrast] {
+            crate::theme::set_current_theme(app_th);
+            for transparent in [false, true] {
+                for &tid in ChartThemeId::all() {
+                    let raw = theme_spec(tid);
+                    let eff = effective_chart_theme_for_id(tid, transparent);
+                    if tid == ChartThemeId::DarkBi {
+                        assert_eq!(eff.bg, raw.bg, "DarkBi must stay untouched in {app_th:?}");
+                        assert_eq!(eff.plot_bg, raw.plot_bg);
+                        assert_eq!(eff.grid, raw.grid);
+                        assert_eq!(eff.title_fg, raw.title_fg);
+                        assert_eq!(eff.palette, raw.palette);
+                    } else {
+                        assert!(eff.is_dark, "{tid:?} must adapt to is_dark=true in {app_th:?}");
+                        assert!(
+                            lum(eff.bg) < 60.0 && lum(eff.plot_bg) < 60.0,
+                            "{tid:?} (transparent={transparent}) in {app_th:?} must use dark surfaces: bg={:?} plot={:?}",
+                            eff.bg,
+                            eff.plot_bg
+                        );
+                        assert!(
+                            lum(eff.title_fg) > 200.0 && lum(eff.text_fg) > 200.0,
+                            "{tid:?} in {app_th:?} must use crisp light text: title={:?} text={:?}",
+                            eff.title_fg,
+                            eff.text_fg
+                        );
+                        for (pi, &pc) in eff.palette.iter().enumerate() {
+                            assert!(
+                                lum(pc) >= 95.0,
+                                "{tid:?} palette[{pi}]={pc:?} too dark on {app_th:?} canvas (lum={:.1})",
+                                lum(pc)
+                            );
+                        }
+                    }
+                }
+            }
+            let svg_dark = sheetcore::chart_svg::render_chart_svg(&svg_sample, 640.0, 400.0, DateSystem::D1900);
+            assert_eq!(
+                svg_light, svg_dark,
+                "SVG export must remain pure and unaffected by {app_th:?}"
+            );
+        }
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
     }
 }

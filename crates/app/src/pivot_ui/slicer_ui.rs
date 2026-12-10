@@ -34,13 +34,13 @@ pub(crate) struct PivotReportConnectionsDialog {
     pub candidates: Vec<(u64, String, String, bool)>,
 }
 
-const SLICER_STYLE_NAMES: [&str; 6] = [
-    "商务蓝",
-    "翡翠绿",
-    "暖阳橙",
-    "石墨灰",
-    "深邃蓝",
-    "玫红",
+const SLICER_STYLE_NAMES: [(&str, &str); 6] = [
+    ("钴蓝", "Cobalt"),
+    ("翡翠绿", "Emerald"),
+    ("暖阳橙", "Amber"),
+    ("石墨灰", "Slate"),
+    ("靛蓝", "Indigo"),
+    ("青碧", "Teal"),
 ];
 
 fn slicer_preset_colors(
@@ -53,25 +53,31 @@ fn slicer_preset_colors(
     }
     let dark = pal.theme.is_dark();
     let accent = match (preset, dark) {
-        (1, false) => Color32::from_rgb(33, 115, 70),
-        (1, true) => Color32::from_rgb(52, 199, 134),
-        (2, false) => Color32::from_rgb(217, 119, 6),
-        (2, true) => Color32::from_rgb(245, 176, 65),
+        // 1: Emerald (CELLAN 翡翠绿)
+        (1, false) => Color32::from_rgb(4, 120, 87),
+        (1, true) => Color32::from_rgb(52, 211, 153),
+        // 2: Warm Amber (暖阳橙)
+        (2, false) => Color32::from_rgb(180, 83, 9),
+        (2, true) => Color32::from_rgb(251, 191, 36),
+        // 3: Graphite Slate (石墨灰)
         (3, false) => Color32::from_rgb(71, 85, 105),
         (3, true) => Color32::from_rgb(148, 163, 184),
-        (4, false) => Color32::from_rgb(31, 69, 138),
-        (4, true) => Color32::from_rgb(112, 164, 248),
-        (5, false) => Color32::from_rgb(190, 24, 93),
-        (5, true) => Color32::from_rgb(244, 114, 182),
-        (_, false) => Color32::from_rgb(47, 110, 196),
+        // 4: Indigo (CELLAN 靛蓝)
+        (4, false) => Color32::from_rgb(79, 70, 229),
+        (4, true) => Color32::from_rgb(129, 140, 248),
+        // 5: Teal (CELLAN 青碧)
+        (5, false) => Color32::from_rgb(15, 118, 110),
+        (5, true) => Color32::from_rgb(45, 212, 191),
+        // 0 / default: Cobalt (CELLAN 钴蓝)
+        (_, false) => Color32::from_rgb(37, 99, 235),
         (_, true) => Color32::from_rgb(96, 165, 250),
     };
     let header_bg = pal
         .surface_subtle()
-        .lerp_to_gamma(accent, if dark { 0.16 } else { 0.12 });
+        .lerp_to_gamma(accent, if dark { 0.16 } else { 0.11 });
     let active_fill = pal
         .card_bg
-        .lerp_to_gamma(accent, if dark { 0.24 } else { 0.16 });
+        .lerp_to_gamma(accent, if dark { 0.24 } else { 0.15 });
     let active_fg = if dark { pal.text } else { accent };
     (accent, header_bg, active_fill, active_fg)
 }
@@ -359,84 +365,164 @@ impl SheetApp {
         } else {
             crate::i18n::pick("切片器设置", "Slicer Settings")
         };
-        ui_kit::window(ctx, win_title, 380.0)
+        let pal = theme::palette();
+        ui_kit::window(ctx, win_title, 412.0)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                egui::Grid::new("pivot_slicer_cfg_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(crate::i18n::pick("标题：", "Caption:"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.title).desired_width(220.0),
-                        );
-                        ui.end_row();
+                ui.spacing_mut().item_spacing.y = 8.0;
 
-                        if !dlg.timeline {
-                            ui.label(crate::i18n::pick("按钮列数：", "Columns:"));
-                            let mut c = dlg.columns.max(1) as u32;
-                            if ui.add(egui::DragValue::new(&mut c).range(1..=6)).changed() {
-                                dlg.columns = c as u8;
+                // 卡片 1：常规属性（标题与列数）
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        crate::i18n::pick("常规设置", "General"),
+                    );
+                    egui::Grid::new("pivot_slicer_cfg_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(crate::i18n::pick("标题：", "Caption:"));
+                            let title_resp = ui_kit::singleline_input(
+                                ui,
+                                &mut dlg.title,
+                                236.0,
+                                crate::i18n::pick("输入控件标题", "Enter caption"),
+                            );
+                            if ui_kit::text_edit_enter_submitted(ui, &title_resp) {
+                                apply = true;
                             }
                             ui.end_row();
-                        }
 
-                        ui.label(crate::i18n::pick("样式配色：", "Style:"));
-                        let pal = theme::palette();
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, name) in SLICER_STYLE_NAMES.iter().enumerate() {
-                                let (acc, _, _, _) = slicer_preset_colors(i as u8, pal);
-                                let selected = dlg.style_preset == i as u8;
-                                let sel_fg = if pal.theme == theme::AppTheme::HighContrast {
-                                    pal.on_accent()
-                                } else if pal.theme.is_dark() {
-                                    Color32::from_rgb(14, 18, 24)
-                                } else {
-                                    Color32::WHITE
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(crate::i18n::tr(name))
-                                        .size(11.0)
-                                        .color(if selected { sel_fg } else { acc }),
-                                )
-                                .fill(if selected { acc } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(1.0_f32, acc))
-                                .corner_radius(4.0);
-                                if ui.add(btn).clicked() {
-                                    dlg.style_preset = i as u8;
+                            if !dlg.timeline {
+                                ui.label(crate::i18n::pick("按钮列数：", "Columns:"));
+                                let mut c = dlg.columns.max(1) as u32;
+                                if ui.add(egui::DragValue::new(&mut c).range(1..=6)).changed() {
+                                    dlg.columns = c as u8;
                                 }
+                                ui.end_row();
                             }
                         });
-                        ui.end_row();
+                });
+
+                // 卡片 2：CELLAN 现代主题色板
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        crate::i18n::pick("样式配色", "Color Style"),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (i, (zh, en)) in SLICER_STYLE_NAMES.iter().enumerate() {
+                            let (acc, _, _, _) = slicer_preset_colors(i as u8, pal);
+                            let selected = dlg.style_preset == i as u8;
+                            let sel_fg = if pal.theme == theme::AppTheme::HighContrast {
+                                pal.on_accent()
+                            } else if pal.theme.is_dark() {
+                                Color32::from_rgb(14, 18, 24)
+                            } else {
+                                Color32::WHITE
+                            };
+                            let label = crate::i18n::pick(zh, en);
+                            let font = if selected {
+                                ui_kit::medium_in(ui.ctx(), 11.5)
+                            } else {
+                                FontId::proportional(11.5)
+                            };
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(label.to_string(), font.clone(), pal.text)
+                                .size()
+                                .x;
+                            let chip_w = (text_w + 26.0).max(66.0);
+                            let (chip_r, chip_resp) =
+                                ui.allocate_exact_size(Vec2::new(chip_w, 25.0), Sense::click());
+                            if chip_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let fill = if selected {
+                                acc
+                            } else if chip_resp.hovered() {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            let border = if selected {
+                                acc
+                            } else if chip_resp.hovered() {
+                                acc
+                            } else {
+                                pal.card_border
+                            };
+                            ui.painter().rect(
+                                chip_r,
+                                5.0,
+                                fill,
+                                Stroke::new(if selected { 1.4_f32 } else { 1.0_f32 }, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let dot_c = Pos2::new(chip_r.left() + 10.0, chip_r.center().y);
+                            ui.painter().circle_filled(
+                                dot_c,
+                                4.0,
+                                if selected { sel_fg } else { acc },
+                            );
+                            ui.painter().text(
+                                Pos2::new(chip_r.left() + 19.0, chip_r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                font,
+                                if selected { sel_fg } else { pal.text },
+                            );
+                            if chip_resp.clicked() {
+                                dlg.style_preset = i as u8;
+                            }
+                        }
                     });
+                });
 
-                ui.add_space(6.0);
-                if ui_kit::secondary_button(
-                    ui,
-                    crate::i18n::pick(
-                        "报表连接…（绑定多张同源透视表）",
-                        "Report Connections… (Link Multiple PivotTables)",
-                    ),
-                )
-                .clicked()
-                {
-                    open_connections = true;
-                }
+                // 卡片 3：跨透视表报表连接
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        crate::i18n::pick("报表连接", "Report Connections"),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::i18n::pick(
+                            "可将此控件联动绑定至多张同源数据透视表。",
+                            "Link this control to filter multiple PivotTables sharing the same source.",
+                        ))
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
+                    if ui_kit::secondary_button(
+                        ui,
+                        crate::i18n::pick(
+                            "管理报表连接…",
+                            "Manage Report Connections…",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        open_connections = true;
+                    }
+                });
 
-                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
-                    ui,
-                    crate::i18n::pick("确定", "OK"),
-                    true,
-                    crate::i18n::pick("取消", "Cancel"),
-                );
-                if ok_clicked {
-                    apply = true;
-                }
-                if cancel_clicked {
-                    close_now = true;
-                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, crate::i18n::pick("确定", "OK")).clicked() {
+                        apply = true;
+                    }
+                });
             });
 
         if open_connections {
@@ -509,49 +595,84 @@ impl SheetApp {
         } else {
             format!("报表连接（{}）", dlg.slicer_title)
         };
-        ui_kit::window(ctx, &rc_title, 420.0)
+        let pal = theme::palette();
+        ui_kit::window(ctx, &rc_title, 440.0)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(crate::i18n::pick(
-                    "勾选要由该切片器/日程表联动筛选的同源数据透视表：",
-                    "Select PivotTables with the same data source to connect:",
-                ));
-                ui.add_space(6.0);
-                ui_kit::scroll_list_frame(ui, "prc_pivots_list", 180.0, |ui| {
-                    for (pid, pname, sh_name, checked) in &mut dlg.candidates {
-                        let is_host = *pid == dlg.host_pivot_id;
-                        ui.add_enabled_ui(!is_host, |ui| {
-                            ui.checkbox(
-                                checked,
-                                if crate::i18n::is_en() {
-                                    format!(
-                                        "{pname} (Sheet: {sh_name}){}",
-                                        if is_host { " [Host]" } else { "" }
-                                    )
-                                } else {
-                                    format!(
-                                        "{pname}（工作表：{sh_name}）{}",
-                                        if is_host { " [宿主]" } else { "" }
-                                    )
-                                },
-                            );
-                        });
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(
+                        ui,
+                        crate::i18n::pick("同源数据透视表", "Connected PivotTables"),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::i18n::pick(
+                            "勾选要由该切片器/日程表联动筛选的同源数据透视表：",
+                            "Select PivotTables with the same data source to connect:",
+                        ))
+                        .size(11.5)
+                        .color(pal.text_weak),
+                    );
+                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                        let list_w = ui.available_width().max(120.0);
+                        ui.set_min_width(list_w);
+                        ui.set_max_width(list_w);
+                        let base_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("prc_pivots_list")
+                            .max_height(180.0)
+                            .min_scrolled_height(120.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = base_widgets;
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if dlg.candidates.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "暂无可连接的同源数据透视表",
+                                            "No PivotTables with the same data source available",
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_weak),
+                                    );
+                                }
+                                for (pid, pname, sh_name, checked) in &mut dlg.candidates {
+                                    let is_host = *pid == dlg.host_pivot_id;
+                                    let row_lbl = if crate::i18n::is_en() {
+                                        format!(
+                                            "{pname} (Sheet: {sh_name}){}",
+                                            if is_host { " [Host]" } else { "" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "{pname}（工作表：{sh_name}）{}",
+                                            if is_host { " [宿主]" } else { "" }
+                                        )
+                                    };
+                                    let row_w = ui.available_width().max(120.0);
+                                    let resp = ui_kit::check_row(ui, &row_lbl, *checked, !is_host, row_w);
+                                    if !is_host && resp.clicked() {
+                                        *checked = !*checked;
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, crate::i18n::pick("确定", "OK")).clicked() {
+                        apply = true;
                     }
                 });
-                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
-                    ui,
-                    crate::i18n::pick("确定", "OK"),
-                    true,
-                    crate::i18n::pick("取消", "Cancel"),
-                );
-                if ok_clicked {
-                    apply = true;
-                }
-                if cancel_clicked {
-                    close_now = true;
-                }
             });
 
         if apply {
@@ -643,16 +764,16 @@ impl SheetApp {
                         if let Some((_, _, _, vis)) = grid_anchor {
                             ui.set_clip_rect(vis);
                         }
+                        let card_border = if pal.theme == theme::AppTheme::HighContrast {
+                            pal.card_border
+                        } else {
+                            accent.gamma_multiply(0.55)
+                        };
                         egui::Frame::NONE
                             .fill(pal.card_bg)
-                            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
+                            .stroke(Stroke::new(1.0_f32, card_border))
                             .corner_radius(7.0)
-                            .shadow(egui::epaint::Shadow {
-                                offset: [0, 2],
-                                blur: 8,
-                                spread: 0,
-                                color: pal.shadow_color(),
-                            })
+                            .shadow(ui_kit::card_shadow(pal, 8, 2))
                             .inner_margin(egui::Margin::same(0))
                             .show(ui, |ui| {
                                 ui.set_width(card_w);
@@ -775,7 +896,7 @@ impl SheetApp {
                                         clr_rect.center(),
                                         Align2::CENTER_CENTER,
                                         crate::i18n::pick("清除", "Clear"),
-                                        FontId::proportional(11.0),
+                                        ui_kit::medium_in(ui.ctx(), 11.0),
                                         accent,
                                     );
                                 }
@@ -821,7 +942,11 @@ impl SheetApp {
                                         ms_rect.center(),
                                         Align2::CENTER_CENTER,
                                         crate::i18n::pick("多选", "Multi"),
-                                        FontId::proportional(11.0),
+                                        if sl.multi_select {
+                                            ui_kit::medium_in(ui.ctx(), 11.0)
+                                        } else {
+                                            FontId::proportional(11.0)
+                                        },
                                         if sl.multi_select {
                                             active_fg
                                         } else {
@@ -841,7 +966,7 @@ impl SheetApp {
                                     Pos2::new(trect.left() + 10.0, trect.center().y),
                                     Align2::LEFT_CENTER,
                                     &sl.title,
-                                    FontId::proportional(12.0),
+                                    ui_kit::medium_in(ui.ctx(), 12.0),
                                     pal.text,
                                 );
                                 if tresp.drag_started() && !blocked {
@@ -1649,5 +1774,74 @@ mod tests {
         let a3 = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
         assert!(!std::sync::Arc::ptr_eq(&a1, &a3));
         assert!(a3.iter().any(|it| it.key == "ITEM_UPDATED"));
+    }
+
+    #[test]
+    fn slicer_presets_harmony_shadow_and_ui_kit_dialogs_render_across_themes() {
+        let _env = crate::test_env::TestEnv::new("slicer-presets-and-dialogs");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 1) Verify CELLAN modern preset accents (Cobalt / Emerald / Amber / Slate / Indigo / Teal)
+        let light_pal = theme::palette_for(theme::AppTheme::Light);
+        let dark_pal = theme::palette_for(theme::AppTheme::Dark);
+        let hc_pal = theme::palette_for(theme::AppTheme::HighContrast);
+        assert_eq!(slicer_preset_colors(0, light_pal).0, Color32::from_rgb(37, 99, 235));
+        assert_eq!(slicer_preset_colors(1, light_pal).0, Color32::from_rgb(4, 120, 87));
+        assert_eq!(slicer_preset_colors(4, light_pal).0, Color32::from_rgb(79, 70, 229));
+        assert_eq!(slicer_preset_colors(5, light_pal).0, Color32::from_rgb(15, 118, 110));
+        for p in 0..6u8 {
+            let (la, _, _, _) = slicer_preset_colors(p, light_pal);
+            let (da, _, _, _) = slicer_preset_colors(p, dark_pal);
+            assert_ne!(la, da, "preset {p} must have distinct dark-mode luminance");
+            let (ha, _, _, _) = slicer_preset_colors(p, hc_pal);
+            assert_eq!(ha, hc_pal.accent, "HighContrast preset {p} must use palette accent");
+        }
+        assert_eq!(
+            ui_kit::card_shadow(hc_pal, 8, 2),
+            egui::epaint::Shadow::NONE,
+            "HighContrast slicer card shadow must be Shadow::NONE"
+        );
+
+        // 2) Render slicer settings (both slicer & timeline) and report connections dialogs across all themes
+        let raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        for th in theme::AppTheme::ALL {
+            theme::apply_app_theme(&ctx, th);
+            for timeline in [false, true] {
+                app.pivot_ui.slicer_settings_dialog = Some(PivotSlicerSettingsDialog {
+                    pivot_id: 1,
+                    slicer_id: 10,
+                    title: if timeline { "日期".into() } else { "地区".into() },
+                    columns: 2,
+                    style_preset: 4,
+                    timeline,
+                });
+                let _ = ctx.run(raw(), |ctx| {
+                    app.draw_pivot_slicer_settings_dialog(ctx);
+                });
+                assert!(app.pivot_ui.slicer_settings_dialog.is_some());
+            }
+            app.pivot_ui.slicer_settings_dialog = None;
+
+            app.pivot_ui.report_connections_dialog = Some(PivotReportConnectionsDialog {
+                host_pivot_id: 1,
+                slicer_id: 10,
+                slicer_title: "地区".into(),
+                candidates: vec![
+                    (1, "透视表1".into(), "Sheet1".into(), true),
+                    (2, "透视表2".into(), "Sheet2".into(), false),
+                ],
+            });
+            let _ = ctx.run(raw(), |ctx| {
+                app.draw_pivot_report_connections_dialog(ctx);
+            });
+            assert!(app.pivot_ui.report_connections_dialog.is_some());
+            app.pivot_ui.report_connections_dialog = None;
+        }
+        theme::apply_app_theme(&ctx, theme::AppTheme::Light);
     }
 }
