@@ -2204,6 +2204,7 @@ pub(crate) fn verify_biff8_stream(stream: &[u8]) -> Result<()> {
                     depth -= 1;
                 } else if depth == 1 {
                     saw_eof = true;
+                    p = be;
                     break;
                 }
             } else if is_ws && depth == 1 {
@@ -2235,6 +2236,23 @@ pub(crate) fn verify_biff8_stream(stream: &[u8]) -> Result<()> {
         if is_ws && !saw_eof {
             bail!("工作表子流截断或缺少 EOF");
         }
+        // Validate any trailing records after the worksheet EOF (allowing zero padding).
+        while p < limit {
+            if stream[p..limit].iter().all(|&b| b == 0) {
+                break;
+            }
+            if p + 4 > limit {
+                bail!("保存产物 XLS BIFF 记录头被截断（偏移 {p}）");
+            }
+            let rlen = u16le(stream, p + 2).unwrap() as usize;
+            if rlen > 8224 {
+                bail!("保存产物 XLS 含超长 BIFF 记录（{rlen} > 8224 字节）");
+            }
+            if p + 4 + rlen > limit {
+                bail!("保存产物 XLS BIFF 记录体被截断（偏移 {p}，长度 {rlen}）");
+            }
+            p += 4 + rlen;
+        }
     }
     Ok(())
 }
@@ -2251,6 +2269,18 @@ pub fn load_biff_fast_stream(
         .ok_or_else(|| anyhow::anyhow!("不是 BIFF8 工作簿或没有普通工作表"))
 }
 
+/// 增量写回复核专用：在全流边界校验的前提下仅深度解析被修改的工作表（`sheet_mask[wi] == true`），
+/// 跳过未改动工作表的单元格与公式解码（调用方已通过 `actual == expected_stream` 及 `verify_biff8_stream` 证明其余工作表原样完整）。
+pub(crate) fn load_biff_fast_stream_filtered(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    sheet_mask: Option<&[bool]>,
+) -> Result<BiffLoadResult> {
+    read_biff8_masked(path, stream, has_vba, None, false, sheet_mask)?
+        .ok_or_else(|| anyhow::anyhow!("不是 BIFF8 工作簿或没有普通工作表"))
+}
+
 /// Only unsupported input may go on to a compatibility reader. A recognized
 /// workbook with broken record boundaries returns its original parse error.
 pub(crate) fn try_load_biff8(
@@ -2259,22 +2289,23 @@ pub(crate) fn try_load_biff8(
     has_vba: bool,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<BiffLoadResult>> {
-    read_biff8(path, stream, has_vba, cancelled, false)
+    read_biff8_masked(path, stream, has_vba, cancelled, false, None)
 }
 
 /// For staged saves, keep even ordinary run fonts so a user can explicitly
 /// remove the last unmodeled attribute and still have the resulting FONT verified.
 pub(crate) fn read_biff8_character_fonts(path: &Path, stream: &[u8]) -> Result<Workbook> {
-    Ok(read_biff8(path, stream, false, None, true)?
+    Ok(read_biff8_masked(path, stream, false, None, true, None)?
         .context("未找到 BIFF8 工作簿")?.workbook)
 }
 
-fn read_biff8(
+fn read_biff8_masked(
     path: &Path,
     stream: &[u8],
     has_vba: bool,
     cancelled: Option<&dyn Fn() -> bool>,
     retain_fonts: bool,
+    sheet_mask: Option<&[bool]>,
 ) -> Result<Option<BiffLoadResult>> {
     if !is_biff8_workbook(stream) {
         return Ok(None);
@@ -2659,7 +2690,9 @@ fn read_biff8(
             .unwrap_or(stream.len());
         check_sheet_bounds(start, limit, globals_end, stream.len())?;
         let ws_idx = all_slots[slot_idx].ws_idx;
-        if ws_idx.is_some() {
+        if let Some(wi) = ws_idx
+            && sheet_mask.is_none_or(|m| m.get(wi).copied().unwrap_or(true))
+        {
             ws_slot_count += 1;
             total_ws_bytes += limit.saturating_sub(start);
         }
@@ -2695,6 +2728,7 @@ fn read_biff8(
         let mut sheet_slots: Vec<Option<Sheet>> = wb.sheets.drain(..).map(Some).collect();
         for (slot_idx, &(start, limit, ws_idx)) in slot_bounds.iter().enumerate() {
             if let Some(wi) = ws_idx
+                && sheet_mask.is_none_or(|m| m.get(wi).copied().unwrap_or(true))
                 && let Some(sh) = sheet_slots[wi].take()
             {
                 ws_tasks.push((slot_idx, start, limit, wi, sh));
@@ -2756,7 +2790,15 @@ fn read_biff8(
             }
         });
 
-        let mut restored: Vec<Option<Sheet>> = (0..sheet_slots.len()).map(|_| None).collect();
+        let mut restored: Vec<Option<Sheet>> = sheet_slots
+            .into_iter()
+            .map(|opt| {
+                opt.map(|mut sh| {
+                    sh.loading = false;
+                    sh
+                })
+            })
+            .collect();
         for slot in out_slots {
             if let Some(res) = slot.into_inner().unwrap() {
                 let (slot_idx, wi, sh, pass_res) = res?;
@@ -2772,6 +2814,10 @@ fn read_biff8(
             }
             let Some(wi) = ws_idx else { continue };
             let sh = &mut wb.sheets[wi];
+            if sheet_mask.is_some_and(|m| !m.get(wi).copied().unwrap_or(true)) {
+                sh.loading = false;
+                continue;
+            }
             let pass_res = parse_biff_worksheet_slot(
                 &stream[..limit],
                 start,

@@ -1572,9 +1572,570 @@ impl ChartUndoEdit {
     }
 }
 
+/// Lossless columnar compaction for large single-sheet `PivotUndoEdit::deltas` (`> 256` unique cells).
+/// Preserves every `CellDelta` field (value, formula, before/after style, dynamic flags) bit-for-bit
+/// while storing numeric cells at ~8 B/cell instead of ~112 B/`CellDelta` (8–10x smaller in RAM).
+struct CompactCellDeltas {
+    sheet: usize,
+    before_cells: crate::store::Store,
+    after_cells: crate::store::Store,
+    before_styles: crate::store::CellStyles,
+    after_styles: crate::store::CellStyles,
+    coords: crate::model::CellJournal,
+    dynamic_tracked: crate::model::CellSet<CellRef>,
+    before_dynamic: crate::model::CellSet<CellRef>,
+    after_dynamic: crate::model::CellSet<CellRef>,
+    payload_bytes: usize,
+}
+
+impl CompactCellDeltas {
+    fn from_deltas(deltas: &[CellDelta]) -> Option<Self> {
+        if deltas.len() <= 256 {
+            return None;
+        }
+        let sheet = deltas.first()?.sheet;
+        if deltas.iter().any(|d| d.sheet != sheet) {
+            return None;
+        }
+        let mut coords = crate::model::CellJournal::default();
+        for d in deltas {
+            if !coords.insert(CellRef::new(d.row, d.col)) {
+                return None; // Preserve duplicate coordinates verbatim without compaction.
+            }
+        }
+        let mut before_cells = crate::store::Store::default();
+        let mut after_cells = crate::store::Store::default();
+        let mut before_styles = crate::store::CellStyles::default();
+        let mut after_styles = crate::store::CellStyles::default();
+        let mut dynamic_tracked = crate::model::CellSet::default();
+        let mut before_dynamic = crate::model::CellSet::default();
+        let mut after_dynamic = crate::model::CellSet::default();
+        let mut text_bytes = 0usize;
+        for d in deltas {
+            let key = CellRef::new(d.row, d.col);
+            if !d.before.is_blank() {
+                text_bytes += cell_heap_bytes(&d.before);
+                before_cells.set(d.row, d.col, d.before.clone());
+            }
+            if !d.after.is_blank() {
+                text_bytes += cell_heap_bytes(&d.after);
+                after_cells.set(d.row, d.col, d.after.clone());
+            }
+            if d.before_style != 0 {
+                before_styles.insert(key, d.before_style);
+            }
+            if d.after_style != 0 {
+                after_styles.insert(key, d.after_style);
+            }
+            if let Some((bd, ad)) = d.dynamic {
+                dynamic_tracked.insert(key);
+                if bd {
+                    before_dynamic.insert(key);
+                }
+                if ad {
+                    after_dynamic.insert(key);
+                }
+            }
+        }
+        let payload_bytes = before_cells.unique_payload_bytes()
+            + after_cells.unique_payload_bytes()
+            + before_styles.payload_bytes()
+            + after_styles.payload_bytes()
+            + coords.payload_bytes()
+            + text_bytes;
+        Some(Self {
+            sheet,
+            before_cells,
+            after_cells,
+            before_styles,
+            after_styles,
+            coords,
+            dynamic_tracked,
+            before_dynamic,
+            after_dynamic,
+            payload_bytes,
+        })
+    }
+
+    fn into_deltas(self) -> Vec<CellDelta> {
+        let mut out = Vec::with_capacity(self.coords.len());
+        let has_dyn = !self.dynamic_tracked.is_empty();
+        for key in self.coords.iter() {
+            let before = self
+                .before_cells
+                .get_view(key.row, key.col)
+                .map(|v| v.to_cow().into_owned())
+                .unwrap_or_default();
+            let after = self
+                .after_cells
+                .get_view(key.row, key.col)
+                .map(|v| v.to_cow().into_owned())
+                .unwrap_or_default();
+            let before_style = self.before_styles.get(&key).copied().unwrap_or(0);
+            let after_style = self.after_styles.get(&key).copied().unwrap_or(0);
+            let dynamic = if has_dyn && self.dynamic_tracked.contains(&key) {
+                Some((
+                    self.before_dynamic.contains(&key),
+                    self.after_dynamic.contains(&key),
+                ))
+            } else {
+                None
+            };
+            out.push(CellDelta {
+                sheet: self.sheet,
+                row: key.row,
+                col: key.col,
+                before,
+                after,
+                before_style,
+                after_style,
+                dynamic,
+            });
+        }
+        out
+    }
+}
+
+enum CompactPivotDeltas {
+    Compact(CompactCellDeltas),
+    Raw(Vec<CellDelta>),
+}
+
+/// Buried `TxDelta::Pivot` entry compacted in RAM: columnar cell deltas + `Arc`-deduplicated
+/// `PivotTableModel` snapshots across consecutive pivot operations. Always inflated lazily back
+/// to `Entry::Tx(TxDelta::Pivot)` when uncovered at the top of `done` or `undone`, preserving
+/// `peek_pivot_undo` and 100% lossless undo/redo fidelity.
+struct CompactPivotAction {
+    label: String,
+    focus: (usize, u32, u32),
+    by_site: u32,
+    relocation: Option<Box<PivotMoveEdit>>,
+    target_sheet: usize,
+    inserted_sheets: Vec<(usize, Sheet)>,
+    deltas: CompactPivotDeltas,
+    col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
+    linked_charts: Vec<PivotChartData>,
+    pivots_before: Vec<std::sync::Arc<crate::pivot_engine::PivotTableModel>>,
+    pivots_after: Vec<std::sync::Arc<crate::pivot_engine::PivotTableModel>>,
+    removed_before: Vec<String>,
+    removed_after: Vec<String>,
+}
+
+impl CompactPivotAction {
+    fn from_tx_action(
+        action: TxAction,
+        edit: PivotUndoEdit,
+        reuse_pool: &[std::sync::Arc<crate::pivot_engine::PivotTableModel>],
+    ) -> (Self, usize) {
+        let mut pool: Vec<std::sync::Arc<crate::pivot_engine::PivotTableModel>> =
+            reuse_pool.to_vec();
+        let mut intern_pivot = |m: crate::pivot_engine::PivotTableModel| -> std::sync::Arc<crate::pivot_engine::PivotTableModel> {
+            if let Some(existing) = pool.iter().find(|p| ***p == m) {
+                return std::sync::Arc::clone(existing);
+            }
+            let arc = std::sync::Arc::new(m);
+            pool.push(std::sync::Arc::clone(&arc));
+            arc
+        };
+        let mut pivots_before = Vec::with_capacity(edit.pivots_before.len());
+        for p in edit.pivots_before {
+            pivots_before.push(intern_pivot(p));
+        }
+        let mut pivots_after = Vec::with_capacity(edit.pivots_after.len());
+        for p in edit.pivots_after {
+            pivots_after.push(intern_pivot(p));
+        }
+        // Physical RAM shares identical PivotTableModels via `Arc`, while logical budget
+        // conservatively accounts for each entry's pivot references so FIFO eviction of an
+        // older entry never undercounts retained models in newer entries.
+        let pivot_budget_bytes: usize = pivots_before
+            .iter()
+            .chain(&pivots_after)
+            .map(|a| a.heap_bytes())
+            .sum();
+        let (deltas, delta_bytes) = if let Some(compact) = CompactCellDeltas::from_deltas(&edit.deltas) {
+            let b = compact.payload_bytes;
+            (CompactPivotDeltas::Compact(compact), b)
+        } else {
+            let mut raw = edit.deltas;
+            raw.shrink_to_fit();
+            let b = raw.capacity() * std::mem::size_of::<CellDelta>()
+                + raw
+                    .iter()
+                    .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
+                    .sum::<usize>();
+            (CompactPivotDeltas::Raw(raw), b)
+        };
+        let mut col_widths = edit.col_widths;
+        col_widths.shrink_to_fit();
+        let mut linked_charts = edit.linked_charts;
+        linked_charts.shrink_to_fit();
+        let mut inserted_sheets = edit.inserted_sheets;
+        inserted_sheets.shrink_to_fit();
+        let mut removed_before = edit.removed_before;
+        removed_before.shrink_to_fit();
+        let mut removed_after = edit.removed_after;
+        removed_after.shrink_to_fit();
+        let bytes = 512
+            + delta_bytes
+            + pivot_budget_bytes
+            + inserted_sheets
+                .iter()
+                .map(|(_, s)| s.allocated_bytes() + 1024)
+                .sum::<usize>()
+            + removed_before
+                .iter()
+                .chain(&removed_after)
+                .map(|s| std::mem::size_of::<String>() + s.capacity())
+                .sum::<usize>()
+            + edit
+                .relocation
+                .as_ref()
+                .map_or(0, |m| m.references.bytes() + m.annotations.payload_bytes())
+            + col_widths.capacity() * std::mem::size_of::<(u32, Option<f32>, Option<f32>)>()
+            + linked_charts
+                .iter()
+                .flat_map(|c| c.before.1.iter().chain(&c.after.1))
+                .map(|s| {
+                    256 + 8 * (s.vals.len() + s.xv.len() + s.sizes.len())
+                        + s.cats.iter().map(|v| 24 + v.len()).sum::<usize>()
+                })
+                .sum::<usize>();
+        (
+            Self {
+                label: action.label,
+                focus: action.focus,
+                by_site: action.by_site,
+                relocation: edit.relocation,
+                target_sheet: edit.target_sheet,
+                inserted_sheets,
+                deltas,
+                col_widths,
+                linked_charts,
+                pivots_before,
+                pivots_after,
+                removed_before,
+                removed_after,
+            },
+            bytes,
+        )
+    }
+
+    fn into_tx_action(self) -> TxAction {
+        let deltas = match self.deltas {
+            CompactPivotDeltas::Compact(c) => c.into_deltas(),
+            CompactPivotDeltas::Raw(r) => r,
+        };
+        let pivots_before: Vec<_> = self
+            .pivots_before
+            .into_iter()
+            .map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
+            .collect();
+        let pivots_after: Vec<_> = self
+            .pivots_after
+            .into_iter()
+            .map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
+            .collect();
+        TxAction {
+            label: self.label,
+            focus: self.focus,
+            by_site: self.by_site,
+            delta: crate::tx::TxDelta::Pivot(Box::new(PivotUndoEdit {
+                relocation: self.relocation,
+                target_sheet: self.target_sheet,
+                inserted_sheets: self.inserted_sheets,
+                deltas,
+                col_widths: self.col_widths,
+                linked_charts: self.linked_charts,
+                pivots_before,
+                pivots_after,
+                removed_before: self.removed_before,
+                removed_after: self.removed_after,
+            })),
+        }
+    }
+}
+
+fn textbox_heap_bytes(tb: &crate::textbox::TextBox) -> usize {
+    std::mem::size_of::<crate::textbox::TextBox>() + tb.text.capacity() + tb.name.capacity()
+}
+
+fn chart_heap_bytes(ch: &crate::charts::Chart) -> usize {
+    let series_b: usize = ch
+        .series
+        .iter()
+        .map(|s| {
+            std::mem::size_of::<crate::charts::Series>()
+                + s.name.capacity()
+                + s.name_ref.capacity()
+                + s.cat_ref.capacity()
+                + s.val_ref.capacity()
+                + s.size_ref.capacity()
+                + s.vals.capacity() * std::mem::size_of::<f64>()
+                + s.xv.capacity() * std::mem::size_of::<f64>()
+                + s.sizes.capacity() * std::mem::size_of::<f64>()
+                + s.cats.capacity() * std::mem::size_of::<String>()
+                + s.cats.iter().map(String::capacity).sum::<usize>()
+        })
+        .sum();
+    std::mem::size_of::<crate::charts::Chart>()
+        + ch.title.capacity()
+        + ch.legend_pos.capacity()
+        + ch.part.capacity()
+        + ch.drawing.capacity()
+        + ch.radar_style.capacity()
+        + series_b
+}
+
+enum ShapeDiffKind {
+    Replace(Vec<(usize, crate::textbox::TextBox, crate::textbox::TextBox)>),
+    Append(crate::textbox::TextBox),
+    Pop(crate::textbox::TextBox),
+}
+
+/// Compact diff representation for pure shape-only `Action`s (avoids cloning all 24x2 `TextBox`es
+/// on every shape drag/resize/recolor across long sessions).
+struct ShapeDiffAction {
+    label: String,
+    focus: (usize, u32, u32),
+    by_site: u32,
+    sheet: usize,
+    kind: ShapeDiffKind,
+}
+
+impl ShapeDiffAction {
+    fn from_action(action: &Action) -> Option<(Self, usize)> {
+        if !action.deltas.is_empty()
+            || action.snap_before.is_some()
+            || action.snap_after.is_some()
+            || action.merges.is_some()
+            || action.pictures.is_some()
+            || action.refresh_sizes.is_some()
+        {
+            return None;
+        }
+        let sh = action.shapes.as_ref()?;
+        let (kind, bytes) = if sh.before.len() == sh.after.len() {
+            let diffs: Vec<(usize, crate::textbox::TextBox, crate::textbox::TextBox)> = sh
+                .before
+                .iter()
+                .zip(&sh.after)
+                .enumerate()
+                .filter(|(_, (b, a))| b != a)
+                .map(|(i, (b, a))| (i, b.clone(), a.clone()))
+                .collect();
+            if diffs.is_empty() || diffs.len() * 2 >= sh.before.len() + sh.after.len() {
+                return None;
+            }
+            let bytes: usize = 64
+                + diffs
+                    .iter()
+                    .map(|(_, b, a)| {
+                        std::mem::size_of::<usize>() + textbox_heap_bytes(b) + textbox_heap_bytes(a)
+                    })
+                    .sum::<usize>();
+            (ShapeDiffKind::Replace(diffs), bytes)
+        } else if sh.before.len() + 1 == sh.after.len() && sh.after[..sh.before.len()] == sh.before[..] {
+            let added = sh.after.last()?.clone();
+            let bytes = 64 + textbox_heap_bytes(&added);
+            (ShapeDiffKind::Append(added), bytes)
+        } else if sh.after.len() + 1 == sh.before.len() && sh.before[..sh.after.len()] == sh.after[..] {
+            let removed = sh.before.last()?.clone();
+            let bytes = 64 + textbox_heap_bytes(&removed);
+            (ShapeDiffKind::Pop(removed), bytes)
+        } else {
+            return None;
+        };
+        Some((
+            Self {
+                label: action.label.clone(),
+                focus: action.focus,
+                by_site: action.by_site,
+                sheet: sh.sheet,
+                kind,
+            },
+            bytes,
+        ))
+    }
+
+    fn apply(&self, sheets: &mut [Sheet], redo: bool) -> Applied {
+        if let Some(sheet) = sheets.get_mut(self.sheet) {
+            match &self.kind {
+                ShapeDiffKind::Replace(diffs) => {
+                    for (idx, before, after) in diffs {
+                        if let Some(slot) = sheet.textboxes.get_mut(*idx) {
+                            *slot = if redo { after.clone() } else { before.clone() };
+                        }
+                    }
+                }
+                ShapeDiffKind::Append(tb) => {
+                    if redo {
+                        sheet.textboxes.push(tb.clone());
+                    } else {
+                        sheet.textboxes.pop();
+                    }
+                }
+                ShapeDiffKind::Pop(tb) => {
+                    if redo {
+                        sheet.textboxes.pop();
+                    } else {
+                        sheet.textboxes.push(tb.clone());
+                    }
+                }
+            }
+            sheet.textboxes_dirty = true;
+        }
+        Applied {
+            touched: Vec::new(),
+            label: self.label.clone(),
+            focus: self.focus,
+            skipped: 0,
+            structural: false,
+            coord_changed: false,
+            refresh_sizes: None,
+            style_changes: Vec::new(),
+            merge_changes: Vec::new(),
+            merge_conflict: false,
+            total_touched: 0,
+            recalc_journal: None,
+            style_only: false,
+        }
+    }
+}
+
+enum ChartDiffKind {
+    Replace(Vec<(usize, crate::charts::Chart, crate::charts::Chart)>),
+    Append(crate::charts::Chart),
+    Pop(crate::charts::Chart),
+}
+
+/// Compact diff representation for `TxDelta::Chart` (stores only changed/appended/removed charts
+/// instead of cloning all untouched charts and their cached `Series` arrays on every chart edit).
+struct ChartDiffAction {
+    label: String,
+    focus: (usize, u32, u32),
+    by_site: u32,
+    sheet: usize,
+    kind: ChartDiffKind,
+    deleted: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
+}
+
+impl ChartDiffAction {
+    fn from_edit(
+        label: String,
+        focus: (usize, u32, u32),
+        by_site: u32,
+        edit: &ChartUndoEdit,
+    ) -> Option<(Self, usize)> {
+        let b = edit.charts_before.as_slice();
+        let a = edit.charts_after.as_slice();
+        let (kind, mut bytes) = if b.len() == a.len() {
+            let diffs: Vec<(usize, crate::charts::Chart, crate::charts::Chart)> = b
+                .iter()
+                .zip(a)
+                .enumerate()
+                .filter(|(_, (cb, ca))| cb != ca)
+                .map(|(i, (cb, ca))| (i, cb.clone(), ca.clone()))
+                .collect();
+            if diffs.is_empty() || diffs.len() * 2 >= b.len() + a.len() {
+                return None;
+            }
+            let sz: usize = 128
+                + diffs
+                    .iter()
+                    .map(|(_, cb, ca)| std::mem::size_of::<usize>() + chart_heap_bytes(cb) + chart_heap_bytes(ca))
+                    .sum::<usize>();
+            (ChartDiffKind::Replace(diffs), sz)
+        } else if b.len() + 1 == a.len() && a[..b.len()] == b[..] {
+            let added = a.last()?.clone();
+            let sz = 128 + chart_heap_bytes(&added);
+            (ChartDiffKind::Append(added), sz)
+        } else if a.len() + 1 == b.len() && b[..a.len()] == a[..] {
+            let removed = b.last()?.clone();
+            let sz = 128 + chart_heap_bytes(&removed);
+            (ChartDiffKind::Pop(removed), sz)
+        } else {
+            return None;
+        };
+        let deleted = if edit.deleted_before != edit.deleted_after {
+            bytes += edit
+                .deleted_before
+                .iter()
+                .chain(&edit.deleted_after)
+                .map(|(x, y)| 48 + x.len() + y.len())
+                .sum::<usize>();
+            Some((edit.deleted_before.clone(), edit.deleted_after.clone()))
+        } else {
+            None
+        };
+        Some((
+            Self {
+                label,
+                focus,
+                by_site,
+                sheet: edit.sheet,
+                kind,
+                deleted,
+            },
+            bytes,
+        ))
+    }
+
+    fn apply(&self, wb: &mut Workbook, redo: bool) -> Applied {
+        if let Some(sh) = wb.sheets.get_mut(self.sheet) {
+            match &self.kind {
+                ChartDiffKind::Replace(diffs) => {
+                    for (idx, cb, ca) in diffs {
+                        if let Some(slot) = sh.charts.get_mut(*idx) {
+                            *slot = if redo { ca.clone() } else { cb.clone() };
+                        }
+                    }
+                }
+                ChartDiffKind::Append(ch) => {
+                    if redo {
+                        sh.charts.push(ch.clone());
+                    } else {
+                        sh.charts.pop();
+                    }
+                }
+                ChartDiffKind::Pop(ch) => {
+                    if redo {
+                        sh.charts.pop();
+                    } else {
+                        sh.charts.push(ch.clone());
+                    }
+                }
+            }
+            if let Some((ref db, ref da)) = self.deleted {
+                sh.deleted_charts = if redo { da.clone() } else { db.clone() };
+            }
+            sh.charts_dirty = true;
+        }
+        wb.dirty = true;
+        Applied {
+            touched: Vec::new(),
+            style_changes: Vec::new(),
+            label: self.label.clone(),
+            focus: self.focus,
+            skipped: 0,
+            structural: false,
+            coord_changed: false,
+            refresh_sizes: None,
+            merge_changes: Vec::new(),
+            merge_conflict: false,
+            total_touched: 0,
+            recalc_journal: None,
+            style_only: false,
+        }
+    }
+}
+
 enum Entry {
     Cells(EntryStamp, Action, Option<crate::data_tools::LinePermutation>, Option<ArrayEdit>, Option<NoteUndoEdit>),
     Tx(EntryStamp, TxAction),
+    CompactPivot(EntryStamp, Box<CompactPivotAction>),
+    ShapeDiff(EntryStamp, Box<ShapeDiffAction>),
+    ChartDiff(EntryStamp, Box<ChartDiffAction>),
     CowBatch(EntryStamp, Box<CowBatchAction>),
     NumericSort(EntryStamp, NumericSortAction),
 }
@@ -1586,6 +2147,9 @@ impl Entry {
         match self {
             Self::Cells(s, _, _, _, _)
             | Self::Tx(s, _)
+            | Self::CompactPivot(s, _)
+            | Self::ShapeDiff(s, _)
+            | Self::ChartDiff(s, _)
             | Self::CowBatch(s, _)
             | Self::NumericSort(s, _) => s,
         }
@@ -1595,6 +2159,9 @@ impl Entry {
         match self {
             Self::Cells(s, _, _, _, _)
             | Self::Tx(s, _)
+            | Self::CompactPivot(s, _)
+            | Self::ShapeDiff(s, _)
+            | Self::ChartDiff(s, _)
             | Self::CowBatch(s, _)
             | Self::NumericSort(s, _) => s,
         }
@@ -1673,6 +2240,9 @@ impl Entry {
     fn label(&self) -> &str {
         match self {
             Self::Tx(_, a) => &a.label,
+            Self::CompactPivot(_, a) => &a.label,
+            Self::ShapeDiff(_, a) => &a.label,
+            Self::ChartDiff(_, a) => &a.label,
             Self::Cells(_, a, _, _, _) => &a.label,
             Self::CowBatch(_, a) => &a.label,
             Self::NumericSort(_, a) => &a.label,
@@ -1681,6 +2251,9 @@ impl Entry {
     fn by_site(&self) -> u32 {
         match self {
             Self::Tx(_, a) => a.by_site,
+            Self::CompactPivot(_, a) => a.by_site,
+            Self::ShapeDiff(_, a) => a.by_site,
+            Self::ChartDiff(_, a) => a.by_site,
             Self::Cells(_, a, _, _, _) => a.by_site,
             Self::CowBatch(_, a) => a.by_site,
             Self::NumericSort(_, a) => a.by_site,
@@ -2538,26 +3111,352 @@ impl CowBatchAction {
         let mut before_dynamic = crate::model::CellSet::default();
         let mut after_dynamic = crate::model::CellSet::default();
 
-        let unique_order = action
+        let row_major = action
             .deltas
             .windows(2)
-            .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col))
-            || action
+            .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col));
+        let col_major = !row_major
+            && action
                 .deltas
                 .windows(2)
                 .all(|w| (w[0].col, w[0].row) < (w[1].col, w[1].row));
+        let unique_order = row_major || col_major;
 
-        let mut p_lo = u32::MAX;
-        let mut p_hi = 0u32;
-        if unique_order {
+        let (p_lo, p_hi) = if row_major {
+            (
+                action.deltas.first().unwrap().row / crate::store::PAGE_ROWS,
+                action.deltas.last().unwrap().row / crate::store::PAGE_ROWS,
+            )
+        } else if col_major {
+            let mut lo = u32::MAX;
+            let mut hi = 0u32;
             for d in &action.deltas {
                 let pi = d.row / crate::store::PAGE_ROWS;
-                p_lo = p_lo.min(pi);
-                p_hi = p_hi.max(pi);
+                lo = lo.min(pi);
+                hi = hi.max(pi);
             }
-        }
+            (lo, hi)
+        } else {
+            (u32::MAX, 0)
+        };
 
-        if unique_order && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+        if row_major && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+            // Contiguous per-page parallel slab builder: zero BTreeMap lookups and zero
+            // 500k intermediate `(ro, &Cell)` Vec allocations.
+            let mut page_slices: Vec<(u32, usize, usize)> = Vec::new();
+            let mut start = 0usize;
+            while start < action.deltas.len() {
+                let pi = action.deltas[start].row / crate::store::PAGE_ROWS;
+                let next_page_row = (pi + 1).saturating_mul(crate::store::PAGE_ROWS);
+                let end = start + action.deltas[start..].partition_point(|d| d.row < next_page_row);
+                page_slices.push((pi, start, end));
+                start = end;
+            }
+
+            struct PageColBuild {
+                col: u32,
+                before_slab: Option<crate::store::ColSlab>,
+                after_slab: Option<crate::store::ColSlab>,
+                before_len: usize,
+                after_len: usize,
+                before_mask: [u64; 4],
+                after_mask: [u64; 4],
+                before_hf: bool,
+                before_hqf: bool,
+                after_hf: bool,
+                after_hqf: bool,
+                cell_mask: [u64; 4],
+                style_mask: [u64; 4],
+                blank_style_mask: [u64; 4],
+            }
+            struct PageBuild {
+                pi: u32,
+                cols: Vec<PageColBuild>,
+                before_styles: Vec<(CellRef, u16)>,
+                after_styles: Vec<(CellRef, u16)>,
+                before_dynamic: Vec<CellRef>,
+                after_dynamic: Vec<CellRef>,
+                heap_text_bytes: usize,
+            }
+
+            #[inline]
+            fn push_cell_to_slab(
+                slab_opt: &mut Option<crate::store::ColSlab>,
+                mask: &mut [u64; 4],
+                len: &mut usize,
+                hf: &mut bool,
+                hqf: &mut bool,
+                ro: u32,
+                cell: &Cell,
+            ) {
+                let r = ro as usize;
+                mask[r / 64] |= 1u64 << (r % 64);
+                *len += 1;
+                if let Some(f) = cell.formula.as_deref() {
+                    *hf = true;
+                    if f.contains('!') {
+                        *hqf = true;
+                    }
+                }
+                let slab = slab_opt.get_or_insert_with(|| {
+                    if cell.formula.is_some() {
+                        crate::store::ColSlab::new_mixed()
+                    } else if matches!(cell.value, crate::model::Value::Number(_)) {
+                        crate::store::ColSlab::new_numbers()
+                    } else {
+                        crate::store::ColSlab::new_values()
+                    }
+                });
+                slab.set(ro, cell.clone());
+            }
+
+            let build_page = |pi: u32, slice: &[CellDelta]| -> PageBuild {
+                let mut cols: Vec<PageColBuild> = Vec::new();
+                let mut dense_col_idx = [u16::MAX; 256];
+                let mut sparse_col_idx: std::collections::HashMap<u32, usize> =
+                    std::collections::HashMap::new();
+                let mut b_styles = Vec::new();
+                let mut a_styles = Vec::new();
+                let mut b_dyn = Vec::new();
+                let mut a_dyn = Vec::new();
+                let mut text_b = 0usize;
+
+                for d in slice {
+                    let ro = d.row % crate::store::PAGE_ROWS;
+                    let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+                    let key = CellRef::new(d.row, d.col);
+                    if old_dynamic {
+                        b_dyn.push(key);
+                    }
+                    if new_dynamic {
+                        a_dyn.push(key);
+                    }
+                    let cell_changed = old_dynamic != new_dynamic || !d.before.same_input(&d.after);
+                    let style_changed = d.before_style != d.after_style;
+                    if !cell_changed && !style_changed {
+                        continue;
+                    }
+                    let slot_idx = if (d.col as usize) < 256 {
+                        let cur = dense_col_idx[d.col as usize];
+                        if cur != u16::MAX {
+                            cur as usize
+                        } else {
+                            let idx = cols.len();
+                            dense_col_idx[d.col as usize] = idx as u16;
+                            cols.push(PageColBuild {
+                                col: d.col,
+                                before_slab: None,
+                                after_slab: None,
+                                before_len: 0,
+                                after_len: 0,
+                                before_mask: [0; 4],
+                                after_mask: [0; 4],
+                                before_hf: false,
+                                before_hqf: false,
+                                after_hf: false,
+                                after_hqf: false,
+                                cell_mask: [0; 4],
+                                style_mask: [0; 4],
+                                blank_style_mask: [0; 4],
+                            });
+                            idx
+                        }
+                    } else {
+                        *sparse_col_idx.entry(d.col).or_insert_with(|| {
+                            let idx = cols.len();
+                            cols.push(PageColBuild {
+                                col: d.col,
+                                before_slab: None,
+                                after_slab: None,
+                                before_len: 0,
+                                after_len: 0,
+                                before_mask: [0; 4],
+                                after_mask: [0; 4],
+                                before_hf: false,
+                                before_hqf: false,
+                                after_hf: false,
+                                after_hqf: false,
+                                cell_mask: [0; 4],
+                                style_mask: [0; 4],
+                                blank_style_mask: [0; 4],
+                            });
+                            idx
+                        })
+                    };
+                    let cb = &mut cols[slot_idx];
+                    let w = (ro / 64) as usize;
+                    let bit = 1u64 << (ro % 64);
+                    if cell_changed {
+                        if !d.before.is_blank() {
+                            text_b += cell_heap_bytes(&d.before);
+                            push_cell_to_slab(
+                                &mut cb.before_slab,
+                                &mut cb.before_mask,
+                                &mut cb.before_len,
+                                &mut cb.before_hf,
+                                &mut cb.before_hqf,
+                                ro,
+                                &d.before,
+                            );
+                        }
+                        if !d.after.is_blank() {
+                            text_b += cell_heap_bytes(&d.after);
+                            push_cell_to_slab(
+                                &mut cb.after_slab,
+                                &mut cb.after_mask,
+                                &mut cb.after_len,
+                                &mut cb.after_hf,
+                                &mut cb.after_hqf,
+                                ro,
+                                &d.after,
+                            );
+                        }
+                        cb.cell_mask[w] |= bit;
+                        if !style_changed && d.before_style != 0 {
+                            if d.before.is_blank() {
+                                b_styles.push((key, d.before_style));
+                            }
+                            if d.after.is_blank() {
+                                a_styles.push((key, d.after_style));
+                            }
+                        }
+                    }
+                    if style_changed {
+                        b_styles.push((key, d.before_style));
+                        a_styles.push((key, d.after_style));
+                        cb.style_mask[w] |= bit;
+                        if !cell_changed && d.before.is_blank() && d.after.is_blank() {
+                            cb.blank_style_mask[w] |= bit;
+                        }
+                    }
+                }
+                PageBuild {
+                    pi,
+                    cols,
+                    before_styles: b_styles,
+                    after_styles: a_styles,
+                    before_dynamic: b_dyn,
+                    after_dynamic: a_dyn,
+                    heap_text_bytes: text_b,
+                }
+            };
+
+            let built_pages: Vec<PageBuild> = if page_slices.len() >= 4 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let out: Vec<std::sync::Mutex<Option<PageBuild>>> = (0..page_slices.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                let deltas_ref = action.deltas.as_slice();
+                crate::formula::pool::run_parallel(page_slices.len().min(8), |_| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= page_slices.len() {
+                        break;
+                    }
+                    let (pi, lo, hi) = page_slices[idx];
+                    let pb = build_page(pi, &deltas_ref[lo..hi]);
+                    *out[idx].lock().unwrap() = Some(pb);
+                });
+                out.into_iter()
+                    .map(|m| m.into_inner().unwrap().expect("page built"))
+                    .collect()
+            } else {
+                page_slices
+                    .iter()
+                    .map(|&(pi, lo, hi)| build_page(pi, &action.deltas[lo..hi]))
+                    .collect()
+            };
+
+            let n_pages = (p_hi - p_lo + 1) as usize;
+            let mut before_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
+                std::collections::BTreeMap::new();
+            let mut after_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
+                std::collections::BTreeMap::new();
+            for pb in built_pages {
+                let page_slot = (pb.pi - p_lo) as usize;
+                heap_text_bytes += pb.heap_text_bytes;
+                for (k, s) in pb.before_styles {
+                    before_styles.insert(k, s);
+                }
+                for (k, s) in pb.after_styles {
+                    after_styles.insert(k, s);
+                }
+                for k in pb.before_dynamic {
+                    before_dynamic.insert(k);
+                }
+                for k in pb.after_dynamic {
+                    after_dynamic.insert(k);
+                }
+                for cb in pb.cols {
+                    if cb.cell_mask != [0; 4] {
+                        cell_mask.or_page_mask(pb.pi, cb.col, cb.cell_mask);
+                    }
+                    if cb.style_mask != [0; 4] {
+                        style_mask.or_page_mask(pb.pi, cb.col, cb.style_mask);
+                    }
+                    if cb.blank_style_mask != [0; 4] {
+                        blank_style_mask.or_page_mask(pb.pi, cb.col, cb.blank_style_mask);
+                    }
+                    if let Some(slab) = cb.before_slab {
+                        let gc = before_cols_map.entry(cb.col).or_insert_with(|| {
+                            crate::store::GatheredColumn {
+                                col: cb.col,
+                                slabs: (0..n_pages).map(|_| None).collect(),
+                                len_delta: 0,
+                                has_formula: false,
+                                has_qual_formula: false,
+                                vacated_masks: Vec::new(),
+                                occupied_masks: Vec::new(),
+                            }
+                        });
+                        gc.len_delta += cb.before_len as isize;
+                        gc.has_formula |= cb.before_hf;
+                        gc.has_qual_formula |= cb.before_hqf;
+                        gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                            cells: std::sync::Arc::new(slab),
+                            row_mask: cb.before_mask,
+                        });
+                    }
+                    if let Some(slab) = cb.after_slab {
+                        let gc = after_cols_map.entry(cb.col).or_insert_with(|| {
+                            crate::store::GatheredColumn {
+                                col: cb.col,
+                                slabs: (0..n_pages).map(|_| None).collect(),
+                                len_delta: 0,
+                                has_formula: false,
+                                has_qual_formula: false,
+                                vacated_masks: Vec::new(),
+                                occupied_masks: Vec::new(),
+                            }
+                        });
+                        gc.len_delta += cb.after_len as isize;
+                        gc.has_formula |= cb.after_hf;
+                        gc.has_qual_formula |= cb.after_hqf;
+                        gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                            cells: std::sync::Arc::new(slab),
+                            row_mask: cb.after_mask,
+                        });
+                    }
+                }
+            }
+            if !before_cols_map.is_empty() {
+                let mut dummy = crate::model::CellJournal::default();
+                before_cells.install_gathered_columns(
+                    p_lo,
+                    p_hi,
+                    before_cols_map.into_values().collect(),
+                    &mut dummy,
+                );
+            }
+            if !after_cols_map.is_empty() {
+                let mut dummy = crate::model::CellJournal::default();
+                after_cells.install_gathered_columns(
+                    p_lo,
+                    p_hi,
+                    after_cols_map.into_values().collect(),
+                    &mut dummy,
+                );
+            }
+        } else if unique_order && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
             let mut before_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
                 std::collections::BTreeMap::new();
             let mut after_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
@@ -4964,8 +5863,143 @@ impl UndoStack {
         self.site = site;
     }
 
-    pub fn push(&mut self, action: Action) {
-        self.push_prepared(action.prepare());
+    fn collect_pivot_pool(stack: &[Entry]) -> Vec<std::sync::Arc<crate::pivot_engine::PivotTableModel>> {
+        let mut pool = Vec::new();
+        // Scan up to the 8 most recent buried CompactPivot entries for `Arc` reuse.
+        let mut found = 0usize;
+        for entry in stack.iter().rev() {
+            if let Entry::CompactPivot(_, cp) = entry {
+                for p in cp.pivots_after.iter().chain(&cp.pivots_before) {
+                    if !pool.iter().any(|q| std::sync::Arc::ptr_eq(q, p)) {
+                        pool.push(std::sync::Arc::clone(p));
+                    }
+                }
+                found += 1;
+                if found >= 8 {
+                    break;
+                }
+            }
+        }
+        pool
+    }
+
+    fn compact_top_pivot_in(stack: &mut [Entry]) {
+        let Some(last_idx) = stack.len().checked_sub(1) else {
+            return;
+        };
+        let is_pivot = matches!(
+            &stack[last_idx],
+            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Pivot(_), .. })
+        );
+        if !is_pivot {
+            return;
+        }
+        let reuse_pool = Self::collect_pivot_pool(&stack[..last_idx]);
+        let placeholder = Entry::Cells(
+            next_entry(0),
+            Action {
+                label: String::new(),
+                deltas: Vec::new(),
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            },
+            None,
+            None,
+            None,
+        );
+        let old = std::mem::replace(&mut stack[last_idx], placeholder);
+        if let Entry::Tx(mut stamp, mut tx_action) = old {
+            let dummy_delta = crate::tx::TxDelta::DefinedNames {
+                before: Vec::new(),
+                after: Vec::new(),
+            };
+            let delta = std::mem::replace(&mut tx_action.delta, dummy_delta);
+            if let crate::tx::TxDelta::Pivot(edit) = delta {
+                let (compact, compact_bytes) =
+                    CompactPivotAction::from_tx_action(tx_action, *edit, &reuse_pool);
+                stamp.payload_bytes = compact_bytes;
+                stack[last_idx] = Entry::CompactPivot(stamp, Box::new(compact));
+            }
+        }
+    }
+
+    fn inflate_top_pivot_in(stack: &mut [Entry]) {
+        let Some(last_idx) = stack.len().checked_sub(1) else {
+            return;
+        };
+        if !matches!(&stack[last_idx], Entry::CompactPivot(_, _)) {
+            return;
+        }
+        let placeholder = Entry::Cells(
+            next_entry(0),
+            Action {
+                label: String::new(),
+                deltas: Vec::new(),
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            },
+            None,
+            None,
+            None,
+        );
+        let old = std::mem::replace(&mut stack[last_idx], placeholder);
+        if let Entry::CompactPivot(mut stamp, compact) = old {
+            let tx_action = compact.into_tx_action();
+            stamp.payload_bytes = Self::tx_delta_bytes_of(&tx_action.delta);
+            stack[last_idx] = Entry::Tx(stamp, tx_action);
+        }
+    }
+
+    fn push_done(&mut self, entry: Entry) {
+        Self::compact_top_pivot_in(&mut self.done);
+        self.done.push(entry);
+    }
+
+    fn push_undone(&mut self, entry: Entry) {
+        Self::compact_top_pivot_in(&mut self.undone);
+        self.undone.push(entry);
+    }
+
+    fn pop_done(&mut self) -> Option<Entry> {
+        let popped = self.done.pop()?;
+        Self::inflate_top_pivot_in(&mut self.done);
+        Some(popped)
+    }
+
+    fn pop_undone(&mut self) -> Option<Entry> {
+        let popped = self.undone.pop()?;
+        Self::inflate_top_pivot_in(&mut self.undone);
+        Some(popped)
+    }
+
+    pub fn push(&mut self, mut action: Action) {
+        if action.is_empty() {
+            return;
+        }
+        if action.by_site == 0 {
+            action.by_site = self.site;
+        }
+        if let Some((cow, cow_bytes)) = CowBatchAction::from_action_with_notes(&action, None) {
+            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+        } else if let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
+            self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
+        } else {
+            let bytes = action.payload_bytes();
+            self.push_done(Entry::Cells(next_entry(bytes), action, None, None, None));
+        }
+        self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
     /// Push a unified transaction commit into history as `Entry::Tx`.
@@ -4980,13 +6014,46 @@ impl UndoStack {
         if commit.by_site == 0 {
             commit.by_site = self.site;
         }
+        // Release Vec doubling slack immediately on large transaction payloads.
+        match &mut commit.delta {
+            crate::tx::TxDelta::Pivot(edit) => {
+                edit.deltas.shrink_to_fit();
+                edit.col_widths.shrink_to_fit();
+                edit.linked_charts.shrink_to_fit();
+                edit.pivots_before.shrink_to_fit();
+                edit.pivots_after.shrink_to_fit();
+                edit.inserted_sheets.shrink_to_fit();
+                edit.removed_before.shrink_to_fit();
+                edit.removed_after.shrink_to_fit();
+            }
+            crate::tx::TxDelta::CellBatch { deltas, rich, .. } => {
+                if let Some(v) = std::sync::Arc::get_mut(deltas) {
+                    v.shrink_to_fit();
+                }
+                rich.shrink_to_fit();
+            }
+            crate::tx::TxDelta::SparseShift { deltas, .. } => {
+                deltas.shrink_to_fit();
+            }
+            _ => {}
+        }
+        if let crate::tx::TxDelta::Chart(ref edit) = commit.delta
+            && let Some((diff, diff_bytes)) =
+                ChartDiffAction::from_edit(commit.label.clone(), commit.focus, commit.by_site, edit)
+        {
+            let stamp = next_entry(diff_bytes);
+            let id = stamp.id;
+            self.push_done(Entry::ChartDiff(stamp, Box::new(diff)));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+            return id;
+        }
         let bytes = self.tx_delta_bytes(&commit.delta);
         if let crate::tx::TxDelta::Structure(history) = &commit.delta {
             self.pending_compaction |= history.is_pending();
         }
         let stamp = next_entry(bytes);
         let id = stamp.id;
-        self.done.push(Entry::Tx(
+        self.push_done(Entry::Tx(
             stamp,
             TxAction {
                 label: commit.label,
@@ -5000,6 +6067,10 @@ impl UndoStack {
     }
 
     fn tx_delta_bytes(&self, delta: &crate::tx::TxDelta) -> usize {
+        Self::tx_delta_bytes_of(delta)
+    }
+
+    fn tx_delta_bytes_of(delta: &crate::tx::TxDelta) -> usize {
         use crate::tx::{SheetTabChange, TxDelta};
         match delta {
             TxDelta::SparseShift { deltas, .. } => {
@@ -5070,7 +6141,15 @@ impl UndoStack {
                     + edit.rich.len() * 64
                     + edit.hyperlinks.len() * 96
             }
-            TxDelta::Chart(edit) => 512 + edit.charts_after.len() * 256,
+            TxDelta::Chart(edit) => {
+                let b_bytes: usize = edit.charts_before.iter().map(chart_heap_bytes).sum();
+                let a_bytes: usize = if edit.charts_before.ptr_eq(&edit.charts_after) {
+                    0
+                } else {
+                    edit.charts_after.iter().map(chart_heap_bytes).sum()
+                };
+                512 + b_bytes + a_bytes
+            }
             TxDelta::Pivot(edit) => {
                 512
                     + edit.deltas.capacity() * std::mem::size_of::<CellDelta>()
@@ -5170,7 +6249,7 @@ impl UndoStack {
             action.by_site = self.site;
         }
         let bytes = action.payload_bytes();
-        self.done.push(Entry::Cells(next_entry(bytes), action, None, arrays, None));
+        self.push_done(Entry::Cells(next_entry(bytes), action, None, arrays, None));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
@@ -5187,10 +6266,12 @@ impl UndoStack {
             action.by_site = self.site;
         }
         if refs.is_empty() && let Some((cow, cow_bytes)) = CowBatchAction::from_action_with_notes(&action, notes.clone()) {
-            self.done.push(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+        } else if refs.is_empty() && notes.is_none() && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
+            self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let bytes = action.payload_bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.done.push(Entry::Cells(next_entry(bytes), action, None, None, notes));
+            self.push_done(Entry::Cells(next_entry(bytes), action, None, None, notes));
         }
         if !refs.is_empty() {
             let stamp = self.done.last_mut().unwrap().stamp_mut();
@@ -5254,7 +6335,7 @@ impl UndoStack {
     /// Pending approval leaves history intact, while the next undo uses the same receipt as peers.
     pub fn commit_local_image_redo(&mut self, entry: u64, transaction: u64, patch: std::sync::Arc<crate::tx::TxPatch>, wb: &Workbook) -> bool {
         if self.top_redo_id()!=Some(entry) { return false; }
-        self.undone.pop();
+        self.pop_undone();
         let future=std::mem::take(&mut self.undone);
         self.push_room_tx_patch(transaction,patch,wb);
         if let Some(accepted) = self.done.last_mut() { accepted.stamp_mut().id = entry; }
@@ -5360,7 +6441,7 @@ impl UndoStack {
                 label: "从另一张表取数".into(), deltas: Vec::new(), focus, by_site: self.site,
                 snap_before: None, snap_after: None, shapes: None, pictures: None, merges: None, refresh_sizes: None,
             };
-            self.done.push(Entry::Cells(next_entry(0), action, None, None, None));
+            self.push_done(Entry::Cells(next_entry(0), action, None, None, None));
         }
         let stamp = self.done.last_mut().unwrap().stamp_mut();
         stamp.payload_bytes += size_of::<crate::external::Source>() + source.to_name_text().len();
@@ -5415,10 +6496,12 @@ impl UndoStack {
                 }
                 cow_bytes += cow.spill_styles.capacity() * size_of::<(CellRef, u16)>();
             }
-            self.done.push(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+        } else if notes.is_none() && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
+            self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.done.push(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
+            self.push_done(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
         }
         // 新动作让「重做」失效
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
@@ -5464,8 +6547,7 @@ impl UndoStack {
         if batch.action.by_site == 0 {
             batch.action.by_site = self.site;
         }
-        self.done
-            .push(Entry::CowBatch(next_entry(batch.bytes), batch.action));
+        self.push_done(Entry::CowBatch(next_entry(batch.bytes), batch.action));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
@@ -5788,7 +6870,10 @@ impl UndoStack {
         ) {
             return false;
         }
-        to.push(from.pop().expect("verified history entry"));
+        let popped = from.pop().expect("verified history entry");
+        Self::inflate_top_pivot_in(from);
+        Self::compact_top_pivot_in(to);
+        to.push(popped);
         true
     }
 
@@ -5867,6 +6952,7 @@ impl UndoStack {
         };
         let wanted: HashSet<_> = ids.iter().copied().collect();
         self.done[first..].sort_by_key(|entry| wanted.contains(&entry.id()));
+        Self::inflate_top_pivot_in(&mut self.done);
         true
     }
 
@@ -5886,6 +6972,7 @@ impl UndoStack {
         for stack in [&mut self.done,&mut self.undone] {
             if let Some(i) = stack.iter().position(|e| e.stamp().sort_created == Some(first_ts)) {
                 stack.remove(i);
+                Self::inflate_top_pivot_in(stack);
                 return;
             }
         }
@@ -5893,9 +6980,14 @@ impl UndoStack {
             let (from,to) = if redo { (&mut self.done,&mut self.undone) } else { (&mut self.undone,&mut self.done) };
             if let Some(index) = from.iter().position(|e| e.stamp().sort_replay.is_some_and(|(ts,r,_)| ts == first_ts && r == redo)) {
                 let mut entry = from.remove(index);
+                Self::inflate_top_pivot_in(from);
                 let (_,_,previous) = entry.stamp_mut().sort_replay.take().unwrap();
                 let at = previous.and_then(|id| to.iter().position(|e| e.id()==id)).map_or(0, |i| i+1);
+                if at == to.len() {
+                    Self::compact_top_pivot_in(to);
+                }
                 to.insert(at,entry);
+                Self::inflate_top_pivot_in(to);
                 return;
             }
         }
@@ -5969,11 +7061,13 @@ impl UndoStack {
     }
 
     pub fn undo_is_structure(&self) -> bool {
-        matches!(self.done.last(), Some(Entry::Tx(_, action)) if action.delta.is_structural())
+        matches!(self.done.last(), Some(Entry::ChartDiff(..)))
+            || matches!(self.done.last(), Some(Entry::Tx(_, action)) if action.delta.is_structural())
     }
 
     pub fn redo_is_structure(&self) -> bool {
-        matches!(self.undone.last(), Some(Entry::Tx(_, action)) if action.delta.is_structural())
+        matches!(self.undone.last(), Some(Entry::ChartDiff(..)))
+            || matches!(self.undone.last(), Some(Entry::Tx(_, action)) if action.delta.is_structural())
     }
 
     pub fn record_appended_sheet(&mut self, wb: &Workbook, previous_focus: (usize, u32, u32)) {
@@ -6078,7 +7172,7 @@ impl UndoStack {
     ) {
         let notes = notes.filter(|n| !n.is_empty());
         let stamp = next_entry(sort.bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes));
-        self.done.push(Entry::NumericSort(stamp, NumericSortAction {
+        self.push_done(Entry::NumericSort(stamp, NumericSortAction {
             sort, notes, label: label.into(), focus, by_site: self.site, excluded: Default::default(),
         }));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
@@ -6141,7 +7235,8 @@ impl UndoStack {
             let Some(Entry::Tx(_, action)) = self.done.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
-            self.undone.push(self.done.pop()?);
+            let popped = self.pop_done()?;
+            self.push_undone(popped);
             return Some(applied);
         }
         if !self.undo_is_structure() {
@@ -6180,10 +7275,17 @@ impl UndoStack {
             return Some(result);
         }
         if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) { return None; }
+        if let Some(Entry::ChartDiff(_, diff)) = self.done.last() {
+            let applied = diff.apply(wb, false);
+            let popped = self.pop_done()?;
+            self.push_undone(popped);
+            return Some(applied);
+        }
         if let Some(Entry::Tx(_, action)) = self.done.last_mut() {
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
-            self.undone.push(self.done.pop()?);
+            let popped = self.pop_done()?;
+            self.push_undone(popped);
             return Some(applied);
         }
         None
@@ -6203,7 +7305,8 @@ impl UndoStack {
             let Some(Entry::Tx(_, action)) = self.undone.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
-            self.done.push(self.undone.pop()?);
+            let popped = self.pop_undone()?;
+            self.push_done(popped);
             return Some(applied);
         }
         if !self.redo_is_structure() {
@@ -6242,10 +7345,17 @@ impl UndoStack {
             return Some(result);
         }
         if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) { return None; }
+        if let Some(Entry::ChartDiff(_, diff)) = self.undone.last() {
+            let applied = diff.apply(wb, true);
+            let popped = self.pop_undone()?;
+            self.push_done(popped);
+            return Some(applied);
+        }
         if let Some(Entry::Tx(_, action)) = self.undone.last_mut() {
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
-            self.done.push(self.undone.pop()?);
+            let popped = self.pop_undone()?;
+            self.push_done(popped);
             return Some(applied);
         }
         None
@@ -6288,12 +7398,13 @@ impl UndoStack {
                 crate::tx::TxDelta::SparseShift { .. } => {
                     let applied = action.apply_sparse_shift(sheets, false, guard)?;
                     if applied.skipped == 0 {
-                        self.undone.push(self.done.pop()?);
+                        let popped = self.pop_done()?;
+                        self.push_undone(popped);
                     }
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CellBatch { .. } => {
-                    let mut entry = self.done.pop()?;
+                    let mut entry = self.pop_done()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let has_overwritten_spills = matches!(
                         &action.delta,
@@ -6306,7 +7417,7 @@ impl UndoStack {
                         self.last_needs_recalc = true;
                     }
                     if keep {
-                        self.undone.push(entry);
+                        self.push_undone(entry);
                     }
                     return Some(applied);
                 }
@@ -6314,25 +7425,31 @@ impl UndoStack {
                     // A peer may have changed this table since our action. Leave the
                     // history in place if its precondition no longer holds.
                     if !edit.filter_matches(sheets, false) { return None; }
-                    let mut entry = self.done.pop()?;
+                    let mut entry = self.pop_done()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =
                         action.apply_meta(sheets, false, &mut guard)?;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
                     if keep {
-                        self.undone.push(entry);
+                        self.push_undone(entry);
                     }
                     return Some(applied);
                 }
                 _ => return None,
             }
         }
+        if let Some(Entry::ShapeDiff(_, diff)) = self.done.last() {
+            let applied = diff.apply(sheets, false);
+            let entry = self.pop_done()?;
+            self.push_undone(entry);
+            return Some(applied);
+        }
         if let Some(Entry::NumericSort(stamp, action)) = self.done.last_mut() {
             let (applied, meta_sync) = action.apply(stamp, sheets, false, guard);
             self.last_meta_sync = meta_sync;
-            let entry = self.done.pop()?;
-            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.undone.push(entry); }
+            let entry = self.pop_done()?;
+            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_undone(entry); }
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.done.last_mut() {
@@ -6344,11 +7461,11 @@ impl UndoStack {
                 self.last_needs_recalc = true;
             }
             self.last_meta_sync = meta_sync;
-            let entry = self.done.pop()?;
-            if keep { self.undone.push(entry); }
+            let entry = self.pop_done()?;
+            if keep { self.push_undone(entry); }
             return Some(applied);
         }
-        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.done.pop()? else { unreachable!() };
+        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_done()? else { unreachable!() };
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -6392,7 +7509,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -6403,7 +7520,7 @@ impl UndoStack {
         if merge_conflict {
             let label = action.label.clone();
             let focus = action.focus;
-            self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_before.clone() {
@@ -6426,7 +7543,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -6509,7 +7626,7 @@ impl UndoStack {
             recalc_journal: None,
             style_only,
         };
-        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.undone.push(Entry::Cells(id, action, permutation, arrays, notes)); }
+        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.push_undone(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
     }
 
@@ -6549,12 +7666,13 @@ impl UndoStack {
                 crate::tx::TxDelta::SparseShift { .. } => {
                     let applied = action.apply_sparse_shift(sheets, true, guard)?;
                     if applied.skipped == 0 {
-                        self.done.push(self.undone.pop()?);
+                        let popped = self.pop_undone()?;
+                        self.push_done(popped);
                     }
                     return Some(applied);
                 }
                 crate::tx::TxDelta::CellBatch { .. } => {
-                    let mut entry = self.undone.pop()?;
+                    let mut entry = self.pop_undone()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let has_overwritten_spills = matches!(
                         &action.delta,
@@ -6567,7 +7685,7 @@ impl UndoStack {
                         self.last_needs_recalc = true;
                     }
                     if keep {
-                        self.done.push(entry);
+                        self.push_done(entry);
                     }
                     return Some(applied);
                 }
@@ -6575,25 +7693,31 @@ impl UndoStack {
                     // A peer may have changed this table since our action. Leave the
                     // history in place if its precondition no longer holds.
                     if !edit.filter_matches(sheets, true) { return None; }
-                    let mut entry = self.undone.pop()?;
+                    let mut entry = self.pop_undone()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =
                         action.apply_meta(sheets, true, &mut guard)?;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
                     if keep {
-                        self.done.push(entry);
+                        self.push_done(entry);
                     }
                     return Some(applied);
                 }
                 _ => return None,
             }
         }
+        if let Some(Entry::ShapeDiff(_, diff)) = self.undone.last() {
+            let applied = diff.apply(sheets, true);
+            let entry = self.pop_undone()?;
+            self.push_done(entry);
+            return Some(applied);
+        }
         if let Some(Entry::NumericSort(stamp, action)) = self.undone.last_mut() {
             let (applied, meta_sync) = action.apply(stamp, sheets, true, guard);
             self.last_meta_sync = meta_sync;
-            let entry = self.undone.pop()?;
-            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.done.push(entry); }
+            let entry = self.pop_undone()?;
+            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_done(entry); }
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.undone.last_mut() {
@@ -6605,11 +7729,11 @@ impl UndoStack {
                 self.last_needs_recalc = true;
             }
             self.last_meta_sync = meta_sync;
-            let entry = self.undone.pop()?;
-            if keep { self.done.push(entry); }
+            let entry = self.pop_undone()?;
+            if keep { self.push_done(entry); }
             return Some(applied);
         }
-        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.undone.pop()? else { unreachable!() };
+        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_undone()? else { unreachable!() };
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -6653,7 +7777,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -6664,7 +7788,7 @@ impl UndoStack {
         if merge_conflict {
             let label = action.label.clone();
             let focus = action.focus;
-            self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_after.clone() {
@@ -6687,7 +7811,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -6770,7 +7894,7 @@ impl UndoStack {
             recalc_journal: None,
             style_only,
         };
-        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.done.push(Entry::Cells(id, action, permutation, arrays, notes)); }
+        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.push_done(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
     }
 
@@ -6785,6 +7909,66 @@ impl UndoStack {
 /// 统一经 `Sheet::input_state` 采集（派生溢出尾格记为空白输入，不泄露计算缓存）；
 /// `after` 延迟到 `finish` 中填充，避免在 `capture` 阶段把每个单元格白白深拷贝两遍。
 pub fn capture(sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)]) -> Vec<CellDelta> {
+    let has_styles = !sheet.styles.is_empty()
+        || !sheet.row_styles.is_empty()
+        || !sheet.col_styles.is_empty();
+    let has_dyn = !sheet.declared_dynamic_formulas.is_empty();
+    if sheet.is_empty() && !has_styles && !has_dyn {
+        let mut out = Vec::with_capacity(keys.len());
+        for &(r, c) in keys {
+            out.push(CellDelta {
+                dynamic: None,
+                sheet: sheet_idx,
+                row: r,
+                col: c,
+                before: Cell::default(),
+                after: Cell::default(),
+                before_style: 0,
+                after_style: 0,
+            });
+        }
+        return out;
+    }
+    if sheet.spilled.is_empty() && !has_dyn {
+        let cells = sheet.cells();
+        let mut cached_pi = u32::MAX;
+        let mut cached_page: Option<&std::sync::Arc<crate::store::Page>> = None;
+        let mut out = Vec::with_capacity(keys.len());
+        for &(r, c) in keys {
+            let pi = r / crate::store::PAGE_ROWS;
+            if pi != cached_pi {
+                cached_pi = pi;
+                cached_page = cells.page(pi);
+            }
+            let before = match cached_page
+                .and_then(|p| p.cols.get(c))
+                .and_then(|s| s.get_view(r % crate::store::PAGE_ROWS))
+            {
+                None => Cell::default(),
+                Some(crate::store::CellView::Number(n)) => Cell {
+                    value: crate::model::Value::Number(n),
+                    formula: None,
+                },
+                Some(crate::store::CellView::Value(v)) => Cell {
+                    value: v.clone(),
+                    formula: None,
+                },
+                Some(crate::store::CellView::Cell(cell)) => cell.clone(),
+            };
+            let before_style = if has_styles { sheet.style_of(r, c) } else { 0 };
+            out.push(CellDelta {
+                dynamic: None,
+                sheet: sheet_idx,
+                row: r,
+                col: c,
+                before,
+                after: Cell::default(),
+                before_style,
+                after_style: 0,
+            });
+        }
+        return out;
+    }
     keys.iter()
         .map(|&(r, c)| {
             let state = sheet.input_state(r, c);
@@ -6795,7 +7979,7 @@ pub fn capture(sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)]) -> Vec<Cell
                 col: c,
                 before: state.input.map(|cell| cell.into_owned()).unwrap_or_default(),
                 after: Cell::default(),
-                before_style: sheet.style_of(r, c),
+                before_style: if has_styles { sheet.style_of(r, c) } else { 0 },
                 after_style: 0,
             }
         })
@@ -7231,7 +8415,49 @@ pub(crate) fn undo_values_eq(a: &crate::model::Value, b: &crate::model::Value) -
 
 /// 把 capture 出来的「体检表」补上 after（统一按 `Sheet::authored_input` 读取真实作者输入），
 /// 并去掉没变化的格子（零字符串格式化分配）
-pub fn finish(deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
+pub fn finish(mut deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
+    if sheet.spilled.is_empty() && sheet.declared_dynamic_formulas.is_empty() {
+        let has_styles = !sheet.styles.is_empty()
+            || !sheet.row_styles.is_empty()
+            || !sheet.col_styles.is_empty();
+        let cells = sheet.cells();
+        let mut cached_pi = u32::MAX;
+        let mut cached_page: Option<&std::sync::Arc<crate::store::Page>> = None;
+        deltas.retain_mut(|d| {
+            let pi = d.row / crate::store::PAGE_ROWS;
+            if pi != cached_pi {
+                cached_pi = pi;
+                cached_page = cells.page(pi);
+            }
+            d.after = match cached_page
+                .and_then(|p| p.cols.get(d.col))
+                .and_then(|s| s.get_view(d.row % crate::store::PAGE_ROWS))
+            {
+                None => Cell::default(),
+                Some(crate::store::CellView::Number(n)) => Cell {
+                    value: crate::model::Value::Number(n),
+                    formula: None,
+                },
+                Some(crate::store::CellView::Value(v)) => Cell {
+                    value: v.clone(),
+                    formula: None,
+                },
+                Some(crate::store::CellView::Cell(cell)) => cell.clone(),
+            };
+            d.after_style = if has_styles {
+                sheet.style_of(d.row, d.col)
+            } else {
+                0
+            };
+            let before = d.dynamic.is_some_and(|(b, _)| b);
+            d.dynamic = before.then_some((true, false));
+            before
+                || d.before_style != d.after_style
+                || d.before.formula != d.after.formula
+                || !undo_values_eq(&d.before.value, &d.after.value)
+        });
+        return deltas;
+    }
     finish_with_metadata(deltas, sheet, Sheet::authored_input, |_| false)
 }
 
@@ -7724,5 +8950,234 @@ mod array_edit_tests {
             !undo.done.is_empty(),
             "at least the latest pivot undo entry must be retained"
         );
+    }
+
+    #[test]
+    fn long_session_pivot_shape_chart_compaction_reduces_footprint_and_preserves_top_invariants() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+
+        // Seed 24 shapes and 4 heavy charts on sheet 0
+        for i in 0..24u32 {
+            let mut tb = crate::textbox::TextBox::default();
+            tb.id = i + 2;
+            tb.name = format!("Shape {i}");
+            tb.text = format!("Payload text for shape #{i} {}", "A".repeat(256));
+            wb.sheets[0].textboxes.push(tb);
+        }
+        for i in 0..4usize {
+            let mut ch = crate::charts::Chart::default();
+            ch.title = format!("Chart {i}");
+            ch.series.push(crate::charts::Series {
+                name: format!("S{i}"),
+                cats: (0..250).map(|k| format!("Cat-{k}")).collect(),
+                vals: (0..250).map(|k| k as f64 * 1.5).collect(),
+                ..Default::default()
+            });
+            wb.sheets[0].charts.push(ch);
+        }
+
+        let spec = crate::pivot_multi::PivotSpec2 {
+            source: (0, 0, 1000, 3),
+            rows: Vec::new(),
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: crate::pivot_multi::PivotLayout::default(),
+        };
+        let mut base_pivot = crate::pivot_engine::PivotTableModel::new(
+            "PivotA".into(),
+            "Sheet1".into(),
+            None,
+            0,
+            (0, 0),
+            spec,
+        );
+        base_pivot.last_meta.written_style_ids = vec![2u16; 16_384];
+        wb.pivots.push(base_pivot.clone());
+
+        let initial_wb_shapes = wb.sheets[0].textboxes.clone();
+        let initial_wb_charts = wb.sheets[0].charts.clone();
+
+        // 1) Push 6 heavy pivot refreshes (each touching 1,000 cells + sharing unchanged base_pivot)
+        let mut raw_pivot_delta_bytes = 0usize;
+        for step in 0..6u32 {
+            let mut deltas = Vec::with_capacity(1_000);
+            for r in 0..1_000u32 {
+                let before = wb.sheets[0].get(r, 0).map(|c| c.into_owned()).unwrap_or_default();
+                let after = Cell {
+                    value: Value::Number((step * 1000 + r) as f64),
+                    formula: (r == 1 || r == 2).then(|| format!("=1+{}", step * 10 + r).into()),
+                };
+                let dyn_flag = match r {
+                    0 => Some((false, false)),
+                    1 => Some((false, true)),
+                    2 => Some((true, false)),
+                    _ => None,
+                };
+                wb.sheets[0].set(r, 0, after.clone());
+                if let Some((_, ad)) = dyn_flag {
+                    wb.sheets[0].set_dynamic_formula_declaration(r, 0, ad);
+                }
+                deltas.push(CellDelta {
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before,
+                    after,
+                    before_style: 0,
+                    after_style: if r % 10 == 0 { 1 } else { 0 },
+                    dynamic: dyn_flag,
+                });
+            }
+            raw_pivot_delta_bytes += deltas.len() * std::mem::size_of::<CellDelta>();
+            let edit = PivotUndoEdit {
+                relocation: None,
+                target_sheet: 0,
+                inserted_sheets: Vec::new(),
+                deltas,
+                col_widths: Vec::new(),
+                linked_charts: Vec::new(),
+                pivots_before: vec![base_pivot.clone()],
+                pivots_after: vec![base_pivot.clone()],
+                removed_before: Vec::new(),
+                removed_after: Vec::new(),
+            };
+            undo.push_tx_delta(
+                format!("Pivot #{step}"),
+                (0, 0, 0),
+                crate::tx::TxDelta::Pivot(Box::new(edit)),
+            );
+            // Invariant: top of done is ALWAYS inflated so peek_pivot_undo works!
+            assert!(undo.peek_pivot_undo(false).is_some());
+        }
+
+        // Buried pivot entries 0..5 must be compacted with Arc sharing and compact cell stores!
+        let mut compacted_pivot_delta_bytes = 0usize;
+        let mut first_arc: Option<std::sync::Arc<crate::pivot_engine::PivotTableModel>> = None;
+        for entry in &undo.done[..5] {
+            let Entry::CompactPivot(_, cp) = entry else {
+                panic!("buried pivot entry must be compacted");
+            };
+            let CompactPivotDeltas::Compact(ref cd) = cp.deltas else {
+                panic!("1,000-cell pivot deltas must use CompactCellDeltas");
+            };
+            compacted_pivot_delta_bytes += cd.payload_bytes;
+            assert!(std::sync::Arc::ptr_eq(&cp.pivots_before[0], &cp.pivots_after[0]));
+            if let Some(ref first) = first_arc {
+                assert!(
+                    std::sync::Arc::ptr_eq(first, &cp.pivots_after[0]),
+                    "identical PivotTableModel across consecutive buried pivot ops must share Arc"
+                );
+            } else {
+                first_arc = Some(std::sync::Arc::clone(&cp.pivots_after[0]));
+            }
+        }
+        assert!(
+            compacted_pivot_delta_bytes * 2 < raw_pivot_delta_bytes,
+            "compacted pivot deltas ({compacted_pivot_delta_bytes}B) must be >2x smaller than raw ({raw_pivot_delta_bytes}B)"
+        );
+
+        // 2) Push 60 shape edits on 24 shapes (Replace + Append + Pop)
+        let mut naive_shape_bytes = 0usize;
+        let mut diff_shape_bytes = 0usize;
+        for i in 0..60usize {
+            let before = wb.sheets[0].textboxes.clone();
+            if i == 58 {
+                let mut added = crate::textbox::TextBox::default();
+                added.id = 999;
+                added.name = "Appended".into();
+                wb.sheets[0].textboxes.push(added);
+            } else if i == 59 {
+                wb.sheets[0].textboxes.pop();
+            } else {
+                let idx = i % 24;
+                wb.sheets[0].textboxes[idx].from.1 += 9525;
+            }
+            let after = wb.sheets[0].textboxes.clone();
+            let act = Action {
+                label: format!("Shape {i}"),
+                deltas: Vec::new(),
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: Some(ShapeEdit { sheet: 0, before, after }),
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            };
+            naive_shape_bytes += act.payload_bytes();
+            undo.push(act);
+            assert!(matches!(undo.done.last(), Some(Entry::ShapeDiff(..))));
+            diff_shape_bytes += undo.done.last().unwrap().stamp().payload_bytes;
+        }
+        assert!(
+            diff_shape_bytes * 8 < naive_shape_bytes,
+            "ShapeDiffAction ({diff_shape_bytes}B) must be >8x smaller than full ShapeEdit cloning ({naive_shape_bytes}B)"
+        );
+
+        // 3) Push 4 chart edits on 4 heavy charts
+        let mut naive_chart_bytes = 0usize;
+        let mut diff_chart_bytes = 0usize;
+        for i in 0..4usize {
+            let before = wb.sheets[0].charts.clone();
+            wb.sheets[0].charts[i].title = format!("Updated Chart {i}");
+            let after = wb.sheets[0].charts.clone();
+            let edit = ChartUndoEdit {
+                sheet: 0,
+                charts_before: before,
+                charts_after: after,
+                deleted_before: Vec::new(),
+                deleted_after: Vec::new(),
+            };
+            naive_chart_bytes += UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::Chart(Box::new(edit.clone())));
+            undo.push_chart_edit(format!("Chart {i}"), (0, 0, 0), edit);
+            assert!(matches!(undo.done.last(), Some(Entry::ChartDiff(..))));
+            diff_chart_bytes += undo.done.last().unwrap().stamp().payload_bytes;
+        }
+        assert!(
+            diff_chart_bytes * 3 < naive_chart_bytes,
+            "ChartDiffAction ({diff_chart_bytes}B) must be >3x smaller than full ChartUndoEdit ({naive_chart_bytes}B)"
+        );
+
+        let final_shapes = wb.sheets[0].textboxes.clone();
+        let final_charts = wb.sheets[0].charts.clone();
+        let total_ops = undo.done.len();
+        assert_eq!(total_ops, 70);
+
+        // Undo all 70 steps and verify top-of-stack pivot inflation + bit-exact restoration
+        for step in (0..total_ops).rev() {
+            if step < 6 {
+                assert!(
+                    undo.peek_pivot_undo(false).is_some(),
+                    "uncovered pivot step {step} must be lazily inflated before undo"
+                );
+            }
+            let applied = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo succeeds");
+            assert!(!applied.label.is_empty());
+        }
+        assert_eq!(wb.sheets[0].textboxes, initial_wb_shapes);
+        assert_eq!(wb.sheets[0].charts, initial_wb_charts);
+        assert!(wb.sheets[0].get(0, 0).is_none());
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(1, 0));
+
+        // Redo all 70 steps and verify top-of-stack pivot inflation on undone stack
+        for step in 0..total_ops {
+            if step < 6 {
+                assert!(
+                    undo.peek_pivot_undo(true).is_some(),
+                    "uncovered pivot step {step} must be lazily inflated before redo"
+                );
+            }
+            let applied = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo succeeds");
+            assert!(!applied.label.is_empty());
+        }
+        assert_eq!(wb.sheets[0].textboxes, final_shapes);
+        assert_eq!(wb.sheets[0].charts, final_charts);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(5000.0));
+        assert_eq!(wb.sheets[0].value(999, 0), Value::Number(5999.0));
+        assert!(wb.sheets[0].is_declared_dynamic_formula(1, 0));
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(2, 0));
     }
 }

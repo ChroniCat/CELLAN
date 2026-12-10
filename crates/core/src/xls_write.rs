@@ -358,10 +358,12 @@ impl<'a> XlsSst<'a> {
     fn from_workbook(wb: &'a Workbook, tables: &mut Tables) -> Result<Self> {
         let mut rich_ids = FxHashMap::default();
         let mut source_ids = FxHashMap::default();
+        let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
+        let mut str_order: Vec<&'a str> = Vec::new();
         let mut ptr_counts: FxHashMap<(usize, usize), (&'a str, u32)> = FxHashMap::default();
-        let mut ptr_order: Vec<(usize, usize)> = Vec::new();
         let mut sst = Self::default();
-        // 单遍扫描所有非公式文本单元格：O(1) 跳过 ColSlab::Numbers；纯文本先按 Arc<str> 指针聚合避免重复字符串哈希
+        // 单遍扫描所有非公式文本单元格：O(1) 跳过 ColSlab::Numbers；
+        // 短字符串（<= 32B）直接哈希聚合免 2x ptr_counts/ptr_map 膨胀，长字符串按指针去重。
         for (si, sh) in wb.sheets.iter().enumerate() {
             let mut rich_count = 0usize;
             let has_rich_map = !sh.rich.is_empty();
@@ -412,14 +414,26 @@ impl<'a> XlsSst<'a> {
                         return Ok(());
                     }
                 }
-                let pkey = (s.as_ptr() as usize, s.len());
-                match ptr_counts.entry(pkey) {
+                if s.len() > 32 {
+                    let pkey = (s.as_ptr() as usize, s.len());
+                    match ptr_counts.entry(pkey) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            e.get_mut().1 =
+                                e.get().1.checked_add(1).context("共享字符串引用过多")?;
+                            return Ok(());
+                        }
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert((s, 0));
+                        }
+                    }
+                }
+                match counts.entry(s) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        e.get_mut().1 = e.get().1.checked_add(1).context("共享字符串引用过多")?;
+                        *e.get_mut() = e.get().checked_add(1).context("共享字符串引用过多")?;
                     }
                     std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert((s, 1));
-                        ptr_order.push(pkey);
+                        v.insert(1);
+                        str_order.push(s);
                     }
                 }
                 Ok(())
@@ -450,20 +464,11 @@ impl<'a> XlsSst<'a> {
             anyhow::ensure!(rich_count == sh.rich.len(), "{} 的富文本只支持现有的纯文本单元格", sh.name);
         }
 
-        // Collapse distinct Arc<str> pointers by string equality (preserving first-seen order).
-        let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
-        counts.reserve(ptr_order.len());
-        let mut str_order: Vec<&'a str> = Vec::with_capacity(ptr_order.len());
-        for &pkey in &ptr_order {
-            let (s, c) = ptr_counts[&pkey];
-            match counts.entry(s) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    *e.get_mut() = e.get().checked_add(c).context("共享字符串引用过多")?;
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(c);
-                    str_order.push(s);
-                }
+        // Fold repeat long-string pointer hits into counts while preserving exact first-seen order.
+        for &(s, extra) in ptr_counts.values() {
+            if extra > 0 {
+                let entry = counts.get_mut(s).expect("first sight already recorded");
+                *entry = entry.checked_add(extra).context("共享字符串引用过多")?;
             }
         }
         for s in str_order {
@@ -475,11 +480,13 @@ impl<'a> XlsSst<'a> {
                 sst.total_refs = sst.total_refs.checked_add(cnt).context("共享字符串引用过多")?;
             }
         }
-        sst.ptr_map.reserve(ptr_order.len());
-        for &pkey in &ptr_order {
-            let (s, _) = ptr_counts[&pkey];
-            if let Some(&idx) = sst.map.get(s) {
-                sst.ptr_map.insert(pkey, idx);
+        if !ptr_counts.is_empty() {
+            for (&pkey, &(s, extra)) in &ptr_counts {
+                if extra > 0
+                    && let Some(&idx) = sst.map.get(s)
+                {
+                    sst.ptr_map.insert(pkey, idx);
+                }
             }
         }
         Ok(sst)
@@ -490,9 +497,11 @@ impl<'a> XlsSst<'a> {
         if !self.rich_cells.is_empty() && let Some(&index) = self.rich_cells.get(&(sheet, row, col)) {
             return Some(index);
         }
-        let pkey = (s.as_ptr() as usize, s.len());
-        if let Some(&idx) = self.ptr_map.get(&pkey) {
-            return Some(idx);
+        if !self.ptr_map.is_empty() {
+            let pkey = (s.as_ptr() as usize, s.len());
+            if let Some(&idx) = self.ptr_map.get(&pkey) {
+                return Some(idx);
+            }
         }
         self.map.get(s).copied()
     }
@@ -1338,6 +1347,159 @@ fn sheet_stream_with_xf(
         run.clear();
     };
 
+    if !sheet.has_formulas() && sheet.styles.is_empty() && !has_axis_styles && sheet.len() >= 16_384 {
+        let default_xf = cell_xf(0);
+        let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
+            sheet.cells().iter_pages().collect();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8);
+        let band_pages = (pages.len() / workers).max(8);
+        let bands: Vec<&[(u32, &std::sync::Arc<crate::store::Page>)]> =
+            pages.chunks(band_pages).collect();
+        let emit_band = |band: &[(u32, &std::sync::Arc<crate::store::Page>)]| -> Vec<u8> {
+            let mut local = Vec::with_capacity(band.len().saturating_mul(2048));
+            let mut run: Vec<(u16, u32)> = Vec::with_capacity(64);
+            let mut run_row = 0u32;
+            let mut run_start_col = 0u32;
+            let mut run_next_col = 0u32;
+            let mut cols: Vec<(u32, &crate::store::ColSlab)> = Vec::new();
+            for &(pi, page) in band {
+                let base_row = pi * crate::store::PAGE_ROWS;
+                cols.clear();
+                for (c, slab) in page.cols.iter_entries() {
+                    cols.push((c, slab.as_ref()));
+                }
+                if cols.is_empty() {
+                    continue;
+                }
+                for ro in 0..crate::store::PAGE_ROWS {
+                    let r = base_row + ro;
+                    for &(c, slab) in &cols {
+                        let Some(view) = slab.get_view(ro) else {
+                            continue;
+                        };
+                        match view {
+                            crate::store::CellView::Number(n) => {
+                                if let Some(rk) = encode_rk(n) {
+                                    if !run.is_empty() && (r != run_row || c != run_next_col) {
+                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                    }
+                                    if run.is_empty() {
+                                        run_row = r;
+                                        run_start_col = c;
+                                    }
+                                    run.push((default_xf, rk));
+                                    run_next_col = c + 1;
+                                } else {
+                                    flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                    let s = begin_rec(&mut local, NUMBER);
+                                    push_u16(&mut local, r as u16);
+                                    push_u16(&mut local, c as u16);
+                                    push_u16(&mut local, default_xf);
+                                    local.extend_from_slice(&n.to_le_bytes());
+                                    end_rec(&mut local, s);
+                                }
+                            }
+                            crate::store::CellView::Value(val)
+                            | crate::store::CellView::Cell(crate::Cell { value: val, .. }) => {
+                                match val {
+                                    Value::Number(n) => {
+                                        if let Some(rk) = encode_rk(*n) {
+                                            if !run.is_empty() && (r != run_row || c != run_next_col) {
+                                                flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                            }
+                                            if run.is_empty() {
+                                                run_row = r;
+                                                run_start_col = c;
+                                            }
+                                            run.push((default_xf, rk));
+                                            run_next_col = c + 1;
+                                        } else {
+                                            flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                            let s = begin_rec(&mut local, NUMBER);
+                                            push_u16(&mut local, r as u16);
+                                            push_u16(&mut local, c as u16);
+                                            push_u16(&mut local, default_xf);
+                                            local.extend_from_slice(&n.to_le_bytes());
+                                            end_rec(&mut local, s);
+                                        }
+                                    }
+                                    Value::Text(t) => {
+                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                        if let Some(sst_idx) = sst.get(sheet_index, r, c, t) {
+                                            let s = begin_rec(&mut local, LABELSST);
+                                            push_u16(&mut local, r as u16);
+                                            push_u16(&mut local, c as u16);
+                                            push_u16(&mut local, default_xf);
+                                            push_u32(&mut local, sst_idx);
+                                            end_rec(&mut local, s);
+                                        } else {
+                                            let s = begin_rec(&mut local, LABEL);
+                                            push_u16(&mut local, r as u16);
+                                            push_u16(&mut local, c as u16);
+                                            push_u16(&mut local, default_xf);
+                                            push_unicode_str(&mut local, t);
+                                            end_rec(&mut local, s);
+                                        }
+                                    }
+                                    Value::Bool(v) => {
+                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                        let s = begin_rec(&mut local, BOOLERR);
+                                        push_u16(&mut local, r as u16);
+                                        push_u16(&mut local, c as u16);
+                                        push_u16(&mut local, default_xf);
+                                        local.push(if *v { 1 } else { 0 });
+                                        local.push(0);
+                                        end_rec(&mut local, s);
+                                    }
+                                    Value::Error(e) => {
+                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+                                        let s = begin_rec(&mut local, BOOLERR);
+                                        push_u16(&mut local, r as u16);
+                                        push_u16(&mut local, c as u16);
+                                        push_u16(&mut local, default_xf);
+                                        local.push(biff_error_code(*e));
+                                        local.push(1);
+                                        end_rec(&mut local, s);
+                                    }
+                                    Value::Empty => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            flush_mulrk(&mut local, &mut run, run_row, run_start_col);
+            local
+        };
+        let chunks: Vec<Vec<u8>> = if bands.len() >= 2 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..bands.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            crate::formula::pool::run_parallel(bands.len().min(workers), |_| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= bands.len() {
+                    break;
+                }
+                let buf = emit_band(bands[idx]);
+                *slots[idx].lock().unwrap() = Some(buf);
+            });
+            slots
+                .into_iter()
+                .map(|s| s.into_inner().unwrap().unwrap_or_default())
+                .collect()
+        } else {
+            bands.into_iter().map(emit_band).collect()
+        };
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        out.reserve(total);
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
+    } else {
     for (cref, cell, explicit_sid) in sheet.iter_with_styles() {
         let r = cref.row;
         let c = cref.col;
@@ -1497,6 +1659,7 @@ fn sheet_stream_with_xf(
         }
     }
     flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
+    }
 
     note_drawings.write_sheet(&mut out, sheet_index, sheet)?;
 

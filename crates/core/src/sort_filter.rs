@@ -72,7 +72,9 @@ pub(crate) fn prefix_u64(bytes: &[u8]) -> u64 {
 #[inline]
 fn append_lowercase_into(s: &str, arena: &mut Vec<u8>) {
     if s.is_ascii() {
-        arena.extend(s.bytes().map(|b| b.to_ascii_lowercase()));
+        let start = arena.len();
+        arena.extend_from_slice(s.as_bytes());
+        arena[start..].make_ascii_lowercase();
     } else if s.contains('Σ') {
         arena.extend_from_slice(s.to_lowercase().as_bytes());
     } else {
@@ -663,12 +665,22 @@ pub(crate) fn sort_order(
     let mut spans: Vec<(u32, u32)> = Vec::new();
     let mut ptr_cache: FxHashMap<usize, (u32, u64)> = FxHashMap::default();
     let mut text_count = 0usize;
+    let mut num_count = 0usize;
+    let mut text_reserved = false;
 
     let mut encode_value = |line: u32, v: &Value| -> SortEntry {
         match v {
-            Value::Number(n) => SortEntry::new(line, SortEntry::KIND_NUM, 0, n.to_bits()),
+            Value::Number(n) => {
+                num_count += 1;
+                SortEntry::new(line, SortEntry::KIND_NUM, 0, n.to_bits())
+            }
             Value::Text(t) => {
                 text_count += 1;
+                if !text_reserved && len >= 1024 {
+                    text_reserved = true;
+                    arena.reserve(len.saturating_mul(12).min(16 * 1024 * 1024));
+                    spans.reserve(len.min(1_048_576));
+                }
                 let shared = std::sync::Arc::strong_count(t) > 1;
                 let ptr = std::sync::Arc::as_ptr(t) as *const () as usize;
                 if shared
@@ -703,6 +715,7 @@ pub(crate) fn sort_order(
     };
 
     let mut extra_text_hits = 0usize;
+    let mut extra_num_hits = 0usize;
     if !horizontal {
         let p_lo = first / crate::store::PAGE_ROWS;
         let p_hi = last / crate::store::PAGE_ROWS;
@@ -721,6 +734,7 @@ pub(crate) fn sort_order(
             match slab {
                 crate::store::ColSlab::Numbers(ns) => {
                     if crate::store::NumberSlab::all_present_in(&ns.present, lo, end - lo) {
+                        extra_num_hits += end - lo;
                         for r_off in lo..end {
                             let line = base + r_off as u32;
                             entries[(line - first) as usize] = SortEntry::new(
@@ -744,6 +758,7 @@ pub(crate) fn sort_order(
                                 bits &= bits - 1;
                                 let r_off = w * 64 + tz;
                                 let line = base + r_off as u32;
+                                extra_num_hits += 1;
                                 entries[(line - first) as usize] = SortEntry::new(
                                     line,
                                     SortEntry::KIND_NUM,
@@ -766,12 +781,23 @@ pub(crate) fn sort_order(
                             if let Some((k, aux, pay)) = dict_enc[code] {
                                 if k == SortEntry::KIND_TEXT {
                                     extra_text_hits += 1;
+                                } else if k == SortEntry::KIND_NUM {
+                                    extra_num_hits += 1;
                                 }
                                 entries[(line - first) as usize] = SortEntry::new(line, k, aux, pay);
                             } else {
                                 let e = encode_value(line, &dict[code]);
                                 dict_enc[code] = Some((e.kind(), e.aux(), e.payload));
                                 entries[(line - first) as usize] = e;
+                            }
+                        }
+                    } else if crate::store::NumberSlab::all_present_in(&vs.present, lo, end - lo) {
+                        for r_off in lo..end {
+                            if let Some(val) = vs.get_val(r_off)
+                                && !val.is_empty()
+                            {
+                                let line = base + r_off as u32;
+                                entries[(line - first) as usize] = encode_value(line, val);
                             }
                         }
                     } else {
@@ -836,6 +862,7 @@ pub(crate) fn sort_order(
     // (unifying Quick Sort with Multi-Key Sort and Chinese Excel!), keeping ASCII pure-byte fast path.
     drop(encode_value);
     text_count += extra_text_hits;
+    num_count += extra_num_hits;
     let has_non_ascii = text_count > 0 && !arena.is_ascii();
     let text_ranked = if text_count > 0 && ((spans.len() * 2 <= text_count && spans.len() > 1) || (has_non_ascii && spans.len() > 1)) {
         if has_non_ascii {
@@ -928,34 +955,81 @@ pub(crate) fn sort_order(
 
     let arena_ref = arena.as_slice();
     let spans_ref = spans.as_slice();
-    let cmp = |a: &SortEntry, b: &SortEntry| -> Ordering {
-        let ka = a.kind();
-        let kb = b.kind();
-        if ka == SortEntry::KIND_EMPTY || kb == SortEntry::KIND_EMPTY {
-            return ka.cmp(&kb);
+    if num_count == len {
+        if asc {
+            parallel_stable_sort(&mut entries, &|a, b| {
+                f64::from_bits(a.payload)
+                    .partial_cmp(&f64::from_bits(b.payload))
+                    .unwrap_or(Ordering::Equal)
+            });
+        } else {
+            parallel_stable_sort(&mut entries, &|a, b| {
+                f64::from_bits(b.payload)
+                    .partial_cmp(&f64::from_bits(a.payload))
+                    .unwrap_or(Ordering::Equal)
+            });
         }
-        let ord = ka.cmp(&kb).then_with(|| match ka {
-            SortEntry::KIND_NUM => f64::from_bits(a.payload)
-                .partial_cmp(&f64::from_bits(b.payload))
-                .unwrap_or(Ordering::Equal),
-            SortEntry::KIND_BOOL => a.payload.cmp(&b.payload),
-            _ => {
-                if text_ranked {
-                    a.payload.cmp(&b.payload)
-                } else {
-                    a.payload.cmp(&b.payload).then_with(|| {
-                        let (oa, la) = spans_ref[a.aux() as usize];
-                        let (ob, lb) = spans_ref[b.aux() as usize];
+    } else if text_count == len {
+        if text_ranked {
+            if asc {
+                parallel_stable_sort(&mut entries, &|a, b| a.payload.cmp(&b.payload));
+            } else {
+                parallel_stable_sort(&mut entries, &|a, b| b.payload.cmp(&a.payload));
+            }
+        } else {
+            let cmp_text = |a: &SortEntry, b: &SortEntry| -> Ordering {
+                a.payload.cmp(&b.payload).then_with(|| {
+                    let (oa, la) = spans_ref[a.aux() as usize];
+                    let (ob, lb) = spans_ref[b.aux() as usize];
+                    if la >= 8 && lb >= 8 {
+                        arena_ref[(oa + 8) as usize..(oa + la) as usize]
+                            .cmp(&arena_ref[(ob + 8) as usize..(ob + lb) as usize])
+                    } else {
                         arena_ref[oa as usize..(oa + la) as usize]
                             .cmp(&arena_ref[ob as usize..(ob + lb) as usize])
-                    })
-                }
+                    }
+                })
+            };
+            if asc {
+                parallel_stable_sort(&mut entries, &cmp_text);
+            } else {
+                parallel_stable_sort(&mut entries, &|a, b| cmp_text(b, a));
             }
-        });
-        if asc { ord } else { ord.reverse() }
-    };
-
-    parallel_stable_sort(&mut entries, &cmp);
+        }
+    } else {
+        let cmp = |a: &SortEntry, b: &SortEntry| -> Ordering {
+            let ka = a.kind();
+            let kb = b.kind();
+            if ka == SortEntry::KIND_EMPTY || kb == SortEntry::KIND_EMPTY {
+                return ka.cmp(&kb);
+            }
+            let ord = ka.cmp(&kb).then_with(|| match ka {
+                SortEntry::KIND_NUM => f64::from_bits(a.payload)
+                    .partial_cmp(&f64::from_bits(b.payload))
+                    .unwrap_or(Ordering::Equal),
+                SortEntry::KIND_BOOL => a.payload.cmp(&b.payload),
+                _ => {
+                    if text_ranked {
+                        a.payload.cmp(&b.payload)
+                    } else {
+                        a.payload.cmp(&b.payload).then_with(|| {
+                            let (oa, la) = spans_ref[a.aux() as usize];
+                            let (ob, lb) = spans_ref[b.aux() as usize];
+                            if la >= 8 && lb >= 8 {
+                                arena_ref[(oa + 8) as usize..(oa + la) as usize]
+                                    .cmp(&arena_ref[(ob + 8) as usize..(ob + lb) as usize])
+                            } else {
+                                arena_ref[oa as usize..(oa + la) as usize]
+                                    .cmp(&arena_ref[ob as usize..(ob + lb) as usize])
+                            }
+                        })
+                    }
+                }
+            });
+            if asc { ord } else { ord.reverse() }
+        };
+        parallel_stable_sort(&mut entries, &cmp);
+    }
     Ok(entries.into_iter().map(|e| e.line).collect())
 }
 

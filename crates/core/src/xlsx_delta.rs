@@ -2819,13 +2819,43 @@ pub(super) fn write_with_style_receipt(
                         )));
                     }
                     changes.ensure_keys_populated(sheet, store);
-                    // Avoid zlib-rs level 1 (`deflate_quick` fixed Huffman, +50% XML size bloat);
-                    // level 3 (`deflate_medium`) matches Excel/zlib size while keeping parallel speed.
+                    // Match `xlsx_fresh` level 2: avoids level 1 fixed-Huffman bloat while keeping
+                    // fast parallel compression and Excel/zlib-equivalent file sizes.
                     let deflate_opts = SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(3));
+                        .compression_level(Some(2));
                     let raw_uncomp = z.by_index_raw(idx)?.size();
-                    if raw_uncomp <= 64 * 1024 * 1024 {
+                    if raw_uncomp >= 1024 * 1024 && raw_uncomp <= 64 * 1024 * 1024 {
+                        let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
+                            (raw_uncomp as usize / 6).max(64 * 1024),
+                        )));
+                        let mut local_sst = false;
+                        let entry = z.by_index(idx)?;
+                        let Some(sig) = super::fresh::write_parallel_deflate_entry_hinted(
+                            &mut zw,
+                            &part,
+                            2,
+                            Some("worksheet"),
+                            Some(raw_uncomp),
+                            Some(inner_bands.max(2)),
+                            |mut w| {
+                                stream_supported(stream::xml_input(entry, &part, |input| {
+                                    stream::worksheet(
+                                        input,
+                                        &mut w,
+                                        sheet,
+                                        store,
+                                        changes,
+                                        &mut local_sst,
+                                    )
+                                }))
+                            },
+                        )? else {
+                            return Ok(None);
+                        };
+                        let mini = zw.finish()?.into_inner();
+                        Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
+                    } else if raw_uncomp <= 64 * 1024 * 1024 {
                         let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
                             (raw_uncomp as usize / 6).max(64 * 1024),
                         )));
@@ -2855,27 +2885,30 @@ pub(super) fn write_with_style_receipt(
                     } else {
                         let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
                         let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                        zw.start_file(part.as_str(), deflate_opts)?;
                         let mut local_sst = false;
-                        let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
-                        let supported = stream_supported(stream::xml_input(
-                            z.by_index(idx)?,
+                        let entry = z.by_index(idx)?;
+                        let Some(sig) = super::fresh::write_parallel_deflate_entry_hinted(
+                            &mut zw,
                             &part,
-                            |input| {
-                                stream::worksheet(
-                                    input,
-                                    &mut vw,
-                                    sheet,
-                                    store,
-                                    changes,
-                                    &mut local_sst,
-                                )
+                            2,
+                            Some("worksheet"),
+                            Some(raw_uncomp),
+                            Some(inner_bands.max(2)),
+                            |mut w| {
+                                stream_supported(stream::xml_input(entry, &part, |input| {
+                                    stream::worksheet(
+                                        input,
+                                        &mut w,
+                                        sheet,
+                                        store,
+                                        changes,
+                                        &mut local_sst,
+                                    )
+                                }))
                             },
-                        ))?;
-                        if !supported {
+                        )? else {
                             return Ok(None);
-                        }
-                        let sig = vw.finish(Some("worksheet"))?;
+                        };
                         zw.finish()?.flush()?;
                         Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
                     }
@@ -2911,7 +2944,7 @@ pub(super) fn write_with_style_receipt(
                 &part,
                 SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(3)),
+                    .compression_level(Some(2)),
             )?;
             out.write_all(&data)?;
         } else if let Some(pp) = parallel_sheets.remove(&part) {
@@ -2944,12 +2977,15 @@ pub(super) fn write_with_style_receipt(
                 }
             } else {
                 changes.ensure_keys_populated(sheet, store);
+                let raw_size = zip.by_index_raw(index)?.size();
                 let entry = zip.by_index(index)?;
-                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry(
+                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry_hinted(
                     &mut out,
                     &part,
-                    3,
+                    2,
                     Some("worksheet"),
+                    Some(raw_size),
+                    None,
                     |mut w| {
                         stream_supported(stream::xml_input(entry, &part, |input| {
                             stream::worksheet(
@@ -2974,7 +3010,7 @@ pub(super) fn write_with_style_receipt(
                 &part,
                 SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(3)),
+                    .compression_level(Some(2)),
             )?;
             if let Some(s) = super::fresh::write_plain_new_sheet(sheet, &formula_names, &mut out)? {
                 trusted_parts.insert(part, s);
@@ -2995,7 +3031,7 @@ pub(super) fn write_with_style_receipt(
             super::dynamic::PART,
             SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(3)),
+                .compression_level(Some(2)),
         )?;
         out.write_all(super::dynamic::METADATA.as_bytes())?;
     }
@@ -3012,13 +3048,15 @@ pub(super) fn write_with_style_receipt(
             // Some indexed references became inline strings. Both counters are
             // optional; preserve indices, rich runs and every original <si>.
             let raw_size = zip.by_index_raw(i)?.size();
-            if raw_size >= 2 * 1024 * 1024 {
+            if raw_size >= 1024 * 1024 {
                 let entry = zip.by_index(i)?;
-                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry(
+                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry_hinted(
                     &mut out,
                     "xl/sharedStrings.xml",
-                    3,
+                    2,
                     Some("sst"),
+                    Some(raw_size),
+                    None,
                     |mut w| {
                         stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
                             stream::shared_strings(input, &mut w)
@@ -3036,7 +3074,7 @@ pub(super) fn write_with_style_receipt(
                     "xl/sharedStrings.xml",
                     SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(3)),
+                        .compression_level(Some(2)),
                 )?;
                 let mut vw = super::fresh::VerifiedXmlWriter::new(&mut out);
                 if !stream_supported(stream::xml_input(

@@ -997,6 +997,11 @@ impl SstAppender {
         !self.appended.is_empty() || !self.reclaimed.is_empty() || self.ref_delta != 0
     }
 
+    /// True if any pre-existing SST slot index `< orig_unique` was reclaimed in place.
+    pub(crate) fn has_reclaimed(&self) -> bool {
+        !self.reclaimed.is_empty()
+    }
+
     /// Look up an existing plain string's SST index without appending.
     pub(crate) fn find_plain(&self, text: &str) -> Option<u32> {
         self.plain_map.get(text).copied()
@@ -1635,6 +1640,8 @@ pub(crate) struct RelocResult {
     pub(crate) bytes: Vec<u8>,
     pub(crate) old_xf_count: usize,
     pub(crate) new_xf_count: usize,
+    /// True if any pre-existing SST entry `< orig_unique` was scrubbed or reclaimed in place.
+    pub(crate) sst_slots_mutated: bool,
 }
 
 /// Non-reflected MSB-first CRC-32 with MS-XLS §2.4.354 `XFCRC` polynomial `0x0000_00AF`.
@@ -2290,10 +2297,12 @@ impl WorkbookLayout {
                 .context("重定位后的 ExtSST 指针自检失败")?;
         }
 
+        let sst_slots_mutated = !scrub_slots.is_empty() || sst.has_reclaimed();
         Ok(RelocResult {
             bytes: out,
             old_xf_count,
             new_xf_count,
+            sst_slots_mutated,
         })
     }
 }

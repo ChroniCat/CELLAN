@@ -114,6 +114,22 @@ fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+const SHA384_IV: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
 const SHA512_IV: [u64; 8] = [
     0x6a09e667f3bcc908,
     0xbb67ae8584caa73b,
@@ -145,7 +161,7 @@ fn hash_final(password: &str, salt: &[u8], spin: u32) -> [u8; 64] {
     for i in 0..spin {
         block[0..4].copy_from_slice(&i.to_le_bytes());
         let mut st = SHA512_IV;
-        compress512(&mut st, &[block]);
+        compress512(&mut st, std::slice::from_ref(&block));
         for k in 0..8 {
             block[4 + k * 8..12 + k * 8].copy_from_slice(&st[k].to_be_bytes());
         }
@@ -313,7 +329,7 @@ impl<'a> SegmentIvGen<'a> {
             let off = self.salt.len();
             block[off..off + 4].copy_from_slice(&index.to_le_bytes());
             let mut st = SHA512_IV;
-            sha2::block_api::compress512(&mut st, &[block]);
+            sha2::block_api::compress512(&mut st, std::slice::from_ref(&block));
             let mut iv = [0u8; 16];
             iv[..8].copy_from_slice(&st[0].to_be_bytes());
             iv[8..16].copy_from_slice(&st[1].to_be_bytes());
@@ -406,51 +422,53 @@ impl HashAlg {
     }
 }
 
+#[inline]
+fn sha1_compress_block(h: &mut [u32; 5], blk: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            blk[i * 4],
+            blk[i * 4 + 1],
+            blk[i * 4 + 2],
+            blk[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+            20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+            _ => (b ^ c ^ d, 0xCA62C1D6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+}
+
 /// 纯 Rust FIPS 180-4 SHA-1（离线构建零新增依赖，用于 Excel 2007 Standard 与 2010 Agile-SHA1 解密）。
 fn sha1_slices(parts: &[&[u8]]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let total_len: u64 = parts.iter().map(|p| p.len() as u64).sum();
     let mut buf = [0u8; 64];
     let mut used = 0usize;
-    let compress = |h: &mut [u32; 5], blk: &[u8; 64]| {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                blk[i * 4],
-                blk[i * 4 + 1],
-                blk[i * 4 + 2],
-                blk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    };
     for part in parts {
         let mut off = 0usize;
         while off < part.len() {
@@ -459,7 +477,7 @@ fn sha1_slices(parts: &[&[u8]]) -> [u8; 20] {
             used += take;
             off += take;
             if used == 64 {
-                compress(&mut h, &buf);
+                sha1_compress_block(&mut h, &buf);
                 used = 0;
             }
         }
@@ -468,16 +486,35 @@ fn sha1_slices(parts: &[&[u8]]) -> [u8; 20] {
     used += 1;
     if used > 56 {
         buf[used..].fill(0);
-        compress(&mut h, &buf);
+        sha1_compress_block(&mut h, &buf);
         used = 0;
     }
     buf[used..56].fill(0);
     buf[56..64].copy_from_slice(&(total_len * 8).to_be_bytes());
-    compress(&mut h, &buf);
+    sha1_compress_block(&mut h, &buf);
     let mut out = [0u8; 20];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
+    out
+}
+
+fn sha1_spin_kdf(init: [u8; 20], spin: u32) -> [u8; 20] {
+    const SHA1_IV: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut block = [0u8; 64];
+    block[4..24].copy_from_slice(&init);
+    block[24] = 0x80;
+    block[56..64].copy_from_slice(&(24u64 * 8).to_be_bytes());
+    for i in 0..spin {
+        block[0..4].copy_from_slice(&i.to_le_bytes());
+        let mut st = SHA1_IV;
+        sha1_compress_block(&mut st, &block);
+        for k in 0..5 {
+            block[4 + k * 4..8 + k * 4].copy_from_slice(&st[k].to_be_bytes());
+        }
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&block[4..24]);
     out
 }
 
@@ -501,18 +538,56 @@ fn hmac_generic(alg: HashAlg, key: &[u8], msg: &[u8]) -> Vec<u8> {
     alg.hash_slices(&[&opad, &ih])
 }
 
-/// Agile 通用迭代哈希（SHA-512 走 `compress512` 极速路径，SHA-1/256/384 走通用路径）。
+/// Agile 通用迭代哈希（全算法零堆分配单块压缩路径，严格保持 `spin` 轮迭代次数）。
 fn hash_final_alg(alg: HashAlg, password: &str, salt: &[u8], spin: u32) -> Vec<u8> {
-    if alg == HashAlg::Sha512 {
-        return hash_final(password, salt, spin).to_vec();
+    match alg {
+        HashAlg::Sha512 => hash_final(password, salt, spin).to_vec(),
+        HashAlg::Sha1 => {
+            let pw = utf16le(password);
+            let init = sha1_slices(&[salt, &pw]);
+            sha1_spin_kdf(init, spin).to_vec()
+        }
+        HashAlg::Sha256 => {
+            use sha2::block_api::compress256;
+            let mut h = Sha256::new();
+            h.update(salt);
+            h.update(utf16le(password));
+            let init: [u8; 32] = h.finalize().into();
+            let mut block = [0u8; 64];
+            block[4..36].copy_from_slice(&init);
+            block[36] = 0x80;
+            block[56..64].copy_from_slice(&(36u64 * 8).to_be_bytes());
+            for i in 0..spin {
+                block[0..4].copy_from_slice(&i.to_le_bytes());
+                let mut st = SHA256_IV;
+                compress256(&mut st, std::slice::from_ref(&block));
+                for k in 0..8 {
+                    block[4 + k * 4..8 + k * 4].copy_from_slice(&st[k].to_be_bytes());
+                }
+            }
+            block[4..36].to_vec()
+        }
+        HashAlg::Sha384 => {
+            use sha2::block_api::compress512;
+            let mut h = Sha384::new();
+            h.update(salt);
+            h.update(utf16le(password));
+            let init: [u8; 48] = h.finalize().into();
+            let mut block = [0u8; 128];
+            block[4..52].copy_from_slice(&init);
+            block[52] = 0x80;
+            block[120..128].copy_from_slice(&(52u64 * 8).to_be_bytes());
+            for i in 0..spin {
+                block[0..4].copy_from_slice(&i.to_le_bytes());
+                let mut st = SHA384_IV;
+                compress512(&mut st, std::slice::from_ref(&block));
+                for k in 0..6 {
+                    block[4 + k * 8..12 + k * 8].copy_from_slice(&st[k].to_be_bytes());
+                }
+            }
+            block[4..52].to_vec()
+        }
     }
-    let pw = utf16le(password);
-    let mut cur = alg.hash_slices(&[salt, &pw]);
-    for i in 0..spin {
-        let le = i.to_le_bytes();
-        cur = alg.hash_slices(&[&le, &cur]);
-    }
-    cur
 }
 
 /// ECMA-376 §2.3.4.11：key = Hash(H_final || blockKey)，不足 key_bytes 补 `0x36`，超出截断。
@@ -758,11 +833,7 @@ fn verify_and_extract_standard_key(info: &[u8], password: &str) -> Result<Vec<u8
 
     // Standard KDF: H0 = SHA1(salt || UTF16LE(pw)); 50000 rounds Hi = SHA1(LE32(i) || H_{i-1})
     let pw = utf16le(password);
-    let mut h = sha1_slices(&[salt, &pw]);
-    for i in 0..50_000u32 {
-        let le = i.to_le_bytes();
-        h = sha1_slices(&[&le, &h]);
-    }
+    let h = sha1_spin_kdf(sha1_slices(&[salt, &pw]), 50_000);
     let zero = 0u32.to_le_bytes();
     let h_final = sha1_slices(&[&h, &zero]);
     let mut b1 = [0x36u8; 64];
@@ -793,11 +864,7 @@ pub fn encrypt_standard_bytes(plain: &[u8], password: &str) -> Result<Vec<u8>> {
     let salt = random_bytes(16)?;
     let verifier = random_bytes(16)?;
     let pw = utf16le(password);
-    let mut h = sha1_slices(&[&salt, &pw]);
-    for i in 0..50_000u32 {
-        let le = i.to_le_bytes();
-        h = sha1_slices(&[&le, &h]);
-    }
+    let h = sha1_spin_kdf(sha1_slices(&[&salt, &pw]), 50_000);
     let h_final = sha1_slices(&[&h, &0u32.to_le_bytes()]);
     let mut b1 = [0x36u8; 64];
     let mut b2 = [0x5Cu8; 64];
@@ -1029,13 +1096,28 @@ pub fn decrypt(path: &Path, password: &str) -> Result<Vec<u8>> {
     decrypt_bytes(&bytes, password)
 }
 
-/// Return the plaintext, encrypted length, cache fingerprint and full source digest from the same read.
-pub(crate) fn decrypt_with_fingerprint(path: &Path, password: &str) -> Result<(Vec<u8>, u64, [u8; 32], [u8; 32])> {
+/// Return the plaintext, encrypted length, cache fingerprint, full source digest, and
+/// optional raw CFB bytes (<= 64 MiB for async baseline retention without re-opening `path`).
+pub(crate) fn decrypt_with_fingerprint(
+    path: &Path,
+    password: &str,
+) -> Result<(Vec<u8>, u64, [u8; 32], [u8; 32], Option<Vec<u8>>)> {
+    const RETAIN_MEM_LIMIT: usize = 64 * 1024 * 1024;
     let bytes = std::fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
     let len = bytes.len() as u64;
-    let fp = cfb_fingerprint_bytes(&bytes);
-    let plain = decrypt_bytes(&bytes, password)?;
-    Ok((plain, len, fp, Sha256::digest(&bytes).into()))
+    // Overlap full-file SHA-256 + fingerprint computation with the 100k-round KDF inside `decrypt_bytes`.
+    let (plain_res, (fp, digest)) = std::thread::scope(|s| {
+        let hash_handle = s.spawn(|| {
+            let fp = cfb_fingerprint_bytes(&bytes);
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            (fp, digest)
+        });
+        let plain = decrypt_bytes(&bytes, password);
+        (plain, hash_handle.join().expect("crypto hash thread panicked"))
+    });
+    let plain = plain_res?;
+    let raw = (bytes.len() <= RETAIN_MEM_LIMIT).then_some(bytes);
+    Ok((plain, len, fp, digest, raw))
 }
 
 pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
@@ -1100,8 +1182,14 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         bail!("EncryptedPackage 太短");
     }
 
-    // HMAC dataIntegrity 完整性校验（若 EncryptionInfo 提供任一属性则必须完整通过）
-    match (&mat.enc_hmac_key, &mat.enc_hmac_value) {
+    // Extract & validate size header before parallel HMAC / AES decryption.
+    let mut size_bytes = [0u8; 8];
+    size_bytes.copy_from_slice(&pkg[..8]);
+    let size_u64 = u64::from_le_bytes(size_bytes);
+    let payload = &pkg[8..];
+
+    // Prepare HMAC key/expected value up front (fail-closed on malformed/missing half).
+    let hmac_check: Option<(Vec<u8>, Vec<u8>, usize)> = match (&mat.enc_hmac_key, &mat.enc_hmac_value) {
         (Some(enc_hk), Some(enc_hv)) => {
             let hlen = mat.data_hash_alg.digest_len();
             let iv_hk = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &BLOCK_HMAC_KEY);
@@ -1111,36 +1199,46 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
             if dec_hk.len() < hlen || dec_hv.len() < hlen {
                 bail!("加密包 dataIntegrity HMAC 字段长度异常：文件可能已被篡改或损坏");
             }
-            let computed = hmac_generic(mat.data_hash_alg, &dec_hk[..hlen], &pkg);
+            Some((dec_hk, dec_hv, hlen))
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("加密包 dataIntegrity 字段不完整：文件可能已被篡改或损坏");
+        }
+        (None, None) => None,
+    };
+
+    let verify_hmac_sync = |check: &Option<(Vec<u8>, Vec<u8>, usize)>| -> Result<()> {
+        if let Some((dec_hk, dec_hv, hlen)) = check {
+            let computed = if mat.data_hash_alg == HashAlg::Sha512 {
+                hmac_sha512(&dec_hk[..*hlen], &pkg).to_vec()
+            } else {
+                hmac_generic(mat.data_hash_alg, &dec_hk[..*hlen], &pkg)
+            };
             // 常量时间比对，防止密文被篡改静默解出损坏包
             let mut diff = 0u8;
-            for i in 0..hlen {
+            for i in 0..*hlen {
                 diff |= computed[i] ^ dec_hv[i];
             }
             if diff != 0 {
                 bail!("加密包 HMAC 完整性校验失败：文件可能已被篡改或损坏");
             }
         }
-        (Some(_), None) | (None, Some(_)) => {
-            bail!("加密包 dataIntegrity 字段不完整：文件可能已被篡改或损坏");
-        }
-        (None, None) => {}
-    }
+        Ok(())
+    };
 
-    let mut size_bytes = [0u8; 8];
-    size_bytes.copy_from_slice(&pkg[..8]);
-    let size_u64 = u64::from_le_bytes(size_bytes);
-    let payload = &pkg[8..];
     if payload.is_empty() || size_u64 == 0 {
+        verify_hmac_sync(&hmac_check)?;
         return Ok(Vec::new());
     }
     if size_u64 > payload.len() as u64 {
+        verify_hmac_sync(&hmac_check)?;
         bail!("EncryptedPackage 声明大小超出密文长度");
     }
     let size = size_u64 as usize;
 
     // 非 AES-256 或非 SHA-512 路径（Excel 2010/2013 AES-128 + SHA-1/SHA-256 等）
     if mat.key_bytes != 32 || mat.data_hash_alg != HashAlg::Sha512 {
+        verify_hmac_sync(&hmac_check)?;
         let mut out = Vec::with_capacity(size.min(payload.len()).saturating_add(16));
         for (i, seg) in payload.chunks(SEGMENT).enumerate() {
             let iv = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &(i as u32).to_le_bytes());
@@ -1159,16 +1257,45 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     let iv_gen = SegmentIvGen::new(&mat.salt_pkg);
     let workers = segment_workers(payload.len(), n_segs);
 
+    // Overlap HMAC-SHA512 verification in parallel with AES-256 segment decryption,
+    // still failing closed before ever returning `out` if HMAC mismatches.
+    let mut hmac_mismatch = false;
     if workers == 1 {
-        for (i, seg) in payload.chunks(SEGMENT).enumerate() {
-            let dst_off = i * SEGMENT;
-            let dst_len = seg.len().div_ceil(16) * 16;
-            let iv = iv_gen.iv(i as u32);
-            decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
+        if let Some((dec_hk, dec_hv, hlen)) = &hmac_check
+            && payload.len() >= PARALLEL_THRESHOLD
+        {
+            let computed = std::thread::scope(|s| {
+                let hmac_h = s.spawn(|| hmac_sha512(&dec_hk[..*hlen], &pkg));
+                for (i, seg) in payload.chunks(SEGMENT).enumerate() {
+                    let dst_off = i * SEGMENT;
+                    let dst_len = seg.len().div_ceil(16) * 16;
+                    let iv = iv_gen.iv(i as u32);
+                    decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
+                }
+                hmac_h.join().expect("hmac thread panicked")
+            });
+            let mut diff = 0u8;
+            for i in 0..*hlen {
+                diff |= computed[i] ^ dec_hv[i];
+            }
+            hmac_mismatch = diff != 0;
+        } else {
+            verify_hmac_sync(&hmac_check)?;
+            for (i, seg) in payload.chunks(SEGMENT).enumerate() {
+                let dst_off = i * SEGMENT;
+                let dst_len = seg.len().div_ceil(16) * 16;
+                let iv = iv_gen.iv(i as u32);
+                decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
+            }
         }
     } else {
         let segs_per_worker = n_segs.div_ceil(workers);
-        std::thread::scope(|s| {
+        let hmac_computed = std::thread::scope(|s| {
+            let hmac_h = hmac_check.as_ref().map(|(dec_hk, _, hlen)| {
+                let hk = &dec_hk[..*hlen];
+                let pkg_ref = &pkg;
+                s.spawn(move || hmac_sha512(hk, pkg_ref))
+            });
             let mut rem_out = out.as_mut_slice();
             let mut seg_start = 0usize;
             while seg_start < n_segs {
@@ -1195,7 +1322,19 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
                 });
                 seg_start = seg_end;
             }
+            hmac_h.map(|h| h.join().expect("hmac thread panicked"))
         });
+        if let (Some(computed), Some((_, dec_hv, hlen))) = (hmac_computed, &hmac_check) {
+            let mut diff = 0u8;
+            for i in 0..*hlen {
+                diff |= computed[i] ^ dec_hv[i];
+            }
+            hmac_mismatch = diff != 0;
+        }
+    }
+    if hmac_mismatch {
+        drop(out);
+        bail!("加密包 HMAC 完整性校验失败：文件可能已被篡改或损坏");
     }
     out.truncate(size);
     Ok(out)

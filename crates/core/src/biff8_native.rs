@@ -158,7 +158,16 @@ fn load_biff_fast_for_stage(
     stream: &[u8],
     has_vba: bool,
 ) -> Result<Option<(Workbook, LoadDiag, bool)>> {
-    let res = crate::xls_read::load_biff_fast_stream(path, stream, has_vba, None)?;
+    load_biff_fast_for_stage_filtered(path, stream, has_vba, None)
+}
+
+fn load_biff_fast_for_stage_filtered(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    sheet_mask: Option<&[bool]>,
+) -> Result<Option<(Workbook, LoadDiag, bool)>> {
+    let res = crate::xls_read::load_biff_fast_stream_filtered(path, stream, has_vba, sheet_mask)?;
     if !res.formulas_complete {
         return Ok(None);
     }
@@ -948,12 +957,103 @@ impl SheetIncrementalDiff {
     }
 }
 
+/// Precomputed O(1) style-equivalence table between two `StyleTable`s.
+/// Avoids O(N_cells) deep `CellStyle::eq` comparisons across 400k+ styled cells.
+struct StyleEquiv {
+    base_canon: Vec<u32>,
+    wb_canon: Vec<u32>,
+    identity_same: bool,
+}
+
+impl StyleEquiv {
+    fn new(base: &crate::style::StyleTable, wb: &crate::style::StyleTable) -> Self {
+        use std::hash::{Hash, Hasher};
+        let quick_hash = |st: &CellStyle| -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            st.bold.hash(&mut h);
+            st.italic.hash(&mut h);
+            st.color.hash(&mut h);
+            st.fill.hash(&mut h);
+            st.format.hash(&mut h);
+            st.font.hash(&mut h);
+            let sz = if st.size == 0.0 { 0.0f32 } else { st.size };
+            sz.to_bits().hash(&mut h);
+            st.halign.hash(&mut h);
+            st.valign.hash(&mut h);
+            st.wrap.hash(&mut h);
+            h.finish()
+        };
+        let mut buckets: HashMap<u64, Vec<u32>> = HashMap::with_capacity(base.len().max(wb.len()));
+        let mut unique: Vec<&CellStyle> = Vec::with_capacity(base.len().max(wb.len()));
+        fn intern_ref<'a>(
+            buckets: &mut HashMap<u64, Vec<u32>>,
+            unique: &mut Vec<&'a CellStyle>,
+            quick_hash: &impl Fn(&CellStyle) -> u64,
+            st: &'a CellStyle,
+        ) -> u32 {
+            let h = quick_hash(st);
+            let list = buckets.entry(h).or_default();
+            for &id in list.iter() {
+                if unique[id as usize] == st {
+                    return id;
+                }
+            }
+            let id = unique.len() as u32;
+            unique.push(st);
+            list.push(id);
+            id
+        }
+        let mut base_canon = Vec::with_capacity(base.len());
+        for i in 0..base.len() {
+            base_canon.push(intern_ref(&mut buckets, &mut unique, &quick_hash, base.get(i as u16)));
+        }
+        let mut wb_canon = Vec::with_capacity(wb.len());
+        for i in 0..wb.len() {
+            wb_canon.push(intern_ref(&mut buckets, &mut unique, &quick_hash, wb.get(i as u16)));
+        }
+        let shared = base_canon.len().min(wb_canon.len());
+        let identity_same = (0..shared).all(|i| base_canon[i] == wb_canon[i]);
+        Self {
+            base_canon,
+            wb_canon,
+            identity_same,
+        }
+    }
+
+    #[inline]
+    fn same(&self, base_sid: u16, wb_sid: u16) -> bool {
+        let b = self
+            .base_canon
+            .get(usize::from(base_sid))
+            .copied()
+            .unwrap_or_else(|| self.base_canon.first().copied().unwrap_or(0));
+        let a = self
+            .wb_canon
+            .get(usize::from(wb_sid))
+            .copied()
+            .unwrap_or_else(|| self.wb_canon.first().copied().unwrap_or(0));
+        b == a
+    }
+}
+
 fn diff_sheet_incremental(
     base_wb: &Workbook,
     wb: &Workbook,
     before: &Sheet,
     after: &Sheet,
     default_row_px: Option<f32>,
+) -> Result<SheetIncrementalDiff> {
+    let equiv = StyleEquiv::new(&base_wb.styles, &wb.styles);
+    diff_sheet_incremental_with_equiv(base_wb, wb, before, after, default_row_px, &equiv)
+}
+
+fn diff_sheet_incremental_with_equiv(
+    base_wb: &Workbook,
+    wb: &Workbook,
+    before: &Sheet,
+    after: &Sheet,
+    default_row_px: Option<f32>,
+    style_equiv: &StyleEquiv,
 ) -> Result<SheetIncrementalDiff> {
     ensure!(
         same_biff8_unchanged_metadata(base_wb, wb, before, after),
@@ -1112,95 +1212,184 @@ fn diff_sheet_incremental(
         }
     }
 
-    // 6. Cell value / formula diffs.
+    // 6. Cell value / formula diffs (page/slab-level scan + single-pass skip when no deletions).
     let mut cell_val_diffs: HashMap<Pos, CellDiffValue> = HashMap::new();
-    for (pos, c) in after.iter_views() {
-        let coord = (pos.row, pos.col);
-        match before.get_view(pos.row, pos.col) {
-            Some(old) => {
-                let fa = c.formula();
-                let fb = old.formula();
-                if !same_cell_formula(fa, fb) {
-                    if let Some(formula) = fa {
-                        diff.has_formula_edits = true;
-                        diff.has_value_or_formula_edits = true;
-                        cell_val_diffs.insert(
-                            coord,
-                            CellDiffValue::Formula {
-                                formula: formula.to_owned(),
-                                cached: c.value().into_owned(),
-                            },
-                        );
-                    } else {
-                        // Formula -> Constant (or Empty)
-                        diff.has_formula_edits = true;
-                        diff.has_value_or_formula_edits = true;
-                        cell_val_diffs.insert(coord, CellDiffValue::Constant(c.value().into_owned()));
-                    }
-                } else if fa.is_none() {
-                    let cv = c.value();
-                    let ov = old.value();
-                    if !cv.same_stored_value(&ov) {
-                        diff.has_value_or_formula_edits = true;
-                        cell_val_diffs.insert(coord, CellDiffValue::Constant(cv.into_owned()));
+    let mut matched_in_before = 0usize;
+    let before_cells = before.cells();
+    let after_cells = after.cells();
+    for (pi, after_page) in after_cells.iter_pages() {
+        let base_row = pi * crate::store::PAGE_ROWS;
+        let before_page = before_cells.page(pi);
+        for (col, after_slab) in after_page.cols.iter_entries() {
+            let before_slab = before_page.and_then(|p| p.cols.get(col));
+            if let Some(bs) = before_slab {
+                if std::sync::Arc::ptr_eq(after_slab, bs) {
+                    matched_in_before += after_slab.occupied_count();
+                    continue;
+                }
+                if let (
+                    crate::store::ColSlab::Numbers(an),
+                    crate::store::ColSlab::Numbers(bn),
+                ) = (after_slab.as_ref(), bs.as_ref())
+                    && an.present == bn.present
+                    && an.values.len() == bn.values.len()
+                {
+                    let all_eq = an
+                        .values
+                        .iter()
+                        .zip(&bn.values)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    if all_eq {
+                        matched_in_before += an.occupied_count();
+                        continue;
                     }
                 }
             }
-            None => {
-                if let Some(formula) = c.formula() {
-                    diff.has_formula_edits = true;
-                    diff.has_value_or_formula_edits = true;
-                    cell_val_diffs.insert(
-                        coord,
-                        CellDiffValue::Formula {
-                            formula: formula.to_owned(),
-                            cached: c.value().into_owned(),
-                        },
-                    );
-                } else {
-                    let cv = c.value();
-                    if !matches!(cv.as_ref(), Value::Empty) {
-                        diff.has_value_or_formula_edits = true;
-                        cell_val_diffs.insert(coord, CellDiffValue::Constant(cv.into_owned()));
+            let mask = after_slab.row_mask();
+            for (w, mut bits) in mask.into_iter().enumerate() {
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    let ro = (w as u32) * 64 + tz;
+                    bits &= bits - 1;
+                    let Some(c) = after_slab.get_view(ro) else {
+                        continue;
+                    };
+                    let row = base_row + ro;
+                    let coord = (row, col);
+                    match before_slab.and_then(|bs| bs.get_view(ro)) {
+                        Some(old) => {
+                            matched_in_before += 1;
+                            let fa = c.formula();
+                            let fb = old.formula();
+                            if !same_cell_formula(fa, fb) {
+                                if let Some(formula) = fa {
+                                    diff.has_formula_edits = true;
+                                    diff.has_value_or_formula_edits = true;
+                                    cell_val_diffs.insert(
+                                        coord,
+                                        CellDiffValue::Formula {
+                                            formula: formula.to_owned(),
+                                            cached: c.value().into_owned(),
+                                        },
+                                    );
+                                } else {
+                                    diff.has_formula_edits = true;
+                                    diff.has_value_or_formula_edits = true;
+                                    cell_val_diffs.insert(
+                                        coord,
+                                        CellDiffValue::Constant(c.value().into_owned()),
+                                    );
+                                }
+                            } else if fa.is_none() && !c.same_stored_value(&old) {
+                                diff.has_value_or_formula_edits = true;
+                                cell_val_diffs.insert(
+                                    coord,
+                                    CellDiffValue::Constant(c.value().into_owned()),
+                                );
+                            }
+                        }
+                        None => {
+                            if let Some(formula) = c.formula() {
+                                diff.has_formula_edits = true;
+                                diff.has_value_or_formula_edits = true;
+                                cell_val_diffs.insert(
+                                    coord,
+                                    CellDiffValue::Formula {
+                                        formula: formula.to_owned(),
+                                        cached: c.value().into_owned(),
+                                    },
+                                );
+                            } else {
+                                let cv = c.value();
+                                if !matches!(cv.as_ref(), Value::Empty) {
+                                    diff.has_value_or_formula_edits = true;
+                                    cell_val_diffs
+                                        .insert(coord, CellDiffValue::Constant(cv.into_owned()));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    for (pos, old) in before.iter_views() {
-        if after.get_view(pos.row, pos.col).is_none() {
-            let coord = (pos.row, pos.col);
-            if old.formula().is_some() {
-                diff.has_formula_edits = true;
-                diff.has_value_or_formula_edits = true;
-                cell_val_diffs.insert(coord, CellDiffValue::Constant(Value::Empty));
-            } else if !matches!(old.value().as_ref(), Value::Empty) {
-                diff.has_value_or_formula_edits = true;
-                cell_val_diffs.insert(coord, CellDiffValue::Constant(Value::Empty));
+    if matched_in_before < before.len() {
+        for (pi, before_page) in before_cells.iter_pages() {
+            let base_row = pi * crate::store::PAGE_ROWS;
+            let after_page = after_cells.page(pi);
+            for (col, before_slab) in before_page.cols.iter_entries() {
+                let after_slab = after_page.and_then(|p| p.cols.get(col));
+                if let Some(aslab) = after_slab
+                    && std::sync::Arc::ptr_eq(before_slab, aslab)
+                {
+                    continue;
+                }
+                let mask = before_slab.row_mask();
+                for (w, mut bits) in mask.into_iter().enumerate() {
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        let ro = (w as u32) * 64 + tz;
+                        bits &= bits - 1;
+                        if after_slab.and_then(|s| s.get_view(ro)).is_none()
+                            && let Some(old) = before_slab.get_view(ro)
+                        {
+                            let coord = (base_row + ro, col);
+                            if old.formula().is_some() {
+                                diff.has_formula_edits = true;
+                                diff.has_value_or_formula_edits = true;
+                                cell_val_diffs.insert(coord, CellDiffValue::Constant(Value::Empty));
+                            } else if !matches!(old.value().as_ref(), Value::Empty) {
+                                diff.has_value_or_formula_edits = true;
+                                cell_val_diffs.insert(coord, CellDiffValue::Constant(Value::Empty));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // 7. Cell style diffs (comparing effective CellStyle across both StyleTables).
-    let mut style_candidates: HashSet<Pos> = HashSet::new();
-    for (pos, _) in before.styles.iter() {
-        style_candidates.insert((pos.row, pos.col));
-    }
-    for (pos, _) in after.styles.iter() {
-        style_candidates.insert((pos.row, pos.col));
-    }
-    for &coord in cell_val_diffs.keys() {
-        style_candidates.insert(coord);
-    }
-
+    // 7. Cell style diffs (O(1) StyleEquiv lookup, zero 400k HashSet allocations).
     let mut cell_style_diffs: HashMap<Pos, CellStyle> = HashMap::new();
-    for (r, c) in style_candidates {
-        let sid_b = before.style_of(r, c);
-        let sid_a = after.style_of(r, c);
-        let st_b = base_wb.styles.get(sid_b);
-        let st_a = wb.styles.get(sid_a);
-        if st_b != st_a {
-            cell_style_diffs.insert((r, c), st_a.clone());
+    let skip_identical_cell_styles = style_equiv.identity_same
+        && base_wb.styles.len() == wb.styles.len()
+        && before.styles == after.styles
+        && before.row_styles == after.row_styles
+        && before.col_styles == after.col_styles;
+    if !skip_identical_cell_styles {
+        let has_after_axis = !after.row_styles.is_empty() || !after.col_styles.is_empty();
+        let has_before_axis = !before.row_styles.is_empty() || !before.col_styles.is_empty();
+        for (pos, &sid_b) in before.styles.iter() {
+            let sid_a = match after.styles.get(&pos) {
+                Some(&id) => id,
+                None if !has_after_axis => 0,
+                None => after.style_of(pos.row, pos.col),
+            };
+            if !style_equiv.same(sid_b, sid_a) {
+                cell_style_diffs.insert((pos.row, pos.col), wb.styles.get(sid_a).clone());
+            }
+        }
+        for (pos, &sid_a) in after.styles.iter() {
+            if before.styles.get(&pos).is_none() {
+                let sid_b = if !has_before_axis {
+                    0
+                } else {
+                    before.style_of(pos.row, pos.col)
+                };
+                if !style_equiv.same(sid_b, sid_a) {
+                    cell_style_diffs.insert((pos.row, pos.col), wb.styles.get(sid_a).clone());
+                }
+            }
+        }
+        for &(r, c) in cell_val_diffs.keys() {
+            let cref = crate::CellRef::new(r, c);
+            if before.styles.get(&cref).is_none() && after.styles.get(&cref).is_none() {
+                let sid_b = before.style_of(r, c);
+                let sid_a = after.style_of(r, c);
+                if !style_equiv.same(sid_b, sid_a) {
+                    cell_style_diffs.insert((r, c), wb.styles.get(sid_a).clone());
+                }
+            }
         }
     }
 
@@ -1292,11 +1481,11 @@ fn ensure_outside_pivot_rects(
 }
 
 /// Sync WPS `/ETExtData` stream's `0x0FFB` XF extended-attribute table (and `0x0FFB[0..4]`
-/// JamCRC style checksum) whenever new Globals `XF` records are appended
-/// (`new_xf_count > old_xf_count`). Preserves `/ETExtData` byte-for-byte whenever no new XFs
-/// were appended.
-fn sync_wps_etextdata_xfs(
-    staged: &Path,
+/// JamCRC style checksum) on an already-open CFB container whenever new Globals `XF` records
+/// are appended (`new_xf_count > old_xf_count`). Preserves `/ETExtData` byte-for-byte whenever
+/// no new XFs were appended.
+fn sync_wps_etextdata_xfs_in_cf<R: Read + Write + Seek>(
+    cf: &mut cfb::CompoundFile<R>,
     new_workbook_stream: &[u8],
     old_xf_count: usize,
     new_xf_count: usize,
@@ -1304,7 +1493,6 @@ fn sync_wps_etextdata_xfs(
     if new_xf_count <= old_xf_count {
         return Ok(());
     }
-    let mut cf = cfb::open_rw(staged)?;
     let et_path = cf
         .walk()
         .find(|entry| {
@@ -1335,9 +1523,47 @@ fn sync_wps_etextdata_xfs(
         stream.write_all(&rebuilt)?;
         stream.flush()?;
     }
-    cf.flush()?;
-    cf.into_inner().sync_all()?;
     Ok(())
+}
+
+fn ensure_staged_on_disk(
+    staged: &Path,
+    in_mem_cfb: Option<&[u8]>,
+    staged_on_disk: &mut bool,
+) -> Result<()> {
+    if !*staged_on_disk {
+        if let Some(bytes) = in_mem_cfb {
+            std::fs::write(staged, bytes)?;
+        }
+        *staged_on_disk = true;
+    }
+    Ok(())
+}
+
+fn write_staged_bytes_and_digest(staged: &Path, cfb_bytes: &[u8]) -> Result<[u8; 32]> {
+    if cfb_bytes.len() >= 1024 * 1024 {
+        let mut write_res: Result<()> = Ok(());
+        let mut digest = [0u8; 32];
+        std::thread::scope(|s| {
+            let h = s.spawn(|| -> [u8; 32] { Sha256::digest(cfb_bytes).into() });
+            write_res = (|| -> Result<()> {
+                let mut f = std::fs::File::create(staged)?;
+                f.write_all(cfb_bytes)?;
+                f.flush()?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            digest = h.join().expect("sha256 thread panicked");
+        });
+        write_res?;
+        Ok(digest)
+    } else {
+        let mut f = std::fs::File::create(staged)?;
+        f.write_all(cfb_bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(Sha256::digest(cfb_bytes).into())
+    }
 }
 
 /// Compare effective cell styles across both workbooks' `StyleTable`s so:
@@ -2140,30 +2366,328 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
 
 /// CFB frees sectors without clearing their bytes. Wipe only the outgoing part of the
 /// staged Workbook stream before resizing, including the old chain on a mini-stream move.
-fn replace_workbook_stream(staged: &Path, part: &str, bytes: &[u8]) -> Result<()> {
-    let mut cf = cfb::open_rw(staged)?;
-    {
-        let mut stream = cf.open_stream(part)?;
-        let old_len = stream.len();
-        let new_len = bytes.len() as u64;
-        let wipe_from = if (old_len < 4096) != (new_len < 4096) {
-            0
-        } else {
-            new_len
-        };
-        if wipe_from < old_len {
-            stream.seek(SeekFrom::Start(wipe_from))?;
-            let mut zeros = std::io::repeat(0).take(old_len - wipe_from);
-            std::io::copy(&mut zeros, &mut stream)?;
-            stream.flush()?;
-        }
-        stream.set_len(new_len)?;
-        stream.rewind()?;
-        stream.write_all(bytes)?;
+fn replace_workbook_stream_in_cf<R: Read + Write + Seek>(
+    cf: &mut cfb::CompoundFile<R>,
+    part: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut stream = cf.open_stream(part)?;
+    let old_len = stream.len();
+    let new_len = bytes.len() as u64;
+    let wipe_from = if (old_len < 4096) != (new_len < 4096) {
+        0
+    } else {
+        new_len
+    };
+    if wipe_from < old_len {
+        stream.seek(SeekFrom::Start(wipe_from))?;
+        let mut zeros = std::io::repeat(0).take(old_len - wipe_from);
+        std::io::copy(&mut zeros, &mut stream)?;
         stream.flush()?;
+    }
+    stream.set_len(new_len)?;
+    stream.rewind()?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Replace `/Workbook` (and optionally extend WPS `/ETExtData`) inside an in-memory CFB buffer
+/// when available (eliminating ~53,000 unbuffered 512-byte Windows disk syscalls on 26 MB `.xls`),
+/// then write `staged` ONCE sequentially + `sync_all()` + compute SHA-256.
+fn commit_cfb_workbook_stream(
+    staged: &Path,
+    part: &str,
+    bytes: &[u8],
+    wps_xf_counts: Option<(usize, usize)>,
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+    if let Some(cfb_bytes) = in_mem_cfb.take() {
+        let mut cf = cfb::CompoundFile::open(Cursor::new(cfb_bytes))?;
+        replace_workbook_stream_in_cf(&mut cf, part, bytes)?;
+        if let Some((old_xfs, new_xfs)) = wps_xf_counts {
+            sync_wps_etextdata_xfs_in_cf(&mut cf, bytes, old_xfs, new_xfs)?;
+        }
+        cf.flush()?;
+        let patched = cf.into_inner().into_inner();
+        let digest = write_staged_bytes_and_digest(staged, &patched)?;
+        *staged_on_disk = true;
+        return Ok(Some((patched, digest)));
+    }
+    let mut cf = cfb::open_rw(staged)?;
+    replace_workbook_stream_in_cf(&mut cf, part, bytes)?;
+    if let Some((old_xfs, new_xfs)) = wps_xf_counts {
+        sync_wps_etextdata_xfs_in_cf(&mut cf, bytes, old_xfs, new_xfs)?;
     }
     cf.flush()?;
     cf.into_inner().sync_all()?;
+    *staged_on_disk = true;
+    Ok(None)
+}
+
+fn commit_cfb_inplace_edits(
+    staged: &Path,
+    part: &str,
+    edits: &[(Range<usize>, Vec<u8>)],
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+    if let Some(cfb_bytes) = in_mem_cfb.take() {
+        let patched = if edits.is_empty() {
+            cfb_bytes
+        } else {
+            let mut cf = cfb::CompoundFile::open(Cursor::new(cfb_bytes))?;
+            {
+                let mut stream = cf.open_stream(part)?;
+                for (range, bytes) in edits {
+                    ensure!(range.len() == bytes.len(), "记录长度改变");
+                    stream.seek(SeekFrom::Start(range.start as u64))?;
+                    stream.write_all(bytes)?;
+                }
+                stream.flush()?;
+            }
+            cf.flush()?;
+            cf.into_inner().into_inner()
+        };
+        let digest = write_staged_bytes_and_digest(staged, &patched)?;
+        *staged_on_disk = true;
+        return Ok(Some((patched, digest)));
+    }
+    let mut cf = cfb::open_rw(staged)?;
+    {
+        let mut stream = cf.open_stream(part)?;
+        for (range, bytes) in edits {
+            ensure!(range.len() == bytes.len(), "记录长度改变");
+            stream.seek(SeekFrom::Start(range.start as u64))?;
+            stream.write_all(bytes)?;
+        }
+        stream.flush()?;
+    }
+    cf.into_inner().sync_all()?;
+    *staged_on_disk = true;
+    Ok(None)
+}
+
+fn check_relocatable_cfb_source(
+    staged: &Path,
+    in_mem_cfb: Option<&[u8]>,
+    xf_count: Option<usize>,
+    substream_count: Option<usize>,
+) -> Result<()> {
+    if let Some(bytes) = in_mem_cfb {
+        let mut cf = cfb::CompoundFile::open(Cursor::new(bytes))?;
+        check_relocatable_cfb(&mut cf, xf_count, substream_count)
+    } else {
+        let mut cf = cfb::open(staged)?;
+        check_relocatable_cfb(&mut cf, xf_count, substream_count)
+    }
+}
+
+/// Verify a single worksheet's roundtrip fidelity across cells, formulas, effective styles,
+/// row/col layout, merges, freeze panes, zoom, and notes.
+#[allow(clippy::too_many_arguments)]
+fn verify_one_sheet_roundtrip(
+    wb: &Workbook,
+    roundtrip: &Workbook,
+    s_wb: &Sheet,
+    s_rt: &Sheet,
+    diff: &SheetIncrementalDiff,
+    proj_map: &HashMap<Pos, CellStyle>,
+    style_equiv: &StyleEquiv,
+    verify_structural_meta: bool,
+) -> Result<()> {
+    // 1. Cells & formulas.
+    ensure!(
+        s_wb.len() == s_rt.len(),
+        "复开后工作表「{}」单元格数量不一致 ({} != {})",
+        s_wb.name,
+        s_wb.len(),
+        s_rt.len()
+    );
+    let rt_cells = s_rt.cells();
+    for (pi, wb_page) in s_wb.cells().iter_pages() {
+        let base_row = pi * crate::store::PAGE_ROWS;
+        let rt_page = rt_cells.page(pi);
+        for (col, wb_slab) in wb_page.cols.iter_entries() {
+            let rt_slab = rt_page.and_then(|p| p.cols.get(col));
+            if let Some(rs) = rt_slab
+                && let (
+                    crate::store::ColSlab::Numbers(wn),
+                    crate::store::ColSlab::Numbers(rn),
+                ) = (wb_slab.as_ref(), rs.as_ref())
+                && wn.present == rn.present
+                && wn.values.len() == rn.values.len()
+                && wn
+                    .values
+                    .iter()
+                    .zip(&rn.values)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                continue;
+            }
+            let mask = wb_slab.row_mask();
+            for (w, mut bits) in mask.into_iter().enumerate() {
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    let ro = (w as u32) * 64 + tz;
+                    bits &= bits - 1;
+                    let Some(c_wb) = wb_slab.get_view(ro) else {
+                        continue;
+                    };
+                    let row = base_row + ro;
+                    let c_rt = rt_slab.and_then(|s| s.get_view(ro)).with_context(|| {
+                        format!(
+                            "复开后工作表「{}」缺少单元格 ({}, {})",
+                            s_wb.name,
+                            row + 1,
+                            col + 1
+                        )
+                    })?;
+                    let is_edited_formula = diff
+                        .cells
+                        .get(&(row, col))
+                        .is_some_and(|cd| matches!(cd.value, CellDiffValue::Formula { .. }));
+                    if is_edited_formula {
+                        let (Some(fa), Some(fb)) = (c_wb.formula(), c_rt.formula()) else {
+                            bail!(
+                                "复开后工作表「{}」公式单元格 ({}, {}) 丢失公式",
+                                s_wb.name,
+                                row + 1,
+                                col + 1
+                            );
+                        };
+                        ensure!(
+                            formulas_biff8_equiv(fa, fb),
+                            "复开后工作表「{}」公式 ({}, {}) 不一致: 预期 `{fa}` 实际 `{fb}`",
+                            s_wb.name,
+                            row + 1,
+                            col + 1
+                        );
+                    } else if c_wb.formula().is_some() && c_rt.formula().is_some() {
+                        let (fa, fb) = (c_wb.formula().unwrap(), c_rt.formula().unwrap());
+                        ensure!(
+                            formulas_biff8_equiv(fa, fb),
+                            "复开后工作表「{}」单元格 ({}, {}) 公式不一致 (expected=`{fa}`, actual=`{fb}`)",
+                            s_wb.name,
+                            row + 1,
+                            col + 1
+                        );
+                    } else {
+                        ensure!(
+                            views_same_input(&c_rt, &c_wb),
+                            "复开后工作表「{}」单元格 ({}, {}) 内容不一致 (expected={:?}/{:?}, actual={:?}/{:?})",
+                            s_wb.name,
+                            row + 1,
+                            col + 1,
+                            c_wb.formula(),
+                            c_wb.value(),
+                            c_rt.formula(),
+                            c_rt.value()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Effective cell styles (exact match against projected BIFF8 styles for edited cells).
+    for (&(r, c), expected_st) in proj_map {
+        let actual_st = roundtrip.styles.get(s_rt.style_of(r, c));
+        ensure!(
+            actual_st == expected_st,
+            "复开后工作表「{}」单元格 ({}, {}) 样式不一致",
+            s_wb.name,
+            r + 1,
+            c + 1
+        );
+    }
+    if !proj_map.is_empty() || verify_structural_meta {
+        for (pos, &sid_wb) in s_wb.styles.iter() {
+            if !proj_map.contains_key(&(pos.row, pos.col)) {
+                let sid_rt = s_rt.style_of(pos.row, pos.col);
+                ensure!(
+                    style_equiv.same(sid_wb, sid_rt),
+                    "复开后工作表「{}」未改写单元格 ({}, {}) 样式漂移",
+                    s_wb.name,
+                    pos.row + 1,
+                    pos.col + 1
+                );
+            }
+        }
+        for (pos, &sid_rt) in s_rt.styles.iter() {
+            if !proj_map.contains_key(&(pos.row, pos.col)) {
+                let sid_wb = s_wb.style_of(pos.row, pos.col);
+                ensure!(
+                    style_equiv.same(sid_wb, sid_rt),
+                    "复开后工作表「{}」单元格 ({}, {}) 出现预期外样式",
+                    s_wb.name,
+                    pos.row + 1,
+                    pos.col + 1
+                );
+            }
+        }
+    }
+
+    // 3. Layout (row heights/hidden, col widths/hidden), merges, freeze, zoom, notes.
+    ensure!(
+        effective_hidden_rows(s_wb).intervals() == effective_hidden_rows(s_rt).intervals(),
+        "复开后工作表「{}」隐藏行不一致",
+        s_wb.name
+    );
+    ensure!(
+        s_wb.hidden_cols.intervals() == s_rt.hidden_cols.intervals(),
+        "复开后工作表「{}」隐藏列不一致",
+        s_wb.name
+    );
+    for (&r, rp) in &diff.rows {
+        if let Some(h_opt) = rp.height_px {
+            let expected_h = h_opt.unwrap_or_else(|| s_wb.rows.default_size());
+            let actual_h = s_rt.rows.size(r);
+            ensure!(
+                (actual_h - expected_h).abs() <= 1.5,
+                "复开后工作表「{}」第 {} 行高不一致 (预期 {expected_h} 实际 {actual_h})",
+                s_wb.name,
+                r + 1
+            );
+        }
+    }
+    for (&c, cp) in &diff.cols {
+        if let Some(w_opt) = cp.width_px {
+            let expected_w = w_opt.unwrap_or_else(|| s_wb.cols.default_size());
+            let actual_w = s_rt.cols.size(c);
+            ensure!(
+                (actual_w - expected_w).abs() <= 1.5,
+                "复开后工作表「{}」第 {} 列宽不一致 (预期 {expected_w} 实际 {actual_w})",
+                s_wb.name,
+                c + 1
+            );
+        }
+    }
+    ensure!(
+        s_wb.merges.as_slice() == s_rt.merges.as_slice(),
+        "复开后工作表「{}」合并单元格不一致",
+        s_wb.name
+    );
+    ensure!(
+        s_wb.freeze.filter(|&(r, c)| r != 0 || c != 0)
+            == s_rt.freeze.filter(|&(r, c)| r != 0 || c != 0),
+        "复开后工作表「{}」冻结窗格不一致",
+        s_wb.name
+    );
+    ensure!(
+        s_wb.zoom_scale == s_rt.zoom_scale,
+        "复开后工作表「{}」缩放比例不一致 ({} != {})",
+        s_wb.name,
+        s_wb.zoom_scale,
+        s_rt.zoom_scale
+    );
+    ensure!(
+        s_wb.notes == s_rt.notes,
+        "复开后工作表「{}」批注内容不一致",
+        s_wb.name
+    );
+    let _ = (wb, roundtrip);
     Ok(())
 }
 
@@ -2179,203 +2703,115 @@ fn verify_incremental_roundtrip(
     used_fast_loader: bool,
     in_memory_limit: u64,
     verify_structural_meta: bool,
-) -> Result<[u8; 32]> {
-    let staged_len = std::fs::metadata(staged)?.len();
-    let (actual, actual_vba, final_digest) = if staged_len <= in_memory_limit {
-        let staged_bytes = std::fs::read(staged)?;
-        let out_digest: [u8; 32] = Sha256::digest(&staged_bytes).into();
-        let (_, actual, actual_vba) = workbook_stream_from_bytes(&staged_bytes)?;
-        (actual, actual_vba, out_digest)
-    } else {
-        let (_, actual, actual_vba) = workbook_stream(staged)?;
-        let out_digest = digest(staged)?;
-        (actual, actual_vba, out_digest)
-    };
+    in_mem_staged: Option<(&[u8], [u8; 32])>,
+    can_filter_unchanged: bool,
+) -> Result<([u8; 32], u64)> {
+    let (actual, actual_vba, final_digest, staged_len) =
+        if let Some((staged_bytes, out_digest)) = in_mem_staged {
+            let (_, actual, actual_vba) = workbook_stream_from_bytes(staged_bytes)?;
+            (actual, actual_vba, out_digest, staged_bytes.len() as u64)
+        } else {
+            let staged_len = std::fs::metadata(staged)?.len();
+            if staged_len <= in_memory_limit {
+                let staged_bytes = std::fs::read(staged)?;
+                let out_digest: [u8; 32] = Sha256::digest(&staged_bytes).into();
+                let (_, actual, actual_vba) = workbook_stream_from_bytes(&staged_bytes)?;
+                (actual, actual_vba, out_digest, staged_len)
+            } else {
+                let (_, actual, actual_vba) = workbook_stream(staged)?;
+                let out_digest = digest(staged)?;
+                (actual, actual_vba, out_digest, staged_len)
+            }
+        };
     ensure!(actual == expected_stream, "原生记录写回核验失败");
 
-    let (roundtrip, diag, rt_complete) = if used_fast_loader {
-        match load_biff_fast_for_stage(staged, &actual, actual_vba)? {
-            Some(triple) => triple,
+    // When only a subset of worksheets changed and pre-existing SST slots were untouched,
+    // run full-stream BIFF8 framing verification over all substreams and deep-reparse only
+    // the modified sheets (eliminating redundant decoding of 9+ untouched sheets on 26 MB `.xls`).
+    let filter_mask: Option<Vec<bool>> = if can_filter_unchanged
+        && used_fast_loader
+        && !verify_structural_meta
+    {
+        crate::xls_read::verify_biff8_stream(&actual)?;
+        let mask: Vec<bool> = diffs
+            .iter()
+            .zip(projected_styles.iter())
+            .map(|(d, p)| !d.is_empty() || !p.is_empty())
+            .collect();
+        Some(mask)
+    } else {
+        None
+    };
+
+    let (roundtrip, diag, rt_complete, verify_mask) = if used_fast_loader {
+        match load_biff_fast_for_stage_filtered(staged, &actual, actual_vba, filter_mask.as_deref())? {
+            Some((wb_rt, d_rt, comp)) => (wb_rt, d_rt, comp, filter_mask),
             None => {
                 let (wb_rt, d_rt) = super::load_rust(staged, None)?;
-                (wb_rt, d_rt, true)
+                (wb_rt, d_rt, true, None)
             }
         }
     } else {
         let (wb_rt, d_rt) = super::load_rust(staged, None)?;
-        (wb_rt, d_rt, true)
+        (wb_rt, d_rt, true, None)
     };
     ensure!(
         rt_complete && known_diagnostics(&diag) && wb.sheets.len() == roundtrip.sheets.len(),
         "复开后工作簿诊断或工作表数量不一致"
     );
 
-    for (si, (s_wb, s_rt)) in wb.sheets.iter().zip(&roundtrip.sheets).enumerate() {
-        let diff = &diffs[si];
-        let proj_map = &projected_styles[si];
+    let style_equiv = StyleEquiv::new(&wb.styles, &roundtrip.styles);
+    let verify_indices: Vec<usize> = (0..wb.sheets.len())
+        .filter(|&si| verify_mask.as_ref().is_none_or(|m| m[si]))
+        .collect();
 
-        // 1. Cells & formulas.
-        ensure!(
-            s_wb.len() == s_rt.len(),
-            "复开后工作表「{}」单元格数量不一致 ({} != {})",
-            s_wb.name,
-            s_wb.len(),
-            s_rt.len()
-        );
-        for (pos, c_wb) in s_wb.iter_views() {
-            let c_rt = s_rt.get_view(pos.row, pos.col).with_context(|| {
-                format!(
-                    "复开后工作表「{}」缺少单元格 ({}, {})",
-                    s_wb.name,
-                    pos.row + 1,
-                    pos.col + 1
-                )
-            })?;
-            let is_edited_formula = diff
-                .cells
-                .get(&(pos.row, pos.col))
-                .is_some_and(|cd| matches!(cd.value, CellDiffValue::Formula { .. }));
-            if is_edited_formula {
-                let (Some(fa), Some(fb)) = (c_wb.formula(), c_rt.formula()) else {
-                    bail!(
-                        "复开后工作表「{}」公式单元格 ({}, {}) 丢失公式",
-                        s_wb.name,
-                        pos.row + 1,
-                        pos.col + 1
-                    );
-                };
-                ensure!(
-                    formulas_biff8_equiv(fa, fb),
-                    "复开后工作表「{}」公式 ({}, {}) 不一致: 预期 `{fa}` 实际 `{fb}`",
-                    s_wb.name,
-                    pos.row + 1,
-                    pos.col + 1
-                );
-            } else if c_wb.formula().is_some() && c_rt.formula().is_some() {
-                let (fa, fb) = (c_wb.formula().unwrap(), c_rt.formula().unwrap());
-                ensure!(
-                    formulas_biff8_equiv(fa, fb),
-                    "复开后工作表「{}」单元格 ({}, {}) 公式不一致 (expected=`{fa}`, actual=`{fb}`)",
-                    s_wb.name,
-                    pos.row + 1,
-                    pos.col + 1
-                );
-            } else {
-                ensure!(
-                    views_same_input(&c_rt, &c_wb),
-                    "复开后工作表「{}」单元格 ({}, {}) 内容不一致 (expected={:?}/{:?}, actual={:?}/{:?})",
-                    s_wb.name,
-                    pos.row + 1,
-                    pos.col + 1,
-                    c_wb.formula(),
-                    c_wb.value(),
-                    c_rt.formula(),
-                    c_rt.value()
-                );
+    if verify_indices.len() >= 2 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..verify_indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        crate::formula::pool::run_parallel(verify_indices.len().min(8), |_| loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= verify_indices.len() {
+                break;
             }
-        }
-
-        // 2. Effective cell styles (exact match against projected BIFF8 styles for edited cells).
-        for (&(r, c), expected_st) in proj_map {
-            let actual_st = roundtrip.styles.get(s_rt.style_of(r, c));
-            ensure!(
-                actual_st == expected_st,
-                "复开后工作表「{}」单元格 ({}, {}) 样式不一致",
-                s_wb.name,
-                r + 1,
-                c + 1
+            let si = verify_indices[idx];
+            let res = verify_one_sheet_roundtrip(
+                wb,
+                &roundtrip,
+                &wb.sheets[si],
+                &roundtrip.sheets[si],
+                &diffs[si],
+                &projected_styles[si],
+                &style_equiv,
+                verify_structural_meta,
             );
-        }
-        if !proj_map.is_empty() || verify_structural_meta {
-            for (pos, &sid_wb) in s_wb.styles.iter() {
-                if !proj_map.contains_key(&(pos.row, pos.col)) {
-                    ensure!(
-                        wb.styles.get(sid_wb) == roundtrip.styles.get(s_rt.style_of(pos.row, pos.col)),
-                        "复开后工作表「{}」未改写单元格 ({}, {}) 样式漂移",
-                        s_wb.name,
-                        pos.row + 1,
-                        pos.col + 1
-                    );
-                }
-            }
-            for (pos, &sid_rt) in s_rt.styles.iter() {
-                if !proj_map.contains_key(&(pos.row, pos.col)) {
-                    ensure!(
-                        wb.styles.get(s_wb.style_of(pos.row, pos.col))
-                            == roundtrip.styles.get(sid_rt),
-                        "复开后工作表「{}」单元格 ({}, {}) 出现预期外样式",
-                        s_wb.name,
-                        pos.row + 1,
-                        pos.col + 1
-                    );
-                }
+            *results[idx].lock().unwrap() = Some(res);
+        });
+        for slot in results {
+            if let Some(r) = slot.into_inner().unwrap() {
+                r?;
             }
         }
-
-        // 3. Layout (row heights/hidden, col widths/hidden), merges, freeze, zoom, notes.
-        ensure!(
-            effective_hidden_rows(s_wb).intervals() == effective_hidden_rows(s_rt).intervals(),
-            "复开后工作表「{}」隐藏行不一致",
-            s_wb.name
-        );
-        ensure!(
-            s_wb.hidden_cols.intervals() == s_rt.hidden_cols.intervals(),
-            "复开后工作表「{}」隐藏列不一致",
-            s_wb.name
-        );
-        for (&r, rp) in &diff.rows {
-            if let Some(h_opt) = rp.height_px {
-                let expected_h = h_opt.unwrap_or_else(|| s_wb.rows.default_size());
-                let actual_h = s_rt.rows.size(r);
-                ensure!(
-                    (actual_h - expected_h).abs() <= 1.5,
-                    "复开后工作表「{}」第 {} 行高不一致 (预期 {expected_h} 实际 {actual_h})",
-                    s_wb.name,
-                    r + 1
-                );
-            }
+    } else {
+        for &si in &verify_indices {
+            verify_one_sheet_roundtrip(
+                wb,
+                &roundtrip,
+                &wb.sheets[si],
+                &roundtrip.sheets[si],
+                &diffs[si],
+                &projected_styles[si],
+                &style_equiv,
+                verify_structural_meta,
+            )?;
         }
-        for (&c, cp) in &diff.cols {
-            if let Some(w_opt) = cp.width_px {
-                let expected_w = w_opt.unwrap_or_else(|| s_wb.cols.default_size());
-                let actual_w = s_rt.cols.size(c);
-                ensure!(
-                    (actual_w - expected_w).abs() <= 1.5,
-                    "复开后工作表「{}」第 {} 列宽不一致 (预期 {expected_w} 实际 {actual_w})",
-                    s_wb.name,
-                    c + 1
-                );
-            }
-        }
-        ensure!(
-            s_wb.merges.as_slice() == s_rt.merges.as_slice(),
-            "复开后工作表「{}」合并单元格不一致",
-            s_wb.name
-        );
-        ensure!(
-            s_wb.freeze.filter(|&(r, c)| r != 0 || c != 0)
-                == s_rt.freeze.filter(|&(r, c)| r != 0 || c != 0),
-            "复开后工作表「{}」冻结窗格不一致",
-            s_wb.name
-        );
-        ensure!(
-            s_wb.zoom_scale == s_rt.zoom_scale,
-            "复开后工作表「{}」缩放比例不一致 ({} != {})",
-            s_wb.name,
-            s_wb.zoom_scale,
-            s_rt.zoom_scale
-        );
-        ensure!(
-            s_wb.notes == s_rt.notes,
-            "复开后工作表「{}」批注内容不一致",
-            s_wb.name
-        );
     }
 
     if verify_structural_meta {
         verify_structural_roundtrip_metadata(wb, &roundtrip)?;
     }
-    Ok(final_digest)
+    Ok((final_digest, staged_len))
 }
 
 /// Apply Phase 2 incremental diffs to `data` (already on disk in `staged`, or in memory from
@@ -2394,21 +2830,21 @@ fn apply_phase2_incremental(
     in_memory_limit: u64,
     verify_structural_meta: bool,
     force_reset_recalc: bool,
-) -> Result<[u8; 32]> {
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<([u8; 32], u64)> {
     layout.ensure_relocatable().map_err(|e| {
         anyhow::anyhow!("原包写回只接受常量单元格的原位更改（工作簿流不可重定位：{e:#}）")
     })?;
-    {
-        let mut cf = cfb::open(staged)?;
-        check_relocatable_cfb(
-            &mut cf,
-            Some(layout.xf_locked.len()),
-            Some(layout.substreams.len()),
-        )
-        .map_err(|e| {
-            anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
-        })?;
-    }
+    check_relocatable_cfb_source(
+        staged,
+        in_mem_cfb.as_deref(),
+        Some(layout.xf_locked.len()),
+        Some(layout.substreams.len()),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
+    })?;
 
     let mut sst = SstAppender::from_stream(data, layout)?;
     let mut style_appender = StyleAppender::from_stream(data, layout)?;
@@ -2538,8 +2974,14 @@ fn apply_phase2_incremental(
         },
     )?;
 
-    replace_workbook_stream(staged, part, &reloc.bytes)?;
-    sync_wps_etextdata_xfs(staged, &reloc.bytes, reloc.old_xf_count, reloc.new_xf_count)?;
+    let committed = commit_cfb_workbook_stream(
+        staged,
+        part,
+        &reloc.bytes,
+        Some((reloc.old_xf_count, reloc.new_xf_count)),
+        in_mem_cfb,
+        staged_on_disk,
+    )?;
 
     verify_incremental_roundtrip(
         staged,
@@ -2550,6 +2992,8 @@ fn apply_phase2_incremental(
         used_fast_loader,
         in_memory_limit,
         verify_structural_meta,
+        committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
+        !reloc.sst_slots_mutated,
     )
 }
 
@@ -2564,16 +3008,16 @@ fn stage_structural_row_ops(
     diag: &LoadDiag,
     used_fast_loader: bool,
     in_memory_limit: u64,
-) -> Result<[u8; 32]> {
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<([u8; 32], u64)> {
     layout.ensure_relocatable()?;
-    {
-        let mut cf = cfb::open(staged)?;
-        check_relocatable_cfb(
-            &mut cf,
-            Some(layout.xf_locked.len()),
-            Some(layout.substreams.len()),
-        )?;
-    }
+    check_relocatable_cfb_source(
+        staged,
+        in_mem_cfb.as_deref(),
+        Some(layout.xf_locked.len()),
+        Some(layout.substreams.len()),
+    )?;
 
     let check_wb_struct_invariants = |expected_base: &Workbook, candidate_diag: &LoadDiag| -> Result<()> {
         ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
@@ -2647,7 +3091,11 @@ fn stage_structural_row_ops(
         }
     }
 
-    let execute_with_pin = |pin_bottom_on_delete: bool| -> std::result::Result<[u8; 32], (anyhow::Error, bool)> {
+    let execute_with_pin =
+        |pin_bottom_on_delete: bool,
+         in_mem_cfb: &mut Option<Vec<u8>>,
+         staged_on_disk: &mut bool|
+         -> std::result::Result<([u8; 32], u64), (anyhow::Error, bool)> {
         let build_plan = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<StructuralPlan> {
             let (mut expected_base, inserted_rows, style_origins) =
                 replay_row_ops(candidate_base, wb, pin_bottom_on_delete)?;
@@ -2723,7 +3171,8 @@ fn stage_structural_row_ops(
         let (plan, used_fast_loader) = match build_plan(base, diag) {
             Ok(p) => (p, used_fast_loader),
             Err(primary_err) if used_fast_loader => {
-                if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                if ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), staged_on_disk).is_ok()
+                    && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
                     && let Ok(p) = build_plan(&fb_base, &fb_diag)
                 {
                     (p, false)
@@ -2765,8 +3214,15 @@ fn stage_structural_row_ops(
                     Ok(stream) => {
                         let expected = patch_restored_links(stream, restored)
                             .map_err(|e| (e, false))?;
-                        replace_workbook_stream(staged, part, &expected)
-                            .map_err(|e| (e, true))?;
+                        let committed = commit_cfb_workbook_stream(
+                            staged,
+                            part,
+                            &expected,
+                            None,
+                            in_mem_cfb,
+                            staged_on_disk,
+                        )
+                        .map_err(|e| (e, true))?;
                         let empty_diffs = vec![SheetIncrementalDiff::default(); wb.sheets.len()];
                         let empty_proj = vec![HashMap::new(); wb.sheets.len()];
                         verify_incremental_roundtrip(
@@ -2778,6 +3234,8 @@ fn stage_structural_row_ops(
                             used_fast_loader,
                             in_memory_limit,
                             true,
+                            committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
+                            false,
                         )
                         .map_err(|e| (e, true))
                     }
@@ -2853,6 +3311,8 @@ fn stage_structural_row_ops(
                             in_memory_limit,
                             true,
                             has_formulas,
+                            in_mem_cfb,
+                            staged_on_disk,
                         )
                         .map_err(|e| (e, true))
                     }
@@ -2906,31 +3366,36 @@ fn stage_structural_row_ops(
                     in_memory_limit,
                     true,
                     has_formulas,
+                    in_mem_cfb,
+                    staged_on_disk,
                 )
                 .map_err(|e| (e, true))
             }
         }
     };
 
-    match execute_with_pin(false) {
-        Ok(digest) => Ok(digest),
-        Err((err, false)) if has_delete_ops => match execute_with_pin(true) {
-            Ok(digest) => Ok(digest),
+    match execute_with_pin(false, in_mem_cfb, staged_on_disk) {
+        Ok(res) => Ok(res),
+        Err((err, false)) if has_delete_ops => match execute_with_pin(true, in_mem_cfb, staged_on_disk) {
+            Ok(res) => Ok(res),
             Err(_) => Err(err),
         },
         Err((err, _)) => Err(err),
     }
 }
 
-pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
+pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
     const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     let src_len = std::fs::metadata(source)?.len();
+    let mut in_mem_cfb: Option<Vec<u8>> = None;
+    let mut staged_on_disk = false;
     let (part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
         let src_bytes = std::fs::read(source)?;
         let src_digest: [u8; 32] = Sha256::digest(&src_bytes).into();
         ensure!(wb.biff8_source == Some(src_digest), "来源已被其他进程修改");
-        std::fs::write(staged, &src_bytes)?;
-        workbook_stream_from_bytes(&src_bytes)?
+        let extracted = workbook_stream_from_bytes(&src_bytes)?;
+        in_mem_cfb = Some(src_bytes);
+        extracted
     } else {
         let mut src_f = std::fs::File::open(source)?;
         let mut dst_f = std::fs::File::create(staged)?;
@@ -2947,6 +3412,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         dst_f.flush()?;
         drop(dst_f);
         drop(src_f);
+        staged_on_disk = true;
         let copied_digest: [u8; 32] = hasher.finalize().into();
         ensure!(wb.biff8_source == Some(copied_digest), "来源已被其他进程修改");
         workbook_stream(staged)?
@@ -3003,15 +3469,59 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     };
 
     let collect_incremental_diffs = |base: &Workbook| -> Result<Vec<SheetIncrementalDiff>> {
-        let mut per_sheet = Vec::with_capacity(base.sheets.len());
-        for (s0, s1) in base.sheets.iter().zip(&wb.sheets) {
-            let def_row_px = layout
-                .sheet_by_name
-                .get(&s1.name)
-                .and_then(|&idx| worksheet_default_row_px(&data, layout.substreams[idx].range.start));
-            per_sheet.push(diff_sheet_incremental(base, wb, s0, s1, def_row_px)?);
+        let style_equiv = StyleEquiv::new(&base.styles, &wb.styles);
+        let pairs: Vec<(usize, Option<f32>)> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(si, s1)| {
+                let def_row_px = layout
+                    .sheet_by_name
+                    .get(&s1.name)
+                    .and_then(|&idx| worksheet_default_row_px(&data, layout.substreams[idx].range.start));
+                (si, def_row_px)
+            })
+            .collect();
+        if pairs.len() >= 2 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<SheetIncrementalDiff>>>> = (0..pairs.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            crate::formula::pool::run_parallel(pairs.len().min(8), |_| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= pairs.len() {
+                    break;
+                }
+                let (si, def_row_px) = pairs[idx];
+                let res = diff_sheet_incremental_with_equiv(
+                    base,
+                    wb,
+                    &base.sheets[si],
+                    &wb.sheets[si],
+                    def_row_px,
+                    &style_equiv,
+                );
+                *slots[idx].lock().unwrap() = Some(res);
+            });
+            slots
+                .into_iter()
+                .map(|s| s.into_inner().unwrap().expect("diff slot populated"))
+                .collect()
+        } else {
+            pairs
+                .into_iter()
+                .map(|(si, def_row_px)| {
+                    diff_sheet_incremental_with_equiv(
+                        base,
+                        wb,
+                        &base.sheets[si],
+                        &wb.sheets[si],
+                        def_row_px,
+                        &style_equiv,
+                    )
+                })
+                .collect()
         }
-        Ok(per_sheet)
     };
 
     let fast_loaded = load_biff_fast_for_stage(staged, &data, has_vba)?;
@@ -3038,8 +3548,11 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                     fast_diag,
                     true,
                     IN_MEMORY_LIMIT,
+                    &mut in_mem_cfb,
+                    &mut staged_on_disk,
                 );
             }
+            ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
             let (fb_base, fb_diag) = super::load_rust(staged, None)?;
             if !(check_wb_invariants(&fb_base, &fb_diag).is_ok()
                 && collect_strict_scalar_changes(&fb_base).is_ok())
@@ -3054,6 +3567,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                     &fb_diag,
                     false,
                     IN_MEMORY_LIMIT,
+                    &mut in_mem_cfb,
+                    &mut staged_on_disk,
                 );
             }
         }
@@ -3064,7 +3579,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             match collect_incremental_diffs(&fast_base) {
                 Ok(d) => (fast_base, d, true),
                 Err(fast_err) => {
-                    if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                    if ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk).is_ok()
+                        && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
                         && check_wb_invariants(&fb_base, &fb_diag).is_ok()
                         && let Ok(d) = collect_incremental_diffs(&fb_base)
                     {
@@ -3076,6 +3592,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
         }
         _ => {
+            ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
             let (fb_base, fb_diag) = super::load_rust(staged, None)?;
             check_wb_invariants(&fb_base, &fb_diag)?;
             let d = collect_incremental_diffs(&fb_base)?;
@@ -3099,6 +3616,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             IN_MEMORY_LIMIT,
             false,
             false,
+            &mut in_mem_cfb,
+            &mut staged_on_disk,
         );
     }
 
@@ -3113,9 +3632,9 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         if reloc_checked.is_none() {
             let res = (|| -> Result<()> {
                 layout.ensure_relocatable()?;
-                let mut cf = cfb::open(staged)?;
-                check_relocatable_cfb(
-                    &mut cf,
+                check_relocatable_cfb_source(
+                    staged,
+                    in_mem_cfb.as_deref(),
                     Some(layout.xf_locked.len()),
                     Some(layout.substreams.len()),
                 )?;
@@ -3339,6 +3858,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
 
     let mut legacy_sst_edits = Vec::<(Range<usize>, Vec<u8>)>::new();
     if !legacy_new_text.is_empty() {
+        ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
         let legacy_globals = globals(&data)?;
         let unique = known_unique_strings(staged, &data, &legacy_globals)?;
         for (id, range, bytes) in legacy_new_text {
@@ -3369,23 +3889,33 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     }
     let needs_reloc =
         any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty()) || has_orphaned_sst;
-    let expected = if needs_reloc {
+    let mut can_filter_unchanged = legacy_sst_edits.is_empty() && !has_orphaned_sst;
+    let (expected, committed) = if needs_reloc {
         ensure_can_relocate()?;
         ensure!(
             legacy_sst_edits.is_empty(),
             "重定位与旧原位 SST 补丁不可混用"
         );
         let sst = sst_appender.as_ref().context("无法构建共享字符串表")?;
-        let relocated = layout.relocate(
+        let reloc = layout.relocate_with_globals(
             &data,
             sst,
+            &GlobalsAppend::default(),
             &sheet_rewrites,
             RelocOptions {
                 reset_recalc_id: reset_recalc,
             },
         )?;
-        replace_workbook_stream(staged, part, &relocated)?;
-        relocated
+        can_filter_unchanged &= !reloc.sst_slots_mutated;
+        let committed = commit_cfb_workbook_stream(
+            staged,
+            part,
+            &reloc.bytes,
+            None,
+            &mut in_mem_cfb,
+            &mut staged_on_disk,
+        )?;
+        (reloc.bytes, committed)
     } else {
         let mut edits = Vec::<(Range<usize>, Vec<u8>)>::new();
         for (info, rewrite) in layout.substreams.iter().zip(sheet_rewrites) {
@@ -3401,22 +3931,18 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             let r = layout.recalc_field.clone().context("缺少可验证的自动重算记录")?;
             edits.push((r, vec![0; 4]));
         }
-        let mut cf = cfb::open_rw(staged)?;
-        {
-            let mut stream = cf.open_stream(part)?;
-            for (range, bytes) in &edits {
-                ensure!(range.len() == bytes.len(), "记录长度改变");
-                stream.seek(SeekFrom::Start(range.start as u64))?;
-                stream.write_all(bytes)?;
-            }
-            stream.flush()?;
-        }
-        cf.into_inner().sync_all()?;
+        let committed = commit_cfb_inplace_edits(
+            staged,
+            part,
+            &edits,
+            &mut in_mem_cfb,
+            &mut staged_on_disk,
+        )?;
         let mut expected = data;
         for (range, bytes) in edits {
             expected[range].copy_from_slice(&bytes);
         }
-        expected
+        (expected, committed)
     };
 
     let empty_proj = vec![HashMap::new(); wb.sheets.len()];
@@ -3429,6 +3955,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         used_fast_loader,
         IN_MEMORY_LIMIT,
         false,
+        committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
+        can_filter_unchanged,
     )
 }
 

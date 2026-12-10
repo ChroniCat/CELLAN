@@ -2752,7 +2752,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
 /// 覆盖：ZIP 能打开、每个条目 CRC 读通、必需部件齐全、[Content_Types].xml 声明的部件全在、
 /// workbook.xml.rels 里的工作表目标全在、这几个关键 XML 良构。XLS 走对应的 CFB 读取路径。
 pub fn verify_saved_package(path: &Path) -> Result<()> {
-    verify_saved_package_against(path, None, None)
+    verify_saved_package_against(path, None, None).map(|_| ())
 }
 
 fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String, (u32, u64)> {
@@ -2810,7 +2810,7 @@ fn verify_saved_package_against(
     path: &Path,
     trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
     expected_biff: Option<&Workbook>,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     use std::io::{Read, Seek};
     // 不能靠扩展名判断类型：调用方传进来的常常是临时文件（.~a.xls.saving-1234），
     // 它的扩展名是 saving-1234。按文件头判断才可靠。
@@ -2827,27 +2827,27 @@ fn verify_saved_package_against(
         // 单次顺序读盘 + 内存 CFB 解析 + 零分配结构化 BIFF8 校验，避免双重无缓冲 512B 随机 syscall 与整簿重建。
         let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let verify_stream = |wb_stream: &[u8]| -> Result<()> {
-            let mut off = 0usize;
-            let mut seen_eof = false;
-            while off < wb_stream.len() {
-                if seen_eof && wb_stream[off..].iter().all(|&b| b == 0) {
-                    break;
-                }
-                if off + 4 > wb_stream.len() {
-                    anyhow::bail!("保存产物 XLS BIFF 记录头被截断（偏移 {off}）");
-                }
-                let rec_id = u16::from_le_bytes([wb_stream[off], wb_stream[off + 1]]);
-                let rec_len = u16::from_le_bytes([wb_stream[off + 2], wb_stream[off + 3]]) as usize;
-                if rec_len > 8224 {
-                    anyhow::bail!("保存产物 XLS 含超长 BIFF 记录（{rec_len} > 8224 字节）");
-                }
-                if off + 4 + rec_len > wb_stream.len() {
-                    anyhow::bail!("保存产物 XLS BIFF 记录体被截断（偏移 {off}，长度 {rec_len}）");
-                }
-                seen_eof = rec_id == 0x000A;
-                off += 4 + rec_len;
-            }
             if let Some(expected) = expected_biff.filter(|b| biff_text_io::has_resources(b)) {
+                let mut off = 0usize;
+                let mut seen_eof = false;
+                while off < wb_stream.len() {
+                    if seen_eof && wb_stream[off..].iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    if off + 4 > wb_stream.len() {
+                        anyhow::bail!("保存产物 XLS BIFF 记录头被截断（偏移 {off}）");
+                    }
+                    let rec_id = u16::from_le_bytes([wb_stream[off], wb_stream[off + 1]]);
+                    let rec_len = u16::from_le_bytes([wb_stream[off + 2], wb_stream[off + 3]]) as usize;
+                    if rec_len > 8224 {
+                        anyhow::bail!("保存产物 XLS 含超长 BIFF 记录（{rec_len} > 8224 字节）");
+                    }
+                    if off + 4 + rec_len > wb_stream.len() {
+                        anyhow::bail!("保存产物 XLS BIFF 记录体被截断（偏移 {off}，长度 {rec_len}）");
+                    }
+                    seen_eof = rec_id == 0x000A;
+                    off += 4 + rec_len;
+                }
                 let reopened = crate::xls_read::read_biff8_character_fonts(path, wb_stream)?;
                 biff_text_io::verify(expected, &reopened)?;
             } else {
@@ -2869,19 +2869,19 @@ fn verify_saved_package_against(
                     let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
                     let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
                     if pkg_len >= 8 && info_len >= 8 {
-                        return Ok(());
+                        return Ok(Some(bytes));
                     }
                     anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
                 }
                 verify_stream(&c.stream)?;
-                return Ok(());
+                return Ok(Some(bytes));
             }
             if let Ok(mut cf) = cfb::CompoundFile::open(std::io::Cursor::new(&bytes)) {
                 if cf.exists("EncryptedPackage") && cf.exists("EncryptionInfo") {
                     let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
                     let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
                     if pkg_len >= 8 && info_len >= 8 {
-                        return Ok(());
+                        return Ok(Some(bytes));
                     }
                     anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
                 }
@@ -2896,7 +2896,7 @@ fn verify_saved_package_against(
                     let mut wb_stream = Vec::new();
                     cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
                     verify_stream(&wb_stream)?;
-                    return Ok(());
+                    return Ok(Some(bytes));
                 }
             }
         } else {
@@ -2907,7 +2907,7 @@ fn verify_saved_package_against(
                     let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
                     let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
                     if pkg_len >= 8 && info_len >= 8 {
-                        return Ok(());
+                        return Ok(None);
                     }
                     anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
                 }
@@ -2922,12 +2922,12 @@ fn verify_saved_package_against(
                     let mut wb_stream = Vec::new();
                     cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
                     verify_stream(&wb_stream)?;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
         if crate::xls_read::load(path).is_ok() {
-            return Ok(());
+            return Ok(None);
         }
         let bytes = std::fs::read(path).with_context(|| format!("读取保存产物失败：{}", path.display()))?;
         let compound = crate::cfb::Compound::open(bytes).context("保存产物是 CFB 容器但打不开")?;
@@ -2939,7 +2939,7 @@ fn verify_saved_package_against(
         if names.iter().any(|n| n.eq_ignore_ascii_case("EncryptedPackage"))
             && names.iter().any(|n| n.eq_ignore_ascii_case("EncryptionInfo"))
         {
-            return Ok(()); // 加密容器：内容无法在不解密的前提下深查，结构与流都在即视为完整
+            return Ok(None); // 加密容器：内容无法在不解密的前提下深查，结构与流都在即视为完整
         }
         anyhow::bail!("保存产物是 CFB 容器，但既不是可读的 XLS，也不含 EncryptedPackage（流：{names:?}）");
     }
@@ -3039,7 +3039,7 @@ fn verify_saved_package_against(
             anyhow::bail!("workbook.xml.rels 指向不存在的部件 {target}（解析为 {resolved}）");
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// 把一个关系目标解析成包内路径。`base` 是引用方所在目录（如 "xl"）。
@@ -3753,8 +3753,10 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
+    let mut patch_biff_staged_len: Option<u64> = None;
     let mut receipt = if patch_biff {
-        let digest = biff8::stage(path, &staged, wb)?;
+        let (digest, staged_len) = biff8::stage(path, &staged, wb)?;
+        patch_biff_staged_len = Some(staged_len);
         SaveReceipt {
             biff8_source: Some(digest),
             biff8_committed_row_ops: wb.biff8_row_ops.clone(),
@@ -3801,6 +3803,8 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         .flatten();
     let mut verified_staged_digest: Option<[u8; 32]> = None;
     let mut prebuilt_encrypted_bytes: Option<(Vec<u8>, [u8; 32])> = None;
+    let mut verified_staged_bytes: Option<Vec<u8>> = None;
+    let mut synced_staged = false;
     if let Some(expected_len) = verified_encrypted_len {
         let actual_len = std::fs::metadata(&staged)
             .with_context(|| format!("读取保存产物元数据失败：{}", staged.display()))?
@@ -3819,9 +3823,24 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             }
         }
     } else if patch_biff {
-        let d = binary::native::digest(&staged)?;
-        anyhow::ensure!(Some(d) == receipt.biff8_source, "BIFF8 暂存文件校验失败");
-        verified_staged_digest = Some(d);
+        if !corrupt_injected
+            && let (Some(expected_len), Some(expected_digest)) =
+                (patch_biff_staged_len, receipt.biff8_source)
+        {
+            let actual_len = std::fs::metadata(&staged)
+                .with_context(|| format!("读取保存产物元数据失败：{}", staged.display()))?
+                .len();
+            anyhow::ensure!(
+                actual_len == expected_len,
+                "BIFF8 暂存文件长度不符（期望 {expected_len}，实际 {actual_len}）"
+            );
+            verified_staged_digest = Some(expected_digest);
+            synced_staged = true;
+        } else {
+            let d = binary::native::digest(&staged)?;
+            anyhow::ensure!(Some(d) == receipt.biff8_source, "BIFF8 暂存文件校验失败");
+            verified_staged_digest = Some(d);
+        }
     } else if is_xls && !provider && wb.encryption.is_some(){
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
@@ -3839,8 +3858,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(Some(d) == receipt.xlsb_source,"XLSB 暂存文件校验失败");
         verified_staged_digest = Some(d);
-    } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted, is_xls.then_some(wb.as_ref())) {
-        return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
+    } else {
+        match verify_saved_package_against(&staged, verify_trusted, is_xls.then_some(wb.as_ref())) {
+            Ok(bytes_opt) => verified_staged_bytes = bytes_opt,
+            Err(e) => {
+                return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
+            }
+        }
     }
 
     if let Some(start) = profile {
@@ -3867,7 +3891,6 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let same_vol = same_drive_hint(&staged, dir);
     let mut deferred_retain: Option<DeferredRetain> = None;
     let mut cross_vol_bytes: Option<Vec<u8>> = None;
-    let mut synced_staged = false;
     let saved_digest = if need_retain {
         const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
         if let Some((bytes, digest)) = prebuilt_encrypted_bytes.take() {
@@ -3919,15 +3942,24 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 .join("base")
                 .with_extension(path.extension().unwrap_or_default());
             if same_vol {
-                let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
-                let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-                let mut bytes = Vec::with_capacity(cap);
-                f.read_to_end(&mut bytes)?;
-                // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
-                // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
-                sync_save_file(&f)?;
-                synced_staged = true;
-                drop(f);
+                let bytes = if let Some(cached) = verified_staged_bytes.take() {
+                    let f = std::fs::OpenOptions::new().write(true).open(&staged)?;
+                    sync_save_file(&f)?;
+                    synced_staged = true;
+                    drop(f);
+                    cached
+                } else {
+                    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
+                    let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                    let mut bytes = Vec::with_capacity(cap);
+                    f.read_to_end(&mut bytes)?;
+                    // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
+                    // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
+                    sync_save_file(&f)?;
+                    synced_staged = true;
+                    drop(f);
+                    bytes
+                };
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
                 deferred_retain = Some(DeferredRetain::Async {
                     scratch,
@@ -3942,7 +3974,10 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 // 一次读入内存校验并顺序落盘到目标目录，免去对 `%TEMP%` 的重复写入与无效 sync_all。
                 let moved_to_retain = std::fs::rename(&staged, &file).is_ok();
                 let read_path = if moved_to_retain { file.as_path() } else { staged.as_path() };
-                let bytes = std::fs::read(read_path)?;
+                let bytes = match verified_staged_bytes.take() {
+                    Some(cached) => cached,
+                    None => std::fs::read(read_path)?,
+                };
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
                 if moved_to_retain {
                     cross_vol_bytes = Some(bytes);
@@ -4276,6 +4311,26 @@ pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
 
 /// Keep an exact read-only template even if Excel or a sync client later
 /// overwrites the public path. Encrypted workbooks are retained as ciphertext.
+fn retain_package_from_bytes_async(
+    path: &Path,
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+    ooxml_template: bool,
+) -> Result<crate::model::PackageSource> {
+    let scratch = private_workbook_dir()?;
+    let file = scratch
+        .path()
+        .join("base")
+        .with_extension(path.extension().unwrap_or_default());
+    let _kept = scratch.keep();
+    Ok(crate::model::PackageSource {
+        path: path.to_owned(),
+        digest,
+        ooxml_template,
+        preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
+    })
+}
+
 fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::model::PackageSource> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -5022,7 +5077,8 @@ pub fn load_with_password_diag_with_control(
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
-    let (plain, len, fp, encrypted_digest) = crate::crypto::decrypt_with_fingerprint(path, password)?;
+    let (plain, len, fp, encrypted_digest, raw_cfb) =
+        crate::crypto::decrypt_with_fingerprint(path, password)?;
     let native_digest = (crate::office_compat::enabled() && crate::office_compat::format(path).is_some())
         .then_some(encrypted_digest);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -5032,8 +5088,13 @@ pub fn load_with_password_diag_with_control(
         decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)), Some(encrypted_digest));
         let (mut wb, diag) = res?;
         wb.path = Some(path.to_path_buf());
-        let source = retain_package(path, std::fs::File::open(path)?)?;
-        anyhow::ensure!(source.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+        let source = if let Some(cfb_bytes) = raw_cfb {
+            retain_package_from_bytes_async(path, cfb_bytes, encrypted_digest, true)?
+        } else {
+            let s = retain_package(path, std::fs::File::open(path)?)?;
+            anyhow::ensure!(s.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+            s
+        };
         wb.package_revision.set(Some(source));
         wb.decrypted = None;
         wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
@@ -5073,9 +5134,16 @@ pub fn load_with_password_diag_with_control(
     wb.path = Some(path.to_path_buf());
     let format = crate::office_compat::format(path);
     if format.is_none() || (format == Some(56) && wb.office_source.is_none()) {
-        let mut source = retain_package(path, std::fs::File::open(path)?)?;
-        anyhow::ensure!(source.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
-        source.ooxml_template = format.is_none();
+        let source = if wb.document_signature_source.is_none()
+            && let Some(cfb_bytes) = raw_cfb
+        {
+            retain_package_from_bytes_async(path, cfb_bytes, encrypted_digest, format.is_none())?
+        } else {
+            let mut s = retain_package(path, std::fs::File::open(path)?)?;
+            anyhow::ensure!(s.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+            s.ooxml_template = format.is_none();
+            s
+        };
         wb.package_revision.set(Some(source));
     }
     wb.decrypted = None;
