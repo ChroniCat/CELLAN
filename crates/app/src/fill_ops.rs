@@ -30,6 +30,7 @@ pub(crate) struct LastFillState {
     pub(crate) before_declarations: sheetcore::model::CellSet<sheetcore::model::CellRef>,
     pub(crate) before_dv: Option<std::sync::Arc<Vec<sheetcore::dv::DataValidation>>>,
     pub(crate) expected_dv: Option<std::sync::Arc<Vec<sheetcore::dv::DataValidation>>>,
+    pub(crate) flash_guard: Option<crate::wps_tools::drag_flash::DragFlashGuard>,
     pub(crate) popup_open: bool,
 }
 

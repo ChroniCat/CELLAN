@@ -19,6 +19,12 @@ use crate::input_parse::parse_cell_input;
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 use crate::style::{format_cell_value_display, is_date_format, StyleTable};
 
+mod ranked;
+#[cfg(test)]
+mod ranked_tests;
+pub use ranked::Field;
+use ranked::infer_ranked_candidates;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplatePart {
     Literal(String),
@@ -88,6 +94,8 @@ pub enum Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rule {
+    /// 按输入结构提取字段，遇到缺失或无效字段时跳过该行。
+    Field(Field),
     /// 原样
     Whole,
     /// 去首尾空白
@@ -545,6 +553,7 @@ impl Expr {
 impl Rule {
     pub fn label(&self) -> String {
         match self {
+            Rule::Field(field) => field.label(),
             Rule::Whole => "原样".into(),
             Rule::Trim => "去除首尾空格".into(),
             Rule::BeforeFirst(c) => format!("「{c}」之前"),
@@ -648,15 +657,16 @@ impl Rule {
 
     fn apply_ctx(&self, src: &str, ctx: &DisplayCtx<'_>, row: u32) -> String {
         match self {
+            Rule::Field(field) => field.extract(src).unwrap_or_default(),
             Rule::Whole => src.to_string(),
             Rule::Trim => src.trim().to_string(),
-            Rule::BeforeFirst(c) => src.split(*c).next().unwrap_or("").to_string(),
-            Rule::AfterFirst(c) => src.splitn(2, *c).nth(1).unwrap_or("").to_string(),
-            Rule::AfterLast(c) => src.rsplit(*c).next().unwrap_or("").to_string(),
-            Rule::NthToken(c, n) => src.split(*c).nth(*n).unwrap_or("").to_string(),
+            Rule::BeforeFirst(c) => ranked::split(src, *c).next().unwrap_or("").into(),
+            Rule::AfterFirst(c) => ranked::split_once(src, *c).unwrap_or("").into(),
+            Rule::AfterLast(c) => ranked::split(src, *c).next_back().unwrap_or("").into(),
+            Rule::NthToken(c, n) => ranked::split(src, *c).nth(*n).unwrap_or("").into(),
             Rule::Between(l, r) => {
                 if let Some(after) = src.splitn(2, *l).nth(1) {
-                    after.split(*r).next().unwrap_or("").to_string()
+                    after.split_once(*r).map_or("", |(part, _)| part).to_string()
                 } else {
                     String::new()
                 }
@@ -674,8 +684,8 @@ impl Rule {
                 mask_len,
             } => {
                 let chars: Vec<char> = src.chars().collect();
-                if chars.len() < prefix + suffix {
-                    return src.to_string();
+                if chars.len() <= prefix + suffix {
+                    return String::new();
                 }
                 let mut out = String::with_capacity(src.len());
                 for &ch in &chars[..*prefix] {
@@ -853,15 +863,14 @@ fn title_case(s: &str) -> String {
     out
 }
 
-const DELIMS: [char; 16] = [
-    ' ', ',', '，', '-', '_', '/', '|', ':', '：', '.', '@', ';', '；', '\\', '、', '—',
-];
-
-const BRACKET_PAIRS: [(char, char); 6] = [
+const BRACKET_PAIRS: [(char, char); 9] = [
     ('(', ')'),
     ('（', '）'),
     ('[', ']'),
     ('【', '】'),
+    ('〔', '〕'),
+    ('［', '］'),
+    ('《', '》'),
     ('<', '>'),
     ('{', '}'),
 ];
@@ -891,7 +900,23 @@ pub struct FlashFillPlan {
     pub r2: u32,
     pub example_rows: Vec<u32>,
     pub writes: Vec<FlashFillWrite>,
+    pub skipped_hidden: usize,
+    /// 公式、溢出、数组或合并区域，以及被格式隐藏的已有输入。
+    pub skipped_protected: usize,
+    pub skipped_summary: usize,
+    pub unmatched: usize,
+    pub first_unmatched: Option<u32>,
+    pub unmatched_rows: Vec<u32>,
+    pub candidates: Vec<String>,
+    pub candidate_index: usize,
 }
+
+mod planning;
+pub use planning::{
+    FlashFillOptions, flash_fill_snapshot, plan_auto_flash_fill_in_workbook,
+    plan_auto_flash_fill_with_options, plan_flash_fill_in_workbook,
+    plan_flash_fill_in_workbook_with_options,
+};
 
 fn infer_multi_col_template(
     ctx: &DisplayCtx<'_>,
@@ -963,7 +988,7 @@ fn infer_mask_rule(examples: &[(u32, String, String)]) -> Option<Rule> {
     let (_, src0, dst0) = examples.first()?;
     let sc: Vec<char> = src0.chars().collect();
     let dc: Vec<char> = dst0.chars().collect();
-    if sc.len() < 4 || dc.len() < 3 {
+    if sc.len() < 2 || dc.len() < 2 {
         return None;
     }
     let mut prefix = 0usize;
@@ -981,7 +1006,7 @@ fn infer_mask_rule(examples: &[(u32, String, String)]) -> Option<Rule> {
         return None;
     }
     let mid = &dc[prefix..dc.len() - suffix];
-    if mid.is_empty() {
+    if mid.is_empty() || sc.len() <= prefix + suffix {
         return None;
     }
     let mask_char = mid[0];
@@ -1082,10 +1107,12 @@ fn build_semantic_phase0_candidates(
         Rule::TitleCase,
     ];
     cands.extend(infer_replace_or_remove(examples));
-    let mut delims: Vec<char> = DELIMS.to_vec();
+    let mut delims = Vec::new();
     if let Some((_, src0, _)) = examples.first() {
         for ch in src0.chars() {
-            if is_punct_delim(ch) && !delims.contains(&ch) {
+            if (is_punct_delim(ch) || ch.is_whitespace() || matches!(ch, '－' | '／' | '｜'))
+                && !delims.contains(&ch)
+            {
                 delims.push(ch);
             }
         }
@@ -1104,6 +1131,7 @@ fn build_semantic_phase0_candidates(
     if let Some(mask) = infer_mask_rule(examples) {
         cands.push(mask);
     }
+    cands.extend(ranked::fields(examples));
     if let Some(a) = aux_col {
         cands.push(Rule::Join(a));
         for d in [' ', '-', '/', '_', ',', '，', ':', '：'] {
@@ -2104,33 +2132,6 @@ fn synthesize_program(
     }
 }
 
-fn infer_rule_ctx(
-    ctx: &DisplayCtx<'_>,
-    examples: &[(u32, String, String)],
-    aux_col: Option<u32>,
-    multi_cols: &[u32],
-    dst_col: u32,
-) -> Option<Rule> {
-    // Phase 0：高置信度单步语义规则（保持原经典规则标签与单测兼容）
-    let cands = build_semantic_phase0_candidates(examples, aux_col);
-    if let Some(rule) = cands.iter().find(|rule| {
-        examples
-            .iter()
-            .all(|(row, src, want)| rule.apply_ctx(src, ctx, *row) == *want)
-    }) {
-        return Some(rule.clone());
-    }
-    // 多列整格模板拼接（A + B + C + 字面量）
-    if let Some(mc) = infer_multi_col_template(ctx, examples, multi_cols) {
-        return Some(mc);
-    }
-    // Phase 1：通用程序合成（多列子串/词法/锚点/脱敏/日期补零/重排/前后缀模板）
-    if let Some(prog) = synthesize_program(ctx, examples, multi_cols, dst_col) {
-        return Some(prog);
-    }
-    None
-}
-
 /// 根据示例单元格的类型与格式，决定写入的 `Cell` 值（数字/日期/文本）及建议数字格式。
 fn build_typed_cell(
     out: &str,
@@ -2173,6 +2174,19 @@ fn build_typed_cell(
                 },
                 fmt,
             );
+        }
+    }
+    if examples_all_numeric
+        && out.strip_suffix('%').is_some_and(should_store_as_number)
+    {
+        let parsed = parse_cell_input(out, target_fmt, ctx.date_system);
+        if matches!(parsed.value, Value::Number(_)) {
+            let fmt = if target_fmt.is_empty() || target_fmt.eq_ignore_ascii_case("General") {
+                parsed.auto_format
+            } else {
+                None
+            };
+            return (Cell { value: parsed.value, formula: None }, fmt);
         }
     }
     if examples_all_numeric && should_store_as_number(out) {
@@ -2272,445 +2286,14 @@ pub fn flash_fill(
     r2: u32,
     aux_col: Option<u32>,
 ) -> Result<FlashFill, String> {
-    if src_col == dst_col {
-        return Err("源列和目标列不能是同一列".into());
-    }
-    let (rule, writes) = {
-        let ctx = DisplayCtx::from_sheet(sheet);
-        plan_explicit_flash_fill(&ctx, src_col, dst_col, r1, r2, aux_col)?
-    };
-    let filled = writes.len();
-    for w in writes {
+    let plan = planning::plan_explicit_flash_fill(
+        &DisplayCtx::from_sheet(sheet), src_col, dst_col, r1, r2, aux_col, None, None, Default::default(),
+    )?;
+    let filled = plan.writes.len();
+    for w in plan.writes {
         sheet.set(w.row, w.col, w.cell);
     }
-    Ok(FlashFill { rule, filled })
-}
-
-/// 显式源列/目标列快速填充（支持工作簿格式化显示与智能数值/日期类型保留）。
-pub fn plan_flash_fill_in_workbook(
-    wb: &Workbook,
-    sheet_idx: usize,
-    src_col: u32,
-    dst_col: u32,
-    r1: u32,
-    r2: u32,
-    aux_col: Option<u32>,
-) -> Result<FlashFillPlan, String> {
-    if src_col == dst_col {
-        return Err("源列和目标列不能是同一列".into());
-    }
-    let ctx = DisplayCtx::from_workbook(wb, sheet_idx);
-    let mut example_rows = Vec::new();
-    for r in r1..=r2 {
-        if ctx.is_non_empty(r, dst_col) && ctx.is_non_empty(r, src_col) {
-            example_rows.push(r);
-        }
-    }
-    let (rule, writes) = plan_explicit_flash_fill(&ctx, src_col, dst_col, r1, r2, aux_col)?;
-    Ok(FlashFillPlan {
-        rule,
-        dst_col,
-        r1,
-        r2,
-        example_rows,
-        writes,
-    })
-}
-
-fn plan_explicit_flash_fill(
-    ctx: &DisplayCtx<'_>,
-    src_col: u32,
-    dst_col: u32,
-    r1: u32,
-    r2: u32,
-    aux_col: Option<u32>,
-) -> Result<(Rule, Vec<FlashFillWrite>), String> {
-    let mut examples: Vec<(u32, String, String)> = Vec::new();
-    for r in r1..=r2 {
-        let dst = ctx.text(r, dst_col);
-        if dst.trim().is_empty() {
-            continue;
-        }
-        let src = ctx.text(r, src_col);
-        if src.trim().is_empty() {
-            continue;
-        }
-        examples.push((r, src, dst));
-    }
-    if examples.is_empty() {
-        return Err("先在目标列写一个示例（比如从「张三-研发」里取出「研发」）".into());
-    }
-    let mut multi_cols = vec![src_col];
-    if let Some(a) = aux_col {
-        if a != src_col && a != dst_col {
-            multi_cols.push(a);
-        }
-    }
-    let rule = infer_rule_ctx(ctx, &examples, aux_col, &multi_cols, dst_col).ok_or_else(|| {
-        format!(
-            "从 {} 条示例里推不出规则（示例：{:?}）：换一个更规整的示例试试",
-            examples.len(),
-            examples.first().map(|(_, s, d)| format!("{s} → {d}"))
-        )
-    })?;
-    let ex_rows: Vec<u32> = examples.iter().map(|(r, _, _)| *r).collect();
-    let (all_num, date_fmt) = inspect_example_typing(ctx, dst_col, &ex_rows);
-    let mut writes = Vec::new();
-    for r in r1..=r2 {
-        let src = ctx.text(r, src_col);
-        if src.trim().is_empty() && !rule.uses_multiple_cols() {
-            continue;
-        }
-        if ctx.is_non_empty(r, dst_col) {
-            continue;
-        }
-        let out = rule.apply_ctx(&src, ctx, r);
-        if out.is_empty() {
-            continue;
-        }
-        let (cell, auto_format) =
-            build_typed_cell(&out, ctx, dst_col, r, all_num, date_fmt.as_deref());
-        writes.push(FlashFillWrite {
-            row: r,
-            col: dst_col,
-            text: out,
-            cell,
-            auto_format,
-        });
-    }
-    Ok((rule, writes))
-}
-
-fn looks_like_header_row(
-    ctx: &DisplayCtx<'_>,
-    r1: u32,
-    first_ex_row: u32,
-    src_col: u32,
-    neighbor_cols: &[u32],
-    rule: &Rule,
-) -> bool {
-    if first_ex_row <= r1 {
-        return false;
-    }
-    // 1) 若首行源列与示例行样式明显不同（例如首行加粗表头或带背景填充），按表头跳过
-    if let Some(styles) = ctx.styles {
-        let hst = styles.get(ctx.sheet.style_of(r1, src_col));
-        let dst_st = styles.get(ctx.sheet.style_of(first_ex_row, src_col));
-        if (hst.bold && !dst_st.bold) || (hst.fill.is_some() && dst_st.fill.is_none()) {
-            return true;
-        }
-    }
-    // 2) 若首行在任一源列是纯文本，而下方数据行是数字/日期，则是典型表头
-    for &c in neighbor_cols {
-        let top_is_text = ctx
-            .sheet
-            .get(r1, c)
-            .is_some_and(|cell| matches!(cell.value, Value::Text(_)));
-        let data_is_num = ctx
-            .sheet
-            .get(first_ex_row, c)
-            .is_some_and(|cell| matches!(cell.value, Value::Number(_)));
-        if top_is_text && data_is_num {
-            return true;
-        }
-    }
-    // 3) 若对首行套用规则得不到有效结果（空串），或者首行与下方数据行完全不含同类分隔/数字特征，则是表头
-    let top_src = ctx.text(r1, src_col);
-    let ex_src = ctx.text(first_ex_row, src_col);
-    if rule.apply_ctx(&top_src, ctx, r1).is_empty() {
-        return true;
-    }
-    let has_digits = |s: &str| s.chars().any(|c| c.is_ascii_digit());
-    let has_punct = |s: &str| s.chars().any(is_punct_delim);
-    if (has_digits(&ex_src) && !has_digits(&top_src))
-        || (has_punct(&ex_src) && !has_punct(&top_src))
-    {
-        return true;
-    }
-    false
-}
-
-/// Ctrl+E 只读智能规划：零整表克隆，自动感知格式化显示值、表头行、显式选区及二次修正迭代。
-pub fn plan_auto_flash_fill_in_workbook(
-    wb: &Workbook,
-    sheet_idx: usize,
-    sel_rect: (u32, u32, u32, u32),
-    anchor: (u32, u32),
-    refined_examples: Option<&[u32]>,
-    overwrite_rows: Option<&HashSet<u32>>,
-) -> Result<FlashFillPlan, String> {
-    let ctx = DisplayCtx::from_workbook(wb, sheet_idx);
-    plan_auto_flash_fill_ctx(&ctx, sel_rect, anchor, refined_examples, overwrite_rows)
-}
-
-fn plan_auto_flash_fill_ctx(
-    ctx: &DisplayCtx<'_>,
-    sel_rect: (u32, u32, u32, u32),
-    anchor: (u32, u32),
-    refined_examples: Option<&[u32]>,
-    overwrite_rows: Option<&HashSet<u32>>,
-) -> Result<FlashFillPlan, String> {
-    let (sr1, sc1, sr2, sc2) = sel_rect;
-    let explicit_multi_row = sr2 > sr1;
-    let explicit_multi_col = sc2 > sc1;
-
-    // 确定目标列：单列/单格时为活动列；多列显式选区时优先选择活动列或最右含局部示例的列
-    let dst_col = if explicit_multi_col {
-        let col_has_partial = |col: u32| {
-            let mut filled = 0usize;
-            let mut empty = 0usize;
-            for r in sr1..=sr2.min(sr1 + 500) {
-                if ctx.is_non_empty(r, col) {
-                    filled += 1;
-                } else {
-                    empty += 1;
-                }
-            }
-            filled > 0 && empty > 0
-        };
-        if col_has_partial(anchor.1) {
-            anchor.1
-        } else if col_has_partial(sc2) {
-            sc2
-        } else if col_has_partial(sc1) {
-            sc1
-        } else {
-            anchor.1
-        }
-    } else {
-        anchor.1
-    };
-    let anchor_row = anchor.0;
-
-    // 收集相邻连续数据列：向左最多 16 列 + 向右最多 8 列（支持多列任意位置自由组合）
-    let mut left_cols: Vec<u32> = Vec::new();
-    let mut c = dst_col;
-    while c > 0 && left_cols.len() < 16 {
-        c -= 1;
-        let has_near = ctx.is_non_empty(anchor_row, c)
-            || (anchor_row > 0 && ctx.is_non_empty(anchor_row - 1, c))
-            || ctx.is_non_empty(anchor_row + 1, c)
-            || (explicit_multi_row && ctx.is_non_empty(sr1, c));
-        if has_near {
-            left_cols.push(c);
-        } else {
-            break;
-        }
-    }
-    left_cols.reverse();
-
-    let mut right_cols: Vec<u32> = Vec::new();
-    let mut rc = dst_col;
-    while rc + 1 < 16_384 && right_cols.len() < 8 {
-        rc += 1;
-        let has_near = ctx.is_non_empty(anchor_row, rc)
-            || (anchor_row > 0 && ctx.is_non_empty(anchor_row - 1, rc))
-            || ctx.is_non_empty(anchor_row + 1, rc)
-            || (explicit_multi_row && ctx.is_non_empty(sr1, rc));
-        if has_near {
-            right_cols.push(rc);
-        } else {
-            break;
-        }
-    }
-
-    let mut neighbor_cols: Vec<u32> = Vec::with_capacity(left_cols.len() + right_cols.len());
-    neighbor_cols.extend_from_slice(&left_cols);
-    neighbor_cols.extend_from_slice(&right_cols);
-    if explicit_multi_col {
-        for col in sc1..=sc2 {
-            if col != dst_col && !neighbor_cols.contains(&col) {
-                neighbor_cols.push(col);
-            }
-        }
-    }
-    if neighbor_cols.is_empty() {
-        return Err("相邻列没有可用于快速填充的源数据".into());
-    }
-
-    // 主源列默认紧邻左侧列；左侧为空则取紧邻右侧列
-    let primary_src = left_cols
-        .last()
-        .copied()
-        .or_else(|| right_cols.first().copied())
-        .unwrap();
-
-    // 确定填充行范围：显式多行选区严格尊重用户框选；单格时沿相邻源列上下扩展连续数据块
-    let row_has_src = |r: u32| neighbor_cols.iter().any(|&col| ctx.is_non_empty(r, col));
-    let (mut r1, mut r2) = if explicit_multi_row {
-        let mut hi = sr2;
-        if hi.saturating_sub(sr1) > 50_000 {
-            if let Some((_, _, ur2, _)) = ctx.sheet.used_bounds() {
-                hi = hi.min(ur2.max(sr1));
-            }
-        }
-        (sr1, hi.min(sr1 + 50_000))
-    } else {
-        let mut lo = anchor_row;
-        while lo > 0 && anchor_row - lo < 50_000 && row_has_src(lo - 1) {
-            lo -= 1;
-        }
-        let mut hi = anchor_row;
-        while hi + 1 < 1_048_576 && hi - lo < 50_000 && row_has_src(hi + 1) {
-            hi += 1;
-        }
-        (lo, hi)
-    };
-    if r2 <= r1 && !explicit_multi_row {
-        return Err("连续数据不足两行，无法执行快速填充".into());
-    }
-
-    // 收集示例行
-    let mut examples: Vec<(u32, String, String)> = Vec::new();
-    if let Some(ref_rows) = refined_examples {
-        for &r in ref_rows {
-            let dst = ctx.text(r, dst_col);
-            if dst.trim().is_empty() {
-                continue;
-            }
-            if !row_has_src(r) {
-                continue;
-            }
-            examples.push((r, ctx.text(r, primary_src), dst));
-        }
-    } else {
-        for r in r1..=r2 {
-            let dst = ctx.text(r, dst_col);
-            if dst.trim().is_empty() {
-                continue;
-            }
-            if !row_has_src(r) {
-                continue;
-            }
-            examples.push((r, ctx.text(r, primary_src), dst));
-        }
-        // 常见用法：在 B2 写示例后，框选空目标区 B3:B20 按 Ctrl+E -> 自动向上借用紧邻的 B2 作为示例
-        if examples.is_empty() && explicit_multi_row && r1 > 0 {
-            let above = r1 - 1;
-            let dst = ctx.text(above, dst_col);
-            if !dst.trim().is_empty() && row_has_src(above) {
-                examples.push((above, ctx.text(above, primary_src), dst));
-            }
-        }
-    }
-    if examples.is_empty() {
-        return Err("请先在当前列输入至少 1 个示例后再按 Ctrl+E".into());
-    }
-
-    // 候选源列尝试顺序：距目标列由近到远（紧邻左侧优先）
-    let mut ordered_srcs = neighbor_cols.clone();
-    ordered_srcs.sort_by_key(|&col| (col.abs_diff(dst_col), usize::from(col > dst_col)));
-
-    let try_infer = |ex_slice: &[(u32, String, String)]| -> Option<(u32, Rule)> {
-        // 先试每单列的 Phase 0 高置信规则 + 辅助列
-        for &sc in &ordered_srcs {
-            let ex: Vec<(u32, String, String)> = ex_slice
-                .iter()
-                .map(|(r, _, dst)| (*r, ctx.text(*r, sc), dst.clone()))
-                .filter(|(_, s, _)| !s.trim().is_empty())
-                .collect();
-            if ex.is_empty() || ex.len() != ex_slice.len() {
-                continue;
-            }
-            let aux = ordered_srcs.iter().copied().find(|&c| c != sc);
-            let p0 = build_semantic_phase0_candidates(&ex, aux);
-            if let Some(rule) = p0.iter().find(|rule| {
-                ex.iter()
-                    .all(|(row, src, want)| rule.apply_ctx(src, ctx, *row) == *want)
-            }) {
-                return Some((sc, rule.clone()));
-            }
-        }
-        // 再试多列整格模板
-        if let Some(mc) = infer_multi_col_template(ctx, ex_slice, &neighbor_cols) {
-            return Some((primary_src, mc));
-        }
-        // 最后跑通用多列程序合成 DAG（跨所有相邻列一次联合搜索）
-        if let Some(prog) = synthesize_program(ctx, ex_slice, &neighbor_cols, dst_col) {
-            return Some((primary_src, prog));
-        }
-        None
-    };
-
-    let mut used_examples = examples.clone();
-    let mut matched = try_infer(&used_examples);
-    // 若首行看起来是表头（首行有文字但与数据行规律冲突），去掉首行重试
-    if matched.is_none() && examples.len() >= 2 && examples[0].0 == r1 && refined_examples.is_none() {
-        let trimmed = &examples[1..];
-        if let Some(hit) = try_infer(trimmed) {
-            r1 += 1;
-            used_examples = trimmed.to_vec();
-            matched = Some(hit);
-        }
-    }
-    let Some((src_col, rule)) = matched else {
-        return Err("未能从现有示例中识别出明确规律，请多写 1 个示例后重按 Ctrl+E".into());
-    };
-
-    // 若用户没选多行且首行目标格为空但看起来像表头行（如 A1="姓名-部门", B1="", A2="张三-研发", B2="研发"），跳过首行避免误填表头！
-    if !explicit_multi_row
-        && refined_examples.is_none()
-        && !ctx.is_non_empty(r1, dst_col)
-        && used_examples
-            .first()
-            .is_some_and(|&(first_ex, _, _)| {
-                looks_like_header_row(ctx, r1, first_ex, src_col, &neighbor_cols, &rule)
-            })
-    {
-        r1 += 1;
-    }
-
-    if r2 < r1 {
-        r2 = r1;
-    }
-
-    let example_rows: Vec<u32> = used_examples.iter().map(|(r, _, _)| *r).collect();
-    let example_row_set: std::collections::HashSet<u32> = example_rows.iter().copied().collect();
-    let (all_num, date_fmt) = inspect_example_typing(ctx, dst_col, &example_rows);
-    let multi_col_rule = rule.uses_multiple_cols();
-    let mut writes = Vec::new();
-    for r in r1..=r2 {
-        let can_overwrite = overwrite_rows.is_some_and(|set| set.contains(&r));
-        if !can_overwrite && ctx.is_non_empty(r, dst_col) {
-            continue;
-        }
-        if example_row_set.contains(&r) {
-            continue;
-        }
-        let src = ctx.text(r, src_col);
-        let src_non_empty = !src.trim().is_empty();
-        if !src_non_empty {
-            if !multi_col_rule || !row_has_src(r) {
-                continue;
-            }
-        }
-        let out = rule.apply_ctx(&src, ctx, r);
-        if out.is_empty() {
-            continue;
-        }
-        // 二次修正模式：若某格输出未变，仍跳过避免无谓写入
-        if can_overwrite && ctx.text(r, dst_col) == out {
-            continue;
-        }
-        let (cell, auto_format) =
-            build_typed_cell(&out, ctx, dst_col, r, all_num, date_fmt.as_deref());
-        writes.push(FlashFillWrite {
-            row: r,
-            col: dst_col,
-            text: out,
-            cell,
-            auto_format,
-        });
-    }
-
-    Ok(FlashFillPlan {
-        rule,
-        dst_col,
-        r1,
-        r2,
-        example_rows,
-        writes,
-    })
+    Ok(FlashFill { rule: plan.rule, filled })
 }
 
 /// Ctrl+E 一键自动快速填充（`&mut Sheet` 兼容入口）：
@@ -2722,12 +2305,13 @@ pub fn auto_flash_fill(
 ) -> Result<(FlashFill, Vec<(u32, u32)>), String> {
     let plan = {
         let ctx = DisplayCtx::from_sheet(sheet);
-        plan_auto_flash_fill_ctx(
+        planning::plan_auto_flash_fill_ctx(
             &ctx,
             (anchor_row, dst_col, anchor_row, dst_col),
             (anchor_row, dst_col),
             None,
             None,
+            Default::default(),
         )?
     };
     let mut written = Vec::with_capacity(plan.writes.len());

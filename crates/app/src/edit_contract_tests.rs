@@ -817,3 +817,351 @@ fn m6_contract_inherited_style_partial_conflicts_do_not_reenter_history() {
     assert_eq!(sh.explicit_style_of(3, 1), None);
     assert_eq!(sh.explicit_style_of(4, 1), Some(0));
 }
+
+// Flash Fill consumes neighboring examples and empty targets, unlike the
+// in-place transforms above. Exercise its three public paths on the same grid.
+const FLASH_CASES: &[(&str, fn(&mut SheetApp))] = &[
+    ("shortcut", SheetApp::flash_fill_from_shortcut),
+    ("ribbon", |a| {
+        a.ribbon_action("FlashFill", &egui::Context::default())
+    }),
+    ("dialog", |a| {
+        if let Err(e) = a.start_manual_flash_fill("A1:B5", "A", "B", "", true) {
+            a.status = e;
+        }
+    }),
+];
+
+fn seed_flash(a: &mut SheetApp) {
+    a.workspace.show_start = false;
+    a.app.prefs.name_onboarded = true;
+    let sh = a.wb.sheet_mut(0);
+    for (row, src) in ["100元", "-12.50元", "9.8元", "1,234.56元", "合计"]
+        .into_iter()
+        .enumerate()
+    {
+        sh.set(row as u32, 0, literal(Value::text(src)));
+    }
+    sh.set(0, 1, literal(Value::Number(100.)));
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+}
+
+#[test]
+fn m6_flash_fill_ribbon_shortcut_dialog_protection_history_and_roundtrip() {
+    let env = TestEnv::new("flash-contract");
+    for &(name, run) in FLASH_CASES {
+        let mut a = app();
+        seed_flash(&mut a);
+        a.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+        assert_unchanged(
+            &mut a,
+            |a| {
+                run(a);
+                false
+            },
+            false,
+        );
+        a.wb.sheet_mut(0).protection = None;
+        let depth = a.undo.depth();
+        run(&mut a);
+        assert_eq!(a.undo.depth(), (depth.0 + 1, 0), "{name}: {}", a.status);
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(-12.5));
+        assert_eq!(a.wb.sheet(0).value(2, 1), Value::Number(9.8));
+        assert_eq!(a.wb.sheet(0).value(3, 1), Value::Number(1234.56));
+        assert!(a.wb.sheet(0).input_state(4, 1).is_empty());
+        assert_unchanged(
+            &mut a,
+            |a| {
+                run(a);
+                true
+            },
+            true,
+        );
+        assert!(a.apply_undo(false));
+        assert!(a.wb.sheet(0).input_state(1, 1).is_empty());
+        assert!(a.apply_undo(true));
+        for ext in ["xlsx", "xls"] {
+            let path = env.path(&format!("flash-{name}.{ext}"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(reopened.sheet(0).value(1, 1), Value::Number(-12.5));
+            assert_eq!(reopened.sheet(0).value(3, 1), Value::Number(1234.56));
+        }
+    }
+}
+
+#[test]
+fn m6_flash_fill_tcp_lock_commit_undo_redo() {
+    let env = TestEnv::new("flash-room");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    for a in [&mut host, &mut guest] {
+        seed_flash(a);
+    }
+    let locked = |h: &SheetApp| {
+        h.lock_holder_on(0, 3, 1).is_some()
+            || h.net
+                .as_ref()
+                .unwrap()
+                .host_lock_conflict_cells(0, &[(3, 1)])
+                .is_some()
+    };
+    guest.net.as_ref().unwrap().request_lock(0, 3, 1, "Guest");
+    until(&mut host, &mut guest, |h, _| locked(h));
+    assert_unchanged(
+        &mut host,
+        |h| {
+            h.flash_fill_from_shortcut();
+            false
+        },
+        false,
+    );
+    guest.net.as_ref().unwrap().release_lock(0, 3, 1);
+    until(&mut host, &mut guest, |h, _| !locked(h));
+    let guest_depth = guest.undo.depth();
+    for (i, edited) in [true, false, true].into_iter().enumerate() {
+        if i == 0 {
+            host.flash_fill_from_shortcut();
+        } else {
+            assert!(host.apply_undo(edited));
+        }
+        let expected = if edited {
+            Value::Number(-12.5)
+        } else {
+            Value::Empty
+        };
+        assert_eq!(host.wb.sheet(0).value(1, 1), expected, "{}", host.status);
+        assert_eq!(host.drain_collab_outbox_all().remaining_ops, 0);
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(1, 1) == expected
+                && g.wb.sheet(0).value(3, 1)
+                    == if edited {
+                        Value::Number(1234.56)
+                    } else {
+                        Value::Empty
+                    }
+        });
+        assert_eq!(guest.undo.depth(), guest_depth);
+    }
+}
+
+#[test]
+fn m6_flash_fill_refinement_respects_bounds_formulas_and_disjoint_ranges() {
+    let _env = TestEnv::new("flash-refine");
+    let mut a = app();
+    seed_flash(&mut a);
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+    a.doc.view.extra_sel = vec![(3, 1, 3, 1), (1, 1, 1, 1)];
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(-12.5), "{}", a.status);
+    assert_eq!(a.wb.sheet(0).value(3, 1), Value::Number(1234.56));
+    assert!(a.wb.sheet(0).input_state(2, 1).is_empty());
+    assert!(a.apply_undo(false));
+    a.doc.view.extra_sel = vec![(3, 3, 3, 3)];
+    assert_unchanged(
+        &mut a,
+        |a| {
+            a.flash_fill_from_shortcut();
+            false
+        },
+        false,
+    );
+    assert!(a.status.contains("同一个目标列"));
+    a.doc.view.extra_sel.clear();
+    let sh = a.wb.sheet_mut(0);
+    for (r, s) in [
+        "张三-研发",
+        "李四-华东-销售",
+        "王五-华北-财务",
+        "陈六-华中-人事",
+        "宋七-华南-运营",
+    ]
+    .iter()
+    .enumerate()
+    {
+        sh.set(r as u32, 0, literal(Value::text(*s)));
+    }
+    sh.set(0, 1, literal(Value::text("研发")));
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("财务"), "{}", a.status);
+    let sh = a.wb.sheet_mut(0);
+    sh.set(1, 1, literal(Value::text("华东-销售")));
+    sh.set(
+        3,
+        1,
+        Cell {
+            value: Value::text("人事"),
+            formula: Some("=\"人事\"".into()),
+        },
+    );
+    a.sel_end = (3, 1);
+    a.flash_fill_from_shortcut();
+    assert_eq!(
+        a.wb.sheet(0).value(2, 1),
+        Value::text("华北-财务"),
+        "{}",
+        a.status
+    );
+    assert!(a.wb.sheet(0).input_state(3, 1).is_formula());
+    assert_eq!(a.wb.sheet(0).value(4, 1), Value::text("运营"));
+    assert!(a.apply_undo(false));
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("财务"));
+}
+
+#[test]
+fn m6_flash_fill_format_denial_preserves_palette_and_formula() {
+    let _env = TestEnv::new("flash-format");
+    let mut a = app();
+    let mut s = a.wb.styles.get(0).clone();
+    s.locked = false;
+    let unlocked = a.wb.styles.intern(s.clone());
+    s.format = "0%".into();
+    let percent = a.wb.styles.intern(s);
+    let sh = a.wb.sheet_mut(0);
+    sh.set(0, 0, literal(Value::text("税率10%")));
+    sh.set(0, 1, literal(Value::Number(0.1)));
+    sh.set_style(0, 1, percent);
+    sh.set(1, 0, literal(Value::text("税率-12.5%")));
+    sh.set_style(1, 1, unlocked);
+    sh.set(2, 0, literal(Value::text("税率16%")));
+    sh.set(2, 1, formula("=\"\""));
+    sh.protection = Some(SheetProtection::default());
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+    assert_unchanged(
+        &mut a,
+        |a| {
+            a.flash_fill_from_shortcut();
+            false
+        },
+        false,
+    );
+    a.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+    a.flash_fill_from_shortcut();
+    let sh = a.wb.sheet(0);
+    assert_eq!(sh.value(1, 1), Value::Number(-0.125), "{}", a.status);
+    assert_eq!(a.wb.styles.get(sh.style_of(1, 1)).format, "0.0%");
+    assert!(sh.input_state(2, 1).is_formula());
+    assert!(a.apply_undo(false));
+    assert_eq!(a.wb.sheet(0).style_of(1, 1), unlocked);
+}
+
+#[test]
+fn m6_flash_fill_async_boundaries_cancel_and_recheck_before_commit() {
+    let _env = TestEnv::new("flash-async");
+    let ctx = egui::Context::default();
+    for rows in boundaries(crate::flash_fill::ASYNC_ROWS as usize) {
+        let mut a = app();
+        seed_flash(&mut a);
+        let last = rows as u32 - 1;
+        a.wb.sheet_mut(0).set(last, 0, literal(Value::text("-1元")));
+        a.sel = (0, 1);
+        a.sel_end = (last, 1);
+        a.flash_fill_from_shortcut();
+        assert_eq!(
+            a.editor.flash_job.is_some(),
+            rows >= crate::flash_fill::ASYNC_ROWS as usize
+        );
+        if a.editor.flash_job.is_some() {
+            assert!(a.wb.sheet(0).input_state(1, 1).is_empty());
+            a.wb.sheet_mut(0).hidden_rows.insert(1);
+            let _ = ctx.run(Default::default(), |ctx| a.poll_flash_fill(ctx));
+            assert!(a.editor.flash_job.is_none());
+            assert!(a.status.contains("取消"));
+            assert!(a.wb.sheet(0).input_state(1, 1).is_empty());
+            a.wb.sheet_mut(0).hidden_rows.remove(&1);
+            a.flash_fill_from_shortcut();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while a.editor.flash_job.is_some() {
+                assert!(Instant::now() < deadline, "{}", a.status);
+                let _ = ctx.run(Default::default(), |ctx| a.poll_flash_fill(ctx));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(a.wb.sheet(0).value(last, 1), Value::Number(-1.), "{}", a.status);
+        assert!(a.apply_undo(false));
+        assert!(a.wb.sheet(0).input_state(last, 1).is_empty());
+    }
+}
+
+#[test]
+fn m6_flash_fill_noop_retry_keeps_original_undo_boundary() {
+    let _env = TestEnv::new("flash-undo-owner");
+    let mut a = app();
+    seed_flash(&mut a);
+    let sh = a.wb.sheet_mut(0);
+    for (row, source) in ["甲-研发", "乙-华东-销售", "丙-财务", "无分隔符"]
+        .into_iter()
+        .enumerate()
+    {
+        sh.set(row as u32, 0, literal(Value::text(source)));
+    }
+    sh.set(0, 1, literal(Value::text("研发")));
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("财务"), "{}", a.status);
+    let batch = a.undo.top_undo_id();
+    a.begin_edit(Some("华东-销售".into()));
+    a.commit_edit(None);
+    let edit = a.undo.top_undo_id();
+    assert_ne!(batch, edit);
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.undo.top_undo_id(), edit);
+    let session = a.editor.last_flash_fill.as_ref().unwrap();
+    assert_eq!(session.first_unmatched, Some(3), "{}", a.status);
+    assert!(session.undo_id.is_none(), "菜单不能撤销用户补充的示例");
+    assert!(a.apply_undo(false));
+    assert_eq!(a.undo.top_undo_id(), batch);
+    assert!(a.apply_undo(false));
+    assert!(a.editor.last_flash_fill.is_none());
+    let sh = a.wb.sheet_mut(0);
+    sh.set(2, 1, literal(Value::text("财务")));
+    sh.set(0, 1, literal(Value::text("甲")));
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("财务"));
+}
+
+#[test]
+fn m6_flash_fill_validation_and_replacing_original_example_are_atomic() {
+    let _env = TestEnv::new("flash-validation");
+    let mut a = app();
+    seed_flash(&mut a);
+    a.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(3, 1, 3, 1)],
+        kind: sheetcore::dv::DvKind::Whole,
+        f1: "1".into(),
+        f2: "10".into(),
+        ..Default::default()
+    });
+    assert_unchanged(
+        &mut a,
+        |a| {
+            a.flash_fill_from_shortcut();
+            false
+        },
+        false,
+    );
+    assert!(a.status.contains("B4"), "{}", a.status);
+    let sh = a.wb.sheet_mut(0);
+    sh.dv.clear();
+    for (row, source) in ["甲-研发", "乙-销售", "丙-财务", "丁-人事"]
+        .into_iter()
+        .enumerate()
+    {
+        sh.set(row as u32, 0, literal(Value::text(source)));
+    }
+    sh.set(0, 1, literal(Value::text("研发")));
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("财务"));
+    a.wb.sheet_mut(0).set(0, 1, literal(Value::text("甲")));
+    a.wb.sheet_mut(0).set(3, 1, Cell::default());
+    a.flash_fill_from_shortcut();
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::text("丙"), "{}", a.status);
+    assert!(a.wb.sheet(0).input_state(3, 1).is_empty());
+    assert!(a.apply_undo(false));
+    assert!(a.editor.last_flash_fill.is_none());
+}

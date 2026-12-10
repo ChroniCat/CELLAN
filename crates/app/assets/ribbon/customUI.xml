@@ -479,7 +479,7 @@
                 <button id="FillSeqMonth" label="按月递增序列" onAction="FillSeqMonth"/>
                 <button id="FillSeqYear" label="按年递增序列" onAction="FillSeqYear"/>
               </menu>
-              <button id="FillFlashItem" label="快速填充" imageMso="Fx" onAction="FlashFill"/>
+              <button id="FillFlashItem" label="智能填充" imageMso="Fx" onAction="FlashFill"/>
               <menuSeparator id="FillSep2"/>
               <button id="FillTodayItem" label="插入当前日期" onAction="InsertToday"/>
               <button id="FillNowItem" label="插入当前时间" onAction="InsertNow"/>
@@ -897,7 +897,7 @@
             <button id="MergeSameCells" label="合并相同单元格" imageMso="MergeSame" screentip="纵向自动合并连续相同的单元格" onAction="MergeSameCells" sizeString="110"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="FlashFill" label="快速填充" imageMso="Fx" screentip="从示例反推规则并填充" onAction="FlashFill" sizeString="86" keytip="FF"/>
+            <button id="FlashFill" label="智能填充" imageMso="Fx" screentip="按示例提取或组合数据，只填充可见空格 (Ctrl+E)" onAction="FlashFill" sizeString="86" keytip="FF"/>
             <button id="Consolidate" label="合并计算" imageMso="Consolidate" screentip="按行/列标签把多张表汇总" onAction="Consolidate" sizeString="86"/>
             <button id="CFManager" label="条件格式" imageMso="Cf" onAction="CFManager" sizeString="86"/>
           </box>

@@ -1305,6 +1305,115 @@ impl SheetApp {
         )
     }
 
+    /// Check the typed candidates together. Custom formulas and lists may depend
+    /// on another target, and a drag must use the rules from before the drag.
+    pub(crate) fn validate_flash_fill(
+        &self,
+        plan: &sheetcore::flashfill::FlashFillPlan,
+        drag: bool,
+    ) -> Result<(), String> {
+        let si = self.sheet_idx;
+        let prior = self.editor.last_fill.as_ref().filter(|_| drag);
+        let rules = prior
+            .and_then(|f| f.before_dv.as_deref())
+            .unwrap_or(&self.wb.sheet(si).dv);
+        if rules.is_empty() || plan.writes.is_empty() {
+            return Ok(());
+        }
+        let index = sheetcore::dv::DvIndex::new(rules);
+        let targets: Vec<_> = plan
+            .writes
+            .iter()
+            .filter_map(|w| index.find(rules, w.row, w.col).map(|dv| (w, dv)))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut preview = None;
+        if drag
+            || targets.iter().any(|(_, dv)| {
+                dv.kind == sheetcore::dv::DvKind::List || dv.needs_formula_eval(self.wb.date_system)
+            })
+        {
+            let mut draft = self.wb.clone();
+            if let Some(guard) = prior.and_then(|f| f.flash_guard.as_ref()) {
+                draft.sheets[si] = guard.original.as_ref().clone();
+                draft.sheets[si].dv = rules.clone();
+            }
+            let writes = plan
+                .writes
+                .iter()
+                .map(|w| CellWrite::cell(w.row, w.col, w.cell.clone()))
+                .collect();
+            WorkbookTx::execute(
+                &mut draft,
+                TxIntent::from_cell_batch(si, writes),
+                (si, self.sel.0, self.sel.1),
+            )
+            .map_err(|e| e.message().to_owned())?;
+            preview = Some(draft);
+        }
+        let wb = preview.as_ref().unwrap_or(&self.wb);
+        for (w, _) in targets {
+            if let Err((msg, alert)) = Self::check_dv_for_cell_in(
+                wb,
+                si,
+                w.row,
+                w.col,
+                &w.text,
+                true,
+                Some(w.cell.value.clone()),
+                &mut None,
+            ) {
+                let reason = msg.or_else(|| alert.map(|a| a.msg)).unwrap_or_default();
+                return Err(format!(
+                    "{} 未通过数据验证，未执行智能填充。{reason}",
+                    sheetcore::cell_name(w.row, w.col)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage derived formats on a COW palette. Rejection must not leave a palette
+    /// entry behind or consume a history ID, even for a mixed content/style batch.
+    pub(crate) fn commit_flash_batch(
+        &mut self,
+        plan: &sheetcore::flashfill::FlashFillPlan,
+        label: &str,
+    ) -> Result<u64, String> {
+        let si = self.sheet_idx;
+        let sheet = self.wb.sheet(si);
+        let mut palette = self.wb.styles.clone();
+        let mut writes = Vec::with_capacity(plan.writes.len());
+        for w in &plan.writes {
+            if w.text.encode_utf16().count() > 32_767 {
+                return Err("智能填充结果超过单元格长度限制，未写入数据".into());
+            }
+            let write = if let Some(fmt) = &w.auto_format {
+                let base = sheet.style_of(w.row, w.col);
+                let id = crate::flash_fill::derived_format(&mut palette, base, fmt)?;
+                CellWrite::cell_and_style(w.row, w.col, w.cell.clone(), id)
+            } else {
+                CellWrite::cell(w.row, w.col, w.cell.clone())
+            };
+            writes.push(write);
+        }
+        let previous = std::mem::replace(&mut self.wb.styles, palette);
+        let focus = (si, self.sel.0, self.sel.1);
+        match self.execute_cell_batch_edit(CellBatchIntent::new(si, writes), label, focus) {
+            Ok(out) if out.entry_id != 0 => Ok(out.entry_id),
+            result => {
+                self.wb.styles = previous;
+                match result {
+                    Ok(_) => Ok(0),
+                    Err(TxError::WriteBlocked | TxError::CollabRejected) => Err(self.status.clone()),
+                    Err(e) => Err(e.message().into()),
+                }
+            }
+        }
+    }
+
     /// High-level single-sheet batch edit entry (`prepare -> commit -> finalize`).
     #[allow(dead_code)]
     pub(crate) fn execute_cell_batch_edit(

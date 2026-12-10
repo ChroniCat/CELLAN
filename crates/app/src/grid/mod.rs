@@ -2362,6 +2362,10 @@ impl SheetApp {
                 let anchor = egui::pos2(view.x.position(fr.3 + 1), view.y.position(fr.2 + 1));
                 self.draw_fill_options_badge(ctx, anchor);
             }
+            if let Some(result) = self.editor.last_flash_fill.as_ref() {
+                let anchor = egui::pos2(view.x.position(result.dst_col + 1), view.y.position(result.last_row + 1));
+                self.draw_flash_result(ctx, anchor);
+            }
             if let Some(pr) = self.editor.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
                 let anchor = egui::pos2(view.x.position(pr.3 + 1), view.y.position(pr.2 + 1));
                 self.draw_paste_options_badge(ctx, anchor);

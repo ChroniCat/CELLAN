@@ -11,6 +11,8 @@ use sheetcore::model::{Cell, Value};
 use crate::fill_seq::{self, FillMode};
 use crate::{LastFillState, LastPasteState, SheetApp};
 
+pub(crate) mod drag_flash;
+
 /// Restore saved inputs without materializing or clearing a formula's spill cache.
 fn restore_option_cells(
     sh: &mut sheetcore::Sheet,
@@ -788,7 +790,12 @@ impl SheetApp {
         if self.edit_blocked() {
             return false;
         }
-        let (r1, c1, r2, c2) = self.sel_rect();
+        let flash = mode == FillMode::FlashFill;
+        if flash && !reapply.is_some_and(|last| last.mode == FillMode::FlashFill) {
+            self.status = "请先纵向拖动单列示例，再从填充选项中选择智能填充".into();
+            return false;
+        }
+        let (r1, c1, r2, c2) = reapply.map_or_else(|| self.sel_rect(), |last| last.src_rect);
         let fill_rect = if vertical {
             if target > r2 {
                 (r2 + 1, c1, target, c2)
@@ -837,7 +844,7 @@ impl SheetApp {
         }
         let writes_cells = mode != FillMode::FormatsOnly || reapply.is_some();
         let writes_styles = mode == FillMode::FormatsOnly
-            || if mode == FillMode::ValuesOnly {
+            || if mode == FillMode::ValuesOnly || flash {
                 reapply.is_some_and(|last| last.before.iter().any(|&(r,c,_,sid)| sh.style_of(r,c) != sid))
             } else {
                 crate::fill_ops::smart_fill_styles_change(sh, (r1, c1, r2, c2), fill_rect, target, vertical)
@@ -851,7 +858,7 @@ impl SheetApp {
         }
 
         let dv_plan: Option<(crate::clipboard::CopiedValidations, (u32, u32), (u32, u32), Option<Vec<u32>>)> =
-            if mode != FillMode::ValuesOnly {
+            if mode != FillMode::ValuesOnly && !flash {
                 let sh = self.wb.sheet(si);
                 if vertical {
                     let down = target > r2;
@@ -943,6 +950,9 @@ impl SheetApp {
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb, txn.iter());
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
+        let flash_original = (record_last && vertical && c1 == c2
+            && drag_flash::supports(self.wb.sheet(si), fill_rect, &keys))
+            .then(|| std::sync::Arc::new(sheetcore::flashfill::flash_fill_snapshot(self.wb.sheet(si))));
         let before_snap = if record_last {
             txn.iter().map(|d| (d.row, d.col, (!d.before.is_blank()).then(|| d.before.clone()), d.before_style)).collect()
         } else { Vec::new() };
@@ -997,7 +1007,11 @@ impl SheetApp {
             touched_cells.push((app.sheet_idx, tr, tc));
         };
 
-        if vertical {
+        if flash {
+            // The staged option already contains the complete destination, including
+            // untouched prior inputs, original formats and the inferred replacements.
+            touched_cells.extend(keys.iter().map(|&(r, c)| (si, r, c)));
+        } else if vertical {
             let down = target > r2;
             let dir_sign = if down { 1i64 } else { -1i64 };
             let win_r1 = if down && r2 - r1 >= 1024 { r2 - 1023 } else { r1 };
@@ -1257,7 +1271,7 @@ impl SheetApp {
                 false
             };
         let action = sheetcore::undo::Action {
-            label: "智能填充".into(),
+            label: if flash { "智能填充 (Ctrl+E)" } else { "智能填充" }.into(),
             deltas,
             focus: (si, self.sel.0, self.sel.1),
             merges: None,
@@ -1295,6 +1309,9 @@ impl SheetApp {
                 before_declarations,
                 before_dv: before_dv_snap,
                 expected_dv: Some(after_dv),
+                flash_guard: flash_original.map(|original| drag_flash::DragFlashGuard {
+                    original, stamp: self.drag_flash_stamp(),
+                }),
                 popup_open: false,
             });
         }
@@ -1302,8 +1319,69 @@ impl SheetApp {
         true
     }
 
+    fn drag_flash_stamp(&self) -> drag_flash::DragStamp {
+        drag_flash::DragStamp::capture(self.wb.sheet(self.sheet_idx), self.doc_uid, self.doc_gen)
+    }
+
+    pub(crate) fn expire_drag_flash_snapshot(&mut self) {
+        if let Some(last) = self.editor.last_fill.as_ref()
+            && last.sheet_idx == self.sheet_idx
+            && let Some(guard) = last.flash_guard.as_ref()
+            && guard.stamp != self.drag_flash_stamp()
+            && let Some(last) = self.editor.last_fill.as_mut()
+        {
+            last.flash_guard = None;
+        }
+    }
+
+    fn current_drag_for_flash(&self) -> Result<&LastFillState, String> {
+        let last = self.editor.last_fill.as_ref()
+            .filter(|last| last.sheet_idx == self.sheet_idx && last.vertical && last.src_rect.1 == last.src_rect.3)
+            .ok_or("请先在单列中纵向拖动填充柄")?;
+        let sh = self.wb.sheet(self.sheet_idx);
+        if last.flash_guard.as_ref().is_none_or(|g| g.stamp != self.drag_flash_stamp())
+            || last.expected_dv.as_deref() != Some(&sh.dv)
+            || !self.doc.view.extra_sel.is_empty()
+            || self.interaction.selected_sheets.len() > 1
+            || self.editing.is_some()
+            || self.sel != (last.src_rect.0.min(last.fill_rect.0), last.src_rect.1)
+            || self.sel_end != (last.src_rect.2.max(last.fill_rect.2), last.src_rect.1)
+        {
+            return Err("数据、筛选或选区已改变，请重新拖动填充柄".into());
+        }
+        Ok(last)
+    }
+
+    fn request_drag_flash_fill(&mut self) -> Result<(), String> {
+        let last = self.current_drag_for_flash()?;
+        let req = drag_flash::prepare(&self.wb, last)?;
+        self.start_drag_flash_fill(req.snapshot, req.rect, req.anchor, req.examples, req.allowed)
+    }
+
+    pub(crate) fn commit_drag_flash_fill(&mut self, plan: &sheetcore::flashfill::FlashFillPlan) -> Result<(), String> {
+        let last = self.current_drag_for_flash()?;
+        let (staged, styles) = drag_flash::stage(&self.wb, last, plan)?;
+        let previous_styles = std::mem::replace(&mut self.wb.styles, styles);
+        if !self.smart_fill_to_mode_impl(staged.target, true, FillMode::FlashFill, false, Some(&staged)) {
+            self.wb.styles = previous_styles;
+            return Err(self.status.clone());
+        }
+        self.editor.last_fill = None;
+        Ok(())
+    }
+
     /// 切换「自动填充选项」并重算结果
     pub(crate) fn reapply_last_fill(&mut self, mode: FillMode) {
+        self.expire_drag_flash_snapshot();
+        if mode == FillMode::FlashFill {
+            if let Some(last) = self.editor.last_fill.as_mut() {
+                last.popup_open = false;
+            }
+            if let Err(reason) = self.request_drag_flash_fill() {
+                self.status = reason;
+            }
+            return;
+        }
         let Some(lf) = self.editor.last_fill.take() else {
             return;
         };
@@ -1351,6 +1429,9 @@ impl SheetApp {
                 before_declarations: lf.before_declarations,
                 before_dv: lf.before_dv,
                 expected_dv: Some(std::sync::Arc::new(self.wb.sheet(si).dv.clone())),
+                flash_guard: lf.flash_guard.map(|guard| drag_flash::DragFlashGuard {
+                    original: guard.original, stamp: self.drag_flash_stamp(),
+                }),
                 popup_open: false,
             });
         }
