@@ -2424,6 +2424,21 @@ pub enum Msg {
     AuditModeRejected {
         reason: String,
     },
+    /// Gen 6 访客向宿主请求解锁受密码保护的可编辑区域（宿主校验密码后按站点记录授权并回执 `RangeUnlockResult`）。
+    RangeUnlockReq {
+        site: u32,
+        sheet: usize,
+        title: String,
+        password: String,
+    },
+    /// Gen 6 宿主回执访客的受保护区域解锁结果（仅发给请求者）。
+    RangeUnlockResult {
+        sheet: usize,
+        title: String,
+        granted: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
     Bye { site: u32 },
     /// 宿主主动优雅关闭房间前的退场通知（向后兼容：旧版客户端在 `got_welcome` 后自动跳过未知消息，
     /// 新版客户端立即停止对旧宿主退避重连并触发无感顺延）。
@@ -2843,8 +2858,10 @@ impl Msg {
             Msg::HostClosing { .. } => {
                 return Err("访客不能发送主持人退场通知");
             }
-            Msg::SaveRejected { .. } | Msg::AuditModeRejected { .. } => {
-                return Err("访客不能发送主持人拒绝回执");
+            Msg::SaveRejected { .. }
+            | Msg::AuditModeRejected { .. }
+            | Msg::RangeUnlockResult { .. } => {
+                return Err("访客不能发送主持人权威回执");
             }
             Msg::Op(op) => op.ts <= limit,
             Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
@@ -3111,6 +3128,27 @@ impl Msg {
             Msg::AuditModeReq { .. } => true,
             Msg::SaveRejected { reason } | Msg::AuditModeRejected { reason } => {
                 reason.len() <= MAX_SHORT_TEXT
+            }
+            Msg::RangeUnlockReq {
+                sheet,
+                title,
+                password,
+                ..
+            } => {
+                *sheet < MAX_SHEET_INDEX
+                    && !title.is_empty()
+                    && title.len() <= MAX_SHORT_TEXT
+                    && password.len() <= MAX_SHORT_TEXT
+            }
+            Msg::RangeUnlockResult {
+                sheet,
+                title,
+                reason,
+                ..
+            } => {
+                *sheet < MAX_SHEET_INDEX
+                    && title.len() <= MAX_SHORT_TEXT
+                    && reason.len() <= MAX_SHORT_TEXT
             }
             Msg::HostClosing { session, .. } => session.len() <= MAX_SHORT_TEXT,
             Msg::Challenge { .. }

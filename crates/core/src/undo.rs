@@ -1041,7 +1041,6 @@ impl MetaEdit {
     }
 
     fn kinds_match(&self, wb: &Workbook, redo: bool) -> bool {
-        use crate::sync::{CalcSettings, OutlineState, ScenarioState, SheetMetaKind};
         for k in &self.kinds {
             let step = if redo {
                 k.clone()
@@ -1051,45 +1050,13 @@ impl MetaEdit {
                 };
                 inv
             };
-            match &step {
-                SheetMetaKind::PageSetup { before, .. } => {
-                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
-                    if sh.page != **before {
-                        return false;
-                    }
-                }
-                SheetMetaKind::Outline { before, .. } => {
-                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
-                    if OutlineState::capture(sh) != before.canonical() {
-                        return false;
-                    }
-                }
-                SheetMetaKind::Sparklines { before, .. } => {
-                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
-                    if crate::peer_meta::canonical_sparklines(&sh.sparklines)
-                        != crate::peer_meta::canonical_sparklines(before)
-                    {
-                        return false;
-                    }
-                }
-                SheetMetaKind::TabColor { before, .. } => {
-                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
-                    if sh.tab_color != *before {
-                        return false;
-                    }
-                }
-                SheetMetaKind::Scenarios { before, .. } => {
-                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
-                    if ScenarioState::capture(sh) != **before {
-                        return false;
-                    }
-                }
-                SheetMetaKind::CalcSettings { before, .. } => {
-                    if CalcSettings::capture(wb) != **before {
-                        return false;
-                    }
-                }
-                _ => {}
+            let target_sheet = if step.is_workbook_level() {
+                0
+            } else {
+                self.sheet
+            };
+            if wb.sheet_meta_admission(target_sheet, &step).is_err() {
+                return false;
             }
         }
         true

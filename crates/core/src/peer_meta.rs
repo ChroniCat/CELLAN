@@ -100,6 +100,26 @@ impl Workbook {
         self.dirty = prev_dirty;
     }
 
+    /// Host-side verification for `Msg::RangeUnlockReq`: finds the matching protected range
+    /// by title on `sheet` and verifies `password`, returning a cloned `ProtectedRange` on success.
+    pub fn verify_protected_range_unlock(
+        &self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<crate::protection::ProtectedRange, &'static str> {
+        let sh = self.sheets.get(sheet).ok_or("目标工作表不存在")?;
+        let pr = sh
+            .protected_ranges
+            .iter()
+            .find(|r| r.title == title)
+            .ok_or("未找到对应的可编辑区域")?;
+        if !pr.verify(password) {
+            return Err("区域密码不正确");
+        }
+        Ok(pr.clone())
+    }
+
     /// Whether applying `kind` requires a full formula recalculation when automatic calculation is active.
     pub fn meta_kind_needs_recalc(&self, kind: &SheetMetaKind) -> bool {
         match kind {
@@ -1137,6 +1157,92 @@ mod tests {
         }
         .is_within_limits());
 
+        // RangeUnlockReq (guest -> host) and RangeUnlockResult (host -> guest only): bounds & compact v3 roundtrip.
+        let unlock_req = Msg::RangeUnlockReq {
+            site: 2,
+            sheet: 0,
+            title: "AreaA".into(),
+            password: "rng1".into(),
+        };
+        assert!(unlock_req.is_within_limits());
+        assert!(unlock_req.validate_guest_write(10).is_ok());
+        match decode_msg_compact(&encode_msg_compact(&unlock_req)) {
+            Some(Msg::RangeUnlockReq {
+                site: 2,
+                sheet: 0,
+                ref title,
+                ref password,
+            }) if title == "AreaA" && password == "rng1" => {}
+            other => panic!("expected RangeUnlockReq compact roundtrip, got {other:?}"),
+        }
+        assert!(!Msg::RangeUnlockReq {
+            site: 2,
+            sheet: crate::sync::MAX_SHEET_INDEX,
+            title: "AreaA".into(),
+            password: "rng1".into(),
+        }
+        .is_within_limits());
+        assert!(!Msg::RangeUnlockReq {
+            site: 2,
+            sheet: 0,
+            title: String::new(),
+            password: "rng1".into(),
+        }
+        .is_within_limits());
+        assert!(!Msg::RangeUnlockReq {
+            site: 2,
+            sheet: 0,
+            title: "x".repeat(crate::sync::MAX_SHORT_TEXT + 1),
+            password: "rng1".into(),
+        }
+        .is_within_limits());
+        assert!(!Msg::RangeUnlockReq {
+            site: 2,
+            sheet: 0,
+            title: "AreaA".into(),
+            password: "x".repeat(crate::sync::MAX_SHORT_TEXT + 1),
+        }
+        .is_within_limits());
+
+        let unlock_res = Msg::RangeUnlockResult {
+            sheet: 0,
+            title: "AreaA".into(),
+            granted: true,
+            reason: String::new(),
+        };
+        assert!(unlock_res.is_within_limits());
+        assert!(unlock_res.validate_guest_write(10).is_err());
+        match decode_msg_compact(&encode_msg_compact(&unlock_res)) {
+            Some(Msg::RangeUnlockResult {
+                sheet: 0,
+                ref title,
+                granted: true,
+                ref reason,
+            }) if title == "AreaA" && reason.is_empty() => {}
+            other => panic!("expected RangeUnlockResult compact roundtrip, got {other:?}"),
+        }
+        assert!(!Msg::RangeUnlockResult {
+            sheet: crate::sync::MAX_SHEET_INDEX,
+            title: "AreaA".into(),
+            granted: false,
+            reason: String::new(),
+        }
+        .is_within_limits());
+        assert!(!Msg::RangeUnlockResult {
+            sheet: 0,
+            title: "x".repeat(crate::sync::MAX_SHORT_TEXT + 1),
+            granted: false,
+            reason: String::new(),
+        }
+        .is_within_limits());
+        assert!(!Msg::RangeUnlockResult {
+            sheet: 0,
+            title: "AreaA".into(),
+            granted: false,
+            reason: "x".repeat(crate::sync::MAX_SHORT_TEXT + 1),
+        }
+        .is_within_limits());
+
         let meta_msg = Msg::SheetMetaOp {
             site: 2,
             sheet: 0,
@@ -1414,6 +1520,75 @@ mod tests {
                 },
             )
             .is_err());
+
+        // 11. Host-side verify_protected_range_unlock validates range title & password.
+        assert!(wb.verify_protected_range_unlock(0, "EditBox", "rng-pass").is_ok());
+        assert!(wb.verify_protected_range_unlock(0, "EditBox", "wrong").is_err());
+        assert!(wb.verify_protected_range_unlock(0, "Missing", "rng-pass").is_err());
+        assert!(wb.verify_protected_range_unlock(9, "EditBox", "rng-pass").is_err());
+    }
+
+    #[test]
+    fn gen6_peer_eq_undo_redo_respects_sheet_and_workbook_protection() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        undo.site = 2;
+
+        // Record a PageSetup edit and a TabColor edit while unprotected.
+        let mut p2 = PageSetup::default();
+        p2.landscape = true;
+        let e_page = wb
+            .apply_local_sheet_meta(
+                0,
+                &SheetMetaKind::PageSetup {
+                    before: Box::new(PageSetup::default()),
+                    after: Box::new(p2.clone()),
+                },
+            )
+            .expect("page setup applied");
+        undo.push_meta("页面设置", (0, 0, 0), e_page);
+
+        let e_tab = wb
+            .apply_local_sheet_meta(
+                0,
+                &SheetMetaKind::TabColor {
+                    before: None,
+                    after: Some([10, 20, 30]),
+                },
+            )
+            .expect("tab color applied");
+        undo.push_meta("标签颜色", (0, 0, 0), e_tab);
+
+        // Lock workbook structure -> TabColor undo MUST be blocked without popping undo stack or mutating tab_color!
+        wb.protection = Some(WorkbookProtection::new_with_password("wbpw", true, false));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(wb.sheets[0].tab_color, Some([10, 20, 30]));
+        assert_eq!(undo.undo_label(), Some("标签颜色"));
+
+        // Unlock workbook structure -> TabColor undo succeeds cleanly.
+        wb.protection = None;
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].tab_color, None);
+
+        // Protect sheet -> PageSetup undo MUST be blocked without popping undo stack or mutating sh.page!
+        wb.sheets[0].protection = Some(SheetProtection::new_with_password("shpw"));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(wb.sheets[0].page, p2);
+        assert_eq!(undo.undo_label(), Some("页面设置"));
+
+        // Unprotect sheet -> PageSetup undo and redo both succeed cleanly.
+        wb.sheets[0].protection = None;
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].page, PageSetup::default());
+
+        // Re-protect sheet -> PageSetup redo MUST also be blocked without mutating sh.page!
+        wb.sheets[0].protection = Some(SheetProtection::new_with_password("shpw"));
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(wb.sheets[0].page, PageSetup::default());
+
+        wb.sheets[0].protection = None;
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].page, p2);
     }
 
     #[test]
