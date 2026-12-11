@@ -6,28 +6,79 @@ use sheetcore::{Value, cell_name};
 use std::collections::HashMap;
 
 impl SheetApp {
-    /// 自动换行行高自适应：仅撑高不足的行，不缩窄用户已手动调高的行。
-    pub(super) fn autofit_row_for_wrap(&mut self, r: u32) {
+    /// 计算自动换行所需的最小行高（仅在文本实际折成多行且超过当前行高时返回 `Some(needed)`）：
+    /// - `only_col = Some(c)` 时仅测算单个单元格，`None` 时测算整行；
+    /// - 跳过数值（格式不含换行符时与渲染一致不折行）、纵向跨行合并、隐藏列以及尚未重算的公式源码占位值；
+    /// - 横向合并按合并总宽折行，且单行未实际折行时不抬高行高（避免把 18px 默认行高误撑高到 22px）。
+    pub(super) fn wrap_needed_row_height(&self, r: u32, only_col: Option<u32>) -> Option<f32> {
         let sh = self.wb.sheet(self.sheet_idx);
         let cur_h = sh.rows.size(r);
         let mut needed = cur_h;
-        for (cr, cell) in sh.iter_rect_views((r, 0, r, 16_383)) {
+        let recalc_deferred = self.doc.calc.manual_calc
+            || self.wb.calc_pending
+            || self.tasks.needs_full
+            || !self.tasks.dirty_recalc_seeds.is_empty()
+            || self.doc.calc.bg_recalc_rx.is_some();
+        let has_merges = !sh.merges.is_empty();
+        let (c1, c2) = match only_col {
+            Some(c) => (c, c),
+            None => (0, 16_383),
+        };
+        for (cr, cell) in sh.iter_rect_views((r, c1, r, c2)) {
             let sid = sh.style_of(cr.row, cr.col);
             let st = self.wb.styles.get(sid);
-            if !st.wrap {
+            if !st.wrap || st.vertical_text {
+                continue;
+            }
+            let merge = has_merges.then(|| sh.merge_at(cr.row, cr.col)).flatten();
+            // 与 compute_autofit_rows 一致：跳过跨多行纵向合并与非左上角被覆盖格，避免把多行高度压到首行。
+            if let Some((mr1, mc1, mr2, _)) = merge
+                && (mr2 > mr1 || (cr.row, cr.col) != (mr1, mc1))
+            {
+                continue;
+            }
+            let raw_w = match merge {
+                Some((_, mc1, _, mc2)) if mc2 > mc1 => (mc1..=mc2)
+                    .filter(|mc| !sh.hidden_cols.contains(mc))
+                    .map(|mc| sh.cols.size(mc).max(0.0))
+                    .sum::<f32>(),
+                _ => {
+                    if sh.hidden_cols.contains(&cr.col) {
+                        0.0
+                    } else {
+                        sh.cols.size(cr.col).max(0.0)
+                    }
+                }
+            };
+            if raw_w <= 0.0 {
                 continue;
             }
             let val = cell.value();
-            let txt = sheetcore::style::format_value_in(
+            // 公式尚未完成重算（手动计算或延迟后台重算）时，value 仍暂存公式源码文本；
+            // 不得拿公式源码字符串当显示结果撑高行高。
+            if recalc_deferred
+                && cell
+                    .formula()
+                    .is_some_and(|f| matches!(val.as_ref(), Value::Text(t) if t.as_ref() == f))
+            {
+                continue;
+            }
+            let mut txt = sheetcore::style::format_value_in(
                 self.wb.date_system,
                 val.as_ref(),
                 &st.format,
             );
+            sheetcore::display::normalize_cell_line_breaks(&mut txt, true);
             if txt.is_empty() {
                 continue;
             }
-            let col_w = (sh.cols.size(cr.col) - 8.0).max(20.0);
-            let font_sz = st.size.max(8.0);
+            // 与 retained.rs / compute_autofit_rows 一致：数值开启自动换行但格式不含换行符时不折行。
+            if matches!(val.as_ref(), Value::Number(_)) && !txt.contains('\n') {
+                continue;
+            }
+            let font_sz = if st.size > 0.0 { st.size } else { 11.0 }.max(8.0);
+            let indent_px = st.indent as f32 * font_sz * (4.0 / 3.0) * 2.0;
+            let col_w = (raw_w - 8.0 - indent_px).max(20.0);
             let line_h = (font_sz * 1.45).max(16.0);
             let mut lines = 0usize;
             for para in txt.split('\n') {
@@ -37,11 +88,22 @@ impl SheetApp {
                 }
                 lines += ((w_est / col_w).ceil() as usize).max(1);
             }
+            // 单行未实际发生折行时不抬高行高（避免默认 18px 行被 1*16+6=22px 误撑高）。
+            if lines <= 1 {
+                continue;
+            }
             let h = (lines as f32 * line_h + 6.0).min(409.0);
             if h > needed {
                 needed = h;
             }
         }
+        (needed > cur_h + 1.0).then_some(needed)
+    }
+
+    /// 自动换行行高自适应：仅撑高不足的行，不缩窄用户已手动调高的行。
+    pub(super) fn autofit_row_for_wrap(&mut self, r: u32) {
+        let cur_h = self.wb.sheet(self.sheet_idx).rows.size(r);
+        let needed = self.wrap_needed_row_height(r, None).unwrap_or(cur_h);
         if needed > cur_h + 1.0 {
             self.wb.sheet_mut(self.sheet_idx).rows.set(r, needed);
         }

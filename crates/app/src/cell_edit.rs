@@ -818,13 +818,6 @@ impl SheetApp {
                     let _ = self.enqueue_collab_styles(si, vec![(r, c, st.clone())]);
                 }
             }
-            // 自动换行单元格输入多行/长文本时按内容撑高行高（不缩窄已有更高行高）。
-            if !ed.buf.is_empty() {
-                let sid_now = self.wb.sheet(self.sheet_idx).style_of(r, c);
-                if self.wb.styles.get(sid_now).wrap {
-                    self.autofit_row_for_wrap(r);
-                }
-            }
             // 改表格标题行的文字 = 重命名该列（Excel 的行为），公式里的结构化引用跟着改
             let mut renamed: Option<(String, String)> = None;
             if let Some(Value::Text(v)) = self.wb.sheet(self.sheet_idx).get(r, c).map(|x| x.value.clone()) {
@@ -1016,6 +1009,14 @@ impl SheetApp {
                         }
                     }
                     self.request_silent_bg_recalc();
+                }
+            }
+            // 自动换行单元格输入多行/长文本（或公式重算后得到多行/长文本）时按实际显示结果撑高行高；
+            // 须在重算完成后先核验本次编辑格确实需要折行撑高，避免公式源码文本或同行未编辑格误撑高当前行。
+            if !ed.buf.is_empty() {
+                let (wr, wc) = if is_cse { (cse_r1, cse_c1) } else { (r, c) };
+                if self.wrap_needed_row_height(wr, Some(wc)).is_some() {
+                    self.autofit_row_for_wrap(wr);
                 }
             }
         }
@@ -1642,7 +1643,8 @@ impl SheetApp {
             String::new()
         };
         let mut formulas = sheetcore::refs::FillFormulas::default();
-        let mut wrap_rows = std::collections::BTreeSet::new();
+        let mut wrap_rows: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
         if !possible_rich {
             let any_text_fmt_style = if is_formula {
                 let sh_ref = self.wb.sheet(si);
@@ -1684,8 +1686,11 @@ impl SheetApp {
                     writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
                 } else {
                     let (val, st_upd) = parse_literal(self, r, c);
-                    if multiline {
-                        wrap_rows.insert(r);
+                    if multiline && (wrap_rows.len() < 256 || wrap_rows.contains_key(&r)) {
+                        let cols = wrap_rows.entry(r).or_default();
+                        if cols.len() < 64 {
+                            cols.push(c);
+                        }
                     }
                     writes.push(sheetcore::tx::CellWrite {
                         row: r,
@@ -1711,8 +1716,13 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
-            for wr in wrap_rows.into_iter().take(256) {
-                self.autofit_row_for_wrap(wr);
+            for (wr, cols) in wrap_rows {
+                if cols
+                    .into_iter()
+                    .any(|wc| self.wrap_needed_row_height(wr, Some(wc)).is_some())
+                {
+                    self.autofit_row_for_wrap(wr);
+                }
             }
             self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
@@ -1750,8 +1760,11 @@ impl SheetApp {
                 self.wb.sheet_mut(si).set(r, c, cell);
             } else {
                 let (val, st_upd) = parse_literal(self, r, c);
-                if multiline {
-                    wrap_rows.insert(r);
+                if multiline && (wrap_rows.len() < 256 || wrap_rows.contains_key(&r)) {
+                    let cols = wrap_rows.entry(r).or_default();
+                    if cols.len() < 64 {
+                        cols.push(c);
+                    }
                 }
                 self.wb.sheet_mut(si).set(r, c, Cell { value: val, formula: None });
                 if let Some((sid, st)) = st_upd {
@@ -1788,9 +1801,6 @@ impl SheetApp {
             self.release_lock();
             return true;
         }
-        for wr in wrap_rows.into_iter().take(256) {
-            self.autofit_row_for_wrap(wr);
-        }
         let _ = &mut base_formula;
         self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
         if rich_changes.is_empty() {
@@ -1813,6 +1823,14 @@ impl SheetApp {
         self.editor.edit_picked_books.clear();
         self.release_lock();
         self.recalc_and_broadcast(&touched);
+        for (wr, cols) in wrap_rows {
+            if cols
+                .into_iter()
+                .any(|wc| self.wrap_needed_row_height(wr, Some(wc)).is_some())
+            {
+                self.autofit_row_for_wrap(wr);
+            }
+        }
         self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
         true
     }
@@ -2555,5 +2573,251 @@ mod ctrl_enter_tests {
                 .is_none(),
             "formula fill on sheet with CSE arrays must fall back to preview_wb"
         );
+    }
+}
+
+#[cfg(test)]
+mod wrap_autofit_tests {
+    use super::*;
+    use eframe::App as _;
+
+    fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut SheetApp,
+        frame: &mut eframe::Frame,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
+        *time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            time: Some(*time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            app.update(ctx, frame);
+        });
+    }
+
+    fn key_press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn formula_enter_on_wrapped_cells_measures_evaluated_result_without_inflating_single_line_rows() {
+        let _env = crate::test_env::TestEnv::new("formula-enter-wrap-row-height");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 1.0;
+
+        let wrap_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        let wrap_num_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            wrap: true,
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+
+        // Seed numeric inputs in A1:A5 and apply wrap=true across B1:B8 (default row height = 18px).
+        for r in 0..5u32 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 100.0),
+                    formula: None,
+                },
+            );
+        }
+        for r in 0..8u32 {
+            app.wb.sheet_mut(0).set_style(r, 1, wrap_sid);
+        }
+        app.wb.sheet_mut(0).set_style(0, 1, wrap_num_sid);
+        // Settle initial layout so grid/formula bar rects are active.
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![]);
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![]);
+
+        let default_h = sheetcore::layout::DEFAULT_ROW_H;
+
+        // 1) Long formula in inline grid editor + real Key::Enter -> numeric result (formatted wide
+        //    number "1,234,567.89") must NOT insert '\n' and must NOT inflate row 0 height.
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.begin_edit_at(
+            Some("=SUM(A1:A5)+AVERAGE(A1:A5)+1232767.89".into()),
+            EditSpot::Grid,
+        );
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![]);
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![key_press(Key::Enter)]);
+        assert!(app.editing.is_none(), "Enter must commit grid formula edit");
+        assert_eq!(
+            app.wb.sheet(0).formula_of(0, 1),
+            Some("=SUM(A1:A5)+AVERAGE(A1:A5)+1232767.89")
+        );
+        assert!(
+            !app.wb.sheet(0).formula_of(0, 1).unwrap().contains('\n'),
+            "plain Enter must never insert newline into formula"
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(1_234_567.89));
+        assert!(
+            (app.wb.sheet(0).rows.size(0) - default_h).abs() < 0.01,
+            "numeric formula in wrapped cell must keep default row height {default_h}, got {}",
+            app.wb.sheet(0).rows.size(0)
+        );
+
+        // 2) Short formula in formula bar + real Key::Enter -> single-line result must NOT inflate
+        //    18px row to 22px.
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        app.begin_edit_at(Some("=A1+A2".into()), EditSpot::FormulaBar);
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![]);
+        run_app_frame(&ctx, &mut app, &mut frame, &mut time, vec![key_press(Key::Enter)]);
+        assert!(app.editing.is_none(), "Enter must commit formula bar edit");
+        assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=A1+A2"));
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(300.0));
+        assert!(
+            (app.wb.sheet(0).rows.size(1) - default_h).abs() < 0.01,
+            "short single-line formula must keep default row height {default_h}, got {}",
+            app.wb.sheet(0).rows.size(1)
+        );
+
+        // 3) Long formula evaluating to short 1-line text -> row 2 height stays at 18px.
+        app.sel = (2, 1);
+        app.sel_end = (2, 1);
+        app.begin_edit(Some("=IF(SUM(A1:A5)>100,\"OK\",\"NO\")".into()));
+        assert!(app.commit_edit(None));
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Text("OK".into()));
+        assert!(
+            (app.wb.sheet(0).rows.size(2) - default_h).abs() < 0.01,
+            "long formula returning short 1-line text must keep row height {default_h}, got {}",
+            app.wb.sheet(0).rows.size(2)
+        );
+
+        // 4) Formula evaluating to multi-line text via CHAR(10) -> row 3 DOES grow after recalc.
+        app.sel = (3, 1);
+        app.sel_end = (3, 1);
+        app.begin_edit(Some("=\"第一行\"&CHAR(10)&\"第二行\"&CHAR(10)&\"第三行\"".into()));
+        assert!(app.commit_edit(None));
+        assert_eq!(
+            app.wb.sheet(0).value(3, 1),
+            Value::Text("第一行\n第二行\n第三行".into())
+        );
+        assert!(
+            app.wb.sheet(0).rows.size(3) > default_h + 15.0,
+            "multi-line formula result must grow row height, got {}",
+            app.wb.sheet(0).rows.size(3)
+        );
+
+        // 5) Formula evaluating to long wrapped text -> row 4 DOES grow after recalc.
+        app.sel = (4, 1);
+        app.sel_end = (4, 1);
+        app.begin_edit(Some("=REPT(\"自动换行说明\",4)".into()));
+        assert!(app.commit_edit(None));
+        assert!(
+            app.wb.sheet(0).rows.size(4) > default_h + 10.0,
+            "long wrapped text formula result must grow row height, got {}",
+            app.wb.sheet(0).rows.size(4)
+        );
+
+        // 6) Untouched sibling cell A6 has long wrapped text on a compact 18px row; committing a
+        //    single-line formula in B6 must NOT expand row 5 because of untouched A6.
+        app.wb.sheet_mut(0).set(
+            5,
+            0,
+            Cell {
+                value: Value::Text("未编辑同行长文本第一行\n第二行\n第三行".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(5, 0, wrap_sid);
+        app.sel = (5, 1);
+        app.sel_end = (5, 1);
+        app.begin_edit(Some("=A1*2".into()));
+        assert!(app.commit_edit(None));
+        assert!(
+            (app.wb.sheet(0).rows.size(5) - default_h).abs() < 0.01,
+            "editing B6 must not inflate row 5 due to untouched sibling A6, got {}",
+            app.wb.sheet(0).rows.size(5)
+        );
+
+        // 7) Manual calculation mode: committing a long formula whose value is still the
+        //    unevaluated formula placeholder must NOT inflate row 6 height.
+        app.doc.calc.manual_calc = true;
+        app.sel = (6, 1);
+        app.sel_end = (6, 1);
+        app.begin_edit(Some("=SUM(A1:A5)+AVERAGE(A1:A5)+MAX(A1:A5)".into()));
+        assert!(app.commit_edit(None));
+        assert!(
+            (app.wb.sheet(0).rows.size(6) - default_h).abs() < 0.01,
+            "unevaluated manual-calc formula placeholder must not inflate row height, got {}",
+            app.wb.sheet(0).rows.size(6)
+        );
+        app.doc.calc.manual_calc = false;
+
+        // 8) Horizontal merge uses combined column width, vertical merge & hidden col are skipped,
+        //    and Ribbon WrapText toggle (autofit_sel_rows_for_wrap) leaves 1-line rows at 18px.
+        app.wb.sheet_mut(0).merges.push((8, 0, 8, 3));
+        app.wb.sheet_mut(0).set(
+            8,
+            0,
+            Cell {
+                value: Value::Text("横跨四列合并的单行文本长度超过单列宽".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(8, 0, wrap_sid);
+        app.wb.sheet_mut(0).merges.push((9, 0, 11, 0));
+        app.wb.sheet_mut(0).set(
+            9,
+            0,
+            Cell {
+                value: Value::Text("纵向合并\n多行内容\n不应压到首行".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(9, 0, wrap_sid);
+        app.wb.sheet_mut(0).set(
+            12,
+            2,
+            Cell {
+                value: Value::Text("隐藏列里极长文本\n第二行\n第三行\n第四行".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(12, 2, wrap_sid);
+        app.wb.sheet_mut(0).hidden_cols.insert(2);
+        app.wb.sheet_mut(0).set(
+            12,
+            0,
+            Cell {
+                value: Value::Text("单行".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set_style(12, 0, wrap_sid);
+        app.sel = (8, 0);
+        app.sel_end = (12, 0);
+        app.autofit_sel_rows_for_wrap();
+        for check_r in [8u32, 9, 12] {
+            assert!(
+                (app.wb.sheet(0).rows.size(check_r) - default_h).abs() < 0.01,
+                "row {check_r} must stay at default height {default_h}, got {}",
+                app.wb.sheet(0).rows.size(check_r)
+            );
+        }
     }
 }
