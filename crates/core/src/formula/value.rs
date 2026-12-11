@@ -374,8 +374,38 @@ pub(super) fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     if a.eq_ignore_ascii_case(b) {
         return std::cmp::Ordering::Equal;
     }
-    if a.bytes().all(|c| c.is_ascii_alphanumeric()) && b.bytes().all(|c| c.is_ascii_alphanumeric()) {
-        return a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if a.is_ascii() && b.is_ascii() {
+        // Common-prefix zero-allocation fast path: handles codes with `-`, `_`, `/`, `.`
+        // (e.g. `"ORD-0001"` vs `"ORD-0002"`) as well as pure alphanumeric strings.
+        // Because identical printable-ASCII prefixes produce identical primary weights,
+        // the first differing ASCII-alphanumeric byte (or pure-alnum length difference)
+        // decides the order strictly before any secondary/quaternary punctuation weights.
+        let min_len = ab.len().min(bb.len());
+        let mut i = 0usize;
+        while i < min_len {
+            let ca = ab[i];
+            let cb = bb[i];
+            if !(0x20..=0x7E).contains(&ca) || !(0x20..=0x7E).contains(&cb) {
+                break;
+            }
+            let la = ca.to_ascii_lowercase();
+            let lb = cb.to_ascii_lowercase();
+            if la != lb {
+                if ca.is_ascii_alphanumeric() && cb.is_ascii_alphanumeric() {
+                    return la.cmp(&lb);
+                }
+                break;
+            }
+            i += 1;
+        }
+        if i == min_len
+            && ab[i..].iter().all(|c| c.is_ascii_alphanumeric())
+            && bb[i..].iter().all(|c| c.is_ascii_alphanumeric())
+        {
+            return ab.len().cmp(&bb.len());
+        }
     }
     crate::collate::formula_text_key(a, false).cmp(&crate::collate::formula_text_key(b, false))
 }
@@ -704,5 +734,51 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(max).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_text_fast_path_matches_collation_on_codes_and_punctuation() {
+        let samples = [
+            "",
+            "0",
+            "9",
+            "a",
+            "A",
+            "a1",
+            "a10",
+            "a2",
+            "a-",
+            "a--",
+            "a-1",
+            "a-2",
+            "A-1",
+            "a-b",
+            "aa",
+            "ab",
+            "ORD-0001",
+            "ORD-0002",
+            "ord-0001",
+            "ORD-00010",
+            "ORD-0010",
+            "INV_2025/001",
+            "INV_2025/002",
+            "SKU.100",
+            "SKU.200",
+            "foo'bar",
+            "foobar",
+        ];
+        for &a in &samples {
+            for &b in &samples {
+                let got = compare_text(a, b);
+                let expected = crate::collate::formula_text_key(a, false)
+                    .cmp(&crate::collate::formula_text_key(b, false));
+                assert_eq!(got, expected, "mismatch comparing {a:?} vs {b:?}");
+            }
+        }
     }
 }

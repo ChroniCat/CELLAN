@@ -114,7 +114,7 @@ fn lift_args(
 /// 任意数量参数的 Excel `#N/A` 补齐广播提升。
 fn lift_broadcast(
     args: &[&Arg],
-    f: impl Fn(&[&FValue]) -> Result<FValue, ErrKind>,
+    mut f: impl FnMut(&[&FValue]) -> Result<FValue, ErrKind>,
 ) -> Result<FValue, ErrKind> {
     let mut rows = 1usize;
     let mut cols = 1usize;
@@ -2204,26 +2204,65 @@ impl LookupKind {
     /// ordered sequences; `AnyNonError` includes all non-error values (including Empty)
     /// for XLOOKUP/XMATCH binary search.
     pub(super) fn positions(self, data: &[FValue], len: usize, stride: usize) -> Option<Vec<usize>> {
-        let mut positions = None;
+        self.positions_with_desc_sorted(data, len, stride).0
+    }
+
+    /// Single-pass filter returning `(positions, is_desc_sorted)`.
+    /// `is_desc_sorted` is true iff the filtered sequence is monotonically non-increasing
+    /// (with exact IEEE-754 `>=` for numbers so fuzzy `FValue::compare` tolerance remains
+    /// strictly monotonic for every needle), enabling O(log N) binary search for `MATCH(..., -1)`
+    /// while preserving exact early-stop linear scan semantics on unsorted data.
+    pub(super) fn positions_with_desc_sorted(
+        self,
+        data: &[FValue],
+        len: usize,
+        stride: usize,
+    ) -> (Option<Vec<usize>>, bool) {
+        use std::cmp::Ordering;
+        let mut positions: Option<Vec<usize>> = None;
+        let mut is_desc_sorted = true;
+        let mut prev: Option<&FValue> = None;
         for i in 0..len {
-            let eligible = data.get(i * stride).is_some_and(|v| match self {
+            let v = data.get(i * stride);
+            let eligible = v.is_some_and(|v| match self {
                 Self::AnyNonError => {
                     !matches!(v, FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_))
                 }
                 _ => !matches!(v, FValue::Empty) && Self::of(v) == Some(self),
             });
+            if eligible {
+                let cur = v.unwrap();
+                if is_desc_sorted
+                    && let Some(p) = prev
+                {
+                    let non_inc = match (p, cur) {
+                        (FValue::Number(a), FValue::Number(b)) => a >= b,
+                        _ => matches!(p.compare(cur), Ok(Ordering::Greater | Ordering::Equal)),
+                    };
+                    if !non_inc {
+                        is_desc_sorted = false;
+                    }
+                }
+                prev = Some(cur);
+            }
             match &mut positions {
                 Some(indices) if eligible => Vec::push(indices, i),
                 None if !eligible => positions = Some((0..i).collect()),
                 _ => {}
             }
         }
-        positions
+        (positions, is_desc_sorted)
     }
 }
 
-pub(super) fn search_sorted(
-    data: &[FValue], len: usize, stride: usize, positions: Option<&[usize]>, needle: &FValue, ascending: bool,
+pub(super) fn search_sorted_fast(
+    data: &[FValue],
+    len: usize,
+    stride: usize,
+    positions: Option<&[usize]>,
+    needle: &FValue,
+    ascending: bool,
+    is_desc_sorted: bool,
 ) -> Option<usize> {
     use std::cmp::Ordering;
     let needle = if matches!(needle, FValue::Empty) { &FValue::Number(0.0) } else { needle };
@@ -2233,7 +2272,27 @@ pub(super) fn search_sorted(
         return None;
     }
     if !ascending {
-        // Excel `MATCH(..., -1)` 从索引 0 起线性早停扫描：
+        if is_desc_sorted {
+            // Mathematically identical to the early-stop linear scan on any non-increasing
+            // sequence `a[0] >= a[1] >= ... >= a[count-1]`: find first `lo` with `a[lo] <= needle`;
+            // if `a[lo] == needle` return `Some(index(lo))` (first exact match), else return
+            // `lo - 1` (last element strictly `> needle`), or `None` if `lo == 0`.
+            let (mut lo, mut hi) = (0usize, count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match data[index(mid) * stride].compare(needle).ok()? {
+                    Ordering::Greater => lo = mid + 1,
+                    Ordering::Equal | Ordering::Less => hi = mid,
+                }
+            }
+            if lo < count
+                && matches!(data[index(lo) * stride].compare(needle), Ok(Ordering::Equal))
+            {
+                return Some(index(lo));
+            }
+            return lo.checked_sub(1).map(index);
+        }
+        // Excel `MATCH(..., -1)` 从索引 0 起线性早停扫描（用于未排序序列）：
         // - 首个精确匹配立即返回；
         // - 遇到 `< needle` 立即停止并返回之前最后一个 `> needle` 的位置。
         let mut best = None;
@@ -2279,8 +2338,69 @@ pub(super) fn search_sorted(
 }
 
 pub(super) fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
-    let positions = LookupKind::of(needle)?.positions(data, len, stride);
-    search_sorted(data, len, stride, positions.as_deref(), needle, ascending)
+    let (positions, is_desc_sorted) = LookupKind::of(needle)?.positions_with_desc_sorted(data, len, stride);
+    search_sorted_fast(data, len, stride, positions.as_deref(), needle, ascending, is_desc_sorted)
+}
+
+/// Build a deduplicated ascending index `(value, first_idx, last_idx)` ordered by `xlookup_cmp`
+/// (excluding Error / Array / Lambda cells) for O(log N) `XLOOKUP` / `XMATCH` approximate
+/// lookup (`match_mode = -1` or `1`, `search_mode = 1` or `-1`).
+pub(super) fn xlookup_build_sorted_index(
+    data: &[FValue],
+    len: usize,
+    stride: usize,
+) -> Vec<(FValue, usize, usize)> {
+    use std::cmp::Ordering;
+    let mut items: Vec<(FValue, usize)> = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some(v) = data.get(i * stride) else { continue };
+        if matches!(v, FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_)) {
+            continue;
+        }
+        items.push((v.clone(), i));
+    }
+    items.sort_by(|(a, ia), (b, ib)| {
+        xlookup_cmp(a, b)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| ia.cmp(ib))
+    });
+    let mut out: Vec<(FValue, usize, usize)> = Vec::with_capacity(items.len());
+    for (v, idx) in items {
+        if let Some(last) = out.last_mut()
+            && matches!(xlookup_cmp(&last.0, &v), Ok(Ordering::Equal))
+        {
+            last.2 = idx;
+        } else {
+            out.push((v, idx, idx));
+        }
+    }
+    out
+}
+
+pub(super) fn xlookup_search_sorted_approx(
+    sorted: &[(FValue, usize, usize)],
+    needle: &FValue,
+    match_mode: i64,
+    search_mode: i64,
+) -> Result<Option<usize>, ErrKind> {
+    use std::cmp::Ordering;
+    if !matches!(match_mode, -1 | 1) || !matches!(search_mode, -1 | 1) {
+        return Err(ErrKind::Value);
+    }
+    if matches!(needle, FValue::Error(_)) || sorted.is_empty() {
+        return Ok(None);
+    }
+    let forward = search_mode >= 0;
+    let pick = |entry: &(FValue, usize, usize)| if forward { entry.1 } else { entry.2 };
+    let lo = sorted.partition_point(|(v, _, _)| matches!(xlookup_cmp(v, needle), Ok(Ordering::Less)));
+    if lo < sorted.len() && matches!(xlookup_cmp(&sorted[lo].0, needle), Ok(Ordering::Equal)) {
+        return Ok(Some(pick(&sorted[lo])));
+    }
+    if match_mode == -1 {
+        Ok(lo.checked_sub(1).map(|k| pick(&sorted[k])))
+    } else {
+        Ok((lo < sorted.len()).then(|| pick(&sorted[lo])))
+    }
 }
 
 /// Excel XLOOKUP / XMATCH total ordering: `Number < Text < Bool < Empty`.
@@ -4182,6 +4302,10 @@ pub(super) fn call_by_id_in(
                 lift_vec.push(approx_arg);
             }
             let idx_is_ref = matches!(idx_arg, Arg::Range { .. });
+            let (kr, kc) = range_dims(key_arg);
+            let multi_key = kr.saturating_mul(kc) >= 4 && n >= 32;
+            let mut local_map: Option<super::lookup_cache::LookupMap> = None;
+            let mut local_approx: Option<(LookupKind, Option<Vec<usize>>, bool)> = None;
             lift_broadcast(&lift_vec, |vals| {
                 let needle = vals[0];
                 check_legacy_key(needle)?;
@@ -4202,11 +4326,55 @@ pub(super) fn call_by_id_in(
                     Some(v) => v.to_bool()?,
                 };
                 let best = if approx {
-                    approximate_match(data, n, stride, needle, true)
+                    if multi_key {
+                        if let Some(kind) = LookupKind::of(needle) {
+                            if local_approx.as_ref().is_none_or(|(k, _, _)| *k != kind) {
+                                let (p, desc) = kind.positions_with_desc_sorted(data, n, stride);
+                                local_approx = Some((kind, p, desc));
+                            }
+                            let (_, pos, desc) = local_approx.as_ref().unwrap();
+                            search_sorted_fast(data, n, stride, pos.as_deref(), needle, true, *desc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        approximate_match(data, n, stride, needle, true)
+                    }
                 } else {
-                    (0..n).find(|&i| {
-                        legacy_exact_eq(data.get(i * stride).unwrap_or(&FValue::Empty), needle)
-                    })
+                    let eff_key = if matches!(needle, FValue::Empty) {
+                        &FValue::Number(0.0)
+                    } else {
+                        needle
+                    };
+                    let wc_literal = match eff_key {
+                        FValue::Text(t) if is_wildcard(t) => Some(unescape_wildcard_if_literal(t)),
+                        _ => None,
+                    };
+                    let can_hash = multi_key
+                        && match &wc_literal {
+                            None => true,
+                            Some(Some(_)) => true,
+                            Some(None) => false,
+                        };
+                    if can_hash {
+                        let map = local_map.get_or_insert_with(|| {
+                            let mut m = super::lookup_cache::LookupMap::with_capacity(n);
+                            for i in 0..n {
+                                if let Some(v) = data.get(i * stride) {
+                                    m.insert_next(super::lookup_cache::LookupKey::from_fvalue(v), i as u32);
+                                }
+                            }
+                            m
+                        });
+                        match wc_literal {
+                            Some(Some(ref lit)) => map.get_first_text_str(lit),
+                            _ => map.get_first_legacy(eff_key),
+                        }
+                    } else {
+                        (0..n).find(|&i| {
+                            legacy_exact_eq(data.get(i * stride).unwrap_or(&FValue::Empty), needle)
+                        })
+                    }
                 };
                 let Some(i) = best else {
                     return Err(ErrKind::Na);
@@ -4239,6 +4407,11 @@ pub(super) fn call_by_id_in(
             if let Some(mt_arg) = args.get(2) {
                 lift_vec.push(mt_arg);
             }
+            let (kr, kc) = range_dims(key_arg);
+            let n = vals_slice.len();
+            let multi_key = kr.saturating_mul(kc) >= 4 && n >= 32;
+            let mut local_map: Option<super::lookup_cache::LookupMap> = None;
+            let mut local_approx: Option<(LookupKind, Option<Vec<usize>>, bool)> = None;
             lift_broadcast(&lift_vec, |vals| {
                 let needle = vals[0];
                 check_legacy_key(needle)?;
@@ -4250,6 +4423,37 @@ pub(super) fn call_by_id_in(
                     Some(v) => v.to_number()?,
                 };
                 if match_type == 0.0 {
+                    let eff_key = if matches!(needle, FValue::Empty) {
+                        &FValue::Number(0.0)
+                    } else {
+                        needle
+                    };
+                    let wc_literal = match eff_key {
+                        FValue::Text(t) if is_wildcard(t) => Some(unescape_wildcard_if_literal(t)),
+                        _ => None,
+                    };
+                    let can_hash = multi_key
+                        && match &wc_literal {
+                            None => true,
+                            Some(Some(_)) => true,
+                            Some(None) => false,
+                        };
+                    if can_hash {
+                        let map = local_map.get_or_insert_with(|| {
+                            let mut m = super::lookup_cache::LookupMap::with_capacity(n);
+                            for (i, v) in vals_slice.iter().enumerate() {
+                                m.insert_next(super::lookup_cache::LookupKey::from_fvalue(v), i as u32);
+                            }
+                            m
+                        });
+                        let hit = match wc_literal {
+                            Some(Some(ref lit)) => map.get_first_text_str(lit),
+                            _ => map.get_first_legacy(eff_key),
+                        };
+                        return hit
+                            .map(|i| FValue::number((i + 1) as f64))
+                            .ok_or(ErrKind::Na);
+                    }
                     for (i, v) in vals_slice.iter().enumerate() {
                         if legacy_exact_eq(v, needle) {
                             return Ok(FValue::number((i + 1) as f64));
@@ -4257,8 +4461,21 @@ pub(super) fn call_by_id_in(
                     }
                     return Err(ErrKind::Na);
                 }
-                approximate_match(vals_slice, vals_slice.len(), 1, needle, match_type > 0.0)
-                    .map(|i| FValue::number((i + 1) as f64))
+                let hit = if multi_key {
+                    if let Some(kind) = LookupKind::of(needle) {
+                        if local_approx.as_ref().is_none_or(|(k, _, _)| *k != kind) {
+                            let (p, desc) = kind.positions_with_desc_sorted(vals_slice, n, 1);
+                            local_approx = Some((kind, p, desc));
+                        }
+                        let (_, pos, desc) = local_approx.as_ref().unwrap();
+                        search_sorted_fast(vals_slice, n, 1, pos.as_deref(), needle, match_type > 0.0, *desc)
+                    } else {
+                        None
+                    }
+                } else {
+                    approximate_match(vals_slice, n, 1, needle, match_type > 0.0)
+                };
+                hit.map(|i| FValue::number((i + 1) as f64))
                     .ok_or(ErrKind::Na)
             })
         }),
@@ -5263,6 +5480,26 @@ pub(super) fn legacy_exact_eq(cell: &FValue, needle: &FValue) -> bool {
 /// activates wildcard/escape matching (`~` escapes any following char; trailing `~` is dropped).
 pub(crate) fn is_wildcard(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'~'))
+}
+
+/// If `pat` contains `~` escapes but NO unescaped `*` or `?`, returns the exact literal
+/// string that `wildcard_match_ci(pat, text)` matches (case-insensitively), enabling O(1)
+/// hash lookup in `LookupMap` instead of an O(N) wildcard scan.
+pub(crate) fn unescape_wildcard_if_literal(pat: &str) -> Option<String> {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => return None,
+            '~' => {
+                if let Some(lit) = chars.next() {
+                    out.push(lit);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// Wildcard check for `COUNTIF`/`SUMIF`/`*IFS`: in Excel 16 wildcard mode activates ONLY

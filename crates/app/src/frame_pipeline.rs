@@ -451,6 +451,7 @@ pub(crate) trait FramePipelineHost {
     // Phase 6 hooks
     fn commit_edit_before_close(&mut self, ctx: &egui::Context);
     fn advance_save_and_exit(&mut self, ctx: &egui::Context);
+    fn start_silent_recalc(&mut self, ctx: &egui::Context);
     fn recalc_async(&mut self, sheet: Option<usize>);
     fn save(&mut self, force_dialog: bool);
 }
@@ -5606,6 +5607,9 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     draw_active_floating_toast(ctx);
     host.commit_edit_before_close(ctx);
     host.advance_save_and_exit(ctx);
+    // Dispatch isolated background recalculations on the edit frame itself instead of waiting
+    // an extra render frame for next Phase 1.
+    host.start_silent_recalc(ctx);
     if debug_flags::has_any_sc() {
         // QA-07.3 重算探针：装载完成后自动发起一次后台全量重算
         if debug_flags::is_set("SC_RECALC_PROBE")

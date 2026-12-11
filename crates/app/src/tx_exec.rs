@@ -945,7 +945,9 @@ impl SheetApp {
                         == after.dynamic_formula_declarations()
                     && before_sheet.tables == after.tables;
                 if safe_incremental
-                    && let Some(keys) = self.undo.top_cow_batch_recalc_keys(200_000)
+                    && let Some(keys) = self
+                        .undo
+                        .top_cow_batch_recalc_keys(crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS)
                 {
                     if keys.is_empty() {
                         RecalcScope::None

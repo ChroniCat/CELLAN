@@ -1405,7 +1405,8 @@ struct XLookupRangeSource<'n> {
     eff_len: usize,
     hash: Option<lookup_cache::Index>,
     grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)>,
-    approx_pos: Option<Option<std::sync::Arc<Vec<usize>>>>,
+    approx_pos: Option<lookup_cache::ApproxPosResult>,
+    xlookup_sorted: Option<lookup_cache::XLookupSortedIndex>,
 }
 
 struct XLookupBlockSource {
@@ -1516,11 +1517,6 @@ impl FastScope {
             fallback,
             col_rows,
         }
-    }
-
-    #[inline]
-    pub(super) fn col_may_be_dirty(&self, si: usize, col: u32) -> bool {
-        self.col_rows.contains_key(&(si, col))
     }
 
     #[inline]
@@ -1735,12 +1731,33 @@ impl SheetNameIndex {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ExprColTerm {
+    Col(RangeKey),
+    Lit(String),
+}
+
+type ExprLookupKey = Vec<ExprColTerm>;
+
+#[derive(Clone, Debug)]
+struct StaticNameRange {
+    book: Option<String>,
+    sheet: Option<String>,
+    a_row: i64,
+    a_col: i64,
+    b_row: i64,
+    b_col: i64,
+}
+
 #[derive(Default)]
 struct SharedCacheShard {
     ranges: FxHashMap<RangeKey, std::sync::Arc<Vec<FValue>>>,
     range_vals: usize,
     lookups: FxHashMap<(RangeKey, bool), lookup_cache::Index>,
-    approx: FxHashMap<(RangeKey, usize, functions::LookupKind), Option<std::sync::Arc<Vec<usize>>>>,
+    approx: FxHashMap<(RangeKey, usize, functions::LookupKind), lookup_cache::ApproxPosResult>,
+    xlookup_sorted: FxHashMap<(RangeKey, usize), lookup_cache::XLookupSortedIndex>,
+    wildcard_hits: FxHashMap<(RangeKey, bool, String), Option<usize>>,
+    expr_lookups: FxHashMap<ExprLookupKey, lookup_cache::Index>,
     grouped: FxHashMap<(Option<RangeKey>, Vec<RangeKey>, Vec<bool>), std::sync::Arc<functions::BuiltGroups>>,
     ordered: FxHashMap<(Option<RangeKey>, RangeKey, bool), std::sync::Arc<conditional_index::BuiltOrdered>>,
     cond_cols: FxHashMap<RangeKey, conditional_index::ColumnIndex>,
@@ -1768,6 +1785,7 @@ pub(crate) struct SharedCalcCaches {
     /// Lazily built once per recalculation pass and shared across all worker threads.
     sheet_index: std::sync::OnceLock<Option<std::sync::Arc<SheetNameIndex>>>,
     name_index: std::sync::OnceLock<Option<std::sync::Arc<NameIndex>>>,
+    static_name_ranges: std::sync::OnceLock<std::sync::Arc<Vec<Option<StaticNameRange>>>>,
 }
 
 impl Default for SharedCalcCaches {
@@ -1782,6 +1800,7 @@ impl Default for SharedCalcCaches {
             range_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             sheet_index: std::sync::OnceLock::new(),
             name_index: std::sync::OnceLock::new(),
+            static_name_ranges: std::sync::OnceLock::new(),
         }
     }
 }
@@ -1808,6 +1827,13 @@ impl SharedCalcCaches {
     fn name_index_for(&self, wb: &Workbook) -> Option<std::sync::Arc<NameIndex>> {
         self.name_index
             .get_or_init(|| NameIndex::build_if_needed(wb).map(std::sync::Arc::new))
+            .clone()
+    }
+
+    #[inline]
+    fn static_name_ranges_for(&self, wb: &Workbook) -> std::sync::Arc<Vec<Option<StaticNameRange>>> {
+        self.static_name_ranges
+            .get_or_init(|| std::sync::Arc::new(build_static_name_ranges(wb)))
             .clone()
     }
 
@@ -1882,20 +1908,66 @@ impl SharedCalcCaches {
     fn get_approx(
         &self,
         key: &(RangeKey, usize, functions::LookupKind),
-    ) -> Option<Option<std::sync::Arc<Vec<usize>>>> {
+    ) -> Option<lookup_cache::ApproxPosResult> {
         self.shard_of(key).read().ok()?.approx.get(key).cloned()
     }
 
     fn put_approx(
         &self,
         key: (RangeKey, usize, functions::LookupKind),
-        pos: Option<std::sync::Arc<Vec<usize>>>,
+        pos: lookup_cache::ApproxPosResult,
     ) {
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.approx.len() >= 256 {
                 g.approx.clear();
             }
             g.approx.entry(key).or_insert(pos);
+        }
+    }
+
+    fn get_xlookup_sorted(
+        &self,
+        key: &(RangeKey, usize),
+    ) -> Option<lookup_cache::XLookupSortedIndex> {
+        self.shard_of(key).read().ok()?.xlookup_sorted.get(key).cloned()
+    }
+
+    fn put_xlookup_sorted(
+        &self,
+        key: (RangeKey, usize),
+        sorted: lookup_cache::XLookupSortedIndex,
+    ) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.xlookup_sorted.len() >= 128 {
+                g.xlookup_sorted.clear();
+            }
+            g.xlookup_sorted.entry(key).or_insert(sorted);
+        }
+    }
+
+    fn get_wildcard_hit(&self, key: &(RangeKey, bool, String)) -> Option<Option<usize>> {
+        self.shard_of(key).read().ok()?.wildcard_hits.get(key).copied()
+    }
+
+    fn put_wildcard_hit(&self, key: (RangeKey, bool, String), hit: Option<usize>) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.wildcard_hits.len() >= 512 {
+                g.wildcard_hits.clear();
+            }
+            g.wildcard_hits.entry(key).or_insert(hit);
+        }
+    }
+
+    fn get_expr_lookup(&self, key: &ExprLookupKey) -> Option<lookup_cache::Index> {
+        self.shard_of(key).read().ok()?.expr_lookups.get(key).cloned()
+    }
+
+    fn put_expr_lookup(&self, key: ExprLookupKey, ix: &lookup_cache::Index) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.expr_lookups.len() >= 64 {
+                g.expr_lookups.clear();
+            }
+            g.expr_lookups.entry(key).or_insert_with(|| ix.clone());
         }
     }
 
@@ -2054,6 +2126,124 @@ impl SharedCalcCaches {
             g.ext_ranges.insert(key, vals.clone());
         }
     }
+
+    /// Invalidate only entries intersecting columns modified by `cells`, allowing multi-hop
+    /// dirty recalc and local convergence loops to reuse all unmodified cached columns.
+    fn invalidate_cells(&self, cells: &[deps::CellKey]) {
+        if cells.is_empty() {
+            return;
+        }
+        let mut dirty_sheets: FxHashSet<usize> = FxHashSet::default();
+        let mut dirty_cols: FxHashSet<(usize, u32)> = FxHashSet::default();
+        for &(si, _, c) in cells {
+            dirty_sheets.insert(si);
+            dirty_cols.insert((si, c));
+        }
+        let touches_range = |rk: &RangeKey| -> bool {
+            let (si, _, c1, _, c2) = *rk;
+            if !dirty_sheets.contains(&si) {
+                return false;
+            }
+            if c1 == c2 {
+                c1 >= 0 && dirty_cols.contains(&(si, c1 as u32))
+            } else {
+                dirty_cols
+                    .iter()
+                    .any(|&(ds, dc)| ds == si && (dc as i64) >= c1 && (dc as i64) <= c2)
+            }
+        };
+        for shard in &self.shards {
+            if let Ok(mut g) = shard.write() {
+                g.ranges.retain(|rk, _| !touches_range(rk));
+                g.range_vals = g.ranges.values().map(|v| v.len()).sum();
+                g.lookups.retain(|(rk, _), _| !touches_range(rk));
+                g.approx.retain(|(rk, _, _), _| !touches_range(rk));
+                g.xlookup_sorted.retain(|(rk, _), _| !touches_range(rk));
+                g.wildcard_hits.retain(|(rk, _, _), _| !touches_range(rk));
+                g.expr_lookups.retain(|terms, _| {
+                    !terms.iter().any(|t| match t {
+                        ExprColTerm::Col(rk) => touches_range(rk),
+                        ExprColTerm::Lit(_) => false,
+                    })
+                });
+                g.shared_cond_cols.retain(|rk, _| !touches_range(rk));
+                g.sorted_nums.retain(|rk, _| !touches_range(rk));
+                g.cond_cols.retain(|rk, _| !touches_range(rk));
+                g.grouped.retain(|(vr, crs, _), _| {
+                    !vr.as_ref().is_some_and(&touches_range) && !crs.iter().any(&touches_range)
+                });
+                g.ordered.retain(|(vr, cr, _), _| {
+                    !vr.as_ref().is_some_and(&touches_range) && !touches_range(cr)
+                });
+                g.criteria.clear();
+            }
+        }
+    }
+
+    fn clear_all(&self) {
+        for shard in &self.shards {
+            if let Ok(mut g) = shard.write() {
+                *g = SharedCacheShard::default();
+            }
+        }
+    }
+
+    /// Persist converged single-column vertical `LookupMap`s (including formula key columns!)
+    /// into each sheet's `SharedLookup` right after `write_back` finalizes the slabs.
+    fn commit_vertical_lookups(&self, wb: &Workbook, allowed_sheets: Option<&[bool]>) {
+        if wb.calc_iterate || wb.precision_as_displayed {
+            return;
+        }
+        let mut to_commit: Vec<(RangeKey, lookup_cache::Index)> = Vec::new();
+        for shard in &self.shards {
+            if let Ok(g) = shard.read() {
+                for (&(rk, vertical), ix) in &g.lookups {
+                    if !vertical || rk.2 != rk.4 || rk.1 < 0 || rk.2 < 0 || (rk.3 - rk.1) < 255 {
+                        continue;
+                    }
+                    if allowed_sheets.is_some_and(|sel| !sel.get(rk.0).copied().unwrap_or(false)) {
+                        continue;
+                    }
+                    to_commit.push((rk, ix.clone()));
+                }
+            }
+        }
+        for (rk, ix) in to_commit {
+            let Some(sheet) = wb.sheets.get(rk.0) else {
+                continue;
+            };
+            let col = rk.2 as u32;
+            // Skip columns containing spill targets so we never persist a pre-spill snapshot.
+            if !sheet.spilled.is_empty() && sheet.spilled.iter().any(|cr| cr.col == col) {
+                continue;
+            }
+            sheet
+                .shared_lookup
+                .commit_vertical_after_writeback(sheet, rk, ix);
+        }
+    }
+}
+
+fn build_static_name_ranges(wb: &Workbook) -> Vec<Option<StaticNameRange>> {
+    wb.names
+        .iter()
+        .map(|(_, _, def)| {
+            let src = def.trim_start_matches('=');
+            let parsed = compile_at(src, 0, 0).ok()?;
+            let (a, b) = single_sheet_range(&parsed)?;
+            if !(a.row_abs && a.col_abs && b.row_abs && b.col_abs) {
+                return None;
+            }
+            Some(StaticNameRange {
+                book: a.book.or(b.book),
+                sheet: a.sheet.or(b.sheet),
+                a_row: a.row,
+                a_col: a.col,
+                b_row: b.row,
+                b_col: b.col,
+            })
+        })
+        .collect()
 }
 
 /// Excel suppresses cancellation noise in the last addition, but not in an
@@ -2382,6 +2572,7 @@ pub struct Calc<'a> {
     has_tables: bool,
     sheet_index_map: Option<std::sync::Arc<SheetNameIndex>>,
     name_index: Option<std::sync::Arc<NameIndex>>,
+    static_name_ranges: Option<std::sync::Arc<Vec<Option<StaticNameRange>>>>,
     array_index: Option<Vec<FxHashMap<CellRef, (u32, u32, u32, u32)>>>,
     /// 同一次重算的溢出稳定化阶段重放随机/时间采样，不反复生成新值。
     volatile_values: FxHashMap<VolatileKey, FValue>,
@@ -2400,9 +2591,12 @@ pub struct Calc<'a> {
     ext_lookup_index: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
     /// 递归深度：整列引用会把循环引用放大成深递归，超过就返回错误而不是爆栈
     depth: usize,
-    approx_positions: FxHashMap<(RangeKey, usize, functions::LookupKind), Option<std::sync::Arc<Vec<usize>>>>,
+    approx_positions: FxHashMap<(RangeKey, usize, functions::LookupKind), lookup_cache::ApproxPosResult>,
+    approx_col_cache: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedApproxCol>>>,
+    xlookup_sorted_cache: FxHashMap<(RangeKey, usize), lookup_cache::XLookupSortedIndex>,
     position_count: usize,
     lookup_index: FxHashMap<(RangeKey, bool), lookup_cache::Index>,
+    expr_lookup_index: FxHashMap<ExprLookupKey, lookup_cache::Index>,
     /// 增量重算的范围：不在其中的公式单元格一律用缓存值
     scope: Option<&'a std::collections::HashSet<self::deps::CellKey>>,
     pub(super) fast_scope: Option<&'a FastScope>,
@@ -2609,6 +2803,14 @@ impl<'a> Calc<'a> {
             Some(s) => s.name_index_for(wb),
             None => NameIndex::build_if_needed(wb).map(std::sync::Arc::new),
         };
+        let static_name_ranges = if wb.names.is_empty() {
+            None
+        } else {
+            Some(match shared {
+                Some(s) => s.static_name_ranges_for(wb),
+                None => std::sync::Arc::new(build_static_name_ranges(wb)),
+            })
+        };
         Self {
             wb,
             ctx,
@@ -2631,6 +2833,7 @@ impl<'a> Calc<'a> {
             has_tables,
             sheet_index_map,
             name_index,
+            static_name_ranges,
             array_index: None,
             range_cache: FxHashMap::default(),
             bounds: FxHashMap::default(),
@@ -2639,7 +2842,10 @@ impl<'a> Calc<'a> {
             ext_range_cache: FxHashMap::default(),
             ext_lookup_index: FxHashMap::default(),
             lookup_index: FxHashMap::default(),
+            expr_lookup_index: FxHashMap::default(),
             approx_positions: FxHashMap::default(),
+            approx_col_cache: FxHashMap::default(),
+            xlookup_sorted_cache: FxHashMap::default(),
             position_count: 0,
             scope,
             fast_scope: None,
@@ -2872,15 +3078,30 @@ impl<'a> Calc<'a> {
             return b;
         }
         let link = &self.wb.links[li];
+        if let Some(sh) = self.wb.sheets.first()
+            && let Some(b) = sh.shared_lookup.get_ext_bounds(&link.cache.0, slot)
+        {
+            self.ext_bounds.insert((li, slot), b);
+            if let Some(shared) = self.shared {
+                shared.put_ext_bounds(li, slot, b);
+            }
+            return b;
+        }
         let mut max_r = 0u32;
         let mut max_c = 0u32;
-        for &(s, r, c) in link.cache.range((slot, 0, 0)..=(slot, u32::MAX, u32::MAX)).map(|(k, _)| k) {
-            let _ = s;
+        for &(_, r, c) in link
+            .cache
+            .range((slot, 0, 0)..=(slot, u32::MAX, u32::MAX))
+            .map(|(k, _)| k)
+        {
             max_r = max_r.max(r);
             max_c = max_c.max(c);
         }
         let b = (max_r, max_c);
         self.ext_bounds.insert((li, slot), b);
+        if let Some(sh) = self.wb.sheets.first() {
+            sh.shared_lookup.put_ext_bounds(&link.cache.0, slot, b);
+        }
         if let Some(shared) = self.shared {
             shared.put_ext_bounds(li, slot, b);
         }
@@ -3294,6 +3515,18 @@ impl<'a> Calc<'a> {
         self.depth += 1;
         let out = self.cell_value_inner(si, r, c, true);
         self.depth -= 1;
+        // In parallel DAG wave evaluation, all upstream values live in `parallel_values`;
+        // bounding worker-local `memo` avoids 100k+ entry growth & cache thrashing across threads.
+        if self.depth == 0
+            && self.parallel_values.is_some()
+            && self.requested.is_none()
+            && self.memo.len() >= 4096
+        {
+            self.memo.clear();
+            if !self.memo_overflow.is_empty() {
+                self.memo_overflow.clear();
+            }
+        }
         out
     }
 
@@ -4193,6 +4426,26 @@ impl<'a> Calc<'a> {
             }
             Node::Name(n) if !self.env_stack.iter().rev().any(|env| env.contains_key(n)) => {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
+                    if let Some(sr) = self
+                        .static_name_ranges
+                        .as_ref()
+                        .and_then(|v| v.get(idx))
+                        .and_then(|o| o.as_ref())
+                    {
+                        return Some(ResolvedRange {
+                            book: sr.book.as_deref().map(|s| Cow::Owned(s.to_owned())),
+                            sheet: sr.sheet.as_deref().map(|s| Cow::Owned(s.to_owned())),
+                            sheet2: None,
+                            a_row: sr.a_row,
+                            a_col: sr.a_col,
+                            b_row: sr.b_row,
+                            b_col: sr.b_col,
+                            a_row_abs: true,
+                            a_col_abs: true,
+                            b_row_abs: true,
+                            b_col_abs: true,
+                        });
+                    }
                     let src = self.wb.names[idx].2.trim_start_matches('=');
                     let parsed = compile_at(src, self.cur.0, self.cur.1).ok()?;
                     let (a, b) = single_sheet_range(&parsed)?;
@@ -4238,6 +4491,30 @@ impl<'a> Calc<'a> {
             } => {
                 let target = self.sheet_index(Some(sh), si).ok()?;
                 self.defined_name_index(name, target, true).and_then(|idx| {
+                    if let Some(sr) = self
+                        .static_name_ranges
+                        .as_ref()
+                        .and_then(|v| v.get(idx))
+                        .and_then(|o| o.as_ref())
+                    {
+                        let sheet = sr
+                            .sheet
+                            .clone()
+                            .unwrap_or_else(|| self.wb.sheets[target].name.clone());
+                        return Some(ResolvedRange {
+                            book: sr.book.clone().map(Cow::Owned),
+                            sheet: Some(Cow::Owned(sheet)),
+                            sheet2: None,
+                            a_row: sr.a_row,
+                            a_col: sr.a_col,
+                            b_row: sr.b_row,
+                            b_col: sr.b_col,
+                            a_row_abs: true,
+                            a_col_abs: true,
+                            b_row_abs: true,
+                            b_col_abs: true,
+                        });
+                    }
                     let src = self.wb.names[idx].2.trim_start_matches('=');
                     let parsed = compile_at(src, self.cur.0, self.cur.1).ok()?;
                     let (a, b) = single_sheet_range(&parsed)?;
@@ -6435,9 +6712,22 @@ impl<'a> Calc<'a> {
                     })
                 });
                 let Some(lr) = resolved else {
+                    if id == FuncId::VLookup
+                        && let Some(v) =
+                            self.try_eval_vlookup_virtual_table(&key_val, &nodes[1], nodes, si)
+                    {
+                        return v;
+                    }
                     return self.call_generic_id(id, name.as_str(), nodes, si);
                 };
                 self.eval_lookup_fast(id, key_val, lr, nodes, si)
+            }
+            // ============ LOOKUP 向量/数组快路径（复用持久化 SharedApproxCol，免二维矩阵物化）
+            FuncId::Lookup if (2..=3).contains(&nodes.len()) => {
+                if let Some(v) = self.try_eval_lookup_vec_fast(nodes, si) {
+                    return v;
+                }
+                self.call_generic_id(id, name.as_str(), nodes, si)
             }
             // ============ SUMPRODUCT 列式零拷贝切片点积快路径（含未裁剪形状校验、空白尾行补算与标量错误优先，`CA-12`/`P0-3`/`P2-6a`）
             FuncId::SumProduct if !nodes.is_empty() => {
@@ -7474,12 +7764,19 @@ impl<'a> Calc<'a> {
                 return FValue::Error(ErrKind::Value);
             }
             let vertical = id == FuncId::VLookup;
-            let mut ci_ref = ReturnedRef::Value;
-            let col_idx_val = self.eval_return_node(&nodes[2], si, Some(&mut ci_ref));
-            let ci_is_ref = ci_ref != ReturnedRef::Value;
+            let (col_idx_val, ci_is_ref) = match &nodes[2] {
+                Node::Number(n) => (FValue::Number(*n), false),
+                node => {
+                    let mut ci_ref = ReturnedRef::Value;
+                    let v = self.eval_return_node(node, si, Some(&mut ci_ref));
+                    (v, ci_ref != ReturnedRef::Value)
+                }
+            };
             let approx_val = match nodes.get(3) {
-                Some(n) => self.eval_node(n, si),
                 None => FValue::Bool(true),
+                Some(Node::Bool(b)) => FValue::Bool(*b),
+                Some(Node::Number(n)) => FValue::Number(*n),
+                Some(n) => self.eval_node(n, si),
             };
             let (r1, c1) = (lr1, lc1);
             // 先按未裁剪矩形计算列/行上限（修复 VLOOKUP(k, 1:2, 5, FALSE) / HLOOKUP(k, A:B, 5, FALSE) `LR-10`）
@@ -7546,85 +7843,101 @@ impl<'a> Calc<'a> {
                 let has_wildcard =
                     matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
                 let best = if approx {
-                    let (s_rows, s_cols, data) = if let Some(ref g) = search_grid {
-                        g.clone()
-                    } else {
-                        let built = if ext_target.is_some() {
-                            match this.link_range_coords(
-                                lr.book.as_deref(),
-                                lr.sheet.as_deref(),
-                                sr1,
-                                sc1,
-                                sr2,
-                                sc2,
-                            ) {
-                                Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                                _ => return FValue::Error(ErrKind::Ref),
-                            }
-                        } else {
-                            this.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
-                        };
-                        search_grid = Some(built.clone());
-                        built
-                    };
-                    let n = if vertical { s_rows } else { s_cols };
-                    if n == 0 {
-                        return FValue::Error(ErrKind::Na);
-                    }
-                    if ext_target.is_some() {
-                        functions::approximate_match(&data, n, 1, eff_key.as_ref(), true)
-                    } else {
-                        this.approximate_match(
-                            (idx, sr1, sc1, sr2, sc2),
-                            &data,
-                            n,
-                            1,
+                    if vertical
+                        && ext_target.is_none()
+                        && sc1 == sc2
+                        && let Some(hit) = this.approximate_match_vertical_fast(
+                            idx,
+                            sr1,
+                            sc1,
+                            sr2,
                             eff_key.as_ref(),
                             true,
                         )
+                    {
+                        hit
+                    } else {
+                        let (s_rows, s_cols, data) = if let Some(ref g) = search_grid {
+                            g.clone()
+                        } else {
+                            let built = if ext_target.is_some() {
+                                match this.link_range_coords(
+                                    lr.book.as_deref(),
+                                    lr.sheet.as_deref(),
+                                    sr1,
+                                    sc1,
+                                    sr2,
+                                    sc2,
+                                ) {
+                                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                                    _ => return FValue::Error(ErrKind::Ref),
+                                }
+                            } else {
+                                this.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
+                            };
+                            search_grid = Some(built.clone());
+                            built
+                        };
+                        let n = if vertical { s_rows } else { s_cols };
+                        if n == 0 {
+                            return FValue::Error(ErrKind::Na);
+                        }
+                        if ext_target.is_some() {
+                            functions::approximate_match(&data, n, 1, eff_key.as_ref(), true)
+                        } else {
+                            this.approximate_match(
+                                (idx, sr1, sc1, sr2, sc2),
+                                &data,
+                                n,
+                                1,
+                                eff_key.as_ref(),
+                                true,
+                            )
+                        }
                     }
                 } else if has_wildcard {
-                    let (s_rows, s_cols, data) = if let Some(ref g) = search_grid {
-                        g.clone()
-                    } else {
-                        let built = if ext_target.is_some() {
-                            match this.link_range_coords(
-                                lr.book.as_deref(),
-                                lr.sheet.as_deref(),
-                                sr1,
-                                sc1,
-                                sr2,
-                                sc2,
-                            ) {
-                                Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                                _ => return FValue::Error(ErrKind::Ref),
-                            }
-                        } else {
-                            this.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
-                        };
-                        search_grid = Some(built.clone());
-                        built
+                    let FValue::Text(pat) = eff_key.as_ref() else {
+                        unreachable!()
                     };
-                    let n = if vertical { s_rows } else { s_cols };
-                    (0..n).find(|&i| {
-                        functions::legacy_exact_eq(
-                            data.get(i).unwrap_or(&FValue::Empty),
-                            eff_key.as_ref(),
-                        )
-                    })
-                } else {
-                    let ix = if let Some(ref ix) = exact_hash {
-                        ix.clone()
+                    if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                        if exact_hash.is_none() {
+                            let built = if let Some((li, slot)) = ext_target {
+                                this.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical)
+                            } else {
+                                this.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical)
+                            };
+                            exact_hash = Some(built);
+                        }
+                        exact_hash.as_ref().unwrap().get_first_text_str(&lit)
                     } else {
+                        match this.find_wildcard_fast(
+                            idx,
+                            sr1,
+                            sc1,
+                            sr2,
+                            sc2,
+                            vertical,
+                            ext_target,
+                            &lr,
+                            &mut exact_hash,
+                            &mut search_grid,
+                            pat,
+                            false,
+                        ) {
+                            Ok(hit) => hit,
+                            Err(e) => return FValue::Error(e),
+                        }
+                    }
+                } else {
+                    if exact_hash.is_none() {
                         let built = if let Some((li, slot)) = ext_target {
                             this.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical)
                         } else {
                             this.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical)
                         };
-                        exact_hash = Some(built.clone());
-                        built
-                    };
-                    ix.get_first_legacy(eff_key.as_ref())
+                        exact_hash = Some(built);
+                    }
+                    exact_hash.as_ref().unwrap().get_first_legacy(eff_key.as_ref())
                 };
                 match best {
                     Some(i) => {
@@ -7766,9 +8079,7 @@ impl<'a> Calc<'a> {
             let has_wildcard =
                 matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
             if mode == 0.0 && !has_wildcard {
-                let ix = if let Some(ref ix) = exact_hash {
-                    ix.clone()
-                } else {
+                if exact_hash.is_none() {
                     let built = if let Some((li, slot)) = ext_target {
                         this.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical)
                     } else {
@@ -7777,11 +8088,72 @@ impl<'a> Calc<'a> {
                         }
                         this.lookup_hash_coords(idx, lr1, lc1, eff_lr2, eff_lc2, vertical)
                     };
-                    exact_hash = Some(built.clone());
-                    built
-                };
-                return ix
+                    exact_hash = Some(built);
+                }
+                return exact_hash
+                    .as_ref()
+                    .unwrap()
                     .get_first_legacy(eff_key.as_ref())
+                    .map(|i| FValue::number((i + 1) as f64))
+                    .unwrap_or(FValue::Error(ErrKind::Na));
+            }
+            if mode == 0.0 && has_wildcard {
+                let FValue::Text(pat) = eff_key.as_ref() else {
+                    unreachable!()
+                };
+                if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                    if exact_hash.is_none() {
+                        let built = if let Some((li, slot)) = ext_target {
+                            this.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical)
+                        } else {
+                            if this.grid_key_coords(idx, lr1, lc1, eff_lr2, eff_lc2).is_none() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            this.lookup_hash_coords(idx, lr1, lc1, eff_lr2, eff_lc2, vertical)
+                        };
+                        exact_hash = Some(built);
+                    }
+                    return exact_hash
+                        .as_ref()
+                        .unwrap()
+                        .get_first_text_str(&lit)
+                        .map(|i| FValue::number((i + 1) as f64))
+                        .unwrap_or(FValue::Error(ErrKind::Na));
+                }
+                let hit = match this.find_wildcard_fast(
+                    idx,
+                    lr1,
+                    lc1,
+                    eff_lr2,
+                    eff_lc2,
+                    vertical,
+                    ext_target,
+                    &lr,
+                    &mut exact_hash,
+                    &mut search_grid,
+                    pat,
+                    false,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return FValue::Error(e),
+                };
+                return hit
+                    .map(|i| FValue::number((i + 1) as f64))
+                    .unwrap_or(FValue::Error(ErrKind::Na));
+            }
+            if vertical
+                && ext_target.is_none()
+                && lc1 == eff_lc2
+                && let Some(hit) = this.approximate_match_vertical_fast(
+                    idx,
+                    lr1,
+                    lc1,
+                    eff_lr2,
+                    eff_key.as_ref(),
+                    mode > 0.0,
+                )
+            {
+                return hit
                     .map(|i| FValue::number((i + 1) as f64))
                     .unwrap_or(FValue::Error(ErrKind::Na));
             }
@@ -7811,17 +8183,6 @@ impl<'a> Calc<'a> {
             }
             let n = if vertical { rows } else { cols };
             let stride = if vertical { cols } else { 1 };
-            if mode == 0.0 {
-                return (0..n)
-                    .find(|&i| {
-                        functions::legacy_exact_eq(
-                            data.get(i * stride).unwrap_or(&FValue::Empty),
-                            eff_key.as_ref(),
-                        )
-                    })
-                    .map(|i| FValue::number((i + 1) as f64))
-                    .unwrap_or(FValue::Error(ErrKind::Na));
-            }
             let hit = if ext_target.is_none() {
                 this.approximate_match(
                     (idx, lr1, lc1, eff_lr2, eff_lc2),
@@ -8007,7 +8368,7 @@ impl<'a> Calc<'a> {
                 if vertical
                     && lc1 == lc2
                     && lc1 >= 0
-                    && !has_empty_key
+                    && !(has_empty_key && match_mode != 0)
                     && !(match_mode == 1 && search_mode == -1)
                     && (eff_lr2 - lr1) >= 256
                 {
@@ -8037,6 +8398,7 @@ impl<'a> Calc<'a> {
                 hash: None,
                 grid: None,
                 approx_pos: None,
+                xlookup_sorted: None,
             }));
         }
 
@@ -8105,10 +8467,7 @@ impl<'a> Calc<'a> {
                 }
 
                 if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
-                    let lk = lookup_cache::LookupKey::from_fvalue(key);
-                    let ix = if let Some(ref ix) = r.hash {
-                        ix.clone()
-                    } else {
+                    if r.hash.is_none() {
                         let built = if let Some((li, slot)) = r.ext_target {
                             self.ext_lookup_hash_coords(
                                 li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
@@ -8120,14 +8479,151 @@ impl<'a> Calc<'a> {
                                 r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
                             )
                         };
-                        r.hash = Some(built.clone());
-                        built
-                    };
+                        r.hash = Some(built);
+                    }
+                    let ix = r.hash.as_ref().unwrap();
                     return Ok(if search_mode == -1 {
-                        ix.get_last(&lk)
+                        ix.get_last_fvalue(key)
                     } else {
-                        ix.get_first(&lk)
+                        ix.get_first_fvalue(key)
                     });
+                }
+
+                // Wildcard XLOOKUP/XMATCH (`match_mode == 2`, `search_mode = 1/-1`)
+                if match_mode == 2 && (search_mode == 1 || search_mode == -1) {
+                    let reverse = search_mode == -1;
+                    match key {
+                        FValue::Text(pat) => {
+                            if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                                if r.hash.is_none() {
+                                    let built = if let Some((li, slot)) = r.ext_target {
+                                        self.ext_lookup_hash_coords(
+                                            li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                        )
+                                    } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                                        return Ok(None);
+                                    } else {
+                                        self.lookup_hash_coords(
+                                            r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                        )
+                                    };
+                                    r.hash = Some(built);
+                                }
+                                let ix = r.hash.as_ref().unwrap();
+                                return Ok(if reverse {
+                                    ix.get_last_text_str(&lit)
+                                } else {
+                                    ix.get_first_text_str(&lit)
+                                });
+                            }
+                            if r.ext_target.is_none() && r.eff_len >= 64 {
+                                let rk = (r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2);
+                                let pat_low = pat.to_ascii_lowercase();
+                                let wkey = (rk, reverse, pat_low);
+                                if let Some(shared) = self.shared
+                                    && let Some(hit) = shared.get_wildcard_hit(&wkey)
+                                {
+                                    return Ok(hit);
+                                }
+                                if r.hash.is_none()
+                                    && self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_some()
+                                {
+                                    r.hash = Some(self.lookup_hash_coords(
+                                        r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                    ));
+                                }
+                                if let Some(ref ix) = r.hash
+                                    && ix.text_key_count().saturating_mul(2) <= r.eff_len
+                                {
+                                    let hit = ix.find_wildcard(pat, reverse);
+                                    if let Some(shared) = self.shared {
+                                        shared.put_wildcard_hit(wkey, hit);
+                                    }
+                                    return Ok(hit);
+                                }
+                            }
+                        }
+                        _ => {
+                            if r.hash.is_none() {
+                                let built = if let Some((li, slot)) = r.ext_target {
+                                    self.ext_lookup_hash_coords(
+                                        li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                    )
+                                } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                                    return Ok(None);
+                                } else {
+                                    self.lookup_hash_coords(
+                                        r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                    )
+                                };
+                                r.hash = Some(built);
+                            }
+                            let ix = r.hash.as_ref().unwrap();
+                            return Ok(if reverse {
+                                ix.get_last_fvalue(key)
+                            } else {
+                                ix.get_first_fvalue(key)
+                            });
+                        }
+                    }
+                }
+
+                // Persistent `SharedApproxCol` fast path for vertical single-column ranges:
+                // handles `match_mode = -1/1` (`search_mode = 1/-1`) in O(log N) AND `search_mode = 2/-2`
+                // without per-recalc `cached_grid_coords` materialization!
+                if r.vertical
+                    && r.ext_target.is_none()
+                    && r.lc1 == r.eff_lc2
+                    && (match_mode == -1 || match_mode == 1 || search_mode.abs() == 2)
+                    && let Some(sc) = self.get_shared_approx_col(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2)
+                {
+                    if cropped && matches!(key, FValue::Empty) && search_mode == 2 {
+                        let (pos, _) = sc.positions_for_kind(functions::LookupKind::AnyNonError);
+                        let exact = functions::xlookup_search(
+                            &sc.data,
+                            sc.len,
+                            1,
+                            pos.as_deref().map(Vec::as_slice),
+                            key,
+                            0,
+                            2,
+                        )?;
+                        return Ok(exact.or(Some(r.eff_len)));
+                    }
+                    let mut hit = if search_mode.abs() == 2 {
+                        let (pos, _) = sc.positions_for_kind(functions::LookupKind::AnyNonError);
+                        functions::xlookup_search(
+                            &sc.data,
+                            sc.len,
+                            1,
+                            pos.as_deref().map(Vec::as_slice),
+                            key,
+                            match_mode,
+                            search_mode,
+                        )?
+                    } else {
+                        functions::xlookup_search_sorted_approx(
+                            sc.xlookup_sorted(),
+                            key,
+                            match_mode,
+                            search_mode,
+                        )?
+                    };
+                    if cropped && match_mode == 1 && !matches!(key, FValue::Empty) {
+                        if search_mode == -1 {
+                            let hit_is_empty = hit.is_none()
+                                || hit.is_some_and(|i| matches!(sc.data.get(i), Some(FValue::Empty)));
+                            if hit_is_empty {
+                                hit = Some(r.orig_len - 1);
+                            }
+                        } else if hit.is_none() {
+                            hit = match search_mode {
+                                1 | 2 => Some(r.eff_len),
+                                _ => None,
+                            };
+                        }
+                    }
+                    return Ok(hit);
                 }
 
                 let (rows, cols, data) = if let Some(ref g) = r.grid {
@@ -8161,7 +8657,7 @@ impl<'a> Calc<'a> {
                 let stride = if r.vertical { cols } else { 1 };
                 let pos = if search_mode.abs() == 2 {
                     if let Some(ref cached) = r.approx_pos {
-                        cached.clone()
+                        cached.0.clone()
                     } else {
                         let built = if r.ext_target.is_none() {
                             self.get_or_build_approx_positions_kind(
@@ -8172,12 +8668,13 @@ impl<'a> Calc<'a> {
                                 functions::LookupKind::AnyNonError,
                             )
                         } else {
-                            functions::LookupKind::AnyNonError
-                                .positions(&data, n, stride)
-                                .map(std::sync::Arc::new)
+                            let (p, d) = functions::LookupKind::AnyNonError
+                                .positions_with_desc_sorted(&data, n, stride);
+                            (p.map(std::sync::Arc::new), d)
                         };
-                        r.approx_pos = Some(built.clone());
-                        built
+                        let p = built.0.clone();
+                        r.approx_pos = Some(built);
+                        p
                     }
                 } else {
                     None
@@ -8196,15 +8693,35 @@ impl<'a> Calc<'a> {
                     return Ok(exact.or(Some(r.eff_len)));
                 }
 
-                let mut hit = functions::xlookup_search(
-                    &data,
-                    n,
-                    stride,
-                    pos.as_deref().map(Vec::as_slice),
-                    key,
-                    match_mode,
-                    search_mode,
-                )?;
+                let mut hit = if (match_mode == -1 || match_mode == 1)
+                    && (search_mode == 1 || search_mode == -1)
+                    && r.ext_target.is_none()
+                    && n >= 64
+                {
+                    let sorted = if let Some(ref s) = r.xlookup_sorted {
+                        s.clone()
+                    } else {
+                        let built = self.get_or_build_xlookup_sorted(
+                            (r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2),
+                            &data,
+                            n,
+                            stride,
+                        );
+                        r.xlookup_sorted = Some(built.clone());
+                        built
+                    };
+                    functions::xlookup_search_sorted_approx(&sorted, key, match_mode, search_mode)?
+                } else {
+                    functions::xlookup_search(
+                        &data,
+                        n,
+                        stride,
+                        pos.as_deref().map(Vec::as_slice),
+                        key,
+                        match_mode,
+                        search_mode,
+                    )?
+                };
                 if cropped && match_mode == 1 && !matches!(key, FValue::Empty) {
                     if search_mode == -1 {
                         let hit_is_empty = hit.is_none()
@@ -8227,22 +8744,18 @@ impl<'a> Calc<'a> {
                     return Ok(None);
                 }
                 if multi_key && match_mode == 0 && (search_mode == 1 || search_mode == -1) && n >= 32 {
-                    let ix = if let Some(ref ix) = b.hash {
-                        ix.clone()
-                    } else {
+                    if b.hash.is_none() {
                         let mut map = lookup_cache::LookupMap::with_capacity(n);
                         for (i, v) in b.data.iter().take(n).enumerate() {
                             map.insert_next(lookup_cache::LookupKey::from_fvalue(v), i as u32);
                         }
-                        let arc = std::sync::Arc::new(map);
-                        b.hash = Some(arc.clone());
-                        arc
-                    };
-                    let lk = lookup_cache::LookupKey::from_fvalue(key);
+                        b.hash = Some(std::sync::Arc::new(map));
+                    }
+                    let ix = b.hash.as_ref().unwrap();
                     return Ok(if search_mode == -1 {
-                        ix.get_last(&lk)
+                        ix.get_last_fvalue(key)
                     } else {
-                        ix.get_first(&lk)
+                        ix.get_first_fvalue(key)
                     });
                 }
                 let pos = if search_mode.abs() == 2 {
@@ -10715,6 +11228,7 @@ impl<'a> Calc<'a> {
             fast_scope: self.fast_scope,
             overlay: has_overlay_src.then_some(&overlay_cb as &dyn Fn(u32) -> Option<crate::Value>),
             overlay_all_formulas,
+            trust_formula_caches: self.use_cached_cells,
             cancel: self.cancel,
             deadline: self.deadline,
         };
@@ -11655,6 +12169,89 @@ impl<'a> Calc<'a> {
         r
     }
 
+    fn get_shared_approx_col(
+        &mut self,
+        si: usize,
+        r1: i64,
+        c1: i64,
+        r2: i64,
+        c2: i64,
+    ) -> Option<std::sync::Arc<lookup_cache::SharedApproxCol>> {
+        if c1 != c2
+            || r1 < 0
+            || c1 < 0
+            || r2 < r1
+            || (r2 - r1) < 255
+            || self.wb.precision_as_displayed
+            || self.requested.is_some()
+        {
+            return None;
+        }
+        let rk = (si, r1, c1, r2, c2);
+        if let Some(cached) = self.approx_col_cache.get(&rk) {
+            return cached.clone();
+        }
+        let has_scope = self.scope.is_some() || self.fast_scope.is_some();
+        let has_overlay_src = has_scope
+            || self.parallel_values.is_some()
+            || self.batch_results.is_some()
+            || !self.memo.is_empty()
+            || !self.memo_overflow.is_empty();
+        let overlay_all_formulas = !has_scope && has_overlay_src;
+        let eval_scope = lookup_cache::LookupEvalScope {
+            scope: self.scope,
+            fast_scope: self.fast_scope,
+            overlay: None,
+            overlay_all_formulas,
+            trust_formula_caches: self.use_cached_cells,
+            cancel: self.cancel,
+            deadline: self.deadline,
+        };
+        let sheet = &self.wb.sheets[si];
+        let res = sheet.shared_lookup.get_or_build_approx_col(sheet, rk, &eval_scope);
+        match res {
+            Some((col, reads)) => {
+                self.range_reads += reads;
+                if self.approx_col_cache.len() >= 128 {
+                    self.approx_col_cache.clear();
+                }
+                self.approx_col_cache.insert(rk, Some(col.clone()));
+                Some(col)
+            }
+            None => {
+                if self.approx_col_cache.len() < 128 {
+                    self.approx_col_cache.insert(rk, None);
+                }
+                None
+            }
+        }
+    }
+
+    fn approximate_match_vertical_fast(
+        &mut self,
+        si: usize,
+        r1: i64,
+        c1: i64,
+        r2: i64,
+        key: &FValue,
+        ascending: bool,
+    ) -> Option<Option<usize>> {
+        let sc = self.get_shared_approx_col(si, r1, c1, r2, c1)?;
+        let Some(kind) = functions::LookupKind::of(key) else {
+            return Some(None);
+        };
+        let (pos, is_desc_sorted) = sc.positions_for_kind(kind);
+        Some(functions::search_sorted_fast(
+            &sc.data,
+            sc.len,
+            1,
+            pos.as_deref().map(Vec::as_slice),
+            key,
+            ascending,
+            *is_desc_sorted,
+        ))
+    }
+
     fn get_or_build_approx_positions(
         &mut self,
         range: RangeKey,
@@ -11662,9 +12259,9 @@ impl<'a> Calc<'a> {
         n: usize,
         stride: usize,
         key: &FValue,
-    ) -> Option<std::sync::Arc<Vec<usize>>> {
+    ) -> Option<lookup_cache::ApproxPosResult> {
         let kind = functions::LookupKind::of(key)?;
-        self.get_or_build_approx_positions_kind(range, data, n, stride, kind)
+        Some(self.get_or_build_approx_positions_kind(range, data, n, stride, kind))
     }
 
     fn get_or_build_approx_positions_kind(
@@ -11674,7 +12271,7 @@ impl<'a> Calc<'a> {
         n: usize,
         stride: usize,
         kind: functions::LookupKind,
-    ) -> Option<std::sync::Arc<Vec<usize>>> {
+    ) -> lookup_cache::ApproxPosResult {
         const MAX_POSITIONS: usize = 1_048_576;
         let index = (range, stride, kind);
         if let Some(pos) = self.approx_positions.get(&index) {
@@ -11683,10 +12280,27 @@ impl<'a> Calc<'a> {
         if let Some(shared) = self.shared
             && let Some(pos) = shared.get_approx(&index)
         {
+            if self.approx_positions.len() < 4096 {
+                self.approx_positions.insert(index, pos.clone());
+            }
             return pos;
         }
-        let pos = kind.positions(data, n, stride).map(std::sync::Arc::new);
-        let count = pos.as_ref().map_or(0, |v| v.len());
+        let _sf = self.shared.map(|s| {
+            s.lookup_build_mu[SharedCalcCaches::shard_idx(&index)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(pos) = shared.get_approx(&index)
+        {
+            if self.approx_positions.len() < 4096 {
+                self.approx_positions.insert(index, pos.clone());
+            }
+            return pos;
+        }
+        let (raw_pos, is_desc_sorted) = kind.positions_with_desc_sorted(data, n, stride);
+        let pos: lookup_cache::ApproxPosResult = (raw_pos.map(std::sync::Arc::new), is_desc_sorted);
+        let count = pos.0.as_ref().map_or(0, |v| v.len());
         if count <= MAX_POSITIONS && self.requested.is_none() {
             if let Some(shared) = self.shared {
                 shared.put_approx(index, pos.clone());
@@ -11701,14 +12315,874 @@ impl<'a> Calc<'a> {
         pos
     }
 
+    fn get_or_build_xlookup_sorted(
+        &mut self,
+        range: RangeKey,
+        data: &[FValue],
+        n: usize,
+        stride: usize,
+    ) -> lookup_cache::XLookupSortedIndex {
+        let key = (range, stride);
+        if let Some(s) = self.xlookup_sorted_cache.get(&key) {
+            return s.clone();
+        }
+        if let Some(shared) = self.shared
+            && let Some(s) = shared.get_xlookup_sorted(&key)
+        {
+            if self.xlookup_sorted_cache.len() < 256 {
+                self.xlookup_sorted_cache.insert(key, s.clone());
+            }
+            return s;
+        }
+        let _sf = self.shared.map(|s| {
+            s.lookup_build_mu[SharedCalcCaches::shard_idx(&key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(s) = shared.get_xlookup_sorted(&key)
+        {
+            if self.xlookup_sorted_cache.len() < 256 {
+                self.xlookup_sorted_cache.insert(key, s.clone());
+            }
+            return s;
+        }
+        let built = std::sync::Arc::new(functions::xlookup_build_sorted_index(data, n, stride));
+        if self.requested.is_none() && !self.aborted {
+            if let Some(shared) = self.shared {
+                shared.put_xlookup_sorted(key, built.clone());
+            }
+            if self.xlookup_sorted_cache.len() >= 256 {
+                self.xlookup_sorted_cache.clear();
+            }
+            self.xlookup_sorted_cache.insert(key, built.clone());
+        }
+        built
+    }
+
     fn approximate_match(
         &mut self, range: RangeKey, data: &[FValue], n: usize, stride: usize, key: &FValue, ascending: bool,
     ) -> Option<usize> {
-        if functions::LookupKind::of(key).is_none() {
+        let (pos, is_desc_sorted) = self.get_or_build_approx_positions(range, data, n, stride, key)?;
+        functions::search_sorted_fast(
+            data,
+            n,
+            stride,
+            pos.as_deref().map(Vec::as_slice),
+            key,
+            ascending,
+            is_desc_sorted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_wildcard_fast(
+        &mut self,
+        idx: usize,
+        sr1: i64,
+        sc1: i64,
+        sr2: i64,
+        sc2: i64,
+        vertical: bool,
+        ext_target: Option<(usize, usize)>,
+        lr: &ResolvedRange<'_>,
+        exact_hash: &mut Option<lookup_cache::Index>,
+        search_grid: &mut Option<(usize, usize, std::sync::Arc<Vec<FValue>>)>,
+        pat: &str,
+        reverse: bool,
+    ) -> Result<Option<usize>, ErrKind> {
+        let rk = (idx, sr1, sc1, sr2, sc2);
+        let cache_key = (ext_target.is_none()).then(|| (rk, reverse, pat.to_ascii_lowercase()));
+        if let Some(ref ck) = cache_key
+            && let Some(shared) = self.shared
+            && let Some(hit) = shared.get_wildcard_hit(ck)
+        {
+            return Ok(hit);
+        }
+        let span = if vertical {
+            (sr2 - sr1 + 1).max(0) as usize
+        } else {
+            (sc2 - sc1 + 1).max(0) as usize
+        };
+        if ext_target.is_none() && span >= 256 && self.grid_key_coords(idx, sr1, sc1, sr2, sc2).is_some() {
+            if exact_hash.is_none() {
+                *exact_hash = Some(self.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical));
+            }
+            if let Some(ix) = exact_hash.as_ref()
+                && ix.text_key_count().saturating_mul(2) <= span
+            {
+                let hit = ix.find_wildcard(pat, reverse);
+                if let Some(ck) = cache_key
+                    && let Some(shared) = self.shared
+                {
+                    shared.put_wildcard_hit(ck, hit);
+                }
+                return Ok(hit);
+            }
+        }
+        let (s_rows, s_cols, data) = if let Some(g) = search_grid.as_ref() {
+            g.clone()
+        } else {
+            let built = if ext_target.is_some() {
+                match self.link_range_coords(
+                    lr.book.as_deref(),
+                    lr.sheet.as_deref(),
+                    sr1,
+                    sc1,
+                    sr2,
+                    sc2,
+                ) {
+                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                    _ => return Err(ErrKind::Ref),
+                }
+            } else {
+                self.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
+            };
+            *search_grid = Some(built.clone());
+            built
+        };
+        let n = if vertical { s_rows } else { s_cols };
+        let stride = if vertical { s_cols.max(1) } else { 1 };
+        let hit = if reverse {
+            (0..n).rev().find(|&i| {
+                matches!(
+                    data.get(i * stride),
+                    Some(FValue::Text(a)) if functions::wildcard_match_ci(pat, a)
+                )
+            })
+        } else {
+            (0..n).find(|&i| {
+                matches!(
+                    data.get(i * stride),
+                    Some(FValue::Text(a)) if functions::wildcard_match_ci(pat, a)
+                )
+            })
+        };
+        if let Some(ck) = cache_key
+            && let Some(shared) = self.shared
+        {
+            shared.put_wildcard_hit(ck, hit);
+        }
+        Ok(hit)
+    }
+
+    /// Extract a flat sequence of concat terms from `A:A&B:B` / `A1:A100&"-"&B1:B100`
+    /// (including parser-flattened `InternalBinChain` of `BinOp::Concat`).
+    fn collect_concat_terms<'n>(&self, node: &'n Node, si: usize, out: &mut Vec<ExprColTerm>) -> bool {
+        match node {
+            Node::Binary(BinOp::Concat, l, r) => {
+                self.collect_concat_terms(l, si, out) && self.collect_concat_terms(r, si, out)
+            }
+            Node::Func(f, items) if f.id() == FuncId::InternalBinChain && items.len() >= 3 && items.len() % 2 == 1 => {
+                if !self.collect_concat_terms(&items[0], si, out) {
+                    return false;
+                }
+                let mut i = 1usize;
+                while i + 1 < items.len() {
+                    if binop_from_node(&items[i]) != Some(BinOp::Concat) {
+                        return false;
+                    }
+                    if !self.collect_concat_terms(&items[i + 1], si, out) {
+                        return false;
+                    }
+                    i += 2;
+                }
+                true
+            }
+            Node::Text(s) => {
+                out.push(ExprColTerm::Lit(s.to_string()));
+                true
+            }
+            Node::Number(n) => {
+                out.push(ExprColTerm::Lit(format_concat_number(*n)));
+                true
+            }
+            Node::Bool(b) => {
+                out.push(ExprColTerm::Lit(if *b { "TRUE".into() } else { "FALSE".into() }));
+                true
+            }
+            _ => {
+                let Some(rr) = self.resolve_range_node(node, si) else {
+                    return false;
+                };
+                if rr.is_ext() || rr.sheet2.is_some() {
+                    return false;
+                }
+                let Ok(t_si) = self.sheet_index(rr.sheet.as_deref(), si) else {
+                    return false;
+                };
+                let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                if r1 < 0 || c1 < 0 || r2 < r1 || c1 != c2 {
+                    return false;
+                }
+                out.push(ExprColTerm::Col((t_si, r1, c1, r2, c2)));
+                true
+            }
+        }
+    }
+
+    fn build_expr_concat_lookup_index(
+        &mut self,
+        terms: &[ExprColTerm],
+        eff_rows: usize,
+    ) -> lookup_cache::Index {
+        // Crop each multi-row column term to `eff_rows` (preserving 1-row scalar broadcast terms).
+        let mut key: ExprLookupKey = Vec::with_capacity(terms.len());
+        for t in terms {
+            match t {
+                ExprColTerm::Lit(s) => key.push(ExprColTerm::Lit(s.clone())),
+                ExprColTerm::Col((t_si, r1, c1, r2, c2)) => {
+                    let h = (*r2 - *r1 + 1) as usize;
+                    let er2 = if h == 1 {
+                        *r1
+                    } else {
+                        (*r1 + eff_rows as i64 - 1).min(*r2)
+                    };
+                    key.push(ExprColTerm::Col((*t_si, *r1, *c1, er2, *c2)));
+                }
+            }
+        }
+        if let Some(ix) = self.expr_lookup_index.get(&key) {
+            return ix.clone();
+        }
+        if let Some(shared) = self.shared
+            && let Some(ix) = shared.get_expr_lookup(&key)
+        {
+            if self.expr_lookup_index.len() < 64 {
+                self.expr_lookup_index.insert(key, ix.clone());
+            }
+            return ix;
+        }
+        let _sf = self.shared.map(|s| {
+            s.lookup_build_mu[SharedCalcCaches::shard_idx(&key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(ix) = shared.get_expr_lookup(&key)
+        {
+            if self.expr_lookup_index.len() < 64 {
+                self.expr_lookup_index.insert(key, ix.clone());
+            }
+            return ix;
+        }
+        enum LoadedTerm {
+            Lit(String),
+            Scalar(Result<String, ErrKind>),
+            Col(std::sync::Arc<Vec<FValue>>),
+        }
+        let mut loaded = Vec::with_capacity(key.len());
+        for t in &key {
+            match t {
+                ExprColTerm::Lit(s) => loaded.push(LoadedTerm::Lit(s.clone())),
+                ExprColTerm::Col((t_si, r1, c1, er2, _)) => {
+                    if *er2 == *r1 {
+                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
+                        loaded.push(LoadedTerm::Scalar(
+                            concat_operand_text(&v).map(|ct| ct.as_ref().to_owned()),
+                        ));
+                    } else {
+                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
+                        loaded.push(LoadedTerm::Col(data));
+                    }
+                }
+            }
+        }
+        let mut map = lookup_cache::LookupMap::with_typed_capacity(0, eff_rows);
+        let mut buf = String::with_capacity(32);
+        for i in 0..eff_rows {
+            if (i & 4095) == 4095 && self.check_abort() {
+                return lookup_cache::Index::default();
+            }
+            buf.clear();
+            let mut row_err: Option<ErrKind> = None;
+            for lt in &loaded {
+                match lt {
+                    LoadedTerm::Lit(s) => buf.push_str(s),
+                    LoadedTerm::Scalar(Ok(s)) => buf.push_str(s),
+                    LoadedTerm::Scalar(Err(e)) => {
+                        row_err = Some(*e);
+                        break;
+                    }
+                    LoadedTerm::Col(data) => {
+                        let v = data.get(i).unwrap_or(&FValue::Empty);
+                        match concat_operand_text(v) {
+                            Ok(ct) => buf.push_str(ct.as_ref()),
+                            Err(e) => {
+                                row_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let lk = match row_err {
+                Some(e) => lookup_cache::LookupKey::Error(e as u8),
+                None => lookup_cache::LookupKey::Text(lookup_cache::lowercase_str_to_arc(&buf)),
+            };
+            map.insert_next(lk, i as u32);
+        }
+        let index = std::sync::Arc::new(map);
+        if self.requested.is_none() && !self.aborted {
+            if let Some(shared) = self.shared {
+                shared.put_expr_lookup(key.clone(), &index);
+            }
+            if self.expr_lookup_index.len() >= 64 {
+                self.expr_lookup_index.clear();
+            }
+            self.expr_lookup_index.insert(key, index.clone());
+        }
+        index
+    }
+
+    /// Fast path for reverse/multi-key `VLOOKUP` with expression-constructed `table_array`:
+    /// - `VLOOKUP(k, IF({1,0}, B:B, A:A), 2, 0)`
+    /// - `VLOOKUP(k1&k2, IF({1,0}, A:A&B:B, C:C), 2, 0)`
+    /// - `VLOOKUP(k, CHOOSE({1,2}, B:B, A:A), 2, 0)`
+    /// - `VLOOKUP(k, HSTACK(B:B, A:A), 2, 0)`
+    /// Avoids materializing a full 2D matrix per formula and caches the virtual key index!
+    fn try_eval_vlookup_virtual_table(
+        &mut self,
+        key_val: &FValue,
+        table_node: &Node,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        if nodes.len() < 3 || nodes.len() > 4 {
             return None;
         }
-        let pos = self.get_or_build_approx_positions(range, data, n, stride, key);
-        functions::search_sorted(data, n, stride, pos.as_deref().map(Vec::as_slice), key, ascending)
+        let Node::Func(f, fargs) = table_node else {
+            return None;
+        };
+        if self.env_stack.iter().any(|env| env.contains_key(f.as_str())) {
+            return None;
+        }
+
+        // Map virtual table column slots -> source AST nodes + optional column offset inside multi-col HSTACK arg.
+        let mut col_nodes: Vec<(&Node, i64)> = Vec::new();
+        let broadcast_single_row: bool;
+        let stripped = f.as_str().strip_prefix("_XLFN.").unwrap_or(f.as_str());
+        match f.id() {
+            FuncId::If if fargs.len() == 3 => {
+                let Node::Array(ar, ac, vals) = &fargs[0] else {
+                    return None;
+                };
+                if *ar != 1 || *ac < 2 || vals.len() != *ac {
+                    return None;
+                }
+                for v in vals {
+                    let cond = match v {
+                        crate::Value::Number(n) => *n != 0.0,
+                        crate::Value::Bool(b) => *b,
+                        _ => return None,
+                    };
+                    col_nodes.push((if cond { &fargs[1] } else { &fargs[2] }, 0));
+                }
+                broadcast_single_row = true;
+            }
+            FuncId::Choose if fargs.len() >= 3 => {
+                let Node::Array(ar, ac, vals) = &fargs[0] else {
+                    return None;
+                };
+                if *ar != 1 || *ac < 2 || vals.len() != *ac {
+                    return None;
+                }
+                for v in vals {
+                    let crate::Value::Number(n) = v else {
+                        return None;
+                    };
+                    if !n.is_finite() || n.trunc() < 1.0 {
+                        return None;
+                    }
+                    let idx = n.trunc() as usize;
+                    if idx >= fargs.len() {
+                        return None;
+                    }
+                    col_nodes.push((&fargs[idx], 0));
+                }
+                broadcast_single_row = true;
+            }
+            _ if stripped == "HSTACK" && fargs.len() >= 2 => {
+                for arg in fargs {
+                    if let Some(rr) = self.resolve_range_node(arg, si) {
+                        if rr.is_ext() || rr.sheet2.is_some() {
+                            return None;
+                        }
+                        let w = (rr.c2() - rr.c1() + 1).max(0);
+                        if w <= 0 || w > 1024 {
+                            return None;
+                        }
+                        for off in 0..w {
+                            col_nodes.push((arg, off));
+                        }
+                    } else {
+                        // Allow a 1-col concat expression in HSTACK too.
+                        let mut probe = Vec::new();
+                        if self.collect_concat_terms(arg, si, &mut probe)
+                            && probe.iter().any(|t| matches!(t, ExprColTerm::Col(_)))
+                        {
+                            col_nodes.push((arg, 0));
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                broadcast_single_row = false;
+            }
+            _ => return None,
+        }
+        if col_nodes.is_empty() {
+            return None;
+        }
+
+        // Validate every column in the virtual table is a clean static range or concat of 1-col ranges,
+        // and determine `virtual_rows`.
+        let mut virtual_rows: usize = 1;
+        let mut col_heights: Vec<usize> = Vec::with_capacity(col_nodes.len());
+        let mut resolved_cols: Vec<Option<RangeKey>> = Vec::with_capacity(col_nodes.len());
+        let mut key_concat_terms: Option<Vec<ExprColTerm>> = None;
+
+        for (ci, &(cnode, coff)) in col_nodes.iter().enumerate() {
+            if let Some(rr) = self.resolve_range_node(cnode, si) {
+                if rr.is_ext() || rr.sheet2.is_some() {
+                    return None;
+                }
+                let t_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+                let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 {
+                    return None;
+                }
+                // For IF/CHOOSE, each branch must be single-column (multi-column branches have
+                // column-wise alignment semantics handled by generic path).
+                if broadcast_single_row && c1 != c2 {
+                    return None;
+                }
+                let h = (r2 - r1 + 1) as usize;
+                virtual_rows = virtual_rows.max(h);
+                col_heights.push(h);
+                resolved_cols.push(Some((t_si, r1, c1 + coff, r2, c1 + coff)));
+            } else if ci == 0 {
+                let mut terms = Vec::new();
+                if !self.collect_concat_terms(cnode, si, &mut terms) {
+                    return None;
+                }
+                let mut h = 1usize;
+                let mut has_col = false;
+                for t in &terms {
+                    if let ExprColTerm::Col((_, r1, _, r2, _)) = t {
+                        has_col = true;
+                        let th = (*r2 - *r1 + 1) as usize;
+                        if h > 1 && th > 1 && h != th {
+                            return None;
+                        }
+                        h = h.max(th);
+                    }
+                }
+                if !has_col {
+                    return None;
+                }
+                virtual_rows = virtual_rows.max(h);
+                col_heights.push(h);
+                resolved_cols.push(None);
+                key_concat_terms = Some(terms);
+            } else {
+                // Non-key column is an expression (not a static range) -> only safe if we don't return it?
+                // Fall back to generic evaluator for full fidelity.
+                return None;
+            }
+        }
+
+        // For IF/CHOOSE, every column must have height == virtual_rows or 1 (otherwise #N/A padding applies).
+        if broadcast_single_row && col_heights.iter().any(|&h| h != virtual_rows && h != 1) {
+            return None;
+        }
+        // Key column height must match `virtual_rows` (if 1-row key broadcast over N rows, generic handles it).
+        if col_heights[0] != virtual_rows {
+            return None;
+        }
+
+        // Evaluate scalar `col_idx` and `approx` arguments once.
+        let mut ci_ref = ReturnedRef::Value;
+        let col_idx_val = self.eval_return_node(&nodes[2], si, Some(&mut ci_ref));
+        if matches!(col_idx_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let approx_val = match nodes.get(3) {
+            Some(n) => self.eval_node(n, si),
+            None => FValue::Bool(true),
+        };
+        if matches!(approx_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let approx_scalar = approx_val.scalar();
+        let approx = match approx_scalar.to_bool() {
+            Ok(b) => b,
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        // Concat virtual key columns only accelerate exact match (`approx == false`).
+        if approx && key_concat_terms.is_some() {
+            return None;
+        }
+        let ci_is_ref = ci_ref != ReturnedRef::Value;
+        let ci_scalar = col_idx_val.scalar();
+        if let FValue::Error(e) = ci_scalar {
+            return Some(FValue::Error(e));
+        }
+        let col_idx_res: Result<f64, ErrKind> = match ci_scalar.to_number() {
+            Ok(v) => Ok(v),
+            Err(_) if ci_is_ref => Err(ErrKind::Ref),
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        let total_cols = col_nodes.len();
+
+        // Pre-validate return column index if valid (note: Excel still checks lookup match BEFORE
+        // `#REF!` / `#VALUE!` on col_idx only after finding a match, matching `eval_lookup_fast`).
+        let target_ret_col: Option<(RangeKey, usize)> = col_idx_res.ok().and_then(|f| {
+            if !f.is_finite() || f.trunc() < 1.0 {
+                return None;
+            }
+            let cidx = f.trunc() as usize;
+            if cidx > total_cols {
+                return None;
+            }
+            resolved_cols[cidx - 1].map(|rk| (rk, col_heights[cidx - 1]))
+        });
+
+        let mut exact_hash: Option<lookup_cache::Index> = None;
+        let mut concat_eff_rows: Option<usize> = None;
+
+        let mut run_one = |this: &mut Self, k: &FValue| -> FValue {
+            if let Err(e) = functions::check_legacy_key(k) {
+                return FValue::Error(e);
+            }
+            if let FValue::Error(e) = k {
+                return FValue::Error(*e);
+            }
+            let eff_key = if matches!(k, FValue::Empty) {
+                Cow::Owned(FValue::number(0.0))
+            } else {
+                Cow::Borrowed(k)
+            };
+            let has_wildcard =
+                matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
+
+            let best: Option<usize> = if let Some(ref terms) = key_concat_terms {
+                // Concat key column (`A:A&B:B` / `A:A&"-"&B:B`), exact match only.
+                let eff_rows = *concat_eff_rows.get_or_insert_with(|| {
+                    let mut max_off: usize = 0;
+                    for t in terms {
+                        if let ExprColTerm::Col((t_si, r1, c1, r2, _)) = t
+                            && *r2 > *r1
+                        {
+                            let cm = this.col_max_row(*t_si, *c1 as u32) as i64;
+                            if cm >= *r1 {
+                                max_off = max_off.max((cm.min(*r2) - *r1) as usize);
+                            }
+                        }
+                    }
+                    if let Some(((r_si, rr1, rc1, rr2, _), rh)) = target_ret_col
+                        && rh > 1
+                    {
+                        let cm = this.col_max_row(r_si, rc1 as u32) as i64;
+                        if cm >= rr1 {
+                            max_off = max_off.max((cm.min(rr2) - rr1) as usize);
+                        }
+                    }
+                    // Include 1 prototype blank row past `max_off` so `""` or `"-"` finds the first blank row!
+                    (max_off + 2).min(virtual_rows).max(1)
+                });
+                if exact_hash.is_none() {
+                    exact_hash = Some(this.build_expr_concat_lookup_index(terms, eff_rows));
+                }
+                let ix = exact_hash.as_ref().unwrap();
+                if has_wildcard {
+                    let FValue::Text(pat) = eff_key.as_ref() else {
+                        unreachable!()
+                    };
+                    if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                        ix.get_first_text_str(&lit)
+                    } else {
+                        ix.find_wildcard(pat, false)
+                    }
+                } else {
+                    ix.get_first_legacy(eff_key.as_ref())
+                }
+            } else {
+                // Single static key column (e.g. `B:B` in `IF({1,0}, B:B, A:A)` or `CHOOSE({1,2}, B:B, A:A)`).
+                let (k_si, kr1, kc1, kr2, _) = resolved_cols[0].unwrap();
+                let mut eff_kr2 = kr2;
+                let (max_r, _) = this.sheet_bounds(k_si);
+                if (kr1 == 0 && eff_kr2 == 1_048_575) || (eff_kr2 - kr1 + 1) > 200_000 {
+                    eff_kr2 = eff_kr2.min(max_r as i64).max(kr1);
+                }
+                if (eff_kr2 - kr1) >= 256 {
+                    let cm = this.col_max_row(k_si, kc1 as u32);
+                    eff_kr2 = aligned_col_end_row(kr1, cm, eff_kr2);
+                }
+                if approx {
+                    if let Some(hit) = this.approximate_match_vertical_fast(
+                        k_si,
+                        kr1,
+                        kc1,
+                        eff_kr2,
+                        eff_key.as_ref(),
+                        true,
+                    ) {
+                        hit
+                    } else {
+                        let (s_rows, _, data) = this.cached_grid_coords(k_si, kr1, kc1, eff_kr2, kc1);
+                        if s_rows == 0 {
+                            None
+                        } else {
+                            this.approximate_match(
+                                (k_si, kr1, kc1, eff_kr2, kc1),
+                                &data,
+                                s_rows,
+                                1,
+                                eff_key.as_ref(),
+                                true,
+                            )
+                        }
+                    }
+                } else if has_wildcard {
+                    let FValue::Text(pat) = eff_key.as_ref() else {
+                        unreachable!()
+                    };
+                    if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                        if exact_hash.is_none() {
+                            exact_hash = Some(this.lookup_hash_coords(k_si, kr1, kc1, eff_kr2, kc1, true));
+                        }
+                        exact_hash.as_ref().unwrap().get_first_text_str(&lit)
+                    } else {
+                        let dummy_lr = ResolvedRange {
+                            book: None,
+                            sheet: None,
+                            sheet2: None,
+                            a_row: kr1,
+                            a_col: kc1,
+                            b_row: eff_kr2,
+                            b_col: kc1,
+                            a_row_abs: true,
+                            a_col_abs: true,
+                            b_row_abs: true,
+                            b_col_abs: true,
+                        };
+                        let mut sg = None;
+                        match this.find_wildcard_fast(
+                            k_si,
+                            kr1,
+                            kc1,
+                            eff_kr2,
+                            kc1,
+                            true,
+                            None,
+                            &dummy_lr,
+                            &mut exact_hash,
+                            &mut sg,
+                            pat,
+                            false,
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => return FValue::Error(e),
+                        }
+                    }
+                } else {
+                    if exact_hash.is_none() {
+                        exact_hash = Some(this.lookup_hash_coords(k_si, kr1, kc1, eff_kr2, kc1, true));
+                    }
+                    exact_hash.as_ref().unwrap().get_first_legacy(eff_key.as_ref())
+                }
+            };
+
+            let Some(i) = best else {
+                return FValue::Error(ErrKind::Na);
+            };
+            let col_idx_f = match col_idx_res {
+                Ok(v) => v,
+                Err(e) => return FValue::Error(e),
+            };
+            if !col_idx_f.is_finite() || col_idx_f.trunc() < 1.0 {
+                return FValue::Error(ErrKind::Value);
+            }
+            let col_idx = col_idx_f.trunc() as usize;
+            if col_idx > total_cols {
+                return FValue::Error(ErrKind::Ref);
+            }
+            let Some(((r_si, rr1, rc1, _, _), rh)) = target_ret_col else {
+                return FValue::Error(ErrKind::Ref);
+            };
+            if i >= rh {
+                if broadcast_single_row && rh == 1 {
+                    return this.cell_value(r_si, rr1 as u32, rc1 as u32).scalar();
+                }
+                return FValue::Error(ErrKind::Na);
+            }
+            this.cell_value(r_si, (rr1 + i as i64) as u32, rc1 as u32).scalar()
+        };
+
+        let key_arr = match key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let Some(arr) = key_arr else {
+            return Some(run_one(self, &key_val.scalar()));
+        };
+        if arr.rows.saturating_mul(arr.cols) > 1_000_000 {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let mut out = Vec::with_capacity(arr.rows * arr.cols);
+        for v in arr.data.iter() {
+            out.push(run_one(self, v));
+        }
+        Some(FValue::Array(std::sync::Arc::new(value::Array::new(
+            arr.rows, arr.cols, out,
+        ))))
+    }
+
+    /// Fast path for `LOOKUP(key, lookup_range [, result_range])` avoiding 2D matrix materialization
+    /// and reusing persistent `SharedApproxCol` across recalc passes!
+    fn try_eval_lookup_vec_fast(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
+        if !(2..=3).contains(&nodes.len()) || is_3d_ref_node(&nodes[1]) {
+            return None;
+        }
+        if nodes.len() == 3 && is_3d_ref_node(&nodes[2]) {
+            return None;
+        }
+        let lr = self.resolve_range_node(&nodes[1], si)?;
+        if lr.is_ext() || lr.sheet2.is_some() {
+            return None;
+        }
+        let l_si = self.sheet_index(lr.sheet.as_deref(), si).ok()?;
+        let (lr1, lc1, lr2, lc2) = (lr.r1(), lr.c1(), lr.r2(), lr.c2());
+        if lr1 < 0 || lc1 < 0 || lr2 < lr1 || lc2 < lc1 {
+            return None;
+        }
+        let raw_rows = (lr2 - lr1 + 1) as usize;
+        let raw_cols = (lc2 - lc1 + 1) as usize;
+
+        // Resolve optional 3rd argument (`result_vector`): require local 1D range for direct cell read.
+        let res_vec: Option<(usize, i64, i64, bool, usize)> = if let Some(rn) = nodes.get(2) {
+            if raw_rows > 1 && raw_cols > 1 {
+                return Some(FValue::Error(ErrKind::Na));
+            }
+            let rr = self.resolve_range_node(rn, si)?;
+            if rr.is_ext() || rr.sheet2.is_some() {
+                return None;
+            }
+            let r_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let (rr1, rc1, rr2, rc2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
+                return None;
+            }
+            let r_rows = (rr2 - rr1 + 1) as usize;
+            let r_cols = (rc2 - rc1 + 1) as usize;
+            if r_rows > 1 && r_cols > 1 {
+                return None;
+            }
+            let r_vert = !(r_rows == 1 && r_cols > 1);
+            let r_len = if r_vert { r_rows } else { r_cols };
+            Some((r_si, rr1, rc1, r_vert, r_len))
+        } else {
+            None
+        };
+
+        let key_val = self.eval_node(&nodes[0], si);
+        if let FValue::Error(e) = key_val {
+            return Some(FValue::Error(e));
+        }
+
+        // Determine lookup axis:
+        // - 3-arg: 1D lookup vector (`vertical = !(raw_rows == 1 && raw_cols > 1)`)
+        // - 2-arg: `by_col = raw_rows >= raw_cols` (search first col, return last col; else first row -> last row)
+        let vertical = if res_vec.is_some() {
+            !(raw_rows == 1 && raw_cols > 1)
+        } else {
+            raw_rows >= raw_cols
+        };
+        let (max_r, max_c) = self.sheet_bounds(l_si);
+        let (sr1, sc1, sr2, sc2) = if vertical {
+            let mut eff_r2 = lr2;
+            if (lr1 == 0 && eff_r2 == 1_048_575)
+                || (eff_r2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000
+            {
+                eff_r2 = eff_r2.min(max_r as i64).max(lr1);
+            }
+            if (eff_r2 - lr1) >= 256 {
+                let cm = self.col_max_row(l_si, lc1 as u32);
+                eff_r2 = aligned_col_end_row(lr1, cm, eff_r2);
+            }
+            (lr1, lc1, eff_r2, lc1)
+        } else {
+            let mut eff_c2 = lc2;
+            if (lc1 == 0 && eff_c2 == 16_383)
+                || (lr2 - lr1 + 1).saturating_mul(eff_c2 - lc1 + 1) > 200_000
+            {
+                eff_c2 = eff_c2.min(max_c as i64).max(lc1);
+            }
+            (lr1, lc1, lr1, eff_c2)
+        };
+
+        let mut search_grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)> = None;
+        let mut run_one = |this: &mut Self, k: &FValue| -> FValue {
+            if let FValue::Error(e) = k {
+                return FValue::Error(*e);
+            }
+            let hit = if vertical
+                && let Some(h) = this.approximate_match_vertical_fast(l_si, sr1, sc1, sr2, k, true)
+            {
+                h
+            } else {
+                let (rows, cols, data) = if let Some(ref g) = search_grid {
+                    g.clone()
+                } else {
+                    let built = this.cached_grid_coords(l_si, sr1, sc1, sr2, sc2);
+                    search_grid = Some(built.clone());
+                    built
+                };
+                let n = if vertical { rows } else { cols };
+                if n == 0 {
+                    None
+                } else {
+                    this.approximate_match((l_si, sr1, sc1, sr2, sc2), &data, n, 1, k, true)
+                }
+            };
+            let Some(i) = hit else {
+                return FValue::Error(ErrKind::Na);
+            };
+            if let Some((r_si, rr1, rc1, r_vert, r_len)) = res_vec {
+                if i >= r_len {
+                    return FValue::Error(ErrKind::Na);
+                }
+                let (tr, tc) = if r_vert {
+                    (rr1 + i as i64, rc1)
+                } else {
+                    (rr1, rc1 + i as i64)
+                };
+                this.cell_value(r_si, tr as u32, tc as u32).scalar()
+            } else if vertical {
+                this.cell_value(l_si, (lr1 + i as i64) as u32, lc2 as u32).scalar()
+            } else {
+                this.cell_value(l_si, lr2 as u32, (lc1 + i as i64) as u32).scalar()
+            }
+        };
+
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let Some(arr) = key_arr else {
+            return Some(run_one(self, &key_val.scalar()));
+        };
+        if arr.rows.saturating_mul(arr.cols) > 1_000_000 {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let mut out = Vec::with_capacity(arr.rows * arr.cols);
+        for v in arr.data.iter() {
+            out.push(run_one(self, v));
+        }
+        Some(FValue::Array(std::sync::Arc::new(value::Array::new(
+            arr.rows, arr.cols, out,
+        ))))
     }
 
     /// 精确匹配索引：零格式化 LookupKey → 首/末行下标（支持 256 行页级增量更新）
@@ -11779,6 +13253,7 @@ impl<'a> Calc<'a> {
                 overlay: has_overlay_src
                     .then_some(&overlay_cb as &dyn Fn(u32) -> Option<crate::Value>),
                 overlay_all_formulas,
+                trust_formula_caches: self.use_cached_cells,
                 cancel: self.cancel,
                 deadline: self.deadline,
             };
@@ -11886,6 +13361,37 @@ impl<'a> Calc<'a> {
             return ix;
         }
         let link = &self.wb.links[li];
+        let pkey: lookup_cache::ExtLookupCacheKey =
+            (slot, r1 as i64, c1 as i64, r2 as i64, c2 as i64, vertical);
+        if let Some(sh) = self.wb.sheets.first()
+            && let Some(ix) = sh.shared_lookup.get_ext_lookup(&link.cache.0, pkey)
+        {
+            if let Some(shared) = self.shared {
+                shared.put_ext_lookup(ekey, &ix);
+            }
+            self.ext_lookup_index.insert(ekey, ix.clone());
+            return ix;
+        }
+        let _sf = self.shared.map(|s| {
+            s.lookup_build_mu[SharedCalcCaches::shard_idx(&ekey)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(ix) = shared.get_ext_lookup(&ekey)
+        {
+            self.ext_lookup_index.insert(ekey, ix.clone());
+            return ix;
+        }
+        if let Some(sh) = self.wb.sheets.first()
+            && let Some(ix) = sh.shared_lookup.get_ext_lookup(&link.cache.0, pkey)
+        {
+            if let Some(shared) = self.shared {
+                shared.put_ext_lookup(ekey, &ix);
+            }
+            self.ext_lookup_index.insert(ekey, ix.clone());
+            return ix;
+        }
         let mut map = lookup_cache::LookupMap::default();
         let mut first_blank: Option<u32> = None;
         let mut last_blank: Option<u32> = None;
@@ -11935,10 +13441,15 @@ impl<'a> Calc<'a> {
             }
         }
         let ix = std::sync::Arc::new(map);
-        if let Some(shared) = self.shared {
-            shared.put_ext_lookup(ekey, &ix);
+        if self.requested.is_none() && !self.aborted {
+            if let Some(sh) = self.wb.sheets.first() {
+                sh.shared_lookup.put_ext_lookup(&link.cache.0, pkey, ix.clone());
+            }
+            if let Some(shared) = self.shared {
+                shared.put_ext_lookup(ekey, &ix);
+            }
+            self.ext_lookup_index.insert(ekey, ix.clone());
         }
-        self.ext_lookup_index.insert(ekey, ix.clone());
         ix
     }
 
@@ -14785,6 +16296,117 @@ fn apply_dirty_results_local(
     Ok(changed)
 }
 
+/// Topologically sort a dirty evaluation slice using `deps.refs` with deduplicated
+/// rectangle super-nodes (`O(N + unique_ranges)`), ensuring cross-sheet formula key columns
+/// (e.g. `Sheet2` formulas) evaluate BEFORE downstream `VLOOKUP`s on `Sheet1` even on serial paths.
+/// Ties and cycles preserve deterministic `(sheet, row, col)` order.
+fn toposort_dirty_order(order: &mut Vec<deps::CellKey>, deps: &deps::Deps) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = order.len();
+    if n <= 1 {
+        return;
+    }
+    debug_assert!(order.is_sorted());
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<u32> = vec![0; n];
+    let mut rect_nodes: FxHashMap<(u32, u32, u32, u32, u32), usize> = FxHashMap::default();
+    let max_edges = (n.saturating_mul(16)).max(65_536);
+    let mut edges = 0usize;
+
+    for u in 0..n {
+        let Some(view) = deps.refs.get(&order[u]) else {
+            continue;
+        };
+        for &rect in view.as_slice() {
+            let rsi = rect.sheet as usize;
+            if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
+                if let Ok(p) = order.binary_search(&(rsi, rect.r1, rect.c1))
+                    && p != u
+                {
+                    adj[p].push(u);
+                    indeg[u] += 1;
+                    edges += 1;
+                }
+            } else {
+                let rkey = (rect.sheet, rect.r1, rect.c1, rect.r2, rect.c2);
+                let vid = if let Some(&existing) = rect_nodes.get(&rkey) {
+                    existing
+                } else {
+                    let lo = order.partition_point(|&(s, r, _)| (s, r) < (rsi, rect.r1));
+                    let mut matched: Vec<usize> = Vec::new();
+                    let mut idx = lo;
+                    while idx < n {
+                        let (s, r, c) = order[idx];
+                        if s != rsi || r > rect.r2 {
+                            break;
+                        }
+                        if c >= rect.c1 && c <= rect.c2 {
+                            matched.push(idx);
+                            if edges + matched.len() > max_edges {
+                                return;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    let assigned = if matched.is_empty() {
+                        usize::MAX
+                    } else {
+                        let id = adj.len();
+                        adj.push(Vec::new());
+                        indeg.push(matched.len() as u32);
+                        for p in matched {
+                            adj[p].push(id);
+                            edges += 1;
+                        }
+                        id
+                    };
+                    rect_nodes.insert(rkey, assigned);
+                    assigned
+                };
+                if vid != usize::MAX {
+                    adj[vid].push(u);
+                    indeg[u] += 1;
+                    edges += 1;
+                }
+            }
+            if edges > max_edges {
+                return;
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (i, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(i));
+        }
+    }
+    let mut sorted = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    while let Some(Reverse(x)) = heap.pop() {
+        if x < n {
+            sorted.push(order[x]);
+            visited[x] = true;
+        }
+        for &y in &adj[x] {
+            indeg[y] -= 1;
+            if indeg[y] == 0 {
+                heap.push(Reverse(y));
+            }
+        }
+    }
+    if sorted.len() < n {
+        for i in 0..n {
+            if !visited[i] {
+                sorted.push(order[i]);
+            }
+        }
+    }
+    *order = sorted;
+}
+
 fn recalc_dirty_impl(
     wb: &mut Workbook,
     deps: &deps::Deps,
@@ -14961,8 +16583,8 @@ fn recalc_dirty_impl(
 
     let mut total_evaluated = 0usize;
     let mut volatile_values: FxHashMap<VolatileKey, FValue> = FxHashMap::default();
+    let shared_caches = SharedCalcCaches::default();
     for hop in 0..8usize {
-        let shared_caches = SharedCalcCaches::default();
         let parallel = if profile_enabled() {
             None
         } else {
@@ -15011,6 +16633,7 @@ fn recalc_dirty_impl(
             }
             batch.values
         } else {
+            toposort_dirty_order(&mut order, deps);
             let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
             let mut calc = Calc::new(wb);
             calc.scope = Some(&dirty);
@@ -15044,10 +16667,12 @@ fn recalc_dirty_impl(
             return recalc_all_force_impl(wb, cancel, None).then_some(count);
         };
         if changed_tails.is_empty() {
+            shared_caches.commit_vertical_lookups(wb, None);
             break;
         }
         let next_dirty = deps.closure_excluding_watches(&changed_tails, &dirty);
         if next_dirty.is_empty() {
+            shared_caches.commit_vertical_lookups(wb, None);
             break;
         }
         if hop + 1 == 8 {
@@ -15055,6 +16680,8 @@ fn recalc_dirty_impl(
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_all_force_impl(wb, cancel, None).then_some(count);
         }
+        shared_caches.invalidate_cells(&order);
+        shared_caches.invalidate_cells(&changed_tails);
         dirty = next_dirty;
         order = dirty.iter().copied().collect();
         order.sort_unstable();
@@ -15249,6 +16876,403 @@ pub fn recalc_interactive_plan(
     )
 }
 
+/// Evaluate visible dirty formula cells inside `viewport = (sheet_idx, r1, r2, c1, c2)`
+/// (plus their upstream dirty ancestors in topological order) within `deadline` when the full
+/// dirty closure exceeds the synchronous interactive cap (`96`). Only pure scalar cells whose
+/// upstream dependencies are guaranteed finalized are written back; the caller still returns
+/// `BackgroundDirty` so all off-screen cells converge asynchronously.
+fn eval_viewport_priority_subset(
+    wb: &mut Workbook,
+    deps: &deps::Deps,
+    seeds: &[deps::CellKey],
+    deadline: std::time::Instant,
+    viewport: (usize, u32, u32, u32, u32),
+) {
+    let (v_si, vr1, vr2_raw, vc1, vc2_raw) = viewport;
+    if v_si >= wb.sheets.len() || vr1 > vr2_raw || vc1 > vc2_raw || std::time::Instant::now() >= deadline {
+        return;
+    }
+    let vr2 = vr2_raw.min(vr1.saturating_add(256));
+    let vc2 = vc2_raw.min(vc1.saturating_add(64));
+
+    let is_safe_scalar_cell = |wb: &Workbook, key: deps::CellKey| -> bool {
+        let Some(sh) = wb.sheets.get(key.0) else {
+            return false;
+        };
+        let anchor = CellRef::new(key.1, key.2);
+        if sh.spill_shapes.contains_key(&anchor) || sh.arrays.iter().any(|&(a, _)| a == anchor) {
+            return false;
+        }
+        sh.formula_arc_of(key.1, key.2)
+            .is_some_and(|src| !sequence_needs_budget(sh, src, key.1, key.2))
+    };
+
+    // Case A: closure <= 4096 — extract exact visible dirty cells + all their dirty ancestors.
+    if let Some(full_dirty) = deps.edit_closure_limited_for_wb(wb, seeds, 4096) {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        let mut visible: Vec<deps::CellKey> = Vec::new();
+        for &k in &full_dirty {
+            if k.0 == v_si && k.1 >= vr1 && k.1 <= vr2 && k.2 >= vc1 && k.2 <= vc2 {
+                visible.push(k);
+                if visible.len() >= 256 {
+                    break;
+                }
+            }
+        }
+        if visible.is_empty() {
+            return;
+        }
+        let mut full_vec: Vec<deps::CellKey> = full_dirty.iter().copied().collect();
+        full_vec.sort_unstable();
+
+        let mut subset: HashSet<deps::CellKey> = HashSet::with_capacity(visible.len() * 2);
+        let mut queue: std::collections::VecDeque<deps::CellKey> = std::collections::VecDeque::new();
+        for k in visible {
+            if subset.insert(k) {
+                queue.push_back(k);
+            }
+        }
+        const SUBSET_CAP: usize = 512;
+        while let Some(cur) = queue.pop_front() {
+            if let Some(view) = deps.refs.get(&cur) {
+                for &rect in view.as_slice() {
+                    let rsi = rect.sheet as usize;
+                    if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
+                        let up = (rsi, rect.r1, rect.c1);
+                        if full_dirty.contains(&up) && subset.insert(up) {
+                            if subset.len() > SUBSET_CAP {
+                                return;
+                            }
+                            queue.push_back(up);
+                        }
+                    } else {
+                        let lo = full_vec.partition_point(|&(s, r, _)| (s, r) < (rsi, rect.r1));
+                        let mut idx = lo;
+                        while idx < full_vec.len() {
+                            let up @ (s, r, c) = full_vec[idx];
+                            if s != rsi || r > rect.r2 {
+                                break;
+                            }
+                            if c >= rect.c1 && c <= rect.c2 && subset.insert(up) {
+                                if subset.len() > SUBSET_CAP {
+                                    return;
+                                }
+                                queue.push_back(up);
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if subset.iter().any(|&k| !is_safe_scalar_cell(wb, k)) {
+            return;
+        }
+        let mut sub_order: Vec<deps::CellKey> = subset.iter().copied().collect();
+        sub_order.sort_unstable();
+        toposort_dirty_order(&mut sub_order, deps);
+        let shared_caches = SharedCalcCaches::default();
+        let fast_scope = FastScope::from_std(&subset);
+        let mut results = Vec::with_capacity(sub_order.len());
+        {
+            let mut calc = Calc::new(wb);
+            calc.scope = Some(&subset);
+            calc.fast_scope = Some(&fast_scope);
+            calc.deadline = Some(deadline);
+            calc.deps_watch = Some(deps);
+            calc.shared = Some(&shared_caches);
+            for &(si, r, c) in &sub_order {
+                if calc.check_abort() {
+                    break;
+                }
+                let v = calc.cell_value(si, r, c);
+                if calc.aborted || matches!(v, FValue::Array(_)) {
+                    break;
+                }
+                results.push((si, r, c, v));
+            }
+        }
+        if !results.is_empty() {
+            let _ = write_dirty_results(wb, results);
+        }
+        return;
+    }
+
+    // Case B: huge dirty closure (> 4096, e.g. 50,000 VLOOKUPs on a Data table).
+    // Evaluate visible scalar cells whose upstream refs directly hit `seeds` AND contain
+    // zero unevaluated intermediate dirty formulas (plus 1-hop visible dependents like `E2=D2*2`).
+    if std::time::Instant::now() >= deadline {
+        return;
+    }
+    let seed_set: FxHashSet<deps::CellKey> = seeds.iter().copied().collect();
+    let dyn_set: FxHashSet<deps::CellKey> = deps.dynamic_cells().collect();
+    let mut visible_formulas: Vec<deps::CellKey> = Vec::new();
+    for (cr, view) in wb.sheets[v_si].iter_rect_views((vr1, vc1, vr2, vc2)) {
+        if !view.has_formula() {
+            continue;
+        }
+        let k = (v_si, cr.row, cr.col);
+        if dyn_set.contains(&k) || !is_safe_scalar_cell(wb, k) {
+            continue;
+        }
+        visible_formulas.push(k);
+        if visible_formulas.len() >= 256 {
+            break;
+        }
+    }
+    if visible_formulas.is_empty() {
+        return;
+    }
+    let rect_contains_seed = |rect: deps::CompactRect| -> bool {
+        seeds.iter().any(|&(s, r, c)| {
+            s == rect.sheet as usize && r >= rect.r1 && r <= rect.r2 && c >= rect.c1 && c <= rect.c2
+        })
+    };
+
+    // Analyze whether a referenced sheet `rsi` is clean (0 dirty formulas) or has a small
+    // exact 1-hop dirty formula set (`<= 64`, e.g. editing `Source!B5` dirtying `Source!A5=B5&"-"&C5`),
+    // so sheets containing formula key columns still allow instant viewport refresh when clean
+    // (e.g. editing `Report!E1` or `Source!D5`) or when only <= 64 upstream key cells are dirty!
+    let mut sheet_dirty_cache: FxHashMap<usize, Option<Vec<deps::CellKey>>> = FxHashMap::default();
+    let mut analyze_sheet_dirty = |rsi: usize| -> Option<Vec<deps::CellKey>> {
+        if let Some(cached) = sheet_dirty_cache.get(&rsi) {
+            return cached.clone();
+        }
+        let Some(sh) = wb.sheets.get(rsi) else {
+            sheet_dirty_cache.insert(rsi, None);
+            return None;
+        };
+        if !sh.has_formulas() {
+            sheet_dirty_cache.insert(rsi, Some(Vec::new()));
+            return Some(Vec::new());
+        }
+        if dyn_set.iter().any(|&(s, _, _)| s == rsi) {
+            sheet_dirty_cache.insert(rsi, None);
+            return None;
+        }
+        let has_seed_on_sheet = seeds.iter().any(|&(s, _, _)| s == rsi);
+        let mut direct_dirty: Vec<deps::CellKey> = Vec::new();
+        let mut scanned = 0usize;
+        for (cr, _) in sh.formula_cells() {
+            scanned += 1;
+            if scanned > 50_000
+                || ((scanned & 511) == 0 && std::time::Instant::now() >= deadline)
+            {
+                sheet_dirty_cache.insert(rsi, None);
+                return None;
+            }
+            let k = (rsi, cr.row, cr.col);
+            let Some(view) = deps.refs.get(&k) else {
+                sheet_dirty_cache.insert(rsi, None);
+                return None;
+            };
+            let mut touches_seed = false;
+            for &rect in view.as_slice() {
+                let target_si = rect.sheet as usize;
+                if target_si != rsi {
+                    // Only allow cross-sheet refs on `rsi` if target sheet has no formulas and no seeds.
+                    let target_clean = wb.sheets.get(target_si).is_some_and(|s| !s.has_formulas())
+                        && !seeds.iter().any(|&(ss, _, _)| ss == target_si);
+                    if !target_clean {
+                        sheet_dirty_cache.insert(rsi, None);
+                        return None;
+                    }
+                } else if has_seed_on_sheet && rect_contains_seed(rect) {
+                    touches_seed = true;
+                }
+            }
+            if touches_seed && !seed_set.contains(&k) {
+                if !is_safe_scalar_cell(wb, k) || direct_dirty.len() >= 64 {
+                    sheet_dirty_cache.insert(rsi, None);
+                    return None;
+                }
+                direct_dirty.push(k);
+            }
+        }
+        if !direct_dirty.is_empty() {
+            // Confirm no second-hop formula on `rsi` depends on `direct_dirty`.
+            let dd_set: FxHashSet<deps::CellKey> = direct_dirty.iter().copied().collect();
+            let mut checked = 0usize;
+            for (cr, _) in sh.formula_cells() {
+                checked += 1;
+                if (checked & 511) == 0 && std::time::Instant::now() >= deadline {
+                    sheet_dirty_cache.insert(rsi, None);
+                    return None;
+                }
+                let k = (rsi, cr.row, cr.col);
+                if dd_set.contains(&k) {
+                    continue;
+                }
+                if let Some(view) = deps.refs.get(&k) {
+                    for &rect in view.as_slice() {
+                        if rect.sheet as usize == rsi
+                            && direct_dirty.iter().any(|&(_, dr, dc)| {
+                                dr >= rect.r1 && dr <= rect.r2 && dc >= rect.c1 && dc <= rect.c2
+                            })
+                        {
+                            sheet_dirty_cache.insert(rsi, None);
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        sheet_dirty_cache.insert(rsi, Some(direct_dirty.clone()));
+        Some(direct_dirty)
+    };
+
+    let mut pre_eval_set: FxHashSet<deps::CellKey> = FxHashSet::default();
+    let mut layer0: Vec<deps::CellKey> = Vec::new();
+    let mut rest: Vec<deps::CellKey> = Vec::new();
+    for &k in &visible_formulas {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some(view) = deps.refs.get(&k) else {
+            continue;
+        };
+        let mut hits_seed = false;
+        let mut all_clean = true;
+        let mut needed_pre: Vec<deps::CellKey> = Vec::new();
+        for &rect in view.as_slice() {
+            if rect_contains_seed(rect) {
+                hits_seed = true;
+            }
+            let rsi = rect.sheet as usize;
+            let Some(sh) = wb.sheets.get(rsi) else {
+                all_clean = false;
+                break;
+            };
+            if !sh.has_formulas() {
+                continue;
+            }
+            if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
+                let target = (rsi, rect.r1, rect.c1);
+                if seed_set.contains(&target) || sh.formula_arc_of(rect.r1, rect.c1).is_none() {
+                    continue;
+                }
+                if rsi != v_si
+                    && let Some(sd) = analyze_sheet_dirty(rsi)
+                {
+                    if sd.contains(&target) {
+                        hits_seed = true;
+                        needed_pre.push(target);
+                    }
+                    continue;
+                }
+                all_clean = false;
+                break;
+            }
+            if rsi != v_si
+                && let Some(sd) = analyze_sheet_dirty(rsi)
+            {
+                for &dk in &sd {
+                    if dk.1 >= rect.r1 && dk.1 <= rect.r2 && dk.2 >= rect.c1 && dk.2 <= rect.c2 {
+                        hits_seed = true;
+                        needed_pre.push(dk);
+                    }
+                }
+                continue;
+            }
+            all_clean = false;
+            break;
+        }
+        if hits_seed && all_clean {
+            pre_eval_set.extend(needed_pre);
+            layer0.push(k);
+        } else {
+            rest.push(k);
+        }
+    }
+    if layer0.is_empty() {
+        return;
+    }
+    let layer0_set: FxHashSet<deps::CellKey> = layer0.iter().copied().collect();
+    let mut layer1: Vec<deps::CellKey> = Vec::new();
+    for &k in &rest {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some(view) = deps.refs.get(&k) else {
+            continue;
+        };
+        let mut hits_l0 = false;
+        let mut all_ok = true;
+        let mut needed_pre: Vec<deps::CellKey> = Vec::new();
+        for &rect in view.as_slice() {
+            let rsi = rect.sheet as usize;
+            if rect.r1 == rect.r2
+                && rect.c1 == rect.c2
+                && layer0_set.contains(&(rsi, rect.r1, rect.c1))
+            {
+                hits_l0 = true;
+                continue;
+            }
+            let Some(sh) = wb.sheets.get(rsi) else {
+                all_ok = false;
+                break;
+            };
+            if !sh.has_formulas() {
+                continue;
+            }
+            if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
+                let target = (rsi, rect.r1, rect.c1);
+                if seed_set.contains(&target) || sh.formula_arc_of(rect.r1, rect.c1).is_none() {
+                    continue;
+                }
+            }
+            if rsi != v_si
+                && let Some(sd) = analyze_sheet_dirty(rsi)
+            {
+                for &dk in &sd {
+                    if dk.1 >= rect.r1 && dk.1 <= rect.r2 && dk.2 >= rect.c1 && dk.2 <= rect.c2 {
+                        needed_pre.push(dk);
+                    }
+                }
+                continue;
+            }
+            all_ok = false;
+            break;
+        }
+        if hits_l0 && all_ok {
+            pre_eval_set.extend(needed_pre);
+            layer1.push(k);
+        }
+    }
+
+    let mut eval_order: Vec<deps::CellKey> = pre_eval_set.into_iter().collect();
+    eval_order.sort_unstable();
+    eval_order.extend(layer0);
+    eval_order.extend(layer1);
+    let scope_set: HashSet<deps::CellKey> = eval_order.iter().copied().collect();
+    let fast_scope = FastScope::from_std(&scope_set);
+    let shared_caches = SharedCalcCaches::default();
+    let mut results = Vec::with_capacity(eval_order.len());
+    {
+        let mut calc = Calc::new(wb);
+        calc.scope = Some(&scope_set);
+        calc.fast_scope = Some(&fast_scope);
+        calc.deadline = Some(deadline);
+        calc.deps_watch = Some(deps);
+        calc.shared = Some(&shared_caches);
+        for &(si, r, c) in &eval_order {
+            if calc.check_abort() {
+                break;
+            }
+            let v = calc.cell_value(si, r, c);
+            if calc.aborted || matches!(v, FValue::Array(_)) {
+                break;
+            }
+            results.push((si, r, c, v));
+        }
+    }
+    if !results.is_empty() {
+        let _ = write_dirty_results(wb, results);
+    }
+}
+
 /// Determine the smallest safe follow-up job for an interactive edit within a caller-supplied
 /// `deadline`. Set `seeds_already_evaluated = true` only when the caller has already run
 /// `eval_formula_seeds_until_deadline(wb, seeds, deadline, deps_ready.then_some(deps))` and it
@@ -15260,6 +17284,69 @@ pub fn recalc_interactive_plan_with_deadline(
     deps_ready: bool,
     deadline: std::time::Instant,
     seeds_already_evaluated: bool,
+) -> InteractiveRecalc {
+    recalc_interactive_plan_inner(
+        wb,
+        deps,
+        seeds,
+        deps_ready,
+        deadline,
+        seeds_already_evaluated,
+        None,
+    )
+}
+
+/// Interactive recalculation planner with optional visible `viewport = Some((sheet_idx, r1, r2, c1, c2))`:
+/// when the dirty closure exceeds the synchronous cap (`96`) and `allow_background` (`deps_ready`) is true,
+/// prioritizes evaluating visible dirty cells (and their upstream prerequisites) within `deadline`
+/// before returning `InteractiveRecalc::BackgroundDirty` for off-screen cells.
+pub fn recalc_interactive_plan_with_viewport(
+    wb: &mut Workbook,
+    deps: &deps::Deps,
+    seeds: &[deps::CellKey],
+    allow_background: bool,
+    deadline: Option<std::time::Instant>,
+    viewport: Option<(usize, u32, u32, u32, u32)>,
+) -> InteractiveRecalc {
+    recalc_interactive_plan_inner(
+        wb,
+        deps,
+        seeds,
+        allow_background,
+        deadline.unwrap_or_else(|| std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET),
+        false,
+        viewport,
+    )
+}
+
+pub fn recalc_interactive_plan_with_deadline_and_viewport(
+    wb: &mut Workbook,
+    deps: &deps::Deps,
+    seeds: &[deps::CellKey],
+    deps_ready: bool,
+    deadline: std::time::Instant,
+    seeds_already_evaluated: bool,
+    viewport: Option<(usize, u32, u32, u32, u32)>,
+) -> InteractiveRecalc {
+    recalc_interactive_plan_inner(
+        wb,
+        deps,
+        seeds,
+        deps_ready,
+        deadline,
+        seeds_already_evaluated,
+        viewport,
+    )
+}
+
+fn recalc_interactive_plan_inner(
+    wb: &mut Workbook,
+    deps: &deps::Deps,
+    seeds: &[deps::CellKey],
+    deps_ready: bool,
+    deadline: std::time::Instant,
+    seeds_already_evaluated: bool,
+    viewport: Option<(usize, u32, u32, u32, u32)>,
 ) -> InteractiveRecalc {
     use InteractiveRecalc::*;
     if wb.calc_manual {
@@ -15326,6 +17413,9 @@ pub fn recalc_interactive_plan_with_deadline(
         return BackgroundFull;
     }
     let Some(dirty) = deps.edit_closure_limited_for_wb(wb, seeds, 96) else {
+        if let Some(vp) = viewport {
+            eval_viewport_priority_subset(wb, deps, seeds, deadline, vp);
+        }
         return BackgroundDirty;
     };
     // Large materialized arrays can take longer than a frame to compare.
@@ -15365,7 +17455,9 @@ pub fn recalc_interactive_plan_with_deadline(
     }
     let mut order: Vec<deps::CellKey> = dirty.iter().copied().collect();
     order.sort_unstable();
+    toposort_dirty_order(&mut order, deps);
     let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
+    let shared_caches = SharedCalcCaches::default();
     let mut results = Vec::with_capacity(order.len());
     let mut timed_out = false;
     {
@@ -15374,6 +17466,7 @@ pub fn recalc_interactive_plan_with_deadline(
         calc.fast_scope = fast_scope.as_ref();
         calc.deadline = Some(deadline);
         calc.deps_watch = Some(deps);
+        calc.shared = Some(&shared_caches);
         for &(si, r, c) in &order {
             if calc.check_abort() {
                 timed_out = true;
@@ -15391,7 +17484,11 @@ pub fn recalc_interactive_plan_with_deadline(
         return BackgroundDirty;
     }
     if write_dirty_results(wb, results.clone()) {
-        return if timed_out { BackgroundDirty } else { Complete };
+        if !timed_out {
+            shared_caches.commit_vertical_lookups(wb, None);
+            return Complete;
+        }
+        return BackgroundDirty;
     }
     if timed_out || std::time::Instant::now() >= deadline {
         return BackgroundDirty;
@@ -15444,8 +17541,11 @@ pub fn recalc_interactive_plan_with_deadline(
             if next_dirty.len() > 96 || std::time::Instant::now() >= deadline {
                 return BackgroundFull;
             }
+            shared_caches.invalidate_cells(&order);
+            shared_caches.invalidate_cells(&changed_tails);
             let mut next_order: Vec<deps::CellKey> = next_dirty.iter().copied().collect();
             next_order.sort_unstable();
+            toposort_dirty_order(&mut next_order, deps);
             let next_fast_scope = (!next_dirty.is_empty()).then(|| FastScope::from_std(&next_dirty));
             let mut follow_results = Vec::with_capacity(next_order.len());
             {
@@ -15454,6 +17554,7 @@ pub fn recalc_interactive_plan_with_deadline(
                 calc.fast_scope = next_fast_scope.as_ref();
                 calc.deadline = Some(deadline);
                 calc.deps_watch = Some(deps);
+                calc.shared = Some(&shared_caches);
                 for &(si, r, c) in &next_order {
                     if calc.check_abort() {
                         return BackgroundFull;
@@ -15473,6 +17574,7 @@ pub fn recalc_interactive_plan_with_deadline(
             }
         }
     }
+    shared_caches.commit_vertical_lookups(wb, None);
     wb.mark_recalc_synced();
     Complete
 }
@@ -15649,7 +17751,11 @@ fn recalc_selected(
     let mut pass_done = 0usize;
     // 迭代模式：记录环上格子每遍的数值，用来判收敛
     let mut prev_nums: HashMap<deps::CellKey, f64> = HashMap::new();
+    let shared_caches = SharedCalcCaches::default();
     for _pass in 0..passes {
+        if _pass > 0 {
+            shared_caches.clear_all();
+        }
         pass_done += 1;
         let before_spills = spill_values(wb,selected);
         mark!("收集公式");
@@ -15657,7 +17763,6 @@ fn recalc_selected(
             total.store(formulas.len(), Ordering::Relaxed);
             done.store(0, Ordering::Relaxed);
         }
-        let shared_caches = SharedCalcCaches::default();
         let parallel = if !wb.precision_as_displayed && !wb.calc_iterate && !profile_enabled() {
             let done = progress.map(|p| p.0);
             let independent = scalar_batch::evaluate_in(
@@ -15817,6 +17922,7 @@ fn recalc_selected(
         // 普通模式：溢出块稳定即停。迭代模式不能在这里停——环上格子没有溢出，
         // 一停就只跑一遍，永远到不了不动点。
         if !wb.calc_iterate && before_spills == after_spills && (!force_two || _pass > 0) {
+            shared_caches.commit_vertical_lookups(wb, selected);
             break;
         }
         // Pass-0 溢出单遍局部收敛优化：若工作簿存在动态数组溢出但没有任何公式（或仅有极少数纯标量公式）
@@ -15842,10 +17948,11 @@ fn recalc_selected(
             if cached_graph.is_none()
                 && !deps::any_formula_depends_on_sorted(wb, selected, &formulas, &changed_after_wb)
             {
+                shared_caches.commit_vertical_lookups(wb, selected);
                 break;
             }
             let graph = cached_graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected));
-            let mut local_seeds = changed_after_wb;
+            let mut local_seeds = changed_after_wb.clone();
             local_seeds.extend(graph.dynamic_cells());
             let mut affected = graph.closure(&local_seeds);
             affected.extend(graph.dynamic_cells());
@@ -15853,14 +17960,15 @@ fn recalc_selected(
                 affected.retain(|k| sc.contains(k));
             }
             if affected.is_empty() {
+                shared_caches.commit_vertical_lookups(wb, selected);
                 break;
             }
             if affected.len() * 2 < formulas.len() {
+                shared_caches.invalidate_cells(&changed_after_wb);
                 let mut local_converged = false;
                 for local_hop in 0..8usize {
                     let mut sub_order: Vec<deps::CellKey> = affected.iter().copied().collect();
                     sub_order.sort_unstable();
-                    let sub_shared = SharedCalcCaches::default();
                     let sub_parallel = if profile_enabled() {
                         None
                     } else {
@@ -15868,7 +17976,7 @@ fn recalc_selected(
                             wb,
                             &sub_order,
                             &affected,
-                            &sub_shared,
+                            &shared_caches,
                             eval_ctx,
                             cancel,
                         )
@@ -15885,7 +17993,7 @@ fn recalc_selected(
                                 calc.scope = Some(&affected);
                                 calc.fast_scope = fast_scope.as_ref();
                                 calc.cancel = cancel;
-                                calc.shared = Some(&sub_shared);
+                                calc.shared = Some(&shared_caches);
                                 calc.batch_results = Some(BatchResults {
                                     values: &batch.values,
                                     pending: &batch.pending,
@@ -15912,11 +18020,12 @@ fn recalc_selected(
                         }
                         batch.values
                     } else {
+                        toposort_dirty_order(&mut sub_order, graph);
                         let mut calc = Calc::new(wb);
                         calc.scope = Some(&affected);
                         calc.fast_scope = fast_scope.as_ref();
                         calc.cancel = cancel;
-                        calc.shared = Some(&sub_shared);
+                        calc.shared = Some(&shared_caches);
                         calc.volatile_values = std::mem::take(&mut volatile_values);
                         let mut sub_results = Vec::with_capacity(sub_order.len());
                         for &(si, r, c) in &sub_order {
@@ -16020,6 +18129,8 @@ fn recalc_selected(
                         local_converged = true;
                         break;
                     }
+                    shared_caches.invalidate_cells(&sub_order);
+                    shared_caches.invalidate_cells(&changed_tails);
                     let mut next_seeds = changed_tails;
                     next_seeds.extend(graph.dynamic_cells());
                     let mut next_affected = graph.closure(&next_seeds);
@@ -16037,6 +18148,7 @@ fn recalc_selected(
                     affected = next_affected;
                 }
                 if local_converged {
+                    shared_caches.commit_vertical_lookups(wb, selected);
                     break;
                 }
             }
@@ -16939,5 +19051,178 @@ mod calc_sheet_tests {
         assert_eq!(wb.sheets[0].value(6, 6), crate::Value::Error(ErrKind::Ref));
         assert_eq!(wb.sheets[0].value(6, 7), crate::Value::Error(ErrKind::Value));
         assert_eq!(wb.sheets[0].value(6, 8), crate::Value::Error(ErrKind::Value));
+    }
+
+    #[test]
+    fn vlookup_virtual_table_if_choose_hstack_and_concat_keys() {
+        let mut wb = Workbook::new_blank();
+        // A: return value, B: key1, C: key2
+        for r in 0..400u32 {
+            wb.sheets[0].set(r, 0, Cell { value: crate::Value::Number((r + 1) as f64 * 10.0), formula: None });
+            wb.sheets[0].set(r, 1, Cell { value: crate::Value::Text(format!("K{r:03}").into()), formula: None });
+            wb.sheets[0].set(r, 2, Cell { value: crate::Value::Text(format!("S{}", r % 7).into()), formula: None });
+        }
+        // Reverse lookup with IF({1,0}, B:B, A:A)
+        wb.sheets[0].set(0, 4, f(r#"=VLOOKUP("K250",IF({1,0},B:B,A:A),2,FALSE)"#));
+        // Multi-key concat lookup with IF({1,0}, B:B&"-"&C:C, A:A)
+        wb.sheets[0].set(1, 4, f(r#"=VLOOKUP("K250-S5",IF({1,0},B:B&"-"&C:C,A:A),2,FALSE)"#));
+        // Blank prototype row check for concat key "-"
+        wb.sheets[0].set(2, 4, f(r#"=VLOOKUP("-",IF({1,0},B:B&"-"&C:C,A:A),2,FALSE)"#));
+        // CHOOSE({1,2}, B:B, A:A)
+        wb.sheets[0].set(3, 4, f(r#"=VLOOKUP("K100",CHOOSE({1,2},B:B,A:A),2,0)"#));
+        // HSTACK(B:B, A:A)
+        wb.sheets[0].set(4, 4, f(r#"=VLOOKUP("K005",HSTACK(B:B,A:A),2,0)"#));
+        // Missing key -> #N/A
+        wb.sheets[0].set(5, 4, f(r#"=VLOOKUP("NOPE",IF({1,0},B:B,A:A),2,0)"#));
+        // Escaped tilde wildcard literal & true wildcard
+        wb.sheets[0].set(10, 1, Cell { value: crate::Value::Text("foo*bar".into()), formula: None });
+        wb.sheets[0].set(6, 4, f(r#"=VLOOKUP("foo~*bar",B:C,2,FALSE)"#));
+        wb.sheets[0].set(7, 4, f(r#"=VLOOKUP("K39?",IF({1,0},B:B,A:A),2,0)"#));
+
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 4), crate::Value::Number(2510.0));
+        assert_eq!(wb.sheets[0].value(1, 4), crate::Value::Number(2510.0));
+        assert_eq!(wb.sheets[0].value(2, 4), crate::Value::Number(0.0));
+        assert_eq!(wb.sheets[0].value(3, 4), crate::Value::Number(1010.0));
+        assert_eq!(wb.sheets[0].value(4, 4), crate::Value::Number(60.0));
+        assert_eq!(wb.sheets[0].value(5, 4), crate::Value::Error(ErrKind::Na));
+        assert_eq!(wb.sheets[0].value(6, 4), crate::Value::Text("S3".into()));
+        assert_eq!(wb.sheets[0].value(7, 4), crate::Value::Number(3910.0));
+    }
+
+    #[test]
+    fn match_desc_sorted_vs_unsorted_lookup_vec_and_xlookup_approx() {
+        let mut wb = Workbook::new_blank();
+        // Col A: strictly descending 1000, 998, ..., 2 (500 rows) with a duplicate at row 100/101
+        for r in 0..500u32 {
+            let v = if r == 101 { (1000 - 100 * 2) as f64 } else { (1000 - r * 2) as f64 };
+            wb.sheets[0].set(r, 0, Cell { value: crate::Value::Number(v), formula: None });
+            wb.sheets[0].set(r, 1, Cell { value: crate::Value::Number(r as f64 * 10.0), formula: None });
+        }
+        // Col C: unsorted descending test (early-stop linear semantics from 8efdfa92!)
+        for (r, v) in [100.0, 50.0, 10.0, 80.0, 60.0].into_iter().enumerate() {
+            wb.sheets[0].set(r as u32, 2, Cell { value: crate::Value::Number(v), formula: None });
+        }
+        // Col D: ascending 0, 10, 20, ... (500 rows) for LOOKUP & XLOOKUP
+        for r in 0..500u32 {
+            wb.sheets[0].set(r, 3, Cell { value: crate::Value::Number(r as f64 * 10.0), formula: None });
+            wb.sheets[0].set(r, 4, Cell { value: crate::Value::Number(r as f64 + 1.0), formula: None });
+        }
+        // MATCH(-1) on sorted descending: exact duplicate returns FIRST index (101 = 1-based row 100)
+        wb.sheets[0].set(0, 6, f("=MATCH(800,A1:A500,-1)"));
+        // MATCH(-1) between 800 and 796 -> smallest >= 797 is 800 at last pos 102 (row 101)!
+        wb.sheets[0].set(1, 6, f("=MATCH(797,A1:A500,-1)"));
+        // MATCH(-1) on unsorted [100, 50, 10, 80, 60] for 60 -> stops at 50 (<60), returns pos 1 (100)!
+        wb.sheets[0].set(2, 6, f("=MATCH(60,C1:C5,-1)"));
+        // LOOKUP 3-arg and 2-arg on 500-row range
+        wb.sheets[0].set(3, 6, f("=LOOKUP(255,D:D,E:E)"));
+        wb.sheets[0].set(4, 6, f("=LOOKUP(255,D:E)"));
+        // XLOOKUP match_mode = -1 and 1 (search_mode = 1 and -1) on 500 rows
+        wb.sheets[0].set(5, 6, f("=XLOOKUP(255,D1:D500,E1:E500,-99,-1,1)"));
+        wb.sheets[0].set(6, 6, f("=XLOOKUP(255,D1:D500,E1:E500,-99,1,1)"));
+        wb.sheets[0].set(7, 6, f("=XLOOKUP(800,A1:A500,B1:B500,-99,-1,-1)"));
+
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 6), crate::Value::Number(101.0));
+        assert_eq!(wb.sheets[0].value(1, 6), crate::Value::Number(102.0));
+        assert_eq!(wb.sheets[0].value(2, 6), crate::Value::Number(1.0));
+        assert_eq!(wb.sheets[0].value(3, 6), crate::Value::Number(26.0));
+        assert_eq!(wb.sheets[0].value(4, 6), crate::Value::Number(26.0));
+        assert_eq!(wb.sheets[0].value(5, 6), crate::Value::Number(26.0));
+        assert_eq!(wb.sheets[0].value(6, 6), crate::Value::Number(27.0));
+        assert_eq!(wb.sheets[0].value(7, 6), crate::Value::Number(1010.0));
+    }
+
+    #[test]
+    fn formula_key_col_persists_and_serial_cross_sheet_topo_order() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        wb.sheets.push(crate::Sheet::new("Data"));
+        // Data!A1:A300 are formulas `="ID-"&B1`, Data!B1:B300 are numbers, Data!C1:C300 are amounts
+        for r in 0..300u32 {
+            wb.sheets[1].set(r, 1, Cell { value: crate::Value::Number((r + 1) as f64), formula: None });
+            wb.sheets[1].set(r, 0, f(&format!(r#"="ID-"&B{}"#, r + 1)));
+            wb.sheets[1].set(r, 2, Cell { value: crate::Value::Number((r + 1) as f64 * 100.0), formula: None });
+        }
+        // Report (sheet 0 < sheet 1!) VLOOKUPs Data!A:C -> serial eval without toposort would hit Report first!
+        for r in 0..20u32 {
+            wb.sheets[0].set(r, 0, f(&format!(r#"=VLOOKUP("ID-{}",Data!A:C,3,FALSE)"#, r + 1)));
+        }
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(4, 0), crate::Value::Number(500.0));
+
+        // Edit Data!B5 from 5 -> 999 (changes Data!A5 from "ID-5" -> "ID-999") and run incremental recalc!
+        let deps = deps::Deps::build(&wb);
+        wb.sheets[1].set(4, 1, Cell { value: crate::Value::Number(999.0), formula: None });
+        recalc_dirty(&mut wb, &deps, &[(1, 4, 1)]);
+        assert_eq!(wb.sheets[1].value(4, 0), crate::Value::Text("ID-999".into()));
+        assert_eq!(wb.sheets[0].value(4, 0), crate::Value::Error(ErrKind::Na));
+    }
+
+    #[test]
+    fn recalc_interactive_plan_with_viewport_updates_visible_cells_before_background() {
+        // Case A: closure = 300 (> 96, <= 4096)
+        let mut wb = Workbook::new_blank();
+        for r in 0..1500u32 {
+            wb.sheets[0].set(r, 4, Cell { value: crate::Value::Number(1.0), formula: None });
+        }
+        wb.sheets[0].set(0, 0, Cell { value: crate::Value::Number(10.0), formula: None });
+        for r in 0..300u32 {
+            wb.sheets[0].set(r, 1, f(&format!("=A1+{}", r)));
+        }
+        recalc_all_force(&mut wb);
+        let deps = deps::Deps::build(&wb);
+        wb.sheets[0].set(0, 0, Cell { value: crate::Value::Number(20.0), formula: None });
+        let plan = recalc_interactive_plan_with_viewport(
+            &mut wb,
+            &deps,
+            &[(0, 0, 0)],
+            true,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+            Some((0, 0, 15, 0, 5)),
+        );
+        assert_eq!(plan, InteractiveRecalc::BackgroundDirty);
+        // Visible rows 0..=15 updated immediately; off-screen row 250 still awaits background dirty pass!
+        assert_eq!(wb.sheets[0].value(5, 1), crate::Value::Number(25.0));
+        assert_eq!(wb.sheets[0].value(250, 1), crate::Value::Number(260.0));
+        recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
+        assert_eq!(wb.sheets[0].value(250, 1), crate::Value::Number(270.0));
+
+        // Case B: huge closure = 5000 (> 4096) on pure-data lookup sheet with visible VLOOKUP + chain!
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets[0].name = "Report".into();
+        wb2.sheets.push(crate::Sheet::new("Data"));
+        for r in 0..500u32 {
+            wb2.sheets[1].set(r, 0, Cell { value: crate::Value::Number(r as f64), formula: None });
+            wb2.sheets[1].set(r, 1, Cell { value: crate::Value::Number(r as f64 * 10.0), formula: None });
+        }
+        for r in 0..5000u32 {
+            wb2.sheets[0].set(r, 0, Cell { value: crate::Value::Number((r % 500) as f64), formula: None });
+            wb2.sheets[0].set(r, 1, f(&format!("=VLOOKUP(A{},Data!A:B,2,FALSE)", r + 1)));
+            if r < 20 {
+                wb2.sheets[0].set(r, 2, f(&format!("=B{}*2", r + 1)));
+            }
+        }
+        recalc_all_force(&mut wb2);
+        let deps2 = deps::Deps::build(&wb2);
+        assert_eq!(wb2.sheets[0].value(5, 1), crate::Value::Number(50.0));
+        assert_eq!(wb2.sheets[0].value(5, 2), crate::Value::Number(100.0));
+
+        wb2.sheets[1].set(5, 1, Cell { value: crate::Value::Number(777.0), formula: None });
+        let plan2 = recalc_interactive_plan_with_viewport(
+            &mut wb2,
+            &deps2,
+            &[(1, 5, 1)],
+            true,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+            Some((0, 0, 19, 0, 4)),
+        );
+        assert_eq!(plan2, InteractiveRecalc::BackgroundDirty);
+        assert_eq!(wb2.sheets[0].value(5, 1), crate::Value::Number(777.0));
+        assert_eq!(wb2.sheets[0].value(5, 2), crate::Value::Number(1554.0));
+        // Off-screen row 505 (also looking up key 5) still waits for BackgroundDirty, then converges!
+        assert_eq!(wb2.sheets[0].value(505, 1), crate::Value::Number(50.0));
+        recalc_dirty(&mut wb2, &deps2, &[(1, 5, 1)]);
+        assert_eq!(wb2.sheets[0].value(505, 1), crate::Value::Number(777.0));
     }
 }

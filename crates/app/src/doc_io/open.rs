@@ -1127,11 +1127,11 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                             {
                                 // Incrementally update loaded deps for the few user edits made during open
                                 // instead of discarding the entire graph and restarting full recalc.
-                                for &k in &open_edits {
-                                    if deps.cell_needs_update(c.wb, k) {
-                                        deps.update_cell(c.wb, k);
-                                    }
-                                }
+                                crate::recalc_sched::catch_up_graph(
+                                    &mut deps,
+                                    c.wb,
+                                    open_edits.iter().copied(),
+                                );
                                 c.wb.links = links;
                                 deps_to_install = Some(deps.into());
                                 c.doc.calc.deps_built = true;
@@ -1236,16 +1236,17 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                                     if can_patch_open_edits && !open_edits.is_empty() =>
                                 {
                                     if let Some(mut d) = deps_slot.take() {
-                                        for &k in &open_edits {
-                                            if d.cell_needs_update(c.wb, k) {
-                                                d.update_cell(c.wb, k);
-                                            }
-                                        }
+                                        crate::recalc_sched::catch_up_graph(
+                                            &mut d,
+                                            c.wb,
+                                            open_edits.iter().copied(),
+                                        );
                                         partial_deps = Some(d.into());
                                     }
                                     c.doc.calc.deps_built = true;
                                     c.tasks.needs_full = false;
                                     c.tasks.dirty_recalc_seeds.extend(open_edits);
+                                    c.tasks.dirty_recalc_seeds.extend(document_tasks::take_partial_spill_reseeds());
                                     c.wb.calc_pending = !c.tasks.dirty_recalc_seeds.is_empty();
                                     c.tasks.busy = false;
                                     adopted_partial_edits = true;

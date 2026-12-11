@@ -28,6 +28,10 @@ use std::{
 };
 
 const MIN_FORMULAS_FLOOR: usize = 256;
+/// Smallest batch that may run in parallel when the sampled formulas are range/lookup/criteria
+/// heavy (e.g. 100 wildcard `VLOOKUP`s or `SUMIFS` over 200k rows); light batches keep the
+/// `MIN_FORMULAS_FLOOR` / `MIN_WEIGHTED_WORK` thresholds.
+const HEAVY_FORMULAS_FLOOR: usize = 96;
 const MIN_WEIGHTED_WORK: usize = 1_024;
 const DIRECT_RANGE_FORMULA_CAP: usize = 64;
 const WORK_CHUNK: usize = 64;
@@ -872,7 +876,7 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
 /// Estimate calculation workload across a sample of formulas so heavy range/criteria/lookup
 /// batches (e.g. 500 `SUMIFS` on 200k rows) parallelize without hurting tiny scalar edits.
 fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending: usize) -> usize {
-    if pending < MIN_FORMULAS_FLOOR {
+    if pending < HEAVY_FORMULAS_FLOOR {
         return 0;
     }
     if pending >= MIN_WEIGHTED_WORK {
@@ -902,6 +906,10 @@ fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending: usize) -> usize {
                     })
             });
         weight_sum += if heavy { 16 } else { 1 };
+    }
+    if pending < MIN_FORMULAS_FLOOR && weight_sum < samples * 16 {
+        // Below the general floor only an all-heavy sample justifies waking the pool.
+        return 0;
     }
     pending.saturating_mul(weight_sum) / samples
 }
@@ -1151,10 +1159,9 @@ fn evaluate_with_workers<'a>(
     if workers < 2 || cancelled(cancel) || estimate_workload(wb, keys, pending) < MIN_WEIGHTED_WORK {
         return initial;
     }
-    if initial.is_none()
-        && keys.len() <= 32_768
-        && !dirty_batch_has_parallel_work(wb, keys)
-    {
+    // The 32-sample pre-screen costs O(1) regardless of batch size, while a large unschedulable
+    // batch would otherwise build (and then discard) a CSR plan with millions of edges.
+    if initial.is_none() && !dirty_batch_has_parallel_work(wb, keys) {
         return initial;
     }
     let owned_shared;
@@ -1294,7 +1301,7 @@ fn evaluate_with_workers<'a>(
             let fast_val = if let Some(f_arc) = wb.sheets[si].formula_arc_of(r, c)
                 && (!has_tables || !f_arc.as_bytes().contains(&b'['))
             {
-                compiled::with_eval_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
+                compiled::try_eval_scalar_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
                     compiled::ScalarKind::SameSheet => {
                         compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
                             for &in_slot in inputs {
@@ -1356,8 +1363,6 @@ fn evaluate_with_workers<'a>(
                     }
                     compiled::ScalarKind::None => None,
                 })
-                .ok()
-                .flatten()
                 .filter(|v| !matches!(v, FValue::Array(_) | FValue::Lambda(_)))
             } else {
                 None

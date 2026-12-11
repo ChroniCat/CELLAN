@@ -1383,7 +1383,10 @@ impl SheetApp {
                             && source.dynamic_formula_declarations()
                                 == after.dynamic_formula_declarations()
                             && source.tables == after.tables;
-                        if safe && let Some(ref b) = batch && b.cell_change_count() <= 200_000 {
+                        if safe
+                            && let Some(ref b) = batch
+                            && b.cell_change_count() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS
+                        {
                             let keys = b.cell_change_keys();
                             if keys.is_empty() {
                                 sheetcore::tx::RecalcScope::None
@@ -1480,7 +1483,9 @@ impl SheetApp {
                 .collect();
             let recalc = if recalc_keys.is_empty() {
                 sheetcore::tx::RecalcScope::None
-            } else if !self.wb.precision_as_displayed && recalc_keys.len() <= 200_000 {
+            } else if !self.wb.precision_as_displayed
+                && recalc_keys.len() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS
+            {
                 recalc_keys.sort_unstable();
                 recalc_keys.dedup();
                 sheetcore::tx::RecalcScope::Cells(recalc_keys)

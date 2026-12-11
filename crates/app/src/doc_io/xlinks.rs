@@ -304,8 +304,26 @@ fn sync_open_sources(
 /// 仅从已打开标签页更新外部链接缓存（不触发异步后台重算，供 `fast_recalc_cells` 与公式首次写入前直接调用）。
 pub(crate) fn sync_xlinks_from_open_tabs_inline(host: &mut impl DocIoHost) -> Vec<String> {
     let filters = {
-        let (c, _) = host.io_ref();
+        let (c, a) = host.io_ref();
         if c.wb.links.is_empty() {
+            return Vec::new();
+        }
+        // `build_book_filters` rescans every formula of a sheet whose formula text changed, so
+        // only pay for it when some external source workbook is actually open in another tab
+        // (pure in-memory tab matching, no filesystem access).
+        let any_open_source = c.workspace.tabs.iter().any(|t| matches!(t, TabSlot::Parked(_)))
+            && c.wb.links.iter().any(|link| {
+                find_open_tab_for_link_parts(
+                    c.doc_uid,
+                    c.wb.path.as_deref(),
+                    &c.workspace.tabs,
+                    a.xlink_tab_uids,
+                    a.xlink_resolved,
+                    link,
+                )
+                .is_some_and(|ti| matches!(c.workspace.tabs[ti], TabSlot::Parked(_)))
+            });
+        if !any_open_source {
             return Vec::new();
         }
         sheetcore::xlinks::build_book_filters(c.wb)
@@ -990,6 +1008,17 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
         }
         // 保持 1.5s 周期唤醒，即使鼠标静止不动也能自动感知外部 Excel/WPS/共享盘保存的新数据
         ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+
+        // Do not scan every formula cell on the UI thread for external links while a formula
+        // recalculation or active edit burst is still settling.
+        if c.tasks.has_pending_calculation(false)
+            || c.doc.calc.bg_recalc_rx.is_some()
+            || c.tasks
+                .last_edit
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
+        {
+            return;
+        }
 
         let due = a
             .xlink_last_check

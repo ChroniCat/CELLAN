@@ -419,6 +419,18 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         host.open_resign_dialog();
         return;
     }
+    if !force_dialog && host.io_ref().0.wb.path.is_some() && active_calculation_in_flight(host) {
+        // Saving now would recalculate the snapshot the worker is already calculating, and the
+        // in-flight result could not be adopted until that duplicate finished.
+        let (c, _) = host.io_mut();
+        c.tasks.save_after_recalc = true;
+        *c.status = crate::i18n::pick(
+            "正在完成公式计算，完成后自动保存…",
+            "Finishing formula calculation; saving right after…",
+        )
+        .into();
+        return;
+    }
     let chosen = {
         let (mut c, _) = host.io_mut();
         if force_dialog || c.wb.path.is_none() {
@@ -1298,7 +1310,9 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             let is_closing = c.workspace.save_all_before_exit
                 || c.workspace.tab_close_confirm == Some(uid)
                 || c.workspace.pending_tab_closes.contains(&uid);
-            if !enabled || is_closing || (active && pivot_running) {
+            // A deferred Ctrl+S already owns this document's next save.
+            let deferred_manual = active && c.tasks.save_after_recalc;
+            if !enabled || is_closing || deferred_manual || (active && pivot_running) {
                 (active, false)
             } else {
                 let last_typing = a.last_typing_input;
@@ -1369,12 +1383,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     &mut kp_cache,
                     doc.state.audit.rev.len(),
                 );
+                let parked_deps = fresh_parked_deps(doc);
                 (
                     &mut doc.core.wb,
                     &mut doc.core.tasks,
                     doc.state.load.load_diag.as_ref(),
                     doc.core.doc_gen,
-                    doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()),
+                    parked_deps,
                 )
             }
         };
@@ -1493,7 +1508,76 @@ pub(crate) fn pause_close(host: &mut impl DocIoHost, uid: u64, error: Option<Str
     c.workspace.close_save_error = error;
 }
 
+fn fresh_parked_deps(
+    doc: &mut crate::doc_session::DocSession,
+) -> Option<std::sync::Arc<sheetcore::formula::deps::Deps>> {
+    if !doc.state.calc.deps_built {
+        return None;
+    }
+    if !doc.state.calc.pending_dep_updates.is_empty() {
+        if std::sync::Arc::strong_count(&doc.state.calc.deps) > 1 {
+            return None;
+        }
+        let pending = std::mem::take(&mut doc.state.calc.pending_dep_updates);
+        crate::recalc_sched::catch_up_graph(
+            std::sync::Arc::make_mut(&mut doc.state.calc.deps),
+            &doc.core.wb,
+            pending,
+        );
+    }
+    Some(doc.state.calc.deps.clone())
+}
+
+/// The active document's formulas are being calculated by a worker whose result is adopted into
+/// the live workbook (background incremental/full recalculation, open-time check or F9), or its
+/// dependency graph is still finishing / unwinding so starting a save now would downgrade to a
+/// full-workbook `recalc_all`.
+///
+/// Starting a save meanwhile would make the save worker recalculate the very same snapshot from
+/// scratch — doubling the CPU work of both — and, while that recalculating save is in flight,
+/// the already finished background result could not be adopted. Callers wait instead.
+pub(crate) fn active_calculation_in_flight(host: &impl DocIoHost) -> bool {
+    let (c, _) = host.io_ref();
+    if c.tasks.open_rx.is_some() {
+        return true;
+    }
+    let manual = c.doc.calc.manual_calc || c.wb.calc_manual;
+    if manual {
+        return false;
+    }
+    if c.doc.calc.bg_recalc_rx.is_some() {
+        return true;
+    }
+    c.tasks.has_pending_calculation(false)
+        && (c.doc.calc.bg_deps_rx.is_some()
+            || (c.doc.calc.deps_built
+                && !c.doc.calc.pending_dep_updates.is_empty()
+                && std::sync::Arc::strong_count(&c.doc.calc.deps) > 1))
+}
+
+/// Start a Ctrl+S that was deferred by [`active_calculation_in_flight`] once the calculation
+/// result has been adopted (the save then writes current caches without recalculating).
+fn resume_save_after_calculation<H: DocIoHost>(host: &mut H) {
+    let (pending, dirty, saving) = {
+        let (c, _) = host.io_ref();
+        (c.tasks.save_after_recalc, c.wb.dirty, c.tasks.saving.is_some())
+    };
+    if !pending {
+        return;
+    }
+    if !dirty {
+        host.io_mut().0.tasks.save_after_recalc = false;
+        return;
+    }
+    if saving || active_calculation_in_flight(host) {
+        return;
+    }
+    host.io_mut().0.tasks.save_after_recalc = false;
+    save(host, false);
+}
+
 pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    resume_save_after_calculation(host);
     if host.io_mut().0.workspace.tab_close_confirm.is_some() || host.has_resign_dialog() {
         return;
     }
@@ -1555,7 +1639,10 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
         }
     }
     let (c, _) = host.io_mut();
-    if c.workspace.save_all_before_exit || !c.workspace.pending_tab_closes.is_empty() {
+    if c.workspace.save_all_before_exit
+        || !c.workspace.pending_tab_closes.is_empty()
+        || c.tasks.save_after_recalc
+    {
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }
 }
@@ -1593,11 +1680,12 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     }
     let pre = {
         let (c, _) = host.io_mut();
-        let (has_reorder, saving, dirty, uid, original, signed, delegated, covers, requires_host) =
+        let (has_reorder, saving, parked_calc_busy, dirty, uid, original, signed, delegated, covers, requires_host) =
             match &c.workspace.tabs[idx] {
                 TabSlot::Active => (
                     c.tasks.reorder.is_some(),
                     c.tasks.saving.is_some(),
+                    false,
                     c.wb.dirty,
                     *c.doc_uid,
                     c.wb.path.clone(),
@@ -1609,6 +1697,10 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 TabSlot::Parked(doc) => (
                     doc.core.tasks.reorder.is_some(),
                     doc.core.tasks.saving.is_some(),
+                    doc.core.tasks.open_rx.is_some()
+                        || (!(doc.state.calc.manual_calc || doc.core.wb.calc_manual)
+                            && doc.core.tasks.has_pending_calculation(false)
+                            && doc.state.calc.bg_deps_rx.is_some()),
                     doc.core.wb.dirty,
                     doc.core.doc_uid,
                     doc.core.wb.path.clone(),
@@ -1640,7 +1732,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             } else {
                 PreAction::PollReorder
             }
-        } else if saving {
+        } else if saving || parked_calc_busy {
             PreAction::Return
         } else if !dirty {
             c.workspace
@@ -1769,7 +1861,19 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             }
             return;
         }
-        PreAction::Proceed { uid, original } => (uid, original),
+        PreAction::Proceed { uid, original } => {
+            if idx == active_tab && active_calculation_in_flight(host) {
+                // Let the running calculation land first; `advance_save_and_exit` retries every
+                // frame (60 ms) and the save then writes the adopted results without recalculating.
+                *host.io_mut().0.status = crate::i18n::pick(
+                    "正在完成公式计算，完成后自动保存…",
+                    "Finishing formula calculation; saving right after…",
+                )
+                .into();
+                return;
+            }
+            (uid, original)
+        }
     };
     let mut paths = other_document_paths(host, idx);
     // Choosing a rescue copy must never grant permission to overwrite the source.
@@ -1819,6 +1923,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     &mut kp_cache,
                     doc.state.audit.rev.len(),
                 );
+                let parked_deps = fresh_parked_deps(doc);
                 start_document_save(
                     &mut doc.core.wb,
                     &mut doc.core.tasks,
@@ -1827,7 +1932,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     &paths,
                     save_host_info,
                     doc.core.doc_gen,
-                    doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()),
+                    parked_deps,
                 )
             }
         };

@@ -141,7 +141,23 @@ try {
         "table_filters::tests::gen6_sheet_filter_undo_redo_cas_and_table_filter_independence",
         "cell_shift_patch::overlay::pivot_overlay_tests::overlay_preserves_sheet_filter_and_in_place_advanced_hidden_rows",
         "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows",
-        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows")
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows",
+        "formula::compiled::tests::external_book_formulas_share_templates_but_stay_unshared_on_save",
+        "formula::compiled::tests::lookup_summaries_list_only_key_and_result_lines",
+        "formula::deps::batch_and_lookup_tests::update_cells_batch_matches_per_cell_updates_and_full_build",
+        "formula::deps::batch_and_lookup_tests::hot_column_incremental_inserts_stay_sorted_and_queryable",
+        "formula::deps::batch_and_lookup_tests::vlookup_literal_index_tracks_only_key_and_result_columns",
+        "formula::deps::batch_and_lookup_tests::lookup_inside_its_own_table_is_not_a_self_reference",
+        "formula::deps::batch_and_lookup_tests::compound_today_formulas_skip_unrelated_edits_once_certified_for_the_day",
+        "formula::deps::batch_and_lookup_tests::cancellable_builds_stop_on_request_and_match_full_builds",
+        "formula::deps::batch_and_lookup_tests::compaction_drops_intervals_of_fully_unsubscribed_areas",
+        "formula::lookup_cache::tests::sharded_build_mu_allows_independent_columns_under_deadline",
+        "formula::lookup_cache::tests::cow_overlay_patch_compaction_and_xlookup_chinese_headers_preserve_semantics",
+        "formula::calc_sheet_tests::vlookup_virtual_table_if_choose_hstack_and_concat_keys",
+        "formula::calc_sheet_tests::match_desc_sorted_vs_unsorted_lookup_vec_and_xlookup_approx",
+        "formula::calc_sheet_tests::formula_key_col_persists_and_serial_cross_sheet_topo_order",
+        "formula::calc_sheet_tests::recalc_interactive_plan_with_viewport_updates_visible_cells_before_background",
+        "formula::value::tests::compare_text_fast_path_matches_collation_on_codes_and_punctuation")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -726,7 +742,14 @@ try {
         "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
         "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
-        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll")
+        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll",
+        "recalc_sched::tests::bulk_formula_fill_past_old_512_cliff_keeps_graph_and_stays_incremental",
+        "recalc_sched::tests::fast_recalc_cells_prioritizes_visible_viewport_when_closure_exceeds_sync_cap",
+        "document_tasks::partial_calc_tests::concurrent_edit_beside_a_dynamic_array_adopts_partially_and_reseeds_changed_spill",
+        "document_tasks::partial_calc_tests::partial_adoption_swaps_untainted_clean_cross_sheet_spills_in_o1",
+        "document_tests::save_and_exit_waits_for_in_flight_background_recalc_instead_of_recalculating_again",
+        "document_tests::ctrl_s_during_background_recalc_saves_once_the_result_is_adopted",
+        "document_tests::save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

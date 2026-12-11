@@ -917,6 +917,105 @@ fn save_and_exit_waits_for_dirty_background_documents_and_newer_edits() {
 }
 
 #[test]
+fn save_and_exit_waits_for_in_flight_background_recalc_instead_of_recalculating_again() {
+    let env = crate::test_env::TestEnv::new("save-exit-waits-bg-recalc");
+    let mut app = app();
+    let path = env.path("recalc.xlsx");
+    app.wb.path = Some(path.clone());
+    put(&mut app.wb, 31.0);
+    // A background recalculation for the pending edit is still running.
+    let (bg_tx, bg_rx) = mpsc::channel();
+    app.doc.calc.bg_recalc_rx = Some(bg_rx);
+    app.tasks.dirty_recalc_seeds.insert((0, 0, 0));
+    let ctx = egui::Context::default();
+    app.workspace.save_all_before_exit = true;
+    app.advance_save_and_exit(&ctx);
+    assert!(
+        !app.has_pending_save(),
+        "closing must not start a save that recalculates the snapshot the worker is calculating"
+    );
+    assert!(app.workspace.save_all_before_exit, "the close keeps waiting, it is not cancelled");
+    // The background result lands and is adopted: nothing is left to recalculate.
+    drop(bg_tx);
+    app.doc.calc.bg_recalc_rx = None;
+    app.tasks.dirty_recalc_seeds.clear();
+    app.advance_save_and_exit(&ctx);
+    assert!(app.has_pending_save());
+    assert!(!app.tasks.save_recalculating, "the save writes adopted results without recalculating");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut closed = false;
+    while app.workspace.save_all_before_exit && Instant::now() < deadline {
+        app.poll_save();
+        let output = ctx.run(Default::default(), |ctx| app.advance_save_and_exit(ctx));
+        closed |= output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::Close));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(closed && !app.has_pending_save());
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(31.0));
+}
+
+#[test]
+fn ctrl_s_during_background_recalc_saves_once_the_result_is_adopted() {
+    let env = crate::test_env::TestEnv::new("ctrl-s-waits-bg-recalc");
+    let mut app = app();
+    let path = env.path("deferred.xlsx");
+    app.wb.path = Some(path.clone());
+    put(&mut app.wb, 41.0);
+    let (bg_tx, bg_rx) = mpsc::channel();
+    app.doc.calc.bg_recalc_rx = Some(bg_rx);
+    crate::doc_io::save::save(&mut app, false);
+    assert!(!app.has_pending_save());
+    assert!(app.tasks.save_after_recalc);
+    let ctx = egui::Context::default();
+    app.advance_save_and_exit(&ctx);
+    assert!(!app.has_pending_save(), "still waiting for the background result");
+    drop(bg_tx);
+    app.doc.calc.bg_recalc_rx = None;
+    app.advance_save_and_exit(&ctx);
+    assert!(app.has_pending_save());
+    assert!(!app.tasks.save_after_recalc);
+    wait_for_background_saves(&mut app);
+    assert!(!app.wb.dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(41.0));
+}
+
+#[test]
+fn save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc() {
+    let env = crate::test_env::TestEnv::new("save-exit-waits-deps-unwind");
+    let mut app = app();
+    let path = env.path("deps-wait.xlsx");
+    app.wb.path = Some(path.clone());
+    put(&mut app.wb, 55.0);
+    app.wb.sheets[0].set(1, 0, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+    app.doc.calc.deps = std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&app.wb));
+    app.doc.calc.deps_built = true;
+    app.tasks.dirty_recalc_seeds.insert((0, 0, 0));
+    // Simulate a cancelled background worker still holding Arc<Deps> while a dep update is queued.
+    let worker_hold = app.doc.calc.deps.clone();
+    app.doc.calc.pending_dep_updates.push((0, 1, 0));
+
+    let ctx = egui::Context::default();
+    app.workspace.save_all_before_exit = true;
+    app.advance_save_and_exit(&ctx);
+    assert!(
+        !app.has_pending_save(),
+        "must wait for unwinding Arc<Deps> rather than falling back to full-workbook recalc"
+    );
+    drop(worker_hold);
+    app.advance_save_and_exit(&ctx);
+    assert!(app.has_pending_save(), "once Arc<Deps> is unique, save starts immediately with incremental deps");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.workspace.save_all_before_exit && Instant::now() < deadline {
+        app.poll_save();
+        let _ = ctx.run(Default::default(), |ctx| app.advance_save_and_exit(ctx));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.has_pending_save());
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(1, 0), Value::Number(110.0));
+}
+
+#[test]
 fn save_and_exit_stops_on_background_failure_and_preserves_dirty_workbook() {
     let mut app = app();
     let tx = delayed_save(&mut app, "background.xlsx");

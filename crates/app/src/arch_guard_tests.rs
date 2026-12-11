@@ -3960,6 +3960,7 @@ fn m5_migrated_families_and_visibility_boundary_ratchet() {
 const M6_BASE: &str = "c8000a033b98ead5669683e872611cf44a4d07b4";
 const M6_SELECTION: &str = "crates/app/src/selection_edit.rs";
 const M6_GUARDS: &str = "crates/app/src/arch_guard_tests.rs";
+const M6_RECALC_HOST: &str = "crates/app/src/recalc_sched.rs";
 
 #[derive(Debug)]
 struct M6Site {
@@ -3970,6 +3971,10 @@ struct M6Site {
 }
 
 fn m6_sites(src: &str, selection: bool) -> Vec<M6Site> {
+    m6_sites_with_options(src, selection, false)
+}
+
+fn m6_sites_with_options(src: &str, selection: bool, allow_core_recalc: bool) -> Vec<M6Site> {
     use TokenKind::*;
     let parsed = parse_production_source(src);
     let t = &parsed.tokens;
@@ -4068,7 +4073,15 @@ fn m6_sites(src: &str, selection: bool) -> Vec<M6Site> {
             | "push_tx" | "push_cow_batch" | "push_prepared" | "push_prepared_cow_batch")
             || ((name == "push" || name.starts_with("push_"))
                 && matches!(receiver, Some(Ident("undo" | "history" | "UndoStack"))));
-        let effect = name == "recalc" || name.starts_with("recalc_") || name.starts_with("recalculate")
+        let is_core_recalc_call = allow_core_recalc
+            && name.starts_with("recalc_")
+            && i >= 4
+            && kind(i - 4) == Some(Ident("sheetcore"))
+            && kind(i - 3) == Some(ColonColon)
+            && kind(i - 2) == Some(Ident("formula"))
+            && kind(i - 1) == Some(ColonColon);
+        let effect = (!is_core_recalc_call
+            && (name == "recalc" || name.starts_with("recalc_") || name.starts_with("recalculate")))
             || name == "broadcast" || name.starts_with("broadcast_") || name.starts_with("queue_or_broadcast_");
         if (undo && (method || ufcs)) || effect {
             record(find_matching_close(t, i + 1).unwrap_or(i), "manual undo, recalculation or broadcast");
@@ -4080,6 +4093,15 @@ fn m6_sites(src: &str, selection: bool) -> Vec<M6Site> {
 // Git returns zero-context ranges. An inserted call must fail even when the same
 // expression was removed from another impl, or a file's total stayed constant.
 fn m6_added_sites(before: &str, after: &str, diff: &str) -> Vec<M6Site> {
+    m6_added_sites_with_options(before, after, diff, false)
+}
+
+fn m6_added_sites_with_options(
+    before: &str,
+    after: &str,
+    diff: &str,
+    allow_core_recalc: bool,
+) -> Vec<M6Site> {
     fn range(text: &str) -> (usize, usize) {
         let (start, count) = text[1..].split_once(',').unwrap_or((&text[1..], "1"));
         let n: usize = count.parse().expect("git hunk length");
@@ -4091,10 +4113,10 @@ fn m6_added_sites(before: &str, after: &str, diff: &str) -> Vec<M6Site> {
         Some((range(parts.next().unwrap()), range(parts.next().unwrap())))
     }).collect();
     let mut old = HashMap::new();
-    for h in m6_sites(before, false) {
+    for h in m6_sites_with_options(before, false, allow_core_recalc) {
         *old.entry((h.first, h.owner, h.rule)).or_insert(0usize) += 1;
     }
-    m6_sites(after, false).into_iter().filter(|h| {
+    m6_sites_with_options(after, false, allow_core_recalc).into_iter().filter(|h| {
         let mut old_line = h.first;
         for &((_, old_end), (start, end)) in &hunks {
             if h.last < start { break; }
@@ -4226,13 +4248,14 @@ fn m6_guard_app_incremental_admission() {
         }
         if !path.ends_with(".rs") || m6_test_file(&root, path) { continue; }
         let src = fs::read_to_string(root.join(path)).expect("read changed Rust file");
+        let allow_core_recalc = path == M6_RECALC_HOST;
         let sites = if new {
-            m6_sites(&src, false)
+            m6_sites_with_options(&src, false, allow_core_recalc)
         } else {
             let old = m6_git(&root, &["show", &format!("{base}:{path}")]);
             let diff = m6_git(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--no-renames", "--unified=0", &base, "--", path]);
-            m6_added_sites(&old, &src, &diff)
+            m6_added_sites_with_options(&old, &src, &diff, allow_core_recalc)
         };
         for site in sites {
             failures.push(format!("{path}:{}: {}", site.first, site.rule));
@@ -4276,6 +4299,12 @@ fn m6_guard_rejects_raw_access_and_side_effects() {
     assert!(!m6_sites("fn bypass(app: &SheetApp) {}", true).is_empty());
     assert!(m6_test_module("#[cfg(test)] mod edit_contract_tests;", "edit_contract_tests"));
     assert!(!m6_test_module("mod feature_tests;", "feature_tests"));
+    // Narrow host exemption: only `sheetcore::formula::recalc_*` is permitted when `allow_core_recalc`
+    // is true (`recalc_sched.rs`); all other mutations, broadcasts, and non-core recalc calls stay rejected.
+    assert!(m6_sites_with_options("fn f() { sheetcore::formula::recalc_interactive_plan_with_viewport(wb); }", false, true).is_empty());
+    assert!(!m6_sites_with_options("fn f() { self.recalc_all_and_deps_adaptive(); }", false, true).is_empty());
+    assert!(!m6_sites_with_options("fn f() { wb.dirty = true; }", false, true).is_empty());
+    assert!(!m6_sites_with_options("fn f() { net.broadcast_sheet_meta(si, ops); }", false, true).is_empty());
 }
 
 #[test]

@@ -102,6 +102,109 @@ pub(crate) enum TemplateRefSummary {
     Complex,
 }
 
+/// The part of a `VLOOKUP`/`HLOOKUP` table a literal column/row index actually reads.
+///
+/// `VLOOKUP(key, Sheet2!A:Z, 3, FALSE)` only observes the first column (`A`, matched against
+/// `key`) and the result column (`C`); edits anywhere else in `B`, `D:Z` cannot change its
+/// value. Dependency tracking registers just those columns so unrelated edits in a wide table
+/// no longer dirty every lookup, and a lookup placed inside its own table (`=VLOOKUP(B2,B:Z,5,0)`
+/// in column `D`) is no longer mistaken for a self-reference that disables parallel scheduling.
+///
+/// Narrowing only applies to a static same-sheet rectangle whose width (height) is fixed under
+/// fill (both edges share the same absolute flag) and a literal integer index inside it; any
+/// other shape keeps the conservative whole-table dependency.
+pub(crate) struct LookupNarrowing<'a> {
+    pub a: &'a RefExpr,
+    pub b: &'a RefExpr,
+    /// Distance of the result column (row) from the first one, i.e. `index - 1`.
+    pub offset: i64,
+    /// `true` for `VLOOKUP` (narrow columns), `false` for `HLOOKUP` (narrow rows).
+    pub vertical: bool,
+}
+
+pub(crate) fn lookup_narrowing(id: super::FuncId, args: &[Node]) -> Option<LookupNarrowing<'_>> {
+    let vertical = match id {
+        super::FuncId::VLookup => true,
+        super::FuncId::HLookup => false,
+        _ => return None,
+    };
+    if !(3..=4).contains(&args.len()) {
+        return None;
+    }
+    let Node::Range(a, b) = &args[1] else {
+        return None;
+    };
+    if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
+        return None;
+    }
+    if let (Some(sa), Some(sb)) = (a.sheet.as_deref(), b.sheet.as_deref())
+        && !sa.eq_ignore_ascii_case(sb)
+    {
+        return None;
+    }
+    let Node::Number(index) = args[2] else {
+        return None;
+    };
+    if !index.is_finite() || index.fract() != 0.0 || index < 1.0 {
+        return None;
+    }
+    let (first, last, first_abs, last_abs) = if vertical {
+        (a.col, b.col, a.col_abs, b.col_abs)
+    } else {
+        (a.row, b.row, a.row_abs, b.row_abs)
+    };
+    if first_abs != last_abs || first > last || first < 0 {
+        return None;
+    }
+    let extent = (last - first + 1) as f64;
+    if index > extent {
+        return None;
+    }
+    Some(LookupNarrowing {
+        a,
+        b,
+        offset: index as i64 - 1,
+        vertical,
+    })
+}
+
+impl LookupNarrowing<'_> {
+    /// Template spans for the key line and (when distinct) the result line.
+    fn spans(&self) -> impl Iterator<Item = TemplateSpan> + '_ {
+        let (a, b) = (self.a, self.b);
+        let sheet: Option<Arc<str>> = a.sheet.as_deref().or(b.sheet.as_deref()).map(Arc::from);
+        let offsets = if self.offset == 0 { 0..1 } else { 0..2 };
+        offsets.map(move |i| {
+            let shift = if i == 0 { 0 } else { self.offset };
+            if self.vertical {
+                TemplateSpan {
+                    sheet: sheet.clone(),
+                    r1: a.row,
+                    c1: a.col + shift,
+                    r2: b.row,
+                    c2: a.col + shift,
+                    r1_abs: a.row_abs,
+                    c1_abs: a.col_abs,
+                    r2_abs: b.row_abs,
+                    c2_abs: a.col_abs,
+                }
+            } else {
+                TemplateSpan {
+                    sheet: sheet.clone(),
+                    r1: a.row + shift,
+                    c1: a.col,
+                    r2: a.row + shift,
+                    c2: b.col,
+                    r1_abs: a.row_abs,
+                    c1_abs: a.col_abs,
+                    r2_abs: a.row_abs,
+                    c2_abs: b.col_abs,
+                }
+            }
+        })
+    }
+}
+
 pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
     const MAX_SPANS: usize = 12;
     struct Acc {
@@ -219,6 +322,25 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                     } else {
                         acc.flags |= TEMPLATE_FLAG_HAS_OTHER_VOLATILE;
                     }
+                }
+                if let Some(narrow) = lookup_narrowing(id, args) {
+                    for (i, a) in args.iter().enumerate() {
+                        if i == 1 {
+                            continue;
+                        }
+                        walk(a, acc);
+                        if acc.complex {
+                            return;
+                        }
+                    }
+                    for span in narrow.spans() {
+                        if acc.spans.len() >= MAX_SPANS {
+                            acc.complex = true;
+                            return;
+                        }
+                        acc.spans.push(span);
+                    }
+                    return;
                 }
                 for a in args {
                     walk(a, acc);
@@ -473,6 +595,10 @@ impl TlsPtrCache {
 thread_local! {
     static RECENT: RefCell<RecentTemplates> = RefCell::new(RecentTemplates::default());
     static PTR_CACHE: RefCell<TlsPtrCache> = RefCell::new(TlsPtrCache::default());
+    /// One-slot handoff from `dependency_batch`'s scalar probe to the immediate `Calc` fallback
+    /// on the same thread for non-scalar formulas (`VLOOKUP`, `SUMIFS`, ...), avoiding a second
+    /// `relative_key_opts` scan without causing `Arc<Template>` refcount contention in `Deps::build`.
+    static EVAL_HANDOFF: RefCell<Option<PtrSlot>> = const { RefCell::new(None) };
 }
 
 fn parse_body(src: &str) -> Parsed {
@@ -490,7 +616,7 @@ fn template(src: &str, row: u32, col: u32) -> Option<Arc<Template>> {
         return None;
     }
     RECENT.with_borrow_mut(|recent| {
-        relative_key_opts(src, row, col, true, &mut recent.scratch)?;
+        relative_key_opts(src, row, col, true, true, &mut recent.scratch)?;
         let hash = fx_hash_one(recent.scratch.as_slice());
         if let Some(tpl) = recent.lookup_scratch(hash) {
             return Some(tpl);
@@ -558,7 +684,7 @@ fn resolve_compiled(src: &str, row: u32, col: u32) -> CachedCompiled {
 
     // 1. Lock-free 64-slot 2-way TLS relative cache -> global `rel_sh` BEFORE `exact_sh` (zero `Vec<u8>` clone on hit!)
     let rel_probe = RECENT.with_borrow_mut(|recent| {
-        if relative_key_opts(src, row, col, true, &mut recent.scratch).is_none() {
+        if relative_key_opts(src, row, col, true, true, &mut recent.scratch).is_none() {
             return None;
         }
         let hash = fx_hash_one(recent.scratch.as_slice());
@@ -759,6 +885,61 @@ pub(super) enum ScalarKind {
     CrossSheet,
 }
 
+/// Probe `formula` for direct projected-scalar evaluation; if it is non-scalar (or the probe
+/// defers to the full evaluator), move the resolved entry into `EVAL_HANDOFF` so the
+/// immediately following `with_eval_arc` call on the same thread reuses it with zero rescan.
+#[inline]
+pub(super) fn try_eval_scalar_arc<T>(
+    formula: &Arc<str>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> Option<T>,
+) -> Option<T> {
+    let compiled = resolve_compiled_arc(formula, row, col);
+    let out = match &compiled {
+        CachedCompiled::Exact(node, scalar, cross_scalar, _) => {
+            let kind = if *scalar {
+                ScalarKind::SameSheet
+            } else if *cross_scalar {
+                ScalarKind::CrossSheet
+            } else {
+                ScalarKind::None
+            };
+            if kind == ScalarKind::None {
+                None
+            } else {
+                visit(node, 0, 0, kind)
+            }
+        }
+        CachedCompiled::Shifted { template, dr, dc } => {
+            let kind = if template.scalar {
+                ScalarKind::SameSheet
+            } else if template.cross_sheet_scalar {
+                ScalarKind::CrossSheet
+            } else {
+                ScalarKind::None
+            };
+            if kind == ScalarKind::None {
+                None
+            } else {
+                visit(&template.node, *dr, *dc, kind)
+            }
+        }
+        CachedCompiled::Err(_) => None,
+    };
+    if out.is_none() {
+        let ptr = Arc::as_ptr(formula) as *const u8 as usize;
+        EVAL_HANDOFF.with_borrow_mut(|slot| {
+            *slot = Some(PtrSlot {
+                ptr,
+                weak: Arc::downgrade(formula),
+                entry: compiled,
+            });
+        });
+    }
+    out
+}
+
 /// Single-lookup evaluation dispatch: avoids scanning `src` twice for `scalar_at` + `with_node`,
 /// and lets callers fast-evaluate both same-sheet and cross-sheet scalar expressions.
 #[inline]
@@ -768,7 +949,15 @@ pub(super) fn with_eval_arc<T>(
     col: u32,
     visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> T,
 ) -> Result<T, ErrKind> {
-    match resolve_compiled_arc(formula, row, col) {
+    let ptr = Arc::as_ptr(formula) as *const u8 as usize;
+    let handoff = EVAL_HANDOFF.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|s| s.ptr == ptr && s.weak.strong_count() > 0) {
+            slot.take().map(|s| s.entry)
+        } else {
+            None
+        }
+    });
+    match handoff.unwrap_or_else(|| resolve_compiled_arc(formula, row, col)) {
         CachedCompiled::Exact(node, scalar, cross_scalar, _) => {
             let kind = if scalar {
                 ScalarKind::SameSheet
@@ -1141,14 +1330,14 @@ fn strip_xlfn_prefix(word: &str) -> Option<&str> {
 }
 
 #[inline]
-fn scan_quoted_ident(bytes: &[u8], start: usize) -> Option<usize> {
+fn scan_quoted_ident(bytes: &[u8], start: usize, allow_book: bool) -> Option<usize> {
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
     let mut j = start + 1;
     loop {
         let &b = bytes.get(j)?;
-        if b == b'[' || b == b']' {
+        if (b == b'[' || b == b']') && !allow_book {
             return None;
         }
         if b == b'\'' {
@@ -1176,17 +1365,21 @@ pub(crate) fn encode_relative_formula_key(
     if body.is_empty() || body.len() > MAX_SOURCE {
         return None;
     }
-    relative_key_opts(body, row, col, true, out)
+    // Shared-formula grouping on save keeps external-workbook references unshared.
+    relative_key_opts(body, row, col, true, false, out)
 }
 
 /// Encode fill formulas with relative R1C1 offsets, supporting whitespace, string literals,
 /// TRUE/FALSE, scientific notation, cross-sheet qualifiers (`Sheet!`, `'My Sheet'!`, 3D),
-/// whole-column (`A:C`) and whole-row (`1:3`) references.
+/// whole-column (`A:C`) and whole-row (`1:3`) references. With `allow_book`, external-workbook
+/// qualifiers (`[1]Sheet1!`, `'[Book.xlsx]My Sheet'!`) are encoded verbatim as well, so a
+/// filled `=VLOOKUP(A2,[1]Prices!$A:$D,3,FALSE)` column shares one parsed template.
 fn relative_key_opts(
     src: &str,
     row: u32,
     col: u32,
     extended: bool,
+    allow_book: bool,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let bytes = src.as_bytes();
@@ -1247,12 +1440,12 @@ fn relative_key_opts(
                 return None;
             }
             let start = i;
-            let mut end = scan_quoted_ident(bytes, start)?;
+            let mut end = scan_quoted_ident(bytes, start, allow_book)?;
             let mut is_3d = false;
             if bytes.get(end) == Some(&b':') {
                 is_3d = true;
                 if bytes.get(end + 1) == Some(&b'\'') {
-                    end = scan_quoted_ident(bytes, end + 1)?;
+                    end = scan_quoted_ident(bytes, end + 1, allow_book)?;
                 } else {
                     let s2 = end + 1;
                     let mut j = s2;
@@ -1279,6 +1472,44 @@ fn relative_key_opts(
             out.extend_from_slice(&bytes[start..i]);
             after_bang = true;
             after_3d_or_book_bang = is_3d || has_book;
+            was_ref = false;
+            continue;
+        }
+
+        // 3b. Unquoted external-workbook qualifier `[1]Sheet1!` / `[Book.xlsx]Sheet1!`
+        // (template cache only). Structured references never reach here: an identifier
+        // followed by `[` is rejected below, and table formulas are expanded beforehand.
+        if byte == b'[' {
+            if !allow_book || !extended || need_ref || after_bang {
+                return None;
+            }
+            let start = i;
+            let close = i + 1 + bytes[i + 1..].iter().position(|&b| b == b']')?;
+            if close == i + 1
+                || bytes[i + 1..close]
+                    .iter()
+                    .any(|&b| matches!(b, b'[' | b'\'' | b'"'))
+            {
+                return None;
+            }
+            let name_start = close + 1;
+            let mut j = name_start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'_' | b'.')
+                    || bytes[j] >= 0x80)
+            {
+                j += 1;
+            }
+            if j == name_start || bytes.get(j) != Some(&b'!') {
+                return None;
+            }
+            i = j + 1;
+            out.push(5);
+            out.extend_from_slice(&(i - start).to_le_bytes());
+            out.extend_from_slice(&bytes[start..i]);
+            after_bang = true;
+            after_3d_or_book_bang = true;
             was_ref = false;
             continue;
         }
@@ -1724,5 +1955,61 @@ mod tests {
             assert_eq!(value, FValue::Number(-f64::from(r + 1).powi(2) + 0.02));
         }
         assert!(scalar_at("'Other'!A1+1", 0, 0).is_none());
+    }
+
+    #[test]
+    fn external_book_formulas_share_templates_but_stay_unshared_on_save() {
+        let (mut k1, mut k2) = (Vec::new(), Vec::new());
+        assert!(relative_key_opts("VLOOKUP(A2,[1]Prices!$A$1:$D$99,3,FALSE)", 1, 4, true, true, &mut k1).is_some());
+        assert!(relative_key_opts("VLOOKUP(A3,[1]Prices!$A$1:$D$99,3,FALSE)", 2, 4, true, true, &mut k2).is_some());
+        assert_eq!(k1, k2);
+        assert!(relative_key_opts("VLOOKUP(A3,[2]Prices!$A$1:$D$99,3,FALSE)", 2, 4, true, true, &mut k2).is_some());
+        assert_ne!(k1, k2);
+        assert!(
+            relative_key_opts("VLOOKUP(A3,'[Book 1.xlsx]My Prices'!$A$1:$D$9,3,0)", 2, 4, true, true, &mut k1)
+                .is_some()
+        );
+        // Save-time shared-formula grouping and structured references are unchanged.
+        assert!(relative_key_opts("VLOOKUP(A3,[1]Prices!$A$1:$D$99,3,FALSE)", 2, 4, true, false, &mut k2).is_none());
+        assert!(encode_relative_formula_key("=VLOOKUP(A3,[1]Prices!$A$1:$D$99,3,FALSE)", 2, 4, &mut k2).is_none());
+        assert!(relative_key_opts("SUM(Table1[Amount])", 2, 4, true, true, &mut k2).is_none());
+        assert!(relative_key_opts("[1]!Rate*A2", 1, 4, true, true, &mut k2).is_none());
+        let key_row = |src: &str, row: u32| {
+            with_shifted(src, row, 4, |node, dr, _| match node {
+                Node::Func(_, args) => match &args[0] {
+                    Node::Ref(r) if !r.row_abs => r.row + dr,
+                    _ => -1,
+                },
+                _ => -1,
+            })
+            .unwrap()
+        };
+        assert_eq!(key_row("VLOOKUP(A2,[1]Prices!$A$1:$D$99,3,FALSE)", 1), 1);
+        assert_eq!(key_row("VLOOKUP(A9,[1]Prices!$A$1:$D$99,3,FALSE)", 8), 8);
+    }
+
+    #[test]
+    fn lookup_summaries_list_only_key_and_result_lines() {
+        let spans = |src: &str, row: u32, col: u32| {
+            with_shifted(src, row, col, |node, dr, dc| match summarize_template_refs(node) {
+                TemplateRefSummary::Simple { spans, .. } => {
+                    spans.iter().map(|s| s.resolve(dr, dc)).collect::<Vec<_>>()
+                }
+                TemplateRefSummary::Complex => Vec::new(),
+            })
+            .unwrap()
+        };
+        let v = spans("VLOOKUP(A2,Data!$B$1:$Z$500,4,FALSE)", 1, 0);
+        assert_eq!(v, vec![(1, 0, 1, 0), (0, 1, 499, 1), (0, 4, 499, 4)]);
+        // Relative tables shift with the cell; index 1 keeps only the key column.
+        let v = spans("VLOOKUP(A7,C7:F20,1)", 6, 7);
+        assert_eq!(v, vec![(6, 0, 6, 0), (6, 2, 19, 2)]);
+        let v = spans("HLOOKUP(5,$A$1:$K$9,3,0)", 0, 12);
+        assert_eq!(v, vec![(0, 0, 0, 10), (2, 0, 2, 10)]);
+        // Out-of-range, computed or mixed-anchor indexes keep the whole table.
+        assert_eq!(spans("VLOOKUP(A2,B1:C9,3,FALSE)", 1, 0)[1], (0, 1, 8, 2));
+        assert_eq!(spans("VLOOKUP(A2,B1:C9,1+1,FALSE)", 1, 0)[1], (0, 1, 8, 2));
+        assert_eq!(spans("VLOOKUP(A2,$B1:C9,2,FALSE)", 1, 0)[1], (0, 1, 8, 2));
+        assert_eq!(spans("VLOOKUP(A2,B1:C9,2.5,FALSE)", 1, 0)[1], (0, 1, 8, 2));
     }
 }

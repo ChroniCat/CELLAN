@@ -348,7 +348,14 @@ impl SheetApp {
             match sheetcore::formula::parse(expr) {
                 Ok(node) => {
                     candidate_formula = Some(buf);
-                    let mut calc = sheetcore::formula::Calc::new(wb);
+                    // With no calculation pending every cached value is current, so evaluate the
+                    // candidate against caches instead of recursively recomputing every formula it
+                    // reaches (e.g. a VLOOKUP over a formula column) on the UI thread.
+                    let mut calc = if wb.calc_pending {
+                        sheetcore::formula::Calc::new(wb)
+                    } else {
+                        sheetcore::formula::Calc::new_cached(wb)
+                    };
                     match calc.eval_node_at(&node, sheet_idx, (r, c)) {
                         sheetcore::formula::FValue::Empty => Value::Empty,
                         sheetcore::formula::FValue::Number(n) => Value::Number(n),
@@ -843,9 +850,11 @@ impl SheetApp {
                     }
                 }
             }
+            let table_column_renamed = renamed.is_some();
             if let Some((old_col, new_col)) = renamed {
                 self.status = format!("已重命名表格列：{old_col} → {new_col}");
-                self.recalc_all_async();
+                // Structured references across the workbook were rewritten: rebuild the graph
+                // once below instead of also launching a blocking F9-style recalculation.
             }
             self.wb.dirty = true;
             let key = (self.sheet_idx, r, c);
@@ -934,9 +943,7 @@ impl SheetApp {
                     self.flush_pending_dep_updates();
                     self.ensure_deps_ready_or_bg();
                     if self.doc.calc.deps_built {
-                        for &tk in &touched_keys {
-                            self.update_dependency(tk);
-                        }
+                        crate::recalc_sched::update_dependencies_batch(self, &touched_keys);
                         deps_updated = true;
                     }
                 }
@@ -971,6 +978,7 @@ impl SheetApp {
                 }
             }
             self.release_lock();
+            let table_grew = table_grew || table_column_renamed;
             if table_grew { self.recalc_all_and_deps_adaptive(); }
             else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
@@ -988,9 +996,7 @@ impl SheetApp {
                         self.doc.calc.open_edited_keys_overflow = true;
                     }
                     if !deps_updated {
-                        for &tk in &touched_keys {
-                            self.update_dependency(tk);
-                        }
+                        crate::recalc_sched::update_dependencies_batch(self, &touched_keys);
                     }
                     self.tasks.dirty_recalc_seeds.extend(touched_keys.iter().copied());
                     self.wb.calc_pending = true;
@@ -1004,9 +1010,7 @@ impl SheetApp {
                         self.doc.calc.open_edited_keys_overflow = true;
                     }
                     if self.doc.calc.deps_built && !deps_updated {
-                        for &tk in &touched_keys {
-                            self.update_dependency(tk);
-                        }
+                        crate::recalc_sched::update_dependencies_batch(self, &touched_keys);
                     }
                     self.request_silent_bg_recalc();
                 }

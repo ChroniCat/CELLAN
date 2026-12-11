@@ -328,6 +328,14 @@ pub(crate) struct DocCalcState {
     pub(crate) open_edited_keys_overflow: bool,
     /// 后台重算连续编辑防饥饿起点
     pub(crate) bg_recalc_first_dirty: Option<Instant>,
+    /// Clock serial captured when an incremental background wave was dispatched while the graph
+    /// still owed the day's `TODAY()` refresh. Certified on the graph only if that wave's result
+    /// is adopted in full, so same-day edits stop cascading into `=TODAY()-B2`-style formulas.
+    pub(crate) bg_recalc_today_serial: Option<f64>,
+    /// Most recent visible grid cell bounds `(sheet_idx, r1, r2, c1, c2)` painted on screen,
+    /// forwarded to `recalc_interactive_plan_with_deadline_and_viewport` so on-screen formulas
+    /// update synchronously within the frame budget even when thousands of off-screen cells are dirty.
+    pub(crate) last_viewport: Option<(usize, u32, u32, u32, u32)>,
     /// 异步单变量求解结果回传通道
     pub(crate) bg_goal_seek_rx: Option<Receiver<(u64, usize, u32, u32, u32, u32, Result<f64, String>)>>,
 }
@@ -350,6 +358,8 @@ impl DocCalcState {
             open_edited_keys: Vec::new(),
             open_edited_keys_overflow: false,
             bg_recalc_first_dirty: None,
+            bg_recalc_today_serial: None,
+            last_viewport: None,
             bg_goal_seek_rx: None,
         }
     }

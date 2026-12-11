@@ -189,6 +189,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod m4_e2e_invariant_tests;
 #[cfg(test)] mod interaction_contract_tests;
 #[cfg(test)] mod perf_stateful_workflow_tests;
+#[cfg(test)] mod perf_vlookup_e2e_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -14579,6 +14580,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
 
     fn commit_edit_before_close(&mut self, ctx: &egui::Context) { SheetApp::commit_edit_before_close(self, ctx); }
     fn advance_save_and_exit(&mut self, ctx: &egui::Context) { SheetApp::advance_save_and_exit(self, ctx); }
+    fn start_silent_recalc(&mut self, ctx: &egui::Context) { SheetApp::start_silent_recalc(self, ctx); }
     fn recalc_async(&mut self, sheet: Option<usize>) { SheetApp::recalc_async(self, sheet); }
     fn save(&mut self, force_dialog: bool) { SheetApp::save(self, force_dialog); }
 }

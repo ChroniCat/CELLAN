@@ -1103,6 +1103,7 @@ fn scan_formula_for_links(
     col: u32,
     f: &str,
     matchers: &[LinkNameMatcher],
+    all_matchers_have_dot: bool,
     filters: &mut [BookFilter],
     depends_on_full_path: &mut bool,
 ) {
@@ -1115,10 +1116,19 @@ fn scan_formula_for_links(
     let prefix = &f[..last_bang];
     let has_bracket_before_bang = bytes[..last_bang].contains(&b'[');
     if !has_bracket_before_bang {
-        if !formula_mentions_any_link_name(prefix, matchers) {
+        // Unbracketed external link names (e.g. `Book.xlsx!Sheet!A1`) must match at least one
+        // registered link filename. When every link filename contains `.` (99.9% of saved files),
+        // any cross-sheet formula like `=VLOOKUP(A2, Sheet2!A:D, 3, FALSE)` with no `.` before `!`
+        // can be rejected in a single byte scan without allocating `to_lowercase()` per row.
+        if (all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
+            || !formula_mentions_any_link_name(prefix, matchers)
+        {
             return;
         }
-    } else if !has_bracketed_book_token(f) && !formula_mentions_any_link_name(prefix, matchers) {
+    } else if !has_bracketed_book_token(f)
+        && ((all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
+            || !formula_mentions_any_link_name(prefix, matchers))
+    {
         return;
     }
     let raw = f.strip_prefix('=').unwrap_or(f);
@@ -1437,6 +1447,8 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
     // 2. Scan only missed sheets without holding the global cache lock.
     if !missed_sheets.is_empty() {
         let matchers = link_matchers.get_or_insert_with(|| build_link_matchers(wb));
+        let all_matchers_have_dot =
+            !matchers.is_empty() && matchers.iter().all(|m| m.lower.contains('.'));
         let mut computed: Vec<(SheetLinkFilterKey, bool, Option<Vec<BookFilter>>)> =
             Vec::with_capacity(missed_sheets.len());
         for (si, cache_key) in missed_sheets {
@@ -1453,6 +1465,7 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
                         cref.col,
                         f,
                         matchers,
+                        all_matchers_have_dot,
                         &mut sheet_filters,
                         &mut depends_on_full_path,
                     );
@@ -1486,8 +1499,9 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
                 &mut link_matchers,
                 &mut filters,
                 |matchers, out, dep| {
+                    let all_dot = !matchers.is_empty() && matchers.iter().all(|m| m.lower.contains('.'));
                     for_each_dv_cf_bang_formula(sheet, |f| {
-                        scan_formula_for_links(wb, 0, 0, f, matchers, out, dep);
+                        scan_formula_for_links(wb, 0, 0, f, matchers, all_dot, out, dep);
                     });
                 },
             );
@@ -1511,9 +1525,10 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
             &mut link_matchers,
             &mut filters,
             |matchers, out, dep| {
+                let all_dot = !matchers.is_empty() && matchers.iter().all(|m| m.lower.contains('.'));
                 for (_, _, refers) in &wb.names {
                     if refers.as_bytes().contains(&b'!') {
-                        scan_formula_for_links(wb, 0, 0, refers, matchers, out, dep);
+                        scan_formula_for_links(wb, 0, 0, refers, matchers, all_dot, out, dep);
                     }
                 }
             },

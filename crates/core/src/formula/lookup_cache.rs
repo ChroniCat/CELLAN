@@ -47,6 +47,7 @@ impl LookupKey {
     /// Legacy exact lookup key (`VLOOKUP` / `HLOOKUP` / `MATCH`):
     /// coerces `FValue::Empty` lookup values to `0.0` (`Number(0)`) so blank lookup keys match `0`
     /// and never match blank (`LookupKey::Empty`) table entries (LR-2).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_fvalue_legacy(v: &FValue) -> Self {
         match v {
@@ -58,6 +59,19 @@ impl LookupKey {
 }
 
 #[inline]
+pub(crate) fn lowercase_str_to_arc(s: &str) -> Arc<str> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
+        return Arc::from(s);
+    }
+    if s.is_ascii() {
+        let mut owned = s.to_owned();
+        owned.make_ascii_lowercase();
+        Arc::from(owned)
+    } else {
+        Arc::from(s.to_lowercase())
+    }
+}
+
 pub(crate) fn lowercase_arc(s: &Arc<str>) -> Arc<str> {
     if s.is_ascii() {
         if !s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -153,90 +167,253 @@ impl Positions {
     }
 }
 
+#[inline]
+pub(crate) fn with_lowercased_str<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 256 {
+        let mut buf = [0u8; 256];
+        let mut has_upper = false;
+        let mut is_ascii = true;
+        for (d, &b) in buf.iter_mut().zip(bytes) {
+            if b >= 0x80 {
+                is_ascii = false;
+                break;
+            }
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+                *d = b + 32;
+            } else {
+                *d = b;
+            }
+        }
+        if is_ascii {
+            if !has_upper {
+                return f(s);
+            }
+            // Safety: ASCII case folding preserves UTF-8 validity identically.
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            return f(lower);
+        }
+    } else if s.is_ascii() {
+        if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        let owned = s.to_ascii_lowercase();
+        return f(&owned);
+    }
+    if !s.contains('Σ') && !s.chars().any(char::is_uppercase) {
+        return f(s);
+    }
+    let owned = s.to_lowercase();
+    f(&owned)
+}
+
+#[inline]
+fn is_pure_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
+}
+
+#[inline]
+fn is_modern_special_char(c: char) -> bool {
+    !c.is_ascii() && !is_pure_cjk_ideograph(c)
+}
+
+/// Classify a lowercased text entry for XLOOKUP/XMATCH width/linguistic equivalence:
+/// returns `(has_modern_special, is_ascii_foldable_wide)`.
+/// - Pure ASCII: `(false, false)`
+/// - Pure CJK + ASCII (e.g. `"订单号"`, `"北京市A01"`): `(false, false)`
+/// - CJK + fullwidth punctuation (e.g. `"金额（元）"`): `(true, false)` — cannot match pure-ASCII query!
+/// - Non-ASCII without CJK (e.g. `"ＡＢＣ"`, `"ß"`, `"ﬁ"`): `(true, true)` — may match pure-ASCII query!
+#[inline]
+fn classify_text_for_modern(s: &str) -> (bool, bool) {
+    if s.is_ascii() {
+        return (false, false);
+    }
+    let mut has_special = false;
+    let mut has_cjk = false;
+    for c in s.chars() {
+        if c.is_ascii() {
+            continue;
+        }
+        if is_pure_cjk_ideograph(c) {
+            has_cjk = true;
+        } else {
+            has_special = true;
+        }
+    }
+    (has_special, has_special && !has_cjk)
+}
+
+/// If `s` contains only ASCII and fullwidth-ASCII (`！..～`, `　`), fold to lowercase ASCII
+/// without any OS `LCMapStringEx` call. Returns `None` if `s` has any other non-ASCII char.
+fn try_fold_fullwidth_to_ascii(s: &str) -> Option<String> {
+    if s.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            '　' => out.push(' '),
+            '！'..='～' => {
+                let ascii = (c as u32 - 0xFEE0) as u8 as char;
+                out.push(ascii.to_ascii_lowercase());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LookupMap {
-    positions: FxHashMap<LookupKey, Positions>,
-    has_non_ascii: bool,
-    // Built only for modern lookups that need linguistic equivalence. Retaining both
-    // ends preserves first/last-match order across differently spelled source keys.
+struct LookupBase {
+    numbers: FxHashMap<u64, Positions>,
+    texts: FxHashMap<Arc<str>, Positions>,
+    bools: [Option<Positions>; 2],
+    empty: Option<Positions>,
+    errors: FxHashMap<u8, Positions>,
+    has_modern_special: bool,
+    has_ascii_foldable_wide: bool,
     modern_text: OnceLock<Arc<FxHashMap<Vec<u8>, (usize, usize)>>>,
 }
 
-impl LookupMap {
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { positions: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher), ..Self::default() }
+impl LookupBase {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            numbers: FxHashMap::default(),
+            texts: FxHashMap::with_capacity_and_hasher(cap.min(1024), FxBuildHasher),
+            ..Self::default()
+        }
     }
 
-    fn modern_text_positions(&self, key: &LookupKey) -> Option<(usize, usize)> {
-        let LookupKey::Text(text) = key else { return None; };
-        if !self.has_non_ascii && text.is_ascii() { return None; }
-        let normalized = self.modern_text.get_or_init(|| {
-            let mut map = FxHashMap::default();
-            for (key, rows) in &self.positions {
-                if let LookupKey::Text(value) = key {
-                    let bounds = map.entry(crate::collate::formula_text_key(value, true))
-                        .or_insert((rows.first(), rows.last()));
-                    bounds.0 = bounds.0.min(rows.first());
-                    bounds.1 = bounds.1.max(rows.last());
+    pub(crate) fn with_typed_capacity(num_cap: usize, text_cap: usize) -> Self {
+        Self {
+            numbers: if num_cap > 0 {
+                FxHashMap::with_capacity_and_hasher(num_cap, FxBuildHasher)
+            } else {
+                FxHashMap::default()
+            },
+            texts: if text_cap > 0 {
+                FxHashMap::with_capacity_and_hasher(text_cap, FxBuildHasher)
+            } else {
+                FxHashMap::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.numbers.len()
+            + self.texts.len()
+            + usize::from(self.bools[0].is_some())
+            + usize::from(self.bools[1].is_some())
+            + usize::from(self.empty.is_some())
+            + self.errors.len()
+    }
+
+    #[inline]
+    fn insert_next(&mut self, key: LookupKey, pos: u32) {
+        match key {
+            LookupKey::Empty => match &mut self.empty {
+                Some(p) => p.push_sorted(pos),
+                None => self.empty = Some(Positions::One(pos)),
+            },
+            LookupKey::Bool(b) => match &mut self.bools[usize::from(b)] {
+                Some(p) => p.push_sorted(pos),
+                None => self.bools[usize::from(b)] = Some(Positions::One(pos)),
+            },
+            LookupKey::Number(bits) => match self.numbers.get_mut(&bits) {
+                Some(p) => p.push_sorted(pos),
+                None => {
+                    self.numbers.insert(bits, Positions::One(pos));
+                }
+            },
+            LookupKey::Text(text) => {
+                let (spec, wide_ascii) = classify_text_for_modern(&text);
+                if spec {
+                    self.has_modern_special = true;
+                }
+                if wide_ascii {
+                    self.has_ascii_foldable_wide = true;
+                }
+                if spec || self.has_ascii_foldable_wide {
+                    self.modern_text.take();
+                }
+                match self.texts.get_mut(&text) {
+                    Some(p) => p.push_sorted(pos),
+                    None => {
+                        self.texts.insert(text, Positions::One(pos));
+                    }
                 }
             }
-            Arc::new(map)
-        });
-        normalized.get(&crate::collate::formula_text_key(text, true)).copied()
-    }
-
-    #[inline]
-    pub(crate) fn get_first(&self, key: &LookupKey) -> Option<usize> {
-        self.modern_text_positions(key).map(|p| p.0).or_else(|| self.positions.get(key).map(Positions::first))
-    }
-
-    #[inline]
-    pub(crate) fn get_last(&self, key: &LookupKey) -> Option<usize> {
-        self.modern_text_positions(key).map(|p| p.1).or_else(|| self.positions.get(key).map(Positions::last))
-    }
-
-    /// Legacy exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key to `0.0`
-    /// and never matches blank (`LookupKey::Empty`) table cells (LR-2).
-    #[inline]
-    pub(crate) fn get_first_legacy(&self, v: &FValue) -> Option<usize> {
-        let key = LookupKey::from_fvalue_legacy(v);
-        debug_assert!(!matches!(key, LookupKey::Empty));
-        self.positions.get(&key).map(Positions::first)
-    }
-
-    #[cfg(test)]
-    /// Legacy reverse exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key
-    /// to `0.0` and never matches blank (`LookupKey::Empty`) table cells (LR-2).
-    #[inline]
-    pub(crate) fn get_last_legacy(&self, v: &FValue) -> Option<usize> {
-        let key = LookupKey::from_fvalue_legacy(v);
-        debug_assert!(!matches!(key, LookupKey::Empty));
-        self.positions.get(&key).map(Positions::last)
-    }
-
-    #[inline]
-    pub(crate) fn insert_next(&mut self, key: LookupKey, pos: u32) {
-        if let LookupKey::Text(text) = &key {
-            self.has_non_ascii |= !text.is_ascii();
-            self.modern_text.take();
-        }
-        match self.positions.get_mut(&key) {
-            Some(existing) => existing.push_sorted(pos),
-            None => {
-                self.positions.insert(key, Positions::One(pos));
-            }
+            LookupKey::Error(e) => match self.errors.get_mut(&e) {
+                Some(p) => p.push_sorted(pos),
+                None => {
+                    self.errors.insert(e, Positions::One(pos));
+                }
+            },
         }
     }
 
     fn remove_pos(&mut self, key: &LookupKey, pos: u32) {
-        if matches!(key, LookupKey::Text(_)) { self.modern_text.take(); }
-        let empty = match self.positions.get_mut(key) {
-            Some(existing) => existing.remove_pos(pos),
-            None => false,
-        };
-        if empty {
-            self.positions.remove(key);
+        match key {
+            LookupKey::Empty => {
+                if self.empty.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    self.empty = None;
+                }
+            }
+            LookupKey::Bool(b) => {
+                let slot = &mut self.bools[usize::from(*b)];
+                if slot.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    *slot = None;
+                }
+            }
+            LookupKey::Number(bits) => {
+                if self.numbers.get_mut(bits).is_some_and(|p| p.remove_pos(pos)) {
+                    self.numbers.remove(bits);
+                }
+            }
+            LookupKey::Text(text) => {
+                if !text.is_ascii() || self.has_ascii_foldable_wide {
+                    self.modern_text.take();
+                }
+                if self.texts.get_mut(text).is_some_and(|p| p.remove_pos(pos)) {
+                    self.texts.remove(text);
+                }
+            }
+            LookupKey::Error(e) => {
+                if self.errors.get_mut(e).is_some_and(|p| p.remove_pos(pos)) {
+                    self.errors.remove(e);
+                }
+            }
         }
+    }
+
+    fn build_modern_text(&self) -> Arc<FxHashMap<Vec<u8>, (usize, usize)>> {
+        self.modern_text
+            .get_or_init(|| {
+                let include_ascii = self.has_ascii_foldable_wide;
+                let mut map = FxHashMap::default();
+                for (value, rows) in &self.texts {
+                    if !include_ascii && value.is_ascii() {
+                        continue;
+                    }
+                    let bounds = map
+                        .entry(crate::collate::formula_text_key(value, true))
+                        .or_insert((rows.first(), rows.last()));
+                    bounds.0 = bounds.0.min(rows.first());
+                    bounds.1 = bounds.1.max(rows.last());
+                }
+                Arc::new(map)
+            })
+            .clone()
     }
 
     fn heap_bytes(&self) -> usize {
@@ -244,18 +421,610 @@ impl LookupMap {
             m.capacity() * (std::mem::size_of::<(Vec<u8>, (usize, usize))>() + 2)
                 + m.keys().map(Vec::capacity).sum::<usize>()
         });
-        modern_bytes + self.positions.capacity() * (std::mem::size_of::<(LookupKey, Positions)>() + 2)
+        let num_bytes = self.numbers.capacity()
+            * (std::mem::size_of::<(u64, Positions)>() + 2)
             + self
-                .positions
+                .numbers
+                .values()
+                .map(Positions::extra_heap_bytes)
+                .sum::<usize>();
+        let text_bytes = self.texts.capacity()
+            * (std::mem::size_of::<(Arc<str>, Positions)>() + 2)
+            + self
+                .texts
                 .iter()
-                .map(|(k, v)| {
-                    let kb = match k {
-                        LookupKey::Text(s) => s.len(),
-                        _ => 0,
-                    };
-                    kb + v.extra_heap_bytes()
-                })
+                .map(|(k, v)| k.len() + v.extra_heap_bytes())
+                .sum::<usize>();
+        let err_bytes = self.errors.capacity()
+            * (std::mem::size_of::<(u8, Positions)>() + 2)
+            + self
+                .errors
+                .values()
+                .map(Positions::extra_heap_bytes)
+                .sum::<usize>();
+        modern_bytes + num_bytes + text_bytes + err_bytes
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LookupOverlay {
+    numbers: FxHashMap<u64, Option<Positions>>,
+    texts: FxHashMap<Arc<str>, Option<Positions>>,
+    bools: [Option<Option<Positions>>; 2],
+    empty: Option<Option<Positions>>,
+    errors: FxHashMap<u8, Option<Positions>>,
+    has_modern_special: bool,
+    has_ascii_foldable_wide: bool,
+    touched_non_ascii_text: bool,
+}
+
+impl LookupOverlay {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.numbers.is_empty()
+            && self.texts.is_empty()
+            && self.bools[0].is_none()
+            && self.bools[1].is_none()
+            && self.empty.is_none()
+            && self.errors.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.numbers.len()
+            + self.texts.len()
+            + usize::from(self.bools[0].is_some())
+            + usize::from(self.bools[1].is_some())
+            + usize::from(self.empty.is_some())
+            + self.errors.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.numbers.capacity() * (std::mem::size_of::<(u64, Option<Positions>)>() + 2)
+            + self.texts.capacity() * (std::mem::size_of::<(Arc<str>, Option<Positions>)>() + 2)
+            + self
+                .texts
+                .iter()
+                .map(|(k, v)| k.len() + v.as_ref().map_or(0, Positions::extra_heap_bytes))
                 .sum::<usize>()
+            + self.errors.capacity() * (std::mem::size_of::<(u8, Option<Positions>)>() + 2)
+    }
+}
+
+/// Persistent O(1) lookup index with CoW base + delta overlay:
+/// - Cold builds populate `LookupBase` directly (zero overlay overhead).
+/// - Single-cell / small-page edits fork `Arc<LookupBase>` in O(1) and mutate only the changed
+///   keys in `LookupOverlay`, eliminating O(N) full HashMap clones!
+/// - ASCII & lowercase text queries probe `texts: FxHashMap<Arc<str>, Positions>` via `&str`
+///   (`Borrow<str>`) with zero heap allocation and zero `Arc` refcount traffic.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LookupMap {
+    base: Arc<LookupBase>,
+    overlay: LookupOverlay,
+    overlay_modern_text: OnceLock<Arc<FxHashMap<Vec<u8>, (usize, usize)>>>,
+}
+
+impl LookupMap {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            base: Arc::new(LookupBase::with_capacity(cap)),
+            overlay: LookupOverlay::default(),
+            overlay_modern_text: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn with_typed_capacity(num_cap: usize, text_cap: usize) -> Self {
+        Self {
+            base: Arc::new(LookupBase::with_typed_capacity(num_cap, text_cap)),
+            overlay: LookupOverlay::default(),
+            overlay_modern_text: OnceLock::new(),
+        }
+    }
+
+    /// Fork an immutable `LookupMap` for incremental page patching without cloning `base`.
+    /// Compacts `base + overlay` once `overlay` exceeds a small fraction of `base`.
+    fn fork_for_patch(&self) -> Self {
+        let base_len = self.base.len();
+        let compact_cap = (base_len / 8).clamp(256, 4096);
+        if !self.overlay.is_empty() && self.overlay.len() >= compact_cap {
+            return self.compact();
+        }
+        Self {
+            base: self.base.clone(),
+            overlay: self.overlay.clone(),
+            overlay_modern_text: OnceLock::new(),
+        }
+    }
+
+    fn compact(&self) -> Self {
+        let mut base = (*self.base).clone();
+        base.modern_text.take();
+        for (&bits, val) in &self.overlay.numbers {
+            match val {
+                Some(p) => {
+                    base.numbers.insert(bits, p.clone());
+                }
+                None => {
+                    base.numbers.remove(&bits);
+                }
+            }
+        }
+        for (text, val) in &self.overlay.texts {
+            match val {
+                Some(p) => {
+                    base.texts.insert(text.clone(), p.clone());
+                }
+                None => {
+                    base.texts.remove(text);
+                }
+            }
+        }
+        for i in 0..2 {
+            if let Some(ref ov) = self.overlay.bools[i] {
+                base.bools[i] = ov.clone();
+            }
+        }
+        if let Some(ref ov) = self.overlay.empty {
+            base.empty = ov.clone();
+        }
+        for (&e, val) in &self.overlay.errors {
+            match val {
+                Some(p) => {
+                    base.errors.insert(e, p.clone());
+                }
+                None => {
+                    base.errors.remove(&e);
+                }
+            }
+        }
+        base.has_modern_special = false;
+        base.has_ascii_foldable_wide = false;
+        for text in base.texts.keys() {
+            let (spec, wide_ascii) = classify_text_for_modern(text);
+            base.has_modern_special |= spec;
+            base.has_ascii_foldable_wide |= wide_ascii;
+        }
+        Self {
+            base: Arc::new(base),
+            overlay: LookupOverlay::default(),
+            overlay_modern_text: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn has_modern_special(&self) -> bool {
+        self.base.has_modern_special || self.overlay.has_modern_special
+    }
+
+    #[inline]
+    fn has_ascii_foldable_wide(&self) -> bool {
+        self.base.has_ascii_foldable_wide || self.overlay.has_ascii_foldable_wide
+    }
+
+    #[inline]
+    fn get_number_positions(&self, bits: u64) -> Option<&Positions> {
+        if !self.overlay.numbers.is_empty()
+            && let Some(ov) = self.overlay.numbers.get(&bits)
+        {
+            return ov.as_ref();
+        }
+        self.base.numbers.get(&bits)
+    }
+
+    #[inline]
+    fn get_text_positions(&self, lower_s: &str) -> Option<&Positions> {
+        if !self.overlay.texts.is_empty()
+            && let Some(ov) = self.overlay.texts.get(lower_s)
+        {
+            return ov.as_ref();
+        }
+        self.base.texts.get(lower_s)
+    }
+
+    #[inline]
+    fn get_bool_positions(&self, b: bool) -> Option<&Positions> {
+        let idx = usize::from(b);
+        if let Some(ref ov) = self.overlay.bools[idx] {
+            return ov.as_ref();
+        }
+        self.base.bools[idx].as_ref()
+    }
+
+    #[inline]
+    fn get_empty_positions(&self) -> Option<&Positions> {
+        if let Some(ref ov) = self.overlay.empty {
+            return ov.as_ref();
+        }
+        self.base.empty.as_ref()
+    }
+
+    #[inline]
+    fn get_error_positions(&self, e: u8) -> Option<&Positions> {
+        if !self.overlay.errors.is_empty()
+            && let Some(ov) = self.overlay.errors.get(&e)
+        {
+            return ov.as_ref();
+        }
+        self.base.errors.get(&e)
+    }
+
+    #[inline]
+    fn get_positions_key(&self, key: &LookupKey) -> Option<&Positions> {
+        match key {
+            LookupKey::Empty => self.get_empty_positions(),
+            LookupKey::Bool(b) => self.get_bool_positions(*b),
+            LookupKey::Number(bits) => self.get_number_positions(*bits),
+            LookupKey::Text(s) => self.get_text_positions(s.as_ref()),
+            LookupKey::Error(e) => self.get_error_positions(*e),
+        }
+    }
+
+    fn modern_text_positions_str(&self, lower_text: &str) -> Option<(usize, usize)> {
+        let wide_ascii = self.has_ascii_foldable_wide();
+        // Fast skip 1: pure-ASCII query when table has no ASCII-foldable wide entries
+        // (even if the table has Chinese headers like `"金额（元）"`!).
+        if lower_text.is_ascii() && !wide_ascii {
+            return None;
+        }
+        let table_has_special = self.has_modern_special();
+        // Fast skip 2: query contains only ASCII/fullwidth-ASCII (e.g. `"ＳＫＵ-００１"`) and table
+        // has no ASCII-foldable wide entries -> fold fullwidth directly into `texts` without LCMapStringEx!
+        if !wide_ascii
+            && let Some(folded) = try_fold_fullwidth_to_ascii(lower_text)
+        {
+            return self
+                .get_text_positions(&folded)
+                .map(|p| (p.first(), p.last()));
+        }
+        // Fast skip 3: neither table nor query contains any width/linguistic special characters
+        // (pure Chinese hanzi + ASCII) -> exact `texts` lookup is already complete!
+        if !table_has_special && !lower_text.chars().any(is_modern_special_char) {
+            return None;
+        }
+
+        let need_overlay = !self.overlay.texts.is_empty()
+            && (wide_ascii || self.overlay.touched_non_ascii_text);
+        let normalized = if !need_overlay {
+            self.base.build_modern_text()
+        } else {
+            self.overlay_modern_text
+                .get_or_init(|| {
+                    let include_ascii = wide_ascii;
+                    let mut map: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
+                    for (value, rows) in &self.base.texts {
+                        if !include_ascii && value.is_ascii() {
+                            continue;
+                        }
+                        if self.overlay.texts.contains_key(value) {
+                            continue;
+                        }
+                        let bounds = map
+                            .entry(crate::collate::formula_text_key(value, true))
+                            .or_insert((rows.first(), rows.last()));
+                        bounds.0 = bounds.0.min(rows.first());
+                        bounds.1 = bounds.1.max(rows.last());
+                    }
+                    for (value, opt_rows) in &self.overlay.texts {
+                        let Some(rows) = opt_rows else {
+                            continue;
+                        };
+                        if !include_ascii && value.is_ascii() {
+                            continue;
+                        }
+                        let bounds = map
+                            .entry(crate::collate::formula_text_key(value, true))
+                            .or_insert((rows.first(), rows.last()));
+                        bounds.0 = bounds.0.min(rows.first());
+                        bounds.1 = bounds.1.max(rows.last());
+                    }
+                    Arc::new(map)
+                })
+                .clone()
+        };
+        normalized
+            .get(&crate::collate::formula_text_key(lower_text, true))
+            .copied()
+    }
+
+    #[inline]
+    pub(crate) fn get_first(&self, key: &LookupKey) -> Option<usize> {
+        if let LookupKey::Text(text) = key
+            && let Some((first, _)) = self.modern_text_positions_str(text)
+        {
+            return Some(first);
+        }
+        self.get_positions_key(key).map(Positions::first)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get_last(&self, key: &LookupKey) -> Option<usize> {
+        if let LookupKey::Text(text) = key
+            && let Some((_, last)) = self.modern_text_positions_str(text)
+        {
+            return Some(last);
+        }
+        self.get_positions_key(key).map(Positions::last)
+    }
+
+    /// Zero-allocation modern exact lookup (`XLOOKUP`/`XMATCH`) directly from `FValue`.
+    #[inline]
+    pub(crate) fn get_first_fvalue(&self, v: &FValue) -> Option<usize> {
+        self.get_modern_fvalue(v, false)
+    }
+
+    /// Zero-allocation reverse modern exact lookup (`XLOOKUP`/`XMATCH`) directly from `FValue`.
+    #[inline]
+    pub(crate) fn get_last_fvalue(&self, v: &FValue) -> Option<usize> {
+        self.get_modern_fvalue(v, true)
+    }
+
+    #[inline]
+    fn get_modern_fvalue(&self, v: &FValue, last: bool) -> Option<usize> {
+        let pick = |p: &Positions| if last { p.last() } else { p.first() };
+        match v {
+            FValue::Empty => self.get_empty_positions().map(pick),
+            FValue::Number(n) => self
+                .get_number_positions(canonical_number_bits(*n))
+                .map(pick),
+            FValue::Bool(b) => self.get_bool_positions(*b).map(pick),
+            FValue::Error(e) => self.get_error_positions(*e as u8).map(pick),
+            FValue::Text(s) => with_lowercased_str(s.as_ref(), |low| {
+                if let Some((f, l)) = self.modern_text_positions_str(low) {
+                    return Some(if last { l } else { f });
+                }
+                self.get_text_positions(low).map(pick)
+            }),
+            FValue::Array(a) => self.get_modern_fvalue(&a.get(0, 0), last),
+            FValue::Lambda(_) => self.get_text_positions("#func!").map(pick),
+        }
+    }
+
+    /// Zero-allocation legacy exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces
+    /// `FValue::Empty` key to `0.0` and never matches blank (`LookupKey::Empty`) table cells (LR-2).
+    #[inline]
+    pub(crate) fn get_first_legacy(&self, v: &FValue) -> Option<usize> {
+        self.get_legacy_fvalue(v, false)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get_last_legacy(&self, v: &FValue) -> Option<usize> {
+        self.get_legacy_fvalue(v, true)
+    }
+
+    #[inline]
+    fn get_legacy_fvalue(&self, v: &FValue, last: bool) -> Option<usize> {
+        let pick = |p: &Positions| if last { p.last() } else { p.first() };
+        match v {
+            FValue::Empty => self.get_number_positions(0).map(pick),
+            FValue::Number(n) => self
+                .get_number_positions(canonical_number_bits(*n))
+                .map(pick),
+            FValue::Bool(b) => self.get_bool_positions(*b).map(pick),
+            FValue::Error(e) => self.get_error_positions(*e as u8).map(pick),
+            FValue::Text(s) => with_lowercased_str(s.as_ref(), |low| {
+                self.get_text_positions(low).map(pick)
+            }),
+            FValue::Array(a) => self.get_legacy_fvalue(&a.get(0, 0), last),
+            FValue::Lambda(_) => self.get_text_positions("#func!").map(pick),
+        }
+    }
+
+    /// Direct legacy text lookup from an already-unescaped `&str` (zero allocation for ASCII).
+    #[inline]
+    pub(crate) fn get_first_text_str(&self, s: &str) -> Option<usize> {
+        with_lowercased_str(s, |low| self.get_text_positions(low).map(Positions::first))
+    }
+
+    #[inline]
+    pub(crate) fn get_last_text_str(&self, s: &str) -> Option<usize> {
+        with_lowercased_str(s, |low| self.get_text_positions(low).map(Positions::last))
+    }
+
+    #[inline]
+    pub(crate) fn text_key_count(&self) -> usize {
+        self.base.texts.len() + self.overlay.texts.len()
+    }
+
+    /// Scan deduplicated text keys in `LookupMap` with `wildcard_match_ci`, returning the smallest
+    /// (or largest when `reverse == true`) matching row offset.
+    pub(crate) fn find_wildcard(&self, pat: &str, reverse: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let check = |best: &mut Option<usize>, k: &str, p: &Positions| {
+            let cand = if reverse { p.last() } else { p.first() };
+            let could_improve = match *best {
+                None => true,
+                Some(cur) => {
+                    if reverse {
+                        cand > cur
+                    } else {
+                        cand < cur
+                    }
+                }
+            };
+            if could_improve && super::functions::wildcard_match_ci(pat, k) {
+                *best = Some(cand);
+            }
+        };
+        for (k, p) in &self.base.texts {
+            if !self.overlay.texts.is_empty() && self.overlay.texts.contains_key(k) {
+                continue;
+            }
+            check(&mut best, k.as_ref(), p);
+        }
+        for (k, opt_p) in &self.overlay.texts {
+            if let Some(p) = opt_p {
+                check(&mut best, k.as_ref(), p);
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub(crate) fn insert_next(&mut self, key: LookupKey, pos: u32) {
+        if self.overlay.is_empty()
+            && let Some(base) = Arc::get_mut(&mut self.base)
+        {
+            base.insert_next(key, pos);
+            return;
+        }
+        self.overlay_modern_text.take();
+        match key {
+            LookupKey::Empty => {
+                let mut cur = self
+                    .overlay
+                    .empty
+                    .as_ref()
+                    .map_or_else(|| self.base.empty.clone(), Clone::clone);
+                match &mut cur {
+                    Some(p) => p.push_sorted(pos),
+                    None => cur = Some(Positions::One(pos)),
+                }
+                self.overlay.empty = Some(cur);
+            }
+            LookupKey::Bool(b) => {
+                let idx = usize::from(b);
+                let mut cur = self.overlay.bools[idx]
+                    .as_ref()
+                    .map_or_else(|| self.base.bools[idx].clone(), Clone::clone);
+                match &mut cur {
+                    Some(p) => p.push_sorted(pos),
+                    None => cur = Some(Positions::One(pos)),
+                }
+                self.overlay.bools[idx] = Some(cur);
+            }
+            LookupKey::Number(bits) => {
+                let entry = self
+                    .overlay
+                    .numbers
+                    .entry(bits)
+                    .or_insert_with(|| self.base.numbers.get(&bits).cloned());
+                match entry {
+                    Some(p) => p.push_sorted(pos),
+                    None => *entry = Some(Positions::One(pos)),
+                }
+            }
+            LookupKey::Text(text) => {
+                let (spec, wide_ascii) = classify_text_for_modern(&text);
+                self.overlay.has_modern_special |= spec;
+                self.overlay.has_ascii_foldable_wide |= wide_ascii;
+                if !text.is_ascii() {
+                    self.overlay.touched_non_ascii_text = true;
+                }
+                let entry = self
+                    .overlay
+                    .texts
+                    .entry(text.clone())
+                    .or_insert_with(|| self.base.texts.get(&text).cloned());
+                match entry {
+                    Some(p) => p.push_sorted(pos),
+                    None => *entry = Some(Positions::One(pos)),
+                }
+            }
+            LookupKey::Error(e) => {
+                let entry = self
+                    .overlay
+                    .errors
+                    .entry(e)
+                    .or_insert_with(|| self.base.errors.get(&e).cloned());
+                match entry {
+                    Some(p) => p.push_sorted(pos),
+                    None => *entry = Some(Positions::One(pos)),
+                }
+            }
+        }
+    }
+
+    fn remove_pos(&mut self, key: &LookupKey, pos: u32) {
+        if self.overlay.is_empty()
+            && let Some(base) = Arc::get_mut(&mut self.base)
+        {
+            base.remove_pos(key, pos);
+            return;
+        }
+        self.overlay_modern_text.take();
+        match key {
+            LookupKey::Empty => {
+                let mut cur = self
+                    .overlay
+                    .empty
+                    .as_ref()
+                    .map_or_else(|| self.base.empty.clone(), Clone::clone);
+                if cur.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    cur = None;
+                }
+                self.overlay.empty = Some(cur);
+            }
+            LookupKey::Bool(b) => {
+                let idx = usize::from(*b);
+                let mut cur = self.overlay.bools[idx]
+                    .as_ref()
+                    .map_or_else(|| self.base.bools[idx].clone(), Clone::clone);
+                if cur.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    cur = None;
+                }
+                self.overlay.bools[idx] = Some(cur);
+            }
+            LookupKey::Number(bits) => {
+                let entry = self
+                    .overlay
+                    .numbers
+                    .entry(*bits)
+                    .or_insert_with(|| self.base.numbers.get(bits).cloned());
+                if entry.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    *entry = None;
+                }
+            }
+            LookupKey::Text(text) => {
+                if !text.is_ascii() {
+                    self.overlay.touched_non_ascii_text = true;
+                }
+                let entry = self
+                    .overlay
+                    .texts
+                    .entry(text.clone())
+                    .or_insert_with(|| self.base.texts.get(text).cloned());
+                if entry.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    *entry = None;
+                }
+            }
+            LookupKey::Error(e) => {
+                let entry = self
+                    .overlay
+                    .errors
+                    .entry(*e)
+                    .or_insert_with(|| self.base.errors.get(e).cloned());
+                if entry.as_mut().is_some_and(|p| p.remove_pos(pos)) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
+    fn set_empty_bounds(&mut self, bounds: Option<(u32, u32)>) {
+        let pos = bounds.map(|(first, last)| {
+            if first == last {
+                Positions::One(first)
+            } else {
+                Positions::Many(vec![first, last])
+            }
+        });
+        if self.overlay.is_empty()
+            && let Some(base) = Arc::get_mut(&mut self.base)
+        {
+            base.empty = pos;
+            return;
+        }
+        self.overlay.empty = Some(pos);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let ov_modern = self.overlay_modern_text.get().map_or(0, |m| {
+            m.capacity() * (std::mem::size_of::<(Vec<u8>, (usize, usize))>() + 2)
+                + m.keys().map(Vec::capacity).sum::<usize>()
+        });
+        self.base.heap_bytes() + self.overlay.heap_bytes() + ov_modern
     }
 }
 
@@ -316,9 +1085,13 @@ type Key = (RangeKey, bool);
 struct PageKeyRecord {
     slab: Option<Arc<ColSlab>>,
     rows_in_page: u16,
+    nonempty_count: u16,
+    first_blank: u16, // local offset in `0..rows_in_page`, or `u16::MAX` if no blank
+    last_blank: u16,  // local offset in `0..rows_in_page`, or `u16::MAX` if no blank
     has_formula: bool,
     has_invalid_formula_cache: bool,
-    nonempty_keys: Arc<Vec<(LookupKey, u32)>>,
+    /// Only populated for transient overlay pages where `slab` is `None`.
+    overlay_keys: Option<Arc<Vec<(LookupKey, u32)>>>,
 }
 
 #[inline]
@@ -338,6 +1111,9 @@ pub(crate) struct LookupEvalScope<'a> {
     /// encountered in a `ColSlab::Mixed` page reads its finalized value from `overlay` instead of
     /// the pre-recalc sheet cache, producing a pass-local transient overlay column/lookup index.
     pub overlay_all_formulas: bool,
+    /// When true (e.g. `Calc::new_cached` for CF/DV), already-computed formula caches on the sheet
+    /// are trusted as immutable inputs and can reuse/populate `SharedLookup`.
+    pub trust_formula_caches: bool,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub deadline: Option<std::time::Instant>,
 }
@@ -369,12 +1145,18 @@ impl<'a> LookupEvalScope<'a> {
         fast_scope: None,
         overlay: None,
         overlay_all_formulas: false,
+        trust_formula_caches: false,
         cancel: None,
         deadline: None,
     };
 
     #[inline]
     fn is_scoped(&self) -> bool {
+        self.scope.is_some() || self.fast_scope.is_some() || self.trust_formula_caches
+    }
+
+    #[inline]
+    fn has_dirty_scope(&self) -> bool {
         self.scope.is_some() || self.fast_scope.is_some()
     }
 
@@ -391,15 +1173,13 @@ impl<'a> LookupEvalScope<'a> {
 
     #[inline]
     fn col_range_has_dirty(&self, si: usize, r1: u32, r2: u32, col: u32) -> bool {
-        if let Some(fs) = self.fast_scope
-            && !fs.col_may_be_dirty(si, col)
-        {
-            return false;
+        if let Some(fs) = self.fast_scope {
+            return !fs.dirty_rows_in_col(si, col, r1, r2).is_empty();
         }
         if let Some(s) = self.scope {
             if (r2 - r1) as usize <= s.len() / 2 {
                 for r in r1..=r2 {
-                    if self.cell_in_scope((si, r, col)) {
+                    if s.contains(&(si, r, col)) {
                         return true;
                     }
                 }
@@ -414,17 +1194,17 @@ impl<'a> LookupEvalScope<'a> {
 
     #[inline]
     fn page_has_dirty(&self, si: usize, page_idx: u32, r1: u32, r2: u32, col: u32) -> bool {
-        if let Some(fs) = self.fast_scope
-            && !fs.col_may_be_dirty(si, col)
-        {
-            return false;
-        }
         let base = page_idx * PAGE_ROWS;
         let lo = r1.max(base);
         let hi = r2.min(base + PAGE_ROWS - 1);
-        for r in lo..=hi {
-            if self.cell_in_scope((si, r, col)) {
-                return true;
+        if let Some(fs) = self.fast_scope {
+            return !fs.dirty_rows_in_col(si, col, lo, hi).is_empty();
+        }
+        if let Some(s) = self.scope {
+            for r in lo..=hi {
+                if s.contains(&(si, r, col)) {
+                    return true;
+                }
             }
         }
         false
@@ -445,10 +1225,10 @@ enum Keys {
         r2: u32,
         col: u32,
         has_formula: bool,
-        pages: Vec<PageKeyRecord>,
+        pages: Arc<Vec<PageKeyRecord>>,
     },
-    PlainColumn(Vec<crate::cf::PageSlice>),
-    Row(Vec<Cell>),
+    PlainColumn(Arc<Vec<crate::cf::PageSlice>>),
+    Row(Arc<Vec<Cell>>),
 }
 
 // Extending a sparse slab outside the key range can introduce allocated blank
@@ -504,9 +1284,12 @@ fn build_page_key_record(
         return PageKeyRecord {
             slab: None,
             rows_in_page,
+            nonempty_count: 0,
+            first_blank: if rows_in_page > 0 { 0 } else { u16::MAX },
+            last_blank: if rows_in_page > 0 { rows_in_page - 1 } else { u16::MAX },
             has_formula: false,
             has_invalid_formula_cache: false,
-            nonempty_keys: Arc::new(Vec::new()),
+            overlay_keys: None,
         };
     };
     let slice_end = end.min(cells.len());
@@ -514,46 +1297,56 @@ fn build_page_key_record(
         return PageKeyRecord {
             slab: Some(cells.clone()),
             rows_in_page,
+            nonempty_count: 0,
+            first_blank: if rows_in_page > 0 { 0 } else { u16::MAX },
+            last_blank: if rows_in_page > 0 { rows_in_page - 1 } else { u16::MAX },
             has_formula: false,
             has_invalid_formula_cache: false,
-            nonempty_keys: Arc::new(Vec::new()),
+            overlay_keys: None,
         };
     }
     let mut has_formula = false;
     let mut has_invalid = false;
-    let mut out = Vec::with_capacity(slice_end - start);
+    let mut nonempty_count = 0u16;
+    let mut first_blank = u16::MAX;
+    let mut last_blank = u16::MAX;
+    let mut mark_blank = |local: u16| {
+        if first_blank == u16::MAX {
+            first_blank = local;
+        }
+        last_blank = local;
+    };
     match cells.as_ref() {
         ColSlab::Numbers(ns) => {
             if NumberSlab::all_present_in(&ns.present, start, slice_end - start) {
-                for (i, &n) in ns.values[start..slice_end].iter().enumerate() {
-                    let ro = start + i;
-                    let bits = canonical_number_bits(n);
-                    out.push((LookupKey::Number(bits), base + ro as u32 - r1));
-                }
+                nonempty_count = (slice_end - start) as u16;
             } else {
                 for ro in start..slice_end {
+                    let local = (ro - start) as u16;
                     if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                        let n = ns.values[ro];
-                        let bits = canonical_number_bits(n);
-                        out.push((LookupKey::Number(bits), base + ro as u32 - r1));
+                        nonempty_count += 1;
+                    } else {
+                        mark_blank(local);
                     }
                 }
             }
         }
         ColSlab::Values(vs) => {
             for ro in start..slice_end {
-                let v = &vs[ro];
-                if v.is_empty() {
-                    continue;
+                let local = (ro - start) as u16;
+                if vs[ro].is_empty() {
+                    mark_blank(local);
+                } else {
+                    nonempty_count += 1;
                 }
-                let global_row = base + ro as u32;
-                out.push((LookupKey::from_value(v), global_row - r1));
             }
         }
         ColSlab::Mixed(cs) => {
             for ro in start..slice_end {
+                let local = (ro - start) as u16;
                 let cell = &cs[ro];
                 if cell.is_blank() {
+                    mark_blank(local);
                     continue;
                 }
                 if cell.formula.is_some() {
@@ -562,18 +1355,328 @@ fn build_page_key_record(
                         has_invalid = true;
                     }
                 }
-                let global_row = base + ro as u32;
-                out.push((LookupKey::from_value(&cell.value), global_row - r1));
+                if cell.value.is_empty() {
+                    mark_blank(local);
+                } else {
+                    nonempty_count += 1;
+                }
             }
         }
+    }
+    if slice_end < end {
+        let tail_start = (slice_end - start) as u16;
+        if first_blank == u16::MAX {
+            first_blank = tail_start;
+        }
+        last_blank = rows_in_page - 1;
     }
     PageKeyRecord {
         slab: Some(cells.clone()),
         rows_in_page,
+        nonempty_count,
+        first_blank,
+        last_blank,
         has_formula,
         has_invalid_formula_cache: has_invalid,
-        nonempty_keys: Arc::new(out),
+        overlay_keys: None,
     }
+}
+
+/// Insert all non-empty entries of a normal `PageKeyRecord` directly into `map` without
+/// allocating an intermediate `Vec<(LookupKey, u32)>`.
+fn insert_page_into_map(
+    page_idx: u32,
+    r1: u32,
+    r2: u32,
+    rec: &PageKeyRecord,
+    map: &mut LookupMap,
+) {
+    if let Some(ref ov) = rec.overlay_keys {
+        for (k, pos) in ov.iter() {
+            map.insert_next(k.clone(), *pos);
+        }
+        return;
+    }
+    let Some(ref cells) = rec.slab else {
+        return;
+    };
+    let base = page_idx * PAGE_ROWS;
+    let start = r1.saturating_sub(base) as usize;
+    let end = ((r2 - base) as usize + 1).min(PAGE_ROWS as usize).min(cells.len());
+    if start >= end {
+        return;
+    }
+    match cells.as_ref() {
+        ColSlab::Numbers(ns) => {
+            if NumberSlab::all_present_in(&ns.present, start, end - start) {
+                for (i, &n) in ns.values[start..end].iter().enumerate() {
+                    let ro = start + i;
+                    map.insert_next(LookupKey::Number(canonical_number_bits(n)), base + ro as u32 - r1);
+                }
+            } else {
+                for ro in start..end {
+                    if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(ns.values[ro])),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                }
+            }
+        }
+        ColSlab::Values(vs) => {
+            for ro in start..end {
+                let v = &vs[ro];
+                if !v.is_empty() {
+                    map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                }
+            }
+        }
+        ColSlab::Mixed(cs) => {
+            for ro in start..end {
+                let cell = &cs[ro];
+                if !cell.is_blank() && !cell.value.is_empty() {
+                    map.insert_next(LookupKey::from_value(&cell.value), base + ro as u32 - r1);
+                }
+            }
+        }
+    }
+}
+
+/// Remove all non-empty entries of a `PageKeyRecord` from `map` (used when shrinking tail pages).
+fn remove_page_from_map(
+    page_idx: u32,
+    r1: u32,
+    rec: &PageKeyRecord,
+    map: &mut LookupMap,
+) {
+    if let Some(ref ov) = rec.overlay_keys {
+        for (k, pos) in ov.iter() {
+            map.remove_pos(k, *pos);
+        }
+        return;
+    }
+    let Some(ref cells) = rec.slab else {
+        return;
+    };
+    let base = page_idx * PAGE_ROWS;
+    let start = r1.saturating_sub(base) as usize;
+    let end = (start + rec.rows_in_page as usize).min(cells.len());
+    if start >= end {
+        return;
+    }
+    match cells.as_ref() {
+        ColSlab::Numbers(ns) => {
+            for ro in start..end {
+                if let Some(n) = ns.get(ro as u32) {
+                    map.remove_pos(
+                        &LookupKey::Number(canonical_number_bits(n)),
+                        base + ro as u32 - r1,
+                    );
+                }
+            }
+        }
+        ColSlab::Values(vs) => {
+            for ro in start..end {
+                let v = &vs[ro];
+                if !v.is_empty() {
+                    map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+                }
+            }
+        }
+        ColSlab::Mixed(cs) => {
+            for ro in start..end {
+                let cell = &cs[ro];
+                if !cell.is_blank() && !cell.value.is_empty() {
+                    map.remove_pos(&LookupKey::from_value(&cell.value), base + ro as u32 - r1);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn slab_lookup_key_at(slab: Option<&Arc<ColSlab>>, ro: usize) -> Option<LookupKey> {
+    let cells = slab?.as_ref();
+    if ro >= cells.len() {
+        return None;
+    }
+    match cells {
+        ColSlab::Numbers(ns) => ns
+            .get(ro as u32)
+            .map(|n| LookupKey::Number(canonical_number_bits(n))),
+        ColSlab::Values(vs) => {
+            let v = &vs[ro];
+            (!v.is_empty()).then(|| LookupKey::from_value(v))
+        }
+        ColSlab::Mixed(cs) => {
+            let cell = &cs[ro];
+            (!cell.is_blank() && !cell.value.is_empty()).then(|| LookupKey::from_value(&cell.value))
+        }
+    }
+}
+
+#[inline]
+fn slab_cell_same_lookup_value(
+    old_slab: Option<&Arc<ColSlab>>,
+    new_slab: Option<&Arc<ColSlab>>,
+    ro: usize,
+) -> bool {
+    match (old_slab.map(Arc::as_ref), new_slab.map(Arc::as_ref)) {
+        (None, None) => true,
+        (Some(ColSlab::Numbers(a)), Some(ColSlab::Numbers(b))) => {
+            match (a.get(ro as u32), b.get(ro as u32)) {
+                (Some(x), Some(y)) => canonical_number_bits(x) == canonical_number_bits(y),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        (Some(ColSlab::Values(a)), Some(ColSlab::Values(b))) => {
+            let va = a.get(ro).filter(|v| !v.is_empty());
+            let vb = b.get(ro).filter(|v| !v.is_empty());
+            same_raw_opt_value(va, vb)
+        }
+        (Some(ColSlab::Mixed(a)), Some(ColSlab::Mixed(b))) => {
+            let va = a.get(ro).filter(|c| !c.is_blank() && !c.value.is_empty()).map(|c| &c.value);
+            let vb = b.get(ro).filter(|c| !c.is_blank() && !c.value.is_empty()).map(|c| &c.value);
+            same_raw_opt_value(va, vb)
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_raw_opt_value(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(Value::Number(x)), Some(Value::Number(y))) => {
+            canonical_number_bits(*x) == canonical_number_bits(*y)
+        }
+        (Some(Value::Text(x)), Some(Value::Text(y))) => Arc::ptr_eq(x, y) || x.as_ref() == y.as_ref(),
+        (Some(Value::Bool(x)), Some(Value::Bool(y))) => x == y,
+        (Some(Value::Error(x)), Some(Value::Error(y))) => x == y,
+        _ => false,
+    }
+}
+
+/// Row-level page diff: skips unchanged rows in O(1) without lowercasing or touching `map`,
+/// so editing 1 cell in a 256-row page applies at most 1 remove + 1 insert to `LookupOverlay`!
+fn diff_and_patch_page(
+    page_idx: u32,
+    r1: u32,
+    r2: u32,
+    old_rec: &PageKeyRecord,
+    new_rec: &PageKeyRecord,
+    map: &mut LookupMap,
+) {
+    if old_rec.overlay_keys.is_none()
+        && let Some(ref ov) = new_rec.overlay_keys
+    {
+        // Row-level diff between old slab and sorted transient overlay page:
+        // when only 1 formula cell in a 256-row page changed, applies 1 remove + 1 insert
+        // to `LookupOverlay` instead of 256 removes + 256 inserts!
+        let base = page_idx * PAGE_ROWS;
+        let start = r1.saturating_sub(base) as usize;
+        let old_rows = old_rec.rows_in_page as usize;
+        let new_rows = new_rec.rows_in_page as usize;
+        let max_rows = old_rows.max(new_rows);
+        let mut oi = 0usize;
+        for local in 0..max_rows {
+            let ro = start + local;
+            let pos = base + ro as u32 - r1;
+            let old_k = if local < old_rows {
+                slab_lookup_key_at(old_rec.slab.as_ref(), ro)
+            } else {
+                None
+            };
+            while oi < ov.len() && ov[oi].1 < pos {
+                oi += 1;
+            }
+            let new_k = if oi < ov.len() && ov[oi].1 == pos {
+                let k = &ov[oi].0;
+                oi += 1;
+                Some(k)
+            } else {
+                None
+            };
+            if old_k.as_ref() == new_k {
+                continue;
+            }
+            if let Some(ok) = old_k {
+                map.remove_pos(&ok, pos);
+            }
+            if let Some(nk) = new_k {
+                map.insert_next(nk.clone(), pos);
+            }
+        }
+        return;
+    }
+    if old_rec.overlay_keys.is_some() || new_rec.overlay_keys.is_some() {
+        remove_page_from_map(page_idx, r1, old_rec, map);
+        insert_page_into_map(page_idx, r1, r2, new_rec, map);
+        return;
+    }
+    let base = page_idx * PAGE_ROWS;
+    let start = r1.saturating_sub(base) as usize;
+    let old_rows = old_rec.rows_in_page as usize;
+    let new_rows = new_rec.rows_in_page as usize;
+    let common = old_rows.min(new_rows);
+    for local in 0..common {
+        let ro = start + local;
+        if slab_cell_same_lookup_value(old_rec.slab.as_ref(), new_rec.slab.as_ref(), ro) {
+            continue;
+        }
+        let old_k = slab_lookup_key_at(old_rec.slab.as_ref(), ro);
+        let new_k = slab_lookup_key_at(new_rec.slab.as_ref(), ro);
+        if old_k == new_k {
+            continue;
+        }
+        let pos = base + ro as u32 - r1;
+        if let Some(ok) = old_k {
+            map.remove_pos(&ok, pos);
+        }
+        if let Some(nk) = new_k {
+            map.insert_next(nk, pos);
+        }
+    }
+    for local in common..old_rows {
+        let ro = start + local;
+        if let Some(ok) = slab_lookup_key_at(old_rec.slab.as_ref(), ro) {
+            map.remove_pos(&ok, base + ro as u32 - r1);
+        }
+    }
+    for local in common..new_rows {
+        let ro = start + local;
+        if let Some(nk) = slab_lookup_key_at(new_rec.slab.as_ref(), ro) {
+            map.insert_next(nk, base + ro as u32 - r1);
+        }
+    }
+}
+
+fn page_keys_equal(
+    page_idx: u32,
+    r1: u32,
+    old_rec: &PageKeyRecord,
+    new_rec: &PageKeyRecord,
+) -> bool {
+    if old_rec.rows_in_page != new_rec.rows_in_page || old_rec.nonempty_count != new_rec.nonempty_count {
+        return false;
+    }
+    if old_rec.overlay_keys.is_some() || new_rec.overlay_keys.is_some() {
+        return false;
+    }
+    let base = page_idx * PAGE_ROWS;
+    let start = r1.saturating_sub(base) as usize;
+    for local in 0..old_rec.rows_in_page as usize {
+        let ro = start + local;
+        if slab_cell_same_lookup_value(old_rec.slab.as_ref(), new_rec.slab.as_ref(), ro) {
+            continue;
+        }
+        if slab_lookup_key_at(old_rec.slab.as_ref(), ro) != slab_lookup_key_at(new_rec.slab.as_ref(), ro) {
+            return false;
+        }
+    }
+    true
 }
 
 fn build_page_key_record_overlay(
@@ -592,45 +1695,64 @@ fn build_page_key_record_overlay(
     let rows_in_page = end.saturating_sub(start) as u16;
     let mut has_formula = false;
     let mut out = Vec::with_capacity(rows_in_page as usize);
+    let mut first_blank = u16::MAX;
+    let mut last_blank = u16::MAX;
+    let mut mark_blank = |local: u16| {
+        if first_blank == u16::MAX {
+            first_blank = local;
+        }
+        last_blank = local;
+    };
     for ro in start..end {
+        let local = (ro - start) as u16;
         let abs_row = base + ro as u32;
         if eval_scope.cell_in_scope((si, abs_row, col)) {
             let val = overlay_fn(abs_row)?;
             has_formula = true;
-            if !val.is_empty() {
+            if val.is_empty() {
+                mark_blank(local);
+            } else {
                 out.push((LookupKey::from_value(&val), abs_row - r1));
             }
             continue;
         }
         let Some(cells) = slab.map(Arc::as_ref) else {
+            mark_blank(local);
             continue;
         };
         if ro >= cells.len() {
+            mark_blank(local);
             continue;
         }
         match cells {
             ColSlab::Numbers(ns) => {
                 if let Some(n) = ns.get(ro as u32) {
-                    let bits = canonical_number_bits(n);
-                    out.push((LookupKey::Number(bits), abs_row - r1));
+                    out.push((LookupKey::Number(canonical_number_bits(n)), abs_row - r1));
+                } else {
+                    mark_blank(local);
                 }
             }
             ColSlab::Values(vs) => {
                 let v = &vs[ro];
-                if !v.is_empty() {
+                if v.is_empty() {
+                    mark_blank(local);
+                } else {
                     out.push((LookupKey::from_value(v), abs_row - r1));
                 }
             }
             ColSlab::Mixed(cs) => {
                 let cell = &cs[ro];
                 if cell.is_blank() {
+                    mark_blank(local);
                     continue;
                 }
                 if cell.formula.is_some() {
                     has_formula = true;
                     if eval_scope.overlay_all_formulas {
                         let val = overlay_fn(abs_row)?;
-                        if !val.is_empty() {
+                        if val.is_empty() {
+                            mark_blank(local);
+                        } else {
                             out.push((LookupKey::from_value(&val), abs_row - r1));
                         }
                         continue;
@@ -639,18 +1761,24 @@ fn build_page_key_record_overlay(
                         return None;
                     }
                 }
-                if !cell.value.is_empty() {
+                if cell.value.is_empty() {
+                    mark_blank(local);
+                } else {
                     out.push((LookupKey::from_value(&cell.value), abs_row - r1));
                 }
             }
         }
     }
+    let nonempty_count = out.len() as u16;
     Some(PageKeyRecord {
         slab: None,
         rows_in_page,
+        nonempty_count,
+        first_blank,
+        last_blank,
         has_formula,
         has_invalid_formula_cache: false,
-        nonempty_keys: Arc::new(out),
+        overlay_keys: Some(Arc::new(out)),
     })
 }
 
@@ -676,17 +1804,23 @@ impl Keys {
     fn capture(sheet: &crate::Sheet, key: Key) -> Self {
         let ((_, r1, c1, r2, c2), vertical) = key;
         if vertical {
-            Self::PlainColumn(sheet.cf_pages((r1 as u32, c1 as u32, r2 as u32, c1 as u32)))
+            Self::PlainColumn(Arc::new(sheet.cf_pages((r1 as u32, c1 as u32, r2 as u32, c1 as u32))))
         } else {
-            Self::Row(
+            Self::Row(Arc::new(
                 (c1..=c2)
                     .map(|c| sheet.get(r1 as u32, c as u32).map(std::borrow::Cow::into_owned).unwrap_or_default())
                     .collect(),
-            )
+            ))
         }
     }
 
-    fn matches(&self, sheet: &crate::Sheet, key: Key, allow_formulas: bool) -> bool {
+    fn matches_with_slabs(
+        &self,
+        sheet: &crate::Sheet,
+        key: Key,
+        allow_formulas: bool,
+        precomputed_slabs: Option<&[Option<Arc<ColSlab>>]>,
+    ) -> bool {
         let ((_, r1, c1, r2, c2), _) = key;
         match self {
             Self::Column {
@@ -699,7 +1833,14 @@ impl Keys {
                 if *has_formula && !allow_formulas {
                     return false;
                 }
-                let slabs = column_slabs(sheet, *cr1, *cr2, *col);
+                let owned_slabs;
+                let slabs = match precomputed_slabs {
+                    Some(s) => s,
+                    None => {
+                        owned_slabs = column_slabs(sheet, *cr1, *cr2, *col);
+                        owned_slabs.as_slice()
+                    }
+                };
                 if slabs.len() != pages.len() {
                     return false;
                 }
@@ -713,15 +1854,11 @@ impl Keys {
                     if ptr_same {
                         continue;
                     }
-                    let rebuilt = build_page_key_record(
-                        first_page + idx as u32,
-                        *cr1,
-                        *cr2,
-                        now_slab.as_ref(),
-                    );
+                    let page_idx = first_page + idx as u32;
+                    let rebuilt = build_page_key_record(page_idx, *cr1, *cr2, now_slab.as_ref());
                     if (rebuilt.has_formula && !allow_formulas)
                         || rebuilt.has_invalid_formula_cache
-                        || *rebuilt.nonempty_keys != *old.nonempty_keys
+                        || !page_keys_equal(page_idx, *cr1, old, &rebuilt)
                     {
                         return false;
                     }
@@ -730,9 +1867,9 @@ impl Keys {
             }
             Self::PlainColumn(old) => {
                 let now = sheet.cf_pages((r1 as u32, c1 as u32, r2 as u32, c1 as u32));
-                old == &now || same_occupied_keys(old, &now)
+                old.as_ref() == &now || same_occupied_keys(old, &now)
             }
-            Self::Row(old) => (c1..=c2).zip(old).all(|(c, v)| {
+            Self::Row(old) => (c1..=c2).zip(old.iter()).all(|(c, v)| {
                 sheet
                     .get_view(r1 as u32, c as u32)
                     .map_or_else(|| v.is_blank(), |cell| cell.eq_cell(v))
@@ -746,9 +1883,8 @@ impl Keys {
                 pages.capacity() * std::mem::size_of::<PageKeyRecord>()
                     + pages
                         .iter()
-                        .map(|p| {
-                            p.nonempty_keys.capacity() * std::mem::size_of::<(LookupKey, u32)>()
-                        })
+                        .filter_map(|p| p.overlay_keys.as_ref())
+                        .map(|ov| ov.capacity() * std::mem::size_of::<(LookupKey, u32)>())
                         .sum::<usize>()
             }
             Self::PlainColumn(pages) => pages
@@ -2070,6 +3206,94 @@ impl SharedCondColumn {
     }
 }
 
+pub(crate) type ApproxPosResult = (Option<Arc<Vec<usize>>>, bool);
+pub(crate) type XLookupSortedIndex = Arc<Vec<(FValue, usize, usize)>>;
+
+/// Persistent single-column cache for approximate lookups (`VLOOKUP(..., TRUE)`, `MATCH(..., 1/-1)`,
+/// `LOOKUP`, and `XLOOKUP`/`XMATCH` approximate & binary modes).
+/// Validated across unrelated sheet edits via `Arc::ptr_eq` on 256-row `ColSlab`s!
+#[derive(Debug)]
+pub(crate) struct SharedApproxCol {
+    pub len: usize,
+    pub has_formula: bool,
+    slabs: Vec<Option<Arc<ColSlab>>>,
+    pub data: Arc<Vec<FValue>>,
+    num_pos: OnceLock<ApproxPosResult>,
+    text_pos: OnceLock<ApproxPosResult>,
+    bool_pos: OnceLock<ApproxPosResult>,
+    any_pos: OnceLock<ApproxPosResult>,
+    xlookup_sorted: OnceLock<XLookupSortedIndex>,
+}
+
+impl SharedApproxCol {
+    pub(super) fn positions_for_kind(
+        &self,
+        kind: super::functions::LookupKind,
+    ) -> &ApproxPosResult {
+        let slot = match kind {
+            super::functions::LookupKind::Number => &self.num_pos,
+            super::functions::LookupKind::Text => &self.text_pos,
+            super::functions::LookupKind::Bool => &self.bool_pos,
+            super::functions::LookupKind::AnyNonError => &self.any_pos,
+        };
+        slot.get_or_init(|| {
+            let (p, desc) = kind.positions_with_desc_sorted(&self.data, self.len, 1);
+            (p.map(Arc::new), desc)
+        })
+    }
+
+    pub(crate) fn xlookup_sorted(&self) -> &XLookupSortedIndex {
+        self.xlookup_sorted.get_or_init(|| {
+            Arc::new(super::functions::xlookup_build_sorted_index(
+                &self.data,
+                self.len,
+                1,
+            ))
+        })
+    }
+
+    fn slabs_match(&self, slabs: &[Option<Arc<ColSlab>>]) -> bool {
+        self.slabs.len() == slabs.len()
+            && self
+                .slabs
+                .iter()
+                .zip(slabs.iter())
+                .all(|(a, b)| match (a, b) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.len * std::mem::size_of::<FValue>()
+            + self.slabs.capacity() * std::mem::size_of::<Option<Arc<ColSlab>>>()
+            + self
+                .xlookup_sorted
+                .get()
+                .map_or(0, |v| v.capacity() * std::mem::size_of::<(FValue, usize, usize)>())
+    }
+}
+
+#[inline]
+fn value_to_fvalue_fast(v: &Value) -> FValue {
+    match v {
+        Value::Empty => FValue::Empty,
+        Value::Number(n) => FValue::Number(*n),
+        Value::Text(s) => FValue::text(s.clone()),
+        Value::Bool(b) => FValue::Bool(*b),
+        Value::Error(e) => FValue::Error(*e),
+    }
+}
+
+#[derive(Debug)]
+struct ApproxEntry {
+    version: CellVersion,
+    key: RangeKey,
+    bytes: usize,
+    col: Arc<SharedApproxCol>,
+}
+
 #[derive(Debug)]
 struct CondEntry {
     version: CellVersion,
@@ -2098,19 +3322,88 @@ struct GroupedEntry {
     built: Arc<super::functions::BuiltGroups>,
 }
 
+pub(crate) type ExtLookupCacheKey = (usize, i64, i64, i64, i64, bool);
+
+#[derive(Debug)]
+struct ExtLookupEntry {
+    source: std::sync::Weak<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+    key: ExtLookupCacheKey,
+    bytes: usize,
+    index: Index,
+}
+
+#[derive(Debug)]
+struct ExtBoundsEntry {
+    source: std::sync::Weak<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+    slot: usize,
+    bounds: (u32, u32),
+}
+
 #[derive(Debug, Default)]
 struct InnerCaches {
     exact: VecDeque<Entry>,
+    approx: VecDeque<ApproxEntry>,
+    ext_exact: VecDeque<ExtLookupEntry>,
+    ext_bounds: VecDeque<ExtBoundsEntry>,
     cond: VecDeque<CondEntry>,
     ordered: VecDeque<OrderedEntry>,
     grouped: VecDeque<GroupedEntry>,
 }
 
-#[derive(Debug, Default)]
+const BUILD_MU_SHARDS: usize = 16;
+
+#[derive(Debug)]
 struct SharedLookupState {
     caches: Mutex<InnerCaches>,
-    /// Single-flight mutex preventing thundering-herd duplicate index builds across worker threads
-    build_mu: Mutex<()>,
+    /// Per-column sharded single-flight mutexes (`col & 15`): prevents thundering-herd
+    /// duplicate builds on the same column while letting independent columns build in parallel.
+    build_mu: [Mutex<()>; BUILD_MU_SHARDS],
+}
+
+impl Default for SharedLookupState {
+    fn default() -> Self {
+        Self {
+            caches: Mutex::new(InnerCaches::default()),
+            build_mu: std::array::from_fn(|_| Mutex::new(())),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct AllBuildMuGuard<'a> {
+    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
+fn insert_exact_entry(
+    exact: &mut VecDeque<Entry>,
+    entry: Entry,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    // Keep at most 2 snapshots per `full_key` (latest + 1 prior snapshot for concurrent/test
+    // readers), preventing repeated edits on one table from filling all slots and evicting
+    // other lookup columns!
+    const MAX_PER_KEY: usize = 2;
+    let key = entry.key;
+    let mut same_key_count = exact.iter().filter(|e| e.key == key).count();
+    while same_key_count >= MAX_PER_KEY {
+        if let Some(pos) = exact.iter().position(|e| e.key == key) {
+            exact.remove(pos);
+            same_key_count -= 1;
+        } else {
+            break;
+        }
+    }
+    let bytes = entry.bytes;
+    while !exact.is_empty()
+        && (exact.len() >= max_entries
+            || bytes + exact.iter().map(|e| e.bytes).sum::<usize>() > max_bytes)
+    {
+        exact.pop_front();
+    }
+    if bytes <= max_bytes {
+        exact.push_back(entry);
+    }
 }
 
 /// Owned by the sheet; clones can reuse immutable results, including from another worker.
@@ -2120,29 +3413,61 @@ pub(crate) struct SharedLookup(Arc<SharedLookupState>);
 
 impl SharedLookup {
     #[cfg(test)]
-    pub(super) fn lock_build_mu_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.0.build_mu.lock().unwrap()
+    pub(super) fn lock_build_mu_for_test(&self) -> AllBuildMuGuard<'_> {
+        let _guards = self.0.build_mu.iter().map(|m| m.lock().unwrap()).collect();
+        AllBuildMuGuard { _guards }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_build_mu_col_for_test(&self, col: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.0.build_mu[(col as usize) & (BUILD_MU_SHARDS - 1)]
+            .lock()
+            .unwrap()
     }
 
     pub(super) fn get(&self, sheet: &crate::Sheet, key: Key) -> Option<Index> {
-        let mut guard = self.0.caches.lock().ok()?;
-        for entry in guard
-            .exact
-            .iter_mut()
-            .rev()
-            .filter(|e| e.key == key && !e.has_formula)
+        let mut candidates: Vec<(Keys, Index)> = Vec::new();
         {
-            if entry.version == *sheet.cell_version() || entry.inputs.matches(sheet, key, false) {
-                entry.version = sheet.cell_version().clone();
-                return Some(entry.index.clone());
+            let mut guard = self.0.caches.lock().ok()?;
+            if let Some(pos) = guard.exact.iter().rposition(|e| {
+                e.key == key && !e.has_formula && e.version == *sheet.cell_version()
+            }) {
+                let entry = guard.exact.remove(pos)?;
+                let hit = entry.index.clone();
+                guard.exact.push_back(entry);
+                return Some(hit);
+            }
+            for entry in guard.exact.iter().rev() {
+                if e_matches_plain_key(entry, key) {
+                    candidates.push((entry.inputs.clone(), entry.index.clone()));
+                    if candidates.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Validate slabs/row cells OUTSIDE `caches.lock()` so concurrent readers are never blocked.
+        for (inputs, index) in candidates {
+            if inputs.matches_with_slabs(sheet, key, false, None) {
+                if let Ok(mut guard) = self.0.caches.lock()
+                    && let Some(pos) = guard
+                        .exact
+                        .iter()
+                        .rposition(|e| e.key == key && Arc::ptr_eq(&e.index, &index))
+                {
+                    let mut entry = guard.exact.remove(pos).unwrap();
+                    entry.version = sheet.cell_version().clone();
+                    guard.exact.push_back(entry);
+                }
+                return Some(index);
             }
         }
         None
     }
 
     pub(super) fn insert(&self, sheet: &crate::Sheet, key: Key, index: Index) {
-        const BYTES: usize = 128 * 1024 * 1024;
-        const MAX_ENTRIES: usize = 32;
+        const BYTES: usize = 256 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 64;
         let version = sheet.cell_version();
         let inputs = Keys::capture(sheet, key);
         let bytes = inputs.bytes() + index.heap_bytes();
@@ -2159,19 +3484,19 @@ impl SharedLookup {
         {
             return;
         }
-        while guard.exact.len() >= MAX_ENTRIES
-            || bytes + guard.exact.iter().map(|e| e.bytes).sum::<usize>() > BYTES
-        {
-            guard.exact.pop_front();
-        }
-        guard.exact.push_back(Entry {
-            inputs,
-            version: version.clone(),
-            key,
-            has_formula: false,
-            bytes,
-            index,
-        });
+        insert_exact_entry(
+            &mut guard.exact,
+            Entry {
+                inputs,
+                version: version.clone(),
+                key,
+                has_formula: false,
+                bytes,
+                index,
+            },
+            MAX_ENTRIES,
+            BYTES,
+        );
     }
 
     /// Returns true if a warm `SharedCondColumn` (even from a prior snapshot or prior tail length)
@@ -2352,28 +3677,431 @@ impl SharedLookup {
         });
     }
 
-    /// Acquire the single-flight `build_mu` lock:
+    /// Acquire the per-column sharded single-flight `build_mu` lock:
     /// - Interactive passes (`deadline.is_some()`) use non-blocking `try_lock()` so the UI thread
     ///   never stalls behind a background worker's multi-hundred-thousand-row index build.
     /// - Background/unbudgeted passes (`deadline.is_none()`) block normally to prevent duplicate builds.
     #[inline]
     fn acquire_build_mu(
         &self,
+        col: u32,
         eval_scope: &LookupEvalScope<'_>,
     ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let mu = &self.0.build_mu[(col as usize) & (BUILD_MU_SHARDS - 1)];
         if eval_scope.deadline.is_some() {
             if eval_scope.is_cancelled() {
                 return None;
             }
-            self.0.build_mu.try_lock().ok()
+            mu.try_lock().ok()
         } else {
-            self.0.build_mu.lock().ok()
+            mu.lock().ok()
         }
     }
 
+    /// Persistent external-link lookup cache keyed by `Weak<BTreeMap>` identity from
+    /// `ExternalCache.0`: because `ExternalCache::insert` uses `Arc::make_mut` (which clones
+    /// whenever `weak_count > 0`), `Weak::upgrade() + Arc::ptr_eq` is O(1) and 100% sound!
+    pub(crate) fn get_ext_lookup(
+        &self,
+        source: &Arc<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+        key: ExtLookupCacheKey,
+    ) -> Option<Index> {
+        let mut guard = self.0.caches.lock().ok()?;
+        let pos = guard.ext_exact.iter().rposition(|e| {
+            e.key == key && e.source.upgrade().is_some_and(|a| Arc::ptr_eq(&a, source))
+        })?;
+        let entry = guard.ext_exact.remove(pos)?;
+        let hit = entry.index.clone();
+        guard.ext_exact.push_back(entry);
+        Some(hit)
+    }
+
+    pub(crate) fn put_ext_lookup(
+        &self,
+        source: &Arc<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+        key: ExtLookupCacheKey,
+        index: Index,
+    ) {
+        const MAX_EXT_ENTRIES: usize = 32;
+        const MAX_EXT_BYTES: usize = 128 * 1024 * 1024;
+        let bytes = index.heap_bytes();
+        if bytes > MAX_EXT_BYTES {
+            return;
+        }
+        let Ok(mut guard) = self.0.caches.lock() else {
+            return;
+        };
+        guard.ext_exact.retain(|e| e.source.strong_count() > 0);
+        if guard.ext_exact.iter().any(|e| {
+            e.key == key && e.source.upgrade().is_some_and(|a| Arc::ptr_eq(&a, source))
+        }) {
+            return;
+        }
+        while !guard.ext_exact.is_empty()
+            && (guard.ext_exact.len() >= MAX_EXT_ENTRIES
+                || bytes + guard.ext_exact.iter().map(|e| e.bytes).sum::<usize>() > MAX_EXT_BYTES)
+        {
+            guard.ext_exact.pop_front();
+        }
+        guard.ext_exact.push_back(ExtLookupEntry {
+            source: Arc::downgrade(source),
+            key,
+            bytes,
+            index,
+        });
+    }
+
+    pub(crate) fn get_ext_bounds(
+        &self,
+        source: &Arc<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+        slot: usize,
+    ) -> Option<(u32, u32)> {
+        let guard = self.0.caches.lock().ok()?;
+        guard
+            .ext_bounds
+            .iter()
+            .rev()
+            .find(|e| e.slot == slot && e.source.upgrade().is_some_and(|a| Arc::ptr_eq(&a, source)))
+            .map(|e| e.bounds)
+    }
+
+    pub(crate) fn put_ext_bounds(
+        &self,
+        source: &Arc<std::collections::BTreeMap<(usize, u32, u32), Value>>,
+        slot: usize,
+        bounds: (u32, u32),
+    ) {
+        const MAX_EXT_BOUNDS: usize = 64;
+        let Ok(mut guard) = self.0.caches.lock() else {
+            return;
+        };
+        guard.ext_bounds.retain(|e| e.source.strong_count() > 0);
+        if guard.ext_bounds.iter().any(|e| {
+            e.slot == slot && e.source.upgrade().is_some_and(|a| Arc::ptr_eq(&a, source))
+        }) {
+            return;
+        }
+        while guard.ext_bounds.len() >= MAX_EXT_BOUNDS {
+            guard.ext_bounds.pop_front();
+        }
+        guard.ext_bounds.push_back(ExtBoundsEntry {
+            source: Arc::downgrade(source),
+            slot,
+            bounds,
+        });
+    }
+
+    /// Commit an already-built vertical lookup index (e.g. from a converged formula-column recalc
+    /// pass) directly into `SharedLookup` after `write_back` has updated `sheet`'s slabs, so the
+    /// next edit/recalc gets an instant O(1) hit or O(changed_rows) incremental patch!
+    pub(crate) fn commit_vertical_after_writeback(
+        &self,
+        sheet: &crate::Sheet,
+        range: RangeKey,
+        index: Index,
+    ) {
+        const BYTES: usize = 256 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 64;
+
+        let (_, r1_i, c1_i, r2_i, c2_i) = range;
+        if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i || (r2_i - r1_i) < 255 {
+            return;
+        }
+        let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
+        let full_key: Key = (range, true);
+        let version = sheet.cell_version();
+        let mut prev_pages: Option<Arc<Vec<PageKeyRecord>>> = None;
+        if let Ok(guard) = self.0.caches.lock() {
+            for e in guard.exact.iter().rev() {
+                if e.key == full_key {
+                    if e.version == *version {
+                        return;
+                    }
+                    if prev_pages.is_none()
+                        && let Keys::Column { pages, .. } = &e.inputs
+                    {
+                        prev_pages = Some(pages.clone());
+                    }
+                }
+            }
+        }
+        let Ok(_build_guard) = self.0.build_mu[(col as usize) & (BUILD_MU_SHARDS - 1)].lock()
+        else {
+            return;
+        };
+        let slabs = column_slabs(sheet, r1, r2, col);
+        let first_page = r1 / PAGE_ROWS;
+        let mut pages = Vec::with_capacity(slabs.len());
+        let mut has_formula = false;
+        let old_slice = prev_pages
+            .as_deref()
+            .filter(|p| p.len() == slabs.len());
+        for (idx, slab) in slabs.iter().enumerate() {
+            if let Some(old_p) = old_slice.and_then(|s| s.get(idx))
+                && old_p.overlay_keys.is_none()
+                && !old_p.has_invalid_formula_cache
+                && match (&old_p.slab, slab) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                has_formula |= old_p.has_formula;
+                pages.push(old_p.clone());
+                continue;
+            }
+            let rec = build_page_key_record(first_page + idx as u32, r1, r2, slab.as_ref());
+            if rec.has_invalid_formula_cache {
+                return;
+            }
+            has_formula |= rec.has_formula;
+            pages.push(rec);
+        }
+        let inputs = Keys::Column {
+            r1,
+            r2,
+            col,
+            has_formula,
+            pages: Arc::new(pages),
+        };
+        let bytes = inputs.bytes() + index.heap_bytes();
+        if bytes <= BYTES
+            && let Ok(mut guard) = self.0.caches.lock()
+        {
+            if guard
+                .exact
+                .iter()
+                .any(|e| e.key == full_key && e.version == *version)
+            {
+                return;
+            }
+            insert_exact_entry(
+                &mut guard.exact,
+                Entry {
+                    inputs,
+                    version: version.clone(),
+                    key: full_key,
+                    has_formula,
+                    bytes,
+                    index,
+                },
+                MAX_ENTRIES,
+                BYTES,
+            );
+        }
+    }
+
+    /// Persistent single-column cache for approximate lookups (`VLOOKUP(..., TRUE)`, `MATCH(..., 1/-1)`,
+    /// `LOOKUP`, and `XLOOKUP`/`XMATCH` approximate & binary modes).
+    pub(crate) fn get_or_build_approx_col(
+        &self,
+        sheet: &crate::Sheet,
+        range: RangeKey,
+        eval_scope: &LookupEvalScope<'_>,
+    ) -> Option<(Arc<SharedApproxCol>, usize)> {
+        const MAX_APPROX_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_APPROX_COLS: usize = 32;
+
+        let (si, r1_i, c1_i, r2_i, c2_i) = range;
+        if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
+            return None;
+        }
+        if eval_scope.is_cancelled() {
+            return None;
+        }
+        let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
+        let len = (r2 - r1 + 1) as usize;
+        if !(256..=1_048_576).contains(&len) {
+            return None;
+        }
+        let is_scoped = eval_scope.is_scoped();
+        let has_dirty_in_range =
+            eval_scope.has_dirty_scope() && eval_scope.col_range_has_dirty(si, r1, r2, col);
+        if has_dirty_in_range {
+            return None;
+        }
+        let allow_formulas = is_scoped && !eval_scope.overlay_all_formulas;
+
+        // 1. Fast path under short lock (NO slab scans while holding `caches.lock()`).
+        let mut candidates: Vec<Arc<SharedApproxCol>> = Vec::new();
+        if let Ok(mut guard) = self.0.caches.lock() {
+            if let Some(pos) = guard.approx.iter().rposition(|e| {
+                e.key == range
+                    && (!e.col.has_formula || allow_formulas)
+                    && e.version == *sheet.cell_version()
+            }) {
+                let entry = guard.approx.remove(pos).unwrap();
+                let hit = entry.col.clone();
+                guard.approx.push_back(entry);
+                return Some((hit, 0));
+            }
+            for entry in guard.approx.iter().rev() {
+                if entry.key == range && (!entry.col.has_formula || allow_formulas) {
+                    candidates.push(entry.col.clone());
+                    if candidates.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut precomputed_slabs: Option<Vec<Option<Arc<ColSlab>>>> = None;
+        if !candidates.is_empty() {
+            let slabs = column_slabs(sheet, r1, r2, col);
+            for cand in candidates {
+                if cand.slabs_match(&slabs) {
+                    if let Ok(mut guard) = self.0.caches.lock()
+                        && let Some(pos) = guard
+                            .approx
+                            .iter()
+                            .rposition(|e| e.key == range && Arc::ptr_eq(&e.col, &cand))
+                    {
+                        let mut entry = guard.approx.remove(pos).unwrap();
+                        entry.version = sheet.cell_version().clone();
+                        guard.approx.push_back(entry);
+                    }
+                    return Some((cand, 0));
+                }
+            }
+            precomputed_slabs = Some(slabs);
+        }
+
+        let _build_guard = self.acquire_build_mu(col, eval_scope)?;
+        if let Ok(mut guard) = self.0.caches.lock()
+            && let Some(pos) = guard.approx.iter().rposition(|e| {
+                e.key == range
+                    && (!e.col.has_formula || allow_formulas)
+                    && e.version == *sheet.cell_version()
+            })
+        {
+            let entry = guard.approx.remove(pos).unwrap();
+            let hit = entry.col.clone();
+            guard.approx.push_back(entry);
+            return Some((hit, 0));
+        }
+
+        let slabs = precomputed_slabs.unwrap_or_else(|| column_slabs(sheet, r1, r2, col));
+        let first_page = r1 / PAGE_ROWS;
+        let any_formula_slab = slabs
+            .iter()
+            .enumerate()
+            .any(|(idx, s)| slab_has_formula(s.as_ref(), first_page + idx as u32, r1, r2));
+        if any_formula_slab && !allow_formulas {
+            return None;
+        }
+
+        let mut data = Vec::with_capacity(len);
+        let mut has_formula = false;
+        for (idx, slab) in slabs.iter().enumerate() {
+            if (idx & 31) == 31 && eval_scope.is_cancelled() {
+                return None;
+            }
+            let page_idx = first_page + idx as u32;
+            let base = page_idx * PAGE_ROWS;
+            let start = r1.saturating_sub(base) as usize;
+            let end = ((r2 - base) as usize + 1).min(PAGE_ROWS as usize);
+            let rows_in_page = end.saturating_sub(start);
+            match slab.as_deref() {
+                None => data.resize(data.len() + rows_in_page, FValue::Empty),
+                Some(ColSlab::Numbers(ns)) => {
+                    let slice_end = end.min(ns.values.len());
+                    if start < slice_end
+                        && NumberSlab::all_present_in(&ns.present, start, slice_end - start)
+                    {
+                        data.extend(ns.values[start..slice_end].iter().map(|&n| FValue::Number(n)));
+                    } else if start < slice_end {
+                        for ro in start..slice_end {
+                            if let Some(n) = ns.get(ro as u32) {
+                                data.push(FValue::Number(n));
+                            } else {
+                                data.push(FValue::Empty);
+                            }
+                        }
+                    }
+                    if slice_end < end {
+                        data.resize(data.len() + (end - slice_end.max(start)), FValue::Empty);
+                    }
+                }
+                Some(ColSlab::Values(vs)) => {
+                    let slice_end = end.min(vs.len());
+                    if start < slice_end {
+                        for v in &vs[start..slice_end] {
+                            data.push(value_to_fvalue_fast(v));
+                        }
+                    }
+                    if slice_end < end {
+                        data.resize(data.len() + (end - slice_end.max(start)), FValue::Empty);
+                    }
+                }
+                Some(ColSlab::Mixed(cs)) => {
+                    let slice_end = end.min(cs.len());
+                    if start < slice_end {
+                        for cell in &cs[start..slice_end] {
+                            if cell.is_blank() {
+                                data.push(FValue::Empty);
+                                continue;
+                            }
+                            if cell.formula.is_some() {
+                                has_formula = true;
+                                if !allow_formulas || invalid_formula_cache(cell) {
+                                    return None;
+                                }
+                            }
+                            data.push(value_to_fvalue_fast(&cell.value));
+                        }
+                    }
+                    if slice_end < end {
+                        data.resize(data.len() + (end - slice_end.max(start)), FValue::Empty);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(data.len(), len);
+        let built = Arc::new(SharedApproxCol {
+            len,
+            has_formula,
+            slabs,
+            data: Arc::new(data),
+            num_pos: OnceLock::new(),
+            text_pos: OnceLock::new(),
+            bool_pos: OnceLock::new(),
+            any_pos: OnceLock::new(),
+            xlookup_sorted: OnceLock::new(),
+        });
+        let bytes = built.approx_bytes();
+        if bytes <= MAX_APPROX_BYTES
+            && let Ok(mut guard) = self.0.caches.lock()
+        {
+            const MAX_PER_KEY: usize = 2;
+            let mut same = guard.approx.iter().filter(|e| e.key == range).count();
+            while same >= MAX_PER_KEY {
+                if let Some(pos) = guard.approx.iter().position(|e| e.key == range) {
+                    guard.approx.remove(pos);
+                    same -= 1;
+                } else {
+                    break;
+                }
+            }
+            while !guard.approx.is_empty()
+                && (guard.approx.len() >= MAX_APPROX_COLS
+                    || bytes + guard.approx.iter().map(|e| e.bytes).sum::<usize>()
+                        > MAX_APPROX_BYTES)
+            {
+                guard.approx.pop_front();
+            }
+            guard.approx.push_back(ApproxEntry {
+                version: sheet.cell_version().clone(),
+                key: range,
+                bytes,
+                col: built.clone(),
+            });
+        }
+        Some((built, len))
+    }
+
     /// Page-aware lookup builder/updater for single-column vertical lookups.
-    /// Reuses unchanged 256-row slabs via `Arc::ptr_eq`, incrementally patches tail row
-    /// growth/shrink (`old_pages.len() != total_pages`), and supports page-level dirty formula overlays!
+    /// Reuses unchanged 256-row slabs via `Arc::ptr_eq`, incrementally patches single-cell edits
+    /// in O(changed_rows) via CoW `LookupOverlay` (zero full-map clone!), supports tail row
+    /// growth/shrink, and handles page-level dirty formula overlays.
     pub(super) fn get_or_build_vertical(
         &self,
         sheet: &crate::Sheet,
@@ -2392,7 +4120,7 @@ impl SharedLookup {
         range: RangeKey,
         eval_scope: &LookupEvalScope<'_>,
     ) -> VerticalBuildResult {
-        const BYTES: usize = 128 * 1024 * 1024;
+        const BYTES: usize = 256 * 1024 * 1024;
         const MAX_ENTRIES: usize = 64;
 
         let (si, r1_i, c1_i, r2_i, c2_i) = range;
@@ -2404,57 +4132,85 @@ impl SharedLookup {
         }
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let is_scoped = eval_scope.is_scoped();
-        let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
+        let has_dirty_in_range =
+            eval_scope.has_dirty_scope() && eval_scope.col_range_has_dirty(si, r1, r2, col);
         let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
         let full_key: Key = (range, true);
 
-        // 1. Fast lock check for exact CellVersion hit or zero-change slab hit (when no dirty overlay needed)
+        // 1. Fast lock check for exact CellVersion hit; move slab validation OUTSIDE `caches.lock()`!
+        let mut fast_candidates: Vec<(Keys, Index)> = Vec::new();
         if !has_dirty_in_range && let Ok(mut guard) = self.0.caches.lock() {
-            for entry in guard.exact.iter_mut().rev().filter(|e| e.key == full_key) {
-                if (!entry.has_formula || allow_formulas) && entry.version == *sheet.cell_version()
-                {
-                    return VerticalBuildResult::Ready(entry.index.clone(), 0);
-                }
-                if (!entry.has_formula || allow_formulas)
-                    && entry.inputs.matches(sheet, full_key, allow_formulas)
-                {
-                    entry.version = sheet.cell_version().clone();
-                    return VerticalBuildResult::Ready(entry.index.clone(), 0);
+            if let Some(pos) = guard.exact.iter().rposition(|e| {
+                e.key == full_key
+                    && (!e.has_formula || allow_formulas)
+                    && e.version == *sheet.cell_version()
+            }) {
+                let entry = guard.exact.remove(pos).unwrap();
+                let hit = entry.index.clone();
+                guard.exact.push_back(entry);
+                return VerticalBuildResult::Ready(hit, 0);
+            }
+            for entry in guard.exact.iter().rev() {
+                if entry.key == full_key && (!entry.has_formula || allow_formulas) {
+                    fast_candidates.push((entry.inputs.clone(), entry.index.clone()));
+                    if fast_candidates.len() >= 2 {
+                        break;
+                    }
                 }
             }
+        }
+        let mut precomputed_slabs: Option<Vec<Option<Arc<ColSlab>>>> = None;
+        if !fast_candidates.is_empty() {
+            let slabs = column_slabs(sheet, r1, r2, col);
+            for (inputs, index) in fast_candidates {
+                if inputs.matches_with_slabs(sheet, full_key, allow_formulas, Some(&slabs)) {
+                    if let Ok(mut guard) = self.0.caches.lock()
+                        && let Some(pos) = guard
+                            .exact
+                            .iter()
+                            .rposition(|e| e.key == full_key && Arc::ptr_eq(&e.index, &index))
+                    {
+                        let mut entry = guard.exact.remove(pos).unwrap();
+                        entry.version = sheet.cell_version().clone();
+                        guard.exact.push_back(entry);
+                    }
+                    return VerticalBuildResult::Ready(index, 0);
+                }
+            }
+            precomputed_slabs = Some(slabs);
         }
 
         if has_dirty_in_range && eval_scope.overlay.is_none() {
             return VerticalBuildResult::Ineligible;
         }
 
-        // Single-flight serialize cold/delta rebuild so concurrent workers don't duplicate work;
-        // never block a budgeted interactive UI pass if a background worker holds `build_mu`.
-        let Some(_build_guard) = self.acquire_build_mu(eval_scope) else {
+        // Per-column sharded single-flight lock: independent columns build concurrently;
+        // budgeted interactive passes never stall behind a background worker on the same shard.
+        let Some(_build_guard) = self.acquire_build_mu(col, eval_scope) else {
             return VerticalBuildResult::Aborted;
         };
 
-        // Re-check after acquiring build_mu and select best base candidate (exact range first, then same `(si, r1, col)` for tail growth/shrink!)
-        let mut base_candidate: Option<(Vec<PageKeyRecord>, Index)> = None;
-        let mut same_col_base: Option<(Vec<PageKeyRecord>, Index)> = None;
+        // Re-check exact CellVersion after acquiring build_mu and select best base candidate
+        // (exact range first, then same `(si, r1, col)` for tail growth/shrink).
+        let mut base_candidate: Option<(Arc<Vec<PageKeyRecord>>, Index, bool)> = None;
+        let mut same_col_base: Option<(Arc<Vec<PageKeyRecord>>, Index, bool)> = None;
         if let Ok(mut guard) = self.0.caches.lock() {
-            for entry in guard.exact.iter_mut().rev() {
-                if !has_dirty_in_range && entry.key == full_key {
-                    if (!entry.has_formula || allow_formulas)
-                        && entry.version == *sheet.cell_version()
-                    {
-                        return VerticalBuildResult::Ready(entry.index.clone(), 0);
-                    }
-                    if (!entry.has_formula || allow_formulas)
-                        && entry.inputs.matches(sheet, full_key, allow_formulas)
-                    {
-                        entry.version = sheet.cell_version().clone();
-                        return VerticalBuildResult::Ready(entry.index.clone(), 0);
-                    }
-                }
+            if !has_dirty_in_range
+                && let Some(pos) = guard.exact.iter().rposition(|e| {
+                    e.key == full_key
+                        && (!e.has_formula || allow_formulas)
+                        && e.version == *sheet.cell_version()
+                })
+            {
+                let entry = guard.exact.remove(pos).unwrap();
+                let hit = entry.index.clone();
+                guard.exact.push_back(entry);
+                return VerticalBuildResult::Ready(hit, 0);
+            }
+            for entry in guard.exact.iter().rev() {
                 if let Keys::Column { pages, .. } = &entry.inputs {
                     if entry.key == full_key && base_candidate.is_none() {
-                        base_candidate = Some((pages.clone(), entry.index.clone()));
+                        base_candidate = Some((pages.clone(), entry.index.clone(), entry.has_formula));
                     } else if same_col_base.is_none()
                         && entry.key.1
                         && entry.key.0.0 == si
@@ -2462,7 +4218,7 @@ impl SharedLookup {
                         && entry.key.0.2 == c1_i
                         && entry.key.0.4 == c2_i
                     {
-                        same_col_base = Some((pages.clone(), entry.index.clone()));
+                        same_col_base = Some((pages.clone(), entry.index.clone(), entry.has_formula));
                     }
                 }
             }
@@ -2471,7 +4227,7 @@ impl SharedLookup {
             base_candidate = same_col_base;
         }
 
-        let slabs = column_slabs(sheet, r1, r2, col);
+        let slabs = precomputed_slabs.unwrap_or_else(|| column_slabs(sheet, r1, r2, col));
         let first_page = r1 / PAGE_ROWS;
         let total_pages = slabs.len();
         let any_formula_slab = slabs
@@ -2487,8 +4243,8 @@ impl SharedLookup {
             return VerticalBuildResult::Ineligible;
         }
 
-        // 2. Incremental page-delta patch (supports in-place edits, tail row growth/shrink, AND dirty overlays!)
-        if let Some((old_pages, old_index)) = base_candidate {
+        // 2. Incremental page-delta patch using CoW `LookupOverlay` (zero full-map clone!).
+        if let Some((old_pages, old_index, old_has_formula)) = base_candidate {
             let old_len = old_pages.len();
             let common_len = old_len.min(total_pages);
             let mut changed_common = Vec::new();
@@ -2514,31 +4270,40 @@ impl SharedLookup {
             let tail_added = total_pages.saturating_sub(old_len);
             let tail_removed = old_len.saturating_sub(total_pages);
             let delta_pages = changed_common.len() + tail_added + tail_removed;
+            if delta_pages == 0 && !is_transient && (!old_has_formula || allow_formulas) {
+                if let Ok(mut guard) = self.0.caches.lock()
+                    && let Some(pos) = guard
+                        .exact
+                        .iter()
+                        .rposition(|e| e.key == full_key && Arc::ptr_eq(&e.index, &old_index))
+                {
+                    let mut entry = guard.exact.remove(pos).unwrap();
+                    entry.version = sheet.cell_version().clone();
+                    guard.exact.push_back(entry);
+                }
+                return VerticalBuildResult::Ready(old_index, 0);
+            }
             let max_span = total_pages.max(old_len).max(4);
             if (total_pages >= 8 || is_scoped || eval_scope.overlay_all_formulas)
                 && delta_pages > 0
                 && delta_pages * 4 <= max_span
             {
-                let mut new_pages = old_pages;
-                let mut patched_map = (*old_index).clone();
+                let mut new_pages = old_pages.as_ref().clone();
+                let mut patched_map = old_index.fork_for_patch();
                 let mut reads = 0usize;
                 let mut valid = true;
 
                 // Remove keys from shrunk tail pages `[total_pages..old_len)`
                 for idx in total_pages..old_len {
-                    for (k, pos) in new_pages[idx].nonempty_keys.iter() {
-                        patched_map.remove_pos(k, *pos);
-                    }
+                    let page_idx = first_page + idx as u32;
+                    remove_page_from_map(page_idx, r1, &new_pages[idx], &mut patched_map);
                 }
                 new_pages.truncate(common_len);
 
-                // Patch modified pages in `[0..common_len)`
+                // Patch modified pages in `[0..common_len)` at row granularity!
                 for (step, (idx, dirty_page)) in changed_common.into_iter().enumerate() {
                     if (step & 31) == 31 && eval_scope.is_cancelled() {
                         return VerticalBuildResult::Aborted;
-                    }
-                    for (k, pos) in new_pages[idx].nonempty_keys.iter() {
-                        patched_map.remove_pos(k, *pos);
                     }
                     let page_idx = first_page + idx as u32;
                     let rebuilt = if dirty_page {
@@ -2563,9 +4328,7 @@ impl SharedLookup {
                         }
                         r
                     };
-                    for (k, pos) in rebuilt.nonempty_keys.iter() {
-                        patched_map.insert_next(k.clone(), *pos);
-                    }
+                    diff_and_patch_page(page_idx, r1, r2, &new_pages[idx], &rebuilt, &mut patched_map);
                     reads += rebuilt.rows_in_page as usize;
                     new_pages[idx] = rebuilt;
                 }
@@ -2603,9 +4366,7 @@ impl SharedLookup {
                             }
                             r
                         };
-                        for (k, pos) in rebuilt.nonempty_keys.iter() {
-                            patched_map.insert_next(k.clone(), *pos);
-                        }
+                        insert_page_into_map(page_idx, r1, r2, &rebuilt, &mut patched_map);
                         reads += rebuilt.rows_in_page as usize;
                         new_pages.push(rebuilt);
                     }
@@ -2614,14 +4375,7 @@ impl SharedLookup {
                 if valid {
                     let has_formula = new_pages.iter().any(|p| p.has_formula);
                     if !has_formula || is_scoped || eval_scope.overlay_all_formulas {
-                        let empty_pos = first_blank_offset(&new_pages, r2 - r1 + 1);
-                        patched_map.positions.remove(&LookupKey::Empty);
-                        if let Some((first_b, last_b)) = empty_pos {
-                            patched_map.insert_next(LookupKey::Empty, first_b);
-                            if last_b != first_b {
-                                patched_map.insert_next(LookupKey::Empty, last_b);
-                            }
-                        }
+                        patched_map.set_empty_bounds(first_blank_offset(&new_pages));
                         let index = Arc::new(patched_map);
                         if !is_transient {
                             let inputs = Keys::Column {
@@ -2629,26 +4383,25 @@ impl SharedLookup {
                                 r2,
                                 col,
                                 has_formula,
-                                pages: new_pages,
+                                pages: Arc::new(new_pages),
                             };
                             let bytes = inputs.bytes() + index.heap_bytes();
                             if bytes <= BYTES
                                 && let Ok(mut guard) = self.0.caches.lock()
                             {
-                                while guard.exact.len() >= MAX_ENTRIES
-                                    || bytes + guard.exact.iter().map(|e| e.bytes).sum::<usize>()
-                                        > BYTES
-                                {
-                                    guard.exact.pop_front();
-                                }
-                                guard.exact.push_back(Entry {
-                                    inputs,
-                                    version: sheet.cell_version().clone(),
-                                    key: full_key,
-                                    has_formula,
-                                    bytes,
-                                    index: index.clone(),
-                                });
+                                insert_exact_entry(
+                                    &mut guard.exact,
+                                    Entry {
+                                        inputs,
+                                        version: sheet.cell_version().clone(),
+                                        key: full_key,
+                                        has_formula,
+                                        bytes,
+                                        index: index.clone(),
+                                    },
+                                    MAX_ENTRIES,
+                                    BYTES,
+                                );
                             }
                         }
                         return VerticalBuildResult::Ready(index, reads.min((r2 - r1 + 1) as usize));
@@ -2657,9 +4410,11 @@ impl SharedLookup {
             }
         }
 
-        // 3. Full page-wise build directly from Store slabs (zero Vec<FValue>, zero format!)
+        // 3. Full page-wise build directly from Store slabs (zero Vec<FValue>, zero Vec<(LookupKey,u32)>!)
         let mut pages = Vec::with_capacity(total_pages);
         let mut has_formula = false;
+        let mut num_est = 0usize;
+        let mut other_est = 0usize;
         for (idx, slab) in slabs.iter().enumerate() {
             if (idx & 31) == 31 && eval_scope.is_cancelled() {
                 return VerticalBuildResult::Aborted;
@@ -2694,25 +4449,22 @@ impl SharedLookup {
                 r
             };
             has_formula |= rec.has_formula;
+            match rec.slab.as_deref() {
+                Some(ColSlab::Numbers(_)) => num_est += rec.nonempty_count as usize,
+                _ => other_est += rec.nonempty_count as usize,
+            }
             pages.push(rec);
         }
         let total_rows = (r2 - r1 + 1) as usize;
-        let nonempty_total: usize = pages.iter().map(|p| p.nonempty_keys.len()).sum();
-        let mut map = LookupMap::with_capacity(nonempty_total + 1);
+        let mut map = LookupMap::with_typed_capacity(num_est, other_est);
         for (idx, page) in pages.iter().enumerate() {
             if (idx & 31) == 31 && eval_scope.is_cancelled() {
                 return VerticalBuildResult::Aborted;
             }
-            for (k, pos) in page.nonempty_keys.iter() {
-                map.insert_next(k.clone(), *pos);
-            }
+            let page_idx = first_page + idx as u32;
+            insert_page_into_map(page_idx, r1, r2, page, &mut map);
         }
-        if let Some((first_b, last_b)) = first_blank_offset(&pages, r2 - r1 + 1) {
-            map.insert_next(LookupKey::Empty, first_b);
-            if last_b != first_b {
-                map.insert_next(LookupKey::Empty, last_b);
-            }
-        }
+        map.set_empty_bounds(first_blank_offset(&pages));
         let index = Arc::new(map);
         if !is_transient {
             let inputs = Keys::Column {
@@ -2720,25 +4472,25 @@ impl SharedLookup {
                 r2,
                 col,
                 has_formula,
-                pages,
+                pages: Arc::new(pages),
             };
             let bytes = inputs.bytes() + index.heap_bytes();
             if bytes <= BYTES
                 && let Ok(mut guard) = self.0.caches.lock()
             {
-                while guard.exact.len() >= MAX_ENTRIES
-                    || bytes + guard.exact.iter().map(|e| e.bytes).sum::<usize>() > BYTES
-                {
-                    guard.exact.pop_front();
-                }
-                guard.exact.push_back(Entry {
-                    inputs,
-                    version: sheet.cell_version().clone(),
-                    key: full_key,
-                    has_formula,
-                    bytes,
-                    index: index.clone(),
-                });
+                insert_exact_entry(
+                    &mut guard.exact,
+                    Entry {
+                        inputs,
+                        version: sheet.cell_version().clone(),
+                        key: full_key,
+                        has_formula,
+                        bytes,
+                        index: index.clone(),
+                    },
+                    MAX_ENTRIES,
+                    BYTES,
+                );
             }
         }
         VerticalBuildResult::Ready(index, total_rows)
@@ -2782,7 +4534,8 @@ impl SharedLookup {
             return CondBuildResult::Ineligible;
         }
         let is_scoped = eval_scope.is_scoped();
-        let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
+        let has_dirty_in_range =
+            eval_scope.has_dirty_scope() && eval_scope.col_range_has_dirty(si, r1, r2, col);
         let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
 
         // Fast exact CellVersion check (or per-column slab Arc::ptr_eq check) without taking build_mu!
@@ -2834,9 +4587,9 @@ impl SharedLookup {
             return CondBuildResult::Ineligible;
         }
 
-        // Single-flight serialize incremental merge / cold build across worker threads;
-        // never block a budgeted interactive UI pass if a background worker holds `build_mu`.
-        let Some(_build_guard) = self.acquire_build_mu(eval_scope) else {
+        // Single-flight serialize incremental merge / cold build per column shard;
+        // never block a budgeted interactive UI pass if a background worker holds this shard.
+        let Some(_build_guard) = self.acquire_build_mu(col, eval_scope) else {
             return CondBuildResult::Aborted;
         };
 
@@ -3100,49 +4853,25 @@ fn slab_has_formula(slab: Option<&Arc<ColSlab>>, page_idx: u32, r1: u32, r2: u32
     }
 }
 
-fn first_blank_offset(pages: &[PageKeyRecord], total_rows: u32) -> Option<(u32, u32)> {
-    let nonempty_count: usize = pages.iter().map(|p| p.nonempty_keys.len()).sum();
-    if nonempty_count >= total_rows as usize {
-        return None;
-    }
-    let mut expected = 0u32;
+#[inline]
+fn e_matches_plain_key(entry: &Entry, key: Key) -> bool {
+    entry.key == key && !entry.has_formula
+}
+
+fn first_blank_offset(pages: &[PageKeyRecord]) -> Option<(u32, u32)> {
     let mut first = None;
-    for page in pages {
-        for &(_, pos) in page.nonempty_keys.iter() {
-            if pos > expected {
-                first = Some(expected);
-                break;
-            }
-            if pos == expected {
-                expected += 1;
-            }
-        }
-        if first.is_some() {
-            break;
-        }
-    }
-    let first = first.unwrap_or(expected);
-    let mut expected_back = total_rows - 1;
     let mut last = None;
-    for page in pages.iter().rev() {
-        for &(_, pos) in page.nonempty_keys.iter().rev() {
-            if pos < expected_back {
-                last = Some(expected_back);
-                break;
+    let mut row_base = 0u32;
+    for p in pages {
+        if p.first_blank != u16::MAX {
+            if first.is_none() {
+                first = Some(row_base + p.first_blank as u32);
             }
-            if pos == expected_back {
-                if expected_back == 0 {
-                    break;
-                }
-                expected_back -= 1;
-            }
+            last = Some(row_base + p.last_blank as u32);
         }
-        if last.is_some() {
-            break;
-        }
+        row_base += p.rows_in_page as u32;
     }
-    let last = last.unwrap_or(expected_back);
-    Some((first, last))
+    first.zip(last)
 }
 
 #[cfg(test)]
@@ -3385,7 +5114,7 @@ mod tests {
         edited.set(10, 5, Cell { value: Value::Text("typing".into()), formula: None });
 
         // Simulate an active background recalc holding `build_mu`.
-        let _bg_guard = edited.shared_lookup.0.build_mu.lock().unwrap();
+        let _bg_guard = edited.shared_lookup.lock_build_mu_for_test();
         let budgeted = LookupEvalScope {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
             ..LookupEvalScope::UNSCOPED
@@ -3424,7 +5153,7 @@ mod tests {
 
         // Hold build_mu on this thread: a blocking `.lock()` would deadlock forever;
         // interactive deadline passes must return Aborted immediately via `try_lock()`.
-        let _bg_guard = edited.shared_lookup.0.build_mu.lock().unwrap();
+        let _bg_guard = edited.shared_lookup.lock_build_mu_for_test();
         let budgeted = LookupEvalScope {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
             ..LookupEvalScope::UNSCOPED
@@ -3437,5 +5166,106 @@ mod tests {
             edited.shared_lookup.get_or_build_cond_column_status(&edited, range, &budgeted),
             CondBuildResult::Aborted
         ));
+    }
+
+    #[test]
+    fn sharded_build_mu_allows_independent_columns_under_deadline() {
+        let mut sheet = Sheet::new("Shards");
+        for r in 0..512u32 {
+            sheet.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            sheet.set(r, 1, Cell { value: Value::Number((r * 2) as f64), formula: None });
+        }
+        // Hold shard for column 0 only; column 1 (different shard `1 & 15`) must build cleanly!
+        let _col0_guard = sheet.shared_lookup.lock_build_mu_col_for_test(0);
+        let budgeted = LookupEvalScope {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            ..LookupEvalScope::UNSCOPED
+        };
+        assert!(matches!(
+            sheet.shared_lookup.get_or_build_vertical_status(&sheet, (0, 0, 0, 511, 0), &budgeted),
+            VerticalBuildResult::Aborted
+        ));
+        match sheet
+            .shared_lookup
+            .get_or_build_vertical_status(&sheet, (0, 0, 1, 511, 1), &budgeted)
+        {
+            VerticalBuildResult::Ready(ix, reads) => {
+                assert_eq!(reads, 512);
+                assert_eq!(ix.get_first_legacy(&FValue::Number(200.0)), Some(100));
+            }
+            _ => panic!("independent column shard must not abort"),
+        }
+    }
+
+    #[test]
+    fn cow_overlay_patch_compaction_and_xlookup_chinese_headers_preserve_semantics() {
+        let mut sheet = Sheet::new("Orders");
+        sheet.set(0, 0, Cell { value: Value::Text("订单号".into()), formula: None });
+        sheet.set(1, 0, Cell { value: Value::Text("金额（元）".into()), formula: None });
+        sheet.set(2, 0, Cell { value: Value::Text("ＡＢＣ".into()), formula: None });
+        for r in 3..2048u32 {
+            sheet.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(format!("ORD-{r:04}").into()),
+                    formula: None,
+                },
+            );
+        }
+        let range = (0, 0, 0, 2047, 0);
+        let (idx1, reads1) = sheet
+            .shared_lookup
+            .get_or_build_vertical(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(reads1, 2048);
+
+        // ASCII lookup hits directly; fullwidth/halfwidth equivalence still works for XLOOKUP!
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("ord-0500")), Some(500));
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("ORD-0500")), Some(500));
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("订单号")), Some(0));
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("金额(元)")), Some(1));
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("abc")), Some(2));
+        assert_eq!(idx1.get_first_legacy(&FValue::text("ORD-0500")), Some(500));
+
+        // Perform 5 edits across different pages -> CoW overlay patching without full-map clone!
+        let mut cur = sheet.clone();
+        for (row, code) in [(10u32, "NEW-10"), (300, "NEW-300"), (600, "ORD-0500")] {
+            cur.set(row, 0, Cell { value: Value::Text(code.into()), formula: None });
+            let (idx_next, reads_next) = cur
+                .shared_lookup
+                .get_or_build_vertical(&cur, range, &LookupEvalScope::UNSCOPED)
+                .unwrap();
+            assert_eq!(reads_next, 256);
+            assert_eq!(idx_next.get_first_fvalue(&FValue::text(code)), Some(if code == "ORD-0500" { 500 } else { row as usize }));
+            if code == "ORD-0500" {
+                assert_eq!(idx_next.get_last_fvalue(&FValue::text("ORD-0500")), Some(600));
+            }
+        }
+        // Verify original snapshot `idx1` is still untouched!
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("ORD-0010")), Some(10));
+        assert_eq!(idx1.get_first_fvalue(&FValue::text("NEW-10")), None);
+
+        // Verify `commit_vertical_after_writeback` and `SharedApproxCol` reuse across unrelated edit.
+        let mut num_sheet = Sheet::new("Nums");
+        for r in 0..512u32 {
+            num_sheet.set(r, 0, Cell { value: Value::Number((512 - r) as f64), formula: None });
+        }
+        let nrange = (0, 0, 0, 511, 0);
+        let (ac1, areads1) = num_sheet
+            .shared_lookup
+            .get_or_build_approx_col(&num_sheet, nrange, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(areads1, 512);
+        let (_, is_desc) = ac1.positions_for_kind(super::super::functions::LookupKind::Number);
+        assert!(*is_desc);
+        let mut num_other = num_sheet.clone();
+        num_other.set(5, 4, Cell { value: Value::Number(99.0), formula: None });
+        let (ac2, areads2) = num_other
+            .shared_lookup
+            .get_or_build_approx_col(&num_other, nrange, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(areads2, 0);
+        assert!(Arc::ptr_eq(&ac1, &ac2));
     }
 }

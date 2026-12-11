@@ -325,6 +325,10 @@ pub(crate) struct DocumentTasks {
     pub(crate) clean_save_generations: Option<(u64, u64)>,
     /// Ctrl+S requested a second snapshot while the previous one was being written.
     pub manual_save_queued: bool,
+    /// Ctrl+S arrived while this document's formulas were still being calculated by a worker
+    /// (background recalculation, open-time check or F9). The save starts as soon as that result
+    /// is adopted, instead of recalculating the same snapshot a second time on the save worker.
+    pub(crate) save_after_recalc: bool,
     pub private_part_edit_consent: Option<u64>,
     /// A shared document inherits the host preference until the room switch is changed.
     pub shared_autosave: Option<bool>,
@@ -501,6 +505,18 @@ fn sheet_calc_is_self_contained(sheet: &sheetcore::Sheet, other_sheets_have_tabl
     true
 }
 
+thread_local! {
+    static PARTIAL_SPILL_RESEEDS: std::cell::RefCell<Vec<sheetcore::formula::deps::CellKey>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drain untainted dynamic-array anchor coordinates collected by the most recent
+/// [`CalculatedSnapshot::apply_with_deps_and_edits`] call on this thread so the caller includes
+/// them in its follow-up incremental recalculation.
+pub(crate) fn take_partial_spill_reseeds() -> Vec<sheetcore::formula::deps::CellKey> {
+    PARTIAL_SPILL_RESEEDS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApplyOutcome {
     /// All sheets matched snapshot revisions and were fully installed.
@@ -509,6 +525,10 @@ pub(crate) enum ApplyOutcome {
     /// (including untouched cross-sheet formulas) was safely adopted; only `concurrent_edits`
     /// and their dependents remain dirty.
     PartialUntaintedAdopted,
+    /// Concurrent edits tainted too many cells to diff synchronously on the UI thread, while
+    /// workbook invariants and the dependency graph remained valid; an incremental background
+    /// job can retry with merged seeds without downgrading to a full-workbook recalculation.
+    NeedsIncrementalRetry,
     /// At least one sheet could not be safely partially adopted (e.g. spills, iterative calc,
     /// missing/incomplete dependency graph, or workbook-level invariants changed).
     NeedsFullRecalc,
@@ -633,6 +653,7 @@ impl CalculatedSnapshot {
         deps: Option<&sheetcore::formula::deps::Deps>,
         concurrent_edits: &[(usize, u32, u32)],
     ) -> ApplyOutcome {
+        PARTIAL_SPILL_RESEEDS.with(|slot| slot.borrow_mut().clear());
         if !self.workbook_invariants_match(live) {
             return ApplyOutcome::NeedsFullRecalc;
         }
@@ -653,10 +674,49 @@ impl CalculatedSnapshot {
             live.mark_recalc_synced();
             return ApplyOutcome::FullySynced;
         }
-        // 1) Adopt completely untouched self-contained sheets
+        let sheets_structurally_match = live.sheets.iter().zip(&calc.sheets).all(|(sh, res)| {
+            sh.tables == res.tables
+                && sh.hidden_rows == res.hidden_rows
+                && sh.hidden_rows_user == res.hidden_rows_user
+                && sh.arrays == res.arrays
+        });
+        let partial_plan = if !concurrent_edits.is_empty()
+            && !live.calc_iterate
+            && sheets_structurally_match
+            && let Some(d) = deps
+            && !d.requires_full_recalc()
+        {
+            const UI_TAINTED_CLOSURE_LIMIT: usize = 16_384;
+            match d.edit_closure_limited(concurrent_edits, UI_TAINTED_CLOSURE_LIMIT) {
+                Some(mut tainted) => {
+                    tainted.extend(concurrent_edits.iter().copied());
+                    let mut tainted_sheets = vec![false; live.sheets.len()];
+                    for &(si, _, _) in &tainted {
+                        if let Some(slot) = tainted_sheets.get_mut(si) {
+                            *slot = true;
+                        }
+                    }
+                    Some(Ok((tainted, tainted_sheets)))
+                }
+                None => Some(Err(())),
+            }
+        } else {
+            None
+        };
+        let untainted_sheets: Option<&[bool]> = match &partial_plan {
+            Some(Ok((_, ts))) => Some(ts.as_slice()),
+            _ => None,
+        };
+        // 1) Adopt completely untouched sheets (either self-contained, or untainted by the
+        //    concurrent-edit closure — including cross-sheet refs, defined names and spills!)
         let mut adopted_full = vec![false; live.sheets.len()];
-        if live.names.is_empty() && !live.calc_iterate {
-            let table_sheet_count = live.sheets.iter().filter(|s| !s.tables.is_empty()).count();
+        let allow_self_contained = live.names.is_empty() && !live.calc_iterate;
+        if allow_self_contained || untainted_sheets.is_some() {
+            let table_sheet_count = if allow_self_contained {
+                live.sheets.iter().filter(|s| !s.tables.is_empty()).count()
+            } else {
+                0
+            };
             for (si, ((sheet, result), &is_clean)) in live
                 .sheets
                 .iter_mut()
@@ -667,38 +727,33 @@ impl CalculatedSnapshot {
                 if !is_clean {
                     continue;
                 }
-                let other_sheets_have_tables = if sheet.tables.is_empty() {
-                    table_sheet_count > 0
-                } else {
-                    table_sheet_count > 1
+                let untainted_clean = untainted_sheets.is_some_and(|ts| !ts[si]);
+                let can_take = untainted_clean || {
+                    if !allow_self_contained {
+                        false
+                    } else {
+                        let other_sheets_have_tables = if sheet.tables.is_empty() {
+                            table_sheet_count > 0
+                        } else {
+                            table_sheet_count > 1
+                        };
+                        sheet_calc_is_self_contained(sheet, other_sheets_have_tables)
+                    }
                 };
-                if sheet_calc_is_self_contained(sheet, other_sheets_have_tables) {
+                if can_take {
                     sheet.take_calculation(result);
                     live.calc_pending_sheets.remove(&si);
                     adopted_full[si] = true;
                 }
             }
         }
-        // 2) Partial cell-level adoption across ALL non-fully-adopted sheets (including untouched
-        //    sheets with cross-sheet refs or defined names) outside the tainted closure.
-        //    Require all sheets' tables, filter/user hidden rows, and arrays to match the
-        //    snapshot so visibility-sensitive (`SUBTOTAL`/`AGGREGATE`) or structured table
-        //    formulas on the same or another sheet are never overwritten with stale caches.
-        let sheets_structurally_match = live.sheets.iter().zip(&calc.sheets).all(|(sh, res)| {
-            sh.tables == res.tables
-                && sh.hidden_rows == res.hidden_rows
-                && sh.hidden_rows_user == res.hidden_rows_user
-                && sh.arrays == res.arrays
-        });
-        if !concurrent_edits.is_empty()
-            && !live.calc_iterate
-            && sheets_structurally_match
-            && let Some(d) = deps
-            && !d.requires_full_recalc()
-        {
-            let mut tainted = d.edit_closure(concurrent_edits);
-            tainted.extend(concurrent_edits.iter().copied());
+        // 2) Partial cell-level adoption across remaining sheets outside the tainted closure.
+        if let Some(plan) = partial_plan {
+            let Ok((tainted, _)) = plan else {
+                return ApplyOutcome::NeedsIncrementalRetry;
+            };
             let mut all_covered = true;
+            let mut total_reseeds: Vec<(usize, u32, u32)> = Vec::new();
             for (si, (sheet, result)) in live
                 .sheets
                 .iter_mut()
@@ -708,14 +763,26 @@ impl CalculatedSnapshot {
                 if adopted_full[si] {
                     continue;
                 }
-                if !result.spill_shapes.is_empty() || !sheet.spill_shapes.is_empty() {
-                    all_covered = false;
+                if sheet.cell_version() == result.cell_version()
+                    && sheet.spill_shapes == result.spill_shapes
+                    && sheet.spilled == result.spilled
+                {
+                    live.calc_pending_sheets.remove(&si);
                     continue;
                 }
+                let mut reseeded: Vec<(usize, u32, u32)> = Vec::new();
+                if !result.spill_shapes.is_empty() || !sheet.spill_shapes.is_empty() {
+                    if !Self::collect_spill_reseeds(si, sheet, result, &tainted, &mut reseeded) {
+                        all_covered = false;
+                        continue;
+                    }
+                }
+                let reseeded_set: std::collections::HashSet<(usize, u32, u32)> =
+                    reseeded.iter().copied().collect();
                 let mut updates: Vec<(u32, u32, sheetcore::Value)> = Vec::new();
                 for (cref, calc_cell) in result.formula_cells() {
                     let key = (si, cref.row, cref.col);
-                    if tainted.contains(&key) {
+                    if tainted.contains(&key) || reseeded_set.contains(&key) {
                         continue;
                     }
                     if let Some(live_cell) = sheet.get(cref.row, cref.col)
@@ -728,12 +795,57 @@ impl CalculatedSnapshot {
                 for (r, c, val) in updates {
                     sheet.set_formula_cache(r, c, val);
                 }
+                total_reseeds.extend(reseeded);
             }
             if all_covered {
+                if !total_reseeds.is_empty() {
+                    PARTIAL_SPILL_RESEEDS.with(|slot| *slot.borrow_mut() = total_reseeds);
+                }
                 return ApplyOutcome::PartialUntaintedAdopted;
             }
         }
         ApplyOutcome::NeedsFullRecalc
+    }
+
+    /// Check whether a sheet with dynamic arrays can still be partially adopted. Requires the
+    /// same spill layout in both workbooks; untainted anchors whose calculated output differs
+    /// from the live values are reported for re-evaluation instead of being copied.
+    fn collect_spill_reseeds(
+        si: usize,
+        live: &sheetcore::Sheet,
+        result: &sheetcore::Sheet,
+        tainted: &std::collections::HashSet<(usize, u32, u32)>,
+        out: &mut Vec<(usize, u32, u32)>,
+    ) -> bool {
+        // Comparing a spill is O(area). Beyond this budget a background pass is cheaper.
+        const MAX_COMPARED_SPILL_CELLS: u64 = 1 << 20;
+        if live.spill_shapes != result.spill_shapes {
+            return false;
+        }
+        let mut budget = MAX_COMPARED_SPILL_CELLS;
+        for (anchor, &(rows, cols)) in &result.spill_shapes {
+            let key = (si, anchor.row, anchor.col);
+            if tainted.contains(&key) {
+                // The follow-up pass re-evaluates every tainted cell, including this anchor.
+                continue;
+            }
+            let (rows, cols) = (rows.max(1), cols.max(1));
+            let area = u64::from(rows) * u64::from(cols);
+            if area > budget {
+                return false;
+            }
+            budget -= area;
+            let differs = (0..rows).any(|dr| {
+                (0..cols).any(|dc| {
+                    let (r, c) = (anchor.row.saturating_add(dr), anchor.col.saturating_add(dc));
+                    live.value(r, c) != result.value(r, c)
+                })
+            });
+            if differs {
+                out.push(key);
+            }
+        }
+        true
     }
 }
 
@@ -1206,9 +1318,12 @@ impl DocumentTasks {
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
+        let has_calc_work = snapshot.sheets.iter().any(|s| {
+            s.has_formulas() || !s.spill_shapes.is_empty() || !s.spilled.is_empty() || !s.arrays.is_empty()
+        });
         let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
         let pending_recalc = pending_recalc || path_changed_with_env;
-        let recalc = pending_recalc && !snapshot.calc_manual;
+        let recalc = has_calc_work && pending_recalc && !snapshot.calc_manual;
         self.save_recalculating = recalc;
         self.save_tracked_revs = if recalc {
             snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect()
@@ -1695,6 +1810,7 @@ impl DocumentTasks {
                                 self.needs_full = false;
                                 self.dirty_recalc_seeds.clear();
                                 self.dirty_recalc_seeds.extend(concurrent_edits);
+                                self.dirty_recalc_seeds.extend(take_partial_spill_reseeds());
                                 wb.calc_pending = !self.dirty_recalc_seeds.is_empty();
                                 SaveCalcAdoption::PartialAdopted
                             }
@@ -1967,6 +2083,69 @@ mod partial_calc_tests {
             "跨表依赖页不得写入基于旧 Sheet1=5 计算出的过期缓存"
         );
         assert!(wb.calc_pending_sheets.contains(&2));
+    }
+
+    #[test]
+    fn concurrent_edit_beside_a_dynamic_array_adopts_partially_and_reseeds_changed_spill() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None }); // A1
+        sh.set(0, 2, Cell { value: Value::Empty, formula: Some("=SEQUENCE(2)*A1".into()) }); // C1 spills
+        sh.set(0, 4, Cell { value: Value::Number(5.0), formula: None }); // E1
+        sh.set(0, 5, Cell { value: Value::Empty, formula: Some("=E1*2".into()) }); // F1
+        sh.set(0, 6, Cell { value: Value::Empty, formula: Some("=A1+100".into()) }); // G1
+        sheetcore::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheets[0].value(1, 2), Value::Number(2.0));
+        let deps = sheetcore::formula::deps::Deps::build_after_recalc(&wb);
+
+        // Dispatch: A1 edited to 3; the worker recalculates its closure (C1:C2 and G1).
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+        let revisions: Vec<u64> = wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut worker_wb = wb.clone();
+        sheetcore::formula::recalc_dirty(&mut worker_wb, &deps, &[(0, 0, 0)]);
+        assert_eq!(worker_wb.sheets[0].value(1, 2), Value::Number(6.0));
+
+        // Meanwhile the user edits E1, unrelated to the dynamic array.
+        wb.sheets[0].set(0, 4, Cell { value: Value::Number(7.0), formula: None });
+        let snapshot = || CalculatedSnapshot { revisions: revisions.clone(), workbook: Box::new(worker_wb.clone()) };
+
+        let outcome = snapshot().apply_with_deps_and_edits(&mut wb, Some(&deps), &[(0, 0, 4)]);
+        let reseeds = take_partial_spill_reseeds();
+        assert_eq!(outcome, ApplyOutcome::PartialUntaintedAdopted);
+        assert_eq!(wb.sheets[0].value(0, 6), Value::Number(103.0), "untainted scalar adopted");
+        assert_eq!(reseeds, vec![(0, 0, 2)], "the changed spill anchor is re-evaluated, not copied");
+        assert_eq!(wb.sheets[0].value(1, 2), Value::Number(2.0), "spill tail untouched until re-spilled");
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(10.0), "tainted F1 left for the follow-up pass");
+    }
+
+    #[test]
+    fn partial_adoption_swaps_untainted_clean_cross_sheet_spills_in_o1() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Report"));
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None }); // Data!A1
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(5.0), formula: None }); // Data!B1
+        // Report!A1 is a cross-sheet dynamic array depending only on Data!A1.
+        wb.sheets[1].set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(2)*Data!A1".into()) });
+        sheetcore::formula::recalc_all(&mut wb);
+        let deps = sheetcore::formula::deps::Deps::build_after_recalc(&wb);
+
+        // Worker recalculates after Data!A1 -> 4.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(4.0), formula: None });
+        let revisions: Vec<u64> = wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut worker_wb = wb.clone();
+        sheetcore::formula::recalc_dirty(&mut worker_wb, &deps, &[(0, 0, 0)]);
+        assert_eq!(worker_wb.sheets[1].value(1, 0), Value::Number(8.0));
+
+        // Concurrent edit to unrelated Data!B1 does not taint Report at all.
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(9.0), formula: None });
+        let outcome = CalculatedSnapshot { revisions, workbook: Box::new(worker_wb) }
+            .apply_with_deps_and_edits(&mut wb, Some(&deps), &[(0, 0, 1)]);
+        let reseeds = take_partial_spill_reseeds();
+        assert_eq!(outcome, ApplyOutcome::PartialUntaintedAdopted);
+        assert!(reseeds.is_empty(), "untainted clean Report sheet is swapped directly with its spills");
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(4.0));
+        assert_eq!(wb.sheets[1].value(1, 0), Value::Number(8.0));
     }
 
     #[test]

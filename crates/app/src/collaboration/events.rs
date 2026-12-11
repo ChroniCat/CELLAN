@@ -1241,9 +1241,7 @@ impl SheetApp {
                             if let Some(peer) = self.doc.collab.peer.as_ref() {
                                 peer.apply_list_to_workbook(&mut self.wb, &seeds);
                             }
-                            for k in &seeds {
-                                self.update_dependency(*k);
-                            }
+                            crate::recalc_sched::update_dependencies_batch(self, &seeds);
                             if self.doc.calc.deps_built && self.flush_pending_dep_updates() {
                                 sheetcore::formula::recalc_dirty(&mut self.wb, &self.doc.calc.deps, &seeds);
                             } else {

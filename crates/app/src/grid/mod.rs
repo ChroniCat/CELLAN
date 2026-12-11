@@ -1143,6 +1143,19 @@ impl SheetApp {
                 .take_while(|&c| view.x.frozen(c) < resp.rect.right())
                 .collect()
         };
+        let vp_rows = body_rows
+            .first()
+            .copied()
+            .zip(body_rows.last().copied())
+            .or_else(|| frozen_rows.first().copied().zip(frozen_rows.last().copied()));
+        let vp_cols = body_cols
+            .first()
+            .copied()
+            .zip(body_cols.last().copied())
+            .or_else(|| frozen_cols.first().copied().zip(frozen_cols.last().copied()));
+        self.doc.calc.last_viewport = vp_rows
+            .zip(vp_cols)
+            .map(|((r1, r2), (c1, c2))| (self.sheet_idx, r1, r2, c1, c2));
         // 无界面验收：SC_HIT="x,y" 走一遍和鼠标点击一样的命中测试，打印命中的格子
         if let Some(spec) = debug_flags::var("SC_HIT") {
             static ONCE: std::sync::atomic::AtomicBool =

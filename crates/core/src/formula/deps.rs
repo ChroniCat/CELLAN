@@ -869,7 +869,12 @@ impl PointColumn {
     fn push_unsorted(&mut self, row: u32, formula_id: u32) {
         let unsorted = Arc::make_mut(&mut self.unsorted);
         unsorted.push((row, formula_id));
-        if unsorted.len() >= 64 {
+        // Amortized sealing: the unsorted tail grows with the sorted run (bounded so point
+        // queries stay cheap), so N single-cell inserts into one hot column (e.g. 50k
+        // `VLOOKUP(A2, ...)` cells all reading column A) cost O(N log N) in total instead of
+        // re-sorting and reallocating the whole column every 64 inserts (O(N^2 / 64)).
+        let limit = (self.sorted.len() / 16).clamp(64, 1_024);
+        if unsorted.len() >= limit {
             self.seal();
         }
     }
@@ -879,20 +884,42 @@ impl PointColumn {
             return;
         }
         let mut unsorted = std::mem::take(Arc::make_mut(&mut self.unsorted));
-        let sorted = Arc::make_mut(&mut self.sorted);
-        if sorted.is_empty() {
-            if !unsorted.is_sorted_by_key(|&(r, id)| (r, id)) {
-                unsorted.sort_unstable_by_key(|&(row, id)| (row, id));
-            }
-            unsorted.dedup();
-            unsorted.shrink_to_fit();
-            *sorted = unsorted;
-        } else {
-            sorted.append(&mut unsorted);
-            sorted.sort_unstable_by_key(|&(row, id)| (row, id));
-            sorted.dedup();
-            sorted.shrink_to_fit();
+        if !unsorted.is_sorted_by_key(|&(r, id)| (r, id)) {
+            unsorted.sort_unstable_by_key(|&(row, id)| (row, id));
         }
+        unsorted.dedup();
+        if self.sorted.is_empty() {
+            if unsorted.capacity() > unsorted.len().saturating_mul(2) {
+                unsorted.shrink_to_fit();
+            }
+            self.sorted = Arc::new(unsorted);
+            return;
+        }
+        // Linear merge of two sorted runs: O(N + U) and never deep-clones a sorted run that is
+        // still shared with a background snapshot before discarding it.
+        let old: &[(u32, u32)] = &self.sorted;
+        let mut merged = Vec::with_capacity(old.len() + unsorted.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old.len() && j < unsorted.len() {
+            match old[i].cmp(&unsorted[j]) {
+                std::cmp::Ordering::Less => {
+                    merged.push(old[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(unsorted[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(old[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&old[i..]);
+        merged.extend_from_slice(&unsorted[j..]);
+        self.sorted = Arc::new(merged);
     }
 
     fn query_sorted_rows_with_cursor(
@@ -1066,6 +1093,10 @@ pub struct Deps {
     dynamic_watches: Arc<std::sync::RwLock<DynamicWatchIndex>>,
     computed_baseline: bool,
     any_empty_cached_formula: bool,
+    /// Whole calendar-day serial on which every `TODAY()`-only formula (`today_only_cells`) is
+    /// known to hold a result computed that same day (`0` = unknown). While it matches the
+    /// current day, unrelated edits skip compound aging formulas such as `=TODAY()-B2`.
+    today_eval_day: i64,
     pub rect_count: usize,
 }
 
@@ -1126,6 +1157,45 @@ impl Deps {
 
     pub fn requires_full_recalc(&self) -> bool {
         !self.computed_baseline && self.has_uncertain_anchors()
+    }
+
+    /// Calendar day of `wb`'s clock, as a whole date serial.
+    #[inline]
+    fn current_day(wb: &crate::Workbook) -> i64 {
+        Self::today_clock_serial(wb).floor() as i64
+    }
+
+    /// Current clock as a date serial in `wb`'s date system. Capture it before dispatching a
+    /// recalculation and pass it to [`Self::note_today_evaluated`] once the result is adopted.
+    pub fn today_clock_serial(wb: &crate::Workbook) -> f64 {
+        super::functions::now_serial_uncached_in(wb.date_system)
+    }
+
+    /// Day certified by a whole-workbook calculation that has just finished.
+    #[inline]
+    fn baseline_day(wb: &crate::Workbook) -> i64 {
+        Self::current_day(wb)
+    }
+
+    /// `true` when the next edit closure must re-evaluate the `TODAY()`-only formulas because
+    /// they are not yet known to hold results computed on the current calendar day.
+    pub fn today_refresh_due(&self, wb: &crate::Workbook) -> bool {
+        !self.today_only_cells.is_empty() && self.today_eval_day != Self::current_day(wb)
+    }
+
+    /// Certify that every `TODAY()`-only formula now holds a result computed on the calendar day
+    /// of `serial`. Call only after a recalculation whose dirty set was collected while
+    /// [`Self::today_refresh_due`] was `true` has been fully adopted by the workbook that owns
+    /// this graph. Passing the clock serial captured before dispatch is always safe.
+    pub fn note_today_evaluated(&mut self, serial: f64) {
+        if serial.is_finite() && serial >= 1.0 {
+            self.today_eval_day = serial.floor() as i64;
+        }
+    }
+
+    #[inline]
+    fn today_certified(&self, today_serial: f64) -> bool {
+        self.today_eval_day != 0 && self.today_eval_day as f64 == today_serial
     }
 
     pub(super) fn has_uncertain_anchors(&self) -> bool {
@@ -1547,10 +1617,50 @@ struct Walker<'a> {
     bound: Vec<String>,
     names: Vec<(usize, usize)>,
     name_expansions: usize,
+    /// Register only the key/result lines of `VLOOKUP`/`HLOOKUP` tables with a literal index
+    /// (dependency graph and scheduling). Reference listings for the UI keep whole tables.
+    narrow_lookups: bool,
     result: Dependencies,
 }
 
 impl Walker<'_> {
+    fn push_lookup_narrowing(
+        &mut self,
+        narrow: &super::compiled::LookupNarrowing<'_>,
+        si: usize,
+        dr: i64,
+        dc: i64,
+    ) {
+        let (a, b) = (narrow.a, narrow.b);
+        let sheet =
+            sheet_index_with(self.wb, self.sheet_index, a.sheet.as_deref().or(b.sheet.as_deref()), si);
+        let (ar, br) = (resolve_row(a, dr), resolve_row(b, dr));
+        let (ac, bc) = (resolve_col(a, dc), resolve_col(b, dc));
+        let lines = if narrow.offset == 0 { 1 } else { 2 };
+        for line in 0..lines {
+            let shift = if line == 0 { 0 } else { narrow.offset };
+            let rect = if narrow.vertical {
+                let c = (ac + shift).max(0);
+                Rect {
+                    sheet,
+                    r1: ar.min(br).max(0),
+                    c1: c,
+                    r2: ar.max(br).max(0),
+                    c2: c,
+                }
+            } else {
+                let r = (ar + shift).max(0);
+                Rect {
+                    sheet,
+                    r1: r,
+                    c1: ac.min(bc).max(0),
+                    r2: r,
+                    c2: ac.max(bc).max(0),
+                }
+            };
+            self.result.rects.push(rect);
+        }
+    }
     fn formula_arc(&mut self, si: usize, formula: &Arc<str>) {
         if self.has_tables {
             let raw = formula.strip_prefix('=').unwrap_or(formula);
@@ -1990,8 +2100,17 @@ impl Walker<'_> {
                             | FuncId::Scan
                             | FuncId::MakeArray
                     );
+                let narrow = if self.narrow_lookups {
+                    super::compiled::lookup_narrowing(id, args)
+                } else {
+                    None
+                };
                 for (i, a) in args.iter().enumerate() {
-                    if i == 2
+                    if i == 1
+                        && let Some(narrow) = &narrow
+                    {
+                        self.push_lookup_narrowing(narrow, si, dr, dc);
+                    } else if i == 2
                         && let Some(rect) = sumif_rect
                     {
                         self.result.rects.push(rect);
@@ -2248,6 +2367,7 @@ fn dependencies(wb: &crate::Workbook, key: CellKey, formula: &str) -> Dependenci
         bound: Vec::new(),
         names: Vec::new(),
         name_expansions: 0,
+        narrow_lookups: false,
         result: Dependencies::default(),
     };
     walker.formula(key.0, formula);
@@ -2282,6 +2402,7 @@ fn dependencies_arc_with(
         bound: Vec::new(),
         names: Vec::new(),
         name_expansions: 0,
+        narrow_lookups: true,
         result: Dependencies::default(),
     };
     walker.formula_arc(key.0, formula);
@@ -2479,16 +2600,50 @@ impl Deps {
         Self::build_index(wb, selected, |_, _, _| {})
     }
 
+    /// [`Self::build`] that polls `cancel` between extraction chunks and returns `None` as soon
+    /// as it is set, so a superseded background rebuild releases its workbook snapshot promptly.
+    pub fn build_cancellable(
+        wb: &crate::Workbook,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Deps> {
+        Self::build_index_cancellable(wb, None, |_, _, _| {}, Some(cancel))
+    }
+
+    /// Cancellable [`Self::build_after_recalc`]: use only immediately after a completed
+    /// whole-workbook calculation of `wb`.
+    pub fn build_after_recalc_cancellable(
+        wb: &crate::Workbook,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        let mut graph = Self::build_cancellable(wb, cancel)?;
+        graph.mark_computed_baseline(wb);
+        Some(graph)
+    }
+
     fn build_index(
         wb: &crate::Workbook,
         selected: Option<&[bool]>,
-        mut inspect: impl FnMut(CellKey, bool, bool),
+        inspect: impl FnMut(CellKey, bool, bool),
     ) -> Deps {
+        Self::build_index_cancellable(wb, selected, inspect, None)
+            .expect("an uncancellable dependency build always completes")
+    }
+
+    fn build_index_cancellable(
+        wb: &crate::Workbook,
+        selected: Option<&[bool]>,
+        mut inspect: impl FnMut(CellKey, bool, bool),
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Deps> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
         let mut any_empty_cached = false;
         for (si, sheet) in wb.sheets.iter().enumerate() {
             if selected.is_some_and(|mask| !mask.get(si).copied().unwrap_or(false)) {
                 continue;
+            }
+            if is_cancelled() {
+                return None;
             }
             for (cell_ref, cell) in sheet.formula_cells() {
                 if let Some(f) = cell.formula.as_ref() {
@@ -2582,7 +2737,10 @@ impl Deps {
         };
         if workers <= 1 {
             let mut rects_scratch = Vec::with_capacity(16);
-            for &(key, f, is_spill_err) in &jobs {
+            for (n, &(key, f, is_spill_err)) in jobs.iter().enumerate() {
+                if n & 1_023 == 1_023 && is_cancelled() {
+                    return None;
+                }
                 rects_scratch.clear();
                 let entry = extract_flat_deps(
                     wb,
@@ -2613,7 +2771,7 @@ impl Deps {
                 super::pool::run_parallel(workers.min(wave_len), |_| {
                     loop {
                         let li = next_local.fetch_add(1, Ordering::Relaxed);
-                        if li >= wave_len {
+                        if li >= wave_len || is_cancelled() {
                             break;
                         }
                         let ci = wave_start + li;
@@ -2636,6 +2794,9 @@ impl Deps {
                         *outputs[li].lock().unwrap() = (entries, rects);
                     }
                 });
+                if is_cancelled() {
+                    return None;
+                }
                 for chunk_mutex in outputs {
                     let (entries, rects) = chunk_mutex.into_inner().unwrap();
                     for entry in entries {
@@ -2658,9 +2819,12 @@ impl Deps {
         for area in deps.areas.as_mut_slice_flushed() {
             Arc::make_mut(&mut area.subscribers).shrink_to_fit();
         }
+        if is_cancelled() {
+            return None;
+        }
         deps.index_workbook_spills(wb, selected, &blocked_spills);
         deps.seal_points();
-        deps
+        Some(deps)
     }
 
     /// Incrementally refresh spill watches for specific anchor keys without rebuilding the full graph.
@@ -2683,7 +2847,7 @@ impl Deps {
     /// A graph built from a fast-opened OOXML file does not validate its <v> caches.
     pub fn build_after_recalc(wb: &crate::Workbook) -> Self {
         let mut graph = Self::build(wb);
-        graph.computed_baseline = !wb.calc_manual && !wb.calc_pending;
+        graph.mark_computed_baseline(wb);
         graph
     }
 
@@ -2718,6 +2882,10 @@ impl Deps {
         });
         let plan = if all_parsed { graph.plan_cached_open(wb, dirty) } else { OpenRecalc::Full };
         graph.computed_baseline = plan == OpenRecalc::Reuse;
+        if graph.computed_baseline {
+            // `plan_cached_open` verified every TODAY()-only formula against the clock.
+            graph.today_eval_day = Self::baseline_day(wb);
+        }
         (graph, plan)
     }
 
@@ -2770,6 +2938,9 @@ impl Deps {
 
     pub fn mark_computed_baseline(&mut self, wb: &crate::Workbook) {
         self.computed_baseline = !wb.calc_manual && !wb.calc_pending;
+        if self.computed_baseline {
+            self.today_eval_day = Self::baseline_day(wb);
+        }
     }
 
     fn seal_points(&mut self) {
@@ -2949,10 +3120,6 @@ impl Deps {
         self.insert_inner(key, info, true);
     }
 
-    fn insert(&mut self, key: CellKey, info: Dependencies) {
-        self.insert_inner(key, info, false);
-    }
-
     fn insert_inner(&mut self, key: CellKey, info: Dependencies, bulk_building: bool) {
         if info.indirect_definition {
             self.indirect_definitions.insert(key);
@@ -3014,8 +3181,36 @@ impl Deps {
         }
         points_base.retain(|_, col| !col.sorted.is_empty() || !col.unsorted.is_empty());
         self.points_by_col.len = points_base.len();
-        for area in self.areas.as_mut_slice_flushed() {
+        let mut dead_areas: FxHashSet<u32> = FxHashSet::default();
+        for (area_id, area) in self.areas.as_mut_slice_flushed().iter_mut().enumerate() {
             area.retain_live(slots);
+            if area.subscribers.is_empty() && area.extra_subscribers.is_empty() {
+                dead_areas.insert(area_id as u32);
+            }
+        }
+        if !dead_areas.is_empty() {
+            // Drop intervals of areas whose every subscriber is gone so edits stop scanning
+            // them. The dead slot stays in `areas` (ids are positional); a later formula that
+            // reads the same rectangle registers a fresh area.
+            let by_col = self.by_col.base_mut_flushed();
+            for entries in by_col.values_mut() {
+                if entries.iter().any(|e| dead_areas.contains(&e.area_id)) {
+                    Arc::make_mut(entries).retain(|e| !dead_areas.contains(&e.area_id));
+                }
+            }
+            by_col.retain(|_, entries| !entries.is_empty());
+            self.by_col.len = by_col.len();
+            let wide = self.wide_by_row.base_mut_flushed();
+            for entries in wide.values_mut() {
+                if entries.iter().any(|e| dead_areas.contains(&e.area_id)) {
+                    Arc::make_mut(entries).retain(|e| !dead_areas.contains(&e.area_id));
+                }
+            }
+            wide.retain(|_, entries| !entries.is_empty());
+            self.wide_by_row.len = wide.len();
+            let area_map = self.area_map.base_mut_flushed();
+            area_map.retain(|_, id| !dead_areas.contains(id));
+            self.area_map.len = area_map.len();
         }
         self.tombstones = 0;
     }
@@ -3036,13 +3231,45 @@ impl Deps {
         }
         self.indirect_definitions.remove(&key);
         self.structural_sensitive.remove(&key);
-        self.runtime_refs.remove(&key);
-        self.volatile_refs.remove(&key);
+        let was_dynamic = self.runtime_refs.remove(&key) | self.volatile_refs.remove(&key);
         self.visibility.remove(&key);
         self.volatile.remove(&key);
         self.today_only_cells.remove(&key);
         self.untracked_spill_errors.remove(&key);
-        if let Ok(mut wg) = self.dynamic_watches.write() {
+        if was_dynamic && let Ok(mut wg) = self.dynamic_watches.write() {
+            wg.remove(key);
+        }
+        if let Some((old_watch_id, _)) = self.spill_watches.remove(&key)
+            && self.slots.tombstone(old_watch_id)
+        {
+            self.tombstones += 1;
+        }
+    }
+
+    /// Remove every registration of `key`; `watches` is the already write-locked dynamic watch
+    /// index so batch updates take the lock once instead of once per cell.
+    fn remove_formula_key_with(&mut self, key: CellKey, watches: Option<&mut DynamicWatchIndex>) {
+        if let Some(old_len) = self.refs.remove_len(&key) {
+            self.rect_count -= old_len;
+        }
+        if let Some(old_id) = self.get_formula_id(key) {
+            if self.slots.tombstone(old_id) {
+                self.tombstones += 1;
+            }
+            if self.slots.find_base_formula_id(key).is_some() {
+                self.formula_ids.insert(key, None);
+            } else {
+                self.formula_ids.remove(&key);
+            }
+        }
+        self.indirect_definitions.remove(&key);
+        self.structural_sensitive.remove(&key);
+        let was_dynamic = self.runtime_refs.remove(&key) | self.volatile_refs.remove(&key);
+        self.visibility.remove(&key);
+        self.volatile.remove(&key);
+        self.today_only_cells.remove(&key);
+        self.untracked_spill_errors.remove(&key);
+        if was_dynamic && let Some(wg) = watches {
             wg.remove(key);
         }
         if let Some((old_watch_id, _)) = self.spill_watches.remove(&key)
@@ -3111,16 +3338,188 @@ impl Deps {
         self.remove_formula_key(key);
         self.maybe_compact_tombstones();
 
-        if let Some(cell) = wb.sheets.get(key.0).and_then(|s| s.get(key.1, key.2))
-            && let Some(f) = cell.formula.as_ref()
-        {
-            let is_spill_err = super::is_cached_spill_error(&cell.value);
-            let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
-            let mut info = dependencies_arc(wb, None, has_tables, key, f);
-            info.cached_spill_error = is_spill_err;
-            self.insert(key, info);
+        let Some(sheet) = wb.sheets.get(key.0) else {
+            return;
+        };
+        let Some(f) = sheet.formula_arc_of(key.1, key.2) else {
+            return;
+        };
+        let is_spill_err = super::is_cached_spill_error(sheet.value_ref(key.1, key.2).as_ref());
+        let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+        let mut rects = Vec::with_capacity(4);
+        let entry = extract_flat_deps(wb, None, None, has_tables, key, f, is_spill_err, &mut rects);
+        // Amortized point-column sealing (`push_unsorted`) keeps single-cell CoW updates O(1)
+        // even when a background snapshot shares a 200k-entry column.
+        self.insert_built_incremental(entry, &rects);
+        if is_spill_err || !sheet.spill_shapes.is_empty() {
             self.index_cell_spill(wb, key, is_spill_err);
         }
+    }
+
+    /// Re-index every cell in `keys` after an edit, paste or fill. Equivalent to calling
+    /// [`Self::update_cell`] for each key (volatile, dynamic-watch and spill tracking included),
+    /// but resolves sheet/name indexes once, takes the dynamic-watch lock once, extracts
+    /// formulas through the cached template summaries (in parallel for large batches) and
+    /// re-sorts each touched point column once instead of every 64 inserts.
+    pub fn update_cells_batch(&mut self, wb: &crate::Workbook, keys: &[CellKey]) {
+        match keys {
+            [] => {}
+            &[key] => self.update_cell(wb, key),
+            _ => self.update_cells_impl(wb, keys),
+        }
+    }
+
+    fn update_cells_impl(&mut self, wb: &crate::Workbook, keys: &[CellKey]) {
+        let owned;
+        let keys: &[CellKey] = if !keys.is_sorted_by(|a, b| a < b) {
+            let mut v = keys.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            owned = v;
+            &owned
+        } else {
+            keys
+        };
+
+        // Phase A: drop all stale registrations before inserting anything.
+        if !self.volatile_refs.is_empty() || !self.runtime_refs.is_empty() {
+            let watches = Arc::clone(&self.dynamic_watches);
+            let mut guard = watches.write().ok();
+            for &key in keys {
+                self.remove_formula_key_with(key, guard.as_deref_mut());
+            }
+        } else {
+            for &key in keys {
+                self.remove_formula_key_with(key, None);
+            }
+        }
+        self.maybe_compact_tombstones();
+
+        // Phase B: extract dependencies of the cells that now hold formulas.
+        let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
+        for &key in keys {
+            let Some(sheet) = wb.sheets.get(key.0) else {
+                continue;
+            };
+            if let Some(f) = sheet.formula_arc_of(key.1, key.2) {
+                let is_spill_err =
+                    super::is_cached_spill_error(sheet.value_ref(key.1, key.2).as_ref());
+                jobs.push((key, f, is_spill_err));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+        let sheet_index = super::SheetNameIndex::build_if_needed(wb);
+        let sheet_ix_ref = sheet_index.as_ref();
+        let name_index = super::NameIndex::build_if_needed(wb);
+        let name_ix_ref = name_index.as_ref();
+
+        const CHUNK: usize = 512;
+        let workers = if jobs.len() >= 2_048 {
+            super::pool::max_workers().min(jobs.len().div_ceil(CHUNK)).min(16)
+        } else {
+            1
+        };
+        let mut touched: FxHashSet<(u32, u32)> = FxHashSet::default();
+        if workers <= 1 {
+            let mut rects = Vec::with_capacity(16);
+            for &(key, f, is_spill_err) in &jobs {
+                rects.clear();
+                let entry = extract_flat_deps(
+                    wb,
+                    sheet_ix_ref,
+                    name_ix_ref,
+                    has_tables,
+                    key,
+                    f,
+                    is_spill_err,
+                    &mut rects,
+                );
+                self.insert_built_batch(entry, &rects, &mut touched);
+            }
+        } else {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let total_chunks = jobs.len().div_ceil(CHUNK);
+            let next = AtomicUsize::new(0);
+            let outputs: Vec<Mutex<(Vec<BuiltEntry>, Vec<CompactRect>)>> = (0..total_chunks)
+                .map(|_| Mutex::new((Vec::new(), Vec::new())))
+                .collect();
+            let jobs_slice = jobs.as_slice();
+            super::pool::run_parallel(workers.min(total_chunks), |_| {
+                loop {
+                    let ci = next.fetch_add(1, Ordering::Relaxed);
+                    if ci >= total_chunks {
+                        break;
+                    }
+                    let start = ci * CHUNK;
+                    let end = (start + CHUNK).min(jobs_slice.len());
+                    let mut entries = Vec::with_capacity(end - start);
+                    let mut rects = Vec::with_capacity((end - start).saturating_mul(2));
+                    for &(key, f, is_spill_err) in &jobs_slice[start..end] {
+                        entries.push(extract_flat_deps(
+                            wb,
+                            sheet_ix_ref,
+                            name_ix_ref,
+                            has_tables,
+                            key,
+                            f,
+                            is_spill_err,
+                            &mut rects,
+                        ));
+                    }
+                    *outputs[ci].lock().unwrap() = (entries, rects);
+                }
+            });
+            for chunk in outputs {
+                let (entries, rects) = chunk.into_inner().unwrap();
+                for entry in entries {
+                    self.insert_built_batch(entry, &rects, &mut touched);
+                }
+            }
+        }
+        for col in touched {
+            self.points_by_col.get_or_default_mut(col).seal();
+        }
+        for &(key, _, is_spill_err) in &jobs {
+            if is_spill_err || !wb.sheets[key.0].spill_shapes.is_empty() {
+                self.index_cell_spill(wb, key, is_spill_err);
+            }
+        }
+    }
+
+    /// [`Self::insert_built_incremental`] for batch updates: appends point references without
+    /// per-insert sealing and records the touched columns for one final seal.
+    fn insert_built_batch(
+        &mut self,
+        entry: BuiltEntry,
+        rects: &[CompactRect],
+        touched: &mut FxHashSet<(u32, u32)>,
+    ) {
+        let key = entry.key.to_key();
+        self.apply_built_flags(key, entry.flags);
+        if entry.rect_len == 0 {
+            return;
+        }
+        let rs = entry.rect_start as usize;
+        let re = rs + entry.rect_len as usize;
+        let slice = &rects[rs..re];
+        let id = self.alloc_slot(key);
+        self.formula_ids.insert(key, Some(id));
+        for &r in slice {
+            if r.is_point() {
+                self.points_by_col
+                    .get_or_default_mut((r.sheet, r.c1))
+                    .push_bulk(r.r1, id);
+                touched.insert((r.sheet, r.c1));
+            } else {
+                self.register_area(r, id);
+            }
+        }
+        self.rect_count += slice.len();
+        self.refs
+            .insert(key, FormulaRefs::from_compact(slice.to_vec()));
     }
 
     /// Supports incremental structural recalculation even when `wb.names`, `sheet.tables`,
@@ -4243,6 +4642,14 @@ impl Deps {
         }
     }
 
+    /// `true` when every volatile formula is `TODAY()`-only and certified for the current day,
+    /// letting edit closures skip the O(|volatile|) membership scan entirely.
+    #[inline]
+    fn all_volatile_today_certified(&self, today: Option<(&crate::Workbook, f64)>) -> bool {
+        today.is_some_and(|(_, serial)| self.today_certified(serial))
+            && self.volatile.len() == self.today_only_cells.len()
+    }
+
     /// Returns `true` when `key` is a pure `=TODAY()` cell whose cached value already equals
     /// today's date serial, so unrelated edits on the same calendar day don't cascade 100k+
     /// downstream aging formulas unnecessarily.
@@ -4257,6 +4664,12 @@ impl Deps {
         };
         if !self.today_only_cells.contains(&key) {
             return false;
+        }
+        // Every TODAY()-only formula was already evaluated on this calendar day: compound aging
+        // expressions (`=TODAY()-B2`, `=IF(A2<TODAY(),...)`) only change when an input changes,
+        // and edited inputs reach them through ordinary dependency edges.
+        if self.today_certified(today_serial) {
+            return true;
         }
         let Some(cell) = wb.sheets.get(key.0).and_then(|s| s.get(key.1, key.2)) else {
             return false;
@@ -4308,7 +4721,12 @@ impl Deps {
         let mut dirty_vec: Vec<CellKey> = Vec::new();
         let mut frontier: Vec<CellKey> = seeds.to_vec();
         if edit && !seeds.is_empty() {
-            for vkey in self.volatile.iter().copied().chain(self.possible_obstructions(seeds)) {
+            let skip_all_volatile = self.all_volatile_today_certified(skip_today);
+            let volatile = (!skip_all_volatile)
+                .then(|| self.volatile.iter().copied())
+                .into_iter()
+                .flatten();
+            for vkey in volatile.chain(self.possible_obstructions(seeds)) {
                 if self.is_unchanged_today(skip_today, vkey) {
                     continue;
                 }
@@ -4487,7 +4905,7 @@ impl Deps {
                     return None;
                 }
                 dirty.extend(self.volatile.iter().copied());
-            } else {
+            } else if !self.all_volatile_today_certified(skip_today) {
                 for vkey in self.volatile.iter().copied() {
                     if self.is_unchanged_today(skip_today, vkey) {
                         continue;
@@ -5226,5 +5644,250 @@ mod structural_lambda_tests {
         }
         let deps = Deps::build(&wb);
         assert_eq!(deps.dynamic_cells().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod batch_and_lookup_tests {
+    use super::*;
+    use crate::{Cell, Sheet, Value, Workbook, formula};
+
+    fn formula(wb: &mut Workbook, si: usize, row: u32, col: u32, text: &str) {
+        wb.sheets[si].set(
+            row,
+            col,
+            Cell {
+                value: Value::Number(0.0),
+                formula: Some(text.into()),
+            },
+        );
+    }
+
+    fn number(wb: &mut Workbook, si: usize, row: u32, col: u32, v: f64) {
+        wb.sheets[si].set(
+            row,
+            col,
+            Cell {
+                value: Value::Number(v),
+                formula: None,
+            },
+        );
+    }
+
+    fn sorted_closure(d: &Deps, seeds: &[CellKey]) -> Vec<CellKey> {
+        let mut v: Vec<_> = d.edit_closure(seeds).into_iter().collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn update_cells_batch_matches_per_cell_updates_and_full_build() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Data"));
+        for r in 0..200u32 {
+            for c in 0..3u32 {
+                number(&mut wb, 1, r, c, f64::from(r * 10 + c));
+            }
+        }
+        for r in 0..50u32 {
+            formula(&mut wb, 0, r, 1, &format!("=A{}*2", r + 1));
+        }
+        let base = Deps::build(&wb);
+        let mut keys = Vec::new();
+        // > 2048 keys exercises parallel extraction; one hot referenced column exercises sealing.
+        for r in 0..3_000u32 {
+            formula(&mut wb, 0, r, 3, &format!("=A{}+Data!A{}", r + 1, (r % 200) + 1));
+            keys.push((0, r, 3));
+        }
+        for r in 0..40u32 {
+            formula(&mut wb, 0, r, 4, &format!("=VLOOKUP(A{},Data!$A$1:$C$200,3,FALSE)", r + 1));
+            keys.push((0, r, 4));
+        }
+        for r in 0..10u32 {
+            wb.sheets[0].set(r, 1, Cell::default());
+            keys.push((0, r, 1));
+        }
+        let mut per_cell = base.clone();
+        for &k in &keys {
+            per_cell.update_cell(&wb, k);
+        }
+        let mut batch = base.clone();
+        keys.reverse();
+        keys.push(keys[0]); // unsorted input with a duplicate
+        batch.update_cells_batch(&wb, &keys);
+        let fresh = Deps::build(&wb);
+        for seeds in [
+            vec![(0, 5, 0)],
+            vec![(0, 20, 0)],
+            vec![(1, 7, 0)],
+            vec![(1, 7, 1)],
+            vec![(1, 7, 2)],
+            vec![(0, 2_999, 0)],
+            vec![(0, 3, 0), (1, 150, 0)],
+        ] {
+            let expect = sorted_closure(&fresh, &seeds);
+            assert_eq!(sorted_closure(&per_cell, &seeds), expect, "per-cell {seeds:?}");
+            assert_eq!(sorted_closure(&batch, &seeds), expect, "batch {seeds:?}");
+        }
+        assert_eq!(batch.refs.len(), fresh.refs.len());
+        assert_eq!(per_cell.refs.len(), fresh.refs.len());
+    }
+
+    #[test]
+    fn hot_column_incremental_inserts_stay_sorted_and_queryable() {
+        let mut wb = Workbook::new_blank();
+        let mut deps = Deps::build(&wb);
+        for r in 0..5_000u32 {
+            formula(&mut wb, 0, r, 1, &format!("=A{}+$A$1", r + 1));
+            deps.update_cell(&wb, (0, r, 1));
+        }
+        let col = deps.points_by_col.get(&(0, 0)).expect("column A is referenced");
+        assert!(col.unsorted.len() < 1_024, "unsorted tail {}", col.unsorted.len());
+        assert!(col.sorted.is_sorted());
+        assert_eq!(deps.edit_closure(&[(0, 0, 0)]).len(), 5_000);
+        assert_eq!(deps.edit_closure(&[(0, 4_321, 0)]), HashSet::from([(0, 4_321, 1)]));
+    }
+
+    #[test]
+    fn vlookup_literal_index_tracks_only_key_and_result_columns() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Prices"));
+        for r in 0..20u32 {
+            for c in 0..6u32 {
+                number(&mut wb, 1, r, c, f64::from(r * 10 + c));
+            }
+        }
+        for r in 0..3u32 {
+            number(&mut wb, 0, r, 0, f64::from(r * 10));
+        }
+        wb.names.push(("Key".to_owned(), None, "Sheet1!$A$1".to_owned()));
+        formula(&mut wb, 0, 0, 1, "=VLOOKUP(A1,Prices!A:F,3,FALSE)");
+        formula(&mut wb, 0, 1, 1, "=VLOOKUP(A2,Prices!$A$1:$F$20,1,FALSE)");
+        formula(&mut wb, 0, 2, 1, "=VLOOKUP(A3,Prices!A:F,A1+2,FALSE)");
+        formula(&mut wb, 0, 3, 1, "=VLOOKUP(Key,Prices!A:F,3,FALSE)");
+        formula(&mut wb, 0, 0, 3, "=HLOOKUP(2,Prices!$A$1:$F$20,4,FALSE)");
+        formula::recalc_all(&mut wb);
+        let deps = Deps::build_after_recalc(&wb);
+        let hit = |seed: CellKey| deps.edit_closure(&[seed]);
+        // Whole-column table with literal index 3 reads columns A and C only.
+        assert!(hit((1, 4, 0)).contains(&(0, 0, 1)));
+        assert!(hit((1, 4, 2)).contains(&(0, 0, 1)));
+        assert!(!hit((1, 4, 1)).contains(&(0, 0, 1)));
+        assert!(!hit((1, 4, 5)).contains(&(0, 0, 1)));
+        // Index 1 reads only the key column.
+        assert!(hit((1, 4, 0)).contains(&(0, 1, 1)));
+        assert!(!hit((1, 4, 2)).contains(&(0, 1, 1)));
+        // A computed index keeps the whole table.
+        assert!(hit((1, 4, 4)).contains(&(0, 2, 1)));
+        // The generic walker (named key => complex template) narrows as well.
+        assert!(hit((1, 4, 2)).contains(&(0, 3, 1)));
+        assert!(!hit((1, 4, 4)).contains(&(0, 3, 1)));
+        assert!(hit((0, 0, 0)).contains(&(0, 3, 1)));
+        // HLOOKUP with literal index 4 reads rows 1 and 4.
+        assert!(hit((1, 0, 3)).contains(&(0, 0, 3)));
+        assert!(hit((1, 3, 3)).contains(&(0, 0, 3)));
+        assert!(!hit((1, 2, 3)).contains(&(0, 0, 3)));
+        // Reference listings for the UI still report the whole table.
+        assert!(
+            refs_of(&wb, 0, "=VLOOKUP(A1,Prices!A:F,3,FALSE)")
+                .iter()
+                .any(|r| r.c1 == 0 && r.c2 == 5)
+        );
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(2.0));
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Number(32.0));
+        number(&mut wb, 1, 0, 2, 777.0);
+        formula::recalc_dirty(&mut wb, &deps, &[(1, 0, 2)]);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(777.0));
+        assert_eq!(wb.sheets[0].value(3, 1), Value::Number(777.0));
+    }
+
+    #[test]
+    fn lookup_inside_its_own_table_is_not_a_self_reference() {
+        let mut wb = Workbook::new_blank();
+        formula(&mut wb, 0, 1, 3, "=VLOOKUP(B2,B:Z,5,FALSE)");
+        let f = wb.sheets[0].formula_arc_of(1, 3).unwrap().clone();
+        let mut rects = Vec::new();
+        assert!(visit_parallel_inputs_arc(&wb, None, None, false, (0, 1, 3), &f, |r| rects.push(r)));
+        assert!(rects.iter().all(|r| !(r.c1 <= 3 && 3 <= r.c2)), "{rects:?}");
+        assert!(rects.iter().any(|r| r.c1 == 1 && r.c2 == 1 && r.r2 > r.r1));
+        assert!(rects.iter().any(|r| r.c1 == 5 && r.c2 == 5));
+    }
+
+    #[test]
+    fn compound_today_formulas_skip_unrelated_edits_once_certified_for_the_day() {
+        let mut wb = Workbook::new_blank();
+        number(&mut wb, 0, 0, 1, 45_000.0);
+        formula(&mut wb, 0, 0, 0, "=TODAY()-B1");
+        formula(&mut wb, 0, 0, 2, "=A1*2");
+        formula::recalc_all(&mut wb);
+        let mut deps = Deps::build(&wb);
+        let unrelated = [(0, 50, 50)];
+        let now = Deps::today_clock_serial(&wb);
+        assert!(deps.today_refresh_due(&wb));
+        let before = deps.edit_closure_vec_for_wb(&wb, &unrelated, None).unwrap();
+        assert!(before.contains(&(0, 0, 0)) && before.contains(&(0, 0, 2)), "{before:?}");
+        deps.note_today_evaluated(now);
+        assert!(!deps.today_refresh_due(&wb));
+        let after = deps.edit_closure_vec_for_wb(&wb, &unrelated, None).unwrap();
+        assert!(after.is_empty(), "{after:?}");
+        assert!(deps.edit_closure_limited_for_wb(&wb, &unrelated, 96).unwrap().is_empty());
+        let via_input = deps.edit_closure_vec_for_wb(&wb, &[(0, 0, 1)], None).unwrap();
+        assert!(via_input.contains(&(0, 0, 0)) && via_input.contains(&(0, 0, 2)));
+        // A certificate from an earlier day re-evaluates them.
+        deps.note_today_evaluated(now - 1.0);
+        let stale = deps.edit_closure_vec_for_wb(&wb, &unrelated, None).unwrap();
+        assert!(stale.contains(&(0, 0, 0)), "{stale:?}");
+        // Clock-agnostic volatile functions are never skipped.
+        formula(&mut wb, 0, 1, 0, "=NOW()-B1");
+        let mut mixed = Deps::build(&wb);
+        mixed.note_today_evaluated(now);
+        let dirty = mixed.edit_closure_vec_for_wb(&wb, &unrelated, None).unwrap();
+        assert!(dirty.contains(&(0, 1, 0)) && !dirty.contains(&(0, 0, 0)), "{dirty:?}");
+
+        // `build_after_recalc` certifies the current calendar day immediately (even during 00:00-00:59).
+        let mut wb2 = Workbook::new_blank();
+        number(&mut wb2, 0, 0, 1, 45_000.0);
+        formula(&mut wb2, 0, 0, 0, "=TODAY()-B1");
+        formula(&mut wb2, 0, 0, 2, "=A1*2");
+        formula::recalc_all_force(&mut wb2);
+        let after_recalc = Deps::build_after_recalc(&wb2);
+        assert!(!after_recalc.today_refresh_due(&wb2));
+        assert_eq!(formula::recalc_dirty(&mut wb2, &after_recalc, &unrelated), 0);
+    }
+
+    #[test]
+    fn cancellable_builds_stop_on_request_and_match_full_builds() {
+        let mut wb = Workbook::new_blank();
+        for r in 0..3_000u32 {
+            formula(&mut wb, 0, r, 1, &format!("=A{}+1", r + 1));
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(Deps::build_cancellable(&wb, &cancelled).is_none());
+        assert!(Deps::build_after_recalc_cancellable(&wb, &cancelled).is_none());
+        let live = std::sync::atomic::AtomicBool::new(false);
+        let built = Deps::build_after_recalc_cancellable(&wb, &live).unwrap();
+        assert_eq!(built.refs.len(), Deps::build(&wb).refs.len());
+        assert!(built.computed_baseline);
+        assert_eq!(built.edit_closure(&[(0, 10, 0)]), HashSet::from([(0, 10, 1)]));
+    }
+
+    #[test]
+    fn compaction_drops_intervals_of_fully_unsubscribed_areas() {
+        let mut wb = Workbook::new_blank();
+        for r in 0..9_000u32 {
+            formula(&mut wb, 0, r, 2, &format!("=SUM(A{}:B{})", r + 1, r + 2));
+        }
+        let mut deps = Deps::build(&wb);
+        let keys: Vec<CellKey> = (0..9_000u32).map(|r| (0, r, 2)).collect();
+        for &(_, r, c) in &keys {
+            wb.sheets[0].set(r, c, Cell::default());
+        }
+        deps.update_cells_batch(&wb, &keys);
+        let live_intervals: usize = deps.by_col.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(live_intervals, 0);
+        assert!(deps.edit_closure(&[(0, 5, 0)]).is_empty());
+        formula(&mut wb, 0, 5, 2, "=SUM(A6:B7)");
+        deps.update_cell(&wb, (0, 5, 2));
+        assert_eq!(deps.edit_closure(&[(0, 6, 1)]), HashSet::from([(0, 5, 2)]));
     }
 }

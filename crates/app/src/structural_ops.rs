@@ -4612,13 +4612,15 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 (RecalcScope::None, false)
             }
-        } else if journal.len() <= 200_000 {
+        } else if journal.len() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS {
             let keys: Vec<_> = journal.iter().map(|k| (*sh, k.row, k.col)).collect();
             (RecalcScope::Cells(keys), false)
         } else {
             (RecalcScope::Full, true)
         }
-    } else if applied.touched.len() == applied.touched_count() && applied.touched.len() <= 200_000 {
+    } else if applied.touched.len() == applied.touched_count()
+        && applied.touched.len() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS
+    {
         let mut keys = applied.touched.clone();
         keys.sort_unstable();
         keys.dedup();
