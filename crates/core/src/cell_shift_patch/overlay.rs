@@ -1235,12 +1235,18 @@ pub struct CellShiftOverlay {
     /// Gen 6+ 宿主权威外部工作簿链接集合（空时省略，借助 `has_gen6_metadata` 区分空列表与旧版 Gen 5 宿主）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_links: Option<Vec<crate::xlinks::ExternalBook>>,
+    /// Gen 6+ 宿主因外部链接超预算或非法而有意省略 `external_links` 时置 true，防止覆盖磁盘副本已有 `wb.links`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    external_links_omitted: bool,
     /// Gen 6+ 宿主是否曾断开外部工作簿链接（决定写回 `.xlsx` 时清理旧外部链接部件）。
     #[serde(default, skip_serializing_if = "is_false")]
     links_removed: bool,
     /// Gen 6+ 宿主权威外部数据源完整定义（`wb.sources`，空时省略；旧版 `sources` 保留供 Gen 5 互操作）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     full_sources: Vec<crate::external::Source>,
+    /// Gen 6+ 宿主因 `wb.sources` 超预算或含非法项而有意省略 `full_sources` 时置 true，防止覆盖磁盘副本已有 `wb.sources`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    full_sources_omitted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1757,11 +1763,21 @@ impl CellShiftOverlay {
                 .file_sharing
                 .as_ref()
                 .is_none_or(crate::file_sharing::FileSharing::is_valid)
+            && (!self.external_links_omitted || self.external_links.is_none())
             && self.external_links.as_deref().is_none_or(|links| {
                 crate::peer_meta::valid_external_links_list(links)
                     && crate::peer_meta::external_links_cache_budget_ok(links.iter())
             })
+            && (!self.full_sources_omitted || self.full_sources.is_empty())
             && crate::peer_meta::valid_external_sources_list(&self.full_sources)
+    }
+
+    pub fn external_links_omitted(&self) -> bool {
+        self.external_links_omitted
+    }
+
+    pub fn full_sources_omitted(&self) -> bool {
+        self.full_sources_omitted
     }
 
     pub fn capture(wb: &Workbook) -> Self {
@@ -1771,6 +1787,22 @@ impl CellShiftOverlay {
         let mut total_pic_b64 = 0usize;
         let mut skipped_pictures = 0u32;
         let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
+        let (external_links, external_links_omitted) = if wb.links.is_empty() {
+            (None, false)
+        } else if crate::peer_meta::valid_external_links_list(&wb.links)
+            && crate::peer_meta::external_links_cache_budget_ok(wb.links.iter())
+        {
+            (Some(wb.links.clone()), false)
+        } else {
+            (None, true)
+        };
+        let (full_sources, full_sources_omitted) = if wb.sources.is_empty() {
+            (Vec::new(), false)
+        } else if crate::peer_meta::valid_external_sources_list(&wb.sources) {
+            (wb.sources.clone(), false)
+        } else {
+            (Vec::new(), true)
+        };
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
             cell_images: Some(crate::cell_images::used_assets(wb)),
@@ -2003,17 +2035,11 @@ impl CellShiftOverlay {
                 .cloned(),
             has_open_password: Some(wb.encryption.is_some()),
             has_document_signature: Some(wb.document_signature_source.is_some()),
-            external_links: (!wb.links.is_empty()
-                && crate::peer_meta::valid_external_links_list(&wb.links)
-                && crate::peer_meta::external_links_cache_budget_ok(wb.links.iter()))
-            .then(|| wb.links.clone()),
+            external_links,
+            external_links_omitted,
             links_removed: wb.links_removed,
-            full_sources: wb
-                .sources
-                .iter()
-                .filter(|s| crate::peer_meta::valid_external_source(s))
-                .cloned()
-                .collect(),
+            full_sources,
+            full_sources_omitted,
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2865,19 +2891,24 @@ impl CellShiftOverlay {
             changed = true;
         }
         if self.has_gen6_metadata {
-            let desired_links = self.external_links.as_deref().unwrap_or(&[]);
-            if wb.links.as_slice() != desired_links {
-                wb.links = desired_links.to_vec();
-                changed = true;
+            if !self.external_links_omitted {
+                let desired_links = self.external_links.as_deref().unwrap_or(&[]);
+                if wb.links.as_slice() != desired_links {
+                    wb.links = desired_links.to_vec();
+                    changed = true;
+                }
+                if wb.links_removed != self.links_removed {
+                    wb.links_removed = self.links_removed;
+                    changed = true;
+                }
             }
-            if wb.links_removed != self.links_removed {
-                wb.links_removed = self.links_removed;
-                changed = true;
-            }
-            let merged_sources = merge_overlay_full_sources(&wb.sources, &self.full_sources, adopt_sheets);
-            if wb.sources != merged_sources {
-                wb.sources = merged_sources;
-                changed = true;
+            if !self.full_sources_omitted {
+                let merged_sources =
+                    merge_overlay_full_sources(&wb.sources, &self.full_sources, adopt_sheets);
+                if wb.sources != merged_sources {
+                    wb.sources = merged_sources;
+                    changed = true;
+                }
             }
         }
         if !adopt_sheets

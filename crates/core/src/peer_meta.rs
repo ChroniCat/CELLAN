@@ -2527,5 +2527,38 @@ mod tests {
         assert!(gen5_ov.apply_to(&mut gen6_keep));
         assert_eq!(gen6_keep.links, host.links);
         assert_eq!(gen6_keep.sources, host.sources);
+
+        // C1 guard: Over-budget `wb.links` or invalid/over-budget `wb.sources` omitted from overlay
+        // MUST set `*_omitted = true` and MUST NOT wipe a disk-backed guest's existing `links` / `sources`!
+        let mut over_host = Workbook::new_blank();
+        let mut huge_cache = ExternalCache::default();
+        let chunk_val = Value::Text("x".repeat(65_536).into());
+        for row in 0..257u32 {
+            huge_cache.insert((0, row, 0), chunk_val.clone());
+        }
+        over_host.links.push(ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "huge.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            cache: huge_cache,
+            ..Default::default()
+        });
+        over_host.sources.push(src1.clone());
+        over_host.sources.push(src1.clone()); // duplicate name -> invalid full_sources list
+        let omitted_ov = CellShiftOverlay::capture(&over_host);
+        assert!(omitted_ov.wire_valid());
+        assert!(omitted_ov.external_links_omitted());
+        assert!(omitted_ov.full_sources_omitted());
+        let omitted_rt: CellShiftOverlay =
+            serde_json::from_str(&serde_json::to_string(&omitted_ov).unwrap()).unwrap();
+        assert!(omitted_rt.wire_valid());
+        assert!(omitted_rt.external_links_omitted());
+        assert!(omitted_rt.full_sources_omitted());
+        let mut disk_guest = host.clone();
+        assert!(omitted_rt.apply_to(&mut disk_guest));
+        assert_eq!(disk_guest.links, host.links);
+        assert_eq!(disk_guest.links_removed, host.links_removed);
+        assert_eq!(disk_guest.sources, host.sources);
     }
 }
