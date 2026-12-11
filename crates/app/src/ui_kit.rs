@@ -3239,26 +3239,40 @@ pub fn text_edit_context_menu(
 ) {
     let ctx = ui.ctx().clone();
     let key = egui::Id::new(TEXT_CTX_MENU_KEY);
-    let active_menu_owner = ctx.data(|d| {
-        d.get_temp::<Option<TextCtxMenuState>>(key)
-            .flatten()
-            .map(|s| s.owner)
+    let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
+    let (active_menu_owner, prev_sel_raw) = ctx.data(|d| {
+        (
+            d.get_temp::<Option<TextCtxMenuState>>(key)
+                .flatten()
+                .map(|s| s.owner),
+            d.get_temp::<Option<(usize, usize)>>(sel_cache_key)
+                .flatten(),
+        )
     });
     let menu_open_for_self = active_menu_owner == Some(response.id);
     let hovered = response.hovered();
     let secondary_clicked = response.secondary_clicked();
     let has_focus = response.has_focus();
 
-    // 快路径：未聚焦、未悬停、未右键点击且本控件未打开右键菜单时直接跳过，
-    // 避免每帧对全仓所有输入框执行 `chars().count()`、`TextEdit::load_state` 与 `ctx.data_mut`。
+    // 快路径：未聚焦、未悬停、未右键点击且本控件未打开右键菜单时直接跳过；
+    // 若先前残留非空选区缓存（无论通过何种焦点转移路径失焦），立即清零避免后续直接右键复活过期选区。
     if !has_focus && !hovered && !secondary_clicked && !menu_open_for_self {
+        if prev_sel_raw.is_some() {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, None::<(usize, usize)>));
+        }
         return;
     }
 
-    let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
     let secondary_pressed_here = hovered && ctx.input(|i| i.pointer.secondary_pressed());
-    let prev_sel_raw =
-        ctx.data(|d| d.get_temp::<Option<(usize, usize)>>(sel_cache_key).flatten());
+
+    // 失焦悬停且无右键交互/菜单时同样清空残留选区缓存，避免悬停后直接右键复活旧选区。
+    if !has_focus && !secondary_pressed_here && !secondary_clicked && !menu_open_for_self {
+        if prev_sel_raw.is_some() {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, None::<(usize, usize)>));
+        }
+        return;
+    }
+
     let cur_range_raw = egui::TextEdit::load_state(&ctx, response.id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| {
@@ -8680,6 +8694,64 @@ mod state_tests {
             );
         }
         assert!(multi.contains("A\nB"), "多行框粘贴应保留换行：{multi:?}");
+
+        // 4) 失焦后必须清空非空选区缓存：随后直接右键未聚焦框不得复活过期选区
+        s1 = "abcdef".into();
+        ctx.memory_mut(|m| m.request_focus(id1));
+        set_text_edit_cursor(&ctx, id1, 4, 0);
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        // 切焦到 s2 使 s1 失焦
+        ctx.memory_mut(|m| m.request_focus(id2));
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        s1 = "hello".into();
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(rect1.center()),
+                    egui::Event::PointerButton {
+                        pos: rect1.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+        }
+        let resurrected = egui::TextEdit::load_state(&ctx, id1)
+            .and_then(|s| s.cursor.char_range())
+            .is_some_and(|r| r.primary.index != r.secondary.index);
+        assert!(
+            !resurrected,
+            "失焦后直接右键未聚焦输入框不得复活先前残留的非空选区"
+        );
         crate::clipboard::clear_test_clipboard();
     }
 

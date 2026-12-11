@@ -526,38 +526,25 @@ pub(crate) fn show_note_dialog(
 
             // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
             let mut scroll_cmd = ui_ctx.note_editor_ui.scroll_cmd.take();
+            let mut meta_slot: Option<(egui::layers::ShapeIdx, Rect, egui::Painter)> = None;
             if layout.show_meta_bar {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    // 固定最小宽度绘制行数/字数统计，避免每输入 1 字导致控件矩形微移触发 `repaint_on_widget_change` 0ms 重绘。
-                    let meta_txt = if en {
-                        let l_unit = if layout.line_count == 1 { "line" } else { "lines" };
-                        let c_unit = if layout.char_count == 1 { "char" } else { "chars" };
-                        format!(
-                            "{} {l_unit} · {} {c_unit}",
-                            layout.line_count, layout.char_count
-                        )
-                    } else {
-                        format!("共 {} 行 · {} 字", layout.line_count, layout.char_count)
-                    };
-                    let meta_gal = ui.painter().layout_no_wrap(
-                        meta_txt,
-                        egui::FontId::proportional(ui_kit::T_SMALL),
-                        surf.header_fg,
-                    );
+                    // 固定最小宽度并预留 Shape::Noop 槽位，待正文 TextEdit 消费完本帧输入后同帧回填最新行/字数，
+                    // 既消除 `repaint_on_widget_change` 0ms 重绘，也避免 IME/连打导致计数滞后 1 帧。
                     let base_meta_w = if en { 152.0_f32 } else { 136.0_f32 };
-                    let meta_w = if meta_gal.size().x <= base_meta_w {
+                    let meta_w = if layout.line_count < 100_000 && layout.char_count < 1_000_000 {
                         base_meta_w
                     } else {
-                        (meta_gal.size().x / 24.0).ceil() * 24.0
+                        base_meta_w + 48.0
                     };
                     let (meta_rect, _) =
                         ui.allocate_exact_size(Vec2::new(meta_w, 18.0), egui::Sense::hover());
-                    let meta_pos = egui::pos2(
-                        meta_rect.left(),
-                        meta_rect.center().y - meta_gal.size().y * 0.5,
-                    );
-                    ui.painter().galley(meta_pos, meta_gal, surf.header_fg);
+                    meta_slot = Some((
+                        ui.painter().add(egui::Shape::Noop),
+                        meta_rect,
+                        ui.painter().clone(),
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let exp_lbl = if ui_ctx.note_editor_ui.expanded {
@@ -631,8 +618,10 @@ pub(crate) fn show_note_dialog(
             }
 
             // 批注内快速查找条（按需展开，不占默认空间；文本/关键词未变化时复用缓存结果）
+            let mut pre_find_match_count = 0usize;
             if ui_ctx.note_editor_ui.find_open {
                 let mut match_count = ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
+                pre_find_match_count = match_count;
                 if match_count > 0 {
                     ui_ctx.note_editor_ui.find_idx %= match_count;
                 } else {
@@ -709,10 +698,12 @@ pub(crate) fn show_note_dialog(
                         if f_resp.changed() {
                             match_count =
                                 ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
+                            pre_find_match_count = match_count;
                             ui_ctx.note_editor_ui.find_idx = 0;
                             if match_count > 0 {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
                             }
+                            ui.ctx().request_repaint();
                         }
                         let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), f_resp.id);
                         let enter_in_find = !ime_busy
@@ -735,6 +726,7 @@ pub(crate) fn show_note_dialog(
                     ui_ctx.note_editor_ui.find_query.clear();
                     ui_ctx.note_editor_ui.find_idx = 0;
                     ui_ctx.note_editor_ui.clear_find_cache();
+                    ui.ctx().request_repaint();
                 } else if let Some(dir) = step_find
                     && match_count > 0
                 {
@@ -746,6 +738,7 @@ pub(crate) fn show_note_dialog(
                     scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
                         ui_ctx.note_editor_ui.find_idx,
                     ));
+                    ui.ctx().request_repaint();
                 }
             }
 
@@ -757,6 +750,7 @@ pub(crate) fn show_note_dialog(
             } else {
                 Stroke::new(1.0_f32, border_col)
             };
+            let mut post_find_match_count = pre_find_match_count;
             let out_resp = egui::Frame::NONE
                 .fill(box_fill)
                 .stroke(box_stroke)
@@ -791,6 +785,9 @@ pub(crate) fn show_note_dialog(
                                 let text_color = pal.text;
                                 let color_key = text_color.to_array();
                                 let font_size_bits = ui_kit::T_BODY.to_bits();
+                                let font_atlas_now =
+                                    crate::grid_render_cache::FontAtlasId::current(ui.ctx());
+                                let sys_fonts_gen_now = crate::system_fonts::generation();
                                 let cached_galley = &mut ui_ctx.note_editor_ui.cached_galley;
                                 #[cfg(test)]
                                 let galley_hits = &mut ui_ctx.note_editor_ui.galley_cache_hits;
@@ -804,6 +801,8 @@ pub(crate) fn show_note_dialog(
                                         && entry.font_size_bits == font_size_bits
                                         && entry.color == color_key
                                         && entry.pixels_per_point_bits == ppp_bits
+                                        && entry.font_atlas == font_atlas_now
+                                        && entry.sys_fonts_gen == sys_fonts_gen_now
                                     {
                                         #[cfg(test)]
                                         {
@@ -824,6 +823,8 @@ pub(crate) fn show_note_dialog(
                                         font_size_bits,
                                         color: color_key,
                                         pixels_per_point_bits: ppp_bits,
+                                        font_atlas: font_atlas_now.clone(),
+                                        sys_fonts_gen: sys_fonts_gen_now,
                                         galley: std::sync::Arc::clone(&g),
                                     });
                                     g
@@ -861,6 +862,7 @@ pub(crate) fn show_note_dialog(
                                 } else {
                                     &[]
                                 };
+                            post_find_match_count = find_matches.len();
 
                             // 批注内查找高亮叠加绘制：按 `ui.clip_rect()` 裁剪并以 O(rows + M) 单遍前向扫描替代逐项 `pos_from_ccursor`
                             if !find_matches.is_empty() {
@@ -907,6 +909,68 @@ pub(crate) fn show_note_dialog(
                     .inner
                 })
                 .inner;
+
+            // 同帧刷新阅读辅助条的行/字数统计（零额外重绘），并在结构性阈值或查找匹配数翻转时补发 1 帧重绘
+            let post_layout = if out_resp.changed() {
+                ui_ctx.note_editor_ui.cached_window_layout(
+                    screen,
+                    ui_ctx.text,
+                    ui_ctx.note_editor_ui.expanded,
+                    ui_ctx.note_editor_ui.find_open,
+                    ui_ctx.comments_panel.phrases_manage_open,
+                    ui_ctx.thread_snap.is_some(),
+                    ui_ctx.note_edit_anchor,
+                )
+            } else {
+                layout
+            };
+            if let Some((slot_idx, meta_rect, meta_painter)) = meta_slot {
+                let meta_txt = if en {
+                    let l_unit = if post_layout.line_count == 1 {
+                        "line"
+                    } else {
+                        "lines"
+                    };
+                    let c_unit = if post_layout.char_count == 1 {
+                        "char"
+                    } else {
+                        "chars"
+                    };
+                    format!(
+                        "{} {l_unit} · {} {c_unit}",
+                        post_layout.line_count, post_layout.char_count
+                    )
+                } else {
+                    format!(
+                        "共 {} 行 · {} 字",
+                        post_layout.line_count, post_layout.char_count
+                    )
+                };
+                let meta_gal = meta_painter.layout_no_wrap(
+                    meta_txt,
+                    egui::FontId::proportional(ui_kit::T_SMALL),
+                    surf.header_fg,
+                );
+                let meta_pos = egui::pos2(
+                    meta_rect.left(),
+                    meta_rect.center().y - meta_gal.size().y * 0.5,
+                );
+                meta_painter.set(
+                    slot_idx,
+                    egui::Shape::galley(meta_pos, meta_gal, surf.header_fg),
+                );
+            }
+            if out_resp.changed() {
+                let layout_struct_changed = post_layout.show_meta_bar != layout.show_meta_bar
+                    || post_layout.is_long_note != layout.is_long_note
+                    || post_layout.editor_needs_scroll != layout.editor_needs_scroll
+                    || (post_layout.line_count > 10) != (layout.line_count > 10);
+                let find_badge_changed = ui_ctx.note_editor_ui.find_open
+                    && post_find_match_count != pre_find_match_count;
+                if layout_struct_changed || find_badge_changed {
+                    ui.ctx().request_repaint();
+                }
+            }
 
             // 快捷时间戳与高频审阅常用语芯片条
             ui.add_space(4.0);

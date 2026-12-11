@@ -196,7 +196,8 @@ pub(crate) fn is_clean_grid_typing_surface(
 ///
 /// 始终保留 `Key::Tab`、`Key::Escape` 及 `Command`/`Ctrl`/`Alt` 组合快捷键，
 /// 确保对话框焦点遍历与快捷键（如 `Ctrl+Enter`/`Ctrl+;`/`Ctrl+F`/`Alt+↑↓`/`Esc`）行为完全不变；
-/// 仅在多行批注正文编辑框等已锁定上下方向键的控件内清空 `ArrowUp`/`ArrowDown`。
+/// 仅在多行批注正文编辑框等已锁定上下方向键的控件内清空 `ArrowUp`/`ArrowDown`/`Enter`（按下态），
+/// 单行对话框/AI 输入框/查找框内保留 `Key::Enter`（按下态）以免阻断提交动作。
 pub(crate) fn should_drain_focused_text_edit_event(
     ev: &egui::Event,
     allow_vertical_arrows: bool,
@@ -216,7 +217,9 @@ pub(crate) fn should_drain_focused_text_edit_event(
             if matches!(key, Key::Tab | Key::Escape) {
                 return false;
             }
-            if !allow_vertical_arrows && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+            if !allow_vertical_arrows
+                && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
+            {
                 return false;
             }
             true
@@ -6052,9 +6055,18 @@ mod tests {
             &mk(Key::ArrowDown, true, egui::Modifiers::ALT),
             true
         ));
-        // Vertical arrows drained only when multiline TextEdit locks them
+        // Vertical arrows & Enter drained only when multiline TextEdit locks them;
+        // singleline/dialog inputs preserve Key::Enter (pressed) while draining KeyUp everywhere.
         assert!(!should_drain_focused_text_edit_event(
             &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Enter, false, egui::Modifiers::NONE),
             false
         ));
         assert!(should_drain_focused_text_edit_event(

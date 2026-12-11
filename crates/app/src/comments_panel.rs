@@ -348,6 +348,8 @@ pub(crate) struct CachedNoteGalley {
     pub(crate) font_size_bits: u32,
     pub(crate) color: [u8; 4],
     pub(crate) pixels_per_point_bits: u32,
+    pub(crate) font_atlas: crate::grid_render_cache::FontAtlasId,
+    pub(crate) sys_fonts_gen: u64,
     pub(crate) galley: std::sync::Arc<egui::Galley>,
 }
 
@@ -527,6 +529,7 @@ pub(crate) fn find_comment_matches(text: &str, query: &str) -> Vec<(usize, usize
 }
 
 /// 侧边栏单条批注超过阈值时默认折叠预览，避免一条几十行的批注霸占整个侧栏视口
+#[cfg(test)]
 pub(crate) fn comment_needs_collapse(text: &str) -> bool {
     text.split('\n').count() > 6 || text.chars().count() > 220
 }
@@ -2601,8 +2604,9 @@ impl SheetApp {
                                     }
                                     let margin = egui::Margin::symmetric(8, 3);
                                     let shape = ui.painter().add(egui::Shape::Noop);
-                                    let mut q_resp = ui_kit::singleline_edit(
+                                    let mut q_resp = ui_kit::singleline_edit_with_id(
                                         ui,
+                                        egui::Id::new("comments_panel_search_query"),
                                         &mut self.comments_panel.query,
                                         |te| {
                                             te.frame(false)
@@ -2622,6 +2626,9 @@ impl SheetApp {
                                                 )
                                         },
                                     );
+                                    if q_resp.changed() {
+                                        ctx.request_repaint();
+                                    }
                                     q_resp.rect += margin;
                                     let focused = q_resp.has_focus();
                                     let hov_t = ui_kit::anim_hover(

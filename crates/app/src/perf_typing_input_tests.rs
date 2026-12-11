@@ -576,7 +576,7 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         "打开批注编辑器后正文多行框必须稳定持焦"
     );
 
-    // 2) ASCII 键入 + KeyUp：不得触发 0ms 级联重绘风暴，且未变更帧命中记忆化 layouter 与布局缓存
+    // 2) ASCII 键入 + KeyUp：不得触发 0ms 级联重绘风暴，阅读辅助条同帧刷新计数，且未变更帧命中记忆化 layouter 与布局缓存
     let out_a = run_app_frame(
         &mut app,
         &ctx,
@@ -590,6 +590,10 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
             .is_some_and(|(_, _, t)| t.ends_with('a')),
         "批注正文应即时追加字符 a"
     );
+    assert!(
+        has_rendered_substr(&out_a, "共 2 行 · 9 字"),
+        "批注阅读辅助条必须在键入当帧同步刷新为最新字数（9 字），不得滞后 1 帧"
+    );
     assert!(app.app.last_typing_input.is_some());
     assert!(
         !out_a.viewport_output[&egui::ViewportId::ROOT]
@@ -599,6 +603,7 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         out_a.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     );
 
+    let layout_builds_after_a = app.dialogs.note.note_editor_ui.layout_cache_builds;
     let galley_hits_before_up = app.dialogs.note.note_editor_ui.galley_cache_hits;
     let out_a_up = run_app_frame(&mut app, &ctx, vec![key_event(Key::A, false)]);
     assert!(
@@ -612,12 +617,30 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         app.dialogs.note.note_editor_ui.galley_cache_hits > galley_hits_before_up,
         "文本未变帧应命中批注正文记忆化 layouter 缓存"
     );
-    // 布局缓存在 KeyUp 帧见到新文本后重建一次，随后的未变帧必须直接命中缓存
-    let layout_builds_settled = app.dialogs.note.note_editor_ui.layout_cache_builds;
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.layout_cache_builds, layout_builds_after_a,
+        "正文键入后已在当帧刷新布局缓存，KeyUp 未变帧必须直接命中缓存"
+    );
+
+    // 2b) FontAtlas 重建（set_fonts 变更字体定义）必须立即失效 CachedNoteGalley，杜绝过期图集 UV / 缺字豆腐块
+    let galley_hits_before_fonts = app.dialogs.note.note_editor_ui.galley_cache_hits;
+    let mut definitions = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+    let prop_family = definitions.families[&egui::FontFamily::Proportional].clone();
+    definitions.families.insert(
+        egui::FontFamily::Name("note-galley-atlas-bump".into()),
+        prop_family,
+    );
+    ctx.set_fonts(definitions);
     let _ = run_app_frame(&mut app, &ctx, vec![]);
     assert_eq!(
-        app.dialogs.note.note_editor_ui.layout_cache_builds, layout_builds_settled,
-        "文本未变帧应命中批注窗口布局缓存"
+        app.dialogs.note.note_editor_ui.galley_cache_hits, galley_hits_before_fonts,
+        "ctx.set_fonts 重建字体图集后 CachedNoteGalley 必须失效重建，不得命中过期缓存"
+    );
+    let hits_after_rebuild = app.dialogs.note.note_editor_ui.galley_cache_hits;
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        app.dialogs.note.note_editor_ui.galley_cache_hits > hits_after_rebuild,
+        "字体图集重建后的下一帧应恢复命中新图集的 CachedNoteGalley"
     );
 
     // 3) 中文 IME Preedit + Commit + Disabled + KeyUp：均不得触发 0ms 级联重绘风暴
@@ -654,6 +677,10 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
             .as_ref()
             .is_some_and(|(_, _, t)| t.ends_with("a中")),
         "批注正文中文 IME 上屏必须干净落字为 a中"
+    );
+    assert!(
+        has_rendered_substr(&out_commit, "共 2 行 · 10 字"),
+        "中文 IME 上屏同帧阅读辅助条必须立即刷新为 10 字，不得滞留旧计数"
     );
     assert!(
         !out_commit.viewport_output[&egui::ViewportId::ROOT]
@@ -711,6 +738,36 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         app.dialogs.note.note_editor_ui.find_open,
         "Ctrl+F 必须继续支持打开批注内查找条"
     );
+    // 在查找输入框内经 IME 上屏（同帧含 KeyUp）必须触发重绘刷新 1/1 徽章，且按 Enter 不被事件清理吞掉
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    let out_find_ime = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("a中".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            key_event(Key::Space, false),
+        ],
+    );
+    assert_eq!(
+        out_find_ime.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "查找框 IME 上屏变更关键词后必须调度下一帧刷新匹配计数与按钮可用态"
+    );
+    let out_find_badge = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        has_rendered_substr(&out_find_badge, "1/1"),
+        "查找框刷新后应立即展示 1/1 匹配徽章"
+    );
+    let out_find_enter = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+    assert_eq!(
+        out_find_enter.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "单行查找框按 Enter 必须保留动作重绘，不得被帧尾事件清理吞掉"
+    );
 
     let _ = run_app_frame(&mut app, &ctx, vec![key_event(Key::Escape, true)]);
     assert!(
@@ -733,7 +790,21 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         Some((0, 1)),
         "Alt+↓ 必须保存 A1 并步进到 B1 批注"
     );
-    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    // 单行批注 B1 按 Enter 换出第 2 行时 show_meta_bar 翻转，必须补发重绘立即显出阅读辅助条
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    let out_b1_enter = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+    assert_eq!(
+        out_b1_enter.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "单行批注按 Enter 触发 show_meta_bar 翻转时必须补发重绘"
+    );
+    let out_b1_meta = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        has_rendered_substr(&out_b1_meta, "共 2 行"),
+        "补发重绘帧后单行变多行的批注必须立即展示阅读辅助条"
+    );
     let _ = run_app_frame_with_mods(
         &mut app,
         &ctx,
@@ -1056,9 +1127,31 @@ fn perf_typing_comments_sidebar_virtualizes_viewport_and_preserves_expand_search
         "收起长批注卡片后应重新隐藏末尾行"
     );
 
-    // 搜索定位到第 45 条后必须正确过滤并渲染目标卡片
-    app.comments_panel.query = "CARD_ITEM_44".into();
-    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    // 通过真实搜索框 IME 上屏（同帧含 KeyUp）过滤第 45 条，必须调度重绘且不滞留旧列表
+    for _ in 0..12 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    let search_id = egui::Id::new("comments_panel_search_query");
+    ctx.memory_mut(|m| m.request_focus(search_id));
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    let out_search_ime = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("CARD_ITEM_44".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            key_event(Key::Space, false),
+        ],
+    );
+    assert_eq!(app.comments_panel.query, "CARD_ITEM_44");
+    assert_eq!(
+        out_search_ime.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "侧边栏搜索框 IME 上屏变更后必须调度下一帧刷新筛选卡片列表与清空按钮"
+    );
     let out_search = run_app_frame(&mut app, &ctx, vec![]);
     assert!(
         has_rendered_substr(&out_search, "CARD_ITEM_44"),
