@@ -7,14 +7,267 @@
 use crate::{
     Workbook,
     cell_shift_patch::PortableScenario,
-    model::DateSystem,
+    external::{Kind as ExternalKind, Source as ExternalSource},
+    model::{CellRef, DateSystem, Sheet, Value},
     page::PageSetup,
     protection::ProtOp,
     sparkline::Sparkline,
-    sync::{CalcSettings, OutlineState, ScenarioState, SheetMetaKind},
+    sync::{
+        CalcSettings, MAX_COLS, MAX_COMPACT_TEXT_BYTES, MAX_ROOM_TX_WIRE_JSON_BYTES, MAX_ROWS,
+        MAX_SHEET_INDEX, MAX_SHORT_TEXT, MAX_THREAD_ENTRY_TEXT_BYTES, OutlineState, ScenarioState,
+        SheetMetaKind,
+    },
     undo::MetaEdit,
+    xlinks::ExternalBook,
 };
 use std::collections::{HashMap, HashSet};
+
+pub(crate) const MAX_EXTERNAL_LINKS: usize = 512;
+pub(crate) const MAX_EXTERNAL_LINK_CACHE_ENTRIES: usize = 200_000;
+pub(crate) const MAX_EXTERNAL_LINK_CACHE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_EXTERNAL_SOURCES: usize = 1_024;
+pub(crate) const MAX_LEGACY_ARRAYS: usize = 10_000;
+
+pub(crate) fn canonical_legacy_arrays(
+    list: &[(CellRef, (u32, u32, u32, u32))],
+) -> Vec<(CellRef, (u32, u32, u32, u32))> {
+    let mut out = list.to_vec();
+    out.sort_unstable_by_key(|&(anchor, rect)| (anchor.row, anchor.col, rect));
+    out
+}
+
+pub(crate) fn valid_legacy_arrays_list(
+    list: &[(CellRef, (u32, u32, u32, u32))],
+    require_unique_anchors: bool,
+) -> bool {
+    if list.len() > MAX_LEGACY_ARRAYS {
+        return false;
+    }
+    let mut seen = if require_unique_anchors {
+        Some(HashSet::with_capacity(list.len()))
+    } else {
+        None
+    };
+    list.iter().all(|&(anchor, (r1, c1, r2, c2))| {
+        let bounds_ok = r1 <= r2
+            && c1 <= c2
+            && r2 < MAX_ROWS
+            && c2 < MAX_COLS
+            && anchor.row >= r1
+            && anchor.row <= r2
+            && anchor.col >= c1
+            && anchor.col <= c2;
+        if !bounds_ok {
+            return false;
+        }
+        seen.as_mut().is_none_or(|s| s.insert(anchor))
+    })
+}
+
+pub(crate) fn valid_external_source_kind(kind: &ExternalKind, depth: u8) -> bool {
+    match kind {
+        ExternalKind::Csv { path, .. } => path.len() <= 4_096,
+        ExternalKind::Internal {
+            sheet,
+            rect: (r1, c1, r2, c2),
+        } => {
+            !sheet.is_empty()
+                && sheet.len() <= MAX_SHORT_TEXT
+                && *r1 <= *r2
+                && *c1 <= *c2
+                && *r2 < MAX_ROWS
+                && *c2 < MAX_COLS
+        }
+        ExternalKind::Unbound(inner) => depth == 0 && valid_external_source_kind(inner, 1),
+    }
+}
+
+pub(crate) fn valid_external_source(s: &ExternalSource) -> bool {
+    !s.name.is_empty()
+        && s.name.len() <= MAX_SHORT_TEXT
+        && s.at.0 < MAX_ROWS
+        && s.at.1 < MAX_COLS
+        && s.rows <= MAX_ROWS
+        && s.cols <= MAX_COLS
+        && s.target_sheet
+            .as_ref()
+            .is_none_or(|t| !t.is_empty() && t.len() <= MAX_SHORT_TEXT)
+        && s.csv_opts.as_ref().is_none_or(|o| {
+            o.text_cols.len() <= MAX_COLS as usize && o.text_cols.iter().all(|&c| c < MAX_COLS)
+        })
+        && valid_external_source_kind(&s.kind, 0)
+}
+
+pub(crate) fn valid_external_sources_list(list: &[ExternalSource]) -> bool {
+    if list.len() > MAX_EXTERNAL_SOURCES {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(list.len());
+    list.iter()
+        .all(|s| valid_external_source(s) && seen.insert(s.name.as_str()))
+}
+
+pub(crate) fn valid_external_book(b: &ExternalBook) -> bool {
+    b.index >= 1
+        && b.index <= MAX_SHEET_INDEX
+        && b.part.len() <= MAX_SHORT_TEXT
+        && b.target.len() <= 4_096
+        && b.abs.as_ref().is_none_or(|a| a.len() <= 4_096)
+        && b.sheets.len() <= MAX_SHEET_INDEX
+        && b.sheets.iter().all(|s| s.len() <= MAX_SHORT_TEXT)
+        && b.defined_names.len() <= 16_384
+        && b.defined_names.iter().all(|(n, sc, f)| {
+            n.len() <= MAX_SHORT_TEXT
+                && sc.is_none_or(|i| i < MAX_SHEET_INDEX)
+                && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+        })
+        && b.cache.len() <= MAX_EXTERNAL_LINK_CACHE_ENTRIES
+        && b.cache.iter().all(|(&(si, r, c), v)| {
+            si < MAX_SHEET_INDEX
+                && r < MAX_ROWS
+                && c < MAX_COLS
+                && match v {
+                    Value::Number(n) => n.is_finite(),
+                    Value::Text(s) => s.len() <= MAX_COMPACT_TEXT_BYTES,
+                    Value::Empty | Value::Bool(_) | Value::Error(_) => true,
+                }
+        })
+}
+
+pub(crate) fn valid_external_links_list(list: &[ExternalBook]) -> bool {
+    if list.len() > MAX_EXTERNAL_LINKS {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(list.len());
+    list.iter()
+        .all(|b| valid_external_book(b) && seen.insert(b.index))
+}
+
+pub(crate) fn external_links_cache_budget_ok<'a>(
+    books: impl Iterator<Item = &'a ExternalBook>,
+) -> bool {
+    let mut total_entries = 0usize;
+    let mut total_text_bytes = 0usize;
+    for b in books {
+        total_entries = total_entries.saturating_add(b.cache.len());
+        if total_entries > MAX_EXTERNAL_LINK_CACHE_ENTRIES {
+            return false;
+        }
+        for v in b.cache.values() {
+            if let Value::Text(s) = v {
+                total_text_bytes = total_text_bytes.saturating_add(s.len());
+                if total_text_bytes > MAX_EXTERNAL_LINK_CACHE_TEXT_BYTES {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn cell_is_locked_on_sheet(wb: &Workbook, sh: &Sheet, r: u32, c: u32) -> bool {
+    if sh.protection.as_ref().is_none_or(|p| !p.sheet) {
+        return false;
+    }
+    if !wb.styles.get(sh.style_of(r, c)).locked {
+        return false;
+    }
+    !sh.protected_ranges
+        .iter()
+        .any(|pr| !pr.has_password() && pr.contains(r, c))
+}
+
+fn rect_has_any_locked_cell(wb: &Workbook, sh: &Sheet, rect: (u32, u32, u32, u32)) -> bool {
+    if sh.protection.as_ref().is_none_or(|p| !p.sheet) {
+        return false;
+    }
+    let (r1, c1, r2, c2) = rect;
+    let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+    if area <= 4_096 {
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if cell_is_locked_on_sheet(wb, sh, r, c) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Large rectangle fast path: check corners, explicit style overrides in rect, and default/axis locks.
+    for (r, c) in [(r1, c1), (r1, c2), (r2, c1), (r2, c2)] {
+        if cell_is_locked_on_sheet(wb, sh, r, c) {
+            return true;
+        }
+    }
+    if sh
+        .styles
+        .iter_rect(rect)
+        .any(|(k, sid)| wb.styles.get(sid).locked && cell_is_locked_on_sheet(wb, sh, k.row, k.col))
+    {
+        return true;
+    }
+    let default_locked = wb.styles.get(0).locked;
+    if default_locked {
+        // Unless an open protected range covers the entire rect, unstyled cells inherit default locked.
+        let fully_open = sh.protected_ranges.iter().any(|pr| {
+            !pr.has_password()
+                && pr
+                    .sqref
+                    .iter()
+                    .any(|&(a, b, d, e)| a <= r1 && b <= c1 && d >= r2 && e >= c2)
+        });
+        if !fully_open {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn install_legacy_arrays_on_sheet(
+    sh: &mut Sheet,
+    desired_raw: &[(CellRef, (u32, u32, u32, u32))],
+) -> bool {
+    let prev = canonical_legacy_arrays(&sh.arrays);
+    let next = canonical_legacy_arrays(desired_raw);
+    if prev == next {
+        return false;
+    }
+    let next_set: HashSet<(CellRef, (u32, u32, u32, u32))> = next.iter().copied().collect();
+    for &(anchor, (r1, c1, r2, c2)) in &prev {
+        if !next_set.contains(&(anchor, (r1, c1, r2, c2))) {
+            sh.spill_shapes.remove(&anchor);
+            let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+            if area <= 4_096 {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        let k = CellRef::new(r, c);
+                        if k != anchor && sh.spilled.remove_if_present(&k) {
+                            sh.remove(r, c);
+                        }
+                    }
+                }
+            } else {
+                let to_clear: Vec<CellRef> = sh
+                    .spilled
+                    .iter()
+                    .copied()
+                    .filter(|k| {
+                        *k != anchor && k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2
+                    })
+                    .collect();
+                for k in to_clear {
+                    if sh.spilled.remove_if_present(&k) {
+                        sh.remove(k.row, k.col);
+                    }
+                }
+            }
+        }
+    }
+    sh.arrays = next;
+    sh.edited = true;
+    sh.bump_display_style_revision();
+    true
+}
 
 #[inline]
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -76,6 +329,32 @@ impl Workbook {
         CalcSettings::capture(self)
     }
 
+    /// Capture current workbook external links & removal state for CAS `SheetMetaKind::ExternalLinks`.
+    pub fn capture_external_links(&self) -> (Vec<ExternalBook>, bool) {
+        (self.links.clone(), self.links_removed)
+    }
+
+    /// Capture current workbook external CSV / internal data sources for CAS `SheetMetaKind::ExternalSources`.
+    pub fn capture_external_sources(&self) -> Vec<ExternalSource> {
+        self.sources.clone()
+    }
+
+    /// Capture canonical sorted legacy CSE array regions for CAS `SheetMetaKind::LegacyArrays`.
+    pub fn capture_legacy_arrays_canonical(
+        &self,
+        sheet: usize,
+    ) -> Option<Vec<(CellRef, (u32, u32, u32, u32))>> {
+        self.sheets
+            .get(sheet)
+            .map(|sh| canonical_legacy_arrays(&sh.arrays))
+    }
+
+    /// Check whether an `ExternalLinks` (or other large `SheetMetaKind`) frame fits safely within
+    /// the single-frame plaintext wire limit (`MAX_ROOM_TX_WIRE_JSON_BYTES`).
+    pub fn meta_kind_fits_wire_limit(kind: &SheetMetaKind) -> bool {
+        serde_json::to_vec(kind).is_ok_and(|bytes| bytes.len() <= MAX_ROOM_TX_WIRE_JSON_BYTES)
+    }
+
     /// Update per-user viewport zoom (`10..=400`) strictly locally without dirtying `wb.dirty`
     /// or `sh.view_dirty` and without syncing across peers.
     pub fn set_sheet_zoom_local(&mut self, sheet: usize, zoom_scale: u16) -> bool {
@@ -128,7 +407,9 @@ impl Workbook {
             }
             SheetMetaKind::SheetFilter { .. }
             | SheetMetaKind::TableFilter { .. }
-            | SheetMetaKind::AutoFilter { .. } => !self.calc_manual,
+            | SheetMetaKind::AutoFilter { .. }
+            | SheetMetaKind::ExternalLinks { .. }
+            | SheetMetaKind::LegacyArrays { .. } => !self.calc_manual,
             _ => false,
         }
     }
@@ -338,6 +619,72 @@ impl Workbook {
                 }
                 Ok(())
             }
+            SheetMetaKind::ExternalLinks {
+                before,
+                removed_before,
+                ..
+            } => {
+                if sheet != 0 {
+                    return Err("无效的外部链接同步请求");
+                }
+                if self.links != *before || self.links_removed != *removed_before {
+                    return Err("外部链接已被其他成员修改，已恢复最新状态");
+                }
+                Ok(())
+            }
+            SheetMetaKind::ExternalSources { before, after } => {
+                if sheet != 0 {
+                    return Err("无效的外部数据源同步请求");
+                }
+                if self.sources != *before {
+                    return Err("外部数据源已被其他成员修改，已恢复最新状态");
+                }
+                let before_map: HashMap<&str, &ExternalSource> =
+                    before.iter().map(|s| (s.name.as_str(), s)).collect();
+                let after_map: HashMap<&str, &ExternalSource> =
+                    after.iter().map(|s| (s.name.as_str(), s)).collect();
+                for s in before.iter().chain(after.iter()) {
+                    let unchanged = before_map.get(s.name.as_str()) == after_map.get(s.name.as_str());
+                    if unchanged {
+                        continue;
+                    }
+                    let target_sh = if let Some(name) = s.target_sheet.as_deref() {
+                        self.sheets
+                            .iter()
+                            .find(|sh| sh.name.eq_ignore_ascii_case(name))
+                    } else if self.sheets.len() == 1 {
+                        self.sheets.first()
+                    } else {
+                        None
+                    };
+                    if let Some(sh) = target_sh
+                        && cell_is_locked_on_sheet(self, sh, s.at.0, s.at.1)
+                    {
+                        return Err("工作表受保护，无法修改锁定区域上的外部数据源");
+                    }
+                }
+                Ok(())
+            }
+            SheetMetaKind::LegacyArrays { before, after } => {
+                let sh = self.sheets.get(sheet).ok_or("目标工作表不存在")?;
+                let canon_before = canonical_legacy_arrays(before);
+                let canon_after = canonical_legacy_arrays(after);
+                if canonical_legacy_arrays(&sh.arrays) != canon_before {
+                    return Err("数组公式区域已被其他成员修改，已恢复最新状态");
+                }
+                if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                    let bset: HashSet<_> = canon_before.iter().copied().collect();
+                    let aset: HashSet<_> = canon_after.iter().copied().collect();
+                    for &(anchor, rect) in bset.symmetric_difference(&aset) {
+                        if cell_is_locked_on_sheet(self, sh, anchor.row, anchor.col)
+                            || rect_has_any_locked_cell(self, sh, rect)
+                        {
+                            return Err("工作表受保护，无法更改锁定单元格上的数组公式区域");
+                        }
+                    }
+                }
+                Ok(())
+            }
             SheetMetaKind::SheetFilter {
                 before,
                 after,
@@ -453,6 +800,24 @@ impl Workbook {
             SheetMetaKind::CalcSettings { .. } => {
                 let cur = Box::new(CalcSettings::capture(self));
                 Some(SheetMetaKind::CalcSettings {
+                    before: cur.clone(),
+                    after: cur,
+                })
+            }
+            SheetMetaKind::ExternalLinks { .. } => Some(SheetMetaKind::ExternalLinks {
+                before: self.links.clone(),
+                after: self.links.clone(),
+                removed_before: self.links_removed,
+                removed_after: self.links_removed,
+            }),
+            SheetMetaKind::ExternalSources { .. } => Some(SheetMetaKind::ExternalSources {
+                before: self.sources.clone(),
+                after: self.sources.clone(),
+            }),
+            SheetMetaKind::LegacyArrays { .. } => {
+                let sh = self.sheets.get(sheet)?;
+                let cur = canonical_legacy_arrays(&sh.arrays);
+                Some(SheetMetaKind::LegacyArrays {
                     before: cur.clone(),
                     after: cur,
                 })
@@ -732,6 +1097,61 @@ impl Workbook {
                     ..Default::default()
                 })
             }
+            SheetMetaKind::ExternalLinks {
+                after,
+                removed_after,
+                ..
+            } => {
+                if sheet != 0 {
+                    return None;
+                }
+                if self.links == *after && self.links_removed == *removed_after {
+                    return None;
+                }
+                self.links.clone_from(after);
+                self.links_removed = *removed_after;
+                self.dirty = true;
+                Some(MetaEdit {
+                    sheet: 0,
+                    ..Default::default()
+                })
+            }
+            SheetMetaKind::ExternalSources { after, .. } => {
+                if sheet != 0 {
+                    return None;
+                }
+                if self.sources == *after {
+                    return None;
+                }
+                let prev = self.sources.clone();
+                self.sources.clone_from(after);
+                self.dirty = true;
+                Some(MetaEdit {
+                    sheet: 0,
+                    kinds: vec![SheetMetaKind::ExternalSources {
+                        before: prev,
+                        after: after.clone(),
+                    }],
+                    ..Default::default()
+                })
+            }
+            SheetMetaKind::LegacyArrays { after, .. } => {
+                let sh = self.sheets.get_mut(sheet)?;
+                let prev = canonical_legacy_arrays(&sh.arrays);
+                if !install_legacy_arrays_on_sheet(sh, after) {
+                    return None;
+                }
+                let next = sh.arrays.clone();
+                self.dirty = true;
+                Some(MetaEdit {
+                    sheet,
+                    kinds: vec![SheetMetaKind::LegacyArrays {
+                        before: prev,
+                        after: next,
+                    }],
+                    ..Default::default()
+                })
+            }
             _ => None,
         }
     }
@@ -958,6 +1378,40 @@ impl Workbook {
                 }
                 let needs_recalc = calc_settings_need_recalc(&prev, after);
                 (true, needs_recalc)
+            }
+            SheetMetaKind::ExternalLinks {
+                after,
+                removed_after,
+                ..
+            } => {
+                if sheet != 0 {
+                    return (false, false);
+                }
+                if self.links == *after && self.links_removed == *removed_after {
+                    return (false, false);
+                }
+                self.links.clone_from(after);
+                self.links_removed = *removed_after;
+                (true, !self.calc_manual)
+            }
+            SheetMetaKind::ExternalSources { after, .. } => {
+                if sheet != 0 {
+                    return (false, false);
+                }
+                if self.sources == *after {
+                    return (false, false);
+                }
+                self.sources.clone_from(after);
+                (true, false)
+            }
+            SheetMetaKind::LegacyArrays { after, .. } => {
+                let Some(sh) = self.sheets.get_mut(sheet) else {
+                    return (false, false);
+                };
+                if !install_legacy_arrays_on_sheet(sh, after) {
+                    return (false, false);
+                }
+                (true, !self.calc_manual)
             }
             _ => (false, false),
         }
@@ -1803,5 +2257,275 @@ mod tests {
         assert!(gen6_disk.protection.is_some());
         assert!(!gen6_disk.sheets[0].outline_summary_below);
         assert!(gen6_disk.encryption.is_some());
+    }
+
+    #[test]
+    fn b3_gen6_external_links_sources_and_legacy_arrays_meta_overlay_and_undo() {
+        use crate::external::{CsvOpts, Kind, Source};
+        use crate::model::{Cell, CellRef, Value};
+        use crate::xlinks::{ExternalBook, ExternalCache};
+        use std::sync::Arc;
+
+        // 1. ExternalLinks: cache with number, error, bool, and text roundtrips cleanly!
+        let mut cache = ExternalCache::default();
+        cache.insert((0, 0, 0), Value::Number(42.5));
+        cache.insert((0, 0, 1), Value::Text("孤立代理\u{200b}text".into()));
+        cache.insert((0, 1, 0), Value::Bool(true));
+        let book = ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "budget.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            cache,
+            ..Default::default()
+        };
+
+        let mut host = Workbook::new_blank();
+        let before_links = host.capture_external_links();
+        assert!(before_links.0.is_empty() && !before_links.1);
+
+        let links_kind = SheetMetaKind::ExternalLinks {
+            before: Vec::new(),
+            after: vec![book.clone()],
+            removed_before: false,
+            removed_after: false,
+        };
+        assert!(links_kind.is_peer_eq_meta());
+        assert!(links_kind.is_workbook_level());
+        assert!(links_kind.valid(0));
+        assert!(!links_kind.valid(1)); // workbook-level requires sheet == 0!
+        assert!(host.meta_kind_needs_recalc(&links_kind));
+
+        // Compact v3 wire roundtrip of ExternalLinks.
+        let msg = Msg::SheetMetaOp {
+            site: 2,
+            sheet: 0,
+            ts: 10,
+            kind: links_kind.clone(),
+        };
+        assert!(msg.is_within_limits());
+        let wire = encode_msg_compact(&msg);
+        let decoded = decode_msg_compact(&wire).expect("decode ExternalLinks v3");
+        assert!(matches!(
+            decoded,
+            Msg::SheetMetaOp {
+                site: 2,
+                sheet: 0,
+                ts: 10,
+                ref kind,
+            } if *kind == links_kind
+        ));
+
+        assert!(host.sheet_meta_admission(0, &links_kind).is_ok());
+        let edit = host
+            .apply_local_sheet_meta(0, &links_kind)
+            .expect("apply_local_sheet_meta ExternalLinks");
+        assert!(edit.is_empty()); // ExternalLinks intentionally non-undoable via MetaEdit
+        assert_eq!(host.links, vec![book.clone()]);
+
+        // Stale CAS rejected, and capture_meta_correction returns authoritative state!
+        assert!(host.sheet_meta_admission(0, &links_kind).is_err());
+        let corr = host
+            .capture_meta_correction(0, &links_kind)
+            .expect("correction");
+        let mut guest = Workbook::new_blank();
+        let (applied, needs_recalc) = guest.apply_remote_peer_eq_meta(0, &corr);
+        assert!(applied && needs_recalc);
+        assert_eq!(guest.links, host.links);
+
+        // 2. ExternalSources: live sync + CAS + undo/redo via record_link_registration & refresh_sizes!
+        let src1 = Source {
+            name: "csv_sales".into(),
+            kind: Kind::Csv {
+                path: "D:\\host\\sales.csv".into(),
+                delim: ',',
+                header: true,
+            },
+            at: (0, 0),
+            target_sheet: Some("Sheet1".into()),
+            rows: 10,
+            cols: 3,
+            csv_opts: Some(CsvOpts::default()),
+        };
+        let src_kind = SheetMetaKind::ExternalSources {
+            before: Vec::new(),
+            after: vec![src1.clone()],
+        };
+        assert!(src_kind.is_peer_eq_meta());
+        assert!(src_kind.is_workbook_level());
+        assert!(src_kind.valid(0));
+        assert!(src_kind.inverted().is_some());
+        assert!(host.sheet_meta_admission(0, &src_kind).is_ok());
+        assert!(host.apply_local_sheet_meta(0, &src_kind).is_some());
+        assert_eq!(host.sources, vec![src1.clone()]);
+        assert!(guest.apply_remote_peer_eq_meta(0, &src_kind).0);
+        assert_eq!(guest.sources, host.sources);
+
+        // 3. LegacyArrays: validation, locked-cell protection, CAS, recalc, & UndoStack ArrayEdit emission!
+        let bad_arr = SheetMetaKind::LegacyArrays {
+            before: Vec::new(),
+            after: vec![(CellRef::new(5, 5), (0, 0, 2, 2))], // anchor outside rect!
+        };
+        assert!(!bad_arr.valid(0));
+
+        let arr_kind = SheetMetaKind::LegacyArrays {
+            before: Vec::new(),
+            after: vec![(CellRef::new(0, 0), (0, 0, 1, 1))],
+        };
+        assert!(arr_kind.is_peer_eq_meta());
+        assert!(!arr_kind.is_workbook_level());
+        assert!(arr_kind.valid(0));
+        assert!(host.meta_kind_needs_recalc(&arr_kind));
+
+        // Sheet protection blocks LegacyArrays on locked cells!
+        let mut prot = SheetProtection::default();
+        prot.sheet = true;
+        host.sheets[0].protection = Some(prot);
+        assert!(host.sheet_meta_admission(0, &arr_kind).is_err());
+        host.sheets[0].protection = None;
+
+        assert!(host.sheet_meta_admission(0, &arr_kind).is_ok());
+        assert!(host.apply_local_sheet_meta(0, &arr_kind).is_some());
+        assert_eq!(
+            host.capture_legacy_arrays_canonical(0),
+            Some(vec![(CellRef::new(0, 0), (0, 0, 1, 1))])
+        );
+        let (applied, recalc) = guest.apply_remote_peer_eq_meta(0, &arr_kind);
+        assert!(applied && recalc);
+        assert_eq!(guest.sheets[0].arrays, host.sheets[0].arrays);
+
+        // UndoStack emits LegacyArrays on ArrayEdit undo/redo AND ExternalSources on link/refresh_sizes undo/redo!
+        let mut undo_wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        undo_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some(Arc::from("={1,2}")),
+            },
+        );
+        undo_wb.sheets[0].arrays.push((CellRef::new(0, 0), (0, 0, 0, 1)));
+        undo.push_with_arrays(
+            crate::undo::Action {
+                label: "数组公式".into(),
+                deltas: vec![crate::undo::CellDelta {
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    before: Cell::default(),
+                    after: undo_wb.sheets[0].get(0, 0).unwrap().into_owned(),
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                }],
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            },
+            Some(crate::undo::ArrayEdit {
+                sheet: 0,
+                before: Vec::new(),
+                after: vec![(CellRef::new(0, 0), (0, 0, 0, 1))],
+            }),
+        );
+        assert!(undo.undo_workbook(&mut undo_wb, |_, _, _, _| true).is_some());
+        assert!(undo.take_needs_recalc());
+        assert!(matches!(
+            undo.take_meta_sync().as_slice(),
+            [(0, SheetMetaKind::LegacyArrays { before, after })]
+                if before.len() == 1 && after.is_empty()
+        ));
+        assert!(undo.redo_workbook(&mut undo_wb, |_, _, _, _| true).is_some());
+        assert!(matches!(
+            undo.take_meta_sync().as_slice(),
+            [(0, SheetMetaKind::LegacyArrays { before, after })]
+                if before.is_empty() && after.len() == 1
+        ));
+
+        // Link registration undo/redo emits ExternalSources!
+        let prior_top = undo.top_undo_id();
+        undo_wb.sources.push(src1.clone());
+        undo_wb.sheets[0].set(5, 0, Cell { value: Value::Number(9.0), formula: None });
+        undo.push_tx(crate::tx::TxCommit::from_cell_batch(
+            "导入外部数据",
+            (0, 0, 0),
+            vec![crate::undo::CellDelta {
+                sheet: 0,
+                row: 5,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(9.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            }],
+            vec![(0, undo_wb.sheets[0].identity)],
+            Vec::new(),
+            Vec::new(),
+            false,
+        ));
+        undo.record_link_registration(prior_top, (0, 0, 0), src1.clone());
+        assert!(undo.undo_workbook(&mut undo_wb, |_, _, _, _| true).is_some());
+        assert!(undo_wb.sources.is_empty());
+        assert!(matches!(
+            undo.take_meta_sync().as_slice(),
+            [(0, SheetMetaKind::ExternalSources { before, after })]
+                if before.len() == 1 && after.is_empty()
+        ));
+        assert!(undo.redo_workbook(&mut undo_wb, |_, _, _, _| true).is_some());
+        assert_eq!(undo_wb.sources.len(), 1);
+        assert!(matches!(
+            undo.take_meta_sync().as_slice(),
+            [(0, SheetMetaKind::ExternalSources { before, after })]
+                if before.is_empty() && after.len() == 1
+        ));
+
+        // 4. CellShiftOverlay: links, links_removed, full_sources + peer-local CSV path preservation + Gen 5 compat!
+        host.links_removed = true;
+        let overlay = CellShiftOverlay::capture(&host);
+        assert!(overlay.wire_valid());
+        let decoded_overlay: CellShiftOverlay =
+            serde_json::from_str(&serde_json::to_string(&overlay).unwrap()).unwrap();
+        assert!(decoded_overlay.wire_valid());
+
+        // Blank guest adopts external_links, links_removed, full_sources, and arrays!
+        let mut blank_guest = Workbook::new_blank();
+        assert!(decoded_overlay.apply_to_adopting_sheets(&mut blank_guest));
+        assert_eq!(blank_guest.links, host.links);
+        assert!(blank_guest.links_removed);
+        assert_eq!(blank_guest.sources, host.sources);
+        assert_eq!(blank_guest.sheets[0].arrays, host.sheets[0].arrays);
+
+        // Disk guest with a DIFFERENT local CSV path preserves its own path while adopting updated rows/cols!
+        let mut local_path_guest = host.clone();
+        if let Kind::Csv { ref mut path, .. } = local_path_guest.sources[0].kind {
+            *path = "E:\\guest_local\\sales.csv".into();
+        }
+        local_path_guest.sources[0].rows = 5;
+        assert!(decoded_overlay.apply_to(&mut local_path_guest));
+        assert_eq!(local_path_guest.sources[0].rows, 10); // adopted from host!
+        match &local_path_guest.sources[0].kind {
+            Kind::Csv { path, .. } => assert_eq!(path, "E:\\guest_local\\sales.csv"),
+            other => panic!("expected Kind::Csv, got {other:?}"),
+        }
+
+        // Gen 5 overlay (without `has_gen6_metadata`) MUST NOT wipe Gen 6 local links or sources!
+        let mut v: serde_json::Value = serde_json::to_value(&decoded_overlay).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("has_gen6_metadata");
+        obj.remove("external_links");
+        obj.remove("links_removed");
+        obj.remove("full_sources");
+        let gen5_ov: CellShiftOverlay = serde_json::from_value(v).unwrap();
+        let mut gen6_keep = host.clone();
+        assert!(gen5_ov.apply_to(&mut gen6_keep));
+        assert_eq!(gen6_keep.links, host.links);
+        assert_eq!(gen6_keep.sources, host.sources);
     }
 }

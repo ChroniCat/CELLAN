@@ -10,6 +10,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::axis_structural_sync::{
+    AxisStructuralPatch, FormulaGuard, PortableAxisCell, PortableStructuralUndoDelta,
+    SubtotalIntent, SubtotalPatch,
+};
 pub use crate::canvas_sync::CanvasObjectsPatch;
 pub use crate::table_sync::{
     TableIntent, TablePatch, TablePatchError, TablePatchOp, TableRichDelta, TableSheetState,
@@ -529,6 +533,11 @@ impl PortableNewSheet {
     /// 从内存 `Sheet` 与当前 `Workbook` 样式表/图片池捕获便携快照（仅采纳真实作者输入 `authored_input`，不泄露派生溢出缓存）。
     pub fn capture(wb: &Workbook, sh: &Sheet) -> Self {
         Self::capture_with_assets(&wb.styles, &wb.cell_images, sh)
+    }
+
+    /// Alias for [`Self::capture`] for transferring an existing sheet between workbooks.
+    pub fn from_sheet(wb: &Workbook, sh: &Sheet) -> Self {
+        Self::capture(wb, sh)
     }
 
     pub fn capture_with_assets(
@@ -1065,6 +1074,24 @@ impl SheetTabPatch {
             }
         };
         Self::prepare_ops(wb, vec![op])
+    }
+
+    /// Prepare a single-op `SheetTabOp::Insert` patch transferring `sheet` (captured using
+    /// `src_wb`'s styles and cell-image pool) into `dst_wb` at `index`.
+    pub fn prepare_insert_sheet(
+        dst_wb: &Workbook,
+        src_wb: &Workbook,
+        sheet: &Sheet,
+        index: usize,
+    ) -> Option<Self> {
+        let portable = PortableNewSheet::from_sheet(src_wb, sheet);
+        Self::prepare_ops(
+            dst_wb,
+            vec![SheetTabOp::Insert {
+                index,
+                sheet: Box::new(portable),
+            }],
+        )
     }
 
     /// 从一组有序 [`SheetTabOp`] 构造原子协同补丁（自动推导并校验 `base_sheets` / `after_sheets`）。
@@ -1994,6 +2021,8 @@ pub enum RoomTxPatch {
     CanvasObjects(CanvasObjectsPatch),
     Table(TablePatch),
     DeleteRowIntervals(DeleteRowIntervalsPatch),
+    AxisStructural(AxisStructuralPatch),
+    Subtotal(SubtotalPatch),
 }
 
 impl From<DefinedNamesPatch> for RoomTxPatch {
@@ -2038,6 +2067,18 @@ impl From<DeleteRowIntervalsPatch> for RoomTxPatch {
     }
 }
 
+impl From<AxisStructuralPatch> for RoomTxPatch {
+    fn from(patch: AxisStructuralPatch) -> Self {
+        Self::AxisStructural(patch)
+    }
+}
+
+impl From<SubtotalPatch> for RoomTxPatch {
+    fn from(patch: SubtotalPatch) -> Self {
+        Self::Subtotal(patch)
+    }
+}
+
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
@@ -2049,6 +2090,8 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
             TxPatch::Table(p) => Self::Table(p),
             TxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
+            TxPatch::AxisStructural(p) => Self::AxisStructural(p),
+            TxPatch::Subtotal(p) => Self::Subtotal(p),
         }
     }
 }
@@ -2064,6 +2107,8 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
             RoomTxPatch::Table(p) => Self::Table(p),
             RoomTxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
+            RoomTxPatch::AxisStructural(p) => Self::AxisStructural(p),
+            RoomTxPatch::Subtotal(p) => Self::Subtotal(p),
         }
     }
 }
@@ -2122,6 +2167,20 @@ impl RoomTxPatch {
         }
     }
 
+    pub fn as_axis_structural(&self) -> Option<&AxisStructuralPatch> {
+        match self {
+            Self::AxisStructural(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn as_subtotal(&self) -> Option<&SubtotalPatch> {
+        match self {
+            Self::Subtotal(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn to_tx_patch(&self) -> TxPatch {
         TxPatch::from(self.clone())
     }
@@ -2147,10 +2206,16 @@ impl RoomTxPatch {
         matches!(self, Self::CanvasObjects(_))
     }
 
-    /// True for Batch 2 peer-equality transaction patches (`Table`, `DeleteRowIntervals`),
-    /// gated on Protocol Gen 6 (`PROTOCOL_GEN_PEER_EQ_META`).
+    /// True for Gen 6 peer-equality transaction patches (`Table`, `DeleteRowIntervals`,
+    /// `AxisStructural`, `Subtotal`), gated on Protocol Gen 6 (`PROTOCOL_GEN_PEER_EQ_META`).
     pub fn needs_peer_eq_gen6(&self) -> bool {
-        matches!(self, Self::Table(_) | Self::DeleteRowIntervals(_))
+        matches!(
+            self,
+            Self::Table(_)
+                | Self::DeleteRowIntervals(_)
+                | Self::AxisStructural(_)
+                | Self::Subtotal(_)
+        )
     }
 
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
@@ -2172,6 +2237,8 @@ impl RoomTxPatch {
             }
             Self::CanvasObjects(p) => p.cell_op_count_for_phase(forward),
             Self::Table(p) => p.cell_op_count_for_phase(forward),
+            Self::AxisStructural(p) => p.cell_op_count_for_phase(forward),
+            Self::Subtotal(p) => p.cell_op_count_for_phase(forward),
             Self::DefinedNames(_) | Self::AxisPermute(_) | Self::DeleteRowIntervals(_) => 0,
         }
     }
@@ -2186,6 +2253,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.target_sheet(),
             Self::Table(p) => p.target_sheet(),
             Self::DeleteRowIntervals(p) => p.target_sheet(),
+            Self::AxisStructural(p) => p.target_sheet(),
+            Self::Subtotal(p) => p.target_sheet(),
         }
     }
 
@@ -2199,6 +2268,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.referenced_sheets(),
             Self::Table(p) => p.referenced_sheets(),
             Self::DeleteRowIntervals(p) => p.referenced_sheets(),
+            Self::AxisStructural(p) => p.referenced_sheets(),
+            Self::Subtotal(p) => p.referenced_sheets(),
         }
     }
 
@@ -2212,6 +2283,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.wire_valid(),
             Self::Table(p) => p.wire_valid(),
             Self::DeleteRowIntervals(p) => p.wire_valid(),
+            Self::AxisStructural(p) => p.wire_valid(),
+            Self::Subtotal(p) => p.wire_valid(),
         }
     }
 
@@ -2225,6 +2298,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.can_install(wb),
             Self::Table(p) => p.can_install(wb),
             Self::DeleteRowIntervals(p) => p.can_install(wb),
+            Self::AxisStructural(p) => p.can_install(wb),
+            Self::Subtotal(p) => p.can_install(wb),
         }
     }
 
@@ -2238,6 +2313,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.canonical_forward(wb).map(Self::CanvasObjects),
             Self::Table(p) => p.canonical_forward(wb).map(Self::Table),
             Self::DeleteRowIntervals(p) => p.canonical_forward(wb).map(Self::DeleteRowIntervals),
+            Self::AxisStructural(p) => p.canonical_forward(wb).map(Self::AxisStructural),
+            Self::Subtotal(p) => p.canonical_forward(wb).map(Self::Subtotal),
         }
     }
 
@@ -2251,6 +2328,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.matches(wb, forward),
             Self::Table(p) => p.matches(wb, forward),
             Self::DeleteRowIntervals(p) => p.matches(wb, forward),
+            Self::AxisStructural(p) => p.matches(wb, forward),
+            Self::Subtotal(p) => p.matches(wb, forward),
         }
     }
 
@@ -2264,6 +2343,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.matches_replica(wb, forward),
             Self::Table(p) => p.matches_replica(wb, forward),
             Self::DeleteRowIntervals(p) => p.matches_replica(wb, forward),
+            Self::AxisStructural(p) => p.matches_replica(wb, forward),
+            Self::Subtotal(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -2277,6 +2358,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.apply(wb, forward),
             Self::Table(p) => p.apply(wb, forward),
             Self::DeleteRowIntervals(p) => p.apply(wb, forward),
+            Self::AxisStructural(p) => p.apply(wb, forward),
+            Self::Subtotal(p) => p.apply(wb, forward),
         }
     }
 
@@ -2290,6 +2373,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.apply_committed(wb, forward),
             Self::Table(p) => p.apply_committed(wb, forward),
             Self::DeleteRowIntervals(p) => p.apply_committed(wb, forward),
+            Self::AxisStructural(p) => p.apply_committed(wb, forward),
+            Self::Subtotal(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -2302,6 +2387,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.label(),
             Self::Table(p) => p.label(),
             Self::DeleteRowIntervals(p) => p.label(),
+            Self::AxisStructural(p) => p.label(),
+            Self::Subtotal(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -2322,6 +2409,8 @@ impl RoomTxPatch {
             Self::CanvasObjects(p) => p.is_empty(),
             Self::Table(p) => p.is_empty(),
             Self::DeleteRowIntervals(p) => p.is_empty(),
+            Self::AxisStructural(p) => p.is_empty(),
+            Self::Subtotal(p) => p.is_empty(),
         }
     }
 }
@@ -2923,5 +3012,65 @@ mod sheet_tab_tests {
         assert!(locks.holder(0, 0, 0).is_some()); // untouched
         assert!(locks.holder(0, 2, 0).is_none()); // deleted
         assert!(locks.holder(0, 3, 1).is_some()); // old row 7 -> 7 - 4 = 3!
+    }
+
+    #[test]
+    fn b3_sheet_tab_prepare_insert_sheet_cross_workbook_styles_and_images() {
+        let mut src_wb = Workbook::new_blank();
+        src_wb.sheets[0].name = "Transferred".into();
+        let mut st = CellStyle::default();
+        st.bold = true;
+        st.fill = Some([220, 235, 255]);
+        let sid = src_wb.styles.intern(st.clone());
+        src_wb.sheets[0].set(0, 0, Cell { value: Value::Text("Hello".into()), formula: None });
+        src_wb.sheets[0].set_style(0, 0, sid);
+        src_wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=DISPIMG(\"ID_B3_IMG\",1)")),
+            },
+        );
+        src_wb.sheets[0].merges.push((0, 0, 0, 1));
+        src_wb.sheets[0].tab_color = Some([40, 120, 200]);
+        src_wb.sheets[0].freeze = Some((1, 0));
+        let asset = crate::cell_images::CellImage {
+            ext: "png".into(),
+            data: Arc::new(vec![1, 2, 3, 4]),
+            alt: "Logo".into(),
+            width: 16,
+            height: 16,
+        };
+        src_wb.cell_images.insert("ID_B3_IMG".into(), asset.clone());
+        src_wb.cell_image_catalog.insert("ID_B3_IMG".into());
+
+        let mut dst_wb = make_wb(); // Alpha, Beta, Gamma
+        let portable = PortableNewSheet::from_sheet(&src_wb, &src_wb.sheets[0]);
+        assert!(portable.wire_valid());
+        assert_eq!(portable.cell_images.len(), 1);
+
+        let patch = SheetTabPatch::prepare_insert_sheet(&dst_wb, &src_wb, &src_wb.sheets[0], 1)
+            .expect("prepare_insert_sheet must succeed");
+        assert!(patch.wire_valid());
+        assert_eq!(dst_wb.sheets.len(), 3); // dst_wb untouched before commit!
+        assert_eq!(patch.after_sheets, vec!["Alpha", "Transferred", "Beta", "Gamma"]);
+
+        // Forward apply installs transferred sheet, styles, merges, and cell image asset!
+        assert!(patch.apply(&mut dst_wb, true));
+        assert_eq!(dst_wb.sheets.len(), 4);
+        assert_eq!(dst_wb.sheets[1].name, "Transferred");
+        assert_eq!(dst_wb.styles.get(dst_wb.sheets[1].style_of(0, 0)), &st);
+        assert_eq!(dst_wb.sheets[1].merges, vec![(0, 0, 0, 1)]);
+        assert_eq!(dst_wb.sheets[1].tab_color, Some([40, 120, 200]));
+        assert_eq!(dst_wb.sheets[1].freeze, Some((1, 0)));
+        assert_eq!(dst_wb.cell_images.get("ID_B3_IMG"), Some(&asset));
+
+        // Undo & Redo work cleanly!
+        assert!(patch.matches(&dst_wb, false));
+        assert!(patch.apply(&mut dst_wb, false));
+        assert_eq!(dst_wb.sheets.len(), 3);
+        assert!(patch.apply(&mut dst_wb, true));
+        assert_eq!(dst_wb.sheets[1].name, "Transferred");
     }
 }

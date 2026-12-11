@@ -213,7 +213,7 @@ mod tests {
 }
 
 /// CSV 文本编码。BOM 优先，其次按 UTF-8 严格解码，失败再按 GB18030。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Encoding {
     Utf8,
     Utf16Le,

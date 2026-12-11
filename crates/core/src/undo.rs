@@ -1501,9 +1501,14 @@ impl MetaEdit {
                     sh.bump_display_style_revision();
                     syncs.push((self.sheet, step));
                 }
-                SheetMetaKind::CalcSettings { .. } => {
+                SheetMetaKind::CalcSettings { .. }
+                | SheetMetaKind::ExternalSources { .. } => {
                     // Applied at workbook level in `undo_workbook`/`redo_workbook`.
                     syncs.push((0, step));
+                }
+                SheetMetaKind::LegacyArrays { after, .. } => {
+                    crate::peer_meta::install_legacy_arrays_on_sheet(sh, after);
+                    syncs.push((self.sheet, step));
                 }
                 _ => {}
             }
@@ -7056,6 +7061,16 @@ impl UndoStack {
                 .unwrap_or((p.target_sheet(), 0, 0)),
             crate::tx::TxPatch::Table(p) => (p.target_sheet(), p.affected_range.0, p.affected_range.1),
             crate::tx::TxPatch::DeleteRowIntervals(p) => (p.target_sheet(), p.min_start_row(), 0),
+            crate::tx::TxPatch::AxisStructural(p) => match p.op() {
+                crate::structural::Structural::InsertRows { at, .. }
+                | crate::structural::Structural::DeleteRows { at, .. } => (p.target_sheet(), *at, 0),
+                crate::structural::Structural::InsertCols { at, .. }
+                | crate::structural::Structural::DeleteCols { at, .. } => (p.target_sheet(), 0, *at),
+            },
+            crate::tx::TxPatch::Subtotal(p) => {
+                let r = p.intent.region();
+                (p.target_sheet(), r.0, r.1)
+            }
         };
         self.push_tx_delta(
             label,
@@ -7114,7 +7129,10 @@ impl UndoStack {
                     patch.matches(wb, redo)
                 } else if matches!(
                     &**patch,
-                    crate::tx::TxPatch::CanvasObjects(_) | crate::tx::TxPatch::Table(_)
+                    crate::tx::TxPatch::CanvasObjects(_)
+                        | crate::tx::TxPatch::Table(_)
+                        | crate::tx::TxPatch::AxisStructural(_)
+                        | crate::tx::TxPatch::Subtotal(_)
                 ) {
                     sheet_ids
                         .iter()
@@ -7160,6 +7178,24 @@ impl UndoStack {
                         peer.cells
                             .get(&(c.sheet, c.row, c.col))
                             .is_some_and(|op| op.site != site)
+                    });
+                } else if let Some(ax) = patch.as_axis_structural() {
+                    let site = action.by_site;
+                    *ownership_conflict = ax.affected_band_cells_for_undo_lww().iter().any(|coord| {
+                        peer.cells
+                            .get(coord)
+                            .is_some_and(|op| op.site != site)
+                    }) || peer.cells.iter().any(|(&(s, r, c), op)| {
+                        ax.in_inserted_slice(s, r, c) && op.site != site
+                    });
+                } else if let Some(sub) = patch.as_subtotal() {
+                    let site = action.by_site;
+                    *ownership_conflict = sub.written_cells.iter().filter(|c| c.changes_input).any(|c| {
+                        peer.cells
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_some_and(|op| op.site != site)
+                    }) || peer.cells.iter().any(|(&(s, r, _), op)| {
+                        sub.in_inserted_rows(s, r) && op.site != site
                     });
                 }
             }
@@ -7518,13 +7554,26 @@ impl UndoStack {
     fn apply_workbook_meta_syncs(&mut self, wb: &mut Workbook) {
         let mut calc_needs_recalc = false;
         for (_, kind) in &self.last_meta_sync {
-            if let crate::sync::SheetMetaKind::CalcSettings { before, after } = kind {
-                if wb.install_calc_settings(after) && wb.meta_kind_needs_recalc(&crate::sync::SheetMetaKind::CalcSettings {
-                    before: before.clone(),
-                    after: after.clone(),
-                }) {
-                    calc_needs_recalc = true;
+            match kind {
+                crate::sync::SheetMetaKind::CalcSettings { before, after } => {
+                    if wb.install_calc_settings(after)
+                        && wb.meta_kind_needs_recalc(&crate::sync::SheetMetaKind::CalcSettings {
+                            before: before.clone(),
+                            after: after.clone(),
+                        })
+                    {
+                        calc_needs_recalc = true;
+                    }
                 }
+                crate::sync::SheetMetaKind::ExternalSources { after, .. } => {
+                    if wb.sources != *after {
+                        wb.sources.clone_from(after);
+                    }
+                }
+                crate::sync::SheetMetaKind::LegacyArrays { .. } => {
+                    calc_needs_recalc |= !wb.calc_manual;
+                }
+                _ => {}
             }
         }
         self.last_needs_recalc |= calc_needs_recalc;
@@ -7644,11 +7693,29 @@ impl UndoStack {
                 wb.bump_coord_epoch();
             }
             if let Some(entry) = self.undone.last_mut().filter(|e| e.id() == entry_id) {
+                let before_sources = wb.sources.clone();
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, false);
                     entry.stamp().replay_image(wb, false);
                 } else {
                     entry.stamp_mut().link_source = None;
+                }
+                if let Some(sizes) = &result.refresh_sizes {
+                    for (name, rows, cols) in sizes {
+                        if let Some(src) = wb.sources.iter_mut().find(|s| &s.name == name) {
+                            src.rows = *rows;
+                            src.cols = *cols;
+                        }
+                    }
+                }
+                if wb.sources != before_sources {
+                    self.last_meta_sync.push((
+                        0,
+                        crate::sync::SheetMetaKind::ExternalSources {
+                            before: before_sources,
+                            after: wb.sources.clone(),
+                        },
+                    ));
                 }
                 if !result.merge_conflict && let Some(refs) = &mut entry.stamp_mut().move_refs {
                     self.last_needs_recalc |= refs.replay(wb, false);
@@ -7744,11 +7811,29 @@ impl UndoStack {
                 wb.bump_coord_epoch();
             }
             if let Some(entry) = self.done.last_mut().filter(|e| e.id() == entry_id) {
+                let before_sources = wb.sources.clone();
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, true);
                     entry.stamp().replay_image(wb, true);
                 } else {
                     entry.stamp_mut().link_source = None;
+                }
+                if let Some(sizes) = &result.refresh_sizes {
+                    for (name, rows, cols) in sizes {
+                        if let Some(src) = wb.sources.iter_mut().find(|s| &s.name == name) {
+                            src.rows = *rows;
+                            src.cols = *cols;
+                        }
+                    }
+                }
+                if wb.sources != before_sources {
+                    self.last_meta_sync.push((
+                        0,
+                        crate::sync::SheetMetaKind::ExternalSources {
+                            before: before_sources,
+                            after: wb.sources.clone(),
+                        },
+                    ));
                 }
                 if !result.merge_conflict && let Some(refs) = &mut entry.stamp_mut().move_refs {
                     self.last_needs_recalc |= refs.replay(wb, true);
@@ -7980,9 +8065,24 @@ impl UndoStack {
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        if let Some(arr) = &arrays {
+        let array_sync = if let Some(arr) = &arrays {
+            let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, false, &mut touched);
-        }
+            before.and_then(|b| {
+                let after = sheets.get(arr.sheet)?.arrays.clone();
+                (crate::peer_meta::canonical_legacy_arrays(&b)
+                    != crate::peer_meta::canonical_legacy_arrays(&after))
+                .then_some((
+                    arr.sheet,
+                    crate::sync::SheetMetaKind::LegacyArrays {
+                        before: crate::peer_meta::canonical_legacy_arrays(&b),
+                        after: crate::peer_meta::canonical_legacy_arrays(&after),
+                    },
+                ))
+            })
+        } else {
+            None
+        };
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -8008,6 +8108,10 @@ impl UndoStack {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
             }
+        }
+        if let Some(sync) = array_sync {
+            self.last_meta_sync.push(sync);
+            self.last_needs_recalc = true;
         }
         if skipped != 0 {
             let mut i = 0;
@@ -8249,9 +8353,24 @@ impl UndoStack {
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        if let Some(arr) = &arrays {
+        let array_sync = if let Some(arr) = &arrays {
+            let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, true, &mut touched);
-        }
+            before.and_then(|b| {
+                let after = sheets.get(arr.sheet)?.arrays.clone();
+                (crate::peer_meta::canonical_legacy_arrays(&b)
+                    != crate::peer_meta::canonical_legacy_arrays(&after))
+                .then_some((
+                    arr.sheet,
+                    crate::sync::SheetMetaKind::LegacyArrays {
+                        before: crate::peer_meta::canonical_legacy_arrays(&b),
+                        after: crate::peer_meta::canonical_legacy_arrays(&after),
+                    },
+                ))
+            })
+        } else {
+            None
+        };
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -8277,6 +8396,10 @@ impl UndoStack {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);
             }
+        }
+        if let Some(sync) = array_sync {
+            self.last_meta_sync.push(sync);
+            self.last_needs_recalc = true;
         }
         if skipped != 0 {
             let mut i = 0;

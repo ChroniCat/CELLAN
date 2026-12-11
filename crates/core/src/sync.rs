@@ -496,6 +496,31 @@ pub enum SheetMetaKind {
         before: Box<CalcSettings>,
         after: Box<CalcSettings>,
     },
+    /// Gen 6 CAS workbook external links & removal state (`sheet == 0`).
+    ExternalLinks {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<crate::xlinks::ExternalBook>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<crate::xlinks::ExternalBook>,
+        #[serde(default)]
+        removed_before: bool,
+        #[serde(default)]
+        removed_after: bool,
+    },
+    /// Gen 6 CAS workbook external CSV / internal data sources (`sheet == 0`).
+    ExternalSources {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<crate::external::Source>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<crate::external::Source>,
+    },
+    /// Gen 6 CAS legacy CSE array formula region registry (`sh.arrays`).
+    LegacyArrays {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
+    },
 }
 
 /// A canonical snapshot and its surrounding encrypted JSON envelope must fit in one wire frame.
@@ -566,7 +591,7 @@ impl SheetMetaKind {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
     }
 
-    /// True for all Batch 1 Gen 6 peer-equality metadata variants (`PageSetup` through `CalcSettings`).
+    /// True for all Gen 6 peer-equality metadata variants (`PageSetup` through `LegacyArrays`).
     #[inline]
     pub fn is_peer_eq_meta(&self) -> bool {
         matches!(
@@ -582,6 +607,9 @@ impl SheetMetaKind {
                 | Self::WorkbookProtection { .. }
                 | Self::ClearOpenPassword { .. }
                 | Self::CalcSettings { .. }
+                | Self::ExternalLinks { .. }
+                | Self::ExternalSources { .. }
+                | Self::LegacyArrays { .. }
         )
     }
 
@@ -606,6 +634,8 @@ impl SheetMetaKind {
             Self::WorkbookProtection { .. }
                 | Self::ClearOpenPassword { .. }
                 | Self::CalcSettings { .. }
+                | Self::ExternalLinks { .. }
+                | Self::ExternalSources { .. }
         )
     }
 
@@ -665,6 +695,14 @@ impl SheetMetaKind {
                 items.iter().map(|&(r, c, v)| (r, c, !v)).collect(),
             )),
             Self::CalcSettings { before, after } => Some(Self::CalcSettings {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::ExternalSources { before, after } => Some(Self::ExternalSources {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::LegacyArrays { before, after } => Some(Self::LegacyArrays {
                 before: after.clone(),
                 after: before.clone(),
             }),
@@ -837,6 +875,23 @@ impl SheetMetaKind {
             }
             SheetMetaKind::CalcSettings { before, after } => {
                 sheet == 0 && before.valid() && after.valid()
+            }
+            SheetMetaKind::ExternalLinks { before, after, .. } => {
+                sheet == 0
+                    && crate::peer_meta::valid_external_links_list(before)
+                    && crate::peer_meta::valid_external_links_list(after)
+                    && crate::peer_meta::external_links_cache_budget_ok(
+                        before.iter().chain(after.iter()),
+                    )
+            }
+            SheetMetaKind::ExternalSources { before, after } => {
+                sheet == 0
+                    && crate::peer_meta::valid_external_sources_list(before)
+                    && crate::peer_meta::valid_external_sources_list(after)
+            }
+            SheetMetaKind::LegacyArrays { before, after } => {
+                crate::peer_meta::valid_legacy_arrays_list(before, false)
+                    && crate::peer_meta::valid_legacy_arrays_list(after, true)
             }
         }
     }
@@ -2593,6 +2648,8 @@ pub const MAX_THREAD_ENTRY_TEXT_BYTES: usize = 64 * 1024;
 /// 单条批注线程 ID / 时间戳允许的最大字节数
 pub const MAX_THREAD_ENTRY_ID_BYTES: usize = 64;
 pub const MAX_THREAD_TIMESTAMP_BYTES: usize = 64;
+/// 单条 `RoomTxPatch` / 大型元数据 JSON 载荷的安全上限（严格低于 `MAX_PLAIN_LINE - 1024`）。
+pub const MAX_ROOM_TX_WIRE_JSON_BYTES: usize = 48 * 1024 * 1024 - 2048;
 
 #[inline]
 pub fn thread_entry_valid(e: &crate::notes::ThreadEntry) -> bool {
@@ -3026,18 +3083,26 @@ impl Msg {
             Msg::RoomTxRequest { id, revision, patch, .. } => {
                 *id > 0 && *revision <= MAX_LOGICAL_TS as usize && patch.wire_valid()
             }
-            Msg::RoomTxCommitted { id, first_ts, seq, patch, .. } => {
+            Msg::RoomTxCommitted { id, phase, first_ts, seq, patch, .. } => {
                 *id > 0
                     && ts_ok(*seq)
                     && first_ts
-                        .checked_add(patch.cell_op_count() as u64)
+                        .checked_add(
+                            patch.cell_op_count_for_phase(*phase != CellShiftPhase::Undo) as u64,
+                        )
                         .is_some_and(ts_ok)
                     && patch.wire_valid()
             }
             Msg::RoomTxRejected { reason, .. } => reason.len() <= MAX_SHORT_TEXT,
             Msg::RoomTxAck { seq, .. } => ts_ok(*seq),
-            Msg::RoomTxReceipt { id, first_ts, seq, patch, .. } => {
-                *id > 0 && ts_ok(*seq) && first_ts.checked_add(patch.cell_op_count() as u64).is_some_and(ts_ok)
+            Msg::RoomTxReceipt { id, phase, first_ts, seq, patch, .. } => {
+                *id > 0
+                    && ts_ok(*seq)
+                    && first_ts
+                        .checked_add(
+                            patch.cell_op_count_for_phase(*phase != CellShiftPhase::Undo) as u64,
+                        )
+                        .is_some_and(ts_ok)
                     && patch.wire_valid()
             }
             Msg::PivotSyncRequest { id, revision, patch, .. } => {

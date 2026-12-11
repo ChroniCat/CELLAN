@@ -11,7 +11,7 @@ use crate::model::{Cell, Sheet, Value, Workbook};
 #[cfg(test)]
 use crate::structural::Structural;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SubFn {
     #[default]
     Sum,
@@ -43,12 +43,20 @@ impl SubFn {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubtotalReport {
     /// 插了几组
     pub groups: usize,
     /// 插了几行（含总计行）
     pub rows: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SubtotalPlan {
+    pub report: SubtotalReport,
+    pub delete_intervals: Vec<(u32, u32)>,
+    pub insert_positions: Vec<u32>,
+    pub written_coords: Vec<(u32, u32)>,
 }
 
 /// `region` 含表头行；`key_col` 分组列；`value_cols` 要汇总的列。
@@ -81,7 +89,7 @@ pub fn subtotal_workbook(
     try_subtotal_workbook(wb, sheet_idx, region, key_col, value_cols, f).unwrap_or_default()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubtotalOpts {
     /// 替换当前分类汇总（删掉已有 SUBTOTAL 汇总行后再重算）
     pub replace_existing: bool,
@@ -111,7 +119,7 @@ fn contains_subtotal_call(f: &str) -> bool {
     b.windows(PAT.len()).any(|w| w.eq_ignore_ascii_case(PAT))
 }
 
-fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> Vec<u32> {
+pub(crate) fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> Vec<u32> {
     let mut rows = Vec::new();
     let p1 = r1 / crate::store::PAGE_ROWS;
     let p2 = r2 / crate::store::PAGE_ROWS;
@@ -175,12 +183,25 @@ pub fn try_subtotal_workbook_opts(
     f: SubFn,
     opts: SubtotalOpts,
 ) -> Result<SubtotalReport, &'static str> {
+    try_subtotal_workbook_opts_plan(wb, sheet_idx, region, key_col, value_cols, f, opts)
+        .map(|plan| plan.report)
+}
+
+pub(crate) fn try_subtotal_workbook_opts_plan(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    key_col: u32,
+    value_cols: &[u32],
+    f: SubFn,
+    opts: SubtotalOpts,
+) -> Result<SubtotalPlan, &'static str> {
     if sheet_idx >= wb.sheets.len() {
-        return Ok(SubtotalReport::default());
+        return Ok(SubtotalPlan::default());
     }
     let (r1, c1, mut r2, c2) = region;
     if r2 <= r1 || key_col < c1 || key_col > c2 {
-        return Ok(SubtotalReport::default());
+        return Ok(SubtotalPlan::default());
     }
     const LAST_ROW: u32 = 1_048_575;
     const OVERFLOW: &str = "分类汇总会将数据或格式移出工作表的最后一行";
@@ -191,6 +212,7 @@ pub fn try_subtotal_workbook_opts(
     // 在 CoW 副本上暂存整套操作（移除旧汇总行 -> 重新分组 -> MultiInsert 越界预检 -> 写入公式），
     // 任一路径返回 Err 时 `wb` 保持 100% 未修改。
     let mut staged = wb.clone();
+    let mut delete_intervals: Vec<(u32, u32)> = Vec::new();
 
     // 替换当前分类汇总：先用单次批量删行移除区域内已有的 SUBTOTAL 汇总行并重置行分级
     if opts.replace_existing {
@@ -208,6 +230,7 @@ pub fn try_subtotal_workbook_opts(
             }
             let removed_count = old_rows.len() as u32;
             crate::structural::delete_row_intervals_wb(&mut staged, sheet_idx, &intervals);
+            delete_intervals = intervals;
             r2 = r2.saturating_sub(removed_count);
             if let Some(sh) = staged.sheets.get_mut(sheet_idx)
                 && !sh.row_levels.is_empty()
@@ -215,7 +238,7 @@ pub fn try_subtotal_workbook_opts(
                 sh.row_levels.retain(|&r, _| r <= r1 || r > r2);
             }
             if r2 <= r1 {
-                return Ok(SubtotalReport::default());
+                return Ok(SubtotalPlan::default());
             }
         }
     }
@@ -272,7 +295,7 @@ pub fn try_subtotal_workbook_opts(
         }
     }
     if groups.is_empty() {
-        return Ok(SubtotalReport::default());
+        return Ok(SubtotalPlan::default());
     }
     let n = groups.len();
     let mut insertions: Vec<_> = groups.iter().map(|&(_, end)| end + 1).collect();
@@ -298,6 +321,7 @@ pub fn try_subtotal_workbook_opts(
     crate::structural::insert_subtotal_rows(&mut staged, sheet_idx, &insertions);
     let sheet = &mut staged.sheets[sheet_idx];
     let mut added_breaks: Vec<u32> = Vec::new();
+    let mut written_coords: Vec<(u32, u32)> = Vec::new();
     for (i, (gs, ge)) in groups.iter().enumerate() {
         let shift = i as u32;
         let fgs = gs + shift;
@@ -313,6 +337,7 @@ pub fn try_subtotal_workbook_opts(
                 formula: None,
             },
         );
+        written_coords.push((sub_row, key_col));
         for c in value_cols.iter().copied() {
             if c < c1 || c > c2 {
                 continue;
@@ -337,6 +362,7 @@ pub fn try_subtotal_workbook_opts(
                     formula: Some(formula.into()),
                 },
             );
+            written_coords.push((sub_row, c));
         }
         // 明细分级：嵌套汇总时保留原有层级并递增 1（上限 7），避免抹掉外层分组
         for r in fgs..=fge {
@@ -368,6 +394,7 @@ pub fn try_subtotal_workbook_opts(
                 formula: None,
             },
         );
+        written_coords.push((total_at, key_col));
         for c in value_cols.iter().copied() {
             if c < c1 || c > c2 {
                 continue;
@@ -382,15 +409,94 @@ pub fn try_subtotal_workbook_opts(
                     formula: Some(formula.into()),
                 },
             );
+            written_coords.push((total_at, c));
         }
     }
     sheet.edited = true;
     sheet.layout_dirty = true;
+    written_coords.sort_unstable();
+    written_coords.dedup();
     *wb = staged;
-    Ok(SubtotalReport {
-        groups: n,
-        rows: insertions.len(),
+    let rows = insertions.len();
+    Ok(SubtotalPlan {
+        report: SubtotalReport { groups: n, rows },
+        delete_intervals,
+        insert_positions: insertions,
+        written_coords,
     })
+}
+
+/// Remove all existing `SUBTOTAL(...)` summary rows in `region` (rows `r1 + 1..=r2`, cols `c1..=c2`),
+/// clear region outline `row_levels` and group page breaks directly following removed summary rows,
+/// and update all workbook references atomically.
+pub fn try_remove_subtotal_workbook(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+) -> Result<usize, &'static str> {
+    try_remove_subtotal_workbook_plan(wb, sheet_idx, region).map(|(removed, _)| removed)
+}
+
+pub(crate) fn try_remove_subtotal_workbook_plan(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+) -> Result<(usize, Vec<(u32, u32)>), &'static str> {
+    if sheet_idx >= wb.sheets.len() {
+        return Ok((0, Vec::new()));
+    }
+    let (r1, c1, r2, c2) = region;
+    if r2 <= r1 || r2 >= crate::sync::MAX_ROWS || c2 >= crate::sync::MAX_COLS {
+        return Ok((0, Vec::new()));
+    }
+    let mut staged = wb.clone();
+    let old_rows = find_subtotal_summary_rows(&staged.sheets[sheet_idx], r1 + 1, r2, c1, c2);
+    let has_levels = staged.sheets[sheet_idx]
+        .row_levels
+        .keys()
+        .any(|&r| r > r1 && r <= r2);
+    if old_rows.is_empty() && !has_levels {
+        return Ok((0, Vec::new()));
+    }
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(old_rows.len());
+    for &rr in &old_rows {
+        if let Some(last) = intervals.last_mut()
+            && rr == last.1 + 1
+        {
+            last.1 = rr;
+        } else {
+            intervals.push((rr, rr));
+        }
+    }
+    if !old_rows.is_empty() {
+        if let Some(sh) = staged.sheets.get_mut(sheet_idx)
+            && !sh.page.row_breaks.is_empty()
+        {
+            let prev_len = sh.page.row_breaks.len();
+            sh.page.row_breaks.retain(|&b| {
+                !(b > 0 && old_rows.binary_search(&(b - 1)).is_ok())
+            });
+            if sh.page.row_breaks.len() != prev_len {
+                sh.page_dirty = true;
+            }
+        }
+        crate::structural::delete_row_intervals_wb(&mut staged, sheet_idx, &intervals);
+    }
+    let r2_after = r2.saturating_sub(old_rows.len() as u32);
+    if let Some(sh) = staged.sheets.get_mut(sheet_idx) {
+        if !sh.row_levels.is_empty() {
+            let prev_len = sh.row_levels.len();
+            sh.row_levels.retain(|&r, _| r <= r1 || r > r2_after);
+            if sh.row_levels.len() != prev_len {
+                sh.layout_dirty = true;
+            }
+        }
+        sh.edited = true;
+        sh.layout_dirty = true;
+    }
+    staged.dirty = true;
+    *wb = staged;
+    Ok((old_rows.len(), intervals))
 }
 
 #[cfg(test)]

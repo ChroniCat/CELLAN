@@ -1232,6 +1232,15 @@ pub struct CellShiftOverlay {
     /// 宿主当前打开的源文件是否携带文档数字签名（仅布尔提示，不伪造本地 `document_signature_source`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     has_document_signature: Option<bool>,
+    /// Gen 6+ 宿主权威外部工作簿链接集合（空时省略，借助 `has_gen6_metadata` 区分空列表与旧版 Gen 5 宿主）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_links: Option<Vec<crate::xlinks::ExternalBook>>,
+    /// Gen 6+ 宿主是否曾断开外部工作簿链接（决定写回 `.xlsx` 时清理旧外部链接部件）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    links_removed: bool,
+    /// Gen 6+ 宿主权威外部数据源完整定义（`wb.sources`，空时省略；旧版 `sources` 保留供 Gen 5 互操作）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    full_sources: Vec<crate::external::Source>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1371,6 +1380,45 @@ impl OverlayStyles {
 fn entries<K: Point, V: Clone>(map: &HashMap<K, V>) -> Vec<((u32, u32), V)> {
     let mut out: Vec<_> = map.iter().map(|(k, v)| (k.coords(), v.clone())).collect();
     out.sort_unstable_by_key(|(k, _)| *k);
+    out
+}
+
+fn merge_overlay_full_sources(
+    local: &[crate::external::Source],
+    remote: &[crate::external::Source],
+    adopt_sheets: bool,
+) -> Vec<crate::external::Source> {
+    if adopt_sheets {
+        return remote.to_vec();
+    }
+    let mut out = Vec::with_capacity(remote.len());
+    for r in remote {
+        if let Some(l) = local.iter().find(|s| s.name == r.name) {
+            let local_csv_path = match &l.kind {
+                Kind::Csv { path, .. } => Some(path.as_str()),
+                Kind::Unbound(inner) => match inner.as_ref() {
+                    Kind::Csv { path, .. } => Some(path.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let mut merged = r.clone();
+            if let Some(lpath) = local_csv_path {
+                match &mut merged.kind {
+                    Kind::Csv { path, .. } => *path = lpath.to_owned(),
+                    Kind::Unbound(inner) => {
+                        if let Kind::Csv { path, .. } = inner.as_mut() {
+                            *path = lpath.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(merged);
+        } else {
+            out.push(r.clone());
+        }
+    }
     out
 }
 
@@ -1566,7 +1614,9 @@ impl CellShiftOverlay {
             .saturating_add(self.pivots_removed_parts.len())
             .saturating_add(self.pivot_calc_fields.len())
             .saturating_add(self.pivot_shifts.len())
-            .saturating_add(self.biff8_row_ops.len());
+            .saturating_add(self.biff8_row_ops.len())
+            .saturating_add(self.external_links.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.full_sources.len());
 
         let sheet_count = self.sheets.len();
         sheet_count <= crate::sync::MAX_SHEET_INDEX
@@ -1707,6 +1757,11 @@ impl CellShiftOverlay {
                 .file_sharing
                 .as_ref()
                 .is_none_or(crate::file_sharing::FileSharing::is_valid)
+            && self.external_links.as_deref().is_none_or(|links| {
+                crate::peer_meta::valid_external_links_list(links)
+                    && crate::peer_meta::external_links_cache_budget_ok(links.iter())
+            })
+            && crate::peer_meta::valid_external_sources_list(&self.full_sources)
     }
 
     pub fn capture(wb: &Workbook) -> Self {
@@ -1948,6 +2003,17 @@ impl CellShiftOverlay {
                 .cloned(),
             has_open_password: Some(wb.encryption.is_some()),
             has_document_signature: Some(wb.document_signature_source.is_some()),
+            external_links: (!wb.links.is_empty()
+                && crate::peer_meta::valid_external_links_list(&wb.links)
+                && crate::peer_meta::external_links_cache_budget_ok(wb.links.iter()))
+            .then(|| wb.links.clone()),
+            links_removed: wb.links_removed,
+            full_sources: wb
+                .sources
+                .iter()
+                .filter(|s| crate::peer_meta::valid_external_source(s))
+                .cloned()
+                .collect(),
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2797,6 +2863,22 @@ impl CellShiftOverlay {
         if self.has_open_password == Some(false) && wb.encryption.is_some() {
             wb.encryption = None;
             changed = true;
+        }
+        if self.has_gen6_metadata {
+            let desired_links = self.external_links.as_deref().unwrap_or(&[]);
+            if wb.links.as_slice() != desired_links {
+                wb.links = desired_links.to_vec();
+                changed = true;
+            }
+            if wb.links_removed != self.links_removed {
+                wb.links_removed = self.links_removed;
+                changed = true;
+            }
+            let merged_sources = merge_overlay_full_sources(&wb.sources, &self.full_sources, adopt_sheets);
+            if wb.sources != merged_sources {
+                wb.sources = merged_sources;
+                changed = true;
+            }
         }
         if !adopt_sheets
             && wb.biff8_source.is_some()

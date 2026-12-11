@@ -35,6 +35,10 @@ impl ExternalCache {
         Self(std::sync::Arc::new(map))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn insert(&mut self, k: (usize, u32, u32), v: Value) -> Option<Value> {
         std::sync::Arc::make_mut(&mut self.0).insert(k, v)
     }
@@ -44,6 +48,47 @@ impl ExternalCache {
             self.0 = std::sync::Arc::new(BTreeMap::new());
         }
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExternalCacheEntryWire {
+    sheet: usize,
+    row: u32,
+    col: u32,
+    #[serde(flatten, with = "crate::sync::value_fields")]
+    value: crate::sync::ValueWire,
+}
+
+impl serde::Serialize for ExternalCache {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (&(sheet, row, col), val) in self.0.iter() {
+            let entry = ExternalCacheEntryWire {
+                sheet,
+                row,
+                col,
+                value: crate::sync::ValueWire::from(val),
+            };
+            seq.serialize_element(&entry)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExternalCache {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let entries = Vec::<ExternalCacheEntryWire>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for e in entries {
+            map.insert((e.sheet, e.row, e.col), Value::from(&e.value));
+        }
+        Ok(Self::from_map(map))
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl std::ops::Deref for ExternalCache {
@@ -72,23 +117,30 @@ impl PartialEq<BTreeMap<(usize, u32, u32), Value>> for ExternalCache {
 }
 
 /// 一个外部工作簿（对应 `xl/externalLinks/externalLinkN.xml`）
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExternalBook {
     /// 1 起，与公式里的 `[N]` 对应
     pub index: usize,
     /// 包内部件名，例如 `xl/externalLinks/externalLink1.xml`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part: String,
     /// 相对路径（externalLink rels 里 rId1 的 Target）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
     /// 绝对路径（xxl21:absoluteUrl 指向的那个 file:/// URL）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abs: Option<String>,
     /// 被引用表的名字，按 sheetId 顺序
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheets: Vec<String>,
     /// 外部工作簿定义名称：(name, sheetId_0based, refersTo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defined_names: Vec<(String, Option<usize>, String)>,
     /// (sheetId, row, col) → 缓存值（Arc CoW，O(1) 克隆）
+    #[serde(default, skip_serializing_if = "ExternalCache::is_empty")]
     pub cache: ExternalCache,
     /// 本轮是否从磁盘重读过（决定存盘要不要重写 sheetDataSet）
+    #[serde(default, skip_serializing_if = "is_false")]
     pub refreshed: bool,
 }
 

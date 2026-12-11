@@ -353,7 +353,7 @@ fn merge_map(sheet: &Sheet) -> HashMap<(u32, u32), Rect> {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct SourceGeometry {
+pub(crate) struct SourceGeometry {
     at: (u32, u32),
     target: Option<String>,
     rows: u32,
@@ -363,7 +363,7 @@ struct SourceGeometry {
 }
 
 impl SourceGeometry {
-    fn read(src: &Source) -> Self {
+    pub(crate) fn read(src: &Source) -> Self {
         let (kind, detached) = match &src.kind {
             Kind::Unbound(inner) => (inner.as_ref(), true),
             k => (k, false),
@@ -384,14 +384,14 @@ impl SourceGeometry {
 
     // The local CSV path, import options, source kind, source sheet and size of
     // the imported data belong to this document. Only coordinates can travel.
-    fn compatible(&self, src: &Source) -> bool {
+    pub(crate) fn compatible(&self, src: &Source) -> bool {
         let other = Self::read(src);
         self.rows == other.rows
             && self.cols == other.cols
             && self.internal.as_ref().map(|i| &i.0) == other.internal.as_ref().map(|i| &i.0)
     }
 
-    fn write(&self, src: &mut Source) {
+    pub(crate) fn write(&self, src: &mut Source) {
         if !self.compatible(src) {
             return;
         }
@@ -410,7 +410,7 @@ impl SourceGeometry {
             kind
         };
     }
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         valid_point(self.at.0, self.at.1)
             && self.rows <= crate::sync::MAX_ROWS
             && self.cols <= crate::sync::MAX_COLS
