@@ -4,8 +4,14 @@ pub use conditional_paste::ConditionalPastePatch;
 mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
-pub use overlay::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter};
-pub(crate) use overlay::valid_row_intervals;
+pub use overlay::{
+    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter,
+    OverlayScenario as PortableScenario,
+};
+pub(crate) use overlay::{
+    valid_page_setup, valid_protected_range, valid_row_intervals, valid_sheet_protection,
+    valid_workbook_protection,
+};
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -46,7 +52,7 @@ pub(crate) fn valid_thread(r: u32, c: u32, t: &ThreadedComment) -> bool {
 pub(crate) fn valid_link(r: u32, c: u32, l: &Hyperlink) -> bool {
     l.span.0 < crate::sync::MAX_ROWS - r && l.span.1 < crate::sync::MAX_COLS - c
 }
-fn valid_sparkline(sp: &crate::sparkline::Sparkline) -> bool {
+pub(crate) fn valid_sparkline(sp: &crate::sparkline::Sparkline) -> bool {
     valid_point(sp.r, sp.c)
         && valid_rect(&sp.rect)
         && sp

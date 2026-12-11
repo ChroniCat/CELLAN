@@ -3279,7 +3279,7 @@ impl WorkbookTx {
                     let sh = &mut wb.sheets[*si];
                     if sh.freeze != *freeze {
                         sh.freeze = *freeze;
-                        sh.layout_dirty = true;
+                        sh.freeze_dirty = true;
                         changed = true;
                     }
                 }
@@ -3381,6 +3381,11 @@ impl WorkbookTx {
                         filter_changed |= vis_changed;
                         changed = true;
                     }
+                }
+                kind if kind.is_peer_eq_meta() => {
+                    let (meta_changed, needs_recalc) = wb.apply_remote_peer_eq_meta(*si, kind);
+                    changed |= meta_changed;
+                    filter_changed |= needs_recalc;
                 }
                 _ => {}
             }

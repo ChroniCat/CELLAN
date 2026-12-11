@@ -180,6 +180,173 @@ pub enum SheetTabSync {
     Visibility { name: String, hidden: bool, very_hidden: bool },
 }
 
+/// Portable worksheet outline state (row/col grouping levels + summary/symbol settings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_levels: Vec<(u32, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_levels: Vec<(u32, u8)>,
+    pub summary_below: bool,
+    pub summary_right: bool,
+    pub symbols: bool,
+}
+
+impl Default for OutlineState {
+    fn default() -> Self {
+        Self {
+            row_levels: Vec::new(),
+            col_levels: Vec::new(),
+            summary_below: true,
+            summary_right: true,
+            symbols: true,
+        }
+    }
+}
+
+impl OutlineState {
+    pub fn capture(sh: &Sheet) -> Self {
+        let mut row_levels: Vec<(u32, u8)> = sh
+            .row_levels
+            .iter()
+            .filter(|&(&r, &lv)| r < MAX_ROWS && lv > 0 && lv <= 7)
+            .map(|(&r, &lv)| (r, lv))
+            .collect();
+        row_levels.sort_unstable_by_key(|&(r, _)| r);
+        let mut col_levels: Vec<(u32, u8)> = sh
+            .col_levels
+            .iter()
+            .filter(|&(&c, &lv)| c < MAX_COLS && lv > 0 && lv <= 7)
+            .map(|(&c, &lv)| (c, lv))
+            .collect();
+        col_levels.sort_unstable_by_key(|&(c, _)| c);
+        Self {
+            row_levels,
+            col_levels,
+            summary_below: sh.outline_summary_below,
+            summary_right: sh.outline_summary_right,
+            symbols: sh.outline_symbols,
+        }
+    }
+
+    pub fn canonical(&self) -> Self {
+        let mut rows: BTreeMap<u32, u8> = BTreeMap::new();
+        for &(r, lv) in &self.row_levels {
+            if r < MAX_ROWS && lv > 0 && lv <= 7 {
+                rows.insert(r, lv);
+            }
+        }
+        let mut cols: BTreeMap<u32, u8> = BTreeMap::new();
+        for &(c, lv) in &self.col_levels {
+            if c < MAX_COLS && lv > 0 && lv <= 7 {
+                cols.insert(c, lv);
+            }
+        }
+        Self {
+            row_levels: rows.into_iter().collect(),
+            col_levels: cols.into_iter().collect(),
+            summary_below: self.summary_below,
+            summary_right: self.summary_right,
+            symbols: self.symbols,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.row_levels.len() <= 100_000
+            && self.col_levels.len() <= MAX_COLS as usize
+            && self.row_levels.iter().all(|&(r, lv)| r < MAX_ROWS && lv <= 7)
+            && self.col_levels.iter().all(|&(c, lv)| c < MAX_COLS && lv <= 7)
+    }
+}
+
+/// Portable worksheet scenario manager state (`scenarios` + `scenario_settings`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenarios: Vec<crate::cell_shift_patch::PortableScenario>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqref: Option<String>,
+}
+
+impl ScenarioState {
+    pub fn capture(sh: &Sheet) -> Self {
+        Self::from_parts(&sh.scenarios, &sh.scenario_settings)
+    }
+
+    pub fn from_parts(
+        scenarios: &[crate::scenarios::Scenario],
+        settings: &crate::scenarios::ScenarioSettings,
+    ) -> Self {
+        Self {
+            scenarios: scenarios
+                .iter()
+                .map(crate::cell_shift_patch::PortableScenario::capture)
+                .collect(),
+            current: settings.current,
+            show: settings.show,
+            sqref: settings.sqref.clone(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.scenarios.len() <= 1_024
+            && self
+                .scenarios
+                .iter()
+                .map(crate::cell_shift_patch::PortableScenario::item_count)
+                .fold(0usize, usize::saturating_add)
+                <= MAX_BATCH_ITEMS
+            && self
+                .scenarios
+                .iter()
+                .all(crate::cell_shift_patch::PortableScenario::valid)
+            && self.current.is_none_or(|i| i < 10_000)
+            && self.show.is_none_or(|i| i < 10_000)
+            && self
+                .sqref
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+    }
+}
+
+/// Portable workbook-level calculation & date-system settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalcSettings {
+    pub calc_manual: bool,
+    pub calc_iterate: bool,
+    pub calc_max_iterations: u32,
+    pub calc_max_change: f64,
+    pub precision_as_displayed: bool,
+    pub date_1904: bool,
+}
+
+impl CalcSettings {
+    pub fn capture(wb: &crate::model::Workbook) -> Self {
+        Self {
+            calc_manual: wb.calc_manual,
+            calc_iterate: wb.calc_iterate,
+            calc_max_iterations: wb.calc_max_iterations,
+            calc_max_change: if wb.calc_max_change == 0.0 {
+                0.0
+            } else {
+                wb.calc_max_change
+            },
+            precision_as_displayed: wb.precision_as_displayed,
+            date_1904: wb.date_system == crate::model::DateSystem::D1904,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        (1..=10_000).contains(&self.calc_max_iterations)
+            && self.calc_max_change.is_finite()
+            && self.calc_max_change >= 0.0
+    }
+}
+
 /// 高频非单元格元数据同步载荷（避免访客修改列宽/隐藏/批注/筛选/CF/DV/标签后被锁死保存）
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum SheetMetaKind {
@@ -262,6 +429,73 @@ pub enum SheetMetaKind {
         before_note: Option<crate::notes::Note>,
         legacy_note: Option<crate::notes::Note>,
     },
+    /// Gen 6 CAS worksheet page setup (margins, orientation, print area, headers/footers, watermark, manual page breaks).
+    PageSetup {
+        before: Box<crate::page::PageSetup>,
+        after: Box<crate::page::PageSetup>,
+    },
+    /// Gen 6 CAS worksheet outline grouping levels and summary/symbol settings.
+    Outline {
+        before: Box<OutlineState>,
+        after: Box<OutlineState>,
+    },
+    /// Gen 6 CAS worksheet sparklines (canonical `(c, r)` order).
+    Sparklines {
+        before: Vec<crate::sparkline::Sparkline>,
+        after: Vec<crate::sparkline::Sparkline>,
+    },
+    /// Gen 6 CAS worksheet tab color.
+    TabColor {
+        before: Option<[u8; 3]>,
+        after: Option<[u8; 3]>,
+    },
+    /// Gen 6 CAS worksheet Scenario Manager state.
+    Scenarios {
+        before: Box<ScenarioState>,
+        after: Box<ScenarioState>,
+    },
+    /// Gen 6 per-cell ignored-error delta `(row, col, ignored)`.
+    IgnoredErrors(Vec<(u32, u32, bool)>),
+    /// Gen 6 shared worksheet view flags (`zoom_scale` stays strictly local and never crosses the wire).
+    SheetView {
+        show_gridlines: bool,
+        show_headings: bool,
+    },
+    /// Gen 6 host-arbitrated CAS worksheet protection & allowed-edit ranges.
+    /// `password` is validated on the host and stripped via `redacted()` before relaying to peers.
+    SheetProtection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<crate::protection::SheetProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Box<crate::protection::SheetProtection>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before_ranges: Vec<crate::protection::ProtectedRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after_ranges: Vec<crate::protection::ProtectedRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    /// Gen 6 host-arbitrated CAS workbook structure/window protection (`sheet == 0`).
+    /// `password` is validated on the host and stripped via `redacted()` before relaying to peers.
+    WorkbookProtection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<crate::protection::WorkbookProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Box<crate::protection::WorkbookProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    /// Gen 6 host-arbitrated request to clear the workbook open password (`sheet == 0`).
+    /// `password` is verified against `wb.encryption.password` on the host and stripped via `redacted()` before relay.
+    ClearOpenPassword {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        password: String,
+    },
+    /// Gen 6 CAS workbook calculation & date-system settings (`sheet == 0`).
+    CalcSettings {
+        before: Box<CalcSettings>,
+        after: Box<CalcSettings>,
+    },
 }
 
 /// A canonical snapshot and its surrounding encrypted JSON envelope must fit in one wire frame.
@@ -330,6 +564,112 @@ impl SheetMetaKind {
     #[inline]
     pub fn is_host_arbitrated_filter(&self) -> bool {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
+    }
+
+    /// True for all Batch 1 Gen 6 peer-equality metadata variants (`PageSetup` through `CalcSettings`).
+    #[inline]
+    pub fn is_peer_eq_meta(&self) -> bool {
+        matches!(
+            self,
+            Self::PageSetup { .. }
+                | Self::Outline { .. }
+                | Self::Sparklines { .. }
+                | Self::TabColor { .. }
+                | Self::Scenarios { .. }
+                | Self::IgnoredErrors(_)
+                | Self::SheetView { .. }
+                | Self::SheetProtection { .. }
+                | Self::WorkbookProtection { .. }
+                | Self::ClearOpenPassword { .. }
+                | Self::CalcSettings { .. }
+        )
+    }
+
+    /// True for Gen 6 metadata variants arbitrated on the host (kept out of generic `meta_log`
+    /// so Gen 5 peers never choke on them and host enforces CAS, `ProtOp`, and password rules).
+    #[inline]
+    pub fn is_host_arbitrated_meta(&self) -> bool {
+        self.is_peer_eq_meta()
+    }
+
+    /// True for any `SheetMetaKind` variant introduced in Gen 6 (`SheetFilter` + peer-equality meta).
+    #[inline]
+    pub fn requires_gen6_sync(&self) -> bool {
+        matches!(self, Self::SheetFilter { .. }) || self.is_peer_eq_meta()
+    }
+
+    /// True for workbook-scoped variants that require `sheet == 0`.
+    #[inline]
+    pub fn is_workbook_level(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkbookProtection { .. }
+                | Self::ClearOpenPassword { .. }
+                | Self::CalcSettings { .. }
+        )
+    }
+
+    /// Strip plaintext passwords before broadcasting a host-approved protection frame or storing history.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::SheetProtection {
+                before,
+                after,
+                before_ranges,
+                after_ranges,
+                ..
+            } => Self::SheetProtection {
+                before: before.clone(),
+                after: after.clone(),
+                before_ranges: before_ranges.clone(),
+                after_ranges: after_ranges.clone(),
+                password: None,
+            },
+            Self::WorkbookProtection { before, after, .. } => Self::WorkbookProtection {
+                before: before.clone(),
+                after: after.clone(),
+                password: None,
+            },
+            Self::ClearOpenPassword { .. } => Self::ClearOpenPassword {
+                password: String::new(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Swap `before` and `after` (or flip booleans) for undo replay of reversible Gen 6 metadata edits.
+    /// Returns `None` for non-undoable or non-invertible variants (protection, clear open password, LWW view/freeze).
+    pub fn inverted(&self) -> Option<Self> {
+        match self {
+            Self::PageSetup { before, after } => Some(Self::PageSetup {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::Outline { before, after } => Some(Self::Outline {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::Sparklines { before, after } => Some(Self::Sparklines {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::TabColor { before, after } => Some(Self::TabColor {
+                before: *after,
+                after: *before,
+            }),
+            Self::Scenarios { before, after } => Some(Self::Scenarios {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::IgnoredErrors(items) => Some(Self::IgnoredErrors(
+                items.iter().map(|&(r, c, v)| (r, c, !v)).collect(),
+            )),
+            Self::CalcSettings { before, after } => Some(Self::CalcSettings {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn valid(&self, sheet: usize) -> bool {
@@ -431,6 +771,73 @@ impl SheetMetaKind {
                 SheetTabSync::Move { from, to } => *from < MAX_SHEET_INDEX && *to < MAX_SHEET_INDEX,
                 SheetTabSync::Visibility { name, .. } => name.len() <= 256,
             },
+            SheetMetaKind::PageSetup { before, after } => {
+                crate::cell_shift_patch::valid_page_setup(before)
+                    && crate::cell_shift_patch::valid_page_setup(after)
+            }
+            SheetMetaKind::Outline { before, after } => before.valid() && after.valid(),
+            SheetMetaKind::Sparklines { before, after } => {
+                before.len() <= 10_000
+                    && after.len() <= 10_000
+                    && before
+                        .iter()
+                        .chain(after)
+                        .all(crate::cell_shift_patch::valid_sparkline)
+            }
+            SheetMetaKind::TabColor { .. } => true,
+            SheetMetaKind::Scenarios { before, after } => before.valid() && after.valid(),
+            SheetMetaKind::IgnoredErrors(v) => {
+                v.len() <= 100_000
+                    && v.iter().all(|&(r, c, _)| cell_in_bounds(sheet, r, c))
+            }
+            SheetMetaKind::SheetView { .. } => true,
+            SheetMetaKind::SheetProtection {
+                before,
+                after,
+                before_ranges,
+                after_ranges,
+                password,
+            } => {
+                before
+                    .as_deref()
+                    .is_none_or(crate::cell_shift_patch::valid_sheet_protection)
+                    && after
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_sheet_protection)
+                    && before_ranges.len() <= 1_024
+                    && after_ranges.len() <= 1_024
+                    && before_ranges
+                        .iter()
+                        .chain(after_ranges)
+                        .all(crate::cell_shift_patch::valid_protected_range)
+                    && before_ranges
+                        .iter()
+                        .chain(after_ranges)
+                        .map(|r| r.sqref.len())
+                        .fold(0usize, usize::saturating_add)
+                        <= 10_000
+                    && password.as_ref().is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            }
+            SheetMetaKind::WorkbookProtection {
+                before,
+                after,
+                password,
+            } => {
+                sheet == 0
+                    && before
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_workbook_protection)
+                    && after
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_workbook_protection)
+                    && password.as_ref().is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            }
+            SheetMetaKind::ClearOpenPassword { password } => {
+                sheet == 0 && password.len() <= MAX_SHORT_TEXT
+            }
+            SheetMetaKind::CalcSettings { before, after } => {
+                sheet == 0 && before.valid() && after.valid()
+            }
         }
     }
 }
@@ -1052,6 +1459,9 @@ pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
 /// 引入全员工作表自动筛选与原地高级筛选同步（`SheetMetaKind::SheetFilter`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
 
+/// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
+pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
+
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
 
@@ -1578,6 +1988,11 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_peer_eq_meta(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_PEER_EQ_META
+    }
+
+    #[inline]
     pub const fn uses_compact_v3(&self) -> bool {
         self.binary_v3 && self.compact_v3
     }
@@ -1940,6 +2355,10 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ooxml_charts: Option<OoxmlChartSaveReceipt>,
     },
+    /// Gen 6 宿主拒绝访客的远程保存请求（例如宿主工作簿尚未命名或写盘失败），仅发给请求者以即时清除等待态。
+    SaveRejected {
+        reason: String,
+    },
     /// 协作成员宣告自己持有经过官方公钥签名的新版可执行文件（供房间内旧版成员无感接力更新）
     UpdateAnnounce {
         site: u32,
@@ -1994,6 +2413,16 @@ pub enum Msg {
         doc_id: String,
         head_seq: u64,
         payload_b64: String,
+    },
+    /// Gen 6 访客请求宿主开启编辑审计（`strict == false`）或开启/升级严格防篡改审计（`strict == true`）。
+    /// 宿主校验状态并生效后通过 `AuditSync` 向全员同步。
+    AuditModeReq {
+        site: u32,
+        strict: bool,
+    },
+    /// Gen 6 宿主拒绝访客的审计模式变更请求（如非 `.xlsx` 文件、文档处于高危异常状态等），仅发给请求者。
+    AuditModeRejected {
+        reason: String,
     },
     Bye { site: u32 },
     /// 宿主主动优雅关闭房间前的退场通知（向后兼容：旧版客户端在 `got_welcome` 后自动跳过未知消息，
@@ -2414,6 +2843,9 @@ impl Msg {
             Msg::HostClosing { .. } => {
                 return Err("访客不能发送主持人退场通知");
             }
+            Msg::SaveRejected { .. } | Msg::AuditModeRejected { .. } => {
+                return Err("访客不能发送主持人拒绝回执");
+            }
             Msg::Op(op) => op.ts <= limit,
             Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
             // 排序最多连续分配 MAX_SORT_CELLS 个时间戳，预留一次完整排序和后续编辑的空间。
@@ -2676,6 +3108,10 @@ impl Msg {
                 payload_b64,
                 ..
             } => doc_id.len() <= 64 && payload_b64.len() <= 1024 * 1024,
+            Msg::AuditModeReq { .. } => true,
+            Msg::SaveRejected { reason } | Msg::AuditModeRejected { reason } => {
+                reason.len() <= MAX_SHORT_TEXT
+            }
             Msg::HostClosing { session, .. } => session.len() <= MAX_SHORT_TEXT,
             Msg::Challenge { .. }
             | Msg::ChallengeSalt { .. }

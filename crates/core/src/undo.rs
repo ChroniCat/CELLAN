@@ -983,6 +983,9 @@ pub struct MetaEdit {
         Vec<(String, Option<usize>, String)>,
         Vec<(String, Option<usize>, String)>,
     )>,
+    /// Gen 6 peer-equality reversible metadata edits (`PageSetup`, `Outline`, `Sparklines`,
+    /// `TabColor`, `Scenarios`, `IgnoredErrors`, `CalcSettings`).
+    pub kinds: Vec<crate::sync::SheetMetaKind>,
 }
 
 impl MetaEdit {
@@ -1037,6 +1040,61 @@ impl MetaEdit {
         true
     }
 
+    fn kinds_match(&self, wb: &Workbook, redo: bool) -> bool {
+        use crate::sync::{CalcSettings, OutlineState, ScenarioState, SheetMetaKind};
+        for k in &self.kinds {
+            let step = if redo {
+                k.clone()
+            } else {
+                let Some(inv) = k.inverted() else {
+                    continue;
+                };
+                inv
+            };
+            match &step {
+                SheetMetaKind::PageSetup { before, .. } => {
+                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+                    if sh.page != **before {
+                        return false;
+                    }
+                }
+                SheetMetaKind::Outline { before, .. } => {
+                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+                    if OutlineState::capture(sh) != before.canonical() {
+                        return false;
+                    }
+                }
+                SheetMetaKind::Sparklines { before, .. } => {
+                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+                    if crate::peer_meta::canonical_sparklines(&sh.sparklines)
+                        != crate::peer_meta::canonical_sparklines(before)
+                    {
+                        return false;
+                    }
+                }
+                SheetMetaKind::TabColor { before, .. } => {
+                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+                    if sh.tab_color != *before {
+                        return false;
+                    }
+                }
+                SheetMetaKind::Scenarios { before, .. } => {
+                    let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+                    if ScenarioState::capture(sh) != **before {
+                        return false;
+                    }
+                }
+                SheetMetaKind::CalcSettings { before, .. } => {
+                    if CalcSettings::capture(wb) != **before {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.page_breaks.is_none() && self.col_widths.is_empty()
             && self.row_heights.is_empty()
@@ -1054,6 +1112,7 @@ impl MetaEdit {
             && self.hyperlinks.is_empty()
             && self.sparklines.is_none()
             && self.names.is_none()
+            && self.kinds.is_empty()
     }
 
     pub(crate) fn apply_with_guard(
@@ -1075,9 +1134,20 @@ impl MetaEdit {
             return (syncs, rich_touched, rich_skipped, 0);
         };
         if let Some((horizontal, before, after)) = &self.page_breaks {
+            let before_page = Box::new(sh.page.clone());
             let target = if *horizontal { &mut sh.page.row_breaks } else { &mut sh.page.col_breaks };
             target.clone_from(if redo { after } else { before });
             sh.page_dirty = true;
+            let after_page = Box::new(sh.page.clone());
+            if before_page != after_page {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::PageSetup {
+                        before: before_page,
+                        after: after_page,
+                    },
+                ));
+            }
         }
         if !self.col_widths.is_empty() {
             let def = sh.cols.default_size();
@@ -1202,6 +1272,7 @@ impl MetaEdit {
             self.notes.retain(|(pos, _, _)| !conflicted.contains(pos));
         }
         if !self.ignored_errors.is_empty() {
+            let mut items = Vec::with_capacity(self.ignored_errors.len());
             for &(pos, before, after) in &self.ignored_errors {
                 let ig = if redo { after } else { before };
                 if ig {
@@ -1209,8 +1280,11 @@ impl MetaEdit {
                 } else {
                     sh.ignored_errors.remove(&pos);
                 }
+                items.push((pos.0, pos.1, ig));
             }
+            sh.ignored_errors_dirty = true;
             sh.bump_display_style_revision();
+            syncs.push((self.sheet, SheetMetaKind::IgnoredErrors(items)));
         }
         if let Some((before, after)) = &self.cf {
             sh.cf = if redo { after.clone() } else { before.clone() };
@@ -1282,10 +1356,21 @@ impl MetaEdit {
             sh.bump_display_style_revision();
         }
         if let Some((rb, ra, cb, ca)) = &self.outline {
+            let before_state = Box::new(crate::sync::OutlineState::capture(sh));
             sh.row_levels = if redo { ra.clone() } else { rb.clone() };
             sh.col_levels = if redo { ca.clone() } else { cb.clone() };
             sh.layout_dirty = true;
             sh.bump_display_style_revision();
+            let after_state = Box::new(crate::sync::OutlineState::capture(sh));
+            if before_state != after_state {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::Outline {
+                        before: before_state,
+                        after: after_state,
+                    },
+                ));
+            }
         }
         if !self.rich.is_empty() {
             let mut any_rich_applied = false;
@@ -1363,9 +1448,98 @@ impl MetaEdit {
             sh.bump_display_style_revision();
         }
         if let Some((before, after)) = &self.sparklines {
-            sh.sparklines = if redo { after.clone() } else { before.clone() };
+            let before_canon = crate::peer_meta::canonical_sparklines(&sh.sparklines);
+            let next_canon = crate::peer_meta::canonical_sparklines(if redo { after } else { before });
+            sh.sparklines = next_canon.clone();
             sh.sparklines_dirty = true;
             sh.bump_display_style_revision();
+            if before_canon != next_canon {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::Sparklines {
+                        before: before_canon,
+                        after: next_canon,
+                    },
+                ));
+            }
+        }
+        for k in &self.kinds {
+            let step = if redo {
+                k.clone()
+            } else {
+                let Some(inv) = k.inverted() else {
+                    continue;
+                };
+                inv
+            };
+            match &step {
+                SheetMetaKind::PageSetup { after, .. } => {
+                    sh.page = (**after).clone();
+                    sh.page_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Outline { after, .. } => {
+                    let prev = crate::sync::OutlineState::capture(sh);
+                    let next = after.canonical();
+                    if prev.row_levels != next.row_levels || prev.col_levels != next.col_levels {
+                        sh.row_levels = next.row_levels.iter().copied().collect();
+                        sh.col_levels = next.col_levels.iter().copied().collect();
+                        sh.layout_dirty = true;
+                    }
+                    if prev.summary_below != next.summary_below
+                        || prev.summary_right != next.summary_right
+                        || prev.symbols != next.symbols
+                    {
+                        sh.outline_summary_below = next.summary_below;
+                        sh.outline_summary_right = next.summary_right;
+                        sh.outline_symbols = next.symbols;
+                        sh.outline_pr_dirty = true;
+                    }
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Sparklines { after, .. } => {
+                    sh.sparklines = crate::peer_meta::canonical_sparklines(after);
+                    sh.sparklines_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::TabColor { after, .. } => {
+                    sh.tab_color = *after;
+                    sh.tab_color_dirty = true;
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Scenarios { after, .. } => {
+                    sh.scenarios = after
+                        .scenarios
+                        .iter()
+                        .map(crate::cell_shift_patch::PortableScenario::to_scenario)
+                        .collect();
+                    sh.scenario_settings.current = after.current;
+                    sh.scenario_settings.show = after.show;
+                    sh.scenario_settings.sqref.clone_from(&after.sqref);
+                    sh.scenarios_dirty = true;
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::IgnoredErrors(items) => {
+                    for &(r, c, ig) in items {
+                        if ig {
+                            sh.ignored_errors.insert((r, c));
+                        } else {
+                            sh.ignored_errors.remove(&(r, c));
+                        }
+                    }
+                    sh.ignored_errors_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::CalcSettings { .. } => {
+                    // Applied at workbook level in `undo_workbook`/`redo_workbook`.
+                    syncs.push((0, step));
+                }
+                _ => {}
+            }
         }
         (syncs, rich_touched, rich_skipped, conflicted.len())
     }
@@ -6207,6 +6381,7 @@ impl UndoStack {
                     + edit.ignored_errors.len() * 12
                     + edit.rich.len() * 64
                     + edit.hyperlinks.len() * 96
+                    + edit.kinds.len() * 256
             }
             TxDelta::Chart(edit) => {
                 let b_bytes: usize = edit.charts_before.iter().map(chart_heap_bytes).sum();
@@ -7295,6 +7470,38 @@ impl UndoStack {
             if edit.is_sheet_filter_edit())
     }
 
+    pub fn next_changes_peer_eq_meta(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        matches!(
+            next,
+            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
+                if !edit.kinds.is_empty()
+                    || edit.page_breaks.is_some()
+                    || !edit.ignored_errors.is_empty()
+                    || edit.outline.is_some()
+                    || edit.sparklines.is_some()
+        )
+    }
+
+    pub fn next_changes_gen6_meta(&self, redo: bool) -> bool {
+        self.next_changes_sheet_filter(redo) || self.next_changes_peer_eq_meta(redo)
+    }
+
+    fn apply_workbook_meta_syncs(&mut self, wb: &mut Workbook) {
+        let mut calc_needs_recalc = false;
+        for (_, kind) in &self.last_meta_sync {
+            if let crate::sync::SheetMetaKind::CalcSettings { before, after } = kind {
+                if wb.install_calc_settings(after) && wb.meta_kind_needs_recalc(&crate::sync::SheetMetaKind::CalcSettings {
+                    before: before.clone(),
+                    after: after.clone(),
+                }) {
+                    calc_needs_recalc = true;
+                }
+            }
+        }
+        self.last_needs_recalc |= calc_needs_recalc;
+    }
+
     pub fn next_changes_conditional_formats(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
@@ -7366,6 +7573,9 @@ impl UndoStack {
                 {
                     return None;
                 }
+                if !edit.kinds.is_empty() && !edit.kinds_match(wb, false) {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((before_names, _)) = &edit.names {
                         wb.names = before_names.clone();
@@ -7380,6 +7590,7 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, false, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.undo(&mut wb.sheets, guard)?;
+            self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();
@@ -7442,6 +7653,9 @@ impl UndoStack {
                 {
                     return None;
                 }
+                if !edit.kinds.is_empty() && !edit.kinds_match(wb, true) {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((_, after_names)) = &edit.names {
                         wb.names = after_names.clone();
@@ -7456,6 +7670,7 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, true, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.redo(&mut wb.sheets, guard)?;
+            self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();

@@ -80,6 +80,7 @@ pub mod style_ext;
 pub mod style_theme;
 pub mod sort_filter;
 mod table_filters;
+mod peer_meta;
 pub mod store;
 pub mod structural;
 pub mod participant;
