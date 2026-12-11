@@ -5582,93 +5582,103 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         jh.join().unwrap()
     };
 
-    // 1. Retired Gen 3 peer (below PROTOCOL_GEN_MIN_SUPPORTED = 4) is denied immediately at handshake.
-    let jh_retired = spawn_handshake(30, 3, 2);
+    // 1. Retired Gen 4 peer (below PROTOCOL_GEN_MIN_SUPPORTED = 5) is denied immediately at handshake.
+    let retired_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED.saturating_sub(1);
+    let jh_retired = spawn_handshake(30, retired_gen, retired_gen.saturating_sub(1));
     let (_, _, retired_denial) = wait_handshake(&mut host, &mut guest4, jh_retired);
     assert_eq!(
         retired_denial["t"], "Denied",
-        "Gen 3 peer below min supported window must be denied: {retired_denial}"
+        "Gen {retired_gen} peer below min supported window must be denied: {retired_denial}"
     );
     assert!(
         retired_denial["reason"]
             .as_str()
             .unwrap_or("")
             .contains("升级"),
-        "expected upgrade guidance for Gen 3 peer: {retired_denial}"
+        "expected upgrade guidance for Gen {retired_gen} peer: {retired_denial}"
     );
 
-    // 2. Gen 4 (N - 1) peer joins cleanly before any CanvasObjects tx; SheetTab stays enabled,
-    //    while CanvasObjects tx is gated until the Gen 4 peer leaves.
-    let jh = spawn_handshake(3, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 3);
-    let (gen4_stream, _gen4_sess, welcome) = wait_handshake(&mut host, &mut guest4, jh);
-    assert_eq!(welcome["t"], "Welcome", "Gen 4 peer should be admitted: {welcome}");
+    // 2. Gen 5 (N - 1) peer joins cleanly before any Gen 6 SheetFilter sync; SheetTab and
+    //    CanvasObjects stay enabled, while Gen 6 SheetFilter sync is gated until Gen 5 leaves.
+    let jh = spawn_handshake(
+        3,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED.saturating_sub(1),
+    );
+    let (gen5_stream, _gen5_sess, welcome) = wait_handshake(&mut host, &mut guest4, jh);
+    assert_eq!(welcome["t"], "Welcome", "Gen 5 peer should be admitted: {welcome}");
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "host sees Gen 4 peer join and disables canvas-object tx while keeping sheet-tab tx",
+        "host sees Gen 5 peer join and disables sheet-filter sync while keeping sheet-tab and canvas-object tx",
         |p| {
             p[0].net.as_ref().unwrap().supports_sheet_tab_tx()
-                && !p[0].net.as_ref().unwrap().supports_canvas_object_tx()
+                && p[0].net.as_ref().unwrap().supports_canvas_object_tx()
+                && !p[0].net.as_ref().unwrap().supports_sheet_filter_sync()
         },
     );
 
-    // SheetTab tx still commits while Gen 4 peer is online (Gen 4 supports SheetTab!).
+    // SheetTab tx still commits while Gen 5 peer is online (Gen 5 supports SheetTab!).
     host.add_sheet();
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         8000,
-        "SheetTab add_sheet commits with Gen 4 peer online",
+        "SheetTab add_sheet commits with Gen 5 peer online",
         |p| p.iter().all(|a| a.wb.sheets.len() == 2),
     );
 
-    // Gen 5 guest requesting a CanvasObjects tx while Gen 4 peer is online is rejected cleanly by host.
-    let mut after_tbs = guest4.wb.sheet(0).textboxes.clone();
-    after_tbs.push(sheetcore::textbox::TextBox {
-        id: sheetcore::textbox::next_stable_textbox_id(&after_tbs),
-        name: "GatedShape".into(),
-        text: "BlockedByGen4".into(),
-        ..Default::default()
-    });
-    let tb_patch = sheetcore::tx::CanvasObjectsPatch::prepare_textboxes(
-        &guest4.wb,
-        0,
-        &after_tbs,
-        "插入形状",
-    )
-    .unwrap();
-    let _ = guest4.submit_canvas_objects_in_room(tb_patch.clone());
+    // Gen 6 guest requesting a SheetFilter while Gen 5 peer is online is corrected back by host.
+    host.switch_sheet_view(0);
+    guest4.switch_sheet_view(0);
+    for (r, txt) in [(0, "Cat"), (1, "A"), (2, "B")] {
+        let cell = sheetcore::Cell {
+            value: sheetcore::Value::Text(txt.into()),
+            formula: None,
+        };
+        host.wb.sheet_mut(0).set(r, 0, cell.clone());
+        guest4.wb.sheet_mut(0).set(r, 0, cell);
+    }
+    guest4.sel = (0, 0);
+    guest4.sel_end = (0, 0);
+    guest4.start_filter();
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "guest5 canvas-object tx rejected while Gen 4 peer is online",
-        |p| p[1].status.contains("旧版本客户端") && !p[1].net.as_ref().unwrap().pending_structure(),
+        "guest6 sheet-filter rejected with correction while Gen 5 peer is online",
+        |p| p[1].wb.sheet(0).filter.is_none() && p[1].status.contains("已恢复主持人"),
     );
-    assert!(host.wb.sheet(0).textboxes.is_empty());
+    assert!(host.wb.sheet(0).filter.is_none());
 
-    // 3. Gen 4 peer leaves -> CanvasObjects tx becomes enabled -> host commits CanvasObjectsPatch.
-    drop(gen4_stream);
+    // 3. Gen 5 peer leaves -> SheetFilter sync becomes enabled -> host enables AutoFilter cleanly.
+    drop(gen5_stream);
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "host re-enables canvas-object tx after Gen 4 peer leaves",
-        |p| p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
+        "host re-enables sheet-filter sync after Gen 5 peer leaves",
+        |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
-    host.submit_canvas_objects_in_room(tb_patch).unwrap();
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.start_filter();
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         8000,
-        "host canvas-object tx commits after Gen 4 peer leaves",
-        |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
+        "host sheet-filter commits after Gen 5 peer leaves",
+        |p| p.iter().all(|a| a.wb.sheet(0).filter.is_some()),
     );
 
-    // 4. Gen 4 peer attempting to rejoin AFTER CanvasObjects tx committed is denied with upgrade message.
-    let jh2 = spawn_handshake(4, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 3);
+    // 4. Gen 5 peer attempting to rejoin AFTER SheetFilter sync committed is denied with upgrade message.
+    let jh2 = spawn_handshake(
+        4,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED.saturating_sub(1),
+    );
     let (_, _, refusal) = wait_handshake(&mut host, &mut guest4, jh2);
     assert_eq!(refusal["t"], "Denied", "expected Denied, got {refusal}");
     let reason = refusal["reason"].as_str().unwrap_or("");
     assert!(
-        reason.contains("形状、图表或图片") && reason.contains("升级客户端"),
-        "unexpected Gen 4 rejoin denial reason: {reason}"
+        reason.contains("工作表筛选同步") && reason.contains("升级客户端"),
+        "unexpected Gen 5 rejoin denial reason: {reason}"
     );
 
     guest4.leave_session();

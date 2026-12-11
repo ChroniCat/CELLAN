@@ -1222,33 +1222,30 @@ impl SheetApp {
                 )
             })
         } else {
-            // 高级筛选只写入当前工作表的隐藏行，不能作为表格列条件同步。
-            if self.block_unsynced_guest_edit(tr("高级筛选", "Advanced Filter")) {
+            if self.prot_denied(
+                sheetcore::protection::ProtOp::AutoFilter,
+                tr("使用自动筛选", "Use AutoFilter"),
+            ) {
                 return Err(self.status.clone());
             }
-            let before_filter = self.wb.sheet(si).filter.clone();
+            if self.sheet_filter_sync_unavailable() {
+                return Err(self.status.clone());
+            }
+            let before_filter = self.wb.sheet(si).ordinary_filter().cloned();
             let before_hidden = self.wb.sheet(si).hidden_rows.clone();
-            let rep = sheetcore::sort_filter::advanced_filter(
-                self.wb.sheet_mut(si),
+            let (rep, _vis_changed) = self.wb.run_in_place_advanced_filter(
+                si,
                 list_rect,
                 crit_rect,
-                None,
                 d.unique_only,
             )?;
-            let sh = self.wb.sheet(si);
-            if !sh.tables.is_empty() {
-                // 原地高级筛选会重置隐藏行，须保留各表格自动筛选已隐藏的行。
-                let hidden = sh.filtered_rows(&self.wb.styles, self.wb.date_system);
-                if !hidden.is_empty() {
-                    let mut intervals = sh.hidden_rows.intervals().to_vec();
-                    intervals.extend_from_slice(hidden.intervals());
-                    self.wb.sheet_mut(si).hidden_rows = sheetcore::layout::HiddenIndices::from_intervals(intervals);
-                }
-            }
-            let visibility_changed = self.wb.sheet(si).hidden_rows != before_hidden;
-            self.record_filter_undo(tr("高级筛选", "Advanced Filter"), before_filter, before_hidden);
-            if visibility_changed {
-                self.recalc_after_filter_visibility_change(si);
+            if !self.record_sheet_filter_undo(
+                tr("高级筛选", "Advanced Filter"),
+                before_filter,
+                before_hidden,
+                true,
+            ) {
+                return Err(self.status.clone());
             }
             Ok(if en {
                 format!(
@@ -2946,29 +2943,36 @@ impl SheetApp {
         }
         if (clear_req || top_req.is_some() || dyn_req.is_some() || color_req.is_some()
             || crit_req.is_some() || apply)
-            && self.block_unsynced_filter_edit(range, tr("筛选", "Filter"))
+            && (self.prot_denied(
+                sheetcore::protection::ProtOp::AutoFilter,
+                tr("使用自动筛选", "Use AutoFilter"),
+            ) || self.block_unsynced_filter_edit(range, tr("筛选", "Filter")))
         {
             return;
         }
+        let si = self.sheet_idx;
         if clear_req {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                if let Some(f) = sh.filter_for_range_mut(range) {
-                    f.clear_col_all(col);
+            let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
+                self.dialogs.data.filter_popup = None;
+                return;
+            };
+            let before = next.clone();
+            next.clear_col_all(col);
+            if next != before {
+                let Some((before_filter, before_hidden, _)) =
+                    self.wb.apply_filter_for_range(si, range, Some(next))
+                else {
+                    return;
+                };
+                if !self.record_filter_undo_for_range(
+                    tr("清除列筛选", "Clear Column Filter"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
                 }
             }
-            self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range(
-                tr("清除列筛选", "Clear Column Filter"),
-                before_filter,
-                before_hidden,
-                range,
-            ) {
-                return;
-            }
-            self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| {
@@ -2982,25 +2986,31 @@ impl SheetApp {
             return;
         }
         if let Some(tf) = top_req {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter_for_range_mut(range) {
-                f.top_filters.insert(col, tf);
-                f.allows.remove(&col);
-                f.criteria.remove(&col);
-                f.date_groups.remove(&col);
-                f.dynamic_filters.remove(&col);
-            }
-            self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range(
-                tr("前N项筛选", "Top N Filter"),
-                before_filter,
-                before_hidden,
-                range,
-            ) {
+            let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
+                self.dialogs.data.filter_popup = None;
                 return;
+            };
+            let before = next.clone();
+            next.top_filters.insert(col, tf);
+            next.allows.remove(&col);
+            next.criteria.remove(&col);
+            next.date_groups.remove(&col);
+            next.dynamic_filters.remove(&col);
+            if next != before {
+                let Some((before_filter, before_hidden, _)) =
+                    self.wb.apply_filter_for_range(si, range, Some(next))
+                else {
+                    return;
+                };
+                if !self.record_filter_undo_for_range(
+                    tr("前N项筛选", "Top N Filter"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
+                }
             }
-            self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| {
@@ -3019,25 +3029,31 @@ impl SheetApp {
             return;
         }
         if let Some(df) = dyn_req {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter_for_range_mut(range) {
-                f.dynamic_filters.insert(col, df);
-                f.allows.remove(&col);
-                f.criteria.remove(&col);
-                f.date_groups.remove(&col);
-                f.top_filters.remove(&col);
-            }
-            self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range(
-                tr("动态筛选", "Dynamic Filter"),
-                before_filter,
-                before_hidden,
-                range,
-            ) {
+            let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
+                self.dialogs.data.filter_popup = None;
                 return;
+            };
+            let before = next.clone();
+            next.dynamic_filters.insert(col, df);
+            next.allows.remove(&col);
+            next.criteria.remove(&col);
+            next.date_groups.remove(&col);
+            next.top_filters.remove(&col);
+            if next != before {
+                let Some((before_filter, before_hidden, _)) =
+                    self.wb.apply_filter_for_range(si, range, Some(next))
+                else {
+                    return;
+                };
+                if !self.record_filter_undo_for_range(
+                    tr("动态筛选", "Dynamic Filter"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
+                }
             }
-            self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| {
@@ -3055,25 +3071,28 @@ impl SheetApp {
             return;
         }
         if let Some(next_colors) = color_req {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
             let color_count = next_colors.len();
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                if let Some(f) = sh.filter_for_range_mut(range) {
-                    f.set_col_colors(col, next_colors);
+            let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
+                self.dialogs.data.filter_popup = None;
+                return;
+            };
+            let before = next.clone();
+            next.set_col_colors(col, next_colors);
+            if next != before {
+                let Some((before_filter, before_hidden, _)) =
+                    self.wb.apply_filter_for_range(si, range, Some(next))
+                else {
+                    return;
+                };
+                if !self.record_filter_undo_for_range(
+                    tr("按颜色筛选", "Filter by Color"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
                 }
             }
-            self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range(
-                tr("按颜色筛选", "Filter by Color"),
-                before_filter,
-                before_hidden,
-                range,
-            ) {
-                return;
-            }
-            self.wb.dirty = true;
             self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                 if color_count > 0 {
                     if en {
@@ -3092,35 +3111,38 @@ impl SheetApp {
             return;
         }
         if let Some(c) = crit_req {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                if let Some(f) = sh.filter_for_range_mut(range) {
-                    match c {
-                        Some(crit) => {
-                            f.criteria.insert(col, crit);
-                            f.allows.remove(&col);
-                            f.date_groups.remove(&col);
-                            f.top_filters.remove(&col);
-                            f.dynamic_filters.remove(&col);
-                        }
-                        None => {
-                            f.criteria.remove(&col);
-                        }
-                    }
+            let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() else {
+                self.dialogs.data.filter_popup = None;
+                return;
+            };
+            let before = next.clone();
+            match c {
+                Some(crit) => {
+                    next.criteria.insert(col, crit);
+                    next.allows.remove(&col);
+                    next.date_groups.remove(&col);
+                    next.top_filters.remove(&col);
+                    next.dynamic_filters.remove(&col);
+                }
+                None => {
+                    next.criteria.remove(&col);
                 }
             }
-            self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range(
-                tr("自定义筛选", "Custom Filter"),
-                before_filter,
-                before_hidden,
-                range,
-            ) {
-                return;
+            if next != before {
+                let Some((before_filter, before_hidden, _)) =
+                    self.wb.apply_filter_for_range(si, range, Some(next))
+                else {
+                    return;
+                };
+                if !self.record_filter_undo_for_range(
+                    tr("自定义筛选", "Custom Filter"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
+                }
             }
-            self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| {
@@ -3134,8 +3156,6 @@ impl SheetApp {
             return;
         }
         if apply {
-            let before_filter = self.wb.sheet(self.sheet_idx).filter_for_range(range).cloned();
-            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
             if st.date_mode && has_dates {
                 let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
                 let total_days: usize = dates
@@ -3195,24 +3215,21 @@ impl SheetApp {
                 };
                 let all_dates_on = final_dates.len() == total_days;
                 let all_on = all_dates_on && (!date_has_blanks || final_include_blanks);
-                let mut changed = false;
-                if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter_for_range_mut(range) {
-                    changed |= f.criteria.remove(&col).is_some();
-                    changed |= f.top_filters.remove(&col).is_some();
-                    changed |= f.dynamic_filters.remove(&col).is_some();
+                if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
+                    let before = next.clone();
+                    next.criteria.remove(&col);
+                    next.top_filters.remove(&col);
+                    next.dynamic_filters.remove(&col);
                     if all_on {
-                        changed |= f.date_groups.remove(&col).is_some();
-                        changed |= f.allows.remove(&col).is_some();
+                        next.date_groups.remove(&col);
+                        next.allows.remove(&col);
                     } else if final_dates.is_empty() {
-                        changed |= f.date_groups.remove(&col).is_some();
+                        next.date_groups.remove(&col);
                         let mut blanks_set = std::collections::HashSet::new();
                         if final_include_blanks {
                             blanks_set.insert(String::new());
                         }
-                        if f.allows.get(&col) != Some(&blanks_set) {
-                            f.allows.insert(col, blanks_set);
-                            changed = true;
-                        }
+                        next.allows.insert(col, blanks_set);
                     } else {
                         let mut items: Vec<sheetcore::sort_filter::DateGroupItem> = final_dates
                             .iter()
@@ -3223,33 +3240,30 @@ impl SheetApp {
                             })
                             .collect();
                         items.sort();
-                        if f.date_groups.get(&col) != Some(&items) {
-                            f.date_groups.insert(col, items);
-                            changed = true;
-                        }
+                        next.date_groups.insert(col, items);
                         if final_include_blanks {
                             let mut blanks_set = std::collections::HashSet::new();
                             blanks_set.insert(String::new());
-                            if f.allows.get(&col) != Some(&blanks_set) {
-                                f.allows.insert(col, blanks_set);
-                                changed = true;
-                            }
+                            next.allows.insert(col, blanks_set);
                         } else {
-                            changed |= f.allows.remove(&col).is_some();
+                            next.allows.remove(&col);
                         }
                     }
-                }
-                if changed {
-                    self.recalc_filter_hidden();
-                    if !self.record_filter_undo_for_range(
-                        tr("日期筛选", "Date Filter"),
-                        before_filter,
-                        before_hidden,
-                        range,
-                    ) {
-                        return;
+                    if next != before {
+                        let Some((before_filter, before_hidden, _)) =
+                            self.wb.apply_filter_for_range(si, range, Some(next))
+                        else {
+                            return;
+                        };
+                        if !self.record_filter_undo_for_range(
+                            tr("日期筛选", "Date Filter"),
+                            before_filter,
+                            before_hidden,
+                            range,
+                        ) {
+                            return;
+                        }
                     }
-                    self.wb.dirty = true;
                 }
                 self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                     if all_on {
@@ -3296,30 +3310,32 @@ impl SheetApp {
             }
             let (allowed, all_on, count) =
                 std::mem::take(&mut st.list).into_allowed_set_for_apply(&st.search);
-            let mut changed = false;
-            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter_for_range_mut(range) {
-                changed |= f.criteria.remove(&col).is_some();
-                changed |= f.date_groups.remove(&col).is_some();
-                changed |= f.top_filters.remove(&col).is_some();
-                changed |= f.dynamic_filters.remove(&col).is_some();
+            if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
+                let before = next.clone();
+                next.criteria.remove(&col);
+                next.date_groups.remove(&col);
+                next.top_filters.remove(&col);
+                next.dynamic_filters.remove(&col);
                 if all_on {
-                    changed |= f.allows.remove(&col).is_some();
-                } else if f.allows.get(&col) != Some(&allowed) {
-                    f.allows.insert(col, allowed);
-                    changed = true;
+                    next.allows.remove(&col);
+                } else {
+                    next.allows.insert(col, allowed);
                 }
-            }
-            if changed {
-                self.recalc_filter_hidden();
-                if !self.record_filter_undo_for_range(
-                    tr("自动筛选", "AutoFilter"),
-                    before_filter,
-                    before_hidden,
-                    range,
-                ) {
-                    return;
+                if next != before {
+                    let Some((before_filter, before_hidden, _)) =
+                        self.wb.apply_filter_for_range(si, range, Some(next))
+                    else {
+                        return;
+                    };
+                    if !self.record_filter_undo_for_range(
+                        tr("自动筛选", "AutoFilter"),
+                        before_filter,
+                        before_hidden,
+                        range,
+                    ) {
+                        return;
+                    }
                 }
-                self.wb.dirty = true;
             }
             self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                 if all_on {

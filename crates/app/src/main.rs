@@ -1053,12 +1053,12 @@ pub(crate) struct SubtotalDlg {
 /// 高级筛选对话框
 #[derive(Clone)]
 pub(crate) struct AdvFilterDlg {
-    list_range: String,
-    criteria_range: String,
-    copy_to: String,
-    in_place: bool,
-    unique_only: bool,
-    msg: String,
+    pub(crate) list_range: String,
+    pub(crate) criteria_range: String,
+    pub(crate) copy_to: String,
+    pub(crate) in_place: bool,
+    pub(crate) unique_only: bool,
+    pub(crate) msg: String,
 }
 
 /// 智能填充对话框
@@ -1541,6 +1541,14 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn mark_table_filter_synced(&mut self, sheet: usize, name: &str, range: (u32, u32, u32, u32)) {
         SheetApp::mark_table_filter_synced(self, sheet, name, range);
+    }
+
+    fn mark_sheet_filter_synced(&mut self, sheet: usize) {
+        SheetApp::mark_sheet_filter_synced(self, sheet);
+    }
+
+    fn visibility_scope_for_sheet(&self, sheet: usize) -> sheetcore::tx::RecalcScope {
+        SheetApp::visibility_scope_for_sheet(self, sheet)
     }
 
     fn shift_collab_coordinates(&mut self, sheet: usize, op: &sheetcore::structural::Structural) {
@@ -3277,7 +3285,9 @@ impl SheetApp {
 
     fn tables_and_filter_synced(&self, sh: &sheetcore::Sheet) -> bool {
         (!sh.tables_dirty && !sh.filter_dirty) || self.doc.collab.synced_tables.get(&(self.doc_uid, sh.identity))
-            .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter)
+            .is_some_and(|(tables, filter, hidden)| {
+                *tables == sh.tables && *filter == sh.filter && *hidden == sh.hidden_rows
+            })
     }
 
     fn validations_synced(&self, sh: &sheetcore::Sheet) -> bool {
@@ -12084,6 +12094,10 @@ impl SheetApp {
         structural_ops::table_filter_sync_unavailable(self)
     }
 
+    fn sheet_filter_sync_unavailable(&mut self) -> bool {
+        structural_ops::sheet_filter_sync_unavailable(self)
+    }
+
     fn block_unsynced_filter_edit(&mut self, range: grid::CellRect, label: &str) -> bool {
         structural_ops::block_unsynced_filter_edit(self, range, label)
     }
@@ -12102,14 +12116,21 @@ impl SheetApp {
         structural_ops::record_filter_undo_for_range(self, label, before, before_hidden, range)
     }
 
-    /// 统一可撤销筛选事务：记录 `MetaEdit::filter` 供 Ctrl+Z 恢复筛选条件与隐藏行。
-    fn record_filter_undo(
+    /// 统一可撤销工作表筛选事务：支持普通自动筛选与原地高级筛选同步、回滚及 Ctrl+Z 恢复。
+    fn record_sheet_filter_undo(
         &mut self,
         label: &str,
         before_filter: Option<sheetcore::sort_filter::Filter>,
         before_hidden: sheetcore::layout::HiddenIndices,
-    ) {
-        structural_ops::record_filter_undo(self, label, before_filter, before_hidden);
+        explicit_hidden: bool,
+    ) -> bool {
+        structural_ops::record_sheet_filter_undo(
+            self,
+            label,
+            before_filter,
+            before_hidden,
+            explicit_hidden,
+        )
     }
 
     /// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
@@ -12614,11 +12635,13 @@ impl SheetApp {
     /// 动态计算单元格右键菜单各行灰态（委托至 `ctx_menu_ops::build_cell_ctx_menu_rows`）
     pub(crate) fn cell_ctx_menu_rows(&self) -> Vec<CtxRow> {
         let current = self.selected_filter();
+        let has_adv_filter =
+            current.is_none() && self.wb.has_in_place_advanced_filter(self.sheet_idx);
         let blocked = self.is_edit_blocked();
         let is_native_pivot = self.pivot_at_sel().is_some();
         let input = ctx_menu_ops::CellCtxMenuInput {
-            has_filter: current.is_some(),
-            filter_has_criteria: current.is_some_and(|f| f.has_any_active()),
+            has_filter: current.is_some() || has_adv_filter,
+            filter_has_criteria: current.is_some_and(|f| f.has_any_active()) || has_adv_filter,
             blocked,
             paste_ok: self.has_pasteable_clip() && !blocked,
             merge_ok: self.can_merge_selection() && !blocked,

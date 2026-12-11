@@ -348,6 +348,10 @@ impl RulePlan {
         }
     }
 
+    pub(super) fn is_synced_filter(&self) -> bool {
+        matches!(self, Self::Filter(_))
+    }
+
     pub(super) fn apply(self, app: &mut SheetApp, rect: Region) -> Result<(), String> {
         match self {
             Self::Filter(next) => {
@@ -359,17 +363,11 @@ impl RulePlan {
                 if app.block_unsynced_filter_edit(rect, "AI 筛选") {
                     return Err(app.status.clone());
                 }
-                let hidden = app.wb.sheet(si).hidden_rows.clone();
-                let sh = app.wb.sheet_mut(si);
-                if let Some(name) = sh.tables.iter().find(|t| t.filter_range() == Some(rect)).map(|t| t.name.clone()) {
-                    sh.set_table_filter(&name, rect, next);
-                } else {
-                    sh.separate_table_filter();
-                    sh.filter = next;
-                    sh.filter_dirty = true;
-                }
-                app.recalc_filter_hidden_on(si);
-                if !app.record_filter_undo_for_range("AI 筛选", old, hidden, rect) {
+                let Some((before_filter, hidden, _)) = app.wb.apply_filter_for_range(si, rect, next)
+                else {
+                    return Err("无法应用筛选范围".into());
+                };
+                if !app.record_filter_undo_for_range("AI 筛选", before_filter, hidden, rect) {
                     return Err(app.status.clone());
                 }
             }

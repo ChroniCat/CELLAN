@@ -213,26 +213,16 @@ impl SheetApp {
         };
         let table_name = table.map(|t| t.name.clone());
         if self.block_unsynced_filter_edit(range, label) { return None; }
-        let sh = self.wb.sheet_mut(si);
-        if table_name.is_none() {
-            sh.separate_table_filter();
-        }
-        let before_filter = sh.filter_for_range(range).cloned();
-        let before_hidden = sh.hidden_rows.clone();
-        if before_filter.is_none() {
-            let filter = sheetcore::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
-            if let Some(name) = table_name {
-                if !sh.set_table_filter(&name, range, Some(filter)) { return None; }
-            } else {
-                sh.filter = Some(filter);
-            }
-        }
-        let filter = sh.filter_for_range_mut(range)?;
-        filter.clear_col_all(c);
-        apply(filter, c);
-        sh.filter_dirty = true;
+        let Some((before_filter, before_hidden, _)) = self.wb.apply_cell_filter_for_range(
+            si,
+            range,
+            table_name.as_deref(),
+            c,
+            |filter| apply(filter, c),
+        ) else {
+            return None;
+        };
         self.clear_notice_tag("filter_err");
-        self.recalc_filter_hidden();
         if !self.record_filter_undo_for_range(label, before_filter, before_hidden, range) { return None; }
         Some(range)
     }

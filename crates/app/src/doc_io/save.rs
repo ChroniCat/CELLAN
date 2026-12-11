@@ -192,7 +192,11 @@ pub(crate) fn receive_host_save_with_watermark(
                     .collab
                     .synced_tables
                     .get(&(doc_uid, sh.identity))
-                    .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter)
+                    .is_some_and(|(tables, filter, hidden)| {
+                        *tables == sh.tables
+                            && *filter == sh.filter
+                            && *hidden == sh.hidden_rows
+                    })
             {
                 sh.tables_dirty = false;
                 sh.filter_dirty = false;

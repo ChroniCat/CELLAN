@@ -997,6 +997,24 @@ impl SheetApp {
                     changed = true;
                 }
             }
+            SheetMetaKind::SheetFilter { after, after_hidden, .. } => {
+                if let Some(vis_changed) = self.wb.apply_sheet_filter_wire(
+                    sheet,
+                    after.as_deref(),
+                    after_hidden.as_deref(),
+                ) {
+                    self.mark_sheet_filter_synced(sheet);
+                    if vis_changed {
+                        let scope = self.visibility_scope_for_sheet(sheet);
+                        self.finish_post_mutation_effects(&scope, false, true, false, None);
+                        if !hosting && shared_cells_only {
+                            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                        }
+                        return;
+                    }
+                    changed = true;
+                }
+            }
             SheetMetaKind::AutoFilter { range } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
                     // A legacy worksheet filter frame has no criteria or table name.

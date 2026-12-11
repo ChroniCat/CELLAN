@@ -314,6 +314,8 @@ pub(crate) trait StructuralOpsHost {
     fn sheet_layout_is_synced(&self, sh: &Sheet) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
     fn mark_table_filter_synced(&mut self, sheet: usize, name: &str, range: (u32, u32, u32, u32));
+    fn mark_sheet_filter_synced(&mut self, sheet: usize);
+    fn visibility_scope_for_sheet(&self, sheet: usize) -> RecalcScope;
     fn shift_collab_coordinates(&mut self, sheet: usize, op: &Structural);
 
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta>;
@@ -3585,10 +3587,29 @@ pub(crate) fn table_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -
     false
 }
 
+pub(crate) fn sheet_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -> bool {
+    let ctx = host.ctx_mut();
+    if ctx.collab.room_lost
+        || ctx.collab.in_snapshot
+        || ctx.net.is_some_and(|n| !n.is_live())
+    {
+        *ctx.status = "请等待协作连接和快照同步完成后再修改筛选".into();
+        return true;
+    }
+    if ctx.net.is_some_and(|n| !n.supports_sheet_filter_sync()) {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            "当前协作会话存在旧版本成员或宿主不支持同步工作表筛选，请升级后再试".into(),
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn block_unsynced_filter_edit(
     host: &mut impl StructuralOpsHost,
     range: grid::CellRect,
-    label: &str,
+    _label: &str,
 ) -> bool {
     let is_table_filter = {
         let ctx = host.ctx_mut();
@@ -3601,37 +3622,57 @@ pub(crate) fn block_unsynced_filter_edit(
     if is_table_filter {
         return table_filter_sync_unavailable(host);
     }
-    host.block_unsynced_guest_edit(label)
+    sheet_filter_sync_unavailable(host)
 }
 
 pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
-    let (si, range) = {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let (si, target_range, has_adv) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) else {
+        if let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) {
+            if !f.has_any_active() {
+                *ctx.status = "当前没有活动的筛选条件".into();
+                return false;
+            }
+            (si, Some(f.range), false)
+        } else if ctx.wb.has_in_place_advanced_filter(si) {
+            (si, None, true)
+        } else {
             *ctx.status = "请选择需要清除筛选条件的区域".into();
             return false;
-        };
-        if !f.has_any_active() {
-            *ctx.status = "当前没有活动的筛选条件".into();
+        }
+    };
+    if has_adv {
+        if sheet_filter_sync_unavailable(host) {
             return false;
         }
-        (si, f.range)
-    };
+        let (before_filter, before_hidden) = {
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(si);
+            let before = (sh.ordinary_filter().cloned(), sh.hidden_rows.clone());
+            if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
+                return false;
+            }
+            before
+        };
+        if !record_sheet_filter_undo(host, "清除高级筛选", before_filter, before_hidden, true) {
+            return false;
+        }
+        *host.ctx_mut().status = "已清除高级筛选".into();
+        return true;
+    }
+    let range = target_range.expect("checked above");
     if block_unsynced_filter_edit(host, range, "清除筛选条件") {
         return false;
     }
-    let (before_hidden, before_filter) = {
-        let ctx = host.ctx_mut();
-        let before_hidden = ctx.wb.sheet(si).hidden_rows.clone();
-        let Some(filter) = ctx.wb.sheet_mut(si).filter_for_range_mut(range) else {
-            return false;
-        };
-        let before_filter = filter.clone();
-        filter.clear_all_criteria();
-        (before_hidden, before_filter)
+    let Some((before_filter, before_hidden, _)) =
+        host.ctx_mut().wb.clear_filter_criteria_for_range(si, range)
+    else {
+        return false;
     };
-    host.recalc_filter_hidden();
     if !record_filter_undo_for_range(host, "清除筛选条件", Some(before_filter), before_hidden, range)
     {
         return false;
@@ -3664,8 +3705,7 @@ pub(crate) fn record_filter_undo_for_range(
             })
     };
     let Some((si, name, after, after_hidden)) = table_info else {
-        record_filter_undo(host, label, before, before_hidden);
-        return true;
+        return record_sheet_filter_undo(host, label, before, before_hidden, false);
     };
     if before == after {
         return true;
@@ -3679,9 +3719,8 @@ pub(crate) fn record_filter_undo_for_range(
         if let Some(net) = ctx.net {
             let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref());
             if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.set_table_filter(&name, range, before.clone());
-                sh.hidden_rows = before_hidden.clone();
+                ctx.wb
+                    .restore_table_filter(si, &name, range, before.clone(), before_hidden.clone());
                 true
             } else {
                 false
@@ -3695,6 +3734,11 @@ pub(crate) fn record_filter_undo_for_range(
         *host.ctx_mut().status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
         return false;
     }
+    let recalc = if before_hidden != after_hidden {
+        host.visibility_scope_for_sheet(si)
+    } else {
+        RecalcScope::None
+    };
     host.commit_meta_tx(
         label,
         (si, range.0, range.1),
@@ -3704,8 +3748,8 @@ pub(crate) fn record_filter_undo_for_range(
             filter: Some((before, after, before_hidden, after_hidden)),
             ..Default::default()
         },
-        RecalcScope::None,
-        false,
+        recalc,
+        true,
         Vec::new(),
     );
     let has_net = host.ctx_mut().net.is_some();
@@ -3719,33 +3763,86 @@ pub(crate) fn record_filter_undo_for_range(
     true
 }
 
-/// 统一可撤销筛选事务：记录 `MetaEdit::filter` 供 Ctrl+Z 恢复筛选条件与隐藏行。
-pub(crate) fn record_filter_undo(
+/// 统一可撤销工作表筛选事务：同步普通自动筛选或原地高级筛选、失败时原子回滚并记录 `MetaEdit::filter`。
+pub(crate) fn record_sheet_filter_undo(
     host: &mut impl StructuralOpsHost,
     label: &str,
     before_filter: Option<Filter>,
     before_hidden: HiddenIndices,
-) {
+    explicit_hidden: bool,
+) -> bool {
     let (si, sel, after_filter, after_hidden) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
-        (si, *ctx.sel, sh.filter.clone(), sh.hidden_rows.clone())
+        (
+            si,
+            *ctx.sel,
+            sh.ordinary_filter().cloned(),
+            sh.hidden_rows.clone(),
+        )
     };
-    if before_filter != after_filter || before_hidden != after_hidden {
-        host.commit_meta_tx(
-            label,
-            (si, sel.0, sel.1),
-            MetaEdit {
-                sheet: si,
-                filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-                ..Default::default()
-            },
-            RecalcScope::None,
-            false,
-            Vec::new(),
-        );
+    let vis_changed = before_hidden != after_hidden;
+    if before_filter == after_filter && !vis_changed {
+        return true;
     }
+    let shared = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let send_failed = {
+        let ctx = host.ctx_mut();
+        if let Some(net) = ctx.net {
+            let change = if explicit_hidden {
+                SheetMetaKind::sheet_filter_with_hidden(
+                    before_filter.as_ref(),
+                    after_filter.as_ref(),
+                    Some(&before_hidden),
+                    Some(&after_hidden),
+                )
+            } else {
+                SheetMetaKind::sheet_filter(before_filter.as_ref(), after_filter.as_ref())
+            };
+            if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
+                ctx.wb
+                    .restore_sheet_filter(si, before_filter.clone(), before_hidden.clone());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if send_failed {
+        *host.ctx_mut().status = "工作表筛选未能同步，已保留原状态。请检查连接或缩小筛选范围".into();
+        return false;
+    }
+    let recalc = if vis_changed {
+        host.visibility_scope_for_sheet(si)
+    } else {
+        RecalcScope::None
+    };
+    host.commit_meta_tx(
+        label,
+        (si, sel.0, sel.1),
+        MetaEdit {
+            sheet: si,
+            filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
+            filter_hidden_explicit: explicit_hidden,
+            ..Default::default()
+        },
+        recalc,
+        true,
+        Vec::new(),
+    );
+    let has_net = host.ctx_mut().net.is_some();
+    if has_net {
+        host.mark_sheet_filter_synced(si);
+        if shared && delegated {
+            let ctx = host.ctx_mut();
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+    }
+    true
 }
 
 /// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
@@ -3779,38 +3876,48 @@ pub(crate) fn filter_match_summary_for_range(
 
 /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
 pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
-    let before = {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let (si, target_range, has_adv) = {
         let ctx = host.ctx_mut();
-        match selected_filter(ctx.wb, *ctx.sheet_idx, *ctx.sel).cloned() {
-            Some(f) => f,
-            None => {
-                *ctx.status = "请选择需要关闭筛选的区域".into();
-                return false;
-            }
+        let si = *ctx.sheet_idx;
+        if let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) {
+            (si, Some(f.range), false)
+        } else if ctx.wb.has_in_place_advanced_filter(si) {
+            (si, None, true)
+        } else {
+            *ctx.status = "请选择需要关闭筛选的区域".into();
+            return false;
         }
     };
-    let range = before.range;
+    if has_adv {
+        if sheet_filter_sync_unavailable(host) {
+            return false;
+        }
+        let (before_filter, before_hidden) = {
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(si);
+            let before = (sh.ordinary_filter().cloned(), sh.hidden_rows.clone());
+            if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
+                return false;
+            }
+            before
+        };
+        if !record_sheet_filter_undo(host, "关闭高级筛选", before_filter, before_hidden, true) {
+            return false;
+        }
+        *host.ctx_mut().status = "已清除高级筛选".into();
+        return true;
+    }
+    let range = target_range.expect("checked above");
     if block_unsynced_filter_edit(host, range, "关闭筛选") {
         return false;
     }
-    let before_hidden = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-        let before_hidden = sh.hidden_rows.clone();
-        if let Some(name) = sh
-            .tables
-            .iter()
-            .find(|t| t.filter_range() == Some(range))
-            .map(|t| t.name.clone())
-        {
-            sh.set_table_filter(&name, range, None);
-        } else {
-            sh.filter = None;
-            sh.filter_dirty = true;
-        }
-        before_hidden
+    let Some((before, before_hidden, _)) = host.ctx_mut().wb.disable_filter_for_range(si, range)
+    else {
+        return false;
     };
-    host.recalc_filter_hidden();
     if !record_filter_undo_for_range(host, "关闭筛选", Some(before), before_hidden, range) {
         return false;
     }
@@ -3820,19 +3927,37 @@ pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
 
 /// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
 pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
-    {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let si = {
         let ctx = host.ctx_mut();
-        if ctx.wb.sheet(*ctx.sheet_idx).filters().next().is_none() {
+        let si = *ctx.sheet_idx;
+        if ctx.wb.sheet(si).filters().next().is_none() {
             *ctx.status = "当前工作表没有筛选".into();
             return false;
         }
+        si
+    };
+    if sheet_filter_sync_unavailable(host) {
+        return false;
     }
-    host.recalc_filter_hidden();
-    let ctx = host.ctx_mut();
-    let n = ctx.wb.sheet(*ctx.sheet_idx).hidden_rows.len();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已重新应用筛选：隐藏 {n} 行");
+    let (before_filter, before_hidden, n, vis_changed) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        let before_filter = sh.ordinary_filter().cloned();
+        let before_hidden = sh.hidden_rows.clone();
+        let Some((n, vis_changed)) = ctx.wb.reapply_sheet_filters(si) else {
+            return false;
+        };
+        (before_filter, before_hidden, n, vis_changed)
+    };
+    if vis_changed
+        && !record_sheet_filter_undo(host, "重新应用筛选", before_filter, before_hidden, true)
+    {
+        return false;
+    }
+    *host.ctx_mut().status = format!("已重新应用筛选：隐藏 {n} 行");
     true
 }
 
@@ -3884,13 +4009,12 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             if block_unsynced_filter_edit(host, range, "启用表格筛选") {
                 return;
             }
-            let before_hidden = {
+            let Some(before_hidden) = ({
                 let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-                let before_hidden = sh.hidden_rows.clone();
-                let f = Filter::new(range.0, range.1, range.2, range.3);
-                sh.set_table_filter(&name, range, Some(f));
-                before_hidden
+                let si = *ctx.sheet_idx;
+                ctx.wb.start_table_filter(si, &name, range)
+            }) else {
+                return;
             };
             if !record_filter_undo_for_range(host, "启用表格筛选", None, before_hidden, range) {
                 return;
@@ -3898,7 +4022,7 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             *host.ctx_mut().status = format!("已启用表格 {name} 的筛选");
         }
         StartKind::EnableSheet(si, sel, sel_end) => {
-            if host.block_unsynced_guest_edit("自动筛选") {
+            if sheet_filter_sync_unavailable(host) {
                 return;
             }
             if host.cell_in_any_pivot(si, sel.0, sel.1) {
@@ -3923,28 +4047,22 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             }
             let (before_filter, before_hidden) = {
                 let ctx = host.ctx_mut();
-                let sheet = ctx.wb.sheet_mut(*ctx.sheet_idx);
-                if sheet.tables.iter().any(|t| {
-                    let (a, b, d, e) = t.range;
-                    a <= r2 && b <= c2 && d >= r1 && e >= c1
-                }) {
+                if ctx.wb.sheet(si).overlaps_any_table((r1, c1, r2, c2)) {
                     *ctx.status = "普通筛选区域不能与已有表格重叠".into();
                     return;
                 }
-                sheet.separate_table_filter();
-                let before_filter = sheet.filter.clone();
-                let before_hidden = sheet.hidden_rows.clone();
-                sheet.filter = Some(Filter::new(r1, c1, r2, c2));
-                sheet.filter_dirty = true;
+                let Some((before_filter, before_hidden, _)) =
+                    ctx.wb.start_ordinary_filter(si, (r1, c1, r2, c2))
+                else {
+                    return;
+                };
                 (before_filter, before_hidden)
             };
-            host.recalc_filter_hidden();
-            record_filter_undo(host, "启用自动筛选", before_filter, before_hidden);
+            if !record_sheet_filter_undo(host, "启用自动筛选", before_filter, before_hidden, false) {
+                return;
+            }
             host.clear_notice_tag("filter_err");
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            *ctx.status = "已启用筛选：点表头的箭头选择要显示的值".into();
+            *host.ctx_mut().status = "已启用筛选：点表头的箭头选择要显示的值".into();
         }
     }
 }
@@ -3996,6 +4114,15 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     }
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
     if next_changes_table_filter && table_filter_sync_unavailable(host) {
+        return false;
+    }
+    let next_changes_sheet_filter = host.ctx_mut().undo.next_changes_sheet_filter(redo);
+    if next_changes_sheet_filter && sheet_filter_sync_unavailable(host) {
+        return false;
+    }
+    if (next_changes_table_filter || next_changes_sheet_filter)
+        && host.prot_denied(ProtOp::AutoFilter, "使用自动筛选")
+    {
         return false;
     }
     if redo {
@@ -4474,6 +4601,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
         }
         for (sheet, kind) in meta_sync {
+            let is_sheet_filter = matches!(&kind, SheetMetaKind::SheetFilter { .. });
             let table = match &kind {
                 SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
                 _ => None,
@@ -4482,9 +4610,17 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             let sent = ctx.net.is_some_and(|net| {
                 ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
             });
-            if sent && let Some((name, range)) = table {
-                host.mark_table_filter_synced(sheet, &name, range);
-                if was_shared_only && delegated {
+            if sent {
+                let is_table_filter = if let Some((name, range)) = table {
+                    host.mark_table_filter_synced(sheet, &name, range);
+                    true
+                } else {
+                    if is_sheet_filter {
+                        host.mark_sheet_filter_synced(sheet);
+                    }
+                    false
+                };
+                if (is_table_filter || is_sheet_filter) && was_shared_only && delegated {
                     let ctx = host.ctx_mut();
                     ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
                 }
@@ -5848,6 +5984,10 @@ mod tests {
 
         fn mark_sheet_layout_synced(&mut self, _si: usize, _ok: bool) {}
         fn mark_table_filter_synced(&mut self, _sheet: usize, _name: &str, _range: (u32, u32, u32, u32)) {}
+        fn mark_sheet_filter_synced(&mut self, _sheet: usize) {}
+        fn visibility_scope_for_sheet(&self, _sheet: usize) -> RecalcScope {
+            RecalcScope::None
+        }
         fn shift_collab_coordinates(&mut self, _sheet: usize, _op: &Structural) {}
 
         fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta> {

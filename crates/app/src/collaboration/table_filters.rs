@@ -16,8 +16,14 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(sheet) else {
             return;
         };
-        let Some((tables, primary)) = self.doc.collab.synced_tables.get_mut(&(self.doc_uid, sh.identity))
-        else {
+        let key = (self.doc_uid, sh.identity);
+        let Some((tables, primary, hidden)) = self.doc.collab.synced_tables.get_mut(&key) else {
+            if !sh.tables_dirty {
+                self.doc.collab.synced_tables.insert(
+                    key,
+                    (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()),
+                );
+            }
             return;
         };
         let Some(src) = sh
@@ -39,6 +45,53 @@ impl SheetApp {
         {
             *primary = sh.filter.as_ref().filter(|f| f.range == range).cloned();
         }
+        *hidden = sh.hidden_rows.clone();
+    }
+
+    /// Update only the acknowledged ordinary worksheet filter and filter-hidden rows,
+    /// preserving detection of unrelated local table edits for delegated saving.
+    pub(crate) fn mark_sheet_filter_synced(&mut self, sheet: usize) {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return;
+        };
+        let key = (self.doc_uid, sh.identity);
+        if let Some((tables, primary, hidden)) = self.doc.collab.synced_tables.get_mut(&key) {
+            if let Some(prev_primary) = primary.as_ref()
+                && let Some(dst) = tables
+                    .iter_mut()
+                    .find(|t| t.filter_range() == Some(prev_primary.range))
+                && dst.filter.is_none()
+                && sh
+                    .tables
+                    .iter()
+                    .find(|t| t.name == dst.name && t.filter_range() == Some(prev_primary.range))
+                    .is_some_and(|src| src.filter.as_deref() == Some(prev_primary))
+            {
+                dst.filter = Some(Box::new(prev_primary.clone()));
+            }
+            *primary = sh.filter.clone();
+            *hidden = sh.hidden_rows.clone();
+        } else if !sh.tables_dirty {
+            self.doc.collab.synced_tables.insert(
+                key,
+                (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()),
+            );
+        }
+    }
+
+    /// Compute the narrow `RecalcScope` needed after `hidden_rows` visibility changes
+    /// on `sheet` so `SUBTOTAL` / `AGGREGATE` formulas converge cleanly via `tx_exec`.
+    pub(crate) fn visibility_scope_for_sheet(&self, sheet: usize) -> sheetcore::tx::RecalcScope {
+        use sheetcore::tx::RecalcScope;
+        if self.doc.calc.deps_built && self.doc.calc.pending_dep_updates.is_empty() {
+            match self.doc.calc.deps.visibility_seeds(sheet) {
+                Some(seeds) if seeds.is_empty() => RecalcScope::None,
+                Some(seeds) => RecalcScope::Cells(seeds),
+                None => RecalcScope::Full,
+            }
+        } else {
+            RecalcScope::Full
+        }
     }
 
     pub(crate) fn accept_table_filter_request(
@@ -49,40 +102,67 @@ impl SheetApp {
         sheet: usize,
         kind: SheetMetaKind,
     ) {
-        let SheetMetaKind::TableFilter {
-            name,
-            range,
-            before,
-            ..
-        } = &kind
-        else {
-            return;
-        };
         let Some(net) = self.net.as_ref().filter(|net| net.hosting) else {
             return;
         };
         let author = Some((site, conn, revision));
-        let Some(sh) = self.wb.sheets.get(sheet).filter(|sh| {
-            sh.tables
-                .iter()
-                .any(|t| t.name == *name && t.filter_range() == Some(*range))
-        }) else {
-            net.publish_table_filter(sheet, author, None, false);
-            return;
-        };
-        let current = sh.filter_for_range(*range);
-        if current.map(OverlayFilter::capture).as_ref() != before.as_deref()
-            || sh
-                .protection
-                .as_ref()
-                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::AutoFilter))
-        {
-            let correction = SheetMetaKind::table_filter(name, *range, None, current);
-            net.publish_table_filter(sheet, author, Some(correction), false);
-            return;
-        }
-        if net.publish_table_filter(sheet, author, Some(kind.clone()), true) {
-            self.apply_remote_sheet_meta(sheet, kind, false, true, self.only_shared_cell_edits());
+        match &kind {
+            SheetMetaKind::TableFilter {
+                name,
+                range,
+                before,
+                ..
+            } => {
+                let Some(sh) = self.wb.sheets.get(sheet).filter(|sh| {
+                    sh.tables
+                        .iter()
+                        .any(|t| t.name == *name && t.filter_range() == Some(*range))
+                }) else {
+                    net.publish_table_filter(sheet, author, None, false);
+                    return;
+                };
+                let current = sh.filter_for_range(*range);
+                if current.map(OverlayFilter::capture).as_ref() != before.as_deref()
+                    || sh
+                        .protection
+                        .as_ref()
+                        .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::AutoFilter))
+                {
+                    let correction = SheetMetaKind::table_filter(name, *range, None, current);
+                    net.publish_table_filter(sheet, author, Some(correction), false);
+                    return;
+                }
+                if net.publish_table_filter(sheet, author, Some(kind.clone()), true) {
+                    self.apply_remote_sheet_meta(sheet, kind, false, true, self.only_shared_cell_edits());
+                }
+            }
+            SheetMetaKind::SheetFilter {
+                before,
+                after,
+                before_hidden,
+                ..
+            } => {
+                if sheet >= self.wb.sheets.len() {
+                    net.publish_sheet_filter(sheet, author, None, false);
+                    return;
+                }
+                if !net.supports_sheet_filter_sync()
+                    || !self.wb.check_sheet_filter_cas(
+                        sheet,
+                        before.as_deref(),
+                        after.as_deref(),
+                        before_hidden.as_deref(),
+                    )
+                {
+                    let correction = self.wb.capture_sheet_filter_correction(sheet);
+                    net.publish_sheet_filter(sheet, author, correction, false);
+                    return;
+                }
+                if net.publish_sheet_filter(sheet, author, Some(kind.clone()), true) {
+                    self.apply_remote_sheet_meta(sheet, kind, false, true, self.only_shared_cell_edits());
+                }
+            }
+            _ => {}
         }
     }
 }

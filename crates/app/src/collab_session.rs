@@ -223,7 +223,11 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || collab
                         .synced_tables
                         .get(&(doc_uid, sh.identity))
-                        .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter);
+                        .is_some_and(|(tables, filter, hidden)| {
+                            *tables == sh.tables
+                                && *filter == sh.filter
+                                && *hidden == sh.hidden_rows
+                        });
                 let dv_synced = !sh.dv_dirty
                     || collab
                         .synced_validations
