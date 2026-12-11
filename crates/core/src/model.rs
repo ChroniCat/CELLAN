@@ -3582,9 +3582,12 @@ impl Workbook {
     /// 应用宿主委托保存广播的 OOXML 图表保存回执：
     /// 仅为当前 `part.is_empty()` 的新建图表回填 `(part, drawing)` 并清理已落盘的 `deleted_charts`，
     /// 按工作表名定位且永不覆盖已有 `part`。
+    /// 仅当 `clear_content_dirty == true`（本次保存水位完全覆盖本地修改）时才清除 `ch.content_dirty`；
+    /// 若存在保存发起后的并发图表内容编辑，保留 `ch.content_dirty = true` 以免成员接管保存时静默丢失内容修改。
     pub fn apply_ooxml_chart_save_receipt(
         &mut self,
         receipt: &crate::sync::OoxmlChartSaveReceipt,
+        clear_content_dirty: bool,
     ) -> bool {
         if !receipt.is_valid() || receipt.is_empty() {
             return false;
@@ -3607,7 +3610,9 @@ impl Workbook {
                 {
                     ch.part.clone_from(part);
                     ch.drawing.clone_from(drawing);
-                    ch.content_dirty = false;
+                    if clear_content_dirty {
+                        ch.content_dirty = false;
+                    }
                     changed = true;
                 }
             }

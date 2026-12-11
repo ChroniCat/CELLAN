@@ -2375,6 +2375,42 @@ impl CellShiftOverlay {
         }
         if self.has_canvas_objects {
             let is_disk_backed = !adopt_sheets && wb.path.is_some();
+            let disk_path = is_disk_backed.then(|| wb.path.clone()).flatten();
+            let disk_enc_password = is_disk_backed
+                .then(|| {
+                    wb.source_encryption
+                        .as_ref()
+                        .or(wb.encryption.as_ref())
+                        .map(|e| e.password.clone())
+                })
+                .flatten();
+            let mut local_package_parts: Option<std::collections::HashSet<String>> = None;
+            let mut disk_has_part = |part: &str| -> bool {
+                let parts = local_package_parts.get_or_insert_with(|| {
+                    let mut set = std::collections::HashSet::new();
+                    let Some(path) = disk_path.as_deref() else {
+                        return set;
+                    };
+                    if let Ok(file) = std::fs::File::open(path)
+                        && let Ok(zip) = zip::ZipArchive::new(file)
+                    {
+                        for name in zip.file_names() {
+                            set.insert(name.to_owned());
+                        }
+                        return set;
+                    }
+                    if let Some(pw) = disk_enc_password.as_deref()
+                        && let Ok(decrypted) = crate::crypto::decrypt(path, pw)
+                        && let Ok(zip) = zip::ZipArchive::new(std::io::Cursor::new(decrypted))
+                    {
+                        for name in zip.file_names() {
+                            set.insert(name.to_owned());
+                        }
+                    }
+                    set
+                });
+                parts.contains(part)
+            };
             let mut charts_to_refresh: Vec<(usize, Vec<usize>)> = Vec::new();
             for (si, (src, dst)) in self.sheets.iter().zip(&mut wb.sheets).enumerate() {
                 // 1. Shapes / TextBoxes full convergence
@@ -2529,10 +2565,18 @@ impl CellShiftOverlay {
                             // Disk-backed peer already has this part locally (keep `None` if on disk,
                             // or `Some(Arc)` if previously added in-memory).
                             existing_slot.clone()
+                        } else if let Some(data) = decoded_by_part.get(meta.part.as_str()).cloned() {
+                            // Newly added picture on host with inline bytes carried in snapshot.
+                            Some(data)
+                        } else if disk_has_part(&meta.part) {
+                            // Oversized (>8 MiB) or restored picture that actually exists in our
+                            // local on-disk package: keep lazy `None` so it renders & saves cleanly.
+                            None
                         } else {
-                            // Newly added picture on host (or restored disk picture): attach inline
-                            // bytes when present, else `None` to fall back to local disk package.
-                            decoded_by_part.get(meta.part.as_str()).cloned()
+                            // Unsaved >8 MiB picture skipped by host during snapshot capture is not
+                            // present in our local package; omit it rather than installing a dangling
+                            // `data: None` entry that would break failover `.xlsx` saves.
+                            continue;
                         };
                         desired.push(meta.to_picture(resolved_data));
                     }
@@ -3417,8 +3461,23 @@ mod pivot_overlay_tests {
             late_disk_guest.sheets[0].deleted_charts,
             vec![("xl/drawings/drawing1.xml".into(), "xl/charts/chart99.xml".into())]
         );
+        assert_eq!(
+            late_disk_guest.sheets[0].pictures.len(),
+            2,
+            "disk-backed late peer must NOT install phantom data: None for host-skipped >8 MiB picture not on local disk"
+        );
         assert!(late_disk_guest.sheets[0].pictures[0].data.is_none());
         assert!(late_disk_guest.sheets[0].pictures[1].data.is_some());
+        // Failover save from disk-backed late peer must succeed and pass package verification!
+        let failover_path = dir.path().join("late_disk_failover.xlsx");
+        std::fs::copy(&path, &failover_path).unwrap();
+        late_disk_guest.path = Some(failover_path.clone());
+        crate::xlsx::save_atomic(&failover_path, &late_disk_guest).unwrap();
+        crate::xlsx::verify_saved_package(&failover_path).unwrap();
+        let reloaded_failover = crate::xlsx::load(&failover_path).unwrap();
+        assert_eq!(reloaded_failover.sheets[0].pictures.len(), 2);
+        assert_eq!(reloaded_failover.sheets[0].charts.len(), 2);
+        assert_eq!(reloaded_failover.sheets[0].textboxes.len(), 1);
 
         // 3. Legacy Gen 4 overlay (`has_canvas_objects == false`) falls back cleanly without erasing local objects.
         let mut legacy = decoded;
@@ -3437,5 +3496,108 @@ mod pivot_overlay_tests {
         assert!(legacy_decoded.apply_to(&mut gen4_guest));
         assert_eq!(gen4_guest.sheets[0].charts.len(), 1);
         assert_eq!(gen4_guest.sheets[0].textboxes.len(), 1);
+    }
+
+    #[test]
+    fn invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes() {
+        use crate::charts::{Chart, ChartKind, Series};
+        use crate::pic::Picture;
+        use crate::textbox::{ShapeKind, TextBox};
+
+        let sample_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // 1. Host saves a real `.xlsx` with a persisted chart (`part != ""`), picture, and shape.
+        let dir = tempfile::tempdir().unwrap();
+        let host_path = dir.path().join("host_orig.xlsx");
+        let mut host = make_sales_wb();
+        host.sheets[0].textboxes.push(TextBox {
+            id: 2,
+            name: "HostShape".into(),
+            kind: ShapeKind::RoundedRect,
+            text: "来自宿主".into(),
+            ..TextBox::default()
+        });
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "宿主已落盘图表".into(),
+            anchor: (0, 3, 10, 9),
+            rotation: 900_000, // 15 deg
+            content_dirty: true,
+            ..Chart::default()
+        };
+        ch.series.push(Series {
+            name_ref: "Sales!$B$1".into(),
+            cat_ref: "Sales!$A$2:$A$3".into(),
+            val_ref: "Sales!$B$2:$B$3".into(),
+            ..Series::default()
+        });
+        host.sheets[0].charts.push(ch);
+        host.sheets[0].pictures.push(Picture {
+            rect: (12, 0, 16, 3),
+            off: [0; 4],
+            part: crate::pic_write::memory_part(&sample_png, "png"),
+            data: Some(std::sync::Arc::new(sample_png.clone())),
+            ext: "png".into(),
+            name: "HostPic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        crate::xlsx::save_atomic(&host_path, &host).unwrap();
+        let mut loaded_host = crate::xlsx::load(&host_path).unwrap();
+        assert!(!loaded_host.sheets[0].charts[0].part.is_empty());
+        // Also simulate an unexportable `is_chartex` sharing the same remote drawing path so
+        // `fresh_base` layout write proves it ignores non-inserted chartEx without erroring.
+        let shared_drawing = loaded_host.sheets[0].charts[0].drawing.clone();
+        loaded_host.sheets[0].charts.push(Chart {
+            kind: ChartKind::Waterfall,
+            title: "RemoteEx".into(),
+            part: "xl/charts/chartEx1.xml".into(),
+            drawing: shared_drawing,
+            is_chartex: true,
+            ..Chart::default()
+        });
+
+        // 2. Blank invite-code guest (`wb.path == None`) joins via CellShiftOverlay.
+        let ov = CellShiftOverlay::capture(&loaded_host);
+        assert!(ov.wire_valid());
+        let mut invite_guest = Workbook::new_blank();
+        assert!(ov.reconcile_sheets(&mut invite_guest, false));
+        for (k, v) in loaded_host.sheets[0].iter_views() {
+            invite_guest.sheets[0].set(k.row, k.col, v.to_cell());
+        }
+        assert!(ov.apply_to_adopting_sheets(&mut invite_guest));
+        assert!(invite_guest.path.is_none());
+        assert_eq!(invite_guest.sheets[0].charts.len(), 2);
+        assert!(!invite_guest.sheets[0].charts[0].part.is_empty());
+
+        // 3. Invite guest Save As (`fresh_base == true`) to a brand-new `.xlsx` path!
+        let copy_path = dir.path().join("invite_guest_copy.xlsx");
+        let receipt = crate::xlsx::save_atomic_with_receipt(&copy_path, &invite_guest).unwrap();
+        receipt.adopt_document(&mut invite_guest, &copy_path, true);
+        crate::xlsx::verify_saved_package(&copy_path).unwrap();
+
+        // 4. Reload the saved copy and confirm the remote-persisted chart, picture, and shape survived!
+        let reloaded = crate::xlsx::load(&copy_path).unwrap();
+        assert_eq!(reloaded.sheets[0].textboxes.len(), 1);
+        assert_eq!(reloaded.sheets[0].textboxes[0].text, "来自宿主");
+        assert_eq!(reloaded.sheets[0].pictures.len(), 1);
+        assert_eq!(
+            reloaded.read_picture_bytes(&reloaded.sheets[0].pictures[0]),
+            Some(sample_png)
+        );
+        assert_eq!(
+            reloaded.sheets[0].charts.len(),
+            1,
+            "invite guest Save As must persist remote-part regular charts into fresh .xlsx"
+        );
+        assert_eq!(reloaded.sheets[0].charts[0].title, "宿主已落盘图表");
+        assert_eq!(reloaded.sheets[0].charts[0].anchor, (0, 3, 10, 9));
+        assert_eq!(reloaded.sheets[0].charts[0].rotation, 900_000);
     }
 }

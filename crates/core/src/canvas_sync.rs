@@ -1119,7 +1119,10 @@ impl CanvasChartDiff {
                         let pair = (ch.drawing.clone(), ch.part.clone());
                         if let Some(pos) = live_deleted.iter().position(|d| *d == pair) {
                             live_deleted.remove(pos);
-                            ch.content_dirty = false;
+                            // Preserve rewrite for native charts so unsaved pre-delete content edits
+                            // are never silently dropped on save; keep external chartEx/Unknown lossless.
+                            ch.content_dirty =
+                                !ch.is_chartex && !matches!(ch.kind, ChartKind::Unknown);
                         } else {
                             // Previously saved & purged part cannot be reused blindly.
                             ch.part.clear();
@@ -1199,7 +1202,10 @@ impl CanvasChartDiff {
                         let pair = (ch.drawing.clone(), ch.part.clone());
                         if let Some(pos) = live_deleted.iter().position(|d| *d == pair) {
                             live_deleted.remove(pos);
-                            ch.content_dirty = false;
+                            // Preserve rewrite for native charts so unsaved pre-delete content edits
+                            // are never silently dropped on save; keep external chartEx/Unknown lossless.
+                            ch.content_dirty =
+                                !ch.is_chartex && !matches!(ch.kind, ChartKind::Unknown);
                         } else {
                             ch.part.clear();
                             ch.drawing.clear();
@@ -2990,7 +2996,7 @@ mod tests {
                 "xl/charts/chart2.xml".into(),
             )],
         };
-        assert!(host.apply_ooxml_chart_save_receipt(&receipt));
+        assert!(host.apply_ooxml_chart_save_receipt(&receipt, true));
         assert!(host.sheets[0].deleted_charts.is_empty());
 
         // Undo delete AFTER save purge: restored chart MUST clear `(part, drawing)` and set `content_dirty = true`!
@@ -3383,10 +3389,11 @@ mod tests {
 
         // Apply receipt to guest: adopts `(part, drawing)` cleanly and is idempotent.
         assert!(guest.sheets[0].charts[0].part.is_empty());
-        assert!(guest.apply_ooxml_chart_save_receipt(&chart_receipt));
+        assert!(guest.apply_ooxml_chart_save_receipt(&chart_receipt, true));
         assert_eq!(guest.sheets[0].charts[0].part, host.sheets[0].charts[0].part);
         assert_eq!(guest.sheets[0].charts[0].drawing, host.sheets[0].charts[0].drawing);
-        assert!(!guest.apply_ooxml_chart_save_receipt(&chart_receipt));
+        assert!(!guest.sheets[0].charts[0].content_dirty);
+        assert!(!guest.apply_ooxml_chart_save_receipt(&chart_receipt, true));
 
         // Reload saved `.xlsx` from disk and verify all 3 guest-created objects persisted!
         let reloaded = crate::xlsx::load(&path).unwrap();
@@ -3402,5 +3409,152 @@ mod tests {
             reloaded.read_picture_bytes(&reloaded.sheets[0].pictures[0]),
             Some(sample_png_bytes())
         );
+    }
+
+    #[test]
+    fn ooxml_chart_save_receipt_stale_watermark_preserves_content_dirty_for_failover_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale_receipt_failover.xlsx");
+
+        let mut host = make_wb();
+        crate::xlsx::save_atomic(&path, &host).unwrap();
+        host = crate::xlsx::load(&path).unwrap();
+        let mut guest = host.clone();
+
+        // Guest inserts a new chart (`part == ""`), committed on both host and guest.
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "InitialTitle".into(),
+            anchor: (0, 4, 10, 10),
+            content_dirty: true,
+            ..Chart::default()
+        };
+        ch.series.push(Series {
+            name_ref: "Sheet1!$B$1".into(),
+            cat_ref: "Sheet1!$A$2:$A$3".into(),
+            val_ref: "Sheet1!$B$2:$B$3".into(),
+            ..Series::default()
+        });
+        let ins = CanvasObjectsPatch::prepare_charts(&guest, 0, &[ch], &[], "插入图表").unwrap();
+        assert!(ins.canonical_forward(&host).unwrap().apply(&mut host, true));
+        assert!(ins.apply_committed(&mut guest, true));
+
+        // Host saves the initial snapshot to disk.
+        let save_receipt = crate::xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+        save_receipt.adopt_document(&mut host, &path, true);
+        let chart_receipt = save_receipt.ooxml_chart_save_receipt(&host).unwrap();
+
+        // Meanwhile, before guest observes `Msg::Saved`, a concurrent edit updates the chart's title.
+        let mut edited = guest.sheets[0].charts.to_vec();
+        edited[0].title = "ConcurrentPostSaveTitle".into();
+        let edit = CanvasObjectsPatch::prepare_charts(&guest, 0, &edited, &[], "修改图表标题").unwrap();
+        assert!(edit.apply_committed(&mut guest, true));
+        assert!(guest.sheets[0].charts[0].part.is_empty());
+        assert!(guest.sheets[0].charts[0].content_dirty);
+
+        // Stale-watermark `Msg::Saved` applies receipt with `clear_content_dirty = false`:
+        // MUST backfill `(part, drawing)` AND keep `content_dirty == true`!
+        assert!(guest.apply_ooxml_chart_save_receipt(&chart_receipt, false));
+        assert_eq!(guest.sheets[0].charts[0].part, host.sheets[0].charts[0].part);
+        assert_eq!(guest.sheets[0].charts[0].drawing, host.sheets[0].charts[0].drawing);
+        assert!(
+            guest.sheets[0].charts[0].content_dirty,
+            "stale watermark receipt must preserve content_dirty for concurrent post-save chart edit"
+        );
+
+        // Failover save from guest (after refreshing shared-file disk revision on `Msg::Saved`)
+        // must rewrite `chart1.xml` with `"ConcurrentPostSaveTitle"`.
+        guest.path = Some(path.clone());
+        guest
+            .package_revision
+            .set(host.package_revision.snapshot(Some(&path)));
+        guest.sheets[0].charts_dirty = true;
+        crate::xlsx::save_atomic(&path, &guest).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reloaded.sheets[0].charts.len(), 1);
+        assert_eq!(reloaded.sheets[0].charts[0].title, "ConcurrentPostSaveTitle");
+    }
+
+    #[test]
+    fn chart_edit_delete_undo_before_save_preserves_edited_title_on_xlsx_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edit_delete_undo_save.xlsx");
+
+        // 1. Seed a saved `.xlsx` containing a persisted native chart (`title = "Old"`).
+        let mut wb = make_wb();
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "Old".into(),
+            anchor: (0, 4, 10, 10),
+            content_dirty: true,
+            ..Chart::default()
+        };
+        ch.series.push(Series {
+            name_ref: "Sheet1!$B$1".into(),
+            cat_ref: "Sheet1!$A$2:$A$3".into(),
+            val_ref: "Sheet1!$B$2:$B$3".into(),
+            ..Series::default()
+        });
+        wb.sheets[0].charts.push(ch);
+        wb.sheets[0].charts_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut live = crate::xlsx::load(&path).unwrap();
+        assert_eq!(live.sheets[0].charts.len(), 1);
+        assert_eq!(live.sheets[0].charts[0].title, "Old");
+        assert!(!live.sheets[0].charts[0].part.is_empty());
+        assert!(!live.sheets[0].charts[0].content_dirty);
+
+        // 2. Edit chart title to `"Edited"` (unsaved -> `content_dirty = true`).
+        let mut after_edit = live.sheets[0].charts.to_vec();
+        after_edit[0].title = "Edited".into();
+        let edit_patch =
+            CanvasObjectsPatch::prepare_charts(&live, 0, &after_edit, &[], "修改图表标题").unwrap();
+        assert!(edit_patch.apply(&mut live, true));
+        assert!(live.sheets[0].charts[0].content_dirty);
+
+        // 3. Delete chart, then immediately Undo delete BEFORE saving.
+        let del_after = vec![(
+            live.sheets[0].charts[0].drawing.clone(),
+            live.sheets[0].charts[0].part.clone(),
+        )];
+        let del_patch =
+            CanvasObjectsPatch::prepare_charts(&live, 0, &[], &del_after, "删除图表").unwrap();
+        assert!(del_patch.apply(&mut live, true));
+        assert!(live.sheets[0].charts.is_empty());
+        assert_eq!(live.sheets[0].deleted_charts, del_after);
+
+        assert!(del_patch.apply(&mut live, false));
+        assert_eq!(live.sheets[0].charts.len(), 1);
+        assert!(live.sheets[0].deleted_charts.is_empty());
+        assert!(
+            live.sheets[0].charts[0].content_dirty,
+            "restored native chart must keep content_dirty=true so unsaved pre-delete edit persists"
+        );
+
+        // 4. Save `.xlsx` and reload: disk MUST contain `"Edited"` (NOT `"Old"`).
+        crate::xlsx::save_atomic(&path, &live).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reloaded.sheets[0].charts.len(), 1);
+        assert_eq!(reloaded.sheets[0].charts[0].title, "Edited");
+
+        // 5. External `is_chartex` chart delete + undo before save still keeps `content_dirty == false`.
+        let mut ex_wb = make_wb();
+        ex_wb.sheets[0].charts.push(Chart {
+            kind: ChartKind::Waterfall,
+            title: "ExternalEx".into(),
+            part: "xl/charts/chartEx1.xml".into(),
+            drawing: "xl/drawings/drawing1.xml".into(),
+            is_chartex: true,
+            content_dirty: false,
+            ..Chart::default()
+        });
+        let ex_del_after = vec![("xl/drawings/drawing1.xml".into(), "xl/charts/chartEx1.xml".into())];
+        let ex_del =
+            CanvasObjectsPatch::prepare_charts(&ex_wb, 0, &[], &ex_del_after, "删除图表").unwrap();
+        assert!(ex_del.apply(&mut ex_wb, true));
+        assert!(ex_del.apply(&mut ex_wb, false));
+        assert!(!ex_wb.sheets[0].charts[0].content_dirty);
     }
 }
