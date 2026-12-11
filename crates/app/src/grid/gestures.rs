@@ -17,19 +17,16 @@ impl SheetApp {
         let hh = surface.view.header.y;
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
-        // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1），并支持按住拖选 B:D / 2:5 与 Shift+点扩展。
-        // 要在下面的「提交草稿」判断之前处理，否则这一按会先把编辑提交掉。
-        let editing_formula = self.editor.wiz_pick.is_none()
-            && self
-                .editing
-                .as_ref()
-                .is_some_and(|ed| ed.buf.starts_with('='));
+        // UI-11.5：仅当公式光标位于合法引用槽位（或活跃点选态）时，按行号/列标才插入整行/整列引用；
+        // 光标在完整公式末尾等非取引用位置时，交由下方提交并转移焦点逻辑处理（对齐 Excel）。
+        let ctrl_held_now = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let can_pick_formula_ref = self.can_mouse_pick_formula_ref(ctrl_held_now);
         let mut header_ref_done = false;
         if grid_input_enabled
             && !self.chrome.dialog_modal
             && !self.chrome.palette_open
             && !self.chrome.file_menu_open
-            && editing_formula
+            && can_pick_formula_ref
             && ui.input(|i| i.pointer.primary_pressed())
         {
             if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
@@ -117,7 +114,7 @@ impl SheetApp {
             }
         }
         // A rejected draft must keep its original cell and sheet coordinates.
-        // UI-11.3：正在用鼠标给公式取引用或函数向导拾取时不提交（Excel 里点/拖格子或表头是建引用，不是结束编辑）
+        // UI-11.3：仅在公式光标处于合法引用槽位或函数向导拾取时不提交；完整公式末尾/非引用槽位点击网格或表头直接提交并转移焦点。
         let interact_on_editor = editor_hit_rect
             .is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)));
         if grid_input_enabled
@@ -128,17 +125,29 @@ impl SheetApp {
                 .is_some_and(|p| pointer_over_formula_help(ctx, p))
             && self.editing.is_some()
             && self.editor.wiz_pick.is_none()
-            && !editing_formula
+            && !can_pick_formula_ref
+            && self.editor.pick_drag == FormulaPickDrag::None
         {
             if !self.finish_pending_edit() {
                 return None;
             }
+            for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                if ctx.memory(|m| m.has_focus(id)) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+            ctx.memory_mut(|m| m.stop_text_input());
         }
 
         // UI-11.5：按住列标/行号拖动 = 把整列/整行引用扩成 `B:D` / `2:5`（跨表带表名）。
         // 仅允许由本轮有效表头按下启动的 `FormulaPickDrag::Header` 会话扩选，杜绝残留锚点误触发。
+        let editing_formula_for_drag = self.editor.wiz_pick.is_none()
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.buf.starts_with('='));
         if grid_input_enabled
-            && editing_formula
+            && editing_formula_for_drag
             && self.editor.pick_drag == FormulaPickDrag::Header
             && self.editor.pick_header_axis.is_some()
             && self.editor.pick_span.is_some()
@@ -204,7 +213,7 @@ impl SheetApp {
             && self.editor.pick_drag == FormulaPickDrag::Cells
             && self.editor.pick_anchor.is_some()
             && self.editor.pick_span.is_some()
-            && editing_formula
+            && editing_formula_for_drag
             && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
         {
             let pressed_in_body = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
@@ -608,11 +617,8 @@ impl SheetApp {
         let head_w = surface.view.header.x;
         let hh = surface.view.header.y;
         let (base_cols, base_rows) = axes;
-        let editing_formula = self.editor.wiz_pick.is_none()
-            && self
-                .editing
-                .as_ref()
-                .is_some_and(|ed| ed.buf.starts_with('='));
+        let ctrl_held_now = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let editing_formula = self.can_mouse_pick_formula_ref(ctrl_held_now);
         // 表头边界拖拽：列宽 / 行高（含隐藏双线展开与拉到最小隐藏）；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
             let edge_zone = 4.5;
@@ -1154,6 +1160,7 @@ impl SheetApp {
         // 按下即落锚点（Excel 的行为）。egui 的 clicked() 要等松开、drag_started() 要等超过阈值，
         // 只靠它们的话「快速点按后马上拖」会从上一个选区开始长，手感上也像延迟了一拍。
         // 必须过滤掉所有浮层菜单/弹窗区域（ctx_rects 及更高 Order 的 Area）以及活动格右侧外部下拉按钮，防止穿透篡改底层选区。
+        let last_body_click_id = egui::Id::new("grid_last_body_click_cell");
         if grid_input_enabled {
             let pressed = !self.chrome.dialog_modal
                 && !self.chrome.palette_open
@@ -1223,12 +1230,10 @@ impl SheetApp {
                             Some(CellMoveDrag::begin(sel_visual_rect, raw_start, p, copy));
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
-                    // UI-11.3：编辑公式时点选单元格 = 在光标处建立引用（Excel 行为），
-                    // 不提交草稿、也不改选区；Esc 仍取消整次编辑。
-                    let editing_formula = self
-                        .editing
-                        .as_ref()
-                        .is_some_and(|ed| ed.buf.starts_with('='));
+                    // UI-11.3：仅在公式光标处于合法引用槽位（如 `=`/运算符/左括号/逗号后、有效引用选区或活跃点选态）时，
+                    // 点击单元格才建立引用；光标在完整公式末尾（如 `=SUM(A1:A10)|`、`=A1+B1|`）或非引用槽位时，
+                    // 与 Excel 一致：直接提交编辑并转移焦点到被点单元格。
+                    let editing_formula = self.can_mouse_pick_formula_ref(press_ctrl);
                     if inside
                         && !on_border
                         && !on_handle
@@ -1267,9 +1272,11 @@ impl SheetApp {
                             self.editor.pick_drag = FormulaPickDrag::Cells;
                         }
                     }
-                    // 非公式编辑时点按其他单元格先尝试提交草稿：
+                    // 非引用拾取状态下点按其他单元格先尝试提交草稿：
                     // 若数据验证拒绝则 `finish_pending_edit()` 返回 false，仍停留在原格；
-                    // 若提交成功则立刻在按下拍完成选区切换，避免轻微手抖导致点击落空（例如点进透视表不弹侧边栏）。
+                    // 若提交成功且仍在原工作表，立刻释放输入框焦点并在按下拍完成选区切换。
+                    let was_on_origin = self.is_on_edit_origin();
+                    let mut committed_across_origin = false;
                     if inside
                         && !on_dropdown_btn
                         && !on_border
@@ -1280,10 +1287,24 @@ impl SheetApp {
                         && self.editor.wiz_pick.is_none()
                         && !editing_formula
                     {
-                        let _ = self.finish_pending_edit();
+                        if self.finish_pending_edit() {
+                            ctx.data_mut(|d| {
+                                d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                            });
+                            for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                                if ctx.memory(|m| m.has_focus(id)) {
+                                    ctx.memory_mut(|m| m.surrender_focus(id));
+                                }
+                            }
+                            ctx.memory_mut(|m| m.stop_text_input());
+                            if !was_on_origin {
+                                committed_across_origin = true;
+                            }
+                        }
                     }
                     // 仅函数向导区域拾取（wiz_pick）允许在保留编辑态的前提下框选区域。
                     if inside
+                        && !committed_across_origin
                         && !on_dropdown_btn
                         && !on_border
                         && !on_handle
@@ -1452,8 +1473,9 @@ impl SheetApp {
                 && cell_click_pos
                     .is_some_and(|p| pointer_over_formula_help(ctx, p)))
         {
-            // UI-11.3：编辑公式点选引用 → 不抢编辑器焦点、不提交、不搬选区（Excel 的取引用模式）
-            let ref_pick = self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
+            // UI-11.3：仅当公式处于合法引用拾取槽位时保留编辑器焦点并跳过选区搬移
+            let click_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            let ref_pick = self.can_mouse_pick_formula_ref(click_ctrl);
             if !ref_pick {
                 // 点到别人正在编辑的格子，直接告诉他
                 if let Some(pos) = cell_click_pos {
@@ -1527,14 +1549,22 @@ impl SheetApp {
                         self.apply_format_painter();
                     }
                     // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑。
-                    // Ctrl/Shift 修饰点击（如连续 Ctrl 点选/反选同一格）绝不误触发格内编辑。
+                    // egui 的 double_clicked 仅按时间窗口判定而不校验两次点击坐标，这里校验两次点击落在同一格且非刚提交编辑，
+                    // 杜绝「点击编辑栏或 A1 后 0.3s 内点击 D4」被误判成双击 D4 进入编辑态；Ctrl/Shift 修饰点击同理。
                     let modifier_click = ctrl_click || shift || was_press_modifier;
+                    let cur_click_key = (self.doc_uid, self.sheet_idx, hit);
+                    let prev_body_click =
+                        ctx.data(|d| d.get_temp::<(u64, usize, (u32, u32))>(last_body_click_id));
                     let body_double = resp.double_clicked()
                         && !hit_dropdown_btn
                         && !modifier_click
+                        && prev_body_click == Some(cur_click_key)
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {
+                        ctx.data_mut(|d| {
+                            d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                        });
                         if self.cell_in_any_pivot(self.sheet_idx, hit.0, hit.1) {
                             if !self.try_toggle_pivot_label_collapse_at(hit.0, hit.1)
                                 && !self.try_drill_down_pivot_at(hit.0, hit.1)
@@ -1548,6 +1578,16 @@ impl SheetApp {
                         } else {
                             self.begin_edit(None);
                         }
+                    } else if !hit_dropdown_btn
+                        && !modifier_click
+                        && pos.x > origin.x + head_w
+                        && pos.y > origin.y + hh
+                    {
+                        ctx.data_mut(|d| d.insert_temp(last_body_click_id, cur_click_key));
+                    } else {
+                        ctx.data_mut(|d| {
+                            d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                        });
                     }
                 }
             }

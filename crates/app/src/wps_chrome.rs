@@ -1945,7 +1945,7 @@ impl SheetApp {
                     });
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
                     let can_drag = !vis_items.is_empty()
-                        && !self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                        && !self.can_switch_target_for_formula_ref()
                         && self.editor.wiz_pick.is_none();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
                         (
@@ -2894,7 +2894,7 @@ impl SheetApp {
                                 }
                                 if resp.clicked() {
                                     let (ctrl, shift) = ui.input(|ip| (ip.modifiers.command, ip.modifiers.shift));
-                                    if (!ctrl && !shift) || self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
+                                    if (!ctrl && !shift) || self.can_switch_target_for_formula_ref() {
                                         self.activate_sheet_tab(i);
                                     } else if !self.finish_pending_edit() {
                                         continue;

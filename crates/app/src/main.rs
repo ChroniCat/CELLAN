@@ -64,7 +64,8 @@ use formula_edit::{
     FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens, apply_formula_pick,
     auto_close_formula_parens, clear_formula_help_rect, draw_formula_help, fn_arg_labels_for,
     fn_arg_names, fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
-    formula_arg_char_span, formula_expects_ref_at_caret, formula_help_at_with_recent,
+    formula_accepts_mouse_ref_pick, formula_arg_char_span, formula_expects_ref_at_caret,
+    formula_help_at_with_recent,
     formula_help_keys_ext, formula_layout_job_with_caret, formula_signature, function_desc,
     help_url, intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
     pointer_over_formula_help, sync_text_edit_cursor,
@@ -1338,6 +1339,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
     }
 
     fn ctx_mut(&mut self) -> structural_ops::StructuralOpsCtx<'_> {
+        let editing_starts_with_eq = self.can_switch_target_for_formula_ref();
         structural_ops::StructuralOpsCtx {
             wb: &mut self.wb,
             undo: &mut self.undo,
@@ -1354,7 +1356,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             collab: &mut self.doc.collab,
             status: &mut self.status,
             is_editing: self.editing.is_some(),
-            editing_starts_with_eq: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
+            editing_starts_with_eq,
             wiz_pick_active: self.editor.wiz_pick.is_some(),
             tabs: &mut self.workspace.tabs,
             active_tab: self.workspace.active_tab,
@@ -6874,17 +6876,42 @@ impl SheetApp {
         )
     }
 
+    /// 当前编辑状态是否处于可接受鼠标点选单元格/行列标引用的合法槽位（对齐 Excel 规则）。
+    pub(crate) fn can_mouse_pick_formula_ref(&self, ctrl: bool) -> bool {
+        if self.editor.wiz_pick.is_some() {
+            return false;
+        }
+        let Some(ed) = self.editing.as_ref() else {
+            return false;
+        };
+        formula_accepts_mouse_ref_pick(
+            &ed.buf,
+            ed.caret,
+            ed.text_selection,
+            self.editor.pick_span,
+            ctrl,
+        )
+    }
+
+    /// 切换工作表或工作簿标签时是否保持跨表/跨簿取引用模式（完整公式末尾切表应先提交再切换）。
+    pub(crate) fn can_switch_target_for_formula_ref(&self) -> bool {
+        self.can_mouse_pick_formula_ref(false)
+            || (self.editor.wiz_pick.is_none()
+                && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                && !self.is_on_edit_origin())
+    }
+
     /// UI-11.6：公式编辑中切工作表只换视图、不提交（Excel 里点另一张表页是接着取引用）。
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
         if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) { return false; }
         if idx == self.sheet_idx {
             return true;
         }
-        let formula_edit = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let formula_edit = self.can_switch_target_for_formula_ref();
         if !formula_edit {
+            if !self.finish_pending_edit() {
+                return false;
+            }
             return self.switch_sheet_view(idx);
         }
         self.editor.edit_doc_uid.get_or_insert(self.doc_uid);
@@ -16520,7 +16547,7 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
     fn editing_is_formula(&self) -> bool {
-        self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+        self.can_switch_target_for_formula_ref()
     }
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool) {
         if let Some(ed) = self.editing.as_mut() {

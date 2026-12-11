@@ -22471,3 +22471,167 @@ fn formula_bar_expand_wraps_grid_edit_preview_and_respects_manual_drag_resize() 
         "重新点击展开应再次自动适配完整公式高度（reexpanded={reexpanded_h}, auto={auto_h}）"
     );
 }
+
+#[test]
+fn formula_bar_click_other_cell_commits_and_transfers_focus_unless_expecting_ref() {
+    let _env = crate::test_env::TestEnv::new("fx-bar-click-focus-transfer");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+    app.wb.sheet_mut(0).set(0, 0, number(10.0)); // A1
+    app.wb.sheet_mut(0).set(0, 1, number(20.0)); // B1
+    app.wb.sheet_mut(0).set(
+        0,
+        2,
+        Cell { value: Value::Number(30.0), formula: Some("=SUM(A1:B1)".into()) },
+    ); // C1
+    app.wb.sheet_mut(0).set(
+        1,
+        2,
+        Cell { value: Value::Number(30.0), formula: Some("=A1+B1".into()) },
+    ); // C2
+    app.wb.sheet_mut(0).set(
+        2,
+        2,
+        Cell { value: Value::Number(30.0), formula: Some("=IF(A1>0,SUM(A1:B1),0)".into()) },
+    ); // C3
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| -> egui::Pos2 {
+        let sh = app.wb.sheet(app.sheet_idx);
+        app.interaction.last_pane
+            + egui::vec2(
+                HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+                HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+            )
+    };
+
+    // 1) C1 (`=SUM(A1:B1)`)：点击编辑栏使光标落入完整公式末尾后，点击 D4 应提交并直接把焦点转移到 D4（不得插入 D4）
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.spot), Some(EditSpot::FormulaBar));
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A1:B1)"));
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))));
+
+    let d4 = cell_pt(&app, 3, 3);
+    click(&mut app, &ctx, d4);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none(), "完整公式末尾点击其他单元格应结束编辑并转移焦点");
+    assert_eq!(app.sel, (3, 3), "选区应转移到被点击的 D4");
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM(A1:B1)"), "原公式不得被篡改插入 D4");
+    assert!(!ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))), "编辑栏焦点应已释放");
+
+    // 2) C2 (`=A1+B1`)：末尾为既有引用 B1 但非本轮点选态，点击 D4 同样应提交并转移焦点（不得把 B1 覆写成 D4）
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=A1+B1"));
+    let d4 = cell_pt(&app, 3, 3);
+    click(&mut app, &ctx, d4);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.sel, (3, 3));
+    assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=A1+B1"), "不得误替换既有引用 B1");
+
+    // 3) C3 (`=IF(A1>0,SUM(A1:B1),0)`)：光标偶然落在逗号后、SUM 标识符前，点击 D4 也不得拼出 D4SUM(...)
+    app.sel = (2, 2);
+    app.sel_end = (2, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.caret = 9; // `=IF(A1>0,|SUM(A1:B1),0)`
+        ed.caret_override = Some(9);
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+    let d4 = cell_pt(&app, 3, 3);
+    click(&mut app, &ctx, d4);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.sel, (3, 3));
+    assert_eq!(app.wb.sheet(0).formula_of(2, 2), Some("=IF(A1>0,SUM(A1:B1),0)"));
+
+    // 4) 编辑栏内 Ctrl+A 全选整条公式后点击 D4：同样提交并转焦点，绝不能用 D4 覆写整条公式
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    {
+        let ed = app.editing.as_mut().unwrap();
+        let len = ed.buf.chars().count();
+        ed.selection_override = Some((0, len));
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+    let d4 = cell_pt(&app, 3, 3);
+    click(&mut app, &ctx, d4);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.sel, (3, 3));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM(A1:B1)"));
+
+    // 5) 完整公式末尾点击列标或切换工作表标签：应提交并选中整列/正常切表
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    let col_e = app.interaction.last_pane
+        + egui::vec2(HEAD_W + app.wb.sheet(0).cols.pos(4) + 12.0, HEAD_H * 0.5);
+    click(&mut app, &ctx, col_e);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none(), "完整公式末尾点列标应提交并选中列");
+    assert_eq!(app.sel_rect(), (0, 4, 1_048_575, 4));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM(A1:B1)"));
+
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.activate_sheet_tab(1));
+    assert!(app.editing.is_none(), "完整公式末尾切工作表应提交而非进入跨表取引用");
+    assert_eq!(app.sheet_idx, 1);
+
+    // 6) 正向对照：真正处于引用槽位（`=A1+|`）时，点击单元格仍正常插入与活跃替换引用
+    assert!(app.activate_sheet_tab(0));
+    app.sel = (4, 0); // A5
+    app.sel_end = (4, 0);
+    ui_frame(&mut app, &ctx, vec![]);
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=A1+".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    let b1 = cell_pt(&app, 0, 1);
+    click(&mut app, &ctx, b1); // B1
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=A1+B1"));
+    assert_eq!(app.sel, (4, 0));
+    // 紧接着活跃点选态下改点 A1 -> 替换 B1 为 A1
+    let a1 = cell_pt(&app, 0, 0);
+    click(&mut app, &ctx, a1); // A1
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=A1+A1"));
+    // 点一下编辑栏退出活跃点选态后，再点 D4 -> 此时必须提交并把焦点转给 D4
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    let d4 = cell_pt(&app, 3, 3);
+    click(&mut app, &ctx, d4);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.sel, (3, 3));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 0), Some("=A1+A1"));
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(20.0));
+}
