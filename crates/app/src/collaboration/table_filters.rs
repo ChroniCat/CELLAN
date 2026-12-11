@@ -214,13 +214,14 @@ mod tests {
     fn keep(app: &mut SheetApp, range: (u32, u32, u32, u32), text: &str) {
         let sh = app.wb.sheet_mut(0);
         let rows = sh.hidden_rows.clone();
+        let dirty = sh.filter_dirty;
         let filter = sh.filter_for_range_mut(range).unwrap();
         let before = filter.clone();
         filter
             .allows
             .insert(range.1, [text.to_owned()].into_iter().collect());
         app.recalc_filter_hidden_on(0);
-        app.record_filter_undo_for_range("按表筛选", Some(before), rows, range);
+        app.record_filter_undo_for_range("按表筛选", Some(before), rows, dirty, false, range);
     }
 
     fn visible_state(app: &SheetApp, left: bool, right: bool) -> bool {

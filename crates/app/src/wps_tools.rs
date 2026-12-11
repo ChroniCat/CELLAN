@@ -213,6 +213,8 @@ impl SheetApp {
         };
         let table_name = table.map(|t| t.name.clone());
         if self.block_unsynced_filter_edit(range, label) { return None; }
+        let before_filter_dirty = self.wb.sheet(si).filter_dirty;
+        let was_adv = table_name.is_none() && self.wb.has_in_place_advanced_filter(si);
         let Some((before_filter, before_hidden, _)) = self.wb.apply_cell_filter_for_range(
             si,
             range,
@@ -223,7 +225,16 @@ impl SheetApp {
             return None;
         };
         self.clear_notice_tag("filter_err");
-        if !self.record_filter_undo_for_range(label, before_filter, before_hidden, range) { return None; }
+        if !self.record_filter_undo_for_range(
+            label,
+            before_filter,
+            before_hidden,
+            before_filter_dirty,
+            was_adv,
+            range,
+        ) {
+            return None;
+        }
         Some(range)
     }
 

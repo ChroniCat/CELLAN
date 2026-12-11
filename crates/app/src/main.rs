@@ -1735,16 +1735,8 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::recalc_and_broadcast(self, keys);
     }
 
-    fn recalc_filter_hidden(&mut self) {
-        SheetApp::recalc_filter_hidden(self);
-    }
-
     fn recalc_filter_hidden_on(&mut self, sheet_idx: usize) {
         SheetApp::recalc_filter_hidden_on(self, sheet_idx);
-    }
-
-    fn recalc_after_filter_visibility_change(&mut self, sheet_idx: usize) {
-        SheetApp::recalc_after_filter_visibility_change(self, sheet_idx);
     }
 
     fn run_reorder(
@@ -12111,9 +12103,19 @@ impl SheetApp {
         label: &str,
         before: Option<sheetcore::sort_filter::Filter>,
         before_hidden: sheetcore::layout::HiddenIndices,
+        before_filter_dirty: bool,
+        explicit_hidden: bool,
         range: grid::CellRect,
     ) -> bool {
-        structural_ops::record_filter_undo_for_range(self, label, before, before_hidden, range)
+        structural_ops::record_filter_undo_for_range(
+            self,
+            label,
+            before,
+            before_hidden,
+            before_filter_dirty,
+            explicit_hidden,
+            range,
+        )
     }
 
     /// 统一可撤销工作表筛选事务：支持普通自动筛选与原地高级筛选同步、回滚及 Ctrl+Z 恢复。
@@ -12122,6 +12124,7 @@ impl SheetApp {
         label: &str,
         before_filter: Option<sheetcore::sort_filter::Filter>,
         before_hidden: sheetcore::layout::HiddenIndices,
+        before_filter_dirty: bool,
         explicit_hidden: bool,
     ) -> bool {
         structural_ops::record_sheet_filter_undo(
@@ -12129,6 +12132,7 @@ impl SheetApp {
             label,
             before_filter,
             before_hidden,
+            before_filter_dirty,
             explicit_hidden,
         )
     }

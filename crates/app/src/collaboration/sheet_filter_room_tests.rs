@@ -484,7 +484,14 @@ fn collab_sheet_filter_cas_conflict_rollback_prot_denial_and_unsendable_oversize
     assert_eq!(guest.undo.depth(), depth);
     assert_eq!(guest.wb.sheet(0).value(8, 1), Value::Number(900.0));
 
-    // 2. Unsendable oversized criteria rolls back locally before recording undo history.
+    // 2. Unsendable oversized criteria rolls back locally before recording undo history
+    //    AND preserves pre-edit `filter_dirty` so delegated save coverage is never poisoned!
+    guest.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "save baseline so guest sheet filter_dirty is clean",
+        |p| !p[0].wb.dirty && !p[1].wb.dirty && !p[1].wb.sheet(0).filter_dirty,
+    );
     let top_before = guest.undo.top_undo_id();
     let mut huge = guest.wb.sheet(0).ordinary_filter().unwrap().clone();
     huge.allows.insert(
@@ -493,12 +500,21 @@ fn collab_sheet_filter_cas_conflict_rollback_prot_denial_and_unsendable_oversize
             .into_iter()
             .collect(),
     );
+    let before_filter_dirty = guest.wb.sheet(0).filter_dirty;
     let (bf, bh, _) = guest.wb.apply_filter_for_range(0, (0, 0, 5, 2), Some(huge)).unwrap();
     assert!(
-        !guest.record_filter_undo_for_range("超大筛选", bf, bh, (0, 0, 5, 2)),
+        !guest.record_filter_undo_for_range("超大筛选", bf, bh, before_filter_dirty, false, (0, 0, 5, 2)),
         "oversized SheetFilter must fail cleanly and roll back"
     );
     assert_eq!(guest.undo.top_undo_id(), top_before);
+    assert!(
+        !guest.wb.sheet(0).filter_dirty,
+        "failed send rollback must restore clean filter_dirty"
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "failed send rollback on clean sheet must never poison delegated save coverage"
+    );
     assert_eq!(
         guest.wb.sheet(0).ordinary_filter(),
         host.wb.sheet(0).ordinary_filter()
@@ -692,6 +708,76 @@ fn collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo
         &mut [&mut host, &mut guest],
         "redo in-place Advanced Filter re-applies on both peers",
         |p| p.iter().all(|a| a.wb.sheet(0).value(8, 1) == Value::Number(600.0)),
+    );
+
+    // 4. Replacing an active in-place Advanced Filter with ordinary AutoFilter (`start_filter`),
+    //    and Undoing restores the exact in-place Advanced Filter on BOTH peers (A1)!
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.start_filter();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "guest start_filter replaces active in-place Advanced Filter on both peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).ordinary_filter().map(|f| f.range) == Some((0, 0, 5, 2))
+                    && !a.wb.sheet(0).hidden_rows.contains(&2)
+                    && a.wb.sheet(0).hidden_rows.contains(&3)
+                    && !a.wb.sheet(0).hidden_rows.contains(&4)
+                    && a.wb.sheet(0).value(8, 1) == Value::Number(1200.0)
+            })
+        },
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "undoing start_filter restores prior in-place Advanced Filter on both peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).ordinary_filter().is_none()
+                    && a.wb.sheet(0).hidden_rows.contains(&2)
+                    && a.wb.sheet(0).hidden_rows.contains(&3)
+                    && a.wb.sheet(0).hidden_rows.contains(&4)
+                    && a.wb.sheet(0).value(8, 1) == Value::Number(600.0)
+            })
+        },
+    );
+
+    // 5. Concurrent Host in-place Advanced Filter vs Guest stale `start_filter` (C2 CAS):
+    //    First clear AdvFilter so both start with no AdvFilter & no ordinary filter.
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    assert!(guest.clear_filter_criteria(), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "clear AdvFilter before concurrent C2 CAS check",
+        |p| p.iter().all(|a| !a.wb.has_in_place_advanced_filter(0)),
+    );
+    // Host runs in-place Advanced Filter while Guest concurrently runs `start_filter` (without delivery)!
+    host.apply_adv_filter_dlg(&AdvFilterDlg {
+        list_range: "A1:C6".into(),
+        criteria_range: "E1:E2".into(),
+        copy_to: String::new(),
+        in_place: true,
+        unique_only: false,
+        msg: String::new(),
+    })
+    .unwrap();
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.start_filter();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "host in-place Advanced Filter wins CAS over concurrent guest start_filter",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).ordinary_filter().is_none()
+                    && a.wb.sheet(0).hidden_rows.contains(&2)
+                    && a.wb.sheet(0).hidden_rows.contains(&3)
+                    && a.wb.sheet(0).hidden_rows.contains(&4)
+                    && a.wb.sheet(0).value(8, 1) == Value::Number(600.0)
+            }) && p[1].status.contains("已恢复主持人")
+        },
     );
 
     guest.leave_session();

@@ -1004,7 +1004,7 @@ impl SheetApp {
                     after_hidden.as_deref(),
                 ) {
                     self.mark_sheet_filter_synced(sheet);
-                    if vis_changed {
+                    if vis_changed && !snapshot {
                         let scope = self.visibility_scope_for_sheet(sheet);
                         self.finish_post_mutation_effects(&scope, false, true, false, None);
                         if !hosting && shared_cells_only {

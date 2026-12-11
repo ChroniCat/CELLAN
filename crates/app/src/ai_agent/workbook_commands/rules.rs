@@ -363,11 +363,20 @@ impl RulePlan {
                 if app.block_unsynced_filter_edit(rect, "AI 筛选") {
                     return Err(app.status.clone());
                 }
+                let before_filter_dirty = app.wb.sheet(si).filter_dirty;
+                let was_adv = app.wb.has_in_place_advanced_filter(si);
                 let Some((before_filter, hidden, _)) = app.wb.apply_filter_for_range(si, rect, next)
                 else {
                     return Err("无法应用筛选范围".into());
                 };
-                if !app.record_filter_undo_for_range("AI 筛选", before_filter, hidden, rect) {
+                if !app.record_filter_undo_for_range(
+                    "AI 筛选",
+                    before_filter,
+                    hidden,
+                    before_filter_dirty,
+                    was_adv,
+                    rect,
+                ) {
                     return Err(app.status.clone());
                 }
             }

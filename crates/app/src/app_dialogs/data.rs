@@ -1233,6 +1233,7 @@ impl SheetApp {
             }
             let before_filter = self.wb.sheet(si).ordinary_filter().cloned();
             let before_hidden = self.wb.sheet(si).hidden_rows.clone();
+            let before_filter_dirty = self.wb.sheet(si).filter_dirty;
             let (rep, _vis_changed) = self.wb.run_in_place_advanced_filter(
                 si,
                 list_rect,
@@ -1243,6 +1244,7 @@ impl SheetApp {
                 tr("高级筛选", "Advanced Filter"),
                 before_filter,
                 before_hidden,
+                before_filter_dirty,
                 true,
             ) {
                 return Err(self.status.clone());
@@ -2959,6 +2961,7 @@ impl SheetApp {
             let before = next.clone();
             next.clear_col_all(col);
             if next != before {
+                let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
                 else {
@@ -2968,6 +2971,8 @@ impl SheetApp {
                     tr("清除列筛选", "Clear Column Filter"),
                     before_filter,
                     before_hidden,
+                    before_filter_dirty,
+                    false,
                     range,
                 ) {
                     return;
@@ -2997,6 +3002,7 @@ impl SheetApp {
             next.date_groups.remove(&col);
             next.dynamic_filters.remove(&col);
             if next != before {
+                let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
                 else {
@@ -3006,6 +3012,8 @@ impl SheetApp {
                     tr("前N项筛选", "Top N Filter"),
                     before_filter,
                     before_hidden,
+                    before_filter_dirty,
+                    false,
                     range,
                 ) {
                     return;
@@ -3040,6 +3048,7 @@ impl SheetApp {
             next.date_groups.remove(&col);
             next.top_filters.remove(&col);
             if next != before {
+                let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
                 else {
@@ -3049,6 +3058,8 @@ impl SheetApp {
                     tr("动态筛选", "Dynamic Filter"),
                     before_filter,
                     before_hidden,
+                    before_filter_dirty,
+                    false,
                     range,
                 ) {
                     return;
@@ -3079,6 +3090,7 @@ impl SheetApp {
             let before = next.clone();
             next.set_col_colors(col, next_colors);
             if next != before {
+                let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
                 else {
@@ -3088,6 +3100,8 @@ impl SheetApp {
                     tr("按颜色筛选", "Filter by Color"),
                     before_filter,
                     before_hidden,
+                    before_filter_dirty,
+                    false,
                     range,
                 ) {
                     return;
@@ -3129,6 +3143,7 @@ impl SheetApp {
                 }
             }
             if next != before {
+                let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
                 else {
@@ -3138,6 +3153,8 @@ impl SheetApp {
                     tr("自定义筛选", "Custom Filter"),
                     before_filter,
                     before_hidden,
+                    before_filter_dirty,
+                    false,
                     range,
                 ) {
                     return;
@@ -3250,6 +3267,7 @@ impl SheetApp {
                         }
                     }
                     if next != before {
+                        let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                         let Some((before_filter, before_hidden, _)) =
                             self.wb.apply_filter_for_range(si, range, Some(next))
                         else {
@@ -3259,6 +3277,8 @@ impl SheetApp {
                             tr("日期筛选", "Date Filter"),
                             before_filter,
                             before_hidden,
+                            before_filter_dirty,
+                            false,
                             range,
                         ) {
                             return;
@@ -3322,6 +3342,7 @@ impl SheetApp {
                     next.allows.insert(col, allowed);
                 }
                 if next != before {
+                    let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                     let Some((before_filter, before_hidden, _)) =
                         self.wb.apply_filter_for_range(si, range, Some(next))
                     else {
@@ -3331,6 +3352,8 @@ impl SheetApp {
                         tr("自动筛选", "AutoFilter"),
                         before_filter,
                         before_hidden,
+                        before_filter_dirty,
+                        false,
                         range,
                     ) {
                         return;

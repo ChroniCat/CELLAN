@@ -140,7 +140,8 @@ try {
         "table_filters::tests::gen6_in_place_advanced_filter_reapply_clear_and_correction",
         "table_filters::tests::gen6_sheet_filter_undo_redo_cas_and_table_filter_independence",
         "cell_shift_patch::overlay::pivot_overlay_tests::overlay_preserves_sheet_filter_and_in_place_advanced_hidden_rows",
-        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows")
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows",
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
