@@ -11,10 +11,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub use crate::canvas_sync::CanvasObjectsPatch;
+pub use crate::table_sync::{
+    TableIntent, TablePatch, TablePatchError, TablePatchOp, TableRichDelta, TableSheetState,
+};
 use crate::cell_shift_patch::{
     CellShiftPatch, OverlayFilter, valid_link, valid_note, valid_point, valid_rect, valid_thread,
 };
 use crate::model::{Cell, CellRef, InputOrigin, Sheet, SheetVisibility, Value, Workbook};
+use crate::protection::ProtOp;
 use crate::refs::{Axis, AxisMove};
 use crate::style::CellStyle;
 use crate::sync::{Op, ValueWire};
@@ -27,6 +31,7 @@ const MAX_SHEET_TAB_CELLS: usize = 200_000;
 const MAX_SHEET_TAB_MERGES: usize = 65_536;
 const MAX_SHEET_TAB_IMAGES: usize = 512;
 const MAX_SHEET_TAB_AXIS_SIZE: f32 = 100_000.0;
+pub const MAX_DELETE_ROW_INTERVALS: usize = 100_000;
 
 #[inline]
 pub(crate) fn is_shared_defined_name(name: &str) -> bool {
@@ -1676,13 +1681,308 @@ fn simulate_sheet_names(base: &[String], ops: &[SheetTabOp]) -> Option<Vec<Strin
     Some(names)
 }
 
+/// Validate strictly ascending, non-overlapping closed `(lo, hi)` row deletion intervals.
+fn valid_delete_row_intervals_slice(intervals: &[(u32, u32)]) -> bool {
+    if intervals.is_empty() || intervals.len() > MAX_DELETE_ROW_INTERVALS {
+        return false;
+    }
+    let mut prev_hi: Option<u32> = None;
+    let mut total: u64 = 0;
+    for &(lo, hi) in intervals {
+        if lo > hi || hi >= crate::sync::MAX_ROWS {
+            return false;
+        }
+        if let Some(p) = prev_hi
+            && lo <= p
+        {
+            return false;
+        }
+        total = total.saturating_add(u64::from(hi - lo) + 1);
+        prev_hi = Some(hi);
+    }
+    total >= 1 && total < u64::from(crate::sync::MAX_ROWS)
+}
+
+/// Validate protection, pivot partial-slice, and CSE array partial-slice safety across
+/// the union of all discontiguous row intervals on `wb.sheets[sheet]`.
+pub fn validate_delete_row_intervals_on_workbook(
+    wb: &Workbook,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+) -> Result<(), String> {
+    let sh = wb
+        .sheets
+        .get(sheet)
+        .ok_or_else(|| "目标工作表不存在".to_string())?;
+    if !valid_delete_row_intervals_slice(intervals) {
+        return Err("无效的批量删行区间".to_string());
+    }
+    if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet)
+        && !prot.can(ProtOp::DeleteRows)
+    {
+        return Err("工作表已受保护，不允许删除行".to_string());
+    }
+    let del = crate::structural::RowDeleteMap::from_intervals(intervals)
+        .ok_or_else(|| "无效的批量删行区间".to_string())?;
+    let pivot_partial = wb
+        .pivots
+        .iter()
+        .any(|p| p.target_sheet == sheet && del.partially_slices_span(p.rect.0, p.rect.2))
+        || wb
+            .external_pivots
+            .iter()
+            .any(|p| p.sheet_id == sh.identity && del.partially_slices_span(p.rect.0, p.rect.2));
+    if pivot_partial {
+        return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".to_string());
+    }
+    let array_partial = sh
+        .arrays
+        .iter()
+        .any(|&(_, (r1, _, r2, _))| del.partially_slices_span(r1, r2));
+    if array_partial {
+        return Err("不能更改数组公式的一部分".to_string());
+    }
+    Ok(())
+}
+
+/// Portable, host-arbitrated collaborative transaction patch for batched discontiguous
+/// whole-row deletion (e.g., filtered visible-row delete, delete blank rows).
+///
+/// Carries strictly ascending, non-overlapping closed `(lo, hi)` row intervals, applied
+/// atomically in one `O(N log K)` pass across all 16 coordinate participants, `Peer`,
+/// `BaselineBook`, and `LockTable`. Non-reversible in collaboration (`is_reversible() == false`,
+/// matching single-interval `Structural::DeleteRows`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRowIntervalsPatch {
+    pub sheet: usize,
+    pub sheet_names: Vec<(usize, String)>,
+    /// Strictly ascending, non-overlapping closed `(lo, hi)` row intervals (`lo <= hi < MAX_ROWS`).
+    pub delete_row_intervals: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl DeleteRowIntervalsPatch {
+    /// Prepare a validated, adjacent-coalesced `DeleteRowIntervalsPatch` on `wb`.
+    pub fn prepare(
+        wb: &Workbook,
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+        label: Option<String>,
+    ) -> Result<Self, String> {
+        if !valid_delete_row_intervals_slice(&intervals) {
+            return Err("无效的批量删行区间".to_string());
+        }
+        // Coalesce adjacent closed intervals (e.g., (2,2) + (3,4) -> (2,4)) for compact wire payload.
+        let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+        for (lo, hi) in intervals {
+            if let Some(last) = coalesced.last_mut()
+                && lo == last.1.saturating_add(1)
+            {
+                last.1 = hi;
+            } else {
+                coalesced.push((lo, hi));
+            }
+        }
+        validate_delete_row_intervals_on_workbook(wb, sheet, &coalesced)?;
+        let sheet_names = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.name.clone()))
+            .collect();
+        let clean_label = label.unwrap_or_default();
+        if clean_label.len() > crate::sync::MAX_SHORT_TEXT {
+            return Err("批量删行标签过长".to_string());
+        }
+        let patch = Self {
+            sheet,
+            sheet_names,
+            delete_row_intervals: coalesced,
+            label: clean_label,
+        };
+        if !patch.can_install(wb) {
+            return Err("目标工作表结构无效，无法批量删除行".to_string());
+        }
+        Ok(patch)
+    }
+
+    /// Host/client full validation against live `wb` (sheet names, intervals, `ProtOp::DeleteRows`,
+    /// pivot partial-slice, and CSE array partial-slice).
+    pub fn validate(&self, wb: &Workbook) -> Result<(), String> {
+        if !self.can_install(wb) {
+            return Err("目标工作表结构已变更，无法批量删除行".to_string());
+        }
+        validate_delete_row_intervals_on_workbook(wb, self.sheet, &self.delete_row_intervals)
+    }
+
+    #[inline]
+    pub fn sheet(&self) -> usize {
+        self.sheet
+    }
+
+    #[inline]
+    pub fn sheet_name(&self) -> &str {
+        self.sheet_names
+            .iter()
+            .find(|(i, _)| *i == self.sheet)
+            .map_or("", |(_, n)| n.as_str())
+    }
+
+    #[inline]
+    pub fn intervals(&self) -> &[(u32, u32)] {
+        &self.delete_row_intervals
+    }
+
+    /// `(start_row, count)` pairs in ascending order.
+    pub fn start_count_pairs(&self) -> Vec<(u32, u32)> {
+        self.delete_row_intervals
+            .iter()
+            .map(|&(lo, hi)| (lo, hi - lo + 1))
+            .collect()
+    }
+
+    #[inline]
+    pub fn min_start_row(&self) -> u32 {
+        self.delete_row_intervals.first().map_or(0, |&(lo, _)| lo)
+    }
+
+    #[inline]
+    pub fn total_rows(&self) -> u32 {
+        self.delete_row_intervals
+            .iter()
+            .fold(0u32, |acc, &(lo, hi)| acc.saturating_add(hi - lo + 1))
+    }
+
+    /// Equivalent reverse-order (bottom-to-top) single `Structural::DeleteRows` steps.
+    pub fn structural_steps_rev(&self) -> Vec<crate::structural::Structural> {
+        self.delete_row_intervals
+            .iter()
+            .rev()
+            .map(|&(lo, hi)| crate::structural::Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub fn is_reversible(&self) -> bool {
+        false
+    }
+
+    pub fn map_row(&self, row: u32) -> Option<u32> {
+        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)?.map(row)
+    }
+
+    pub fn map_range(&self, r1: u32, r2: u32) -> Option<(u32, u32)> {
+        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)?
+            .map_range(r1, r2)
+    }
+
+    pub fn map_merge_rect(
+        &self,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+    ) -> Option<(u32, u32, u32, u32)> {
+        let (nr1, nr2) = self.map_range(r1, r2)?;
+        (nr2 > nr1 || c2 > c1).then_some((nr1, c1, nr2, c2))
+    }
+
+    pub fn map_freeze_or_clamp(&self, row: u32) -> u32 {
+        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)
+            .map_or(row, |del| del.map_freeze_or_clamp(row))
+    }
+
+    pub fn rewrite_formula_for_source(
+        &self,
+        formula: &str,
+        own_sheet: &str,
+        target_sheet: &str,
+        biff8: bool,
+    ) -> String {
+        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals).map_or_else(
+            || formula.to_string(),
+            |del| del.rewrite_formula_for_source(formula, own_sheet, target_sheet, biff8),
+        )
+    }
+
+    pub fn target_sheet(&self) -> usize {
+        self.sheet
+    }
+
+    pub fn referenced_sheets(&self) -> Vec<usize> {
+        let mut sheets: Vec<usize> = self.sheet_names.iter().map(|(i, _)| *i).collect();
+        if !sheets.contains(&self.sheet) {
+            sheets.push(self.sheet);
+        }
+        sheets.sort_unstable();
+        sheets.dedup();
+        sheets
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.delete_row_intervals.is_empty()
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        self.sheet < crate::sync::MAX_SHEET_INDEX
+            && self.label.len() <= crate::sync::MAX_SHORT_TEXT
+            && valid_sheet_name_table(&self.sheet_names)
+            && self.sheet_names.iter().any(|(i, _)| *i == self.sheet)
+            && valid_delete_row_intervals_slice(&self.delete_row_intervals)
+    }
+
+    pub fn can_install(&self, wb: &Workbook) -> bool {
+        self.wire_valid()
+            && wb.sheets.get(self.sheet).is_some()
+            && self.sheet_names.len() == wb.sheets.len()
+            && self
+                .sheet_names
+                .iter()
+                .all(|(i, name)| wb.sheets.get(*i).is_some_and(|s| s.name == *name))
+    }
+
+    pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
+        self.matches(wb, true).then(|| self.clone())
+    }
+
+    pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+        forward && self.validate(wb).is_ok()
+    }
+
+    pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
+        self.matches(wb, forward)
+    }
+
+    pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
+        self.matches(wb, forward) && self.apply_committed(wb, forward)
+    }
+
+    pub fn apply_committed(&self, wb: &mut Workbook, forward: bool) -> bool {
+        if !forward || !self.can_install(wb) {
+            return false;
+        }
+        crate::structural::delete_row_intervals_wb(wb, self.sheet, &self.delete_row_intervals);
+        wb.dirty = true;
+        true
+    }
+
+    pub fn label(&self) -> &str {
+        if self.label.is_empty() {
+            "批量删除行"
+        } else {
+            &self.label
+        }
+    }
+}
+
 /// Explicitly tagged wire payload for `Msg::RoomTx*` collaborative transaction
 /// frames.
 ///
 /// Mirrors [`TxPatch`] with an explicit `"kind"` discriminator on the wire so
 /// `DefinedNames`, `AxisPermute`, `CellShift`, `ConditionalPaste`, `SheetTab`,
-/// and `CanvasObjects` payloads are unambiguously framed while leaving legacy
-/// `Msg::CellShift*` frames untouched.
+/// `CanvasObjects`, `Table`, and `DeleteRowIntervals` payloads are unambiguously
+/// framed while leaving legacy `Msg::CellShift*` frames untouched.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RoomTxPatch {
@@ -1692,6 +1992,8 @@ pub enum RoomTxPatch {
     CellShift(CellShiftPatch),
     SheetTab(SheetTabPatch),
     CanvasObjects(CanvasObjectsPatch),
+    Table(TablePatch),
+    DeleteRowIntervals(DeleteRowIntervalsPatch),
 }
 
 impl From<DefinedNamesPatch> for RoomTxPatch {
@@ -1724,6 +2026,18 @@ impl From<CanvasObjectsPatch> for RoomTxPatch {
     }
 }
 
+impl From<TablePatch> for RoomTxPatch {
+    fn from(patch: TablePatch) -> Self {
+        Self::Table(patch)
+    }
+}
+
+impl From<DeleteRowIntervalsPatch> for RoomTxPatch {
+    fn from(patch: DeleteRowIntervalsPatch) -> Self {
+        Self::DeleteRowIntervals(patch)
+    }
+}
+
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
@@ -1733,6 +2047,8 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
             TxPatch::SheetTab(p) => Self::SheetTab(p),
             TxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
+            TxPatch::Table(p) => Self::Table(p),
+            TxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
         }
     }
 }
@@ -1746,6 +2062,8 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
             RoomTxPatch::SheetTab(p) => Self::SheetTab(p),
             RoomTxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
+            RoomTxPatch::Table(p) => Self::Table(p),
+            RoomTxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
         }
     }
 }
@@ -1790,6 +2108,20 @@ impl RoomTxPatch {
         }
     }
 
+    pub fn as_table(&self) -> Option<&TablePatch> {
+        match self {
+            Self::Table(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn as_delete_row_intervals(&self) -> Option<&DeleteRowIntervalsPatch> {
+        match self {
+            Self::DeleteRowIntervals(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn to_tx_patch(&self) -> TxPatch {
         TxPatch::from(self.clone())
     }
@@ -1815,6 +2147,12 @@ impl RoomTxPatch {
         matches!(self, Self::CanvasObjects(_))
     }
 
+    /// True for Batch 2 peer-equality transaction patches (`Table`, `DeleteRowIntervals`),
+    /// gated on Protocol Gen 6 (`PROTOCOL_GEN_PEER_EQ_META`).
+    pub fn needs_peer_eq_gen6(&self) -> bool {
+        matches!(self, Self::Table(_) | Self::DeleteRowIntervals(_))
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         self.cell_op_count_for_phase(true)
@@ -1833,7 +2171,8 @@ impl RoomTxPatch {
                 }
             }
             Self::CanvasObjects(p) => p.cell_op_count_for_phase(forward),
-            Self::DefinedNames(_) | Self::AxisPermute(_) => 0,
+            Self::Table(p) => p.cell_op_count_for_phase(forward),
+            Self::DefinedNames(_) | Self::AxisPermute(_) | Self::DeleteRowIntervals(_) => 0,
         }
     }
 
@@ -1845,6 +2184,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.target_sheet(),
             Self::SheetTab(p) => p.target_sheet(),
             Self::CanvasObjects(p) => p.target_sheet(),
+            Self::Table(p) => p.target_sheet(),
+            Self::DeleteRowIntervals(p) => p.target_sheet(),
         }
     }
 
@@ -1856,6 +2197,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.referenced_sheets(),
             Self::SheetTab(p) => p.referenced_sheets(),
             Self::CanvasObjects(p) => p.referenced_sheets(),
+            Self::Table(p) => p.referenced_sheets(),
+            Self::DeleteRowIntervals(p) => p.referenced_sheets(),
         }
     }
 
@@ -1867,6 +2210,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.wire_valid(),
             Self::SheetTab(p) => p.wire_valid(),
             Self::CanvasObjects(p) => p.wire_valid(),
+            Self::Table(p) => p.wire_valid(),
+            Self::DeleteRowIntervals(p) => p.wire_valid(),
         }
     }
 
@@ -1878,6 +2223,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.can_install(wb),
             Self::SheetTab(p) => p.can_install(wb),
             Self::CanvasObjects(p) => p.can_install(wb),
+            Self::Table(p) => p.can_install(wb),
+            Self::DeleteRowIntervals(p) => p.can_install(wb),
         }
     }
 
@@ -1889,6 +2236,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
             Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
             Self::CanvasObjects(p) => p.canonical_forward(wb).map(Self::CanvasObjects),
+            Self::Table(p) => p.canonical_forward(wb).map(Self::Table),
+            Self::DeleteRowIntervals(p) => p.canonical_forward(wb).map(Self::DeleteRowIntervals),
         }
     }
 
@@ -1900,6 +2249,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.matches(wb, forward),
             Self::SheetTab(p) => p.matches(wb, forward),
             Self::CanvasObjects(p) => p.matches(wb, forward),
+            Self::Table(p) => p.matches(wb, forward),
+            Self::DeleteRowIntervals(p) => p.matches(wb, forward),
         }
     }
 
@@ -1911,6 +2262,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.matches_replica(wb, forward),
             Self::SheetTab(p) => p.matches_replica(wb, forward),
             Self::CanvasObjects(p) => p.matches_replica(wb, forward),
+            Self::Table(p) => p.matches_replica(wb, forward),
+            Self::DeleteRowIntervals(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -1922,6 +2275,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.apply(wb, forward),
             Self::SheetTab(p) => p.apply(wb, forward),
             Self::CanvasObjects(p) => p.apply(wb, forward),
+            Self::Table(p) => p.apply(wb, forward),
+            Self::DeleteRowIntervals(p) => p.apply(wb, forward),
         }
     }
 
@@ -1933,6 +2288,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.apply_committed(wb, forward),
             Self::SheetTab(p) => p.apply_committed(wb, forward),
             Self::CanvasObjects(p) => p.apply_committed(wb, forward),
+            Self::Table(p) => p.apply_committed(wb, forward),
+            Self::DeleteRowIntervals(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -1943,6 +2300,8 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.label(),
             Self::SheetTab(p) => p.label(),
             Self::CanvasObjects(p) => p.label(),
+            Self::Table(p) => p.label(),
+            Self::DeleteRowIntervals(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -1961,6 +2320,8 @@ impl RoomTxPatch {
             Self::CellShift(p) => p.is_empty(),
             Self::SheetTab(p) => p.is_empty(),
             Self::CanvasObjects(p) => p.is_empty(),
+            Self::Table(p) => p.is_empty(),
+            Self::DeleteRowIntervals(p) => p.is_empty(),
         }
     }
 }
@@ -2269,5 +2630,298 @@ mod sheet_tab_tests {
             base.sheets[0].get(0, 0).and_then(|c| c.formula.as_deref().map(str::to_string)).as_deref(),
             Some("=#REF!*2")
         );
+    }
+
+    #[test]
+    fn delete_row_intervals_patch_validation_wire_roundtrip_and_offline_undo_redo() {
+        use crate::model::CellRef;
+        use crate::protection::SheetProtection;
+        use crate::table::Table;
+        use crate::tx::{TxIntent, TxPatch, WorkbookTx};
+        use crate::undo::UndoStack;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        for r in 0..8u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 10.0),
+                    formula: None,
+                },
+            );
+        }
+        // Formula on row 7 referencing rows 1..=7, plus cross-sheet formula on Sheet2.
+        wb.sheets[0].set(
+            7,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=SUM(A2:A7)+A5")),
+            },
+        );
+        // Table with calculated_column referencing a shifted row.
+        wb.sheets[0].tables.push(Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 6, 1),
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            columns: vec!["Val".into(), "Calc".into()],
+            column_ids: vec![1, 2],
+            totals_fns: vec!["none".into(), "none".into()],
+            calculated_columns: std::collections::BTreeMap::from([("Calc".into(), "=A8*2".into())]),
+            filter: None,
+        });
+        let mut s2 = Sheet::new("Report");
+        s2.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=Data!A5+Data!A8")),
+            },
+        );
+        wb.sheets.push(s2);
+
+        // 1. Reject invalid / unsorted / overlapping / empty / out-of-bounds intervals.
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![], None).is_err());
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(4, 2)], None).is_err());
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(4, 4), (2, 2)], None).is_err());
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(2, 4), (4, 5)], None).is_err());
+        assert!(
+            DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(crate::sync::MAX_ROWS, crate::sync::MAX_ROWS)], None)
+                .is_err()
+        );
+
+        // 2. Reject protected sheet without DeleteRows.
+        wb.sheets[0].protection = Some(SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(1, 1), (3, 3)], None).is_err());
+        wb.sheets[0].protection = None;
+
+        // 3. Reject partial slice of CSE array, allow full deletion or untouched array.
+        wb.sheets[0].arrays.push((CellRef::new(2, 3), (2, 3, 4, 3)));
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(1, 2), (5, 5)], None).is_err());
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(2, 4)], None).is_ok());
+        wb.sheets[0].arrays.clear();
+
+        // 4. Reject partial slice of pivot table across union of intervals; allow full delete.
+        wb.pivots.push(crate::pivot_engine::PivotTableModel {
+            id: 1,
+            name: "Pivot1".into(),
+            source_sheet: "Data".into(),
+            source_sheet_id: Some(wb.sheets[0].identity),
+            target_sheet: 0,
+            anchor: (2, 5),
+            rect: (2, 5, 5, 6),
+            spec: crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 1, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: crate::pivot_multi::PivotLayout::default(),
+            },
+            options: crate::pivot_engine::PivotTableOptions::default(),
+            last_source_rev: 0,
+            imported_part: None,
+            imported_cache: None,
+            source_name: None,
+            modified: false,
+            preserved_formats_xml: None,
+            preserved_cf_xml: None,
+            preserved_chart_formats_xml: None,
+            last_meta: crate::pivot_engine::PivotGridMeta::default(),
+        });
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(1, 2), (4, 4)], None).is_err());
+        assert!(DeleteRowIntervalsPatch::prepare(&wb, 0, vec![(2, 3), (4, 5)], None).is_ok());
+        wb.pivots.clear();
+
+        // 5. Adjacent intervals coalesce; untagged TxPatch & tagged RoomTxPatch roundtrip cleanly.
+        let patch = DeleteRowIntervalsPatch::prepare(
+            &wb,
+            0,
+            vec![(1, 1), (2, 2), (5, 5)],
+            Some("删除筛选行".into()),
+        )
+        .unwrap();
+        assert_eq!(patch.intervals(), &[(1, 2), (5, 5)]);
+        assert_eq!(patch.min_start_row(), 1);
+        assert_eq!(patch.total_rows(), 3);
+        assert!(!patch.is_reversible());
+        assert!(!patch.matches(&wb, false));
+
+        let tx_patch = TxPatch::DeleteRowIntervals(patch.clone());
+        let tx_back: TxPatch =
+            serde_json::from_str(&serde_json::to_string(&tx_patch).unwrap()).unwrap();
+        assert_eq!(tx_back, tx_patch);
+
+        let room_patch = RoomTxPatch::DeleteRowIntervals(patch.clone());
+        assert!(room_patch.needs_peer_eq_gen6());
+        assert_eq!(room_patch.cell_op_count_for_phase(true), 0);
+        let room_back: RoomTxPatch =
+            serde_json::from_str(&serde_json::to_string(&room_patch).unwrap()).unwrap();
+        assert_eq!(room_back, room_patch);
+
+        // 6. Verify single-pass delete_row_intervals_wb matches bottom-to-top apply_structural_wb,
+        //    including table `calculated_columns` rewrite!
+        let mut seq_wb = wb.clone();
+        for step in patch.structural_steps_rev() {
+            crate::structural::apply_structural_wb(&mut seq_wb, 0, &step);
+        }
+        let mut batch_wb = wb.clone();
+        assert!(patch.apply(&mut batch_wb, true));
+        for r in 0..8 {
+            assert_eq!(batch_wb.sheets[0].value(r, 0), seq_wb.sheets[0].value(r, 0));
+            assert_eq!(
+                batch_wb.sheets[0].formula_of(r, 1),
+                seq_wb.sheets[0].formula_of(r, 1)
+            );
+        }
+        assert_eq!(
+            batch_wb.sheets[1].formula_of(0, 0),
+            seq_wb.sheets[1].formula_of(0, 0)
+        );
+        assert_eq!(
+            batch_wb.sheets[0].tables[0].calculated_columns,
+            seq_wb.sheets[0].tables[0].calculated_columns
+        );
+        // Calculated-column formula is stored relative to the first data row (old row 1 -> old row 3,
+        // pre_delta = +2: A8 -> A10, then 3 deleted rows above -> A7).
+        assert_eq!(
+            batch_wb.sheets[0].tables[0].calculated_columns.get("Calc").map(String::as_str),
+            Some("=A7*2")
+        );
+
+        // 7. Verify offline WorkbookTx::execute(TxIntent::DeleteRowIntervals) + 1-step Undo/Redo!
+        let mut off_wb = wb.clone();
+        let mut undo = UndoStack::new();
+        let commit = WorkbookTx::execute(
+            &mut off_wb,
+            TxIntent::from_delete_row_intervals(0, vec![(1, 2), (5, 5)]),
+            (0, 1, 0),
+        )
+        .unwrap();
+        undo.push_tx(commit);
+        assert_eq!(off_wb.sheets[0].value(1, 0), Value::Number(40.0)); // old row 3
+        assert_eq!(off_wb.sheets[0].value(2, 0), Value::Number(50.0)); // old row 4
+        assert_eq!(off_wb.sheets[0].value(3, 0), Value::Number(70.0)); // old row 6
+        assert_eq!(off_wb.sheets[0].value(4, 0), Value::Number(80.0)); // old row 7
+        assert_eq!(off_wb.sheets[1].formula_of(0, 0), Some("=Data!A3+Data!A5"));
+
+        // Undo restores ALL surviving & deleted rows, table, and cross-sheet formulas losslessly!
+        assert!(undo.undo_workbook(&mut off_wb, |_, _, _, _| true).is_some());
+        for r in 0..8 {
+            assert_eq!(off_wb.sheets[0].value(r, 0), wb.sheets[0].value(r, 0));
+        }
+        assert_eq!(off_wb.sheets[0].formula_of(7, 1), Some("=SUM(A2:A7)+A5"));
+        assert_eq!(off_wb.sheets[1].formula_of(0, 0), Some("=Data!A5+Data!A8"));
+        assert_eq!(
+            off_wb.sheets[0].tables[0].calculated_columns.get("Calc").map(String::as_str),
+            Some("=A8*2")
+        );
+
+        // Redo re-applies cleanly!
+        assert!(undo.redo_workbook(&mut off_wb, |_, _, _, _| true).is_some());
+        assert_eq!(off_wb.sheets[0].value(1, 0), Value::Number(40.0));
+        assert_eq!(off_wb.sheets[0].value(4, 0), Value::Number(80.0));
+        assert_eq!(off_wb.sheets[1].formula_of(0, 0), Some("=Data!A3+Data!A5"));
+    }
+
+    #[test]
+    fn sync_delete_row_intervals_matches_reverse_structural_across_peer_baseline_and_locks() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S1".into();
+        for r in 0..10u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        wb.sheets[0].set(
+            9,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=A4+A8+SUM(A2:A9)")),
+            },
+        );
+        let mut s2 = Sheet::new("S2");
+        s2.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=S1!A4+S1!A10")),
+            },
+        );
+        wb.sheets.push(s2);
+        let names = vec!["S1".to_string(), "S2".to_string()];
+        let intervals = vec![(1, 2), (5, 6)];
+
+        let mut peer_batch = Peer::new(1);
+        peer_batch.seed_workbook(&wb);
+        // Add an overlay edit on a surviving row (row 8) and a cross-sheet formula edit.
+        peer_batch.local_set(
+            0,
+            8,
+            2,
+            &Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=A4+A10")),
+            },
+        );
+        let mut peer_seq = Peer::new(1);
+        peer_seq.seed_workbook(&wb);
+        peer_seq.local_set(
+            0,
+            8,
+            2,
+            &Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=A4+A10")),
+            },
+        );
+
+        peer_batch.delete_row_intervals_with_formulas(&names, 0, &intervals);
+        for &(lo, hi) in intervals.iter().rev() {
+            peer_seq.shift_structural_with_formulas(
+                &names,
+                0,
+                &crate::structural::Structural::DeleteRows {
+                    at: lo,
+                    n: hi - lo + 1,
+                },
+            );
+        }
+
+        let snap_batch = peer_batch.snapshot();
+        let snap_seq = peer_seq.snapshot();
+        assert_eq!(snap_batch.len(), snap_seq.len());
+        for (a, b) in snap_batch.iter().zip(&snap_seq) {
+            assert_eq!((a.sheet, a.row, a.col, &a.value, &a.formula), (b.sheet, b.row, b.col, &b.value, &b.formula));
+        }
+
+        // LockTable conflict & shift checks.
+        let mut locks = LockTable::default();
+        locks.request(0, 0, 0, 2, "Guest", 100); // row 0 < min_start_row (1): safe!
+        assert!(locks.conflicts_delete_row_intervals(0, &intervals, 1, 150).is_none());
+        locks.request(0, 7, 1, 2, "Guest", 100); // row 7 >= min_start_row (1): conflicts!
+        assert!(locks.conflicts_delete_row_intervals(0, &intervals, 1, 150).is_some());
+        assert!(locks.conflicts_delete_row_intervals(0, &intervals, 2, 150).is_none());
+        locks.request(0, 2, 0, 3, "Other", 100); // inside deleted interval (1..=2)
+        locks.shift_delete_row_intervals(0, &intervals);
+        assert!(locks.holder(0, 0, 0).is_some()); // untouched
+        assert!(locks.holder(0, 2, 0).is_none()); // deleted
+        assert!(locks.holder(0, 3, 1).is_some()); // old row 7 -> 7 - 4 = 3!
     }
 }

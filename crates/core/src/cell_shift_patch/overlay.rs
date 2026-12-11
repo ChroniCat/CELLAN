@@ -46,7 +46,7 @@ fn is_zero_crop(v: &[f32; 4]) -> bool {
     v.iter().all(|x| *x == 0.0)
 }
 
-fn valid_excel_label(s: &str) -> bool {
+pub(crate) fn valid_excel_label(s: &str) -> bool {
     s.len() <= MAX_EXCEL_LABEL_BYTES && s.chars().count() <= MAX_EXCEL_LABEL_CHARS
 }
 
@@ -180,7 +180,7 @@ fn sanitize_page_setup(src: &PageSetup) -> PageSetup {
     p
 }
 
-pub(super) fn valid_table(t: &Table) -> bool {
+pub(crate) fn valid_table(t: &Table) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     let max_cols = crate::sync::MAX_COLS as usize;
     valid_rect(&t.range)

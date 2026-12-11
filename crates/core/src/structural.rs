@@ -3260,6 +3260,16 @@ impl RowDeleteMap {
     /// contiguous runs of intervals that do not contain any row token mentioned in `formula`.
     /// Pre-checks row bounds before allocating any `Shift` / `String`.
     pub(crate) fn rewrite_formula(&self, formula: &str, own_sheet: &str, target_sheet: &str) -> String {
+        self.rewrite_formula_for_source(formula, own_sheet, target_sheet, false)
+    }
+
+    pub(crate) fn rewrite_formula_for_source(
+        &self,
+        formula: &str,
+        own_sheet: &str,
+        target_sheet: &str,
+        biff8: bool,
+    ) -> String {
         if !crate::transform::formula_may_be_affected_from(
             formula,
             crate::refs::Axis::Row,
@@ -3284,9 +3294,39 @@ impl RowDeleteMap {
         for &(at, n) in steps.iter().rev() {
             sh.at = at;
             sh.n = n;
-            cur = crate::refs::rewrite(&cur, &sh);
+            cur = crate::refs::rewrite_cell_for_source(&cur, &sh, biff8);
         }
         cur
+    }
+
+    /// True iff `[r1, r2]` has some rows deleted and some rows surviving (partial slice).
+    pub(crate) fn partially_slices_span(&self, r1: u32, r2: u32) -> bool {
+        let (lo, hi) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+        match self.map_range(lo, hi) {
+            None => false, // wholly deleted
+            Some((nr1, nr2)) => {
+                // Intact iff no row inside [lo, hi] was deleted (span length unchanged and lo survived).
+                !(nr2 - nr1 == hi - lo && self.map(lo) == Some(nr1))
+            }
+        }
+    }
+
+    /// Find the smallest pre-delete row `old` such that `self.map(old) == Some(new)` in `O(log K)`.
+    pub(crate) fn inverse_map(&self, new: u32) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.intervals.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let pre_deleted = self.prefix_deleted[mid];
+            let interval_start_after = self.intervals[mid].0 - pre_deleted;
+            if interval_start_after <= new {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let old = new.checked_add(self.prefix_deleted[lo])?;
+        (old < crate::sync::MAX_ROWS && self.map(old) == Some(new)).then_some(old)
     }
 }
 
@@ -3874,14 +3914,66 @@ pub fn delete_row_intervals_wb(
         }
     }
 
+    let biff8 = wb.biff8_source.is_some();
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
         let own_name = sheet.name.clone();
         let foreign = (!own_name.eq_ignore_ascii_case(&target_name)).then_some(target_name.as_str());
         let changed = sheet.cells_mut().rewrite_formulas_parallel(foreign, |old| {
-            let new = del_map.rewrite_formula(old, &own_name, &target_name);
+            let new = del_map.rewrite_formula_for_source(old, &own_name, &target_name, biff8);
             (new != old).then(|| new.into())
         });
         sheet.edited |= changed;
+
+        if !sheet.tables.is_empty() {
+            let translate = |text: &str, dr: i64| {
+                crate::refs::rewrite(
+                    text,
+                    &crate::refs::Shift {
+                        translate: Some((dr, 0)),
+                        own_sheet: own_name.clone(),
+                        target_sheet: own_name.clone(),
+                        ..Default::default()
+                    },
+                )
+            };
+            for table in &mut sheet.tables {
+                if table.calculated_columns.is_empty() {
+                    continue;
+                }
+                let (top, _, _, _) = table.range;
+                let first = top + u32::from(table.header_row);
+                let mut pre_delta = 0i64;
+                let mut post_delta = 0i64;
+                if own_name.eq_ignore_ascii_case(&target_name)
+                    && let Some(old_top) = del_map.inverse_map(top)
+                {
+                    let old_first = old_top + u32::from(table.header_row);
+                    if let Some(prior) = del_map.inverse_map(first) {
+                        pre_delta = i64::from(prior) - i64::from(old_first);
+                    } else if let Some(mapped) = del_map.map(old_first) {
+                        post_delta = i64::from(first) - i64::from(mapped);
+                    }
+                }
+                for name in &table.columns {
+                    let Some(formula) = table.calculated_columns.get_mut(name) else {
+                        continue;
+                    };
+                    let source = if pre_delta == 0 {
+                        std::borrow::Cow::Borrowed(formula.as_str())
+                    } else {
+                        std::borrow::Cow::Owned(translate(formula, pre_delta))
+                    };
+                    let mut next = del_map.rewrite_formula(&source, &own_name, &target_name);
+                    if post_delta != 0 {
+                        next = translate(&next, post_delta);
+                    }
+                    if *formula != next {
+                        *formula = next;
+                        sheet.tables_dirty = true;
+                    }
+                }
+            }
+        }
 
         if si != sheet_idx && !sheet.hyperlinks.is_empty() {
             let mut updates: Vec<((u32, u32), String)> = Vec::new();
@@ -4073,6 +4165,7 @@ pub fn delete_row_intervals_wb(
             return true;
         }
         let Some(new_rect) = map_rect(p.rect) else {
+            wb.pivots_removed_parts.push(p.part.clone());
             return false;
         };
         p.rect = new_rect;

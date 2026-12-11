@@ -3028,6 +3028,47 @@ impl TxAction {
                     true,
                 ))
             }
+            TxDelta::Table { patch, sheet_ids } => {
+                if sheet_ids
+                    .iter()
+                    .any(|&(idx, id)| wb.sheets.get(idx).is_none_or(|s| s.identity != id))
+                    || !patch.matches(wb, redo)
+                    || patch.check_protection_and_conflicts(wb, redo).is_err()
+                {
+                    return None;
+                }
+                let deltas = patch.apply_committed_with_deltas(wb, redo, true)?;
+                let mut touched = Vec::with_capacity(deltas.len());
+                let mut style_changes = Vec::new();
+                for d in &deltas {
+                    touched.push((d.sheet, d.row, d.col));
+                    if d.before_style != d.after_style {
+                        style_changes.push((d.sheet, d.row, d.col));
+                    }
+                }
+                let total_touched = touched.len();
+                let needs_recalc = patch.needs_recalc();
+                let any_input = patch.cells().iter().any(|c| c.changes_input());
+                let style_only = !needs_recalc && !any_input && patch.rich.is_empty();
+                Some((
+                    Applied {
+                        touched,
+                        style_changes,
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only,
+                    },
+                    needs_recalc,
+                ))
+            }
             TxDelta::SparseShift { .. }
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
@@ -6405,6 +6446,11 @@ impl UndoStack {
                     std::mem::size_of::<(String, Option<usize>, String)>() + n.len() + f.len()
                 })
                 .sum(),
+            TxDelta::Table { patch, .. } => {
+                let mut bytes = CountBytes(0);
+                let _ = serde_json::to_writer(&mut bytes, &**patch);
+                bytes.0
+            }
         }
     }
 
@@ -7008,6 +7054,8 @@ impl UndoStack {
             crate::tx::TxPatch::CanvasObjects(p) => p
                 .embed_cell_coord()
                 .unwrap_or((p.target_sheet(), 0, 0)),
+            crate::tx::TxPatch::Table(p) => (p.target_sheet(), p.affected_range.0, p.affected_range.1),
+            crate::tx::TxPatch::DeleteRowIntervals(p) => (p.target_sheet(), p.min_start_row(), 0),
         };
         self.push_tx_delta(
             label,
@@ -7059,9 +7107,15 @@ impl UndoStack {
                     ..
                 }
             )) if (!offline || !*ownership_conflict)
-                && if matches!(&**patch, crate::tx::TxPatch::SheetTab(_)) {
+                && if matches!(
+                    &**patch,
+                    crate::tx::TxPatch::SheetTab(_) | crate::tx::TxPatch::DeleteRowIntervals(_)
+                ) {
                     patch.matches(wb, redo)
-                } else if matches!(&**patch, crate::tx::TxPatch::CanvasObjects(_)) {
+                } else if matches!(
+                    &**patch,
+                    crate::tx::TxPatch::CanvasObjects(_) | crate::tx::TxPatch::Table(_)
+                ) {
                     sheet_ids
                         .iter()
                         .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
@@ -7100,6 +7154,13 @@ impl UndoStack {
                         .cells
                         .get(&coord)
                         .is_some_and(|op| op.site != site);
+                } else if let Some(tb) = patch.as_table() {
+                    let site = action.by_site;
+                    *ownership_conflict = tb.cells().iter().any(|c| {
+                        peer.cells
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_some_and(|op| op.site != site)
+                    });
                 }
             }
         }
@@ -7518,10 +7579,30 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.done.last(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::DefinedNames { .. }, .. }))
+            Some(Entry::Tx(
+                _,
+                TxAction {
+                    delta: crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. },
+                    ..
+                }
+            ))
         ) {
             if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
+                self.done.last()
+            {
+                let blank = Cell::default();
+                for c in patch.cells() {
+                    let sh = wb.sheets.get(c.sheet)?;
+                    let live = sh.authored_input(c.row, c.col);
+                    let cur = live.as_deref().unwrap_or(&blank);
+                    if !guard(c.sheet, c.row, c.col, cur) {
+                        return None;
+                    }
+                }
             }
             let Some(Entry::Tx(_, action)) = self.done.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
@@ -7598,10 +7679,30 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.undone.last(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::DefinedNames { .. }, .. }))
+            Some(Entry::Tx(
+                _,
+                TxAction {
+                    delta: crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. },
+                    ..
+                }
+            ))
         ) {
             if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
+                self.undone.last()
+            {
+                let blank = Cell::default();
+                for c in patch.cells() {
+                    let sh = wb.sheets.get(c.sheet)?;
+                    let live = sh.authored_input(c.row, c.col);
+                    let cur = live.as_deref().unwrap_or(&blank);
+                    if !guard(c.sheet, c.row, c.col, cur) {
+                        return None;
+                    }
+                }
             }
             let Some(Entry::Tx(_, action)) = self.undone.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
@@ -7686,7 +7787,8 @@ impl UndoStack {
                     _,
                     TxAction {
                         delta: crate::tx::TxDelta::RoomPatch { .. }
-                            | crate::tx::TxDelta::DefinedNames { .. },
+                            | crate::tx::TxDelta::DefinedNames { .. }
+                            | crate::tx::TxDelta::Table { .. },
                         ..
                     }
                 ))
@@ -7955,7 +8057,8 @@ impl UndoStack {
                     _,
                     TxAction {
                         delta: crate::tx::TxDelta::RoomPatch { .. }
-                            | crate::tx::TxDelta::DefinedNames { .. },
+                            | crate::tx::TxDelta::DefinedNames { .. }
+                            | crate::tx::TxDelta::Table { .. },
                         ..
                     }
                 ))

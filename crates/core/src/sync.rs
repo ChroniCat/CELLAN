@@ -1165,6 +1165,46 @@ impl LockTable {
         }
     }
 
+    /// 检查批量删除不连续行区间是否会删除或平移其他站点正持有的活跃编辑租约（任何 `row >= min_start_row` 均冲突）
+    pub fn conflicts_delete_row_intervals(
+        &self,
+        sheet: usize,
+        intervals: &[(u32, u32)],
+        site: u32,
+        now_ms: u64,
+    ) -> Option<((u32, u32), &Holder)> {
+        let min_row = intervals.iter().map(|&(lo, _)| lo).min()?;
+        self.map
+            .iter()
+            .find(|((sh, r, _), h)| {
+                *sh == sheet
+                    && *r >= min_row
+                    && h.site != site
+                    && now_ms.saturating_sub(h.at_ms) < self.ttl_ms
+            })
+            .map(|((_, r, c), h)| ((*r, *c), h))
+    }
+
+    /// 批量删除不连续行区间后单遍同步平移租约表坐标；被删行上的租约一并移除
+    pub fn shift_delete_row_intervals(&mut self, sheet: usize, intervals: &[(u32, u32)]) {
+        if self.map.is_empty() {
+            return;
+        }
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let old = std::mem::take(&mut self.map);
+        for ((sh, r, c), h) in old {
+            if sh == sheet {
+                if let Some(nr) = del.map(r) {
+                    self.map.insert((sh, nr, c), h);
+                }
+            } else {
+                self.map.insert((sh, r, c), h);
+            }
+        }
+    }
+
     /// 工作表插入后同步平移租约表中的表索引
     pub fn shift_sheets_insert(&mut self, at: usize, count: usize) {
         if count == 0 || self.map.is_empty() {
@@ -4165,6 +4205,41 @@ impl BaselineBook {
         }
     }
 
+    /// 单遍批量删除不连续行区间（闭区间 `(lo, hi)`），同步平移目标表单元格/行样式并改写全工作簿公式。
+    pub fn delete_row_intervals(&mut self, target_sheet: usize, intervals: &[(u32, u32)]) {
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let Some(target_name) = self.sheets.get(target_sheet).map(|s| s.name.clone()) else {
+            return;
+        };
+        let min_row = del.min_at();
+        if let Some(sh) = self.sheets.get_mut(target_sheet) {
+            sh.remap_cell_axis(true, min_row, |r| del.map(r));
+            let moved: Vec<_> = sh
+                .row_styles
+                .extract_if(|&r, _| r >= min_row)
+                .filter_map(|(r, id)| del.map(r).map(|nr| (nr, id)))
+                .collect();
+            sh.row_styles.extend(moved);
+        }
+        let biff8 = self.biff8;
+        for sh in &mut self.sheets {
+            let own_name = sh.name.clone();
+            let changes: Vec<_> = sh
+                .formula_cells()
+                .filter_map(|(key, cell)| {
+                    let f = cell.formula.as_deref()?;
+                    let rewritten = del.rewrite_formula_for_source(f, &own_name, &target_name, biff8);
+                    (rewritten != f).then_some((key, rewritten))
+                })
+                .collect();
+            for (key, rewritten) in changes {
+                sh.set_formula_in_place(key.row, key.col, rewritten.into());
+            }
+        }
+    }
+
     pub fn insert_sheets(&mut self, at: usize, count: usize) {
         if count == 0 || at > self.sheets.len() {
             return;
@@ -4326,6 +4401,50 @@ pub fn shift_coord_set(
                 let Some(next) = row.checked_add(1) else { break };
                 start = next;
             }
+        }
+    }
+    coords.extend(moved);
+}
+
+/// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
+pub fn shift_cell_map_delete_rows<V>(
+    cells: &mut BTreeMap<(usize, u32, u32), V>,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+    mut relocate: impl FnMut(&mut V, u32, u32),
+) {
+    let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+        return;
+    };
+    let min_row = del.min_at();
+    let mut moved = Vec::new();
+    for ((_, r, c), mut value) in
+        cells.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_, _| true)
+    {
+        if let Some(row) = del.map(r) {
+            relocate(&mut value, row, c);
+            moved.push(((sheet, row, c), value));
+        }
+    }
+    cells.extend(moved);
+}
+
+/// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
+pub fn shift_coord_set_delete_rows(
+    coords: &mut BTreeSet<(usize, u32, u32)>,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+) {
+    let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+        return;
+    };
+    let min_row = del.min_at();
+    let mut moved = Vec::new();
+    for (_, r, c) in
+        coords.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_| true)
+    {
+        if let Some(row) = del.map(r) {
+            moved.push((sheet, row, c));
         }
     }
     coords.extend(moved);
@@ -4630,6 +4749,33 @@ impl CellOps {
                 if let Some(formula) = cell.permuted_formula(names, target_sheet, axis, from, n, at)
                 {
                     Arc::make_mut(cell).formula = Some(Arc::from(formula));
+                }
+            }
+        }
+    }
+
+    /// 仅对实际含公式的覆盖单元格执行单遍多区间删行公式引用改写
+    pub fn rewrite_formulas_delete_row_intervals(
+        &mut self,
+        names: &[String],
+        target_sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) {
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let Some(target_name) = names.get(target_sheet) else {
+            return;
+        };
+        for &key in &self.formula_keys {
+            if let Some(cell) = self.overlay.get_mut(&key)
+                && let Some(own_name) = names.get(cell.sheet)
+                && let Some(f) = cell.formula.as_deref()
+            {
+                let rewritten = del.rewrite_formula_for_source(f, own_name, target_name, biff8);
+                if rewritten != f {
+                    Arc::make_mut(cell).formula = Some(Arc::from(rewritten));
                 }
             }
         }
@@ -4945,6 +5091,39 @@ impl Op {
         );
         (rewritten != formula).then_some(rewritten)
     }
+
+    pub fn delete_row_intervals_formula_for_source(
+        &self,
+        names: &[String],
+        target_sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) -> Option<String> {
+        let del = crate::structural::RowDeleteMap::from_intervals(intervals)?;
+        let formula = self.formula.as_deref()?;
+        let target_name = names.get(target_sheet)?;
+        let own_name = names.get(self.sheet)?;
+        let rewritten = del.rewrite_formula_for_source(formula, own_name, target_name, biff8);
+        (rewritten != formula).then_some(rewritten)
+    }
+}
+
+pub fn delete_row_intervals_cell_ops(cells: &mut CellOps, sheet: usize, intervals: &[(u32, u32)]) {
+    if intervals.is_empty() {
+        return;
+    }
+    shift_cell_map_delete_rows(&mut cells.overlay, sheet, intervals, |op, row, col| {
+        let cell = Arc::make_mut(op);
+        cell.row = row;
+        cell.col = col;
+    });
+    shift_coord_set_delete_rows(&mut cells.formula_keys, sheet, intervals);
+    if cells.baseline.is_some() {
+        shift_coord_set_delete_rows(&mut cells.removed_baseline, sheet, intervals);
+        if let Some(base) = &mut cells.baseline {
+            base.delete_row_intervals(sheet, intervals);
+        }
+    }
 }
 
 pub fn shift_cell_ops(cells: &mut CellOps, sheet: usize, op: &crate::structural::Structural) {
@@ -5128,6 +5307,32 @@ impl Peer {
         permute_cell_ops(&mut self.cells, sheet, axis, from, n, at);
         self.cells
             .rewrite_formulas_axis_permute(names, sheet, axis, from, n, at);
+    }
+
+    /// 批量删除不连续行区间后单遍平移副本坐标并改写全工作簿公式引用（与逆序逐段删除完全等价）。
+    pub fn delete_row_intervals_with_formulas(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        intervals: &[(u32, u32)],
+    ) {
+        let biff8 = self.cells.baseline().is_some_and(|b| b.biff8);
+        self.delete_row_intervals_for_source(names, sheet, intervals, biff8);
+    }
+
+    pub fn delete_row_intervals_for_source(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) {
+        if intervals.is_empty() {
+            return;
+        }
+        delete_row_intervals_cell_ops(&mut self.cells, sheet, intervals);
+        self.cells
+            .rewrite_formulas_delete_row_intervals(names, sheet, intervals, biff8);
     }
 
     /// 工作表插入后同步平移副本状态中的所有表索引

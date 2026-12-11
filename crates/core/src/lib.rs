@@ -85,6 +85,7 @@ pub mod store;
 pub mod structural;
 pub mod participant;
 pub mod canvas_sync;
+pub mod table_sync;
 pub mod room_tx;
 pub mod transform;
 pub mod transfer;

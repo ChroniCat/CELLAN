@@ -136,7 +136,7 @@ fn valid_input(value: &ShiftValue, moving_record: bool) -> bool {
         })
 }
 
-fn valid_style(style: &CellStyle) -> bool {
+pub(crate) fn valid_style(style: &CellStyle) -> bool {
     style.font.len() <= crate::sync::MAX_SHORT_TEXT
         && style.format.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
         && style.size.is_finite()
@@ -167,7 +167,7 @@ fn valid_extras(extras: &StyleExtras) -> bool {
         })
 }
 
-fn valid_cell(c: &ShiftCell, moving_record: bool) -> bool {
+pub(crate) fn valid_cell(c: &ShiftCell, moving_record: bool) -> bool {
     valid_point(c.row, c.col)
         && valid_input(&c.before, moving_record)
         && valid_input(&c.after, moving_record)
@@ -180,7 +180,7 @@ fn valid_cell(c: &ShiftCell, moving_record: bool) -> bool {
         && (c.after_extras.is_none() || c.after_style.is_some())
 }
 
-fn runs_match_value(runs: Option<&Vec<RichRun>>, value: &ShiftValue) -> bool {
+pub(crate) fn runs_match_value(runs: Option<&Vec<RichRun>>, value: &ShiftValue) -> bool {
     let Some(runs) = runs else { return true };
     let ValueWire::Text(input) = &value.value else {
         return false;

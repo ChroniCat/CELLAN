@@ -1,0 +1,2016 @@
+//! Portable, wire-valid, CAS-checked collaborative room transaction patches for
+//! Excel Tables (`ListObject`):
+//! - `MakeTable` (create table with auto-generated headers, default column names,
+//!   unique `Table{n}` allocation, initial `Filter`, and optional theme styling)
+//! - `ApplyTheme` (atomic create-if-absent + `style_name` + header/stripe/border
+//!   cell formatting in one transaction)
+//! - `ToggleTotalsRow` (toggle `totals_row`, `range.2`, `totals_fns`, aligned
+//!   filter range, and `"总计"` / `=SUBTOTAL(...)` cells)
+//! - `SetTotalsFn` (atomically enable totals row if off AND set column aggregate
+//!   function + `=SUBTOTAL(...)` cell)
+//! - `ConvertToRange` (`TableToRange`: expand structured refs across all sheets,
+//!   remove `Table` + filter, fully undoable/redoable)
+//! - `RenameColumn` (guarded by `header_row`, atomically update header cell +
+//!   rich-text clear + `columns`/`calculated_columns` + cross-sheet structured-ref
+//!   formula rewrites, fully undoable/redoable)
+//!
+//! Carried over `Msg::RoomTx*` frames as [`crate::room_tx::RoomTxPatch::Table`]
+//! (gated on Protocol Gen 6 / `PROTOCOL_GEN_PEER_EQ_META`) and stored in unified
+//! undo history as [`crate::tx::TxDelta::Table`] (offline) /
+//! [`crate::tx::TxPatch::Table`] (online).
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cell_shift_patch::{
+    OverlayFilter, ShiftCell, ShiftValue, runs_match_value, valid_cell, valid_excel_label,
+    valid_point, valid_rect, valid_style, valid_table,
+};
+use crate::model::{Cell, CellJournal, CellRef, Sheet, Value, Workbook, cell_name};
+use crate::protection::ProtOp;
+use crate::richtext::RichRun;
+use crate::sort_filter::Filter;
+use crate::style::{Border, BorderSide, CellStyle};
+use crate::style_theme::XfTheme;
+use crate::sync::{MAX_ROWS, MAX_SHEET_INDEX, MAX_SHORT_TEXT};
+use crate::table::{TOTALS_FN_OPTIONS, Table, table_style_palette, totals_fn_code};
+use crate::tx::TxError;
+use crate::undo::CellDelta;
+
+/// Maximum worksheets touched in a single `TablePatch`.
+pub const MAX_TABLE_PATCH_SHEETS: usize = 64;
+/// Maximum tables per sheet allowed in a `TablePatch` snapshot.
+pub const MAX_TABLES_PER_SHEET: usize = 1_024;
+/// Maximum cell edits (headers, totals, theme styles, cross-sheet formula rewrites)
+/// carried in a single `TablePatch`.
+pub const MAX_TABLE_PATCH_CELLS: usize = 200_000;
+/// Maximum columns allowed when creating a new Excel Table via `MakeTable`.
+pub const MAX_NEW_TABLE_COLS: u32 = 512;
+
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
+}
+
+#[inline]
+fn rect_union(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+#[inline]
+fn point_in_rect(r: u32, c: u32, rect: (u32, u32, u32, u32)) -> bool {
+    r >= rect.0 && r <= rect.2 && c >= rect.1 && c <= rect.3
+}
+
+#[inline]
+fn valid_sheet_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_SHORT_TEXT
+}
+
+fn valid_sheet_name_table(sheet_names: &[(usize, String)]) -> bool {
+    if sheet_names.is_empty() || sheet_names.len() > MAX_TABLE_PATCH_SHEETS {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(sheet_names.len());
+    sheet_names.iter().all(|(idx, name)| {
+        *idx < MAX_SHEET_INDEX && valid_sheet_name(name) && seen.insert(*idx)
+    })
+}
+
+fn same_col_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn cell_is_locked(wb: &Workbook, sh: &Sheet, r: u32, c: u32) -> bool {
+    if sh.protection.as_ref().is_none_or(|p| !p.sheet) {
+        return false;
+    }
+    let locked = wb.styles.get(sh.style_of(r, c)).locked;
+    if !locked {
+        return false;
+    }
+    let open_range = sh
+        .protected_ranges
+        .iter()
+        .any(|pr| !pr.has_password() && pr.contains(r, c));
+    !open_range
+}
+
+fn next_unique_table_name(wb: &Workbook) -> String {
+    let existing: HashSet<String> = wb
+        .sheets
+        .iter()
+        .flat_map(|sh| sh.tables.iter())
+        .flat_map(|t| [t.name.to_lowercase(), t.display.to_lowercase()])
+        .collect();
+    let mut n = 1usize;
+    while existing.contains(&format!("table{n}")) {
+        n += 1;
+    }
+    format!("Table{n}")
+}
+
+fn workbook_has_table_name(wb: &Workbook, name: &str, ignore: Option<(usize, &str)>) -> bool {
+    wb.sheets.iter().enumerate().any(|(si, sh)| {
+        sh.tables.iter().any(|t| {
+            if let Some((ign_si, ign_name)) = ignore
+                && si == ign_si
+                && t.name.eq_ignore_ascii_case(ign_name)
+            {
+                return false;
+            }
+            t.name.eq_ignore_ascii_case(name) || t.display.eq_ignore_ascii_case(name)
+        })
+    })
+}
+
+fn check_rect_conflicts(
+    wb: &Workbook,
+    sheet: usize,
+    rect: (u32, u32, u32, u32),
+    ignore_table_name: Option<&str>,
+    allow_exact_sheet_filter: bool,
+) -> Result<(), TablePatchError> {
+    let sh = wb.sheets.get(sheet).ok_or(TablePatchError::InvalidSheet)?;
+    if sh.tables.iter().any(|t| {
+        ignore_table_name.is_none_or(|ign| !t.name.eq_ignore_ascii_case(ign))
+            && rects_overlap(t.range, rect)
+    }) {
+        return Err(TablePatchError::Overlap(
+            "目标区域与现有表格重叠，无法执行表格操作",
+        ));
+    }
+    let filter_conflict = if allow_exact_sheet_filter {
+        sh.filter
+            .as_ref()
+            .is_some_and(|f| rects_overlap(f.range, rect) && f.range != rect)
+    } else {
+        sh.ordinary_filter()
+            .is_some_and(|f| rects_overlap(f.range, rect))
+    };
+    if filter_conflict {
+        return Err(TablePatchError::Overlap(
+            "目标区域与其他筛选区域重叠，无法执行表格操作",
+        ));
+    }
+    if sh.merges.iter().any(|&m| rects_overlap(m, rect)) {
+        return Err(TablePatchError::Overlap(
+            "目标区域包含合并单元格，无法创建或扩展表格",
+        ));
+    }
+    let pivot_hit = wb
+        .pivots
+        .iter()
+        .any(|p| p.target_sheet == sheet && rects_overlap(p.rect, rect))
+        || wb
+            .external_pivots
+            .iter()
+            .any(|p| p.sheet_id == sh.identity && rects_overlap(p.rect, rect));
+    if pivot_hit {
+        return Err(TablePatchError::Overlap(
+            "目标区域与数据透视表重叠，无法创建或扩展表格",
+        ));
+    }
+    let array_or_spill_hit = sh
+        .arrays
+        .iter()
+        .any(|&(anchor, arect)| point_in_rect(anchor.row, anchor.col, rect) || rects_overlap(arect, rect))
+        || sh.spill_shapes.iter().any(|(&anchor, &(h, w))| {
+            h > 0
+                && w > 0
+                && rects_overlap(
+                    (
+                        anchor.row,
+                        anchor.col,
+                        anchor.row.saturating_add(h - 1),
+                        anchor.col.saturating_add(w - 1),
+                    ),
+                    rect,
+                )
+        })
+        || sh
+            .spilled
+            .iter()
+            .any(|k| point_in_rect(k.row, k.col, rect));
+    if array_or_spill_hit {
+        return Err(TablePatchError::Overlap(
+            "目标区域包含数组公式或动态数组溢出，无法创建或扩展表格",
+        ));
+    }
+    Ok(())
+}
+
+/// Structured error returned while preparing or validating a [`TablePatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TablePatchError {
+    NoChange,
+    InvalidSheet,
+    InvalidRange(&'static str),
+    InvalidTable(&'static str),
+    InvalidTotalsFn,
+    DuplicateColumn,
+    Overlap(&'static str),
+    ProtectedSheet(&'static str),
+    LockedCell,
+    TooManyCells,
+}
+
+impl TablePatchError {
+    pub fn message(&self) -> String {
+        match *self {
+            Self::NoChange => "表格未发生变化".into(),
+            Self::InvalidSheet => "目标工作表不存在".into(),
+            Self::InvalidRange(msg) | Self::InvalidTable(msg) | Self::Overlap(msg) => msg.into(),
+            Self::InvalidTotalsFn => "不支持的表格汇总函数".into(),
+            Self::DuplicateColumn => "表格列名无效或与现有列名重复".into(),
+            Self::ProtectedSheet(msg) => msg.into(),
+            Self::LockedCell => "工作表已受保护，无法修改锁定单元格".into(),
+            Self::TooManyCells => "表格影响单元格数量超过协作单次事务上限".into(),
+        }
+    }
+}
+
+impl fmt::Display for TablePatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for TablePatchError {}
+
+impl From<TablePatchError> for TxError {
+    fn from(err: TablePatchError) -> Self {
+        match err {
+            TablePatchError::NoChange => Self::NoOp,
+            TablePatchError::InvalidSheet => Self::InvalidSheet,
+            TablePatchError::InvalidRange(_) | TablePatchError::TooManyCells => {
+                Self::InvalidCellCoord
+            }
+            TablePatchError::ProtectedSheet(_) | TablePatchError::LockedCell => Self::WriteBlocked,
+            TablePatchError::InvalidTable(_)
+            | TablePatchError::InvalidTotalsFn
+            | TablePatchError::DuplicateColumn
+            | TablePatchError::Overlap(_) => Self::CollabRejected,
+        }
+    }
+}
+
+/// High-level Excel Table (`ListObject`) lifecycle/design intent executed through
+/// [`crate::tx::WorkbookTx`] (offline) or [`crate::room_tx::RoomTxPatch::Table`] (collab).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableIntent {
+    /// Create a new table at `range` with auto-deduplicated headers, unique `Table{n}` name,
+    /// initial `Filter`, and optional `style_name` + cell styling.
+    MakeTable {
+        sheet: usize,
+        range: (u32, u32, u32, u32),
+        style_name: Option<String>,
+        paint_cells: bool,
+    },
+    /// Apply a table theme to an existing table (`table_name: Some(...)`), OR atomically
+    /// create + theme a new table at `range` (`table_name: None`) in one transaction.
+    ApplyTheme {
+        sheet: usize,
+        table_name: Option<String>,
+        range: (u32, u32, u32, u32),
+        style_name: String,
+    },
+    /// Toggle a table's totals row ON/OFF, atomically updating metadata, filter range,
+    /// and writing/clearing `"总计"` + `=SUBTOTAL(...)` cells.
+    ToggleTotalsRow {
+        sheet: usize,
+        table_name: String,
+    },
+    /// Set column aggregate function (`"sum"`, `"average"`, `"count"`, `"countNums"`,
+    /// `"max"`, `"min"`, `"stdDev"`, `"var"`, `"none"`) at sheet column `col`.
+    /// If the table currently has `totals_row == false`, atomically enables the totals
+    /// row AND sets `col`'s function in ONE transaction.
+    SetTotalsFn {
+        sheet: usize,
+        table_name: String,
+        col: u32,
+        fn_name: String,
+    },
+    /// Convert a table to a normal range: expand structured references targeting this
+    /// table across ALL sheets into A1 refs, remove the `Table` definition and its filter,
+    /// and keep all values/styles intact (fully undoable/redoable).
+    ConvertToRange {
+        sheet: usize,
+        table_name: String,
+    },
+    /// Rename a table column via header cell edit: guarded by `t.header_row`, atomically
+    /// writes the header cell (plus optional explicit style & rich-text clear), updates
+    /// `t.columns` + `calculated_columns`, and rewrites structured-ref formulas across
+    /// ALL sheets (fully undoable/redoable).
+    RenameColumn {
+        sheet: usize,
+        table_name: String,
+        col_index: usize,
+        new_name: String,
+        header_style: Option<CellStyle>,
+    },
+    /// Apply a host-committed collaborative [`TablePatch`] inside `WorkbookTx`.
+    ApplyRoomPatch {
+        patch: Arc<TablePatch>,
+        forward: bool,
+    },
+}
+
+impl TableIntent {
+    pub fn default_label(&self) -> String {
+        match self {
+            Self::MakeTable { .. } => "创建表格".into(),
+            Self::ApplyTheme { .. } => "套用表格样式".into(),
+            Self::ToggleTotalsRow { .. } => "表格汇总行".into(),
+            Self::SetTotalsFn { .. } => "更改表格汇总函数".into(),
+            Self::ConvertToRange { .. } => "转换为区域".into(),
+            Self::RenameColumn { .. } => "重命名表格列".into(),
+            Self::ApplyRoomPatch { patch, .. } => patch.label().into(),
+        }
+    }
+}
+
+/// Discriminator tag identifying which table design/lifecycle operation a [`TablePatch`] represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TablePatchOp {
+    MakeTable,
+    ApplyTheme,
+    ToggleTotalsRow,
+    SetTotalsFn,
+    ConvertToRange,
+    RenameColumn,
+}
+
+impl TablePatchOp {
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            Self::MakeTable => "创建表格",
+            Self::ApplyTheme => "套用表格样式",
+            Self::ToggleTotalsRow => "表格汇总行",
+            Self::SetTotalsFn => "更改表格汇总函数",
+            Self::ConvertToRange => "转换为区域",
+            Self::RenameColumn => "重命名表格列",
+        }
+    }
+}
+
+/// Reversible rich-text delta attached to a cell modified by a [`TablePatch`]
+/// (e.g., clearing rich runs on a renamed table header cell and restoring them on Undo).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableRichDelta {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Vec<RichRun>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<RichRun>>,
+}
+
+/// Per-worksheet table list before/after snapshot inside [`TablePatch`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableSheetState {
+    pub sheet: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_tables: Vec<Table>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_tables: Vec<Table>,
+}
+
+/// Portable, wire-valid, CAS-checked collaborative transaction patch covering all
+/// Excel Table (`ListObject`) lifecycle & design operations.
+///
+/// Top-level required field `table_op` + `table_sheet` is strictly disjoint from all
+/// other [`crate::tx::TxPatch`] variants so untagged serde roundtrips unambiguously.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TablePatch {
+    pub table_op: TablePatchOp,
+    pub table_sheet: usize,
+    pub sheet_names: Vec<(usize, String)>,
+    pub sheet_tables: Vec<TableSheetState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_filter: Option<OverlayFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_filter: Option<OverlayFilter>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub filter_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<ShiftCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rich: Vec<TableRichDelta>,
+    pub table_name: String,
+    pub affected_range: (u32, u32, u32, u32),
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+fn apply_make_table_on_draft(
+    draft: &mut Workbook,
+    sheet: usize,
+    raw_range: (u32, u32, u32, u32),
+    style_name: Option<&str>,
+    paint_cells: bool,
+) -> Result<(String, (u32, u32, u32, u32)), TablePatchError> {
+    let sh_check = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?;
+    let (r1, c1, r2, c2) = (
+        raw_range.0.min(raw_range.2),
+        raw_range.1.min(raw_range.3),
+        raw_range.0.max(raw_range.2),
+        raw_range.1.max(raw_range.3),
+    );
+    if !valid_rect(&(r1, c1, r2, c2)) {
+        return Err(TablePatchError::InvalidRange("表格区域超出工作表边界"));
+    }
+    if r2 - r1 < 1 || c2 == c1 {
+        return Err(TablePatchError::InvalidRange(
+            "表格至少要两行两列（首行是列名）",
+        ));
+    }
+    if c2 - c1 + 1 > MAX_NEW_TABLE_COLS {
+        return Err(TablePatchError::InvalidRange(
+            "表格列数过多（最多支持 512 列），请缩小选区",
+        ));
+    }
+    if let Some(p) = sh_check.protection.as_ref().filter(|p| p.sheet)
+        && !p.can(ProtOp::FormatCells)
+    {
+        return Err(TablePatchError::ProtectedSheet(
+            "工作表已受保护，不允许创建表格",
+        ));
+    }
+    check_rect_conflicts(draft, sheet, (r1, c1, r2, c2), None, true)?;
+
+    let effective_style = style_name
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TableStyleMedium2");
+    if effective_style.len() > MAX_SHORT_TEXT {
+        return Err(TablePatchError::InvalidTable("表格样式名过长"));
+    }
+
+    // Build unique column names from header row using `Workbook::display_cell`.
+    let mut raw_displays: Vec<(String, bool)> = Vec::with_capacity((c2 - c1 + 1) as usize);
+    for c in c1..=c2 {
+        let v = draft.display_cell(sheet, r1, c);
+        let was_empty = v.trim().is_empty();
+        let col_name = if was_empty {
+            format!("列{}", c - c1 + 1)
+        } else {
+            v
+        };
+        raw_displays.push((col_name, was_empty));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(raw_displays.len());
+    let mut write_headers: Vec<(u32, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_displays.len());
+    for (idx, (orig, was_empty)) in raw_displays.into_iter().enumerate() {
+        let mut base = orig.clone();
+        let mut k = 2usize;
+        while seen.contains(&base.to_lowercase()) {
+            base = format!("{orig}_{k}");
+            k += 1;
+        }
+        if !valid_excel_label(&base) {
+            return Err(TablePatchError::DuplicateColumn);
+        }
+        seen.insert(base.to_lowercase());
+        if was_empty || base != orig {
+            write_headers.push((c1 + idx as u32, base.clone()));
+        }
+        names.push(base);
+    }
+
+    // Check cell lock protection on any header cell we will auto-populate.
+    for &(col, _) in &write_headers {
+        if cell_is_locked(draft, &draft.sheets[sheet], r1, col) {
+            return Err(TablePatchError::LockedCell);
+        }
+    }
+
+    let name = next_unique_table_name(draft);
+    let table = Table {
+        column_ids: (1..=names.len() as u32).collect(),
+        name: name.clone(),
+        display: name.clone(),
+        range: (r1, c1, r2, c2),
+        columns: names,
+        header_row: true,
+        totals_row: false,
+        style_name: effective_style.to_string(),
+        totals_fns: Vec::new(),
+        calculated_columns: Default::default(),
+        filter: None,
+    };
+
+    {
+        let sh = &mut draft.sheets[sheet];
+        for (col, text) in write_headers {
+            sh.set(
+                r1,
+                col,
+                Cell {
+                    value: Value::Text(text.into()),
+                    formula: None,
+                },
+            );
+        }
+        sh.separate_table_filter();
+        sh.tables.push(table);
+        sh.tables_dirty = true;
+        let range = (r1, c1, r2, c2);
+        if sh.filter_for_range(range).is_none() {
+            sh.set_table_filter(&name, range, Some(Filter::new(r1, c1, r2, c2)));
+        }
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+    }
+    if paint_cells {
+        paint_table_theme_cells(draft, sheet, (r1, c1, r2, c2), effective_style)?;
+    }
+    Ok((name, (r1, c1, r2, c2)))
+}
+
+fn paint_table_theme_cells(
+    draft: &mut Workbook,
+    sheet: usize,
+    range: (u32, u32, u32, u32),
+    style_name: &str,
+) -> Result<(), TablePatchError> {
+    let (r1, c1, r2, c2) = range;
+    let total_cells = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+    if total_cells > MAX_TABLE_PATCH_CELLS as u64 {
+        return Err(TablePatchError::TooManyCells);
+    }
+    let sh_check = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?;
+    if let Some(p) = sh_check.protection.as_ref().filter(|p| p.sheet)
+        && !p.can(ProtOp::FormatCells)
+    {
+        return Err(TablePatchError::ProtectedSheet(
+            "工作表已受保护，不允许套用表格样式",
+        ));
+    }
+    let (hdr_fill, hdr_fg, stripe_even, stripe_odd, border_col) = table_style_palette(style_name);
+    let b = Border {
+        style: 1,
+        color: border_col,
+    };
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            let cur_sid = draft.sheets[sheet].style_of(r, c);
+            let quote = draft.styles.quote_of(cur_sid);
+            let mut s = draft.styles.get(cur_sid).clone();
+            s.border[BorderSide::Top.idx()] = b;
+            s.border[BorderSide::Bottom.idx()] = b;
+            if r == r1 {
+                s.bold = true;
+                s.fill = Some(hdr_fill);
+                s.color = hdr_fg;
+            } else {
+                s.bold = false;
+                s.color = [0, 0, 0];
+                s.fill = if (r - r1) % 2 == 1 {
+                    stripe_odd
+                } else {
+                    stripe_even
+                };
+            }
+            let next_sid = draft
+                .styles
+                .intern_with_ext(s, XfTheme::default(), None, quote);
+            if next_sid != cur_sid || draft.sheets[sheet].explicit_style_of(r, c) != Some(next_sid)
+            {
+                draft.sheets[sheet].set_style(r, c, next_sid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_toggle_totals_on_draft(
+    draft: &mut Workbook,
+    sheet: usize,
+    table_name: &str,
+) -> Result<(String, (u32, u32, u32, u32)), TablePatchError> {
+    let t = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table_name))
+        .cloned()
+        .ok_or(TablePatchError::InvalidTable("未找到目标表格"))?;
+    let actual_name = t.name.clone();
+    let (r1, c1, r2, c2) = t.range;
+    if !t.totals_row && r2 >= MAX_ROWS - 1 {
+        return Err(TablePatchError::InvalidRange(
+            "表格已触及工作表最后一行，无法追加汇总行",
+        ));
+    }
+    if t.totals_row && r2 <= r1 {
+        return Err(TablePatchError::InvalidRange("表格区域无效，无法移除汇总行"));
+    }
+    let target_row = if t.totals_row { r2 } else { r2 + 1 };
+    if !t.totals_row {
+        check_rect_conflicts(draft, sheet, (target_row, c1, target_row, c2), Some(&actual_name), false)?;
+    }
+    for c in c1..=c2 {
+        if cell_is_locked(draft, &draft.sheets[sheet], target_row, c) {
+            return Err(TablePatchError::LockedCell);
+        }
+    }
+
+    let sh = &mut draft.sheets[sheet];
+    let affected = if t.totals_row {
+        for c in c1..=c2 {
+            sh.remove(r2, c);
+        }
+        let new_r2 = r2.saturating_sub(1);
+        if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == actual_name) {
+            tb.totals_row = false;
+            tb.range.2 = new_r2;
+            tb.sync_filter_bounds();
+        }
+        if let Some(f) = sh.filter.as_mut()
+            && f.range.0 == r1
+            && f.range.1 == c1
+            && f.range.3 == c2
+            && f.range.2 == r2
+        {
+            f.range.2 = new_r2;
+            sh.filter_dirty = true;
+        }
+        sh.tables_dirty = true;
+        sh.bump_display_style_revision();
+        (r1, c1, r2, c2)
+    } else {
+        let row = r2 + 1;
+        let data_r1 = if t.header_row { r1 + 1 } else { r1 };
+        sh.set(
+            row,
+            c1,
+            Cell {
+                value: Value::Text("总计".into()),
+                formula: None,
+            },
+        );
+        let width = (c2 - c1 + 1) as usize;
+        let mut fns = vec!["none".to_string(); width];
+        for c in (c1 + 1)..=c2 {
+            let col_i = (c - c1) as usize;
+            let fn_name = t
+                .totals_fns
+                .get(col_i)
+                .filter(|s| !s.is_empty() && s.as_str() != "none")
+                .map(|s| s.as_str())
+                .unwrap_or("sum");
+            fns[col_i] = fn_name.to_string();
+            if let Some(code) = totals_fn_code(fn_name) {
+                let a = cell_name(data_r1, c);
+                let b = cell_name(r2, c);
+                sh.set(
+                    row,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
+                    },
+                );
+            }
+        }
+        if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == actual_name) {
+            tb.totals_row = true;
+            tb.range.2 = row;
+            tb.totals_fns = fns;
+            tb.sync_filter_bounds();
+        }
+        if let Some(f) = sh.filter.as_mut()
+            && f.range.0 == r1
+            && f.range.1 == c1
+            && f.range.3 == c2
+            && f.range.2 == row
+        {
+            f.range.2 = r2;
+            sh.filter_dirty = true;
+        }
+        sh.tables_dirty = true;
+        sh.bump_display_style_revision();
+        (r1, c1, row, c2)
+    };
+    Ok((actual_name, affected))
+}
+
+fn apply_set_totals_fn_on_draft(
+    draft: &mut Workbook,
+    sheet: usize,
+    table_name: &str,
+    col: u32,
+    fn_name: &str,
+) -> Result<(String, (u32, u32, u32, u32)), TablePatchError> {
+    if !TOTALS_FN_OPTIONS.iter().any(|(id, _)| *id == fn_name) {
+        return Err(TablePatchError::InvalidTotalsFn);
+    }
+    let initial = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table_name))
+        .cloned()
+        .ok_or(TablePatchError::InvalidTable("未找到目标表格"))?;
+    let actual_name = initial.name.clone();
+    if !initial.totals_row {
+        apply_toggle_totals_on_draft(draft, sheet, &actual_name)?;
+    }
+    let t = draft.sheets[sheet]
+        .tables
+        .iter()
+        .find(|t| t.name == actual_name)
+        .cloned()
+        .ok_or(TablePatchError::InvalidTable("未找到目标表格"))?;
+    let (r1, c1, r2, c2) = t.range;
+    let clamped_col = col.clamp(c1, c2);
+    let col_i = (clamped_col - c1) as usize;
+    let data_r1 = if t.header_row { r1 + 1 } else { r1 };
+    let data_r2 = r2.saturating_sub(1);
+    if data_r2 < data_r1 {
+        return Err(TablePatchError::InvalidRange("表格没有可汇总的数据行"));
+    }
+    if cell_is_locked(draft, &draft.sheets[sheet], r2, clamped_col) {
+        return Err(TablePatchError::LockedCell);
+    }
+    let sh = &mut draft.sheets[sheet];
+    if fn_name == "none" {
+        sh.remove(r2, clamped_col);
+    } else if let Some(code) = totals_fn_code(fn_name) {
+        let a = cell_name(data_r1, clamped_col);
+        let b = cell_name(data_r2, clamped_col);
+        sh.set(
+            r2,
+            clamped_col,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
+            },
+        );
+    }
+    if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == actual_name) {
+        let width = (c2 - c1 + 1) as usize;
+        if tb.totals_fns.len() < width {
+            tb.totals_fns.resize(width, "none".into());
+        }
+        tb.totals_fns[col_i] = fn_name.to_string();
+    }
+    sh.tables_dirty = true;
+    sh.bump_display_style_revision();
+    Ok((actual_name, rect_union(initial.range, t.range)))
+}
+
+fn apply_convert_to_range_on_draft(
+    draft: &mut Workbook,
+    sheet: usize,
+    table_name: &str,
+) -> Result<(String, (u32, u32, u32, u32)), TablePatchError> {
+    let sh_check = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?;
+    if let Some(p) = sh_check.protection.as_ref().filter(|p| p.sheet)
+        && !p.can(ProtOp::FormatCells)
+    {
+        return Err(TablePatchError::ProtectedSheet(
+            "工作表已受保护，不允许将表格转换为普通区域",
+        ));
+    }
+    let t = sh_check
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table_name) || t.display.eq_ignore_ascii_case(table_name))
+        .cloned()
+        .ok_or(TablePatchError::InvalidTable("没有可转换的表格"))?;
+    let actual_name = t.name.clone();
+    let range = t.range;
+    if !crate::table::convert_table_to_range(draft, &actual_name) {
+        return Err(TablePatchError::InvalidTable("没有可转换的表格"));
+    }
+    Ok((actual_name, range))
+}
+
+fn apply_rename_column_on_draft(
+    draft: &mut Workbook,
+    sheet: usize,
+    table_name: &str,
+    col_index: usize,
+    new_name: &str,
+    header_style: Option<&CellStyle>,
+) -> Result<(String, (u32, u32, u32, u32)), TablePatchError> {
+    if new_name.trim().is_empty() || !valid_excel_label(new_name) {
+        return Err(TablePatchError::DuplicateColumn);
+    }
+    if let Some(st) = header_style
+        && !valid_style(st)
+    {
+        return Err(TablePatchError::InvalidTable("标题单元格样式无效"));
+    }
+    let t = draft
+        .sheets
+        .get(sheet)
+        .ok_or(TablePatchError::InvalidSheet)?
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table_name) || t.display.eq_ignore_ascii_case(table_name))
+        .cloned()
+        .ok_or(TablePatchError::InvalidTable("未找到目标表格"))?;
+    if !t.header_row {
+        return Err(TablePatchError::InvalidTable("当前表格未启用标题行"));
+    }
+    let Some(old_col) = t.columns.get(col_index).cloned() else {
+        return Err(TablePatchError::InvalidRange("表格列索引越界"));
+    };
+    let header_row = t.range.0;
+    let header_col = t.range.1.saturating_add(col_index as u32);
+    if header_col > t.range.3 {
+        return Err(TablePatchError::InvalidRange("表格列索引越界"));
+    }
+    if t.columns
+        .iter()
+        .enumerate()
+        .any(|(j, c)| j != col_index && same_col_name(c, new_name))
+    {
+        return Err(TablePatchError::DuplicateColumn);
+    }
+    if cell_is_locked(draft, &draft.sheets[sheet], header_row, header_col) {
+        return Err(TablePatchError::LockedCell);
+    }
+    if let Some(st) = header_style {
+        if let Some(p) = draft.sheets[sheet].protection.as_ref().filter(|p| p.sheet)
+            && !p.can(ProtOp::FormatCells)
+        {
+            return Err(TablePatchError::ProtectedSheet(
+                "工作表已受保护，不允许设置单元格格式",
+            ));
+        }
+        let sid = draft.styles.intern(st.clone());
+        draft.sheets[sheet].set_style(header_row, header_col, sid);
+    }
+    if old_col == new_name {
+        let cur = draft.sheets[sheet]
+            .get(header_row, header_col)
+            .map(|c| c.into_owned())
+            .unwrap_or_default();
+        let target = Cell {
+            value: Value::Text(new_name.into()),
+            formula: None,
+        };
+        if !cur.same_input(&target) || draft.sheets[sheet].rich.contains_key(&(header_row, header_col)) {
+            draft.sheets[sheet].set(header_row, header_col, target);
+        }
+    } else if !crate::table::rename_table_column(draft, &t.name, &old_col, new_name) {
+        return Err(TablePatchError::DuplicateColumn);
+    }
+    Ok((t.name, t.range))
+}
+
+impl TablePatch {
+    /// Prepare a portable, CAS-checked [`TablePatch`] from a [`TableIntent`] without
+    /// mutating `wb`.
+    pub fn prepare(wb: &Workbook, intent: &TableIntent) -> Result<Self, TablePatchError> {
+        if let TableIntent::ApplyRoomPatch { patch, .. } = intent {
+            return Ok((**patch).clone());
+        }
+        let mut draft = wb.clone();
+        let (table_op, table_sheet, table_name, affected_range) = match intent {
+            TableIntent::MakeTable {
+                sheet,
+                range,
+                style_name,
+                paint_cells,
+            } => {
+                let (name, rect) = apply_make_table_on_draft(
+                    &mut draft,
+                    *sheet,
+                    *range,
+                    style_name.as_deref(),
+                    *paint_cells,
+                )?;
+                (TablePatchOp::MakeTable, *sheet, name, rect)
+            }
+            TableIntent::ApplyTheme {
+                sheet,
+                table_name,
+                range,
+                style_name,
+            } => {
+                if style_name.is_empty() || style_name.len() > MAX_SHORT_TEXT {
+                    return Err(TablePatchError::InvalidTable("表格样式名无效"));
+                }
+                if let Some(existing_name) = table_name.as_deref() {
+                    let sh_check = draft
+                        .sheets
+                        .get(*sheet)
+                        .ok_or(TablePatchError::InvalidSheet)?;
+                    if let Some(p) = sh_check.protection.as_ref().filter(|p| p.sheet)
+                        && !p.can(ProtOp::FormatCells)
+                    {
+                        return Err(TablePatchError::ProtectedSheet(
+                            "工作表已受保护，不允许套用表格样式",
+                        ));
+                    }
+                    let t = sh_check
+                        .tables
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(existing_name))
+                        .cloned()
+                        .ok_or(TablePatchError::InvalidTable("未找到目标表格"))?;
+                    let actual_name = t.name.clone();
+                    if let Some(tb) = draft.sheets[*sheet]
+                        .tables
+                        .iter_mut()
+                        .find(|x| x.name == actual_name)
+                    {
+                        tb.style_name = style_name.clone();
+                    }
+                    draft.sheets[*sheet].tables_dirty = true;
+                    draft.sheets[*sheet].bump_display_style_revision();
+                    paint_table_theme_cells(&mut draft, *sheet, t.range, style_name)?;
+                    (TablePatchOp::ApplyTheme, *sheet, actual_name, t.range)
+                } else {
+                    let (name, rect) = apply_make_table_on_draft(
+                        &mut draft,
+                        *sheet,
+                        *range,
+                        Some(style_name.as_str()),
+                        true,
+                    )?;
+                    (TablePatchOp::ApplyTheme, *sheet, name, rect)
+                }
+            }
+            TableIntent::ToggleTotalsRow { sheet, table_name } => {
+                let (name, rect) = apply_toggle_totals_on_draft(&mut draft, *sheet, table_name)?;
+                (TablePatchOp::ToggleTotalsRow, *sheet, name, rect)
+            }
+            TableIntent::SetTotalsFn {
+                sheet,
+                table_name,
+                col,
+                fn_name,
+            } => {
+                let (name, rect) =
+                    apply_set_totals_fn_on_draft(&mut draft, *sheet, table_name, *col, fn_name)?;
+                (TablePatchOp::SetTotalsFn, *sheet, name, rect)
+            }
+            TableIntent::ConvertToRange { sheet, table_name } => {
+                let (name, rect) = apply_convert_to_range_on_draft(&mut draft, *sheet, table_name)?;
+                (TablePatchOp::ConvertToRange, *sheet, name, rect)
+            }
+            TableIntent::RenameColumn {
+                sheet,
+                table_name,
+                col_index,
+                new_name,
+                header_style,
+            } => {
+                let (name, rect) = apply_rename_column_on_draft(
+                    &mut draft,
+                    *sheet,
+                    table_name,
+                    *col_index,
+                    new_name,
+                    header_style.as_ref(),
+                )?;
+                (TablePatchOp::RenameColumn, *sheet, name, rect)
+            }
+            TableIntent::ApplyRoomPatch { .. } => unreachable!(),
+        };
+
+        let patch = Self::between(
+            wb,
+            &draft,
+            table_op,
+            table_sheet,
+            table_name,
+            affected_range,
+            intent.default_label(),
+        )?;
+        patch.check_protection_and_conflicts_err(wb, true)?;
+        Ok(patch)
+    }
+
+    fn between(
+        before: &Workbook,
+        after: &Workbook,
+        table_op: TablePatchOp,
+        table_sheet: usize,
+        table_name: String,
+        affected_range: (u32, u32, u32, u32),
+        label: String,
+    ) -> Result<Self, TablePatchError> {
+        let mut ref_sheets: BTreeSet<usize> = BTreeSet::new();
+        ref_sheets.insert(table_sheet);
+
+        let mut sheet_tables: Vec<TableSheetState> = Vec::new();
+        let mut cells: Vec<ShiftCell> = Vec::new();
+        let mut rich: Vec<TableRichDelta> = Vec::new();
+
+        for (si, (a, b)) in before.sheets.iter().zip(&after.sheets).enumerate() {
+            if a.tables != b.tables || si == table_sheet {
+                if a.tables != b.tables {
+                    ref_sheets.insert(si);
+                    sheet_tables.push(TableSheetState {
+                        sheet: si,
+                        before_tables: a.tables.clone(),
+                        after_tables: b.tables.clone(),
+                    });
+                }
+            }
+            let mut touched = CellJournal::default();
+            if a.cells().version != b.cells().version {
+                a.cells().diff_into_journal(b.cells(), &mut touched);
+            }
+            if a.styles.version != b.styles.version {
+                a.styles.diff_into_journal(&b.styles, &mut touched);
+            }
+            let mut rich_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
+            if a.rich != b.rich {
+                for &(r, c) in a.rich.keys().chain(b.rich.keys()) {
+                    if a.rich.get(&(r, c)) != b.rich.get(&(r, c)) {
+                        touched.insert(CellRef::new(r, c));
+                        rich_keys.insert((r, c));
+                    }
+                }
+            }
+            if !touched.is_empty() {
+                let mut coords: Vec<CellRef> = touched.iter().collect();
+                coords.sort_unstable();
+                for key in coords {
+                    if let Some(sc) =
+                        ShiftCell::capture_authored_between(before, after, si, key.row, key.col)
+                    {
+                        ref_sheets.insert(si);
+                        cells.push(sc);
+                        if cells.len() > MAX_TABLE_PATCH_CELLS {
+                            return Err(TablePatchError::TooManyCells);
+                        }
+                    } else if rich_keys.contains(&(key.row, key.col))
+                        && let Some(anchor) =
+                            ShiftCell::anchor_authored(before, si, key.row, key.col)
+                    {
+                        // Rich-only change still needs an anchor ShiftCell so wire validation
+                        // binds runs to exact authored input and CAS checks the cell.
+                        ref_sheets.insert(si);
+                        cells.push(anchor);
+                        if cells.len() > MAX_TABLE_PATCH_CELLS {
+                            return Err(TablePatchError::TooManyCells);
+                        }
+                    }
+                }
+                for (r, c) in rich_keys {
+                    if cells
+                        .binary_search_by_key(&(si, r, c), |x| (x.sheet, x.row, x.col))
+                        .is_ok()
+                    {
+                        rich.push(TableRichDelta {
+                            sheet: si,
+                            row: r,
+                            col: c,
+                            before: a.rich.get(&(r, c)).cloned(),
+                            after: b.rich.get(&(r, c)).cloned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Always keep `table_sheet` first in `sheet_tables` when present; include an anchor entry
+        // even for style-only `ApplyTheme` where `tb.style_name` happened to stay identical so
+        // `matches` still CAS-checks the target table's existence/range.
+        if !sheet_tables.iter().any(|s| s.sheet == table_sheet) {
+            let a = &before.sheets[table_sheet];
+            let b = &after.sheets[table_sheet];
+            sheet_tables.insert(
+                0,
+                TableSheetState {
+                    sheet: table_sheet,
+                    before_tables: a.tables.clone(),
+                    after_tables: b.tables.clone(),
+                },
+            );
+        } else if sheet_tables[0].sheet != table_sheet
+            && let Some(pos) = sheet_tables.iter().position(|s| s.sheet == table_sheet)
+        {
+            sheet_tables.swap(0, pos);
+        }
+
+        let before_filter = before.sheets[table_sheet]
+            .filter
+            .as_ref()
+            .map(OverlayFilter::capture);
+        let after_filter = after.sheets[table_sheet]
+            .filter
+            .as_ref()
+            .map(OverlayFilter::capture);
+        let table_filter_changed = before.sheets[table_sheet].tables.len()
+            != after.sheets[table_sheet].tables.len()
+            || before.sheets[table_sheet]
+                .tables
+                .iter()
+                .zip(&after.sheets[table_sheet].tables)
+                .any(|(x, y)| x.filter != y.filter || x.filter_range() != y.filter_range());
+        let filter_changed = before_filter != after_filter || table_filter_changed;
+
+        let sheet_names: Vec<(usize, String)> = ref_sheets
+            .into_iter()
+            .map(|si| (si, before.sheets[si].name.clone()))
+            .collect();
+
+        let patch = Self {
+            table_op,
+            table_sheet,
+            sheet_names,
+            sheet_tables,
+            before_filter,
+            after_filter,
+            filter_changed,
+            cells,
+            rich,
+            table_name,
+            affected_range,
+            label,
+        };
+        if patch.is_empty() {
+            return Err(TablePatchError::NoChange);
+        }
+        if !patch.wire_valid() {
+            return Err(TablePatchError::InvalidTable("表格协同事务载荷校验失败"));
+        }
+        Ok(patch)
+    }
+
+    /// True if this patch appends a brand-new table to `table_sheet` (`MakeTable` or
+    /// `ApplyTheme` creating a table on a non-table selection).
+    pub fn is_table_creation(&self) -> bool {
+        matches!(self.table_op, TablePatchOp::MakeTable | TablePatchOp::ApplyTheme)
+            && self.sheet_tables.len() == 1
+            && self.sheet_tables[0].sheet == self.table_sheet
+            && self.sheet_tables[0].before_tables.len() + 1
+                == self.sheet_tables[0].after_tables.len()
+    }
+
+    pub fn cells(&self) -> &[ShiftCell] {
+        &self.cells
+    }
+
+    pub fn cell_op_count_for_phase(&self, _forward: bool) -> usize {
+        self.cells.len()
+    }
+
+    pub fn target_sheet(&self) -> usize {
+        self.table_sheet
+    }
+
+    pub fn referenced_sheets(&self) -> Vec<usize> {
+        let mut sheets: Vec<usize> = self.sheet_names.iter().map(|(i, _)| *i).collect();
+        if !sheets.contains(&self.table_sheet) {
+            sheets.push(self.table_sheet);
+        }
+        sheets.sort_unstable();
+        sheets.dedup();
+        sheets
+    }
+
+    /// Sheets whose `Sheet::tables` vector is mutated by this patch (used for `synced_tables`).
+    pub fn table_sheets(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.sheet_tables.iter().map(|s| s.sheet).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn label(&self) -> &str {
+        if self.label.is_empty() {
+            self.table_op.default_label()
+        } else {
+            &self.label
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.rich.is_empty()
+            && !self.filter_changed
+            && self
+                .sheet_tables
+                .iter()
+                .all(|s| s.before_tables == s.after_tables)
+    }
+
+    /// Whether applying this patch requires full formula recalculation.
+    pub fn needs_recalc(&self) -> bool {
+        match self.table_op {
+            TablePatchOp::ApplyTheme => {
+                self.is_table_creation()
+                    || self.filter_changed
+                    || self.cells.iter().any(ShiftCell::changes_input)
+            }
+            TablePatchOp::MakeTable
+            | TablePatchOp::ToggleTotalsRow
+            | TablePatchOp::SetTotalsFn
+            | TablePatchOp::ConvertToRange
+            | TablePatchOp::RenameColumn => true,
+        }
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        if self.is_empty()
+            || self.table_sheet >= MAX_SHEET_INDEX
+            || !valid_sheet_name_table(&self.sheet_names)
+            || !self.sheet_names.iter().any(|(i, _)| *i == self.table_sheet)
+            || !valid_rect(&self.affected_range)
+            || self.table_name.is_empty()
+            || !valid_excel_label(&self.table_name)
+            || self.label.len() > MAX_SHORT_TEXT
+            || self.sheet_tables.is_empty()
+            || self.sheet_tables.len() > MAX_TABLE_PATCH_SHEETS
+            || self.cells.len() > MAX_TABLE_PATCH_CELLS
+            || self.rich.len() > 1_024
+        {
+            return false;
+        }
+        let known_sheets: HashSet<usize> = self.sheet_names.iter().map(|(i, _)| *i).collect();
+        let mut seen_table_sheets = HashSet::with_capacity(self.sheet_tables.len());
+        for st in &self.sheet_tables {
+            if !known_sheets.contains(&st.sheet)
+                || !seen_table_sheets.insert(st.sheet)
+                || st.before_tables.len() > MAX_TABLES_PER_SHEET
+                || st.after_tables.len() > MAX_TABLES_PER_SHEET
+            {
+                return false;
+            }
+            if !st
+                .before_tables
+                .iter()
+                .chain(&st.after_tables)
+                .all(valid_table)
+            {
+                return false;
+            }
+        }
+        if !seen_table_sheets.contains(&self.table_sheet) {
+            return false;
+        }
+        if !self
+            .before_filter
+            .as_ref()
+            .is_none_or(OverlayFilter::valid_for_sheet)
+            || !self
+                .after_filter
+                .as_ref()
+                .is_none_or(OverlayFilter::valid_for_sheet)
+        {
+            return false;
+        }
+        if !self
+            .cells
+            .windows(2)
+            .all(|w| (w[0].sheet, w[0].row, w[0].col) < (w[1].sheet, w[1].row, w[1].col))
+        {
+            return false;
+        }
+        if !self
+            .cells
+            .iter()
+            .all(|c| known_sheets.contains(&c.sheet) && valid_cell(c, false))
+        {
+            return false;
+        }
+        if !self
+            .rich
+            .windows(2)
+            .all(|w| (w[0].sheet, w[0].row, w[0].col) < (w[1].sheet, w[1].row, w[1].col))
+        {
+            return false;
+        }
+        for rd in &self.rich {
+            if !known_sheets.contains(&rd.sheet) || !valid_point(rd.row, rd.col) {
+                return false;
+            }
+            let Ok(idx) = self
+                .cells
+                .binary_search_by_key(&(rd.sheet, rd.row, rd.col), |c| (c.sheet, c.row, c.col))
+            else {
+                return false;
+            };
+            let cell = &self.cells[idx];
+            if !runs_match_value(rd.before.as_ref(), &cell.before)
+                || !runs_match_value(rd.after.as_ref(), &cell.after)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn can_install(&self, wb: &Workbook) -> bool {
+        self.wire_valid()
+            && self
+                .sheet_names
+                .iter()
+                .all(|(i, name)| wb.sheets.get(*i).is_some_and(|s| s.name == *name))
+    }
+
+    /// Host/client lock conflict predicate covering both the affected table footprint
+    /// on `table_sheet` and every modified cell across all sheets.
+    pub fn conflicts_cell_lock(&self, sheet: usize, row: u32, col: u32, _forward: bool) -> bool {
+        if sheet == self.table_sheet && point_in_rect(row, col, self.affected_range) {
+            return true;
+        }
+        self.cells
+            .iter()
+            .any(|c| c.sheet == sheet && c.row == row && c.col == col)
+    }
+
+    /// Host/client protection, overlap, and workbook-wide table-name uniqueness checks.
+    pub fn check_protection_and_conflicts(
+        &self,
+        wb: &Workbook,
+        forward: bool,
+    ) -> Result<(), String> {
+        self.check_protection_and_conflicts_err(wb, forward)
+            .map_err(|e| e.message())
+    }
+
+    fn check_protection_and_conflicts_err(
+        &self,
+        wb: &Workbook,
+        forward: bool,
+    ) -> Result<(), TablePatchError> {
+        if !self.can_install(wb) {
+            return Err(TablePatchError::InvalidTable("目标工作表已变更，请重新操作"));
+        }
+        // 1. Cell-level protection across ALL sheets (including cross-sheet formula rewrites!).
+        for c in &self.cells {
+            let sh = &wb.sheets[c.sheet];
+            if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) {
+                if c.changes_input() && cell_is_locked(wb, sh, c.row, c.col) {
+                    return Err(TablePatchError::LockedCell);
+                }
+                if c.changes_style() && !prot.can(ProtOp::FormatCells) {
+                    return Err(TablePatchError::ProtectedSheet(
+                        "工作表已受保护，不允许设置单元格格式",
+                    ));
+                }
+            }
+        }
+        // 2. Sheet-level table-structure protection on `table_sheet`.
+        let primary_sh = &wb.sheets[self.table_sheet];
+        if let Some(prot) = primary_sh.protection.as_ref().filter(|p| p.sheet) {
+            match self.table_op {
+                TablePatchOp::MakeTable
+                | TablePatchOp::ApplyTheme
+                | TablePatchOp::ConvertToRange => {
+                    if !prot.can(ProtOp::FormatCells) {
+                        return Err(TablePatchError::ProtectedSheet(
+                            "工作表已受保护，不允许修改表格或套用表格样式",
+                        ));
+                    }
+                }
+                TablePatchOp::ToggleTotalsRow
+                | TablePatchOp::SetTotalsFn
+                | TablePatchOp::RenameColumn => {
+                    if self.cells.is_empty() && !prot.can(ProtOp::FormatCells) {
+                        return Err(TablePatchError::ProtectedSheet(
+                            "工作表已受保护，不允许修改表格",
+                        ));
+                    }
+                }
+            }
+        }
+        // 3. Structural overlap & workbook-wide table-name uniqueness for added/expanded tables.
+        let primary_state = self
+            .sheet_tables
+            .iter()
+            .find(|s| s.sheet == self.table_sheet)
+            .ok_or(TablePatchError::InvalidTable("表格协同载荷缺少目标表状态"))?;
+        let (expected_tables, target_tables) = if forward {
+            (&primary_state.before_tables, &primary_state.after_tables)
+        } else {
+            (&primary_state.after_tables, &primary_state.before_tables)
+        };
+        let expected_names: HashSet<String> = expected_tables
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
+        for tb in target_tables {
+            if !expected_names.contains(&tb.name.to_ascii_lowercase()) {
+                // Newly added table (MakeTable forward, ApplyTheme-create forward, or ConvertToRange undo).
+                if workbook_has_table_name(wb, &tb.name, None) {
+                    return Err(TablePatchError::Overlap("工作簿中已存在同名表格"));
+                }
+                check_rect_conflicts(wb, self.table_sheet, tb.range, None, true)?;
+            } else if let Some(prev) = expected_tables
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&tb.name))
+                && tb.range.2 > prev.range.2
+            {
+                // Table grew downward (e.g., totals row added or undo of removing totals row).
+                let added_rect = (prev.range.2 + 1, tb.range.1, tb.range.2, tb.range.3);
+                check_rect_conflicts(wb, self.table_sheet, added_rect, Some(&tb.name), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict CAS match against `wb` for forward (`true`) or undo (`false`).
+    pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+        if !self.can_install(wb) {
+            return false;
+        }
+        for st in &self.sheet_tables {
+            let expected = if forward {
+                &st.before_tables
+            } else {
+                &st.after_tables
+            };
+            if wb.sheets[st.sheet].tables != *expected {
+                return false;
+            }
+        }
+        let expected_filter = if forward {
+            self.before_filter.as_ref()
+        } else {
+            self.after_filter.as_ref()
+        };
+        let live_filter = wb.sheets[self.table_sheet]
+            .filter
+            .as_ref()
+            .map(OverlayFilter::capture);
+        if live_filter.as_ref() != expected_filter {
+            return false;
+        }
+        if !self
+            .cells
+            .iter()
+            .all(|c| c.matches_workbook(wb, forward))
+        {
+            return false;
+        }
+        for rd in &self.rich {
+            let expected = if forward {
+                rd.before.as_ref()
+            } else {
+                rd.after.as_ref()
+            };
+            if wb.sheets[rd.sheet].rich.get(&(rd.row, rd.col)) != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
+        self.matches(wb, forward)
+    }
+
+    /// Host-side canonicalization for forward requests.
+    ///
+    /// For concurrent non-overlapping table creations (`MakeTable` or `ApplyTheme` creating
+    /// a new table), rebases cleanly onto the host's live `tables` / `filter` and allocates
+    /// the next workbook-unique `Table{n}` name so simultaneous host + guest creates never collide.
+    pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
+        if !self.can_install(wb) {
+            return None;
+        }
+        if self.matches(wb, true) && self.check_protection_and_conflicts(wb, true).is_ok() {
+            return Some(self.clone());
+        }
+        if !self.is_table_creation() {
+            return None;
+        }
+        // Rebase table creation onto live host state (unique Table{n} + separated table filters).
+        if !self.cells.iter().all(|c| c.matches_workbook(wb, true)) {
+            return None;
+        }
+        for rd in &self.rich {
+            if wb.sheets[rd.sheet].rich.get(&(rd.row, rd.col)) != rd.before.as_ref() {
+                return None;
+            }
+        }
+        let proposed = self.sheet_tables[0].after_tables.last()?.clone();
+        check_rect_conflicts(wb, self.table_sheet, proposed.range, None, true).ok()?;
+
+        let chosen_name = if workbook_has_table_name(wb, &proposed.name, None) {
+            next_unique_table_name(wb)
+        } else {
+            proposed.name.clone()
+        };
+        let mut rebased_tb = proposed;
+        rebased_tb.name = chosen_name.clone();
+        rebased_tb.display = chosen_name.clone();
+        rebased_tb.filter = None;
+
+        let live_sh = &wb.sheets[self.table_sheet];
+        let before_tables = live_sh.tables.clone();
+        let before_filter = live_sh.filter.as_ref().map(OverlayFilter::capture);
+
+        let mut sim_sh = live_sh.clone();
+        sim_sh.separate_table_filter();
+        let range = rebased_tb.range;
+        sim_sh.tables.push(rebased_tb);
+        if sim_sh.filter_for_range(range).is_none() {
+            sim_sh.set_table_filter(&chosen_name, range, Some(Filter::new(range.0, range.1, range.2, range.3)));
+        }
+        let after_tables = sim_sh.tables;
+        let after_filter = sim_sh.filter.as_ref().map(OverlayFilter::capture);
+        let filter_changed = before_filter != after_filter
+            || before_tables.len() != after_tables.len()
+            || before_tables
+                .iter()
+                .zip(&after_tables)
+                .any(|(x, y)| x.filter != y.filter || x.filter_range() != y.filter_range());
+
+        let rebased = Self {
+            table_op: self.table_op,
+            table_sheet: self.table_sheet,
+            sheet_names: self.sheet_names.clone(),
+            sheet_tables: vec![TableSheetState {
+                sheet: self.table_sheet,
+                before_tables,
+                after_tables,
+            }],
+            before_filter,
+            after_filter,
+            filter_changed,
+            cells: self.cells.clone(),
+            rich: self.rich.clone(),
+            table_name: chosen_name,
+            affected_range: self.affected_range,
+            label: self.label.clone(),
+        };
+        (rebased.wire_valid()
+            && rebased.matches(wb, true)
+            && rebased.check_protection_and_conflicts(wb, true).is_ok())
+            .then_some(rebased)
+    }
+
+    pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
+        self.matches(wb, forward)
+            && self.check_protection_and_conflicts(wb, forward).is_ok()
+            && self.apply_committed(wb, forward)
+    }
+
+    /// Unconditionally apply a validated / host-committed `TablePatch` to `wb`.
+    pub fn apply_committed(&self, wb: &mut Workbook, forward: bool) -> bool {
+        if !self.can_install(wb) {
+            return false;
+        }
+        self.apply_committed_with_deltas(wb, forward, false).is_some()
+    }
+
+    /// Apply a validated / host-committed `TablePatch` and optionally collect exact
+    /// [`CellDelta`] records for revision/audit logs.
+    pub(crate) fn apply_committed_with_deltas(
+        &self,
+        wb: &mut Workbook,
+        forward: bool,
+        collect_deltas: bool,
+    ) -> Option<Vec<CellDelta>> {
+        if !self.can_install(wb) {
+            return None;
+        }
+        let mut deltas = if collect_deltas {
+            Vec::with_capacity(self.cells.len())
+        } else {
+            Vec::new()
+        };
+        for c in &self.cells {
+            let prev_cell = if collect_deltas {
+                wb.sheets[c.sheet]
+                    .get(c.row, c.col)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_default()
+            } else {
+                Cell::default()
+            };
+            let prev_sid = if collect_deltas {
+                wb.sheets[c.sheet].style_of(c.row, c.col)
+            } else {
+                0
+            };
+            let target_val = if forward { &c.after } else { &c.before };
+            let target_cell = target_val.to_cell();
+            if c.changes_input() {
+                let sh = &mut wb.sheets[c.sheet];
+                if ShiftValue::read_authored(sh, c.row, c.col) != *target_val {
+                    sh.apply_collab_cell(c.row, c.col, target_cell.clone());
+                }
+            }
+            if c.changes_style() {
+                c.apply_style(wb, forward);
+            }
+            if collect_deltas {
+                let after_sid = wb.sheets[c.sheet].style_of(c.row, c.col);
+                let after_cell = wb.sheets[c.sheet]
+                    .get(c.row, c.col)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_default();
+                if !prev_cell.same_input(&after_cell) || prev_sid != after_sid {
+                    deltas.push(CellDelta {
+                        dynamic: None,
+                        sheet: c.sheet,
+                        row: c.row,
+                        col: c.col,
+                        before: prev_cell,
+                        after: after_cell,
+                        before_style: prev_sid,
+                        after_style: after_sid,
+                    });
+                }
+            }
+        }
+        // Apply rich-text deltas AFTER `Sheet::set` (which strips rich runs).
+        for rd in &self.rich {
+            let sh = &mut wb.sheets[rd.sheet];
+            let target = if forward { &rd.after } else { &rd.before };
+            match target {
+                Some(runs) if !runs.is_empty() => {
+                    sh.rich.insert((rd.row, rd.col), runs.clone());
+                }
+                _ => {
+                    sh.rich.remove(&(rd.row, rd.col));
+                }
+            }
+            sh.rich_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        for st in &self.sheet_tables {
+            let target_tables = if forward {
+                &st.after_tables
+            } else {
+                &st.before_tables
+            };
+            let sh = &mut wb.sheets[st.sheet];
+            if sh.tables != *target_tables {
+                sh.tables.clone_from(target_tables);
+                sh.tables_dirty = true;
+                sh.bump_display_style_revision();
+            }
+        }
+        if self.filter_changed {
+            let target_filter = if forward {
+                self.after_filter.as_ref()
+            } else {
+                self.before_filter.as_ref()
+            };
+            let sh = &mut wb.sheets[self.table_sheet];
+            sh.filter = target_filter.map(OverlayFilter::to_filter);
+            sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        wb.dirty = true;
+        Some(deltas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Sheet, Value, Workbook};
+    use crate::protection::SheetProtection;
+    use crate::room_tx::RoomTxPatch;
+    use crate::tx::{TxIntent, TxPatch, WorkbookTx};
+    use crate::undo::UndoStack;
+
+    fn sample_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sales".into();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::text("Item"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("Price"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("Qty"), formula: None });
+        sh.set(1, 0, Cell { value: Value::text("Pen"), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+        sh.set(1, 2, Cell { value: Value::Number(2.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::text("Book"), formula: None });
+        sh.set(2, 1, Cell { value: Value::Number(25.0), formula: None });
+        sh.set(2, 2, Cell { value: Value::Number(3.0), formula: None });
+        let mut s2 = Sheet::new("Summary");
+        s2.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(Arc::from("=SUM(Table1[Price])")),
+            },
+        );
+        wb.sheets.push(s2);
+        wb.dirty = false;
+        wb
+    }
+
+    #[test]
+    fn table_make_concurrent_canonicalization_and_blank_header_autofill() {
+        let mut host = sample_wb();
+        // Blank headers on D1:E1 to verify auto-generated header cells & LWW cell accounting.
+        host.sheets[0].set(1, 3, Cell { value: Value::Number(1.0), formula: None });
+        host.sheets[0].set(1, 4, Cell { value: Value::Number(2.0), formula: None });
+        let mut guest = host.clone();
+
+        // Host creates Table1 at A1:C3.
+        let host_patch = TablePatch::prepare(
+            &host,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(host_patch.table_name, "Table1");
+        assert!(host_patch.cells().is_empty());
+        assert!(host_patch.apply(&mut host, true));
+        assert!(host_patch.apply_committed(&mut guest, true));
+        assert_eq!(host.sheets[0].tables.len(), 1);
+        assert_eq!(host.sheets[0].filter.as_ref().map(|f| f.range), Some((0, 0, 2, 2)));
+
+        // Concurrently, a second guest who had NOT yet seen Host's Table1 proposes Table1 at D1:E2!
+        let mut stale_guest = sample_wb();
+        stale_guest.sheets[0].set(1, 3, Cell { value: Value::Number(1.0), formula: None });
+        stale_guest.sheets[0].set(1, 4, Cell { value: Value::Number(2.0), formula: None });
+        let guest_req = TablePatch::prepare(
+            &stale_guest,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 3, 1, 4),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(guest_req.table_name, "Table1");
+        // Blank headers D1:E1 auto-populated as "列1", "列2" in `cells`!
+        assert_eq!(guest_req.cells().len(), 2);
+        assert_eq!(guest_req.cell_op_count_for_phase(true), 2);
+
+        // Host canonicalizes concurrent non-overlapping create -> rebases onto live Table1 and assigns Table2!
+        let canon = guest_req
+            .canonical_forward(&host)
+            .expect("non-overlapping concurrent MakeTable must rebase to Table2");
+        assert_eq!(canon.table_name, "Table2");
+        assert_eq!(canon.sheet_tables[0].after_tables.len(), 2);
+        assert!(canon.apply(&mut host, true));
+        assert!(canon.apply_committed(&mut guest, true));
+        assert_eq!(host.sheets[0].tables[1].name, "Table2");
+        assert_eq!(host.sheets[0].value(0, 3), Value::text("列1"));
+        assert_eq!(host.sheets[0].value(0, 4), Value::text("列2"));
+        assert_eq!(host.sheets[0].tables, guest.sheets[0].tables);
+
+        // Undo Table2 removes Table2 & clears auto-generated headers without touching Table1!
+        assert!(canon.apply(&mut host, false));
+        assert_eq!(host.sheets[0].tables.len(), 1);
+        assert_eq!(host.sheets[0].tables[0].name, "Table1");
+        assert_eq!(host.sheets[0].value(0, 3), Value::Empty);
+        assert_eq!(host.sheets[0].value(0, 4), Value::Empty);
+
+        // Overlapping MakeTable is rejected!
+        let overlap = TablePatch::prepare(
+            &stale_guest,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 1, 2, 3),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert!(overlap.canonical_forward(&host).is_none());
+    }
+
+    #[test]
+    fn table_theme_totals_rename_convert_undo_redo_and_xlsx_roundtrip() {
+        let mut wb = sample_wb();
+        let mut undo = UndoStack::new();
+
+        // 1. Atomic ApplyTheme on non-table selection creates table + paints header/stripes in ONE tx!
+        let commit1 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::ApplyTheme {
+                sheet: 0,
+                table_name: None,
+                range: (0, 0, 2, 2),
+                style_name: "TableStyleMedium7".into(),
+            }),
+            (0, 0, 0),
+        )
+        .unwrap();
+        undo.push_tx(commit1);
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+        assert_eq!(wb.sheets[0].tables[0].style_name, "TableStyleMedium7");
+        assert_eq!(
+            wb.styles.get(wb.sheets[0].style_of(0, 0)).fill,
+            Some([33, 115, 70])
+        );
+
+        // 2. Atomic SetTotalsFn when totals_row == false enables totals row AND sets average in ONE tx!
+        let commit2 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::SetTotalsFn {
+                sheet: 0,
+                table_name: "Table1".into(),
+                col: 1,
+                fn_name: "average".into(),
+            }),
+            (0, 1, 1),
+        )
+        .unwrap();
+        undo.push_tx(commit2);
+        assert!(wb.sheets[0].tables[0].totals_row);
+        assert_eq!(wb.sheets[0].tables[0].range, (0, 0, 3, 2));
+        assert_eq!(wb.sheets[0].value(3, 0), Value::text("总计"));
+        assert_eq!(wb.sheets[0].formula_of(3, 1), Some("=SUBTOTAL(101,B2:B3)"));
+        assert_eq!(wb.sheets[0].formula_of(3, 2), Some("=SUBTOTAL(109,C2:C3)"));
+
+        // Single undo reverts BOTH totals_row AND the cells!
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(!wb.sheets[0].tables[0].totals_row);
+        assert_eq!(wb.sheets[0].tables[0].range, (0, 0, 2, 2));
+        assert_eq!(wb.sheets[0].value(3, 0), Value::Empty);
+        assert_eq!(wb.sheets[0].formula_of(3, 1), None);
+        // Redo restores!
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].tables[0].totals_row);
+        assert_eq!(wb.sheets[0].formula_of(3, 1), Some("=SUBTOTAL(101,B2:B3)"));
+
+        // 3. RenameColumn updates header cell + columns + cross-sheet formula atomically, with Undo/Redo!
+        let commit3 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::RenameColumn {
+                sheet: 0,
+                table_name: "Table1".into(),
+                col_index: 1,
+                new_name: "UnitPrice".into(),
+                header_style: None,
+            }),
+            (0, 0, 1),
+        )
+        .unwrap();
+        undo.push_tx(commit3);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::text("UnitPrice"));
+        assert_eq!(wb.sheets[0].tables[0].columns[1], "UnitPrice");
+        assert_eq!(
+            wb.sheets[1].formula_of(0, 0),
+            Some("=SUM(Table1[UnitPrice])")
+        );
+
+        // Save & reopen .xlsx roundtrip with Table + totals row + renamed column!
+        let tmp = std::env::temp_dir().join(format!(
+            "cellan_table_sync_rt_{}.xlsx",
+            std::process::id()
+        ));
+        crate::xlsx::save_atomic(&tmp, &wb).unwrap();
+        let reopened = crate::xlsx::load(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(reopened.sheets[0].tables.len(), 1);
+        assert_eq!(reopened.sheets[0].tables[0].name, "Table1");
+        assert_eq!(reopened.sheets[0].tables[0].style_name, "TableStyleMedium7");
+        assert!(reopened.sheets[0].tables[0].totals_row);
+        assert_eq!(reopened.sheets[0].tables[0].columns[1], "UnitPrice");
+        assert_eq!(reopened.sheets[0].tables[0].totals_fns[1], "average");
+
+        // Undo RenameColumn restores cross-sheet formula + header + column name!
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 1), Value::text("Price"));
+        assert_eq!(wb.sheets[0].tables[0].columns[1], "Price");
+        assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=SUM(Table1[Price])"));
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(
+            wb.sheets[1].formula_of(0, 0),
+            Some("=SUM(Table1[UnitPrice])")
+        );
+
+        // 4. ConvertToRange expands cross-sheet structured ref to A1 & removes table, with Undo/Redo!
+        let commit4 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::ConvertToRange {
+                sheet: 0,
+                table_name: "Table1".into(),
+            }),
+            (0, 1, 1),
+        )
+        .unwrap();
+        undo.push_tx(commit4);
+        assert!(wb.sheets[0].tables.is_empty());
+        assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=SUM('Sales'!B2:B3)"));
+        // Undo ConvertToRange brings table & structured ref back!
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+        assert_eq!(
+            wb.sheets[1].formula_of(0, 0),
+            Some("=SUM(Table1[UnitPrice])")
+        );
+    }
+
+    #[test]
+    fn table_patch_wire_roundtrip_protection_header_guard_and_conflict_checks() {
+        let mut wb = sample_wb();
+        let make = TablePatch::prepare(
+            &wb,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+
+        // Untagged TxPatch and tagged RoomTxPatch roundtrip unambiguously!
+        let tx_patch = TxPatch::Table(make.clone());
+        let tx_json = serde_json::to_string(&tx_patch).unwrap();
+        let tx_back: TxPatch = serde_json::from_str(&tx_json).unwrap();
+        assert_eq!(tx_back, tx_patch);
+
+        let room_patch = RoomTxPatch::Table(make.clone());
+        assert!(room_patch.needs_peer_eq_gen6());
+        let room_json = serde_json::to_string(&room_patch).unwrap();
+        let room_back: RoomTxPatch = serde_json::from_str(&room_json).unwrap();
+        assert_eq!(room_back, room_patch);
+
+        assert!(make.apply(&mut wb, true));
+
+        // Cross-sheet protection blocks RenameColumn / ConvertToRange when Summary!A1 is locked!
+        wb.sheets[1].protection = Some(SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        let err = TablePatch::prepare(
+            &wb,
+            &TableIntent::RenameColumn {
+                sheet: 0,
+                table_name: "Table1".into(),
+                col_index: 1,
+                new_name: "Cost".into(),
+                header_style: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, TablePatchError::LockedCell);
+        let err2 = TablePatch::prepare(
+            &wb,
+            &TableIntent::ConvertToRange {
+                sheet: 0,
+                table_name: "Table1".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2, TablePatchError::LockedCell);
+        wb.sheets[1].protection = None;
+
+        // `header_row == false` blocks RenameColumn!
+        wb.sheets[0].tables[0].header_row = false;
+        assert!(matches!(
+            TablePatch::prepare(
+                &wb,
+                &TableIntent::RenameColumn {
+                    sheet: 0,
+                    table_name: "Table1".into(),
+                    col_index: 1,
+                    new_name: "Cost".into(),
+                    header_style: None,
+                },
+            ),
+            Err(TablePatchError::InvalidTable(_))
+        ));
+        wb.sheets[0].tables[0].header_row = true;
+
+        // Merge overlap blocks MakeTable!
+        wb.sheets[0].merges.push((5, 0, 6, 1));
+        assert!(matches!(
+            TablePatch::prepare(
+                &wb,
+                &TableIntent::MakeTable {
+                    sheet: 0,
+                    range: (5, 0, 7, 2),
+                    style_name: None,
+                    paint_cells: false,
+                },
+            ),
+            Err(TablePatchError::Overlap(_))
+        ));
+    }
+}
