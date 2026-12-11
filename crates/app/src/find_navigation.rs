@@ -3339,4 +3339,225 @@ mod tests {
         assert_eq!(app.doc_gen, gen_before_drift);
         assert!(app.doc.collab.outbox.is_empty());
     }
+
+    #[test]
+    fn find_navigation_reveals_hits_past_large_frozen_panes_in_rendered_viewport() {
+        let _env = crate::test_env::TestEnv::new("find-large-frozen-panes-visible");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 640.0));
+
+        let render_grid = |app: &mut SheetApp, step: usize| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        // Independent geometry check against the actual painted `last_grid_hit` viewport snapshot.
+        let assert_sel_unobstructed = |app: &mut SheetApp, step: &mut usize, label: &str| {
+            *step += 1;
+            render_grid(app, *step);
+            let snap = app
+                .interaction
+                .last_grid_hit
+                .as_ref()
+                .expect("draw_grid_pane must record last_grid_hit");
+            let (cols, rows) = app.view_axes();
+            let (fy, fx) = snap.frozen;
+            let (r1, c1, r2, c2) = app
+                .merge_rect_at(app.sel.0, app.sel.1)
+                .unwrap_or((app.sel.0, app.sel.1, app.sel.0, app.sel.1));
+            let body_x = snap.body.x;
+            let body_y = snap.body.y;
+            let frozen_w = cols.pos(fx);
+            let frozen_h = rows.pos(fy);
+
+            if r1 >= fy {
+                let y_top = body_y + rows.pos(r1) - frozen_h - snap.scroll.y;
+                let y_bot = body_y + rows.pos(r2) + rows.size(r2) - frozen_h - snap.scroll.y;
+                let body_h = snap.rect.bottom() - body_y;
+                assert!(
+                    y_top >= body_y - 0.5,
+                    "[{label}] sel=({r1},{c1})..=({r2},{c2}) top {y_top:.1} is occluded by frozen rows ending at body_y={body_y:.1} (scroll.y={:.1}, frozen_h={frozen_h:.1})",
+                    snap.scroll.y
+                );
+                assert!(
+                    y_top < snap.rect.bottom(),
+                    "[{label}] sel top {y_top:.1} fell below viewport bottom {:.1}",
+                    snap.rect.bottom()
+                );
+                if y_bot - y_top <= body_h + 0.5 {
+                    assert!(
+                        y_bot <= snap.rect.bottom() + 0.5,
+                        "[{label}] sel bottom {y_bot:.1} clipped past viewport bottom {:.1}",
+                        snap.rect.bottom()
+                    );
+                }
+            }
+            if c1 >= fx {
+                let x_left = body_x + cols.pos(c1) - frozen_w - snap.scroll.x;
+                let x_right = body_x + cols.pos(c2) + cols.size(c2) - frozen_w - snap.scroll.x;
+                let body_w = snap.rect.right() - body_x;
+                assert!(
+                    x_left >= body_x - 0.5,
+                    "[{label}] sel=({r1},{c1})..=({r2},{c2}) left {x_left:.1} is occluded by frozen cols ending at body_x={body_x:.1} (scroll.x={:.1}, frozen_w={frozen_w:.1})",
+                    snap.scroll.x
+                );
+                assert!(
+                    x_left < snap.rect.right(),
+                    "[{label}] sel left {x_left:.1} fell past viewport right {:.1}",
+                    snap.rect.right()
+                );
+                if x_right - x_left <= body_w + 0.5 {
+                    assert!(
+                        x_right <= snap.rect.right() + 0.5,
+                        "[{label}] sel right {x_right:.1} clipped past viewport right {:.1}",
+                        snap.rect.right()
+                    );
+                }
+            }
+        };
+
+        // Configure Sheet1 with large frozen header rows (8 rows * 35px = 280px)
+        // and wide frozen columns (4 cols * 115px = 460px) on a 960x640 viewport.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = Some((8, 4));
+            sh.rows.set_default(22.0);
+            sh.cols.set_default(80.0);
+            for r in 0..8 {
+                sh.rows.set(r, 35.0);
+            }
+            for c in 0..4 {
+                sh.cols.set(c, 115.0);
+            }
+            // Hits:
+            // (2, 1): inside frozen corner
+            // (2, 14): frozen row + body col
+            // (9, 5): right next to freeze seam (classic wrap-around / blind-spot victim)
+            // (11, 6): inside the [scroll, scroll + frozen) blind spot when scrolled moderately
+            // (35, 10)..=(48, 15): oversized merged cell larger than remaining body pane
+            // (80, 24): far down-right body hit
+            sh.set(2, 1, text("NEEDLE_CORNER"));
+            sh.set(2, 14, text("NEEDLE_TOP_BODY"));
+            sh.set(9, 5, text("NEEDLE_NEAR_SEAM"));
+            sh.set(11, 6, text("NEEDLE_BLIND_SPOT"));
+            sh.merges.push((35, 10, 48, 15));
+            sh.set(35, 10, text("NEEDLE_BIG_MERGE"));
+            sh.set(80, 24, text("NEEDLE_FAR"));
+        }
+        // Sheet2 with even taller frozen rows (12 * 30px = 360px) for cross-sheet find check
+        app.wb.sheets.push(sheetcore::Sheet::new("Frozen2"));
+        {
+            let sh2 = app.wb.sheet_mut(1);
+            sh2.freeze = Some((12, 3));
+            sh2.rows.set_default(22.0);
+            sh2.cols.set_default(85.0);
+            for r in 0..12 {
+                sh2.rows.set(r, 30.0);
+            }
+            for c in 0..3 {
+                sh2.cols.set(c, 130.0);
+            }
+            sh2.set(13, 4, text("CROSS_NEEDLE"));
+        }
+
+        let mut step = 0usize;
+        render_grid(&mut app, step);
+
+        // --- Scenario A: Forward, wrap-around, backward, blind-spot & oversized merge ---
+        app.find.find = "NEEDLE".into();
+        app.find.scope = 0; // active sheet
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+
+        // Walk all 6 hits forward, then wrap back around to (2, 1) -> (2, 14) -> (9, 5)!
+        let expected_order = [
+            (2, 1),
+            (2, 14),
+            (9, 5),
+            (11, 6),
+            (35, 10),
+            (80, 24),
+            (2, 1),
+            (2, 14),
+            (9, 5),
+        ];
+        for (idx, &(er, ec)) in expected_order.iter().enumerate() {
+            let before_scroll = app.doc.view.scroll;
+            app.find_next(false);
+            assert_eq!(app.sel, (er, ec), "forward step {idx} mismatch");
+            if (er, ec) == (2, 1) {
+                // Fully inside frozen corner: must not jump body scroll
+                assert_eq!(
+                    app.doc.view.scroll, before_scroll,
+                    "frozen corner hit must not disturb body scroll"
+                );
+            } else if (er, ec) == (2, 14) {
+                // Row frozen, col in body: vertical scroll must remain unchanged
+                assert_eq!(
+                    app.doc.view.scroll.y, before_scroll.y,
+                    "frozen-row body-col hit must not disturb vertical scroll"
+                );
+            }
+            assert_sel_unobstructed(&mut app, &mut step, &format!("forward[{idx}]"));
+        }
+
+        // Explicitly park scroll so (11, 6) sits deep inside the old [scroll, scroll + frozen) blind spot
+        app.doc.view.scroll = egui::vec2(260.0, 180.0);
+        app.sel = (80, 24);
+        app.sel_end = (80, 24);
+        step += 1;
+        render_grid(&mut app, step);
+        app.jump_to_find_hit(Hit { sheet: 0, row: 11, col: 6 }, Some((3, 6)));
+        assert_eq!(app.sel, (11, 6));
+        assert_sel_unobstructed(&mut app, &mut step, "blind-spot jump_to_find_hit");
+
+        // Backward find from far cell directly onto oversized merge & near-seam cell
+        app.sel = (80, 24);
+        app.sel_end = (80, 24);
+        app.ensure_visible();
+        step += 1;
+        render_grid(&mut app, step);
+        app.find_next(true); // -> (35, 10) big merge
+        assert_eq!(app.sel, (35, 10));
+        assert_sel_unobstructed(&mut app, &mut step, "backward big merge");
+        app.find_next(true); // -> (11, 6)
+        assert_eq!(app.sel, (11, 6));
+        assert_sel_unobstructed(&mut app, &mut step, "backward blind spot");
+        app.find_next(true); // -> (9, 5)
+        assert_eq!(app.sel, (9, 5));
+        assert_sel_unobstructed(&mut app, &mut step, "backward near seam");
+
+        // --- Scenario B: 150% zoom makes frozen panes even larger (~420px tall, ~690px wide) ---
+        app.set_zoom(1.5);
+        app.doc.view.scroll = egui::vec2(900.0, 900.0);
+        step += 1;
+        render_grid(&mut app, step);
+        app.jump_to_find_hit(Hit { sheet: 0, row: 9, col: 5 }, None);
+        assert_sel_unobstructed(&mut app, &mut step, "zoom 150% jump near seam");
+        app.jump_to_find_hit(Hit { sheet: 0, row: 80, col: 24 }, None);
+        assert_sel_unobstructed(&mut app, &mut step, "zoom 150% jump far");
+
+        // --- Scenario C: Cross-sheet find into Sheet2 whose saved scroll puts (13, 4) under freeze ---
+        app.set_zoom(1.0);
+        // Pre-seed Sheet2 with a scrolled view so (13, 4) starts behind Sheet2's 360x390 frozen pane
+        assert!(app.switch_sheet_view(1));
+        app.doc.view.scroll = egui::vec2(250.0, 250.0);
+        assert!(app.switch_sheet_view(0));
+        app.find.find = "CROSS_NEEDLE".into();
+        app.find.scope = 1; // entire workbook
+        app.find_next(false);
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.sel, (13, 4));
+        assert_sel_unobstructed(&mut app, &mut step, "cross-sheet large frozen hit");
+    }
 }

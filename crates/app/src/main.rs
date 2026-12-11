@@ -7812,10 +7812,26 @@ impl SheetApp {
         structural_ops::axis_step_visible(axis, from, max_idx, forward)
     }
 
-    /// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
+    /// 当前视口实际可见的数据行数（跳过隐藏行、扣除冻结行与列大纲表头；含底部部分可见行）。
     fn visible_page_rows(&self) -> u32 {
         let (_, rows) = self.view_axes();
-        structural_ops::visible_page_rows(&rows, self.interaction.last_view.y, self.doc.view.scroll.y)
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (fy, _) = structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+        let col_gutter_h = if self.doc.view.show_headings && sh.outline_symbols && !sh.col_levels.is_empty() {
+            let outline = structural_ops::OutlineGroups::from_sheet(sh);
+            grid::OutlineMetrics::from_sheet(true, true, &outline).col_gutter_h
+        } else {
+            0.0
+        };
+        let head_h = structural_ops::effective_header_height(self.doc.view.show_headings, col_gutter_h);
+        structural_ops::visible_body_page_rows(
+            &rows,
+            self.interaction.last_view.y,
+            head_h,
+            rows.pos(fy),
+            fy,
+            self.doc.view.scroll.y,
+        )
     }
 
     /// 下一个可见行/列，跳过隐藏（尺寸为 0）的行/列。
@@ -7828,9 +7844,21 @@ impl SheetApp {
     /// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
     fn visible_page_bounds(&self) -> (u32, u32) {
         let (_, rows) = self.view_axes();
-        structural_ops::visible_page_bounds(
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (fy, _) = structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+        let col_gutter_h = if self.doc.view.show_headings && sh.outline_symbols && !sh.col_levels.is_empty() {
+            let outline = structural_ops::OutlineGroups::from_sheet(sh);
+            grid::OutlineMetrics::from_sheet(true, true, &outline).col_gutter_h
+        } else {
+            0.0
+        };
+        let head_h = structural_ops::effective_header_height(self.doc.view.show_headings, col_gutter_h);
+        structural_ops::visible_body_page_bounds(
             &rows,
             self.interaction.last_view.y,
+            head_h,
+            rows.pos(fy),
+            fy,
             self.doc.view.scroll.y,
             self.sel.0,
         )

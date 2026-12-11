@@ -4998,10 +4998,103 @@ pub(crate) fn shrink_selection_edge(
     target
 }
 
-/// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算）
+pub(crate) const MAX_FREEZE_ROWS: u32 = 200;
+pub(crate) const MAX_FREEZE_COLS: u32 = 50;
+
+/// 当前视图生效的冻结行列数（页面视图下冻结关闭，与 `grid::draw_grid_contents` 保持同一真源）。
+#[inline]
+pub(crate) fn effective_freeze_panes(view_mode: u8, freeze: Option<(u32, u32)>) -> (u32, u32) {
+    if view_mode != 0 {
+        (0, 0)
+    } else {
+        let (fy, fx) = freeze.unwrap_or((0, 0));
+        (fy.min(MAX_FREEZE_ROWS), fx.min(MAX_FREEZE_COLS))
+    }
+}
+
+/// 按与 `grid::draw_grid_contents` 相同的规则计算列标总高（含列大纲轨道）。
+#[inline]
+pub(crate) fn effective_header_height(show_headings: bool, col_gutter_h: f32) -> f32 {
+    if show_headings {
+        col_gutter_h + HEAD_H
+    } else {
+        0.0
+    }
+}
+
+/// 按与 `grid::draw_grid_contents` 相同的规则计算行号列总宽（含大行号自适应与行大纲轨道）。
+#[inline]
+pub(crate) fn effective_header_width(
+    show_headings: bool,
+    row_gutter_w: f32,
+    last_vis_row: u32,
+) -> f32 {
+    if show_headings {
+        ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + row_gutter_w
+    } else {
+        0.0
+    }
+}
+
+/// 计算让正文区间 `[span_start, span_end]` 完整落在扣除冻结区后的正文视口
+/// `[frozen_extent + scroll, view_extent + scroll]` 内的新滚动偏移。
+///
+/// 关键不变量：
+/// - 只要 `span_start < frozen_extent + scroll`（目标被冻结区遮挡或在冻结区之上/左），立即对齐到冻结线后沿
+///   `(span_start - frozen_extent).max(0.0)`；
+/// - 当目标在视口底/右之外，若正文剩余可视区装不下目标（例如大冻结区 + 宽列/高行/合并格），
+///   优先对齐目标起点到冻结线后沿，确保目标左上角绝不被冻结单元格挡住；
+/// - 目标能装下时贴齐底/右沿，同时以 `align_start` 上限防御浮点舍入越过冻结线。
+#[inline]
+pub(crate) fn scroll_offset_for_span(
+    scroll: f32,
+    view_extent: f32,
+    frozen_extent: f32,
+    span_start: f32,
+    span_end: f32,
+) -> f32 {
+    let scroll = scroll.max(0.0);
+    let vis_start = frozen_extent + scroll;
+    let vis_end = view_extent + scroll;
+    let body_extent = view_extent - frozen_extent;
+    let span_size = (span_end - span_start).max(0.0);
+    let align_start = (span_start - frozen_extent).max(0.0);
+    if span_start < vis_start {
+        align_start
+    } else if span_end > vis_end {
+        if body_extent <= 0.0 || span_size > body_extent {
+            align_start
+        } else {
+            (span_end - view_extent).max(0.0).min(align_start)
+        }
+    } else {
+        scroll
+    }
+}
+
+#[inline]
+fn effective_data_extent(avail_extent: f32, head_extent: f32, fallback: f32) -> f32 {
+    if avail_extent > head_extent {
+        (avail_extent - head_extent).max(1.0)
+    } else {
+        fallback
+    }
+}
+
+/// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算；单格选中合并单元格时按合并范围整体展示并避开冻结区）。
 pub(crate) fn ensure_visible(host: &mut impl StructuralOpsHost) {
-    let (r, c) = *host.ctx_mut().sel;
-    ensure_cell_visible(host, r, c);
+    let (sel, sel_end) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sel, *ctx.sel_end)
+    };
+    if sel == sel_end
+        && let Some((mr1, mc1, mr2, mc2)) = host.merge_rect_at(sel.0, sel.1)
+    {
+        ensure_row_span_visible(host, mr1, mr2);
+        ensure_col_span_visible(host, mc1, mc2);
+        return;
+    }
+    ensure_cell_visible(host, sel.0, sel.1);
 }
 
 /// 让指定单元格 `(r, c)` 留在可视范围内（Shift+方向扩选时追踪 `sel_end`）。
@@ -5012,60 +5105,96 @@ pub(crate) fn ensure_cell_visible(host: &mut impl StructuralOpsHost, r: u32, c: 
 
 /// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
 pub(crate) fn ensure_row_visible(host: &mut impl StructuralOpsHost, r: u32) {
+    ensure_row_span_visible(host, r, r);
+}
+
+fn ensure_row_span_visible(host: &mut impl StructuralOpsHost, r1: u32, r2: u32) {
     let (_, rows) = host.view_axes();
+    let outline = outline_groups(host);
     let ctx = host.ctx_mut();
     *ctx.scroll_target = None;
-    let view_h = (ctx.last_view.y - HEAD_H).max(44.0);
-    let top = rows.pos(r);
-    let bot = top + rows.size(r);
-    if top < ctx.view.scroll.y {
-        ctx.view.scroll.y = top;
-    } else if bot > ctx.view.scroll.y + view_h {
-        ctx.view.scroll.y = bot - view_h;
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    let (fy, _) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+    if fy > 0 && r1 < fy {
+        return;
     }
+    let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+    let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+    let view_h = effective_data_extent(ctx.last_view.y, head_h, 44.0);
+    let frozen_h = rows.pos(fy);
+    let top = rows.pos(r1);
+    let bot = rows.pos(r2) + rows.size(r2);
+    ctx.view.scroll.y = scroll_offset_for_span(ctx.view.scroll.y, view_h, frozen_h, top, bot);
 }
 
 /// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
 pub(crate) fn ensure_col_visible(host: &mut impl StructuralOpsHost, c: u32) {
-    let (cols, _) = host.view_axes();
-    let ctx = host.ctx_mut();
-    *ctx.scroll_target = None;
-    let view_w = (ctx.last_view.x - HEAD_W).max(64.0);
-    let left = cols.pos(c);
-    let right = left + cols.size(c);
-    if left < ctx.view.scroll.x {
-        ctx.view.scroll.x = left;
-    } else if right > ctx.view.scroll.x + view_w {
-        ctx.view.scroll.x = right - view_w;
-    }
+    ensure_col_span_visible(host, c, c);
 }
 
-/// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
-pub(crate) fn visible_page_rows(rows: &Axis, last_view_y: f32, scroll_y: f32) -> u32 {
-    let view_h = (last_view_y - HEAD_H).max(44.0);
-    let start = rows.index_at(scroll_y);
+fn ensure_col_span_visible(host: &mut impl StructuralOpsHost, c1: u32, c2: u32) {
+    let (cols, rows) = host.view_axes();
+    let outline = outline_groups(host);
+    let ctx = host.ctx_mut();
+    *ctx.scroll_target = None;
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    let (_, fx) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+    if fx > 0 && c1 < fx {
+        return;
+    }
+    let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+    let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+    let last_vis_row =
+        rows.index_at((ctx.view.scroll.y + ctx.last_view.y - head_h).max(0.0)) + 1;
+    let head_w = effective_header_width(ctx.view.show_headings, om.row_gutter_w, last_vis_row);
+    let view_w = effective_data_extent(ctx.last_view.x, head_w, 64.0);
+    let frozen_w = cols.pos(fx);
+    let left = cols.pos(c1);
+    let right = cols.pos(c2) + cols.size(c2);
+    ctx.view.scroll.x = scroll_offset_for_span(ctx.view.scroll.x, view_w, frozen_w, left, right);
+}
+
+/// 当前视口实际可见的正文数据行数（扣除表头与冻结行并跳过隐藏行；含底部部分可见行）。
+pub(crate) fn visible_body_page_rows(
+    rows: &Axis,
+    last_view_y: f32,
+    head_h: f32,
+    frozen_h: f32,
+    fy: u32,
+    scroll_y: f32,
+) -> u32 {
+    let view_h = effective_data_extent(last_view_y, head_h, 44.0);
+    let vis_end = scroll_y + view_h;
+    if frozen_h + scroll_y >= vis_end {
+        return 1;
+    }
+    let start = rows.index_at(frozen_h + scroll_y).max(fy);
     let n = rows
         .visible_indices(start..1_048_576)
-        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take_while(|&r| rows.pos(r) < vis_end)
         .take(8192)
         .count() as u32;
     n.max(1)
 }
 
-/// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
-pub(crate) fn visible_page_bounds(
+/// 当前视口首/末可见正文数据行；和活动格无关，用来按原视口边界翻页。
+pub(crate) fn visible_body_page_bounds(
     rows: &Axis,
     last_view_y: f32,
+    head_h: f32,
+    frozen_h: f32,
+    fy: u32,
     scroll_y: f32,
     fallback_row: u32,
 ) -> (u32, u32) {
-    let view_h = (last_view_y - HEAD_H).max(44.0);
-    let start = rows.index_at(scroll_y);
+    let view_h = effective_data_extent(last_view_y, head_h, 44.0);
+    let vis_end = scroll_y + view_h;
+    let start = rows.index_at(frozen_h + scroll_y).max(fy);
     let mut first = None;
     let mut last = fallback_row;
     for r in rows
         .visible_indices(start..1_048_576)
-        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take_while(|&r| rows.pos(r) < vis_end)
         .take(8192)
     {
         first.get_or_insert(r);
@@ -5078,19 +5207,27 @@ pub(crate) fn visible_page_bounds(
 /// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
 pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: bool) {
     let (_, rows) = host.view_axes();
-    let (sel, sel_end, last_view_y, scroll_y) = {
+    let outline = outline_groups(host);
+    let (sel, sel_end, last_view_y, scroll_y, fy, head_h) = {
         let ctx = host.ctx_mut();
-        (*ctx.sel, *ctx.sel_end, ctx.last_view.y, ctx.view.scroll.y)
+        let sh = ctx.wb.sheet(*ctx.sheet_idx);
+        let (fy, _) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+        let om =
+            grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+        let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+        (*ctx.sel, *ctx.sel_end, ctx.last_view.y, ctx.view.scroll.y, fy, head_h)
     };
+    let frozen_h = rows.pos(fy);
     let whole_cols = extend && sel.0 == 0 && sel_end.0 == MAX_ROWS - 1;
     if whole_cols {
         return;
     }
     let whole_rows = extend && sel.1 == 0 && sel_end.1 == MAX_COLS - 1;
-    let step = visible_page_rows(&rows, last_view_y, scroll_y)
+    let step = visible_body_page_rows(&rows, last_view_y, head_h, frozen_h, fy, scroll_y)
         .saturating_sub(1)
         .max(1);
-    let (first, _last) = visible_page_bounds(&rows, last_view_y, scroll_y, sel.0);
+    let (first, _last) =
+        visible_body_page_bounds(&rows, last_view_y, head_h, frozen_h, fy, scroll_y, sel.0);
     let (mut r, c) = if extend { sel_end } else { sel };
     let mut moved = 0u32;
     for _ in 0..step {
@@ -5134,12 +5271,12 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
             let mut top = first;
             for _ in 0..moved {
                 let nt = axis_step_visible(&rows, top, 1_048_575, down);
-                if nt == top {
+                if nt == top || (!down && nt < fy) {
                     break;
                 }
                 top = nt;
             }
-            ctx.view.scroll.y = rows.pos(top);
+            ctx.view.scroll.y = (rows.pos(top.max(fy)) - frozen_h).max(0.0);
         }
     }
     if extend {
@@ -6543,5 +6680,146 @@ mod tests {
         delete_sheet(&mut host, 3);
         assert!(host.delete_sheet_confirm.as_ref().is_some_and(|d| d.chart_count == 1));
         cancel_delete_sheet(&mut host);
+    }
+
+    #[test]
+    fn ensure_visible_and_page_move_respect_large_frozen_panes_merges_and_headers() {
+        // 1. Pure formula invariants across all branches
+        // Blind spot [scroll, scroll + frozen): previously ignored, now aligns to freeze seam
+        assert_eq!(scroll_offset_for_span(200.0, 600.0, 300.0, 390.0, 420.0), 90.0);
+        // Scrolling back past freeze seam: previously set scroll = span_start (buried under freeze)
+        assert_eq!(scroll_offset_for_span(1000.0, 600.0, 300.0, 360.0, 390.0), 60.0);
+        // Partially clipped by freeze seam
+        assert_eq!(scroll_offset_for_span(120.0, 600.0, 300.0, 400.0, 460.0), 100.0);
+        // Normal downward scroll fits inside body (body = 300 >= 30)
+        assert_eq!(scroll_offset_for_span(0.0, 600.0, 300.0, 1200.0, 1230.0), 630.0);
+        // Oversized target taller than remaining body (350 > 200): align leading edge to freeze seam
+        assert_eq!(scroll_offset_for_span(0.0, 600.0, 400.0, 1000.0, 1350.0), 600.0);
+        // Degenerate viewport where frozen >= view: still aligns leading edge safely (non-negative)
+        assert_eq!(scroll_offset_for_span(50.0, 300.0, 400.0, 500.0, 520.0), 100.0);
+        // Already fully visible in body: idempotent
+        assert_eq!(scroll_offset_for_span(200.0, 600.0, 300.0, 520.0, 560.0), 200.0);
+
+        // 2. Host integration: large frozen rows & columns, merges, outline headers, headings off, page mode
+        let mut host = MockStructuralHost::new();
+        host.last_view = Vec2::new(800.0, 600.0);
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.rows.set_default(20.0);
+            sh.cols.set_default(80.0);
+            // Large frozen header block: 10 rows (~340px tall) + 5 cols (~460px wide)
+            sh.freeze = Some((10, 5));
+            for r in 0..10 {
+                sh.rows.set(r, 34.0);
+            }
+            for c in 0..5 {
+                sh.cols.set(c, 92.0);
+            }
+            // Oversized body row & col larger than remaining body viewport
+            sh.rows.set(40, 300.0);
+            sh.cols.set(18, 400.0);
+            // Body merge block (rows 20..=23 = 80px, cols 8..=10 = 240px)
+            sh.merges.push((20, 8, 23, 10));
+            // Oversized body merge block (rows 50..=64 = 300px, cols 20..=24 = 400px)
+            sh.merges.push((50, 20, 64, 24));
+        }
+
+        let (cols, rows) = host.view_axes();
+        let frozen_h = rows.pos(10); // 340.0
+        let frozen_w = cols.pos(5); // 460.0
+        assert!((frozen_h - 340.0).abs() < 0.01);
+        assert!((frozen_w - 460.0).abs() < 0.01);
+
+        // 2a. Target in frozen blind spot [scroll, scroll + frozen)
+        host.view.scroll = Vec2::new(200.0, 200.0);
+        host.sel = (12, 6);
+        host.sel_end = (12, 6);
+        ensure_visible(&mut host);
+        assert!(
+            (host.view.scroll.y - (rows.pos(12) - frozen_h)).abs() < 0.01,
+            "row 12 in blind spot must scroll out from under frozen rows: scroll.y={}",
+            host.view.scroll.y
+        );
+        assert!(
+            (host.view.scroll.x - (cols.pos(6) - frozen_w)).abs() < 0.01,
+            "col 6 in blind spot must scroll out from under frozen cols: scroll.x={}",
+            host.view.scroll.x
+        );
+
+        // 2b. Scrolling back from far away to right after freeze seam must NOT bury cell under freeze
+        host.view.scroll = Vec2::new(1500.0, 1500.0);
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll.y, 0.0);
+        assert_eq!(host.view.scroll.x, 0.0);
+
+        // 2c. Target inside frozen pane must leave body scroll untouched on the frozen axis
+        host.view.scroll = Vec2::new(600.0, 700.0);
+        host.sel = (3, 2);
+        host.sel_end = (3, 2);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll, Vec2::new(600.0, 700.0));
+
+        // Mixed: row frozen (3 < 10), col in body blind spot (6 >= 5)
+        host.view.scroll = Vec2::new(200.0, 700.0);
+        host.sel = (3, 6);
+        host.sel_end = (3, 6);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll.y, 700.0, "frozen row must not disturb vertical scroll");
+        assert!((host.view.scroll.x - (cols.pos(6) - frozen_w)).abs() < 0.01);
+
+        // 2d. Oversized cell (row 40 = 300px > body_h = 241px, col 18 = 400px > body_w = 311px)
+        // must align leading edge to freeze seam instead of hiding top/left behind frozen pane
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (40, 18);
+        host.sel_end = (40, 18);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - (rows.pos(40) - frozen_h)).abs() < 0.01);
+        assert!((host.view.scroll.x - (cols.pos(18) - frozen_w)).abs() < 0.01);
+
+        // 2e. Merged cell that fits inside body (20..=23, 8..=10) becomes completely visible
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (20, 8);
+        host.sel_end = (20, 8);
+        ensure_visible(&mut host);
+        let view_h = 600.0 - HEAD_H;
+        let view_w = 800.0 - HEAD_W;
+        assert!(rows.pos(20) >= frozen_h + host.view.scroll.y - 0.01);
+        assert!(rows.pos(24) <= view_h + host.view.scroll.y + 0.01);
+        assert!(cols.pos(8) >= frozen_w + host.view.scroll.x - 0.01);
+        assert!(cols.pos(11) <= view_w + host.view.scroll.x + 0.01);
+
+        // Oversized merge (50..=64, 20..=24) aligns top-left anchor to freeze seam
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (50, 20);
+        host.sel_end = (50, 20);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - (rows.pos(50) - frozen_h)).abs() < 0.01);
+        assert!((host.view.scroll.x - (cols.pos(20) - frozen_w)).abs() < 0.01);
+
+        // 2f. PageDown/PageUp with large frozen rows pages by visible body rows and keeps target unoccluded
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        page_move(&mut host, true, false);
+        let after_pgdn_row = host.sel.0;
+        assert!(after_pgdn_row > 10 && after_pgdn_row < 30, "step should match body height, got {after_pgdn_row}");
+        assert!(
+            rows.pos(after_pgdn_row) >= frozen_h + host.view.scroll.y - 0.01,
+            "PageDown destination must not be covered by frozen rows"
+        );
+        page_move(&mut host, false, false);
+        assert_eq!(host.sel.0, 10, "PageUp must return to first body row cleanly");
+        assert_eq!(host.view.scroll.y, 0.0);
+
+        // 2g. Page mode disables freeze panes (matching grid::draw_grid_contents)
+        host.view.view_mode = 1;
+        host.view.scroll = Vec2::new(1000.0, 1000.0);
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - rows.pos(10)).abs() < 0.01);
+        assert!((host.view.scroll.x - cols.pos(5)).abs() < 0.01);
     }
 }
