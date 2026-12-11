@@ -686,7 +686,38 @@ fn b2_table_protection_leases_conflict_rejection_and_lww_undo_guard() {
         |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
     );
 
-    // 2. LWW undo guard: guest adds totals row (writes B4), host overwrites B4 -> guest Undo rejected!
+    // 2. Audit A2: renaming header cell B1 to duplicate column name "K" must be rejected
+    //    without mutating B1 or desyncing Table.columns!
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("K".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest acquires edit lock on B1 for duplicate column check",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(
+        !guest.commit_edit(None),
+        "duplicate table column header edit must be rejected"
+    );
+    assert!(
+        guest.status.contains("重复") || guest.status.contains("无效"),
+        "expected duplicate column error: {}",
+        guest.status
+    );
+    guest.cancel_edit();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest lock on B1 released after rejected duplicate rename",
+        |p| !p[0].doc.collab.locks.is_locked_by_other(0, 0, 1, 1),
+    );
+    assert_eq!(host.wb.sheet(0).value(0, 1), Value::Text("V".into()));
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Text("V".into()));
+    assert_eq!(host.wb.sheet(0).tables[0].columns, vec!["K", "V"]);
+
+    // 3. LWW undo guard: guest adds totals row (writes B4), host overwrites B4 -> guest Undo rejected!
     guest.toggle_totals_row("Table1");
     poll_until(
         &mut [&mut host, &mut guest],
@@ -717,7 +748,7 @@ fn b2_table_protection_leases_conflict_rejection_and_lww_undo_guard() {
     assert_eq!(host.wb.sheet(0).value(3, 1), Value::Number(999.0));
     assert!(host.wb.sheet(0).tables[0].totals_row);
 
-    // 3. Sheet protection (FormatCells denied) rejects guest TableToRange & apply_table_theme!
+    // 4. Sheet protection (FormatCells denied) rejects guest TableToRange!
     host.commit_peer_eq_meta(
         0,
         "保护工作表",
@@ -746,8 +777,51 @@ fn b2_table_protection_leases_conflict_rejection_and_lww_undo_guard() {
     );
     assert_eq!(host.wb.sheet(0).tables.len(), 1);
 
+    // 5. Audit A1: after leaving room, offline replay of RoomTxPatch::Table MUST still enforce
+    //    protection & conflict checks (not bypass them via apply_committed!).
+    //    First unprotect & let guest apply a clean theme so top of undo is RoomTxPatch::Table.
+    host.commit_peer_eq_meta(
+        0,
+        "撤销工作表保护",
+        SheetMetaKind::SheetProtection {
+            before: Some(Box::new(SheetProtection::default())),
+            after: None,
+            before_ranges: Vec::new(),
+            after_ranges: Vec::new(),
+            password: None,
+        },
+    )
+    .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees sheet unprotected",
+        |p| p[1].wb.sheet(0).protection.is_none(),
+    );
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.apply_table_theme("TableThemeOrange");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest TableThemeOrange synced",
+        |p| p[1].wb.sheet(0).tables[0].style_name == "TableStyleMedium3",
+    );
     guest.leave_session();
     host.leave_session();
+    // Protect guest's offline copy: offline undo of RoomTxPatch::Table MUST be denied!
+    guest.wb.sheets[0].protection = Some(SheetProtection::default());
+    guest.do_undo(false);
+    assert!(
+        guest.status.contains("保护"),
+        "offline replay of RoomTxPatch::Table must enforce protection: {}",
+        guest.status
+    );
+    assert_eq!(guest.wb.sheet(0).tables[0].style_name, "TableStyleMedium3");
+    // Unprotect -> offline replay succeeds cleanly!
+    guest.wb.sheets[0].protection = None;
+    guest.do_undo(false);
+    assert_eq!(guest.wb.sheet(0).tables[0].style_name, "TableStyleMedium2");
 }
 
 #[test]

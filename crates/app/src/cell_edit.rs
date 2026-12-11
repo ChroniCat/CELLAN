@@ -724,16 +724,13 @@ impl SheetApp {
                                 return false;
                             }
                         },
-                        Err(
-                            err @ (sheetcore::table_sync::TablePatchError::ProtectedSheet(_)
-                            | sheetcore::table_sync::TablePatchError::LockedCell),
-                        ) => {
+                        Err(sheetcore::table_sync::TablePatchError::NoChange) => {}
+                        Err(err) => {
                             self.status = err.message();
                             self.editing = Some(ed);
                             self.restore_edit_origin_markers();
                             return false;
                         }
-                        Err(_) => {}
                     }
                 }
             }

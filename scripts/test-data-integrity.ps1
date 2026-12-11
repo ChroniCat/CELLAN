@@ -158,6 +158,7 @@ try {
         "table_sync::tests::table_make_concurrent_canonicalization_and_blank_header_autofill",
         "table_sync::tests::table_theme_totals_rename_convert_undo_redo_and_xlsx_roundtrip",
         "table_sync::tests::table_patch_wire_roundtrip_protection_header_guard_and_conflict_checks",
+        "table_sync::tests::table_replay_preserves_sibling_table_live_filter_criteria_across_undo_and_redo",
         "room_tx::sheet_tab_tests::delete_row_intervals_patch_validation_wire_roundtrip_and_offline_undo_redo",
         "room_tx::sheet_tab_tests::sync_delete_row_intervals_matches_reverse_structural_across_peer_baseline_and_locks")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(

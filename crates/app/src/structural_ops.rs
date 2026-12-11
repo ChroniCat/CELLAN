@@ -1417,15 +1417,22 @@ pub(crate) fn delete_rows_range(host: &mut impl StructuralOpsHost, r1: u32, r2: 
     if !host.finish_pending_edit() {
         return;
     }
+    {
+        let ctx = host.ctx_mut();
+        if let Err(msg) = sheetcore::room_tx::validate_delete_row_intervals_on_workbook(
+            ctx.wb,
+            idx,
+            &intervals,
+        ) {
+            *ctx.status = msg;
+            return;
+        }
+    }
     for &(lo, hi) in &intervals {
         let op = Structural::DeleteRows {
             at: lo,
             n: hi - lo + 1,
         };
-        if host.structural_partially_slices_pivot(idx, &op) {
-            *host.ctx_mut().status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
-            return;
-        }
         if let Some((holder, r, c)) = host.structural_lease_conflict(idx, &op) {
             *host.ctx_mut().status = format!(
                 "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除行",

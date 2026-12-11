@@ -1873,6 +1873,10 @@ impl SheetApp {
                 return true;
             }
             if let RoomTxPatch::Table(tp) = &*patch {
+                if let Err(reason) = tp.check_protection_and_conflicts(&self.wb, redo) {
+                    self.status = reason;
+                    return false;
+                }
                 if !tp.matches_replica(&self.wb, redo)
                     || !self.apply_room_table_locally(tp, redo, label)
                 {
