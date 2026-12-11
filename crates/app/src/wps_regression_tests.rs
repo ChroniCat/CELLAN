@@ -3175,7 +3175,7 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
     // 3) 在 B3 的线程回复框中输入回复并按 Enter 直接发送，且可撤销
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
     app.dialogs.note.note_reply_buf = "收到，已核验".into();
-    ctx.memory_mut(|m| m.request_focus(egui::Id::new("note_dialog_reply")));
+    ctx.memory_mut(|m| m.request_focus(crate::note_editor_dialog::note_editor_reply_id(0, 2, 1)));
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
     let gen_before = app.doc_gen;
     wps_frame(
@@ -3276,6 +3276,365 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
         !items2.iter().any(|(t, _)| t.contains("C3按需批注")),
         "关闭选中自动展开后，普通选中未固定的批注格不应自动弹出浮签"
     );
+}
+
+#[test]
+fn comment_callout_close_button_hides_display_without_deleting() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::{new_ooxml_guid, Note, ThreadEntry, ThreadedComment};
+
+    let _env = crate::test_env::TestEnv::new("comment_callout_close_hides");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: "A1重要批注".into(),
+                author: "甲".into(),
+            },
+        );
+        sh.threads.insert(
+            CellRef::new(1, 4),
+            ThreadedComment {
+                r: 1,
+                c: 4,
+                resolved: false,
+                entries: vec![ThreadEntry {
+                    id: new_ooxml_guid(),
+                    author: "乙".into(),
+                    timestamp: "2026-12-11T10:00:00Z".into(),
+                    text: "E2线程讨论".into(),
+                }],
+            },
+        );
+        sh.merges.push((4, 0, 5, 1));
+        sh.notes.insert(
+            CellRef::new(4, 0),
+            Note {
+                r: 4,
+                c: 0,
+                text: "合并格保护批注".into(),
+                author: "丙".into(),
+            },
+        );
+    }
+    app.wb.dirty = false;
+    let sid = app.wb.sheet(0).identity;
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut fake_time = 1.0_f64;
+
+    let run_frame = |app: &mut SheetApp,
+                     ctx: &egui::Context,
+                     frame: &mut eframe::Frame,
+                     time: &mut f64,
+                     events: Vec<egui::Event>| {
+        *time += 0.05;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, frame),
+        );
+        let mut items = Vec::new();
+        for cs in &out.shapes {
+            collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
+        }
+        items
+    };
+    let close_btn_pos = |card_rect: egui::Rect| -> egui::Pos2 {
+        egui::pos2(card_rect.right() - 18.0, card_rect.top() + 15.0)
+    };
+    let click_at = |app: &mut SheetApp,
+                    ctx: &egui::Context,
+                    frame: &mut eframe::Frame,
+                    time: &mut f64,
+                    pos: egui::Pos2| {
+        let _ = run_frame(app, ctx, frame, time, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_frame(
+            app,
+            ctx,
+            frame,
+            time,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            app,
+            ctx,
+            frame,
+            time,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(app, ctx, frame, time, vec![egui::Event::PointerMoved(pos)])
+    };
+
+    // 1) 选中自动展开态：悬停右上角 × 提示「关闭显示」（非「删除批注」），点击后仅关闭显示且不删除批注
+    app.app.auto_show_selected_comment = true;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(items.iter().any(|(t, _)| t.contains("A1重要批注")));
+    let _a1_cell_rect = app
+        .interaction
+        .last_sel_cell_rect
+        .expect("应记录 A1 屏幕矩形");
+    let a1_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+
+    // 悬停若干帧触发 tooltip，确认文案为「关闭显示」而非「删除批注」
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(a1_close)],
+    );
+    fake_time += 1.0;
+    let tip_items = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(a1_close)],
+    );
+    assert!(
+        tip_items.iter().any(|(t, _)| t.contains("关闭显示")),
+        "批注浮签右上角 × 悬停提示应为「关闭显示」: {tip_items:?}"
+    );
+    assert!(
+        !tip_items.iter().any(|(t, _)| t.contains("删除批注")),
+        "批注浮签右上角 × 不应再提示「删除批注」"
+    );
+
+    let after_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, a1_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_close.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "点击右上角 × 后，当前选中格的批注浮签应立即关闭显示"
+    );
+    assert_eq!(
+        app.wb
+            .sheet(0)
+            .notes
+            .get(&CellRef::new(0, 0))
+            .map(|n| n.text.as_str()),
+        Some("A1重要批注"),
+        "点击右上角 × 绝不得删除批注内容"
+    );
+    assert!(!app.wb.dirty, "关闭批注显示不应标记工作簿为已修改");
+    assert!(!app.undo.can_undo(), "关闭批注显示不应产生撤销记录");
+    assert_eq!(app.sel, (0, 0), "关闭批注显示不应改动当前选区");
+
+    // 切离 A1 再切回 A1，自动展开恢复正常
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let reopened = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert!(
+        reopened.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "离开单元格再返回后，A1 批注应可重新自动显示"
+    );
+
+    // 2) 固定常显态（且另有其他多格选区）：点击 × 取消固定隐藏，且保留原选区与批注
+    assert!(app.toggle_pin_comment(0, 0, 0));
+    app.sel = (3, 3);
+    app.sel_end = (4, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    let pin_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_pin_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, pin_close);
+    assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_pin_close.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "固定常显批注点击 × 后应取消固定并立即关闭显示"
+    );
+    assert_eq!((app.sel, app.sel_end), ((3, 3), (4, 4)), "关闭固定批注不应破坏用户选区");
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(0, 0)));
+
+    // 3) 既固定又选中态：点击 × 应同时取消固定与本次选中自动展开，不会下一帧反弹
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.toggle_pin_comment(0, 0, 0));
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let both_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_both = click_at(&mut app, &ctx, &mut frame, &mut fake_time, both_close);
+    assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_both.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "既固定又选中的批注点击 × 后不应因自动展开立即复现"
+    );
+
+    // 4) 「显示全部批注」模式：先关 A1 只隐 A1（E2 与合并格继续显示）；全部关闭后自动退出全部显示，所有批注完好
+    app.sel = (3, 4);
+    app.sel_end = (3, 4);
+    app.ribbon_action("ShowAllComments", &ctx);
+    assert!(app.app.show_all_comments);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let all_items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 3);
+    assert!(all_items.iter().any(|(t, _)| t.contains("A1重要批注")));
+    assert!(all_items.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    assert!(all_items.iter().any(|(t, _)| t.contains("合并格保护批注")));
+
+    let first_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_one = click_at(&mut app, &ctx, &mut frame, &mut fake_time, first_close);
+    assert_eq!(
+        app.interaction.last_comment_callout_rects.len(),
+        2,
+        "全部显示模式下关闭单张浮签后，其余批注应继续显示"
+    );
+    assert!(!after_one.iter().any(|(t, _)| t.contains("A1重要批注")));
+    assert!(after_one.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    assert!(app.app.show_all_comments);
+
+    for _ in 0..2 {
+        let next_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+        let _ = click_at(&mut app, &ctx, &mut frame, &mut fake_time, next_close);
+    }
+    assert!(app.interaction.last_comment_callout_rects.is_empty());
+    assert!(
+        !app.app.show_all_comments,
+        "全部显示模式下逐个关闭最后一张浮签后，应自动复位全部显示开关"
+    );
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(0, 0)));
+    assert!(app.wb.sheet(0).threads.contains_key(&CellRef::new(1, 4)));
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(4, 0)));
+
+    // 5) 受保护工作表（只读编辑禁写态）+ 合并单元格非锚点选中：右上角 × 仍可关闭显示且保留批注
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    assert!(app.is_edit_blocked());
+    app.sel = (5, 1);
+    app.sel_end = (5, 1);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let prot_items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(prot_items.iter().any(|(t, _)| t.contains("合并格保护批注")));
+    let prot_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_prot = click_at(&mut app, &ctx, &mut frame, &mut fake_time, prot_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_prot.iter().any(|(t, _)| t.contains("合并格保护批注")),
+        "受保护工作表中的合并格批注浮签也应能通过右上角 × 关闭显示"
+    );
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(4, 0)));
+    app.wb.sheet_mut(0).protection = None;
+
+    // 6) 悬停触发且浮签拖到覆盖原格 E2：点击 × 后即使指针直接落回 E2 也不立即反弹，移开再悬停可复现
+    app.app.auto_show_selected_comment = false;
+    app.sel = (1, 4);
+    app.sel_end = (1, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let e2_cell_rect = app
+        .interaction
+        .last_sel_cell_rect
+        .expect("应记录 E2 屏幕矩形");
+    app.sel = (3, 4);
+    app.sel_end = (3, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let hover_items = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(hover_items.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    let cur_card = app.interaction.last_comment_callout_rects[0];
+    let cur_close = close_btn_pos(cur_card);
+    // 将浮签偏移到右上角 × 正好压在 E2 格中心上方
+    app.doc
+        .comments
+        .comment_card_offsets
+        .insert((sid, CellRef::new(1, 4)), e2_cell_rect.center() - cur_close);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let shifted_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    assert!(
+        e2_cell_rect.contains(shifted_close),
+        "测试前提：偏移后的 × 应位于 E2 单元格内部: e2={e2_cell_rect:?}, close={shifted_close:?}"
+    );
+    let after_hover_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, shifted_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_hover_close.iter().any(|(t, _)| t.contains("E2线程讨论")),
+        "悬停浮签点击 × 后即使指针落在原单元格上也不应立即反弹复现"
+    );
+    assert!(app.wb.sheet(0).threads.contains_key(&CellRef::new(1, 4)));
+
+    // 指针移出 E2 再重新悬停 E2，浮签恢复正常弹出
+    let away_pos = egui::pos2(e2_cell_rect.right() + 260.0, e2_cell_rect.bottom() + 180.0);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(away_pos)],
+    );
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let rehover = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    assert!(
+        rehover.iter().any(|(t, _)| t.contains("E2线程讨论")),
+        "指针移离原格再重新悬停后，批注浮签应恢复悬停显示"
+    );
+    assert!(!app.wb.dirty);
+    assert!(!app.undo.can_undo());
 }
 
 #[test]
@@ -3944,39 +4303,47 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     );
 
     // 验证「底部」与「顶部」快捷滚动指令确实驱动批注正文 ScrollArea 偏移
+    let find_galley_row_y = |shapes: &[egui::epaint::ClippedShape], needle: &str, last_row: bool| -> Option<(f32, f32)> {
+        fn walk(sh: &egui::epaint::Shape, needle: &str, last_row: bool) -> Option<(f32, f32)> {
+            match sh {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    let row = if last_row {
+                        t.galley.rows.last()?
+                    } else {
+                        t.galley.rows.first()?
+                    };
+                    Some((t.pos.y, t.pos.y + row.min_y()))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle, last_row)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle, last_row))
+    };
+
     app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Bottom);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_bot = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
-    let mut bot_items = Vec::new();
-    for cs in &out_bot.shapes {
-        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut bot_items);
-    }
-    let tail_pos = bot_items
-        .iter()
-        .find(|(t, _)| t.contains("FINAL_TAIL_MARK"))
-        .map(|(_, p)| *p)
+    let (bot_galley_top, tail_row_y) = find_galley_row_y(&out_bot.shapes, "FINAL_TAIL_MARK", true)
         .expect("滚到底部后应渲染末尾行文本");
     let win_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
     assert!(
-        tail_pos.y >= win_rect.top() && tail_pos.y <= win_rect.bottom(),
-        "滚到底部后末尾行应位于编辑窗可视区域内: tail_pos={tail_pos:?}, win_rect={win_rect:?}"
+        tail_row_y >= win_rect.top() && tail_row_y <= win_rect.bottom(),
+        "滚到底部后末尾行应位于编辑窗可视区域内: tail_row_y={tail_row_y}, bot_galley_top={bot_galley_top}, win_rect={win_rect:?}"
     );
 
     app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Top);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_top = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
-    let mut top_items = Vec::new();
-    for cs in &out_top.shapes {
-        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut top_items);
-    }
-    let head_pos = top_items
-        .iter()
-        .find(|(t, _)| t.contains("YK901"))
-        .map(|(_, p)| *p)
+    let (top_galley_top, head_row_y) = find_galley_row_y(&out_top.shapes, "YK901", false)
         .expect("回顶后首行文本应可见");
     assert!(
-        head_pos.y >= win_rect.top() && head_pos.y <= win_rect.bottom(),
-        "回顶后首行应位于编辑窗可视区域内: head_pos={head_pos:?}, win_rect={win_rect:?}"
+        head_row_y >= win_rect.top() && head_row_y <= win_rect.bottom(),
+        "回顶后首行应位于编辑窗可视区域内: head_row_y={head_row_y}, win_rect={win_rect:?}"
+    );
+    assert!(
+        bot_galley_top + 100.0 < top_galley_top,
+        "滚动到底部与回顶应真实驱动正文 ScrollArea 纵向偏移: bot_top={bot_galley_top}, top_top={top_galley_top}"
     );
 
     // 验证大窗切换仍严格约束在视口内
@@ -6552,4 +6919,699 @@ fn top_right_action_pills_render_and_toggle_cleanly_across_themes() {
 
     crate::theme::set_current_theme(prev_theme);
     crate::i18n::set_current_lang(prev_lang);
+}
+
+#[test]
+fn comment_editor_next_prev_accesskit_no_reparent_and_state_isolation() {
+    use egui::accesskit::Role;
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    struct NoopHandler;
+    impl accesskit_consumer::TreeChangeHandler for NoopHandler {
+        fn node_added(&mut self, _node: &accesskit_consumer::Node) {}
+        fn node_updated(
+            &mut self,
+            _old_node: &accesskit_consumer::Node,
+            _new_node: &accesskit_consumer::Node,
+        ) {
+        }
+        fn focus_moved(
+            &mut self,
+            _old_node: Option<&accesskit_consumer::Node>,
+            _new_node: Option<&accesskit_consumer::Node>,
+        ) {
+        }
+        fn node_removed(&mut self, _node: &accesskit_consumer::Node) {}
+    }
+
+    let _env = crate::test_env::TestEnv::new("comment_editor_next_prev_ak");
+    let prev_lang = crate::i18n::current_lang();
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: "A1 传统批注".into(),
+                author: "甲".into(),
+            },
+        );
+        sh.threads.insert(
+            CellRef::new(2, 1),
+            mk_test_thread(2, 1, "乙", "B3 线程批注 含关键词 ALPHA 再次 ALPHA"),
+        );
+        sh.notes.insert(
+            CellRef::new(4, 3),
+            Note {
+                r: 4,
+                c: 3,
+                text: "D5 重叠批注".into(),
+                author: "丙".into(),
+            },
+        );
+        sh.threads.insert(
+            CellRef::new(4, 3),
+            mk_test_thread(4, 3, "丙", "D5 重叠批注"),
+        );
+    }
+
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut ak_tree: Option<accesskit_consumer::Tree> = None;
+    let mut ak_handler = NoopHandler;
+    let mut ak_updates_checked = 0usize;
+
+    let mut run_ak = |app: &mut SheetApp,
+                      events: Vec<egui::Event>,
+                      modifiers: egui::Modifiers| -> egui::FullOutput {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        );
+        if let Some(upd) = out.platform_output.accesskit_update.clone() {
+            ak_updates_checked += 1;
+            match ak_tree.as_mut() {
+                None => ak_tree = Some(accesskit_consumer::Tree::new(upd, true)),
+                Some(t) => t.update_and_process_changes(upd, &mut ak_handler),
+            }
+        }
+        out
+    };
+
+    let find_button_rect = |out: &egui::FullOutput, label: &str| -> egui::Rect {
+        let upd = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate expected");
+        upd.nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.role() == Role::Button && node.label() == Some(label) {
+                    let b = node.bounds()?;
+                    Some(egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("expected AccessKit Button labeled {label:?}"))
+    };
+
+    let find_buttons_by_label = |out: &egui::FullOutput, label: &str| -> Vec<egui::Rect> {
+        let upd = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate expected");
+        upd.nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.role() == Role::Button && node.label() == Some(label) {
+                    let b = node.bounds()?;
+                    Some(egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let click_rect = |run_ak: &mut dyn FnMut(
+        &mut SheetApp,
+        Vec<egui::Event>,
+        egui::Modifiers,
+    ) -> egui::FullOutput,
+                      app: &mut SheetApp,
+                      rect: egui::Rect|
+     -> egui::FullOutput {
+        let pt = rect.center();
+        let _ = run_ak(app, vec![egui::Event::PointerMoved(pt)], egui::Modifiers::NONE);
+        let _ = run_ak(
+            app,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_ak(
+            app,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        run_ak(app, vec![], egui::Modifiers::NONE)
+    };
+
+    let key_ev = |key: egui::Key, modifiers: egui::Modifiers| {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    };
+
+    let alt_mod = egui::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let ctrl_mod = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+
+    // 1) 打开 A1，通过真实输入修改正文以填充 TextEdit Undoer，再点击真实「下一条」按钮跳至 B3
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.open_note_editor(Some(&ctx));
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let _ = run_ak(
+        &mut app,
+        vec![egui::Event::Text("-已编辑".into())],
+        egui::Modifiers::NONE,
+    );
+    let out_a1 = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(_, _, t)| t.as_str()),
+        Some("A1 传统批注-已编辑")
+    );
+    let next_btn = find_button_rect(&out_a1, "下一条");
+    let _ = click_rect(&mut run_ak, &mut app, next_btn);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+
+    assert_eq!(
+        app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+        Some("A1 传统批注-已编辑"),
+        "点击「下一条」必须保存 A1 修改"
+    );
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((2, 1)),
+        "点击「下一条」应无缝切换至 B3"
+    );
+    assert!(
+        egui::TextEdit::load_state(&ctx, crate::note_editor_dialog::note_editor_text_id(0, 0, 0))
+            .is_none(),
+        "离开 A1 后应清理 A1 的 TextEditState，避免翻页泄漏内存与撤销栈"
+    );
+
+    // 验证 Ctrl+Z 撤销隔离：在 B3 内按 Ctrl+Z 不得撤回成 A1 的文本
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::Z, ctrl_mod)], ctrl_mod);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(_, _, t)| t.as_str()),
+        Some("B3 线程批注 含关键词 ALPHA 再次 ALPHA"),
+        "切到 B3 后按 Ctrl+Z 不得串回 A1 批注正文"
+    );
+
+    // 2) 在 B3 打开查找栏并聚焦 find_id，验证静态帧复用查找缓存后按 Alt+↓ 跳至 D5 零崩溃
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::F, ctrl_mod)], ctrl_mod);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert!(app.dialogs.note.note_editor_ui.find_open);
+    let _ = run_ak(
+        &mut app,
+        vec![egui::Event::Text("ALPHA".into())],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let builds_after_query = app.dialogs.note.note_editor_ui.find_cache_builds;
+    assert!(builds_after_query >= 1);
+    for _ in 0..5 {
+        let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    }
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.find_cache_builds, builds_after_query,
+        "查找关键词与正文未变时，连续多帧不得重复计算 find_comment_matches"
+    );
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::ArrowDown, alt_mod)], alt_mod);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((4, 3)),
+        "find_open + find_id 聚焦态按 Alt+↓ 应安全跳至 D5"
+    );
+    assert!(
+        egui::TextEdit::load_state(&ctx, crate::note_editor_dialog::note_editor_find_id(0, 2, 1))
+            .is_none(),
+        "离开 B3 后应清理 B3 的查找框 TextEditState"
+    );
+
+    // 3) 在 D5 聚焦 reply_id，并打开正文右键编辑菜单后按 Alt+↑ 跳回 B3，验证菜单关闭且零重挂
+    let d5_reply_id = crate::note_editor_dialog::note_editor_reply_id(0, 4, 3);
+    ctx.memory_mut(|m| m.request_focus(d5_reply_id));
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let d5_te_id = crate::note_editor_dialog::note_editor_text_id(0, 4, 3);
+    let d5_te_rect = ctx
+        .read_response(d5_te_id)
+        .expect("D5 正文输入框 response")
+        .rect;
+    let rclick_pt = d5_te_rect.center();
+    let _ = run_ak(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(rclick_pt),
+            egui::Event::PointerButton {
+                pos: rclick_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(rclick_pt),
+            egui::Event::PointerButton {
+                pos: rclick_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert!(
+        crate::ui_kit::text_edit_context_menu_open(&ctx, d5_te_id),
+        "D5 正文右键菜单应已打开"
+    );
+    // 右键菜单打开期间按 Alt+↑ 切至 B3
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::ArrowUp, alt_mod)], alt_mod);
+    let out_b3 = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((2, 1))
+    );
+    assert!(
+        !crate::ui_kit::text_edit_context_menu_open(&ctx, d5_te_id),
+        "切换批注后旧格文本右键菜单必须关闭"
+    );
+
+    // 切到 B3 后立即右键打开 B3 正文菜单（验证 ui_kit_text_edit_ctx_area 作用域独立不重挂）
+    let b3_te_id = crate::note_editor_dialog::note_editor_text_id(0, 2, 1);
+    let b3_pt = ctx.read_response(b3_te_id).expect("B3 te rect").rect.center();
+    let _ = run_ak(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(b3_pt),
+            egui::Event::PointerButton {
+                pos: b3_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(b3_pt),
+            egui::Event::PointerButton {
+                pos: b3_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+    let out_b3_ready = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+
+    // 点击真实「上一条」按钮回到 A1（验证 A -> B -> D -> B -> A 往返零崩溃）
+    let prev_btn = find_button_rect(&out_b3_ready, "上一条");
+    let _ = click_rect(&mut run_ak, &mut app, prev_btn);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((0, 0)),
+        "点击「上一条」应安全返回 A1"
+    );
+    let _ = out_b3;
+
+    // 4) 打开右侧批注管理侧边栏：一边打开侧边栏一边翻页 + 点击侧边栏「编辑」直接切换目标格
+    app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let _ = run_ak(&mut app, vec![key_ev(egui::Key::ArrowDown, alt_mod)], alt_mod);
+    let out_with_sidebar = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((2, 1)),
+        "批注侧边栏打开时按 Alt+↓ 应安全切换至 B3"
+    );
+    let edit_btns = find_buttons_by_label(&out_with_sidebar, "编辑");
+    assert!(
+        edit_btns.len() >= 3,
+        "批注侧边栏应列出全部 3 条批注的「编辑」按钮，got {}",
+        edit_btns.len()
+    );
+    // 按 y 坐标排序后点击第 3 张卡片（D5）的「编辑」按钮
+    let mut sorted_edits = edit_btns;
+    sorted_edits.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let _ = click_rect(&mut run_ak, &mut app, *sorted_edits.last().unwrap());
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((4, 3)),
+        "便签编辑器打开期间点击侧边栏「编辑」应安全切换至 D5"
+    );
+
+    // Esc 关闭弹窗，喂给 AccessKit 验证关闭帧焦点回收无悬空节点
+    let _ = run_ak(
+        &mut app,
+        vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert!(app.dialogs.note.note_edit.is_none());
+
+    // 5) 单条批注场景 A -> A（仅保留 A1 一条批注；且先从空单元格 B1 点击「下一条」跳至 A1，再触发单条 A -> A）
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.remove(&CellRef::new(2, 1));
+        sh.notes.remove(&CellRef::new(4, 3));
+        sh.threads.remove(&CellRef::new(2, 1));
+        sh.threads.remove(&CellRef::new(4, 3));
+    }
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.open_note_editor(Some(&ctx));
+    let out_b1_new = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let next_from_empty = find_button_rect(&out_b1_new, "下一条");
+    let _ = click_rect(&mut run_ak, &mut app, next_from_empty);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((0, 0)),
+        "空白格新建批注时点击「下一条」应跳至全表唯一批注 A1"
+    );
+    // 强制在仅 1 条批注 A1 上触发单条 A -> A 步进与重开
+    app.note_step(true);
+    app.open_note_editor_at(Some(&ctx), None);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    let _ = run_ak(&mut app, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((0, 0))
+    );
+    assert!(ak_updates_checked >= 20);
+
+    crate::i18n::set_current_lang(prev_lang);
+}
+
+#[test]
+fn comment_editor_singleline_ime_enter_guard_blocks_premature_commit() {
+    use sheetcore::model::CellRef;
+
+    let _env = crate::test_env::TestEnv::new("comment_editor_ime_guard");
+    let prev_lang = crate::i18n::current_lang();
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    app.wb.sheet_mut(0).threads.insert(
+        CellRef::new(2, 1),
+        mk_test_thread(2, 1, "乙", "第一处目标 第二处目标"),
+    );
+
+    app.sel = (2, 1);
+    app.sel_end = (2, 1);
+    app.open_note_editor(Some(&ctx));
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+
+    // 1) 回复框 reply_id：IME 组字 + 同帧 Commit + Enter 不得提前发送回复
+    let reply_id = crate::note_editor_dialog::note_editor_reply_id(0, 2, 1);
+    ctx.memory_mut(|m| m.request_focus(reply_id));
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("fuhe".into())),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let enter_ev = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("复核".into())),
+            enter_ev.clone(),
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(
+        app.wb.sheet(0).threads.get(&CellRef::new(2, 1)).map(|t| t.entries.len()),
+        Some(1),
+        "中文 IME 上屏同帧 Enter 不得误提交线程回复"
+    );
+    assert_eq!(app.dialogs.note.note_reply_buf, "复核");
+
+    // 组字结束后再按普通 Enter 应正常发送回复
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    wps_frame(&mut app, &ctx, vec![enter_ev.clone()], egui::Modifiers::NONE);
+    let tc = app.wb.sheet(0).threads.get(&CellRef::new(2, 1)).expect("thread");
+    assert_eq!(tc.entries.len(), 2, "非 IME 态按 Enter 应正常提交线程回复");
+    assert_eq!(tc.entries[1].text, "复核");
+
+    // 2) 批注内查找框 find_id：IME 上屏同帧 Enter 不得误跳转匹配项，普通 Enter 应步进到下一处
+    app.dialogs.note.note_editor_ui.find_open = true;
+    app.dialogs.note.note_editor_ui.find_focus_requested = true;
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    let find_id = crate::note_editor_dialog::note_editor_find_id(0, 2, 1);
+    assert!(ctx.memory(|m| m.has_focus(find_id)));
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("mubiao".into())),
+        ],
+        egui::Modifiers::NONE,
+    );
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("目标".into())),
+            enter_ev.clone(),
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.dialogs.note.note_editor_ui.find_query, "目标");
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.find_idx, 0,
+        "查找框 IME 上屏同帧 Enter 不得误跳至下一处匹配"
+    );
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    wps_frame(&mut app, &ctx, vec![enter_ev], egui::Modifiers::NONE);
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.find_idx, 1,
+        "查找框非 IME 态 Enter 应步进至第 2 处匹配"
+    );
+
+    crate::i18n::set_current_lang(prev_lang);
+}
+
+#[test]
+fn comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    let _env = crate::test_env::TestEnv::new("comment_nav_parity");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    let ref_has_other = |keys: &[(u32, u32)], cur: (u32, u32)| {
+        !keys.is_empty() && (keys.len() > 1 || !keys.contains(&cur))
+    };
+    let ref_step = |keys: &[(u32, u32)], cur: (u32, u32), forward: bool| -> Option<(u32, u32)> {
+        if keys.is_empty() {
+            return None;
+        }
+        if forward {
+            Some(keys.iter().find(|k| **k > cur).copied().unwrap_or(keys[0]))
+        } else {
+            Some(
+                keys.iter()
+                    .rev()
+                    .find(|k| **k < cur)
+                    .copied()
+                    .unwrap_or(*keys.last().unwrap()),
+            )
+        }
+    };
+
+    // 1) 空表
+    assert!(!app.sheet_has_multiple_comments(0));
+    assert!(!app.sheet_has_other_comment(0, 0, 0));
+    assert_eq!(app.sheet_next_comment_key(0, (0, 0), true), None);
+    assert_eq!(app.sheet_next_comment_key(0, (0, 0), false), None);
+
+    // 2) 单条 Note + 同格重叠 Thread（仍为 1 个唯一批注格）
+    app.wb.sheet_mut(0).notes.insert(
+        CellRef::new(2, 3),
+        Note { r: 2, c: 3, text: "n".into(), author: "a".into() },
+    );
+    assert!(!app.sheet_has_multiple_comments(0));
+    assert!(!app.sheet_has_other_comment(0, 2, 3));
+    assert!(app.sheet_has_other_comment(0, 0, 0));
+    app.wb
+        .sheet_mut(0)
+        .threads
+        .insert(CellRef::new(2, 3), mk_test_thread(2, 3, "a", "t"));
+    assert!(!app.sheet_has_multiple_comments(0));
+    assert!(!app.sheet_has_other_comment(0, 2, 3));
+    assert!(app.sheet_has_other_comment(0, 5, 5));
+    assert_eq!(app.sheet_next_comment_key(0, (2, 3), true), Some((2, 3)));
+    assert_eq!(app.sheet_next_comment_key(0, (2, 3), false), Some((2, 3)));
+
+    // 3) 多格混合（纯 Thread、重叠 Note+Thread、合并区锚点）+ 合并区内部光标归一
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.threads
+            .insert(CellRef::new(0, 1), mk_test_thread(0, 1, "b", "top"));
+        sh.merges.push((10, 2, 12, 4));
+        sh.notes.insert(
+            CellRef::new(10, 2),
+            Note { r: 10, c: 2, text: "merge".into(), author: "m".into() },
+        );
+    }
+    let keys = app.sheet_comment_keys(0);
+    assert_eq!(keys, vec![(0, 1), (2, 3), (10, 2)]);
+    assert!(app.sheet_has_multiple_comments(0));
+    for probe in [(0, 0), (0, 1), (1, 0), (2, 3), (10, 2), (11, 3), (20, 0)] {
+        let cur = app.note_anchor(probe.0, probe.1);
+        assert_eq!(
+            app.sheet_has_other_comment(0, cur.0, cur.1),
+            ref_has_other(&keys, cur)
+        );
+        assert_eq!(
+            app.sheet_next_comment_key(0, cur, true),
+            ref_step(&keys, cur, true)
+        );
+        assert_eq!(
+            app.sheet_next_comment_key(0, cur, false),
+            ref_step(&keys, cur, false)
+        );
+    }
+    // 从合并区非左上格 (11, 3) 调 note_step(true) 应先归一到锚点 (10, 2)，再环绕到 (0, 1)
+    app.sel = (11, 3);
+    app.sel_end = (11, 3);
+    app.note_step(true);
+    assert_eq!(app.sel, (0, 1));
+    app.note_step(false);
+    assert_eq!(app.sel, (10, 2));
+
+    // 4) 5,000 条批注/线程大规模顺序一致性校验
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.clear();
+        sh.threads.clear();
+        for i in 0..5_000u32 {
+            let r = (i.wrapping_mul(37)) % 10_000;
+            let c = (i.wrapping_mul(13)) % 200;
+            let cr = CellRef::new(r, c);
+            if i % 3 != 1 {
+                sh.notes.insert(
+                    cr,
+                    Note { r, c, text: format!("note-{i}"), author: "u".into() },
+                );
+            }
+            if i % 3 != 0 {
+                sh.threads.insert(cr, mk_test_thread(r, c, "u", &format!("thr-{i}")));
+            }
+        }
+    }
+    let big_keys = app.sheet_comment_keys(0);
+    assert!(big_keys.len() > 4_000);
+    assert!(app.sheet_has_multiple_comments(0));
+    for idx in [0, 1, big_keys.len() / 2, big_keys.len() - 2, big_keys.len() - 1] {
+        let cur = big_keys[idx];
+        assert_eq!(
+            app.sheet_has_other_comment(0, cur.0, cur.1),
+            ref_has_other(&big_keys, cur)
+        );
+        assert_eq!(
+            app.sheet_next_comment_key(0, cur, true),
+            ref_step(&big_keys, cur, true)
+        );
+        assert_eq!(
+            app.sheet_next_comment_key(0, cur, false),
+            ref_step(&big_keys, cur, false)
+        );
+    }
+
+    // 5) NoteEditorUiState 查找缓存命中与失效
+    let mut ui_st = crate::comments_panel::NoteEditorUiState::default();
+    ui_st.find_query = "k5048".into();
+    assert_eq!(ui_st.cached_find_matches("单号 K5048 与 k5048").len(), 2);
+    assert_eq!(ui_st.find_cache_builds, 1);
+    assert_eq!(ui_st.cached_find_matches("单号 K5048 与 k5048").len(), 2);
+    assert_eq!(ui_st.find_cache_builds, 1, "相同文本与关键词应直接命中缓存");
+    ui_st.find_query = "单号".into();
+    assert_eq!(ui_st.cached_find_matches("单号 K5048 与 k5048").len(), 1);
+    assert_eq!(ui_st.find_cache_builds, 2, "关键词变更应重建缓存");
+    assert_eq!(ui_st.cached_find_matches("单号 单号").len(), 2);
+    assert_eq!(ui_st.find_cache_builds, 3, "正文变更应重建缓存");
+    ui_st.reset();
+    assert_eq!(ui_st.cached_find_matches("单号").len(), 0);
+    assert_eq!(
+        ui_st.find_cache_builds, 3,
+        "空关键词必须直接短路，不得复制文本或重建查找缓存"
+    );
+    ui_st.find_query = "单号".into();
+    assert_eq!(ui_st.cached_find_matches("单号").len(), 1);
+    assert_eq!(
+        ui_st.find_cache_builds, 4,
+        "reset 后重新输入非空关键词应重建缓存"
+    );
 }

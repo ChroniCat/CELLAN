@@ -192,6 +192,42 @@ pub(crate) fn is_clean_grid_typing_surface(
         && !ctx.memory(|m| m.any_popup_open())
 }
 
+/// 判断当对话框/侧边栏内某个可编辑 `TextEdit` 处于稳态焦点时，帧尾是否可安全清空已消费事件。
+///
+/// 始终保留 `Key::Tab`、`Key::Escape` 及 `Command`/`Ctrl`/`Alt` 组合快捷键，
+/// 确保对话框焦点遍历与快捷键（如 `Ctrl+Enter`/`Ctrl+;`/`Ctrl+F`/`Alt+↑↓`/`Esc`）行为完全不变；
+/// 仅在多行批注正文编辑框等已锁定上下方向键的控件内清空 `ArrowUp`/`ArrowDown`/`Enter`（按下态），
+/// 单行对话框/AI 输入框/查找框内保留 `Key::Enter`（按下态）以免阻断提交动作。
+pub(crate) fn should_drain_focused_text_edit_event(
+    ev: &egui::Event,
+    allow_vertical_arrows: bool,
+) -> bool {
+    match ev {
+        egui::Event::Text(_) | egui::Event::Ime(_) => true,
+        egui::Event::Key { pressed: false, .. } => true,
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            if modifiers.command || modifiers.ctrl || modifiers.alt {
+                return false;
+            }
+            if matches!(key, Key::Tab | Key::Escape) {
+                return false;
+            }
+            if !allow_vertical_arrows
+                && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 计算单帧模态对话框门禁布尔初值（不含随后 `ui_kit::is_dialog_blocking(ctx)` 汇总项）。
 pub(crate) fn compute_base_dialog_modal(
     dialogs: &DialogsState,
@@ -483,6 +519,8 @@ pub(crate) fn run_frame(
 
     // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
     let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
+    let chrome_key_before_ui = host.center_chrome_key();
+    let focused_before_ui = ctx.memory(|m| m.focused());
     // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
     update_phase2_floating_dialogs_and_popups(host, ctx);
     // 阶段 3：缩放手势、标题栏、功能区与编辑栏
@@ -499,6 +537,13 @@ pub(crate) fn run_frame(
         cpu_usage,
         frame_start,
         clean_typing_surface_before,
+    );
+    drain_consumed_typing_events(
+        host,
+        ctx,
+        clean_typing_surface_before,
+        chrome_key_before_ui,
+        focused_before_ui,
     );
 }
 
@@ -1179,7 +1224,9 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
     let frame_start = Instant::now();
     {
         let st = host.ctx_mut();
-        let editing_now = st.editing.is_some();
+        let editing_now = st.editing.is_some()
+            || st.dialogs.note.note_edit.is_some()
+            || ctx.wants_keyboard_input();
         let has_typing_input = ctx.input(|i| {
             i.events.iter().any(|ev| match ev {
                 egui::Event::Text(t) => !t.is_empty(),
@@ -5556,6 +5603,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     frame_start: Instant,
     clean_typing_surface_before: bool,
 ) {
+    let _ = clean_typing_surface_before;
     // 自截图：等界面稳定两帧再抓，避免抓到第一帧的半成品
     {
         let st = host.ctx_mut();
@@ -6022,15 +6070,25 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             ctx.request_repaint();
         }
     }
-    // 仅在纯净网格 / 格内编辑 / 编辑栏打字热路径上清空已消费的 Key/Text/Ime 事件：
-    // 1. 消除 egui 0.31 `wants_repaint_after()` 因事件非空引发的 3 帧/KeyDown + 3 帧/KeyUp = 6 帧 VSync 级联重绘风暴；
-    // 2. 避免 egui-winit 在 `ime_rect_px` 未变化时每键重复触发 Win32 `ImmSetCompositionWindow`/`ImmSetCandidateWindow`；
-    // 3. 若本帧存在任意对话框/浮窗/侧边栏/菜单/KeyTips，或刚被快捷键切开，或焦点位于名称框/功能区/对话框控件，
-    //    则保留键盘事件，确保 `Memory::end_pass` 的 Tab/Shift+Tab/方向键焦点遍历与浮窗交互完全正常。
-    let focused_grid_or_editor = ctx.memory(|m| {
-        m.focused().is_none_or(|id| {
-            id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
-        })
+}
+
+/// 帧尾清理已消费的打字事件，消除 egui 0.31 `wants_repaint_after()` 的 6 帧 VSync 级联重绘风暴
+/// 并避免 egui-winit 在 `ime_rect_px` 未变化时每键重复调用 Win32 IMM32 API：
+/// 1. 纯净网格 / 格内编辑 / 编辑栏热路径：保留原逻辑，整批清空 Key/Text/Ime；
+/// 2. 批注弹窗 / 侧边栏 / 对话框内可编辑 `TextEdit` 稳态打字路径：
+///    仅在焦点未切换、无弹窗/右键菜单、且本帧 `center_chrome_key`（含 `overlay_fp`）未变化、
+///    且 `output.ime.is_some()` 证实可编辑 `TextEdit` 已处理本帧输入时，选择性清空已消费的打字事件，
+///    同时保留 `Tab`/`Escape`/`Command`/`Ctrl`/`Alt` 等焦点遍历与快捷键事件。
+fn drain_consumed_typing_events(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    clean_typing_surface_before: bool,
+    chrome_key_before_ui: CenterChromeKey,
+    focused_before_ui: Option<egui::Id>,
+) {
+    let focused_after_ui = ctx.memory(|m| m.focused());
+    let focused_grid_or_editor = focused_after_ui.is_none_or(|id| {
+        id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
     });
     if clean_typing_surface_before
         && is_clean_grid_typing_surface(host.has_any_non_grid_overlay(), ctx)
@@ -6043,6 +6101,31 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
                 )
             });
+        });
+    } else if !ctx.will_discard()
+        && ctx.wants_keyboard_input()
+        && focused_after_ui.is_some()
+        && focused_before_ui == focused_after_ui
+        && ctx.output(|o| o.ime.is_some())
+        && !ctx.memory(|m| m.any_popup_open())
+        && !ui_kit::any_text_edit_context_menu_open(ctx)
+        && host.ctx().interaction.ctx_menu.is_none()
+        && chrome_key_before_ui == host.center_chrome_key()
+    {
+        let active_note_text_id = {
+            let st = host.ctx_mut();
+            st.dialogs.note.note_edit.as_ref().map(|(r, c, _)| {
+                crate::note_editor_dialog::note_editor_text_id(
+                    st.dialogs.note.note_edit_sheet,
+                    *r,
+                    *c,
+                )
+            })
+        };
+        let allow_vertical_arrows = focused_after_ui == active_note_text_id;
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|ev| !should_drain_focused_text_edit_event(ev, allow_vertical_arrows));
         });
     }
 }
@@ -6215,5 +6298,75 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(is_clean_grid_typing_surface(false, &ctx));
         assert!(!is_clean_grid_typing_surface(true, &ctx));
+    }
+
+    #[test]
+    fn focused_text_edit_event_drain_preserves_navigation_and_shortcuts() {
+        let mk = |key: Key, pressed: bool, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        assert!(should_drain_focused_text_edit_event(
+            &egui::Event::Text("a".into()),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &egui::Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::A, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Tab, false, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::F, false, egui::Modifiers::COMMAND),
+            false
+        ));
+        // Tab / Escape / Command / Ctrl / Alt must be preserved
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Tab, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Escape, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::COMMAND),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::ALT),
+            true
+        ));
+        // Vertical arrows & Enter drained only when multiline TextEdit locks them;
+        // singleline/dialog inputs preserve Key::Enter (pressed) while draining KeyUp everywhere.
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Enter, false, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
+            true
+        ));
     }
 }

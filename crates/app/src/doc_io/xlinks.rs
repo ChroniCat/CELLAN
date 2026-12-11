@@ -976,12 +976,16 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
         ctx.request_repaint();
     }
 
-    let is_editing = host.is_editing();
+    let is_editing = host.is_editing() || host.is_note_editing() || ctx.wants_keyboard_input();
     let pending_save = save::has_pending_save(host);
     let filters = {
         let (c, a) = host.io_mut();
+        let typing_recent = a
+            .last_typing_input
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
         if c.wb.links.is_empty()
             || is_editing
+            || typing_recent
             || c.tasks.busy
             || c.tasks.open_rx.is_some()
             || pending_save

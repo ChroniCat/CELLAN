@@ -1365,7 +1365,9 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
     for index in 0..tab_count {
         let guest_copy_ok = guest_can_save_local_copy(host);
         let pivot_running = host.pivot_bg_running();
-        let is_editing = host.is_editing();
+        let is_editing = host.is_editing()
+            || host.is_note_editing()
+            || ctx.is_some_and(|c| c.wants_keyboard_input());
         let (active, due) = {
             let (c, a) = host.io_mut();
             let active = index == c.workspace.active_tab;

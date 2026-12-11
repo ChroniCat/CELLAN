@@ -711,6 +711,7 @@ try {
         "collaboration::sheet_filter_room_tests::collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo_and_clear",
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_late_join_reconnect_failover_delegated_save_and_xlsx_roundtrip",
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin",
+        "wps_regression_tests::comment_callout_close_button_hides_display_without_deleting",
         "collaboration::peer_equality_b1_tests::b1_ai_guest_cf_dv_and_host_scope_equal_access",
         "collaboration::peer_equality_b1_tests::b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_lock",
         "collaboration::peer_equality_b1_tests::b1_freeze_page_setup_breaks_and_outline_guest_host_sync_undo_roundtrip",
@@ -763,7 +764,13 @@ try {
         "recovery::panel::backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw_reopens_center",
         "edit_regression_tests::formula_bar_expand_shows_entire_long_formula_immediately_without_clicking_edit",
         "edit_regression_tests::formula_bar_expand_wraps_grid_edit_preview_and_respects_manual_drag_resize",
-        "edit_regression_tests::formula_bar_click_other_cell_commits_and_transfers_focus_unless_expecting_ref")
+        "edit_regression_tests::formula_bar_click_other_cell_commits_and_transfers_focus_unless_expecting_ref",
+        "wps_regression_tests::comment_editor_next_prev_accesskit_no_reparent_and_state_isolation",
+        "wps_regression_tests::comment_editor_singleline_ime_enter_guard_blocks_premature_commit",
+        "wps_regression_tests::comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges",
+        "perf_typing_input_tests::perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortcuts",
+        "perf_typing_input_tests::perf_typing_note_editor_find_empty_query_noop_and_culled_highlights_with_jump",
+        "perf_typing_input_tests::perf_typing_comments_sidebar_virtualizes_viewport_and_preserves_expand_search")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

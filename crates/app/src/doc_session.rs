@@ -835,13 +835,16 @@ impl DocLoadState {
     }
 }
 
-/// 单文档批注固定与卡片拖拽位置状态（2 字段）。
+/// 单文档批注固定、隐藏与卡片拖拽位置状态（3 字段）。
 #[derive(Default)]
 pub(crate) struct DocCommentState {
     /// 单格固定显示（常驻）的批注集合：`(sheet.identity, anchor CellRef)`
     pub(crate) pinned_comments: HashSet<(u64, sheetcore::model::CellRef)>,
     /// 用户手动拖拽过的批注便签偏移量：`(sheet.identity, anchor CellRef) -> 相对默认锚点偏移`
     pub(crate) comment_card_offsets: HashMap<(u64, sheetcore::model::CellRef), egui::Vec2>,
+    /// 「显示全部批注」模式下用户通过卡片右上角 `×` 手动关闭显示的批注集合；
+    /// 关闭「显示全部批注」或重新显式显示/固定对应批注时自动清除。
+    pub(crate) hidden_in_show_all: HashSet<(u64, sheetcore::model::CellRef)>,
 }
 
 /// 单文档自定义视图、公式追踪、圈释校验、跳转栈、导入源与区域解锁授权（10 字段）。

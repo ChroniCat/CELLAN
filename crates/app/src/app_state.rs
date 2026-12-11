@@ -839,6 +839,8 @@ pub(crate) struct GridInteractionState {
     pub(crate) dv_query: String,
     pub(crate) dv_hilite: usize,
     pub(crate) note_hover_hold: Option<(u64, sheetcore::model::CellRef, Instant)>,
+    pub(crate) dismissed_selected_comment: Option<(u64, sheetcore::model::CellRef)>,
+    pub(crate) dismissed_hover_comment: Option<(u64, sheetcore::model::CellRef)>,
     pub(crate) last_comment_callout_rects: Vec<Rect>,
     pub(crate) callout_scroll_cmds: HashMap<(u64, sheetcore::model::CellRef), bool>,
     pub(crate) last_view: Vec2,
@@ -958,6 +960,8 @@ impl GridInteractionState {
         self.split_drag = None;
         self.scroll_target = None;
         self.note_hover_hold = None;
+        self.dismissed_selected_comment = None;
+        self.dismissed_hover_comment = None;
         self.last_comment_callout_rects.clear();
         self.callout_scroll_cmds.clear();
         self.last_grid_hit = None;

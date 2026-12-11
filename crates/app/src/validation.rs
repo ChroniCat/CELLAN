@@ -892,7 +892,10 @@ impl SheetApp {
         // while the user is actively typing/editing or within 200ms of a rapid cell commit.
         // An explicit `show_invalid` click (`status == "正在检查无效数据…"`) starts immediately.
         const VALIDATION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
-        if self.editing.is_some() {
+        if self.editing.is_some()
+            || self.dialogs.note.note_edit.is_some()
+            || (self.status != "正在检查无效数据…" && ctx.wants_keyboard_input())
+        {
             return;
         }
         if let Some(t) = self.app.last_typing_input {

@@ -2695,6 +2695,8 @@ impl SheetApp {
                 dv_query: String::new(),
                 dv_hilite: 0,
                 note_hover_hold: None,
+                dismissed_selected_comment: None,
+                dismissed_hover_comment: None,
                 last_comment_callout_rects: Vec::new(),
                 callout_scroll_cmds: std::collections::HashMap::new(),
                 last_view: Vec2::new(800.0, 600.0),
@@ -10395,6 +10397,7 @@ impl SheetApp {
                 }
                 self.doc.comments.pinned_comments.remove(&(sheet_id, *k));
                 self.doc.comments.comment_card_offsets.remove(&(sheet_id, *k));
+                self.doc.comments.hidden_in_show_all.remove(&(sheet_id, *k));
             }
             if !note_diffs.is_empty() {
                 sh.notes_dirty = true;
@@ -10587,6 +10590,72 @@ impl SheetApp {
         keys
     }
 
+    /// O(1) 判断当前工作表是否包含至少 2 个不同单元格的批注/线程会话。
+    pub(crate) fn sheet_has_multiple_comments(&self, sheet_idx: usize) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        if sh.notes.len() >= 2 || sh.threads.len() >= 2 {
+            return true;
+        }
+        match (sh.notes.keys().next(), sh.threads.keys().next()) {
+            (Some(nk), Some(tk)) => nk != tk,
+            _ => false,
+        }
+    }
+
+    /// O(1) 判断当前工作表是否存在除 `(row, col)` 之外的其他批注/线程（驱动便签弹窗“上一条/下一条”显隐）。
+    pub(crate) fn sheet_has_other_comment(&self, sheet_idx: usize, row: u32, col: u32) -> bool {
+        if self.sheet_has_multiple_comments(sheet_idx) {
+            return true;
+        }
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        let cur = sheetcore::model::CellRef::new(row, col);
+        sh.notes.keys().chain(sh.threads.keys()).any(|&k| k != cur)
+    }
+
+    /// O(M) 时间 / O(1) 空间单趟扫描，按 `(row, col)` 字典序定位当前单元格的前驱或后继批注（首尾环绕）。
+    pub(crate) fn sheet_next_comment_key(
+        &self,
+        sheet_idx: usize,
+        cur: (u32, u32),
+        forward: bool,
+    ) -> Option<(u32, u32)> {
+        let sh = self.wb.sheets.get(sheet_idx)?;
+        let iter = sh
+            .notes
+            .keys()
+            .chain(sh.threads.keys())
+            .map(|k| (k.row, k.col));
+        if forward {
+            let mut min_all: Option<(u32, u32)> = None;
+            let mut min_after: Option<(u32, u32)> = None;
+            for pos in iter {
+                if min_all.is_none_or(|m| pos < m) {
+                    min_all = Some(pos);
+                }
+                if pos > cur && min_after.is_none_or(|m| pos < m) {
+                    min_after = Some(pos);
+                }
+            }
+            min_after.or(min_all)
+        } else {
+            let mut max_all: Option<(u32, u32)> = None;
+            let mut max_before: Option<(u32, u32)> = None;
+            for pos in iter {
+                if max_all.is_none_or(|m| pos > m) {
+                    max_all = Some(pos);
+                }
+                if pos < cur && max_before.is_none_or(|m| pos > m) {
+                    max_before = Some(pos);
+                }
+            }
+            max_before.or(max_all)
+        }
+    }
+
     /// 切换指定单元格批注的单格固定常显状态
     pub(crate) fn toggle_pin_comment(&mut self, sheet_idx: usize, r: u32, c: u32) -> bool {
         let Some(sh) = self.wb.sheets.get(sheet_idx) else {
@@ -10603,6 +10672,7 @@ impl SheetApp {
             false
         } else {
             self.doc.comments.pinned_comments.insert((sid, key));
+            self.reveal_comment_display(sid, key);
             self.status = format!("已固定显示批注 {}", cell_name(ar, ac));
             true
         }
@@ -10648,6 +10718,8 @@ impl SheetApp {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, key);
         let sh = self.wb.sheet(self.sheet_idx);
         let cur = sh
             .threads
@@ -10655,6 +10727,17 @@ impl SheetApp {
             .and_then(|tc| tc.entries.first().map(|e| e.text.clone()))
             .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
             .unwrap_or_default();
+        if let Some(ctx) = ctx {
+            if let Some((prev_r, prev_c, _)) = self.dialogs.note.note_edit {
+                note_editor_dialog::clear_note_editor_widget_state(
+                    ctx,
+                    self.dialogs.note.note_edit_sheet,
+                    prev_r,
+                    prev_c,
+                );
+            }
+            note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
+        }
         self.dialogs.note.note_edit = Some((r, c, cur));
         self.dialogs.note.note_edit_sheet = self.sheet_idx;
         self.dialogs.note.note_edit_anchor = anchor;
@@ -10666,29 +10749,18 @@ impl SheetApp {
         }
     }
 
-    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注）
+    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，单趟 O(M) 零分配）
     fn note_step(&mut self, forward: bool) {
-        let keys = self.sheet_comment_keys(self.sheet_idx);
-        if keys.is_empty() {
+        let cur = self.note_anchor(self.sel.0, self.sel.1);
+        let Some(target) = self.sheet_next_comment_key(self.sheet_idx, cur, forward) else {
             self.status = "当前表没有批注".into();
             return;
-        }
-        let cur = self.note_anchor(self.sel.0, self.sel.1);
-        let target = if forward {
-            keys.iter()
-                .find(|k| **k > cur)
-                .copied()
-                .unwrap_or(keys[0])
-        } else {
-            keys.iter()
-                .rev()
-                .find(|k| **k < cur)
-                .copied()
-                .unwrap_or(*keys.last().unwrap())
         };
         self.sel = target;
         self.sel_end = target;
         self.ensure_visible();
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, sheetcore::model::CellRef::new(target.0, target.1));
         self.status = format!("批注 {}", cell_name(target.0, target.1));
     }
 
@@ -10704,26 +10776,43 @@ impl SheetApp {
             sh.notes.contains_key(&key) || sh.threads.contains_key(&key)
         };
         if has_cur {
+            let sid = self.wb.sheet(si).identity;
             if self.app.show_all_comments {
-                self.app.show_all_comments = false;
-                let sid = self.wb.sheet(si).identity;
-                self.doc.comments.pinned_comments.remove(&(sid, key));
-                self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                if self.doc.comments.hidden_in_show_all.remove(&(sid, key)) {
+                    self.reveal_comment_display(sid, key);
+                    self.status = format!("已显示批注 {}", cell_name(r, c));
+                } else {
+                    self.app.show_all_comments = false;
+                    self.doc.comments.hidden_in_show_all.clear();
+                    self.doc.comments.pinned_comments.remove(&(sid, key));
+                    self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                }
             } else {
                 self.toggle_pin_comment(si, r, c);
             }
         } else {
-            let keys = self.sheet_comment_keys(si);
-            if keys.is_empty() {
+            let first = self
+                .wb
+                .sheets
+                .get(si)
+                .and_then(|sh| {
+                    sh.notes
+                        .keys()
+                        .chain(sh.threads.keys())
+                        .map(|k| (k.row, k.col))
+                        .min()
+                });
+            let Some(t) = first else {
                 self.status = "当前表没有批注".into();
                 return;
-            }
-            let t = keys[0];
+            };
             self.sel = t;
             self.sel_end = t;
             self.ensure_visible();
             let sid = self.wb.sheet(si).identity;
-            self.doc.comments.pinned_comments.insert((sid, sheetcore::model::CellRef::new(t.0, t.1)));
+            let first_key = sheetcore::model::CellRef::new(t.0, t.1);
+            self.doc.comments.pinned_comments.insert((sid, first_key));
+            self.reveal_comment_display(sid, first_key);
             self.status = format!("已定位并固定显示批注 {}", cell_name(t.0, t.1));
         }
     }
@@ -12310,32 +12399,7 @@ impl SheetApp {
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
         let key = sheetcore::model::CellRef::new(r, c);
-        let (thread_snap, existing_author, has_existing) = {
-            let sh = self.wb.sheet(target_sheet);
-            let tc = sh.threads.get(&key).cloned();
-            let author = tc
-                .as_ref()
-                .map(|t| t.root_author().to_string())
-                .filter(|a| !a.is_empty())
-                .or_else(|| {
-                    sh.notes
-                        .get(&key)
-                        .map(|n| n.author.clone())
-                        .filter(|a| !a.is_empty())
-                })
-                .unwrap_or_else(|| {
-                    if self.app.my_name.trim().is_empty() {
-                        "CELLAN".to_string()
-                    } else {
-                        self.app.my_name.trim().to_string()
-                    }
-                });
-            let exists = tc.is_some() || sh.notes.contains_key(&key);
-            (tc, author, exists)
-        };
-        let all_comment_keys = self.sheet_comment_keys(target_sheet);
-        let has_nav = !all_comment_keys.is_empty()
-            && (all_comment_keys.len() > 1 || !all_comment_keys.contains(&(r, c)));
+        let has_nav = self.sheet_has_other_comment(target_sheet, r, c);
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
         let target = note_editor_dialog::NoteDialogTarget {
@@ -12343,26 +12407,51 @@ impl SheetApp {
             row: r,
             col: c,
         };
-        let actions = note_editor_dialog::show_note_dialog(
-            ctx,
-            &mut note_editor_dialog::NoteDialogUiCtx {
-                target,
-                text: &mut text,
-                thread_snap: thread_snap.as_ref(),
-                existing_author: &existing_author,
-                has_existing,
-                has_nav,
-                default_author_for_stamp: &default_author_for_stamp,
-                note_focus_requested: &mut self.dialogs.note.note_focus_requested,
-                note_edit_anchor: self.dialogs.note.note_edit_anchor,
-                note_editor_ui: &mut self.dialogs.note.note_editor_ui,
-                note_reply_buf: &mut self.dialogs.note.note_reply_buf,
-                comments_panel: &mut self.comments_panel,
-                show_all_comments: &mut self.app.show_all_comments,
-                auto_show_selected_comment: &mut self.app.auto_show_selected_comment,
-            },
-        );
+        let actions = {
+            let sh = self.wb.sheet(target_sheet);
+            let thread_snap = sh.threads.get(&key);
+            let fallback_author = {
+                let trimmed = self.app.my_name.trim();
+                if trimmed.is_empty() { "CELLAN" } else { trimmed }
+            };
+            let existing_author = thread_snap
+                .map(|t| t.root_author())
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    sh.notes
+                        .get(&key)
+                        .map(|n| n.author.as_str())
+                        .filter(|a| !a.is_empty())
+                })
+                .unwrap_or(fallback_author);
+            let has_existing = thread_snap.is_some() || sh.notes.contains_key(&key);
+            note_editor_dialog::show_note_dialog(
+                ctx,
+                &mut note_editor_dialog::NoteDialogUiCtx {
+                    target,
+                    text: &mut text,
+                    thread_snap,
+                    existing_author,
+                    has_existing,
+                    has_nav,
+                    default_author_for_stamp: &default_author_for_stamp,
+                    note_focus_requested: &mut self.dialogs.note.note_focus_requested,
+                    note_edit_anchor: self.dialogs.note.note_edit_anchor,
+                    note_editor_ui: &mut self.dialogs.note.note_editor_ui,
+                    note_reply_buf: &mut self.dialogs.note.note_reply_buf,
+                    comments_panel: &mut self.comments_panel,
+                    show_all_comments: &mut self.app.show_all_comments,
+                    auto_show_selected_comment: &mut self.app.auto_show_selected_comment,
+                },
+            )
+        };
+        let keep_open = actions
+            .iter()
+            .any(|a| matches!(a, note_editor_dialog::NoteDialogAction::KeepOpen));
         note_editor_dialog::apply_note_dialog_actions(self, Some(ctx), target, actions);
+        if keep_open {
+            self.dialogs.note.note_edit = Some((r, c, text));
+        }
     }
     /// 画一个单元格：底色、条件格式、文字、边框、批注标记。
     /// 冻结窗格要复用它，所以单独拎出来。
@@ -17320,6 +17409,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
+    fn is_note_editing(&self) -> bool { self.dialogs.note.note_edit.is_some() }
     fn editing_is_formula(&self) -> bool {
         self.can_switch_target_for_formula_ref()
     }
