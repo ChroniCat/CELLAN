@@ -43,6 +43,8 @@ pub(crate) enum BackstageAction {
     Close,
     GoHome,
     OpenOptions,
+    OpenBackupCenter,
+    BackupNow,
     OpenVersionHistory,
     OpenRecovery,
     SaveAs,
@@ -299,6 +301,14 @@ pub(crate) fn show_backstage(
                             ui.separator();
                             dlg_section(ui, pick("版本与文档管理", "Versions & Document Management"));
                             ui.horizontal_wrapped(|ui| {
+                                if ui_kit::secondary_button(ui, pick("本地备份中心…", "Backup Center…")).clicked() {
+                                    actions.push(BackstageAction::OpenBackupCenter);
+                                    close = true;
+                                }
+                                if ui_kit::secondary_button(ui, pick("立即备份", "Back Up Now")).clicked() {
+                                    actions.push(BackstageAction::BackupNow);
+                                    close = true;
+                                }
                                 if ui
                                     .add_enabled_ui(bs.wb_path.is_some(), |ui| {
                                         ui_kit::secondary_button(ui, pick("本地版本历史…", "Version History…"))
@@ -325,8 +335,8 @@ pub(crate) fn show_backstage(
                             });
                             ui.label(
                                 egui::RichText::new(pick(
-                                    "本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
-                                    "Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
+                                    "本地备份中心支持定时增量快照与异常恢复；本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
+                                    "Local Backup Center provides incremental snapshots and crash recovery; Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
                                 ))
                                 .size(11.0)
                                 .color(bs_pal.text_weak),
@@ -673,6 +683,7 @@ pub(crate) enum OptionsAction {
     RecalcAll,
     CheckUpdate,
     RegisterFileAssoc,
+    OpenBackupCenter,
     OpenRecovery,
     OpenVersionHistory,
     OpenProfileDialog,
@@ -693,6 +704,7 @@ pub(crate) fn show_options_dialog(
     let mut do_recalc = false;
     let mut do_check_update = false;
     let mut do_register_file_assoc = false;
+    let mut do_open_backup_center = false;
     let mut do_open_recovery = false;
     let mut do_open_history = false;
     let mut do_open_profile = false;
@@ -1343,6 +1355,73 @@ pub(crate) fn show_options_dialog(
                         do_open_recovery = true;
                     }
                     ui.separator();
+                    dlg_section(ui, pick("本地增量备份中心", "Local Incremental Backup Center"));
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.backup_enabled,
+                            pick(
+                                "启用本地定时增量备份（含未命名工作簿）",
+                                "Enable timed local incremental backups (including untitled workbooks)",
+                            ),
+                        )
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    ui.add_enabled_ui(opts.prefs.backup_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(pick("定时备份间隔", "Backup interval"));
+                            let mut mins = ((opts.prefs.backup_interval_secs.clamp(60, 3600) + 59) / 60) as f64;
+                            if ui_kit::spin(ui, &mut mins, 1.0, 60.0, 1.0, 68.0) {
+                                opts.prefs.backup_interval_secs =
+                                    ((mins.round() as u32).clamp(1, 60)) * 60;
+                                prefs_dirty = true;
+                            }
+                            ui.label(pick("分钟", "min"));
+                        });
+                    });
+                    if ui
+                        .checkbox(
+                            &mut opts.prefs.backup_on_save,
+                            pick(
+                                "保存工作簿时自动记录历史快照",
+                                "Automatically capture a snapshot when saving a workbook",
+                            ),
+                        )
+                        .changed()
+                    {
+                        prefs_dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(pick("空间上限", "Max storage"));
+                        let mut max_mb = opts.prefs.backup_max_mb.clamp(128, 10240) as f64;
+                        if ui_kit::spin(ui, &mut max_mb, 128.0, 10240.0, 128.0, 82.0) {
+                            opts.prefs.backup_max_mb = (max_mb.round() as u32).clamp(128, 10240);
+                            prefs_dirty = true;
+                        }
+                        ui.label("MB");
+                        ui.add_space(10.0);
+                        ui.label(pick("单文档保留", "Per doc"));
+                        let mut max_ver = opts.prefs.backup_max_versions.clamp(5, 500) as f64;
+                        if ui_kit::spin(ui, &mut max_ver, 5.0, 500.0, 5.0, 68.0) {
+                            opts.prefs.backup_max_versions = (max_ver.round() as u32).clamp(5, 500);
+                            prefs_dirty = true;
+                        }
+                        ui.label(pick("个版本", "versions"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(pick("保留天数（0 为永久）", "Retention days (0 = forever)"));
+                        let mut days = opts.prefs.backup_retain_days.min(3650) as f64;
+                        if ui_kit::spin(ui, &mut days, 0.0, 3650.0, 5.0, 72.0) {
+                            opts.prefs.backup_retain_days = (days.round() as u32).min(3650);
+                            prefs_dirty = true;
+                        }
+                        ui.label(pick("天", "days"));
+                    });
+                    if ui_kit::secondary_button(ui, pick("打开本地备份中心…", "Open Local Backup Center…")).clicked() {
+                        do_open_backup_center = true;
+                    }
+                    ui.separator();
                     if ui
                         .checkbox(
                             &mut opts.prefs.local_history,
@@ -1548,6 +1627,10 @@ pub(crate) fn show_options_dialog(
     }
     if do_open_profile {
         actions.push(OptionsAction::OpenProfileDialog);
+    }
+    if do_open_backup_center {
+        *opts.open = false;
+        actions.push(OptionsAction::OpenBackupCenter);
     }
     if do_open_recovery {
         *opts.open = false;

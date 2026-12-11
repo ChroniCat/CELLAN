@@ -70,8 +70,11 @@ pub fn needs_password(path: &Path) -> bool {
     if !has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) { return false; }
     let Ok(file) = std::fs::File::open(path) else { return false; };
     let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    cfb::CompoundFile::open(reader)
-        .is_ok_and(|mut cf| cf.is_stream("EncryptedPackage") || biff::encrypted(&mut cf))
+    cfb::CompoundFile::open(reader).is_ok_and(|mut cf| is_cfb_encrypted(&mut cf))
+}
+
+pub(crate) fn is_cfb_encrypted<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
+    cf.is_stream("EncryptedPackage") || biff::encrypted(cf)
 }
 
 pub fn needs_password_bytes(bytes: &[u8]) -> bool {
