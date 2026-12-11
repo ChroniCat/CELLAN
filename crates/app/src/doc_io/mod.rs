@@ -828,7 +828,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "explicit large-file dispatch and completion measurement"]
     fn benchmark_manual_link_refresh() {
         let env = TestEnv::new("bench-link-refresh");
         let ctx = egui::Context::default();
