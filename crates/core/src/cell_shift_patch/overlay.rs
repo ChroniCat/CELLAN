@@ -1,4 +1,7 @@
 use super::*;
+use crate::canvas_sync::{
+    MAX_CANVAS_OBJECTS_PER_SHEET, PortableChart, PortablePictureMeta, PortableTextBox,
+};
 use crate::cf::CfSheet;
 use crate::layout::{Axis as LayoutAxis, DEFAULT_COL_W, DEFAULT_ROW_H, HiddenIndices};
 use crate::page::PageSetup;
@@ -450,7 +453,7 @@ impl OverlayLayout {
         }
     }
 
-    fn apply(&self, sh: &mut Sheet) -> bool {
+    fn apply(&self, sh: &mut Sheet, apply_legacy_canvas_geo: bool) -> bool {
         let mut changed = false;
         let mut layout_changed = false;
         let desired_rows = self.rows.to_axis();
@@ -502,7 +505,10 @@ impl OverlayLayout {
             sh.page_dirty = true;
             changed = true;
         }
-        if !self.pictures.is_empty() && sh.pictures.len() == self.pictures.len() {
+        if apply_legacy_canvas_geo
+            && !self.pictures.is_empty()
+            && sh.pictures.len() == self.pictures.len()
+        {
             let mut pic_changed = false;
             for (geo, pic) in self.pictures.iter().zip(sh.pictures.iter_mut()) {
                 if pic.part == geo.part && (pic.rect != geo.rect || pic.off != geo.off) {
@@ -514,7 +520,10 @@ impl OverlayLayout {
             sh.pictures_dirty |= pic_changed;
             changed |= pic_changed;
         }
-        if !self.textboxes.is_empty() && sh.textboxes.len() == self.textboxes.len() {
+        if apply_legacy_canvas_geo
+            && !self.textboxes.is_empty()
+            && sh.textboxes.len() == self.textboxes.len()
+        {
             let mut tb_changed = false;
             for (geo, tb) in self.textboxes.iter().zip(sh.textboxes.iter_mut()) {
                 if tb.id == geo.id && (tb.from != geo.from || tb.to != geo.to) {
@@ -1068,6 +1077,14 @@ struct SheetOverlay {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     picture_assets: Vec<OverlayPictureAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    textboxes: Option<Vec<PortableTextBox>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charts: Option<Vec<PortableChart>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted_charts: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture_metas: Option<Vec<PortablePictureMeta>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tab_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     show_gridlines: Option<bool>,
@@ -1135,6 +1152,10 @@ pub struct CellShiftOverlay {
     /// `Some(true)` 表示宿主相对磁盘文件无任何未保存改动；`Some(false)` 表示宿主有未保存改动；`None` 为旧版宿主。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_clean: Option<bool>,
+    /// Gen 5+ 宿主是否权威携带完整画布对象快照（`textboxes` / `charts` + `deleted_charts` / `picture_metas`）；
+    /// 旧版 Gen 4 宿主省略此字段时为 `false`，回退旧版局部几何同步路径。
+    #[serde(default, skip_serializing_if = "is_false")]
+    has_canvas_objects: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1419,7 +1440,11 @@ impl CellShiftOverlay {
                         .fold(0usize, usize::saturating_add),
                 )
                 .saturating_add(s.layout.item_count())
-                .saturating_add(s.picture_assets.len());
+                .saturating_add(s.picture_assets.len())
+                .saturating_add(s.textboxes.as_ref().map_or(0, Vec::len))
+                .saturating_add(s.charts.as_ref().map_or(0, Vec::len))
+                .saturating_add(s.deleted_charts.len())
+                .saturating_add(s.picture_metas.as_ref().map_or(0, Vec::len));
         }
         let total_pic_b64: usize = self
             .sheets
@@ -1512,6 +1537,25 @@ impl CellShiftOverlay {
                     && s.protected_ranges.iter().all(valid_protected_range)
                     && s.layout.valid()
                     && s.picture_assets.iter().all(OverlayPictureAsset::valid)
+                    && s.textboxes.as_ref().is_none_or(|v| {
+                        v.len() <= MAX_CANVAS_OBJECTS_PER_SHEET
+                            && v.iter().all(PortableTextBox::valid)
+                    })
+                    && s.charts.as_ref().is_none_or(|v| {
+                        v.len() <= MAX_CANVAS_OBJECTS_PER_SHEET
+                            && v.iter().all(PortableChart::valid)
+                    })
+                    && s.deleted_charts.len() <= MAX_CANVAS_OBJECTS_PER_SHEET
+                    && s.deleted_charts.iter().all(|(d, p)| {
+                        !d.is_empty()
+                            && d.len() <= crate::sync::MAX_SHORT_TEXT
+                            && !p.is_empty()
+                            && p.len() <= crate::sync::MAX_SHORT_TEXT
+                    })
+                    && s.picture_metas.as_ref().is_none_or(|v| {
+                        v.len() <= MAX_CANVAS_OBJECTS_PER_SHEET
+                            && v.iter().all(PortablePictureMeta::valid)
+                    })
                     && s.zoom_scale.is_none_or(|z| (10..=400).contains(&z))
                     && s.sheet_visibility.is_none_or(|v| v <= 2)
             })
@@ -1713,6 +1757,42 @@ impl CellShiftOverlay {
                         protected_ranges: Vec::new(),
                         layout: OverlayLayout::default(),
                         picture_assets,
+                        textboxes: Some(
+                            s.textboxes
+                                .iter()
+                                .map(PortableTextBox::from_textbox)
+                                .filter(PortableTextBox::valid)
+                                .take(MAX_CANVAS_OBJECTS_PER_SHEET)
+                                .collect(),
+                        ),
+                        charts: Some(
+                            s.charts
+                                .iter()
+                                .map(PortableChart::from_chart)
+                                .filter(PortableChart::valid)
+                                .take(MAX_CANVAS_OBJECTS_PER_SHEET)
+                                .collect(),
+                        ),
+                        deleted_charts: s
+                            .deleted_charts
+                            .iter()
+                            .filter(|(d, p)| {
+                                !d.is_empty()
+                                    && d.len() <= crate::sync::MAX_SHORT_TEXT
+                                    && !p.is_empty()
+                                    && p.len() <= crate::sync::MAX_SHORT_TEXT
+                            })
+                            .take(MAX_CANVAS_OBJECTS_PER_SHEET)
+                            .cloned()
+                            .collect(),
+                        picture_metas: Some(
+                            s.pictures
+                                .iter()
+                                .map(PortablePictureMeta::from_picture)
+                                .filter(PortablePictureMeta::valid)
+                                .take(MAX_CANVAS_OBJECTS_PER_SHEET)
+                                .collect(),
+                        ),
                         tab_color: s.tab_color,
                         show_gridlines: (!s.show_gridlines).then_some(false),
                         show_headings: (!s.show_headings).then_some(false),
@@ -1750,6 +1830,7 @@ impl CellShiftOverlay {
                 Vec::new()
             },
             host_clean: Some(!wb.dirty),
+            has_canvas_objects: true,
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2272,23 +2353,217 @@ impl CellShiftOverlay {
                 dst.hidden_dirty = true;
                 sheet_changed = true;
             }
-            if adopt_sheets && !src.picture_assets.is_empty() {
-                let decoded: Vec<_> = src
-                    .picture_assets
-                    .iter()
-                    .filter_map(OverlayPictureAsset::to_picture)
-                    .collect();
-                if dst.pictures != decoded {
-                    dst.pictures = decoded;
+            if !self.has_canvas_objects {
+                if adopt_sheets && !src.picture_assets.is_empty() {
+                    let decoded: Vec<_> = src
+                        .picture_assets
+                        .iter()
+                        .filter_map(OverlayPictureAsset::to_picture)
+                        .collect();
+                    if dst.pictures != decoded {
+                        dst.pictures = decoded;
+                        dst.pictures_dirty = true;
+                        sheet_changed = true;
+                    }
+                } else if adopt_sheets && !dst.pictures.is_empty() && src.picture_assets.is_empty() {
+                    dst.pictures.clear();
                     dst.pictures_dirty = true;
                     sheet_changed = true;
                 }
-            } else if adopt_sheets && !dst.pictures.is_empty() && src.picture_assets.is_empty() {
-                dst.pictures.clear();
-                dst.pictures_dirty = true;
-                sheet_changed = true;
             }
             changed |= sheet_changed;
+        }
+        if self.has_canvas_objects {
+            let is_disk_backed = !adopt_sheets && wb.path.is_some();
+            let mut charts_to_refresh: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (si, (src, dst)) in self.sheets.iter().zip(&mut wb.sheets).enumerate() {
+                // 1. Shapes / TextBoxes full convergence
+                if let Some(want_tbs) = &src.textboxes {
+                    let same = dst.textboxes.len() == want_tbs.len()
+                        && want_tbs
+                            .iter()
+                            .zip(dst.textboxes.iter())
+                            .all(|(w, l)| w.matches_live(l));
+                    if !same {
+                        dst.textboxes = want_tbs.iter().map(PortableTextBox::to_textbox).collect();
+                        dst.textboxes_dirty = true;
+                        changed = true;
+                    }
+                }
+                // 2. Charts + deleted_charts full convergence (preserving ChartUid / ref_fixes)
+                if let Some(want_charts) = &src.charts {
+                    let charts_same = dst.charts.len() == want_charts.len()
+                        && want_charts
+                            .iter()
+                            .zip(dst.charts.iter())
+                            .all(|(w, l)| w.matches_live(l));
+                    let del_same = dst.deleted_charts == src.deleted_charts;
+                    if charts_same && del_same {
+                        // Even when semantically equal, stamp host-persisted (part, drawing) onto
+                        // previously unsaved local slots without dirtying clean joins.
+                        let needs_part_stamp = want_charts
+                            .iter()
+                            .zip(dst.charts.iter())
+                            .any(|(w, l)| !w.part.is_empty() && l.part.is_empty());
+                        if needs_part_stamp {
+                            for (w, l) in want_charts.iter().zip(dst.charts.iter_mut()) {
+                                if !w.part.is_empty() && l.part.is_empty() {
+                                    l.part.clone_from(&w.part);
+                                    l.drawing.clone_from(&w.drawing);
+                                    l.content_dirty = false;
+                                }
+                            }
+                        }
+                    } else {
+                        let live_before = dst.charts.to_vec();
+                        let mut used = vec![false; live_before.len()];
+                        let mut next_charts = Vec::with_capacity(want_charts.len());
+                        let mut refresh_indices = Vec::new();
+                        for w in want_charts {
+                            let matched_idx = if !w.part.is_empty() {
+                                live_before
+                                    .iter()
+                                    .enumerate()
+                                    .position(|(i, l)| !used[i] && l.part == w.part)
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                live_before
+                                    .iter()
+                                    .enumerate()
+                                    .position(|(i, l)| !used[i] && w.matches_live(l))
+                            });
+                            if let Some(mi) = matched_idx {
+                                used[mi] = true;
+                                let live = &live_before[mi];
+                                let live_p = PortableChart::from_chart(live);
+                                let content_same = w.same_chart_content(&live_p);
+                                if w.matches_live(live) {
+                                    let mut kept = live.clone();
+                                    if !w.part.is_empty() && kept.part.is_empty() {
+                                        kept.part.clone_from(&w.part);
+                                        kept.drawing.clone_from(&w.drawing);
+                                        kept.content_dirty = false;
+                                    }
+                                    next_charts.push(kept);
+                                } else {
+                                    let mut ch = w.to_chart(
+                                        Some(live.uid),
+                                        if content_same {
+                                            live.content_dirty
+                                        } else {
+                                            true
+                                        },
+                                    );
+                                    if ch.part.is_empty() && !live.part.is_empty() {
+                                        ch.part.clone_from(&live.part);
+                                        ch.drawing.clone_from(&live.drawing);
+                                    }
+                                    if content_same {
+                                        ch.ref_fixes.clone_from(&live.ref_fixes);
+                                    } else {
+                                        refresh_indices.push(next_charts.len());
+                                    }
+                                    next_charts.push(ch);
+                                }
+                            } else {
+                                let ch = w.to_chart(None, w.part.is_empty());
+                                refresh_indices.push(next_charts.len());
+                                next_charts.push(ch);
+                            }
+                        }
+                        if !refresh_indices.is_empty() {
+                            charts_to_refresh.push((si, refresh_indices));
+                        }
+                        dst.charts = next_charts.into();
+                        dst.deleted_charts.clone_from(&src.deleted_charts);
+                        dst.charts_dirty = true;
+                        changed = true;
+                    }
+                }
+                // 3. Floating Pictures full convergence:
+                //    - Blank invite guest (`adopt_sheets` or `wb.path.is_none()`): NEVER install a
+                //      `Picture` with `data: None` for host-skipped oversized/unreadable images.
+                //    - Disk-backed shared-file peer (`!adopt_sheets && wb.path.is_some()`): preserve
+                //      local disk `data: None` on matching parts for zero-dirty clean joins, while
+                //      attaching `Some(Arc<bytes>)` from `picture_assets` for new in-memory images.
+                if let Some(want_metas) = &src.picture_metas {
+                    let mut decoded_by_part: std::collections::BTreeMap<&str, std::sync::Arc<Vec<u8>>> =
+                        std::collections::BTreeMap::new();
+                    for asset in &src.picture_assets {
+                        if let Some(pic) = asset.to_picture()
+                            && let Some(data) = pic.data
+                        {
+                            decoded_by_part.entry(asset.part.as_str()).or_insert(data);
+                        }
+                    }
+                    let mut existing_by_part: std::collections::BTreeMap<
+                        String,
+                        Option<std::sync::Arc<Vec<u8>>>,
+                    > = std::collections::BTreeMap::new();
+                    for p in &dst.pictures {
+                        existing_by_part
+                            .entry(p.part.clone())
+                            .and_modify(|slot| {
+                                if slot.is_none() && p.data.is_some() {
+                                    *slot = p.data.clone();
+                                }
+                            })
+                            .or_insert_with(|| p.data.clone());
+                    }
+                    let mut desired = Vec::with_capacity(want_metas.len());
+                    for meta in want_metas {
+                        let resolved_data = if adopt_sheets || !is_disk_backed {
+                            let bytes = decoded_by_part.get(meta.part.as_str()).cloned().or_else(|| {
+                                existing_by_part
+                                    .get(&meta.part)
+                                    .and_then(|opt| opt.clone())
+                            });
+                            let Some(data) = bytes else {
+                                // Skip pictures whose bytes exceeded snapshot budget on invite guests.
+                                continue;
+                            };
+                            Some(data)
+                        } else if let Some(existing_slot) = existing_by_part.get(&meta.part) {
+                            // Disk-backed peer already has this part locally (keep `None` if on disk,
+                            // or `Some(Arc)` if previously added in-memory).
+                            existing_slot.clone()
+                        } else {
+                            // Newly added picture on host (or restored disk picture): attach inline
+                            // bytes when present, else `None` to fall back to local disk package.
+                            decoded_by_part.get(meta.part.as_str()).cloned()
+                        };
+                        desired.push(meta.to_picture(resolved_data));
+                    }
+                    let pics_same = dst.pictures.len() == desired.len()
+                        && dst.pictures.iter().zip(desired.iter()).all(|(cur, want)| {
+                            PortablePictureMeta::from_picture(cur)
+                                == PortablePictureMeta::from_picture(want)
+                                && (is_disk_backed || cur.data.is_some() == want.data.is_some())
+                        });
+                    if !pics_same {
+                        dst.pictures = desired;
+                        dst.pictures_dirty = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (si, indices) in charts_to_refresh {
+                let mut charts_vec = wb.sheets[si].charts.to_vec();
+                for ci in indices {
+                    if let Some(ch) = charts_vec.get_mut(ci) {
+                        crate::charts::refresh_chart_from_sheets(
+                            ch,
+                            &wb.sheets,
+                            si,
+                            Some(&wb.styles),
+                            wb.date_system,
+                        );
+                    }
+                }
+                wb.sheets[si].charts = charts_vec.into();
+            }
         }
         // 仅当新版宿主显式携带计算模式字段（Some）时才覆盖；旧版 1.90 宿主省略字段（None）时，
         // 已有本地文件的访客必须保留其本地计算设置，仅空白单文件访客按默认初始化。
@@ -2456,30 +2731,33 @@ impl CellShiftOverlay {
                 }
             }
             P::Charts => {
-                for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
-                    if !overlay.chart_refs.is_empty() && sh.charts.len() == overlay.chart_refs.len()
-                    {
-                        let mut c = false;
-                        for (snap, ch) in overlay.chart_refs.iter().zip(sh.charts.iter_mut()) {
-                            c |= snap.apply_to_chart(ch);
-                        }
-                        sh.charts_dirty |= c;
-                        changed |= c;
-                    }
-                    if !overlay.chart_anchors.is_empty()
-                        && sh.charts.len() == overlay.chart_anchors.len()
-                    {
-                        let mut c = false;
-                        for ((part, anchor), ch) in
-                            overlay.chart_anchors.iter().zip(sh.charts.iter_mut())
+                if !self.has_canvas_objects {
+                    for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
+                        if !overlay.chart_refs.is_empty()
+                            && sh.charts.len() == overlay.chart_refs.len()
                         {
-                            if ch.part == *part && ch.anchor != *anchor {
-                                ch.anchor = *anchor;
-                                c = true;
+                            let mut c = false;
+                            for (snap, ch) in overlay.chart_refs.iter().zip(sh.charts.iter_mut()) {
+                                c |= snap.apply_to_chart(ch);
                             }
+                            sh.charts_dirty |= c;
+                            changed |= c;
                         }
-                        sh.charts_dirty |= c;
-                        changed |= c;
+                        if !overlay.chart_anchors.is_empty()
+                            && sh.charts.len() == overlay.chart_anchors.len()
+                        {
+                            let mut c = false;
+                            for ((part, anchor), ch) in
+                                overlay.chart_anchors.iter().zip(sh.charts.iter_mut())
+                            {
+                                if ch.part == *part && ch.anchor != *anchor {
+                                    ch.anchor = *anchor;
+                                    c = true;
+                                }
+                            }
+                            sh.charts_dirty |= c;
+                            changed |= c;
+                        }
                     }
                 }
             }
@@ -2634,7 +2912,7 @@ impl CellShiftOverlay {
             P::LayoutAndPage => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
                     if full || !overlay.layout.is_default() {
-                        changed |= overlay.layout.apply(sh);
+                        changed |= overlay.layout.apply(sh, !self.has_canvas_objects);
                     }
                 }
             }
@@ -2988,5 +3266,176 @@ mod pivot_overlay_tests {
         let mut bad_sheet = decoded;
         bad_sheet.biff8_row_ops = vec![BiffRowOp::InsertRows { sheet_idx: 9, at: 0, count: 1 }];
         assert!(!bad_sheet.wire_valid());
+    }
+
+    #[test]
+    fn overlay_gen5_canvas_objects_full_convergence_clean_join_and_skipped_picture_guard() {
+        use crate::charts::{Chart, ChartKind, Series};
+        use crate::pic::Picture;
+        use crate::textbox::{ShapeKind, TextBox};
+
+        let sample_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // 1. Clean shared-file join with matching shape, chart, and disk-backed picture (`data: None`)
+        //    MUST be a strict no-op with zero dirty flags!
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared_canvas.xlsx");
+        let mut clean_host = make_sales_wb();
+        clean_host.sheets[0].textboxes.push(TextBox {
+            id: 2,
+            name: "SharedShape".into(),
+            kind: ShapeKind::Diamond,
+            text: "Clean".into(),
+            ..TextBox::default()
+        });
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "SharedChart".into(),
+            anchor: (0, 3, 8, 9),
+            content_dirty: true,
+            ..Chart::default()
+        };
+        ch.series.push(Series {
+            name_ref: "Sales!$B$1".into(),
+            cat_ref: "Sales!$A$2:$A$3".into(),
+            val_ref: "Sales!$B$2:$B$3".into(),
+            ..Series::default()
+        });
+        clean_host.sheets[0].charts.push(ch);
+        clean_host.sheets[0].pictures.push(Picture {
+            rect: (10, 0, 14, 3),
+            off: [0; 4],
+            part: crate::pic_write::memory_part(&sample_png, "png"),
+            data: Some(std::sync::Arc::new(sample_png.clone())),
+            ext: "png".into(),
+            name: "SharedPic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        crate::xlsx::save_atomic(&path, &clean_host).unwrap();
+        let loaded_host = crate::xlsx::load(&path).unwrap();
+        let mut loaded_guest = crate::xlsx::load(&path).unwrap();
+        assert!(!loaded_host.dirty && !loaded_guest.dirty);
+        assert!(loaded_guest.sheets[0].pictures[0].data.is_none());
+
+        let clean_ov = CellShiftOverlay::capture(&loaded_host);
+        assert!(clean_ov.wire_valid());
+        assert!(clean_ov.has_canvas_objects);
+        assert!(clean_ov.apply_to(&mut loaded_guest));
+        assert!(
+            !loaded_guest.dirty
+                && !loaded_guest.sheets[0].textboxes_dirty
+                && !loaded_guest.sheets[0].charts_dirty
+                && !loaded_guest.sheets[0].pictures_dirty,
+            "clean shared-file Gen 5 overlay must leave guest completely clean"
+        );
+        assert!(
+            loaded_guest.sheets[0].pictures[0].data.is_none(),
+            "disk-backed picture must stay lazy on clean join"
+        );
+
+        // 2. Host adds a second in-memory picture + an oversized (>8 MiB) picture + a new chart
+        //    + a deleted_charts tombstone + a shape edit; test BOTH blank invite guest & disk-backed peer!
+        let mut dirty_host = loaded_host.clone();
+        dirty_host.sheets[0].textboxes[0].text = "Edited".into();
+        dirty_host.sheets[0].charts.push(Chart {
+            kind: ChartKind::Pie,
+            title: "NewChart".into(),
+            anchor: (12, 4, 20, 10),
+            content_dirty: true,
+            ..Chart::default()
+        });
+        dirty_host.sheets[0]
+            .deleted_charts
+            .push(("xl/drawings/drawing1.xml".into(), "xl/charts/chart99.xml".into()));
+        dirty_host.sheets[0].pictures.push(Picture {
+            rect: (15, 0, 18, 2),
+            off: [0; 4],
+            part: "xl/media/new_inline.png".into(),
+            data: Some(std::sync::Arc::new(sample_png.clone())),
+            ext: "png".into(),
+            name: "InlinePic".into(),
+            rot_deg: 30.0,
+            crop: [0.0; 4],
+        });
+        dirty_host.sheets[0].pictures.push(Picture {
+            rect: (20, 0, 24, 2),
+            off: [0; 4],
+            part: "xl/media/huge_skipped.png".into(),
+            data: Some(std::sync::Arc::new(vec![0xFF; MAX_OVERLAY_PICTURE_BYTES + 1])),
+            ext: "png".into(),
+            name: "TooBig".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+
+        let dirty_ov = CellShiftOverlay::capture(&dirty_host);
+        assert!(dirty_ov.wire_valid());
+        assert_eq!(dirty_ov.skipped_pictures(), 1);
+        let wire = serde_json::to_string(&dirty_ov).unwrap();
+        let decoded: CellShiftOverlay = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+
+        // 2a. Blank invite guest (`adopt_sheets = true`): receives shape, both charts, deleted_charts,
+        //     and the 2 normal pictures with `data: Some(...)`, while OMITTING the skipped >8 MiB picture!
+        let mut blank_guest = Workbook::new_blank();
+        assert!(decoded.reconcile_sheets(&mut blank_guest, false));
+        for (k, v) in dirty_host.sheets[0].iter_views() {
+            blank_guest.sheets[0].set(k.row, k.col, v.to_cell());
+        }
+        assert!(decoded.apply_to_adopting_sheets(&mut blank_guest));
+        assert_eq!(blank_guest.sheets[0].textboxes.len(), 1);
+        assert_eq!(blank_guest.sheets[0].textboxes[0].text, "Edited");
+        assert_eq!(blank_guest.sheets[0].charts.len(), 2);
+        assert_eq!(blank_guest.sheets[0].charts[1].title, "NewChart");
+        assert_eq!(
+            blank_guest.sheets[0].deleted_charts,
+            vec![("xl/drawings/drawing1.xml".into(), "xl/charts/chart99.xml".into())]
+        );
+        assert_eq!(
+            blank_guest.sheets[0].pictures.len(),
+            2,
+            "skipped >8 MiB picture must NOT be installed with data: None on blank invite guest"
+        );
+        assert!(blank_guest.sheets[0].pictures.iter().all(|p| p.data.is_some()));
+
+        // 2b. Disk-backed shared-file late peer (`adopt_sheets = false`, `path = Some(...)`):
+        //     keeps local disk picture lazy (`data: None`), attaches inline bytes for new picture,
+        //     and converges shape + new chart + deleted_charts!
+        let mut late_disk_guest = crate::xlsx::load(&path).unwrap();
+        assert!(decoded.apply_to(&mut late_disk_guest));
+        assert_eq!(late_disk_guest.sheets[0].textboxes[0].text, "Edited");
+        assert_eq!(late_disk_guest.sheets[0].charts.len(), 2);
+        assert_eq!(late_disk_guest.sheets[0].charts[1].title, "NewChart");
+        assert_eq!(
+            late_disk_guest.sheets[0].deleted_charts,
+            vec![("xl/drawings/drawing1.xml".into(), "xl/charts/chart99.xml".into())]
+        );
+        assert!(late_disk_guest.sheets[0].pictures[0].data.is_none());
+        assert!(late_disk_guest.sheets[0].pictures[1].data.is_some());
+
+        // 3. Legacy Gen 4 overlay (`has_canvas_objects == false`) falls back cleanly without erasing local objects.
+        let mut legacy = decoded;
+        legacy.has_canvas_objects = false;
+        for s in &mut legacy.sheets {
+            s.textboxes = None;
+            s.charts = None;
+            s.deleted_charts.clear();
+            s.picture_metas = None;
+        }
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("has_canvas_objects"));
+        let legacy_decoded: CellShiftOverlay = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_decoded.wire_valid());
+        let mut gen4_guest = crate::xlsx::load(&path).unwrap();
+        assert!(legacy_decoded.apply_to(&mut gen4_guest));
+        assert_eq!(gen4_guest.sheets[0].charts.len(), 1);
+        assert_eq!(gen4_guest.sheets[0].textboxes.len(), 1);
     }
 }

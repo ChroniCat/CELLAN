@@ -2534,6 +2534,65 @@ impl SaveReceipt {
         }
     }
 
+    /// Build a portable [`crate::sync::OoxmlChartSaveReceipt`] describing newly persisted
+    /// chart `(part, drawing)` assignments and purged `deleted_charts` entries from this
+    /// save so collaborative peers converge without duplicating or resurrecting charts.
+    pub fn ooxml_chart_save_receipt(
+        &self,
+        wb: &Workbook,
+    ) -> Option<crate::sync::OoxmlChartSaveReceipt> {
+        let mut assigned_parts = Vec::new();
+        let mut cleared_deleted = Vec::new();
+        for sheet in &wb.sheets {
+            let Some((saved, saved_deleted)) = self.committed_charts.get(&sheet.identity) else {
+                continue;
+            };
+            let mut matched_live = vec![false; sheet.charts.len()];
+            for (saved_idx, baseline) in saved.iter().enumerate() {
+                let Some((_, part, drawing)) = &baseline.created else {
+                    continue;
+                };
+                if part.is_empty() || drawing.is_empty() {
+                    continue;
+                }
+                let live_idx = sheet
+                    .charts
+                    .iter()
+                    .enumerate()
+                    .position(|(i, ch)| {
+                        !matched_live[i] && baseline.uid != 0 && ch.uid.raw() == baseline.uid
+                    })
+                    .or_else(|| {
+                        sheet
+                            .charts
+                            .iter()
+                            .enumerate()
+                            .position(|(i, ch)| !matched_live[i] && ch.part == *part)
+                    })
+                    .or_else(|| {
+                        (saved_idx < sheet.charts.len()
+                            && !matched_live[saved_idx]
+                            && sheet.charts[saved_idx].part.is_empty())
+                        .then_some(saved_idx)
+                    });
+                if let Some(idx) = live_idx {
+                    matched_live[idx] = true;
+                    assigned_parts.push((sheet.name.clone(), idx, part.clone(), drawing.clone()));
+                }
+            }
+            for (drawing, part) in saved_deleted {
+                if !drawing.is_empty() && !part.is_empty() {
+                    cleared_deleted.push((sheet.name.clone(), drawing.clone(), part.clone()));
+                }
+            }
+        }
+        let receipt = crate::sync::OoxmlChartSaveReceipt {
+            assigned_parts,
+            cleared_deleted,
+        };
+        (!receipt.is_empty() && receipt.is_valid()).then_some(receipt)
+    }
+
     /// Adopt a completed save as the document's new source file. Exports and
     /// stale in-flight snapshots must not retire the live document's journals.
     pub fn adopt_document(&self, wb: &mut Workbook, target: &Path, calculation_matches: bool) {

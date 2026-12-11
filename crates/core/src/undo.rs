@@ -6805,6 +6805,9 @@ impl UndoStack {
                 .map_or((p.destination,0,0),|c|(c.sheet,c.row,c.col)),
             crate::tx::TxPatch::DefinedNames(p) => (p.target_sheet(), 0, 0),
             crate::tx::TxPatch::SheetTab(p) => (p.target_sheet(), 0, 0),
+            crate::tx::TxPatch::CanvasObjects(p) => p
+                .embed_cell_coord()
+                .unwrap_or((p.target_sheet(), 0, 0)),
         };
         self.push_tx_delta(
             label,
@@ -6858,6 +6861,11 @@ impl UndoStack {
             )) if (!offline || !*ownership_conflict)
                 && if matches!(&**patch, crate::tx::TxPatch::SheetTab(_)) {
                     patch.matches(wb, redo)
+                } else if matches!(&**patch, crate::tx::TxPatch::CanvasObjects(_)) {
+                    sheet_ids
+                        .iter()
+                        .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+                        && patch.matches(wb, redo)
                 } else {
                     sheet_ids
                         .iter()
@@ -6876,14 +6884,23 @@ impl UndoStack {
                     ownership_conflict,
                     ..
                 } = &mut action.delta
-                && let Some(cs) = patch.as_cell_shift()
             {
-                let site = action.by_site;
-                *ownership_conflict = cs.cells.iter().any(|c| {
-                    peer.cells
-                        .get(&(c.sheet, c.row, c.col))
-                        .is_some_and(|op| op.site != site)
-                });
+                if let Some(cs) = patch.as_cell_shift() {
+                    let site = action.by_site;
+                    *ownership_conflict = cs.cells.iter().any(|c| {
+                        peer.cells
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_some_and(|op| op.site != site)
+                    });
+                } else if let Some(co) = patch.as_canvas_objects()
+                    && let Some(coord) = co.embed_cell_coord()
+                {
+                    let site = action.by_site;
+                    *ownership_conflict = peer
+                        .cells
+                        .get(&coord)
+                        .is_some_and(|op| op.site != site);
+                }
             }
         }
     }

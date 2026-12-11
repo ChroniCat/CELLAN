@@ -236,7 +236,7 @@ impl ChartKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChartThemeId {
     #[default]
     CellanModern,
@@ -387,7 +387,7 @@ impl LineDash {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BlankPolicy {
     #[default]
     Gap,
@@ -506,7 +506,7 @@ pub struct ErrorBar {
     pub color: Option<[u8; 3]>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RefLineAxis {
     #[default]
     YPrimary,
@@ -514,7 +514,7 @@ pub enum RefLineAxis {
     X,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RefLineMode {
     Fixed(f64),
     Mean,
@@ -547,7 +547,7 @@ impl RefLineMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReferenceLine {
     pub label: String,
     pub axis: RefLineAxis,
@@ -568,7 +568,7 @@ impl Default for ReferenceLine {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AxisConfig {
     pub title: String,
     pub min: Option<f64>,
@@ -611,7 +611,7 @@ impl Default for AxisConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnalyticsOpts {
     pub highlight_extrema: bool,
     pub show_growth_badge: bool,
@@ -623,7 +623,7 @@ pub struct AnalyticsOpts {
     pub show_center_kpi: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChartStyleOpts {
     pub theme: ChartThemeId,
     pub rounded_bars: bool,
@@ -716,7 +716,7 @@ impl Series {
 
 
 /// 数据标签的逐项选项（Excel「设置数据标签格式」里的那组勾选）
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LabelOpts {
     /// 类别名称
     pub show_cat: bool,

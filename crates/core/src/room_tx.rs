@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::canvas_sync::CanvasObjectsPatch;
 use crate::cell_shift_patch::{
     CellShiftPatch, OverlayFilter, valid_link, valid_note, valid_point, valid_rect, valid_thread,
 };
@@ -1679,8 +1680,9 @@ fn simulate_sheet_names(base: &[String], ops: &[SheetTabOp]) -> Option<Vec<Strin
 /// frames.
 ///
 /// Mirrors [`TxPatch`] with an explicit `"kind"` discriminator on the wire so
-/// `DefinedNames`, `AxisPermute`, `CellShift`, `ConditionalPaste`, and `SheetTab`
-/// payloads are unambiguously framed while leaving legacy `Msg::CellShift*` frames untouched.
+/// `DefinedNames`, `AxisPermute`, `CellShift`, `ConditionalPaste`, `SheetTab`,
+/// and `CanvasObjects` payloads are unambiguously framed while leaving legacy
+/// `Msg::CellShift*` frames untouched.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RoomTxPatch {
@@ -1689,6 +1691,7 @@ pub enum RoomTxPatch {
     AxisPermute(AxisPermutePatch),
     CellShift(CellShiftPatch),
     SheetTab(SheetTabPatch),
+    CanvasObjects(CanvasObjectsPatch),
 }
 
 impl From<DefinedNamesPatch> for RoomTxPatch {
@@ -1715,6 +1718,12 @@ impl From<SheetTabPatch> for RoomTxPatch {
     }
 }
 
+impl From<CanvasObjectsPatch> for RoomTxPatch {
+    fn from(patch: CanvasObjectsPatch) -> Self {
+        Self::CanvasObjects(patch)
+    }
+}
+
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
@@ -1723,6 +1732,7 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::AxisPermute(p) => Self::AxisPermute(p),
             TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
             TxPatch::SheetTab(p) => Self::SheetTab(p),
+            TxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
         }
     }
 }
@@ -1735,6 +1745,7 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::AxisPermute(p) => Self::AxisPermute(p),
             RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
             RoomTxPatch::SheetTab(p) => Self::SheetTab(p),
+            RoomTxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
         }
     }
 }
@@ -1772,6 +1783,13 @@ impl RoomTxPatch {
         }
     }
 
+    pub fn as_canvas_objects(&self) -> Option<&CanvasObjectsPatch> {
+        match self {
+            Self::CanvasObjects(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn to_tx_patch(&self) -> TxPatch {
         TxPatch::from(self.clone())
     }
@@ -1793,6 +1811,10 @@ impl RoomTxPatch {
         matches!(self, Self::SheetTab(_))
     }
 
+    pub fn needs_canvas_object_sync(&self) -> bool {
+        matches!(self, Self::CanvasObjects(_))
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         self.cell_op_count_for_phase(true)
@@ -1810,6 +1832,7 @@ impl RoomTxPatch {
                     0
                 }
             }
+            Self::CanvasObjects(p) => p.cell_op_count_for_phase(forward),
             Self::DefinedNames(_) | Self::AxisPermute(_) => 0,
         }
     }
@@ -1821,6 +1844,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.target_sheet(),
             Self::CellShift(p) => p.target_sheet(),
             Self::SheetTab(p) => p.target_sheet(),
+            Self::CanvasObjects(p) => p.target_sheet(),
         }
     }
 
@@ -1831,6 +1855,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.referenced_sheets(),
             Self::CellShift(p) => p.referenced_sheets(),
             Self::SheetTab(p) => p.referenced_sheets(),
+            Self::CanvasObjects(p) => p.referenced_sheets(),
         }
     }
 
@@ -1841,6 +1866,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.wire_valid(),
             Self::CellShift(p) => p.wire_valid(),
             Self::SheetTab(p) => p.wire_valid(),
+            Self::CanvasObjects(p) => p.wire_valid(),
         }
     }
 
@@ -1851,6 +1877,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.can_install(wb),
             Self::CellShift(p) => p.can_install(wb),
             Self::SheetTab(p) => p.can_install(wb),
+            Self::CanvasObjects(p) => p.can_install(wb),
         }
     }
 
@@ -1861,6 +1888,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
             Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
             Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
+            Self::CanvasObjects(p) => p.canonical_forward(wb).map(Self::CanvasObjects),
         }
     }
 
@@ -1871,6 +1899,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.matches(wb, forward),
             Self::CellShift(p) => p.matches(wb, forward),
             Self::SheetTab(p) => p.matches(wb, forward),
+            Self::CanvasObjects(p) => p.matches(wb, forward),
         }
     }
 
@@ -1881,6 +1910,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
             Self::CellShift(p) => p.matches_replica(wb, forward),
             Self::SheetTab(p) => p.matches_replica(wb, forward),
+            Self::CanvasObjects(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -1891,6 +1921,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.apply(wb, forward),
             Self::CellShift(p) => p.apply(wb, forward),
             Self::SheetTab(p) => p.apply(wb, forward),
+            Self::CanvasObjects(p) => p.apply(wb, forward),
         }
     }
 
@@ -1901,15 +1932,17 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
             Self::CellShift(p) => p.apply_committed(wb, forward),
             Self::SheetTab(p) => p.apply_committed(wb, forward),
+            Self::CanvasObjects(p) => p.apply_committed(wb, forward),
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::DefinedNames(p) => p.label(),
             Self::AxisPermute(p) => p.label(),
             Self::ConditionalPaste(p) => p.label(),
             Self::SheetTab(p) => p.label(),
+            Self::CanvasObjects(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -1927,6 +1960,7 @@ impl RoomTxPatch {
             Self::ConditionalPaste(p) => p.is_empty(),
             Self::CellShift(p) => p.is_empty(),
             Self::SheetTab(p) => p.is_empty(),
+            Self::CanvasObjects(p) => p.is_empty(),
         }
     }
 }

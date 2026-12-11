@@ -75,7 +75,7 @@ impl ShapeCategory {
 }
 
 /// 轮廓虚线线型（对应 OOXML `<a:prstDash val="..."/>`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ShapeLineDash {
     #[default]
     Solid,
@@ -138,7 +138,7 @@ impl ShapeLineDash {
 }
 
 /// 线条端点箭头样式（对应 OOXML `<a:headEnd>` / `<a:tailEnd>`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ShapeArrowEnd {
     #[default]
     None,
@@ -205,7 +205,7 @@ impl ShapeArrowEnd {
 }
 
 /// 向量形状类别（对应 OOXML `<a:prstGeom prst="..."/>`，完整覆盖 WPS 7 大类 52 种形状）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ShapeKind {
     // 线条 (6)
     Line,
@@ -1062,6 +1062,81 @@ pub struct ImportedShapeGuides {
     adj2: Option<f32>,
     preset: String,
     av_lst: String,
+}
+
+impl ImportedShapeGuides {
+    pub(crate) fn kind(&self) -> ShapeKind {
+        self.kind
+    }
+
+    pub(crate) fn adj1(&self) -> Option<f32> {
+        self.adj1
+    }
+
+    pub(crate) fn adj2(&self) -> Option<f32> {
+        self.adj2
+    }
+
+    pub(crate) fn preset(&self) -> &str {
+        &self.preset
+    }
+
+    pub(crate) fn av_lst(&self) -> &str {
+        &self.av_lst
+    }
+
+    pub(crate) fn is_valid_wire(preset: &str, av_lst: &str) -> bool {
+        if preset.is_empty()
+            || preset.len() > 128
+            || !preset
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || av_lst.len() > 16_384
+        {
+            return false;
+        }
+        if av_lst == "<a:avLst/>" {
+            return true;
+        }
+        let Some(inner) = av_lst
+            .strip_prefix("<a:avLst>")
+            .and_then(|s| s.strip_suffix("</a:avLst>"))
+        else {
+            return false;
+        };
+        let (_, _, norm) = parse_av_lst(inner);
+        norm == av_lst
+    }
+
+    pub(crate) fn from_wire(
+        kind: ShapeKind,
+        adj1: Option<f32>,
+        adj2: Option<f32>,
+        preset: String,
+        av_lst: String,
+    ) -> Option<Self> {
+        if !Self::is_valid_wire(&preset, &av_lst) {
+            return None;
+        }
+        Some(Self {
+            kind,
+            adj1,
+            adj2,
+            preset,
+            av_lst,
+        })
+    }
+}
+
+/// Allocate the next stable OOXML `cNvPr/@id` for a newly created shape/textbox
+/// on a sheet (`max(id) + 1`, with minimum `2`).
+pub fn next_stable_textbox_id(tbs: &[TextBox]) -> u32 {
+    tbs.iter()
+        .map(|t| t.id)
+        .max()
+        .unwrap_or(1)
+        .saturating_add(1)
+        .max(2)
 }
 
 #[derive(Clone, Debug, PartialEq)]

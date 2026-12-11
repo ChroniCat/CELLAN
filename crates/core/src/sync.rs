@@ -969,15 +969,19 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 0：早期明文 / 无 `room_salt` 挑战（已淘汰）；
 /// - Gen 1：加密 v2，尚无整笔记录事务 `reorder_tx`（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 2：v1.99 过渡代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 3（`N - 1`）：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务；
-/// - Gen 4（`N`）：全员工作表协同事务代际（增删、改名、移动、复制、隐藏/取消隐藏统一走 `RoomTxPatch::SheetTab`）。
-pub const PROTOCOL_GEN_CURRENT: u16 = 4;
+/// - Gen 3：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 4（`N - 1`）：全员工作表协同事务代际（增删、改名、移动、复制、隐藏/取消隐藏统一走 `RoomTxPatch::SheetTab`）；
+/// - Gen 5（`N`）：全员画布对象协同事务代际（形状/文本框、常规图表、浮动图片及嵌入单元格统一走 `RoomTxPatch::CanvasObjects`，全量快照与保存回执完整收敛）。
+pub const PROTOCOL_GEN_CURRENT: u16 = 5;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 3;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 4;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
+
+/// 引入全员画布对象协同事务（`RoomTxPatch::CanvasObjects`）的协议代际。
+pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1495,6 +1499,11 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_canvas_object_tx(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_CANVAS_OBJECT_TX
+    }
+
+    #[inline]
     pub const fn uses_compact_v3(&self) -> bool {
         self.binary_v3 && self.compact_v3
     }
@@ -1537,6 +1546,56 @@ impl Biff8SaveReceipt {
                 .committed_row_ops
                 .iter()
                 .all(crate::model::BiffRowOp::is_valid)
+    }
+}
+
+/// Authoritative OOXML chart save receipt carried on `Msg::Saved` so peers adopt
+/// newly assigned `(part, drawing)` identities and purge committed `deleted_charts`
+/// without duplicating charts on failover or breaking post-save Undo/Redo.
+///
+/// Keyed by `sheet_name` (not bare sheet index) so concurrent `SheetTab` reorders
+/// cannot misassign parts across worksheets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlChartSaveReceipt {
+    /// `(sheet_name, chart_index, part, drawing)` for newly persisted charts that
+    /// previously had `part.is_empty()`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned_parts: Vec<(String, usize, String, String)>,
+    /// Committed `deleted_charts` entries `(sheet_name, drawing, part)` purged from disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_deleted: Vec<(String, String, String)>,
+}
+
+impl OoxmlChartSaveReceipt {
+    pub const MAX_ENTRIES: usize = 4_096;
+
+    pub fn is_empty(&self) -> bool {
+        self.assigned_parts.is_empty() && self.cleared_deleted.is_empty()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.assigned_parts.len() <= Self::MAX_ENTRIES
+            && self.cleared_deleted.len() <= Self::MAX_ENTRIES
+            && self.assigned_parts.iter().all(|(sheet, idx, part, drawing)| {
+                !sheet.is_empty()
+                    && sheet.len() <= MAX_SHORT_TEXT
+                    && *idx < Self::MAX_ENTRIES
+                    && !part.is_empty()
+                    && part.len() <= MAX_SHORT_TEXT
+                    && !drawing.is_empty()
+                    && drawing.len() <= MAX_SHORT_TEXT
+            })
+            && self
+                .cleared_deleted
+                .iter()
+                .all(|(sheet, drawing, part)| {
+                    !sheet.is_empty()
+                        && sheet.len() <= MAX_SHORT_TEXT
+                        && !drawing.is_empty()
+                        && drawing.len() <= MAX_SHORT_TEXT
+                        && !part.is_empty()
+                        && part.len() <= MAX_SHORT_TEXT
+                })
     }
 }
 
@@ -1803,6 +1862,9 @@ pub enum Msg {
         /// 宿主原位写回 BIFF8 `.xls` 后的新文件摘要与已落盘整行结构记录；非 BIFF8 或旧版宿主省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         biff8: Option<Biff8SaveReceipt>,
+        /// 宿主保存 OOXML `.xlsx`/`.xlsm` 后为新建图表分配的 `(part, drawing)` 及已清理的 `deleted_charts`；非 OOXML、无图表变动或旧版宿主省略。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ooxml_charts: Option<OoxmlChartSaveReceipt>,
     },
     /// 协作成员宣告自己持有经过官方公钥签名的新版可执行文件（供房间内旧版成员无感接力更新）
     UpdateAnnounce {
@@ -2456,10 +2518,19 @@ impl Msg {
                         cell_in_bounds(*sheet, r1, c1) && cell_in_bounds(*sheet, r2, c2)
                     })
             }
-            Msg::Saved { clock, watermark_seq, biff8, .. } => {
+            Msg::Saved {
+                clock,
+                watermark_seq,
+                biff8,
+                ooxml_charts,
+                ..
+            } => {
                 ts_ok(*clock)
                     && watermark_seq.is_none_or(ts_ok)
                     && biff8.as_ref().is_none_or(Biff8SaveReceipt::is_valid)
+                    && ooxml_charts
+                        .as_ref()
+                        .is_none_or(OoxmlChartSaveReceipt::is_valid)
             }
             Msg::UpdateAnnounce {
                 version,
@@ -5210,8 +5281,9 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 4);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 3);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 5);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 4);
+        assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -5229,8 +5301,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1: UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 2);
+        // N <-> N - 1 (Gen 4): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 3);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -5242,9 +5314,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 3 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 4 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 3 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 4 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -5252,7 +5324,9 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen3 = negotiate_with_current(3, 2);
+        assert!(gen3.is_rejected() && !gen3.is_allowed());
         let gen2 = negotiate_with_current(PROTOCOL_GEN_LEGACY_TRANSITION, 2);
         assert!(gen2.is_rejected() && !gen2.is_allowed());
 
@@ -5277,7 +5351,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 6 requiring min Gen 5 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 7 requiring min Gen 6 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -5292,7 +5366,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=4, min=6): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=5, min=7): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -5300,47 +5374,57 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 4 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4 `supports_sheet_tab_tx()`, while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen4_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen4Text","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 5 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4 `supports_sheet_tab_tx()` and Gen 5 `supports_canvas_object_tx()`,
+        //    while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen5_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen5Text","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen4_text.effective_protocol_gen(), Some(4));
-        assert_eq!(minimal_gen4_text.effective_min_protocol_gen(), Some(3));
+        assert_eq!(minimal_gen5_text.effective_protocol_gen(), Some(5));
+        assert_eq!(minimal_gen5_text.effective_min_protocol_gen(), Some(4));
         assert_eq!(
-            minimal_gen4_text.negotiate_protocol(),
+            minimal_gen5_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 4,
-                peer_gen: 4,
+                local_gen: 5,
+                peer_gen: 5,
             })
         );
-        let caps = minimal_gen4_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 4);
+        let caps = minimal_gen5_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 5);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
         assert!(caps.sort_permutation && caps.palette_styles);
         assert!(caps.supports_full_reorder_tx() && caps.supports_table_filter_bundle());
         assert!(caps.supports_sheet_tab_tx());
+        assert!(caps.supports_canvas_object_tx());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
 
-        // 2. Gen 3 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
-        //    and reports `supports_sheet_tab_tx() == false`.
+        // 2. Gen 4 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
+        //    reports `supports_sheet_tab_tx() == true`, and `supports_canvas_object_tx() == false`.
+        let legacy_gen4: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen4","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen4.effective_protocol_gen(), Some(4));
+        assert!(legacy_gen4.negotiate_protocol().unwrap().is_upgrade_recommended());
+        let caps4 = legacy_gen4.effective_capabilities().unwrap();
+        assert_eq!(caps4.protocol_gen, 4);
+        assert!(caps4.reorder_tx && caps4.cell_shifts && caps4.room_tx && caps4.full_tx_overlay);
+        assert!(!caps4.conditional_paste && !caps4.supports_full_reorder_tx());
+        assert!(caps4.supports_sheet_tab_tx());
+        assert!(!caps4.supports_canvas_object_tx());
+        assert!(caps4.binary_v3 && !caps4.compact_v3);
+
+        // 3. Gen 3 / Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen3: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":3,"name":"Gen3","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+            r#"{"t":"Hello","site":6,"name":"Gen3","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"reorder_tx":true,"cell_shifts_v2":true}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen3.effective_protocol_gen(), Some(3));
-        assert!(legacy_gen3.negotiate_protocol().unwrap().is_upgrade_recommended());
-        let caps3 = legacy_gen3.effective_capabilities().unwrap();
-        assert_eq!(caps3.protocol_gen, 3);
-        assert!(caps3.reorder_tx && caps3.cell_shifts && caps3.room_tx && caps3.full_tx_overlay);
-        assert!(!caps3.conditional_paste && !caps3.supports_full_reorder_tx());
-        assert!(!caps3.supports_sheet_tab_tx());
-        assert!(caps3.binary_v3 && !caps3.compact_v3);
+        assert!(legacy_gen3.negotiate_protocol().unwrap().is_rejected());
 
-        // 3. Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen2: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":4,"name":"Gen2","doc":"d","proof":"p","reorder_tx":true,"cell_shifts_v2":true}"#,
         )
@@ -5371,8 +5455,8 @@ mod tests {
             nonce: 1,
             salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
             room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
-            protocol_gen: 6,
-            min_protocol_gen: 5,
+            protocol_gen: 7,
+            min_protocol_gen: 6,
         };
         assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
 
@@ -5467,38 +5551,52 @@ mod tests {
             clock: 42,
             watermark_seq: Some(9),
             biff8: Some(receipt.clone()),
+            ooxml_charts: None,
         };
         assert!(msg.is_within_limits());
 
         // JSON and compact v3 roundtrip preserve Biff8SaveReceipt identically.
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"biff8\""));
+        assert!(!json.contains("\"ooxml_charts\""));
         let decoded: Msg = serde_json::from_str(&json).unwrap();
         match decoded {
-            Msg::Saved { site, clock, watermark_seq, biff8 } => {
+            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts } => {
                 assert_eq!(site, 1);
                 assert_eq!(clock, 42);
                 assert_eq!(watermark_seq, Some(9));
                 assert_eq!(biff8, Some(receipt.clone()));
+                assert_eq!(ooxml_charts, None);
             }
             other => panic!("expected Saved, got {other:?}"),
         }
         let compact = encode_msg_compact(&msg);
         match decode_msg_compact(&compact) {
-            Some(Msg::Saved { biff8, .. }) => assert_eq!(biff8, Some(receipt)),
+            Some(Msg::Saved { biff8, ooxml_charts, .. }) => {
+                assert_eq!(biff8, Some(receipt));
+                assert_eq!(ooxml_charts, None);
+            }
             other => panic!("expected compact Saved, got {other:?}"),
         }
 
-        // Legacy Saved without biff8 deserializes cleanly, and non-BIFF8 Saved omits "biff8".
+        // Legacy Saved without biff8/ooxml_charts deserializes cleanly, and plain Saved omits both.
         let legacy: Msg = serde_json::from_str(r#"{"t":"Saved","site":1,"clock":7}"#).unwrap();
         match legacy {
-            Msg::Saved { site, clock, watermark_seq, biff8 } => {
-                assert_eq!((site, clock, watermark_seq, biff8), (1, 7, None, None));
+            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts } => {
+                assert_eq!((site, clock, watermark_seq, biff8, ooxml_charts), (1, 7, None, None, None));
             }
             other => panic!("expected legacy Saved, got {other:?}"),
         }
-        let plain_saved = Msg::Saved { site: 1, clock: 7, watermark_seq: Some(3), biff8: None };
-        assert!(!serde_json::to_string(&plain_saved).unwrap().contains("\"biff8\""));
+        let plain_saved = Msg::Saved {
+            site: 1,
+            clock: 7,
+            watermark_seq: Some(3),
+            biff8: None,
+            ooxml_charts: None,
+        };
+        let plain_json = serde_json::to_string(&plain_saved).unwrap();
+        assert!(!plain_json.contains("\"biff8\""));
+        assert!(!plain_json.contains("\"ooxml_charts\""));
 
         // Invalid row op (count=0 or out-of-range row) rejected by is_within_limits.
         let bad_saved = Msg::Saved {
@@ -5510,6 +5608,7 @@ mod tests {
                 new_source: [0x33; 32],
                 committed_row_ops: vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 0, count: 0 }],
             }),
+            ooxml_charts: None,
         };
         assert!(!bad_saved.is_within_limits());
 
@@ -5522,5 +5621,61 @@ mod tests {
         let mut diverged = Vec::new();
         assert!(!rebase_biff8_row_ops(&mut diverged, &[op1]));
         assert_eq!(diverged, vec![op1.invert()]);
+    }
+
+    #[test]
+    fn ooxml_chart_save_receipt_roundtrip_and_limits() {
+        let receipt = OoxmlChartSaveReceipt {
+            assigned_parts: vec![(
+                "Sheet1".into(),
+                0,
+                "xl/charts/chart1.xml".into(),
+                "xl/drawings/drawing1.xml".into(),
+            )],
+            cleared_deleted: vec![(
+                "Sheet1".into(),
+                "xl/drawings/drawing1.xml".into(),
+                "xl/charts/chart9.xml".into(),
+            )],
+        };
+        assert!(!receipt.is_empty());
+        assert!(receipt.is_valid());
+        let msg = Msg::Saved {
+            site: 1,
+            clock: 11,
+            watermark_seq: Some(5),
+            biff8: None,
+            ooxml_charts: Some(receipt.clone()),
+        };
+        assert!(msg.is_within_limits());
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"ooxml_charts\""));
+        let decoded: Msg = serde_json::from_str(&json).unwrap();
+        match decoded {
+            Msg::Saved { ooxml_charts, .. } => assert_eq!(ooxml_charts, Some(receipt.clone())),
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        let compact = encode_msg_compact(&msg);
+        match decode_msg_compact(&compact) {
+            Some(Msg::Saved { ooxml_charts, .. }) => assert_eq!(ooxml_charts, Some(receipt)),
+            other => panic!("expected compact Saved, got {other:?}"),
+        }
+        // Empty sheet_name or part is rejected by is_valid / is_within_limits.
+        let bad = Msg::Saved {
+            site: 1,
+            clock: 1,
+            watermark_seq: None,
+            biff8: None,
+            ooxml_charts: Some(OoxmlChartSaveReceipt {
+                assigned_parts: vec![(
+                    String::new(),
+                    0,
+                    "xl/charts/chart1.xml".into(),
+                    "xl/drawings/drawing1.xml".into(),
+                )],
+                cleared_deleted: Vec::new(),
+            }),
+        };
+        assert!(!bad.is_within_limits());
     }
 }

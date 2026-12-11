@@ -74,7 +74,7 @@ pub struct ShiftValue {
 }
 
 impl ShiftValue {
-    fn read(sheet: &Sheet, row: u32, col: u32) -> Self {
+    pub(crate) fn read(sheet: &Sheet, row: u32, col: u32) -> Self {
         let cell = sheet.get(row, col);
         let formula = cell
             .as_ref()

@@ -20,6 +20,7 @@ use crate::structural::{CellShift, CellShiftConflict, Structural};
 use crate::transform::CoordTransform;
 use crate::undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot};
 
+pub use crate::canvas_sync::CanvasObjectsPatch;
 pub use crate::cell_shift_patch::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay as TxOverlay};
 pub use crate::room_tx::{
     AxisPermutePatch, DefinedNamesPatch, PortableNewSheet, PortableSheetCell, RoomTxPatch,
@@ -205,6 +206,12 @@ pub enum TxIntent {
     SheetTab(SheetTabIntent),
     DefinedNames(DefinedNameIntent),
     CellBatch(CellBatchIntent),
+    /// Apply a host-committed or locally prepared collaborative canvas objects patch
+    /// through `WorkbookTx` (shapes/textboxes, charts, pictures, picture-to-cell embed).
+    CanvasObjects {
+        patch: Arc<CanvasObjectsPatch>,
+        forward: bool,
+    },
 }
 
 impl From<CoordTransform> for TxIntent {
@@ -276,6 +283,10 @@ impl TxIntent {
         Self::CellBatch(CellBatchIntent { sheet, writes })
     }
 
+    pub fn from_canvas_objects(patch: Arc<CanvasObjectsPatch>, forward: bool) -> Self {
+        Self::CanvasObjects { patch, forward }
+    }
+
     /// Default Chinese user-facing undo/revision label for this transaction.
     pub fn default_label(&self) -> String {
         match self {
@@ -337,6 +348,7 @@ impl TxIntent {
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
             Self::CellBatch(_) => "批量写入".into(),
+            Self::CanvasObjects { patch, .. } => patch.label().into(),
         }
     }
 }
@@ -721,7 +733,8 @@ pub enum SheetTabChange {
 ///
 /// Uses `#[serde(untagged)]` so `TxPatch::CellShift(p)` serializes and
 /// deserializes byte-for-byte identically to `CellShiftPatch` on the wire,
-/// while `DefinedNames`, `AxisPermute`, and `SheetTab` carry mutually disjoint JSON fields.
+/// while `DefinedNames`, `AxisPermute`, `SheetTab`, and `CanvasObjects` carry
+/// mutually disjoint JSON fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TxPatch {
@@ -730,6 +743,7 @@ pub enum TxPatch {
     AxisPermute(AxisPermutePatch),
     DefinedNames(DefinedNamesPatch),
     SheetTab(SheetTabPatch),
+    CanvasObjects(CanvasObjectsPatch),
 }
 
 impl From<CellShiftPatch> for TxPatch {
@@ -753,6 +767,12 @@ impl From<AxisPermutePatch> for TxPatch {
 impl From<SheetTabPatch> for TxPatch {
     fn from(patch: SheetTabPatch) -> Self {
         Self::SheetTab(patch)
+    }
+}
+
+impl From<CanvasObjectsPatch> for TxPatch {
+    fn from(patch: CanvasObjectsPatch) -> Self {
+        Self::CanvasObjects(patch)
     }
 }
 
@@ -781,6 +801,7 @@ impl TxPatch {
                 DefinedNamesPatch::prepare(wb, names).map(Self::DefinedNames)
             }
             TxIntent::SheetTab(tab) => SheetTabPatch::prepare_intent(wb, tab).map(Self::SheetTab),
+            TxIntent::CanvasObjects { patch, .. } => Some(Self::CanvasObjects((**patch).clone())),
             TxIntent::CellBatch(_) => None,
         }
     }
@@ -799,6 +820,10 @@ impl TxPatch {
 
     pub fn from_sheet_tab(patch: SheetTabPatch) -> Self {
         Self::SheetTab(patch)
+    }
+
+    pub fn from_canvas_objects(patch: CanvasObjectsPatch) -> Self {
+        Self::CanvasObjects(patch)
     }
 
     pub fn into_cell_shift(self) -> Option<CellShiftPatch> {
@@ -850,6 +875,13 @@ impl TxPatch {
         }
     }
 
+    pub fn as_canvas_objects(&self) -> Option<&CanvasObjectsPatch> {
+        match self {
+            Self::CanvasObjects(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn target_sheet(&self) -> usize {
         match self {
             Self::CellShift(p) => p.target_sheet(),
@@ -857,6 +889,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.target_sheet(),
             Self::ConditionalPaste(p) => p.target_sheet(),
             Self::SheetTab(p) => p.target_sheet(),
+            Self::CanvasObjects(p) => p.target_sheet(),
         }
     }
 
@@ -867,6 +900,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.referenced_sheets(),
             Self::ConditionalPaste(p) => p.referenced_sheets(),
             Self::SheetTab(p) => p.referenced_sheets(),
+            Self::CanvasObjects(p) => p.referenced_sheets(),
         }
     }
 
@@ -877,6 +911,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.wire_valid(),
             Self::ConditionalPaste(p) => p.wire_valid(),
             Self::SheetTab(p) => p.wire_valid(),
+            Self::CanvasObjects(p) => p.wire_valid(),
         }
     }
 
@@ -887,6 +922,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.can_install(wb),
             Self::ConditionalPaste(p) => p.can_install(wb),
             Self::SheetTab(p) => p.can_install(wb),
+            Self::CanvasObjects(p) => p.can_install(wb),
         }
     }
 
@@ -897,6 +933,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
             Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
             Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
+            Self::CanvasObjects(p) => p.canonical_forward(wb).map(Self::CanvasObjects),
         }
     }
 
@@ -907,6 +944,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.matches(wb, forward),
             Self::ConditionalPaste(p) => p.matches(wb, forward),
             Self::SheetTab(p) => p.matches(wb, forward),
+            Self::CanvasObjects(p) => p.matches(wb, forward),
         }
     }
 
@@ -917,6 +955,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.matches_replica(wb, forward),
             Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
             Self::SheetTab(p) => p.matches_replica(wb, forward),
+            Self::CanvasObjects(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -927,6 +966,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.apply(wb, forward),
             Self::ConditionalPaste(p) => p.apply(wb, forward),
             Self::SheetTab(p) => p.apply(wb, forward),
+            Self::CanvasObjects(p) => p.apply(wb, forward),
         }
     }
 
@@ -937,10 +977,11 @@ impl TxPatch {
             Self::AxisPermute(p) => p.apply_committed(wb, forward),
             Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
             Self::SheetTab(p) => p.apply_committed(wb, forward),
+            Self::CanvasObjects(p) => p.apply_committed(wb, forward),
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::CellShift(p) => {
                 if p.insert {
@@ -953,6 +994,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.label(),
             Self::ConditionalPaste(p) => p.label(),
             Self::SheetTab(p) => p.label(),
+            Self::CanvasObjects(p) => p.label(),
         }
     }
 
@@ -963,6 +1005,7 @@ impl TxPatch {
             Self::AxisPermute(p) => p.is_empty(),
             Self::ConditionalPaste(p) => p.is_empty(),
             Self::SheetTab(p) => p.is_empty(),
+            Self::CanvasObjects(p) => p.is_empty(),
         }
     }
 }
@@ -1836,6 +1879,12 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::CanvasObjects { patch, .. } => {
+                if !patch.can_install(wb) {
+                    return Err(TxError::CollabRejected);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1863,7 +1912,56 @@ impl WorkbookTx {
             TxIntent::SheetTab(tab) => Self::execute_sheet_tab(wb, tab, label, focus),
             TxIntent::DefinedNames(names) => Self::execute_defined_names(wb, names, label, focus),
             TxIntent::CellBatch(batch) => Self::execute_cell_batch(wb, batch, label, focus),
+            TxIntent::CanvasObjects { patch, forward } => {
+                Self::execute_canvas_objects(wb, patch, forward, label, focus)
+            }
         }
+    }
+
+    fn execute_canvas_objects(
+        wb: &mut Workbook,
+        patch: Arc<CanvasObjectsPatch>,
+        forward: bool,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let touched_sheets = patch.referenced_sheets();
+        let sheet_ids: Vec<(usize, u64)> = touched_sheets
+            .iter()
+            .filter_map(|&i| wb.sheets.get(i).map(|s| (i, s.identity)))
+            .collect();
+        if !patch.apply_committed(wb, forward) {
+            return Err(TxError::CollabRejected);
+        }
+        let embed_coord = patch.embed_cell_coord();
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::RoomPatch {
+                transaction: 0,
+                patch: Arc::new(TxPatch::CanvasObjects((*patch).clone())),
+                sheet_ids,
+                ownership_conflict: false,
+            },
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: match embed_coord {
+                    Some(coord) => RecalcScope::Cells(vec![coord]),
+                    None => RecalcScope::None,
+                },
+                invalidate_deps: embed_coord.is_some(),
+                invalidate_render_caches: true,
+                coord_changed: false,
+                structural: false,
+                detached_sources: false,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::RemoteApplied,
+            by_site: 0,
+        })
     }
 
     fn execute_transform(

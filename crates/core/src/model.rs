@@ -3529,6 +3529,103 @@ impl Workbook {
         }
     }
 
+    /// 协作房间拖拽/滑块实时预览形状列表：仅更新内存几何，不置 `textboxes_dirty`/`wb.dirty`；
+    /// 松手时先恢复拖动前快照再提交权威房间事务，保证拒绝/取消零脏标副作用。
+    pub fn preview_sheet_textboxes_transient(
+        &mut self,
+        idx: usize,
+        next: Vec<crate::textbox::TextBox>,
+    ) {
+        if let Some(sh) = self.sheets.get_mut(idx)
+            && sh.textboxes != next
+        {
+            sh.textboxes = next;
+        }
+    }
+
+    /// 协作房间拖拽/缩放/旋转实时预览图表列表：仅更新内存几何，不置 `charts_dirty`/`wb.dirty`。
+    pub fn preview_sheet_charts(&mut self, idx: usize, next: SharedList<crate::charts::Chart>) {
+        if let Some(sh) = self.sheets.get_mut(idx)
+            && sh.charts != next
+        {
+            sh.charts = next;
+        }
+    }
+
+    /// 协作房间拖拽/缩放/旋转实时预览浮动图片列表：仅更新内存几何，不置 `pictures_dirty`/`wb.dirty`。
+    pub fn preview_sheet_pictures(&mut self, idx: usize, next: Vec<crate::pic::Picture>) {
+        if let Some(sh) = self.sheets.get_mut(idx)
+            && sh.pictures != next
+        {
+            sh.pictures = next;
+        }
+    }
+
+    /// 读取浮动图片的原始字节：优先内存 `pic.data`，其次普通 `.xlsx` ZIP，最后尝试使用当前打开密码解密加密 OLE 容器。
+    pub fn read_picture_bytes(&self, pic: &crate::pic::Picture) -> Option<Vec<u8>> {
+        if let Some(data) = &pic.data {
+            return Some(data.as_ref().clone());
+        }
+        let path = self.path.as_deref()?;
+        if let Some(bytes) = crate::pic::read_part(path, &pic.part) {
+            return Some(bytes);
+        }
+        let enc = self.source_encryption.as_ref().or(self.encryption.as_ref())?;
+        let decrypted = crate::crypto::decrypt(path, &enc.password).ok()?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(decrypted)).ok()?;
+        let mut entry = archive.by_name(&pic.part).ok()?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
+        Some(buf)
+    }
+
+    /// 应用宿主委托保存广播的 OOXML 图表保存回执：
+    /// 仅为当前 `part.is_empty()` 的新建图表回填 `(part, drawing)` 并清理已落盘的 `deleted_charts`，
+    /// 按工作表名定位且永不覆盖已有 `part`。
+    pub fn apply_ooxml_chart_save_receipt(
+        &mut self,
+        receipt: &crate::sync::OoxmlChartSaveReceipt,
+    ) -> bool {
+        if !receipt.is_valid() || receipt.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (sheet_name, chart_index, part, drawing) in &receipt.assigned_parts {
+            let Some(sh) = self.sheets.iter_mut().find(|s| s.name == *sheet_name) else {
+                continue;
+            };
+            if sh.charts.iter().any(|c| c.part == *part) {
+                continue;
+            }
+            if sh
+                .charts
+                .get(*chart_index)
+                .is_some_and(|ch| ch.part.is_empty())
+            {
+                if let Some(ch) = sh.charts.get_mut(*chart_index)
+                    && ch.part.is_empty()
+                {
+                    ch.part.clone_from(part);
+                    ch.drawing.clone_from(drawing);
+                    ch.content_dirty = false;
+                    changed = true;
+                }
+            }
+        }
+        for (sheet_name, drawing, part) in &receipt.cleared_deleted {
+            let Some(sh) = self.sheets.iter_mut().find(|s| s.name == *sheet_name) else {
+                continue;
+            };
+            let before_len = sh.deleted_charts.len();
+            sh.deleted_charts
+                .retain(|(d, p)| !(d == drawing && p == part));
+            if sh.deleted_charts.len() != before_len {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Number of worksheets in the workbook.
     #[inline]
     pub fn sheet_count(&self) -> usize {
