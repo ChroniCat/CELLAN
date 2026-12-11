@@ -700,6 +700,7 @@ try {
         "autofit::tests::autofit_text_units_matches_char_scan_across_unicode_boundaries",
         "autofit::tests::noncontig_multicol_autofit_matches_single_col_baseline_exact",
         "cell_edit::ctrl_enter_tests::ctrl_enter_dv_fast_path_matches_preview_for_list_and_formula_and_chains",
+        "cell_edit::wrap_autofit_tests::formula_enter_on_wrapped_cells_measures_evaluated_result_without_inflating_single_line_rows",
         "cell_edit_ops::tests::sparse_5869_open_format_dialog_unstyled_uniform_and_mixed_parity",
         "doc_session::tests::park_transient_compaction_shrinks_cleared_buffers_and_preserves_state",
         "document_tasks::partial_calc_tests::workbook_has_env_formula_zero_alloc_case_insensitive_and_names",
