@@ -686,7 +686,7 @@ impl SheetApp {
                     if sh.filter_dirty || sh.tables_dirty {
                         app.doc.collab.synced_tables.insert(
                             (app.doc_uid, sh.identity),
-                            (sh.tables.clone(), sh.filter.clone()),
+                            (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()),
                         );
                     }
                 }

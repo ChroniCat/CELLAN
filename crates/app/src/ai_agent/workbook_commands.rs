@@ -110,7 +110,9 @@ fn native_consent_needed(app: &SheetApp) -> bool {
 }
 
 fn host_metadata_scope(app: &SheetApp, command: &Command) -> Option<&'static str> {
-    (app.net.as_ref().is_some_and(|n| n.hosting) && !matches!(command, Command::Structure(_)))
+    (app.net.as_ref().is_some_and(|n| n.hosting)
+        && !matches!(command, Command::Structure(_))
+        && !matches!(command, Command::Rule(r) if r.is_synced_filter()))
         .then_some("此工作簿元数据保存在主持人文档中。在线访客看到的网格可能只包含部分结果；完整规则和对象以主持人保存的文件为准。")
 }
 
@@ -195,7 +197,10 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
     {
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
     }
-    if !matches!(name, "edit_structure" | "manage_pivot" | "manage_chart") && app.is_collab_guest()
+    if !matches!(
+        name,
+        "edit_structure" | "manage_pivot" | "manage_chart" | "set_filter"
+    ) && app.is_collab_guest()
     {
         return Err("该工作簿元数据操作需由协作主持人执行".into());
     }
@@ -455,7 +460,7 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn ai_workbook_command(
+    pub(crate) fn ai_workbook_command(
         &mut self,
         name: &str,
         args: &JsonValue,

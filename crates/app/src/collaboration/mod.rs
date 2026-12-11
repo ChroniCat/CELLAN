@@ -5,3 +5,5 @@ mod rejoin;
 mod session;
 #[cfg(test)]
 mod canvas_object_room_tests;
+#[cfg(test)]
+mod sheet_filter_room_tests;

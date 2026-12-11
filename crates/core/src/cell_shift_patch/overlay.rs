@@ -80,6 +80,10 @@ fn is_default_scenario_settings(s: &OverlayScenarioSettings) -> bool {
     s.current.is_none() && s.show.is_none() && s.sqref.is_none()
 }
 
+pub(crate) fn valid_row_intervals(intervals: &[(u32, u32)]) -> bool {
+    valid_intervals(intervals, crate::sync::MAX_ROWS)
+}
+
 fn valid_intervals(intervals: &[(u32, u32)], limit: u32) -> bool {
     let mut prev_hi: Option<u32> = None;
     for &(lo, hi) in intervals {
@@ -469,6 +473,7 @@ impl OverlayLayout {
         let desired_hr = HiddenIndices::from_intervals(self.hidden_rows.iter().copied());
         if sh.hidden_rows != desired_hr {
             sh.hidden_rows = desired_hr;
+            sh.filter_dirty = true;
             layout_changed = true;
         }
         let desired_hru = HiddenIndices::from_intervals(self.hidden_rows_user.iter().copied());
@@ -656,6 +661,15 @@ impl OverlayFilter {
                 .dynamic_filters
                 .iter()
                 .all(|(c, _)| *c < crate::sync::MAX_COLS)
+    }
+
+    #[inline]
+    pub fn range(&self) -> Rect {
+        self.range
+    }
+
+    pub fn valid_for_sheet(&self) -> bool {
+        self.valid_for_table(self.range)
     }
 
     pub(crate) fn valid_for_table(&self, range: Rect) -> bool {
@@ -3599,5 +3613,46 @@ mod pivot_overlay_tests {
         assert_eq!(reloaded.sheets[0].charts[0].title, "宿主已落盘图表");
         assert_eq!(reloaded.sheets[0].charts[0].anchor, (0, 3, 10, 9));
         assert_eq!(reloaded.sheets[0].charts[0].rotation, 900_000);
+    }
+
+    #[test]
+    fn overlay_preserves_sheet_filter_and_in_place_advanced_hidden_rows() {
+        let mut host = Workbook::new_blank();
+        {
+            let sh = &mut host.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(50.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(90.0), formula: None });
+            sh.hidden_rows_user.insert(7);
+            let mut f = Filter::new(0, 0, 3, 0);
+            f.criteria.insert(0, Criterion::new(crate::sort_filter::CmpOp::Gt, "20"));
+            sh.set_ordinary_filter(Some(f));
+            sh.hidden_rows = sh.filtered_rows(&host.styles, host.date_system);
+        }
+
+        // 1. Late-join peer receives ordinary filter + hidden rows + manual row separation.
+        let ov_active = CellShiftOverlay::capture(&host);
+        assert_eq!(ov_active.format_version(), CURRENT_OVERLAY_FORMAT_VERSION);
+        assert_eq!(CURRENT_OVERLAY_FORMAT_VERSION, 1);
+        assert!(ov_active.wire_valid());
+        let mut guest = Workbook::new_blank();
+        assert!(ov_active.apply_to(&mut guest));
+        assert_eq!(guest.sheets[0].ordinary_filter(), host.sheets[0].ordinary_filter());
+        assert_eq!(guest.sheets[0].hidden_rows, host.sheets[0].hidden_rows);
+        assert!(guest.sheets[0].hidden_rows_user.contains(&7));
+        assert!(guest.sheets[0].filter_dirty);
+
+        // 2. Host disables ordinary filter and runs in-place Advanced Filter hiding rows 1 & 2.
+        host.sheets[0].set_ordinary_filter(None);
+        host.sheets[0].hidden_rows = HiddenIndices::from_intervals([(1, 2)]);
+        let ov_adv = CellShiftOverlay::capture(&host);
+        assert!(ov_adv.wire_valid());
+        guest.sheets[0].filter_dirty = false;
+        assert!(ov_adv.apply_to(&mut guest));
+        assert!(guest.sheets[0].ordinary_filter().is_none(), "disabled filter must clear on reconnect");
+        assert_eq!(guest.sheets[0].hidden_rows.intervals(), &[(1, 2)]);
+        assert!(guest.sheets[0].hidden_rows_user.contains(&7));
+        assert!(guest.sheets[0].filter_dirty, "in-place advanced hidden_rows update must mark filter_dirty");
     }
 }

@@ -174,9 +174,9 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
             (*a, *b) = range;
             true
         }
-        // Table filters are conditional requests. Their original range is
-        // part of the host's compare-and-set check, not a movable target.
-        TableFilter { .. } | SheetTab(_) | Freeze(None) | AutoFilter { range: None } => true,
+        // Table and worksheet filters are conditional requests. Their original
+        // criteria/range are part of the host's compare-and-set check, not movable.
+        TableFilter { .. } | SheetFilter { .. } | SheetTab(_) | Freeze(None) | AutoFilter { range: None } => true,
     }
 }
 

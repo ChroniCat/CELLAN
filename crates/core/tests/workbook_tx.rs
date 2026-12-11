@@ -1554,7 +1554,15 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     assert!(undo.take_needs_recalc()); // filter triggered recalc
     let syncs = undo.take_meta_sync();
     assert!(syncs.iter().any(|(_, k)| matches!(k, SheetMetaKind::ColWidths(_))));
-    assert!(syncs.iter().any(|(_, k)| matches!(k, SheetMetaKind::AutoFilter { range: None })));
+    assert!(syncs.iter().any(|(_, k)| matches!(
+        k,
+        SheetMetaKind::SheetFilter {
+            before: Some(_),
+            after: None,
+            before_hidden: None,
+            after_hidden: None,
+        }
+    )));
     assert!(syncs.iter().any(|(_, k)| matches!(k, SheetMetaKind::Hyperlink { target: None, .. })));
     // Thread conflict was NOT broadcast and Bob's thread stayed intact.
     assert!(!syncs.iter().any(|(_, k)| matches!(k, SheetMetaKind::ThreadChange { .. })));

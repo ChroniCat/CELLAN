@@ -232,6 +232,26 @@ pub enum SheetMetaKind {
         before: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
         after: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
     },
+    /// Compare-and-set the ordinary worksheet AutoFilter (`sh.filter`, excluding any
+    /// ListObject filter) and/or explicit filter-hidden row intervals (for in-place
+    /// Advanced Filter, Reapply Filter, or clearing an in-place Advanced Filter).
+    ///
+    /// - Ordinary AutoFilter edits leave `before_hidden`/`after_hidden` as `None`;
+    ///   peers recompute `hidden_rows` deterministically from active worksheet and
+    ///   table filters while preserving `hidden_rows_user`.
+    /// - Explicit filter-hidden edits (in-place Advanced Filter / Reapply / Clear)
+    ///   set both `before_hidden: Some(...)` and `after_hidden: Some(...)`.
+    /// - Authoritative host rollback corrections (`site == 0`) set `before: None`
+    ///   and `before_hidden: None`, carrying `after_hidden: Some(...)` whenever the
+    ///   host has explicit filter-hidden rows diverging from `filtered_rows()`.
+    SheetFilter {
+        before: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
+        after: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_hidden: Option<Vec<(u32, u32)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_hidden: Option<Vec<(u32, u32)>>,
+    },
     SheetTab(SheetTabSync),
     /// Conditional edit, including the traditional note restored on demotion.
     ThreadChange {
@@ -283,6 +303,33 @@ impl SheetMetaKind {
             before: before.map(OverlayFilter::capture).map(Box::new),
             after: after.map(OverlayFilter::capture).map(Box::new),
         }
+    }
+
+    pub fn sheet_filter(
+        before: Option<&crate::sort_filter::Filter>,
+        after: Option<&crate::sort_filter::Filter>,
+    ) -> Self {
+        Self::sheet_filter_with_hidden(before, after, None, None)
+    }
+
+    pub fn sheet_filter_with_hidden(
+        before: Option<&crate::sort_filter::Filter>,
+        after: Option<&crate::sort_filter::Filter>,
+        before_hidden: Option<&crate::layout::HiddenIndices>,
+        after_hidden: Option<&crate::layout::HiddenIndices>,
+    ) -> Self {
+        use crate::cell_shift_patch::OverlayFilter;
+        Self::SheetFilter {
+            before: before.map(OverlayFilter::capture).map(Box::new),
+            after: after.map(OverlayFilter::capture).map(Box::new),
+            before_hidden: before_hidden.map(|h| h.intervals().to_vec()),
+            after_hidden: after_hidden.map(|h| h.intervals().to_vec()),
+        }
+    }
+
+    #[inline]
+    pub fn is_host_arbitrated_filter(&self) -> bool {
+        matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
     }
 
     pub fn valid(&self, sheet: usize) -> bool {
@@ -356,6 +403,24 @@ impl SheetMetaKind {
                     && range.0 <= range.2 && range.1 <= range.3
                     && before.iter().chain(after).all(|f| f.valid_for_table(*range))
                     && before.iter().chain(after).map(|f| f.item_count()).sum::<usize>() <= MAX_BATCH_ITEMS
+            }
+            SheetMetaKind::SheetFilter { before, after, before_hidden, after_hidden } => {
+                before.iter().chain(after).all(|f| f.valid_for_sheet())
+                    && (before_hidden.is_none() || after_hidden.is_some())
+                    && before_hidden
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_row_intervals)
+                    && after_hidden
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_row_intervals)
+                    && before
+                        .iter()
+                        .chain(after)
+                        .map(|f| f.item_count())
+                        .sum::<usize>()
+                        .saturating_add(before_hidden.as_ref().map_or(0, Vec::len))
+                        .saturating_add(after_hidden.as_ref().map_or(0, Vec::len))
+                        <= MAX_BATCH_ITEMS
             }
             SheetMetaKind::SheetTab(tab) => match tab {
                 SheetTabSync::Add { name } => !name.is_empty() && name.len() <= MAX_SHORT_TEXT,
@@ -970,18 +1035,22 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 1：加密 v2，尚无整笔记录事务 `reorder_tx`（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 2：v1.99 过渡代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 3：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 4（`N - 1`）：全员工作表协同事务代际（增删、改名、移动、复制、隐藏/取消隐藏统一走 `RoomTxPatch::SheetTab`）；
-/// - Gen 5（`N`）：全员画布对象协同事务代际（形状/文本框、常规图表、浮动图片及嵌入单元格统一走 `RoomTxPatch::CanvasObjects`，全量快照与保存回执完整收敛）。
-pub const PROTOCOL_GEN_CURRENT: u16 = 5;
+/// - Gen 4：全员工作表协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 5（`N - 1`）：全员画布对象协同事务代际（形状/文本框、常规图表、浮动图片及嵌入单元格统一走 `RoomTxPatch::CanvasObjects`，全量快照与保存回执完整收敛）；
+/// - Gen 6（`N`）：全员工作表自动筛选与原地高级筛选协同代际（普通自动筛选、右键按值/颜色筛选、AI 筛选、重新应用与原地高级筛选统一走 `SheetMetaKind::SheetFilter` 宿主 CAS 仲裁与撤销回放）。
+pub const PROTOCOL_GEN_CURRENT: u16 = 6;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 4;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 5;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
 
 /// 引入全员画布对象协同事务（`RoomTxPatch::CanvasObjects`）的协议代际。
 pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
+
+/// 引入全员工作表自动筛选与原地高级筛选同步（`SheetMetaKind::SheetFilter`）的协议代际。
+pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1501,6 +1570,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_canvas_object_tx(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_CANVAS_OBJECT_TX
+    }
+
+    #[inline]
+    pub const fn supports_sheet_filter_sync(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_SHEET_FILTER_SYNC
     }
 
     #[inline]
@@ -5281,9 +5355,10 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 5);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 4);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 6);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 5);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
+        assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
         assert!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -5301,8 +5376,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 4): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 3);
+        // N <-> N - 1 (Gen 5): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 4);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -5314,9 +5389,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 4 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 5 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 4 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 5 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -5324,7 +5399,9 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen4 = negotiate_with_current(4, 3);
+        assert!(gen4.is_rejected() && !gen4.is_allowed());
         let gen3 = negotiate_with_current(3, 2);
         assert!(gen3.is_rejected() && !gen3.is_allowed());
         let gen2 = negotiate_with_current(PROTOCOL_GEN_LEGACY_TRANSITION, 2);
@@ -5351,7 +5428,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 7 requiring min Gen 6 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 8 requiring min Gen 7 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -5366,7 +5443,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=5, min=7): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=6, min=8): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -5374,24 +5451,24 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 5 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4 `supports_sheet_tab_tx()` and Gen 5 `supports_canvas_object_tx()`,
-        //    while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen5_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen5Text","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 6 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4 `supports_sheet_tab_tx()`, Gen 5 `supports_canvas_object_tx()`, and Gen 6
+        //    `supports_sheet_filter_sync()`, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen6_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen6Text","doc":"d","proof":"p","protocol_gen":6,"min_protocol_gen":5,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen5_text.effective_protocol_gen(), Some(5));
-        assert_eq!(minimal_gen5_text.effective_min_protocol_gen(), Some(4));
+        assert_eq!(minimal_gen6_text.effective_protocol_gen(), Some(6));
+        assert_eq!(minimal_gen6_text.effective_min_protocol_gen(), Some(5));
         assert_eq!(
-            minimal_gen5_text.negotiate_protocol(),
+            minimal_gen6_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 5,
-                peer_gen: 5,
+                local_gen: 6,
+                peer_gen: 6,
             })
         );
-        let caps = minimal_gen5_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 5);
+        let caps = minimal_gen6_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 6);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -5399,25 +5476,34 @@ mod tests {
         assert!(caps.supports_full_reorder_tx() && caps.supports_table_filter_bundle());
         assert!(caps.supports_sheet_tab_tx());
         assert!(caps.supports_canvas_object_tx());
+        assert!(caps.supports_sheet_filter_sync());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
 
-        // 2. Gen 4 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
-        //    reports `supports_sheet_tab_tx() == true`, and `supports_canvas_object_tx() == false`.
+        // 2. Gen 5 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
+        //    reports `supports_canvas_object_tx() == true`, and `supports_sheet_filter_sync() == false`.
+        let legacy_gen5: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen5","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen5.effective_protocol_gen(), Some(5));
+        assert!(legacy_gen5.negotiate_protocol().unwrap().is_upgrade_recommended());
+        let caps5 = legacy_gen5.effective_capabilities().unwrap();
+        assert_eq!(caps5.protocol_gen, 5);
+        assert!(caps5.reorder_tx && caps5.cell_shifts && caps5.room_tx && caps5.full_tx_overlay);
+        assert!(!caps5.conditional_paste && !caps5.supports_full_reorder_tx());
+        assert!(caps5.supports_sheet_tab_tx());
+        assert!(caps5.supports_canvas_object_tx());
+        assert!(!caps5.supports_sheet_filter_sync());
+        assert!(caps5.binary_v3 && !caps5.compact_v3);
+
+        // 3. Gen 4 / Gen 3 / Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen4: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":3,"name":"Gen4","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+            r#"{"t":"Hello","site":7,"name":"Gen4","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"reorder_tx":true,"cell_shifts_v2":true}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen4.effective_protocol_gen(), Some(4));
-        assert!(legacy_gen4.negotiate_protocol().unwrap().is_upgrade_recommended());
-        let caps4 = legacy_gen4.effective_capabilities().unwrap();
-        assert_eq!(caps4.protocol_gen, 4);
-        assert!(caps4.reorder_tx && caps4.cell_shifts && caps4.room_tx && caps4.full_tx_overlay);
-        assert!(!caps4.conditional_paste && !caps4.supports_full_reorder_tx());
-        assert!(caps4.supports_sheet_tab_tx());
-        assert!(!caps4.supports_canvas_object_tx());
-        assert!(caps4.binary_v3 && !caps4.compact_v3);
+        assert!(legacy_gen4.negotiate_protocol().unwrap().is_rejected());
 
-        // 3. Gen 3 / Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen3: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":6,"name":"Gen3","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"reorder_tx":true,"cell_shifts_v2":true}"#,
         )
@@ -5455,8 +5541,8 @@ mod tests {
             nonce: 1,
             salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
             room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
-            protocol_gen: 7,
-            min_protocol_gen: 6,
+            protocol_gen: 8,
+            min_protocol_gen: 7,
         };
         assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
 
@@ -5482,6 +5568,74 @@ mod tests {
             .collect();
         assert_eq!(unique_fields.len(), HELLO_CAPABILITY_REGISTRY.len());
         assert_eq!(unique_wires.len(), HELLO_CAPABILITY_REGISTRY.len());
+    }
+
+    #[test]
+    fn gen6_sheet_filter_wire_roundtrip_compact_and_bounds_validation() {
+        use crate::layout::HiddenIndices;
+        use crate::sort_filter::{CmpOp, Criterion, Filter};
+
+        let mut f = Filter::new(0, 1, 10, 3);
+        f.allows.insert(1, ["华东".into()].into_iter().collect());
+        f.criteria.insert(2, Criterion::new(CmpOp::Gt, "100"));
+        let plain = SheetMetaKind::sheet_filter(None, Some(&f));
+        assert!(plain.is_host_arbitrated_filter());
+        assert!(plain.valid(0));
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("before_hidden") && !json.contains("after_hidden"));
+        assert_eq!(serde_json::from_str::<SheetMetaKind>(&json).unwrap(), plain);
+
+        let before_h = HiddenIndices::from_intervals([(2, 2)]);
+        let after_h = HiddenIndices::from_intervals([(2, 3), (7, 9)]);
+        let explicit = SheetMetaKind::sheet_filter_with_hidden(
+            Some(&f),
+            None,
+            Some(&before_h),
+            Some(&after_h),
+        );
+        assert!(explicit.valid(0));
+        let msg = Msg::SheetMetaOp {
+            site: 2,
+            sheet: 0,
+            ts: 0,
+            kind: explicit.clone(),
+        };
+        assert!(msg.is_within_limits());
+        assert!(msg.validate_guest_write(10).is_ok());
+        let compact = encode_msg_compact(&msg);
+        match decode_msg_compact(&compact) {
+            Some(Msg::SheetMetaOp { site: 2, sheet: 0, kind, .. }) => assert_eq!(kind, explicit),
+            other => panic!("expected SheetFilter compact roundtrip, got {other:?}"),
+        }
+
+        // Host correction carries `before: None, before_hidden: None, after_hidden: Some(...)`.
+        let correction = SheetMetaKind::sheet_filter_with_hidden(None, None, None, Some(&after_h));
+        assert!(correction.valid(0));
+
+        // Reject out-of-range filter column.
+        let mut bad_col = Filter::new(0, 1, 10, 3);
+        bad_col.allows.insert(0, ["x".into()].into_iter().collect());
+        assert!(!SheetMetaKind::sheet_filter(None, Some(&bad_col)).valid(0));
+
+        // Reject `before_hidden: Some(_)` paired with `after_hidden: None`.
+        let bad_pair = SheetMetaKind::SheetFilter {
+            before: None,
+            after: None,
+            before_hidden: Some(vec![(1, 2)]),
+            after_hidden: None,
+        };
+        assert!(!bad_pair.valid(0));
+
+        // Reject unsorted / overlapping / out-of-bounds hidden intervals.
+        for bad_ivs in [vec![(5, 3)], vec![(2, 4), (4, 6)], vec![(0, MAX_ROWS)]] {
+            let bad = SheetMetaKind::SheetFilter {
+                before: None,
+                after: None,
+                before_hidden: None,
+                after_hidden: Some(bad_ivs),
+            };
+            assert!(!bad.valid(0));
+        }
     }
 
     #[test]

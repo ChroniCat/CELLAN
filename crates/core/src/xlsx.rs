@@ -1782,12 +1782,31 @@ fn restore_hidden_rows(
                 sheet.hidden_rows_user.intervals(), top.saturating_add(1), bottom,
             ));
         } else {
-            sheet.hidden_rows = sheet.filtered_rows(styles, sys);
+            let mut filtered = sheet.filtered_rows(styles, sys);
+            if manual.is_some() && !sheet.hidden_rows_user.is_empty() {
+                // Preserve any extra in-place Advanced Filter rows outside manual hidden rows
+                // when coexisting with active ListObject table filters.
+                let residual = subtract_intervals(sheet.hidden_rows_user.intervals(), &saved);
+                if !residual.is_empty() {
+                    let mut ivs = filtered.intervals().to_vec();
+                    ivs.extend(residual);
+                    filtered = HiddenIndices::from_intervals(ivs);
+                }
+            }
+            sheet.hidden_rows = filtered;
         }
         if manual.is_none() && !sheet.hidden_rows_user.is_empty() && !sheet.hidden_rows.is_empty() {
             sheet.hidden_rows_user = HiddenIndices::from_intervals(subtract_intervals(
                 sheet.hidden_rows_user.intervals(), sheet.hidden_rows.intervals(),
             ));
+        }
+    } else if manual.is_some() && !sheet.hidden_rows_user.is_empty() {
+        // In-place Advanced Filter hides rows without an active `<autoFilter>` node while
+        // `MANUAL_HIDDEN_NAME` records the exact manual hidden set; keep residual XML-hidden
+        // rows as filter-hidden so they are never wiped on reopen.
+        let residual = subtract_intervals(sheet.hidden_rows_user.intervals(), &saved);
+        if !residual.is_empty() {
+            sheet.hidden_rows = HiddenIndices::from_intervals(residual);
         }
     }
     if manual.is_some() {
@@ -6317,11 +6336,16 @@ fn save_plain_at(
             )
         );
     }
-    // 手动隐藏行来源写成隐藏 definedName（直接存闭区间 SCMH2，避免百万行展开 HashSet）
+    // 手动隐藏行来源写成隐藏 definedName（直接存闭区间 SCMH2，避免百万行展开 HashSet）；
+    // 若工作表存在原地高级筛选（无普通 AutoFilter 但有 filter hidden_rows），即使无手动隐藏行也要写入空列表条目，
+    // 以便重开时区分原地高级筛选隐藏行与手动隐藏行。
     let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = wb
         .sheets
         .iter()
-        .filter(|s| !s.hidden_rows_user.is_empty())
+        .filter(|s| {
+            !s.hidden_rows_user.is_empty()
+                || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
+        })
         .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
         .collect();
     must_save!(
@@ -7720,6 +7744,77 @@ mod tests {
             assert!(reloaded.sheets[0].hidden_rows_user.contains(&2));
             assert!(!reloaded.sheets[0].hidden_rows_user.contains(&4));
         }
+    }
+
+    #[test]
+    fn in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows() {
+        let dir = std::env::temp_dir().join("sheets_native_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("adv_filter_manual_rt_{}.xlsx", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 2, Cell { value: Value::Text(">15".into()), formula: None });
+            sh.hidden_rows_user.insert(5);
+        }
+        let (rep, vis_changed) = wb
+            .run_in_place_advanced_filter(0, (0, 0, 3, 0), Some((0, 2, 1, 2)), false)
+            .expect("in-place advanced filter");
+        assert_eq!((rep.matched, rep.total), (2, 3));
+        assert!(vis_changed);
+        save(&path, &wb).expect("save adv filter");
+
+        let back = load(&path).expect("reload adv filter");
+        let sh = &back.sheets[0];
+        assert!(sh.ordinary_filter().is_none());
+        assert!(sh.hidden_rows.contains(&1), "in-place advanced filter hidden row must survive reload");
+        assert!(!sh.hidden_rows.contains(&2));
+        assert!(!sh.hidden_rows.contains(&3));
+        assert!(sh.hidden_rows_user.contains(&5), "manual hidden row must remain separate");
+        assert!(!sh.hidden_rows_user.contains(&1), "filter-hidden row must not turn into manual hidden");
+    }
+
+    #[test]
+    fn in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows() {
+        let dir = std::env::temp_dir().join("sheets_native_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("adv_filter_zero_manual_rt_{}.xlsx", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(25.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(5.0), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 2, Cell { value: Value::Text(">15".into()), formula: None });
+        }
+        assert!(wb.sheets[0].hidden_rows_user.is_empty());
+        wb.run_in_place_advanced_filter(0, (0, 0, 3, 0), Some((0, 2, 1, 2)), false)
+            .expect("in-place advanced filter");
+        save(&path, &wb).expect("fresh save adv filter without manual hidden rows");
+
+        let mut back = load(&path).expect("reload adv filter without manual hidden rows");
+        assert!(back.has_in_place_advanced_filter(0));
+        assert!(back.sheets[0].hidden_rows.contains(&1));
+        assert!(!back.sheets[0].hidden_rows.contains(&2));
+        assert!(back.sheets[0].hidden_rows.contains(&3));
+        assert!(back.sheets[0].hidden_rows_user.is_empty(), "advanced filter rows must not become manual hidden");
+
+        // Clearing the reloaded in-place Advanced Filter and delta-saving removes the marker cleanly.
+        assert_eq!(back.clear_in_place_advanced_filter(0), Some(true));
+        save(&path, &back).expect("delta save after clear");
+        let cleared = load(&path).expect("reload after clear");
+        assert!(!cleared.has_in_place_advanced_filter(0));
+        assert!(cleared.sheets[0].hidden_rows.is_empty());
+        assert!(cleared.sheets[0].hidden_rows_user.is_empty());
     }
 
     #[test]

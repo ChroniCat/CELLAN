@@ -134,7 +134,14 @@ try {
         "canvas_sync::tests::ooxml_chart_save_receipt_and_xlsx_roundtrip_of_guest_created_canvas_objects",
         "canvas_sync::tests::ooxml_chart_save_receipt_stale_watermark_preserves_content_dirty_for_failover_save",
         "canvas_sync::tests::chart_edit_delete_undo_before_save_preserves_edited_title_on_xlsx_save",
-        "cell_shift_patch::overlay::pivot_overlay_tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes")
+        "cell_shift_patch::overlay::pivot_overlay_tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes",
+        "sync::tests::gen6_sheet_filter_wire_roundtrip_compact_and_bounds_validation",
+        "table_filters::tests::gen6_sheet_filter_coexists_with_legacy_table_slot_and_rejects_overlap",
+        "table_filters::tests::gen6_in_place_advanced_filter_reapply_clear_and_correction",
+        "table_filters::tests::gen6_sheet_filter_undo_redo_cas_and_table_filter_independence",
+        "cell_shift_patch::overlay::pivot_overlay_tests::overlay_preserves_sheet_filter_and_in_place_advanced_hidden_rows",
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows",
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -684,7 +691,12 @@ try {
         "canvas_objects::collab_canvas_ui_tests::collab_canvas_ui_entrypoints_and_protection_guards",
         "ai_agent::turn::room_receipt::tests::canvas_object_receipt_requires_exact_transaction_document_and_connection",
         "ai_agent::workbook_commands::analysis_objects::tests::ai_manage_chart_collab_guest_create_update_delete_and_undo",
-        "ai_sandbox::host_ops::image_batch_tests::floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split")
+        "ai_sandbox::host_ops::image_batch_tests::floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split",
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_guest_and_host_full_lifecycle_criteria_clear_disable_reapply_undo_redo_and_subtotal",
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_cas_conflict_rollback_prot_denial_and_unsendable_oversize",
+        "collaboration::sheet_filter_room_tests::collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo_and_clear",
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_late_join_reconnect_failover_delegated_save_and_xlsx_roundtrip",
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",
@@ -700,6 +712,7 @@ try {
         "autofit::tests::autofit_text_units_matches_char_scan_across_unicode_boundaries",
         "autofit::tests::noncontig_multicol_autofit_matches_single_col_baseline_exact",
         "cell_edit::ctrl_enter_tests::ctrl_enter_dv_fast_path_matches_preview_for_list_and_formula_and_chains",
+        "cell_edit::wrap_autofit_tests::formula_enter_on_wrapped_cells_measures_evaluated_result_without_inflating_single_line_rows",
         "cell_edit_ops::tests::sparse_5869_open_format_dialog_unstyled_uniform_and_mixed_parity",
         "doc_session::tests::park_transient_compaction_shrinks_cleared_buffers_and_preserves_state",
         "document_tasks::partial_calc_tests::workbook_has_env_formula_zero_alloc_case_insensitive_and_names",
