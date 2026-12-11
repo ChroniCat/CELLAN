@@ -3120,6 +3120,42 @@ pub fn text_edit_context_menu_open(ctx: &egui::Context, id: egui::Id) -> bool {
     })
 }
 
+/// 当前是否有任意 `ui_kit` 文本右键编辑菜单处于打开状态。
+pub fn any_text_edit_context_menu_open(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<Option<TextCtxMenuState>>(egui::Id::new(TEXT_CTX_MENU_KEY))
+            .flatten()
+            .is_some_and(|st| pass <= st.last_seen_pass.saturating_add(2))
+    })
+}
+
+/// 主动关闭当前打开的文本右键编辑菜单（避免跨窗口/跨单元格切换时残留）。
+pub fn close_text_edit_context_menu(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(TEXT_CTX_MENU_KEY), None::<TextCtxMenuState>);
+    });
+}
+
+/// 清理指定 `TextEdit` 的持久化与临时交互状态（撤销栈、光标选区、IME 组字态与右键选区缓存），
+/// 防止弹窗按单元格切换或连续翻页时跨格泄漏撤销历史或堆叠内存。
+pub fn clear_text_edit_widget_state(ctx: &egui::Context, id: egui::Id) {
+    let ime_key = id.with("ui_kit_text_edit_ime");
+    let sel_key = id.with("ui_kit_text_ctx_last_sel");
+    let ctx_key = egui::Id::new(TEXT_CTX_MENU_KEY);
+    ctx.data_mut(|d| {
+        d.remove::<egui::text_edit::TextEditState>(id);
+        d.remove_temp::<TextEditImeState>(ime_key);
+        d.remove_temp::<Option<(usize, usize)>>(sel_key);
+        if d.get_temp::<Option<TextCtxMenuState>>(ctx_key)
+            .flatten()
+            .is_some_and(|st| st.owner == id)
+        {
+            d.insert_temp(ctx_key, None::<TextCtxMenuState>);
+        }
+    });
+}
+
 fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
     if multiline {
         raw.replace("\r\n", "\n").replace('\r', "\n")
@@ -3294,7 +3330,7 @@ pub fn text_edit_context_menu(
 
     let mut action: Option<TextCtxAction> = None;
     let tr = crate::i18n::pick;
-    let area_id = egui::Id::new("ui_kit_text_edit_ctx_area");
+    let area_id = egui::Id::new("ui_kit_text_edit_ctx_area").with(response.id);
     let need_sizing_discard = egui::AreaState::load(&ctx, area_id).is_none();
     let area = egui::Area::new(area_id)
         .order(egui::Order::Tooltip)
@@ -3566,7 +3602,16 @@ pub fn singleline_edit<T: egui::TextBuffer>(
     buf: &mut T,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> Response {
-    let edit_id = ui.next_auto_id();
+    singleline_edit_with_id(ui, ui.next_auto_id(), buf, configure)
+}
+
+/// 固定焦点 ID 的统一单行输入框（按实际 `edit_id` 安装中文 IME 组字守卫与 Fluent 右键菜单）。
+pub fn singleline_edit_with_id<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
     guard_text_edit_ime(ui, edit_id);
     let mut response = ui.add(configure(egui::TextEdit::singleline(buf).id(edit_id)));
     text_edit_context_menu(ui, &mut response, buf, false, false);
@@ -3604,10 +3649,21 @@ pub fn multiline_edit_with_id<T: egui::TextBuffer>(
     buf: &mut T,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> Response {
+    multiline_edit_with_id_output(ui, edit_id, buf, configure).response
+}
+
+/// 固定焦点 ID 的多行输入框，返回完整 [`egui::text_edit::TextEditOutput`]（含 `galley` 与 `galley_pos`），
+/// 供调用方复用排版结果执行查找高亮或滚动定位，避免重复克隆文本和重算布局。
+pub fn multiline_edit_with_id_output<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> egui::text_edit::TextEditOutput {
     guard_text_edit_ime(ui, edit_id);
-    let mut response = ui.add(configure(egui::TextEdit::multiline(buf).id(edit_id)));
-    text_edit_context_menu(ui, &mut response, buf, true, false);
-    response
+    let mut output = configure(egui::TextEdit::multiline(buf).id(edit_id)).show(ui);
+    text_edit_context_menu(ui, &mut output.response, buf, true, false);
+    output
 }
 
 /// 便捷多行输入框：指定宽度、行数与占位提示（自带右键编辑菜单 + 中文 IME 守卫）。

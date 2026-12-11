@@ -327,6 +327,12 @@ pub(crate) struct NoteEditorUiState {
     pub(crate) find_idx: usize,
     pub(crate) find_focus_requested: bool,
     pub(crate) scroll_cmd: Option<NoteScrollCmd>,
+    find_cache_valid: bool,
+    find_cache_text: String,
+    find_cache_query: String,
+    find_cache_matches: Vec<(usize, usize)>,
+    #[cfg(test)]
+    pub(crate) find_cache_builds: u64,
 }
 
 impl NoteEditorUiState {
@@ -337,6 +343,33 @@ impl NoteEditorUiState {
         self.find_idx = 0;
         self.find_focus_requested = false;
         self.scroll_cmd = None;
+        self.clear_find_cache();
+    }
+
+    pub(crate) fn clear_find_cache(&mut self) {
+        self.find_cache_valid = false;
+        self.find_cache_text.clear();
+        self.find_cache_query.clear();
+        self.find_cache_matches.clear();
+    }
+
+    pub(crate) fn cached_find_matches(&mut self, text: &str) -> &[(usize, usize)] {
+        if !self.find_cache_valid
+            || self.find_cache_query != self.find_query
+            || self.find_cache_text != text
+        {
+            self.find_cache_matches = find_comment_matches(text, &self.find_query);
+            self.find_cache_text.clear();
+            self.find_cache_text.push_str(text);
+            self.find_cache_query.clear();
+            self.find_cache_query.push_str(&self.find_query);
+            self.find_cache_valid = true;
+            #[cfg(test)]
+            {
+                self.find_cache_builds = self.find_cache_builds.saturating_add(1);
+            }
+        }
+        &self.find_cache_matches
     }
 }
 

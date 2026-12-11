@@ -230,6 +230,43 @@ pub(crate) enum NoteDialogAction {
     Cancel,
 }
 
+/// 便签式批注编辑器窗口的持久化 ID（按工作表与锚点单元格作用域隔离）。
+pub(crate) fn note_editor_window_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    egui::Id::new(("note_sticky_editor", sheet_idx, row, col))
+}
+
+/// 便签式批注正文多行输入框 ID（派生自 `win_id`，杜绝跨窗 AccessKit 重挂与跨格撤销泄漏）。
+pub(crate) fn note_editor_text_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_text")
+}
+
+/// 便签式批注线程回复输入框 ID（派生自 `win_id`）。
+pub(crate) fn note_editor_reply_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_reply")
+}
+
+/// 便签式批注内查找输入框 ID（派生自 `win_id`）。
+pub(crate) fn note_editor_find_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_find")
+}
+
+/// 清理指定单元格批注弹窗内所有 `TextEdit` 的持久化/临时状态，避免翻页堆叠内存或跨格残留撤销/IME/右键菜单。
+pub(crate) fn clear_note_editor_widget_state(
+    ctx: &egui::Context,
+    sheet_idx: usize,
+    row: u32,
+    col: u32,
+) {
+    for id in [
+        note_editor_text_id(sheet_idx, row, col),
+        note_editor_reply_id(sheet_idx, row, col),
+        note_editor_find_id(sheet_idx, row, col),
+    ] {
+        ui_kit::clear_text_edit_widget_state(ctx, id);
+    }
+    ui_kit::close_text_edit_context_menu(ctx);
+}
+
 /// 渲染就地便签式批注与线程编辑器窗口，返回待执行动作（渲染期零工作簿写入）。
 pub(crate) fn show_note_dialog(
     ctx: &egui::Context,
@@ -259,10 +296,10 @@ pub(crate) fn show_note_dialog(
     } else {
         format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
     };
-    let te_id = egui::Id::new("note_dialog_text");
-    let reply_id = egui::Id::new("note_dialog_reply");
-    let find_id = egui::Id::new("note_dialog_find");
-    let win_id = egui::Id::new(("note_sticky_editor", target_sheet, r, c));
+    let win_id = note_editor_window_id(target_sheet, r, c);
+    let te_id = note_editor_text_id(target_sheet, r, c);
+    let reply_id = note_editor_reply_id(target_sheet, r, c);
+    let find_id = note_editor_find_id(target_sheet, r, c);
 
     let screen = ctx.screen_rect();
     let layout = compute_note_window_layout(
@@ -325,11 +362,14 @@ pub(crate) fn show_note_dialog(
                 ui_ctx.note_editor_ui.find_open = true;
                 ui_ctx.note_editor_ui.find_focus_requested = true;
             }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if !ui_kit::any_text_edit_context_menu_open(ui.ctx())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
                 if ui_ctx.note_editor_ui.find_open {
                     ui_ctx.note_editor_ui.find_open = false;
                     ui_ctx.note_editor_ui.find_query.clear();
                     ui_ctx.note_editor_ui.find_idx = 0;
+                    ui_ctx.note_editor_ui.clear_find_cache();
                     ui.ctx().memory_mut(|m| m.request_focus(te_id));
                 } else {
                     cancel = true;
@@ -508,6 +548,7 @@ pub(crate) fn show_note_dialog(
                             } else {
                                 ui_ctx.note_editor_ui.find_query.clear();
                                 ui_ctx.note_editor_ui.find_idx = 0;
+                                ui_ctx.note_editor_ui.clear_find_cache();
                             }
                         }
                         if layout.editor_needs_scroll || layout.line_count > 10 {
@@ -537,14 +578,11 @@ pub(crate) fn show_note_dialog(
                 });
             }
 
-            // 批注内快速查找条（按需展开，不占默认空间）
-            let find_matches = if ui_ctx.note_editor_ui.find_open {
-                let mut matches = comments_panel::find_comment_matches(
-                    ui_ctx.text,
-                    &ui_ctx.note_editor_ui.find_query,
-                );
-                if !matches.is_empty() {
-                    ui_ctx.note_editor_ui.find_idx %= matches.len();
+            // 批注内快速查找条（按需展开，不占默认空间；文本/关键词未变化时复用缓存结果）
+            if ui_ctx.note_editor_ui.find_open {
+                let mut match_count = ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
+                if match_count > 0 {
+                    ui_ctx.note_editor_ui.find_idx %= match_count;
                 } else {
                     ui_ctx.note_editor_ui.find_idx = 0;
                 }
@@ -558,7 +596,7 @@ pub(crate) fn show_note_dialog(
                         {
                             close_find = true;
                         }
-                        ui.add_enabled_ui(!matches.is_empty(), |ui| {
+                        ui.add_enabled_ui(match_count > 0, |ui| {
                             if ui_kit::compact_button(ui, tr("下一处", "Next"))
                                 .on_hover_text(tr(
                                     "跳转到下一处匹配 (Enter)",
@@ -579,10 +617,10 @@ pub(crate) fn show_note_dialog(
                             }
                         });
                         if !ui_ctx.note_editor_ui.find_query.trim().is_empty() {
-                            let badge = if matches.is_empty() {
+                            let badge = if match_count == 0 {
                                 "0/0".to_string()
                             } else {
-                                format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, matches.len())
+                                format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, match_count)
                             };
                             ui.label(egui::RichText::new(badge).size(11.0).color(pal.text_weak));
                         }
@@ -601,17 +639,16 @@ pub(crate) fn show_note_dialog(
                             ui_ctx.note_editor_ui.find_focus_requested = false;
                         }
                         if f_resp.changed() {
-                            matches = comments_panel::find_comment_matches(
-                                ui_ctx.text,
-                                &ui_ctx.note_editor_ui.find_query,
-                            );
+                            match_count =
+                                ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
                             ui_ctx.note_editor_ui.find_idx = 0;
-                            if !matches.is_empty() {
+                            if match_count > 0 {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
                             }
                         }
                         let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), f_resp.id);
                         let enter_in_find = !ime_busy
+                            && !ui_kit::text_edit_context_menu_open(ui.ctx(), f_resp.id)
                             && (f_resp.lost_focus() || f_resp.has_focus())
                             && ui.input(|i| {
                                 i.key_pressed(egui::Key::Enter)
@@ -629,24 +666,20 @@ pub(crate) fn show_note_dialog(
                     ui_ctx.note_editor_ui.find_open = false;
                     ui_ctx.note_editor_ui.find_query.clear();
                     ui_ctx.note_editor_ui.find_idx = 0;
-                    matches.clear();
+                    ui_ctx.note_editor_ui.clear_find_cache();
                 } else if let Some(dir) = step_find
-                    && !matches.is_empty()
+                    && match_count > 0
                 {
-                    let len = matches.len();
                     ui_ctx.note_editor_ui.find_idx = if dir < 0 {
-                        (ui_ctx.note_editor_ui.find_idx + len - 1) % len
+                        (ui_ctx.note_editor_ui.find_idx + match_count - 1) % match_count
                     } else {
-                        (ui_ctx.note_editor_ui.find_idx + 1) % len
+                        (ui_ctx.note_editor_ui.find_idx + 1) % match_count
                     };
                     scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
                         ui_ctx.note_editor_ui.find_idx,
                     ));
                 }
-                matches
-            } else {
-                Vec::new()
-            };
+            }
 
             // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
             let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
@@ -681,40 +714,39 @@ pub(crate) fn show_note_dialog(
                         }
                         sa.show(ui, |ui| {
                             ui.visuals_mut().widgets = orig_widgets;
-                            let resp = ui_kit::multiline_edit_with_id(ui, te_id, ui_ctx.text, |te| {
-                                te.frame(false)
-                                    .margin(egui::Margin::ZERO)
-                                    .font(egui::FontId::proportional(ui_kit::T_BODY))
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY)
-                                    .text_color(pal.text)
-                                    .hint_text(
-                                        egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
-                                            .color(pal.text_weak),
-                                    )
-                            });
+                            let te_out = ui_kit::multiline_edit_with_id_output(
+                                ui,
+                                te_id,
+                                ui_ctx.text,
+                                |te| {
+                                    te.frame(false)
+                                        .margin(egui::Margin::ZERO)
+                                        .font(egui::FontId::proportional(ui_kit::T_BODY))
+                                        .desired_rows(5)
+                                        .desired_width(f32::INFINITY)
+                                        .text_color(pal.text)
+                                        .hint_text(
+                                            egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
+                                                .color(pal.text_weak),
+                                        )
+                                },
+                            );
+                            let resp = te_out.response;
+                            let galley_pos = te_out.galley_pos;
+                            let galley = &te_out.galley;
 
-                            let need_galley = !find_matches.is_empty()
-                                || matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Match(_)));
-                            let galley_info = need_galley.then(|| {
-                                let g = ui.fonts(|f| {
-                                    f.layout(
-                                        ui_ctx.text.clone(),
-                                        egui::FontId::proportional(ui_kit::T_BODY),
-                                        pal.text,
-                                        resp.rect.width().max(16.0),
-                                    )
-                                });
-                                (resp.rect.min, g)
-                            });
+                            let find_idx = ui_ctx.note_editor_ui.find_idx;
+                            let find_matches: &[(usize, usize)] =
+                                if ui_ctx.note_editor_ui.find_open {
+                                    ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text)
+                                } else {
+                                    &[]
+                                };
 
-                            // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
-                            if let Some((galley_pos, ref galley)) = galley_info
-                                && !find_matches.is_empty()
-                            {
+                            // 批注内查找高亮叠加绘制（直接复用 TextEdit 已有 galley，零重复克隆与重排版）
+                            if !find_matches.is_empty() {
                                 let painter = ui.painter();
-                                let active_idx =
-                                    ui_ctx.note_editor_ui.find_idx.min(find_matches.len() - 1);
+                                let active_idx = find_idx.min(find_matches.len() - 1);
                                 for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
                                     let col = if pal.theme == crate::theme::AppTheme::HighContrast {
                                         if mi == active_idx {
@@ -766,9 +798,7 @@ pub(crate) fn show_note_dialog(
                                     ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
                                 }
                                 Some(comments_panel::NoteScrollCmd::Match(mi)) => {
-                                    if let Some((galley_pos, ref galley)) = galley_info
-                                        && let Some(&(cs, _)) = find_matches.get(mi)
-                                    {
+                                    if let Some(&(cs, _)) = find_matches.get(mi) {
                                         let p =
                                             galley.pos_from_ccursor(egui::text::CCursor::new(cs));
                                         let target_rect = Rect::from_min_max(
@@ -821,8 +851,7 @@ pub(crate) fn show_note_dialog(
                         inserted_snippet = true;
                     }
                 }
-                let custom_copy = ui_ctx.comments_panel.custom_phrases.clone();
-                for phrase in &custom_copy {
+                for phrase in &ui_ctx.comments_panel.custom_phrases {
                     if note_phrase_chip(ui, phrase.as_str(), false, "", pal).clicked() {
                         comments_panel::append_comment_snippet(ui_ctx.text, phrase);
                         inserted_snippet = true;
@@ -955,7 +984,7 @@ pub(crate) fn show_note_dialog(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.visuals_mut().widgets = orig_widgets;
-                                for entry in &tc.entries {
+                                for (ei, entry) in tc.entries.iter().enumerate() {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         let who = if entry.author.trim().is_empty() {
@@ -975,7 +1004,7 @@ pub(crate) fn show_note_dialog(
                                                 .color(pal.text_weak),
                                         );
                                     });
-                                    ui.indent(("thread_entry_body", entry.id.as_str()), |ui| {
+                                    ui.indent(("thread_entry_body", ei, entry.id.as_str()), |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&entry.text)
@@ -1147,7 +1176,7 @@ pub(crate) fn show_note_dialog(
     actions
 }
 
-/// Fluent 风格紧凑单行输入框（走 `ui_kit::singleline_edit`，自带右键菜单与中文 IME 守卫）。
+/// Fluent 风格紧凑单行输入框（走 `ui_kit::singleline_edit_with_id`，确保显式 ID 与中文 IME 守卫一致）。
 fn note_singleline_box(
     ui: &mut egui::Ui,
     explicit_id: Option<egui::Id>,
@@ -1157,12 +1186,8 @@ fn note_singleline_box(
 ) -> egui::Response {
     let margin = egui::Margin::symmetric(8, 3);
     let shape = ui.painter().add(egui::Shape::Noop);
-    let mut resp = ui_kit::singleline_edit(ui, buf, |te| {
-        let te = if let Some(id) = explicit_id {
-            te.id(id)
-        } else {
-            te
-        };
+    let edit_id = explicit_id.unwrap_or_else(|| ui.next_auto_id());
+    let mut resp = ui_kit::singleline_edit_with_id(ui, edit_id, buf, |te| {
         te.frame(false)
             .margin(margin)
             .min_size(Vec2::new(0.0, 26.0))
@@ -1669,6 +1694,7 @@ pub(crate) fn apply_note_dialog_actions(
                     }
                 }
                 if let Some(ctx) = egui_ctx {
+                    clear_note_editor_widget_state(ctx, target_sheet, r, c);
                     ctx.request_repaint();
                 }
                 return;
@@ -1807,6 +1833,8 @@ pub(crate) fn apply_note_dialog_actions(
                                     sheet.threads.insert(key, tc.clone());
                                     sheet.threads_dirty = true;
                                 }
+                                // 须保持刷新 display_style_revision：批注查找导航（find_navigation::in_comments）
+                                // 与批注角标渲染缓存均依赖该版本号感知批注正文或存在性变更。
                                 sheet.bump_display_style_revision();
                             }
                             if changed_thread {
@@ -1851,6 +1879,9 @@ pub(crate) fn apply_note_dialog_actions(
                         }
                     }
                 }
+                if let Some(ctx) = egui_ctx {
+                    clear_note_editor_widget_state(ctx, target_sheet, r, c);
+                }
                 if let Some(forward) = step_dir {
                     let on_same_sheet = host.ctx_mut().sheet_idx == target_sheet;
                     if on_same_sheet {
@@ -1881,6 +1912,7 @@ pub(crate) fn apply_note_dialog_actions(
                 *ctx.note_edit_anchor = None;
                 ctx.note_editor_ui.reset();
                 if let Some(egui_ctx) = egui_ctx {
+                    clear_note_editor_widget_state(egui_ctx, target_sheet, r, c);
                     egui_ctx.request_repaint();
                 }
             }
