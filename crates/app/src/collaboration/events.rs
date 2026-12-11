@@ -1981,6 +1981,7 @@ impl SheetApp {
                 net::NetEvent::PeerLeft(site) => {
                     self.doc.collab.peers_list.retain(|(s, _, _)| *s != site);
                     self.doc.collab.remote.remove(&site);
+                    self.doc.collab.peer_range_grants.retain(|&(s, _), _| s != site);
                     let held: Vec<(usize, u32, u32)> = self
                         .doc.collab.locks
                         .iter()
@@ -2034,7 +2035,7 @@ impl SheetApp {
                                 .protection
                                 .as_ref()
                                 .is_some_and(|p| p.sheet)
-                            && self.cell_locked_on(op.sheet, op.row, op.col)
+                            && self.cell_locked_for_site(op.site, op.sheet, op.row, op.col)
                         {
                             let entry = rejected_protected.entry(key).or_insert(0);
                             *entry = (*entry).max(op.ts);
@@ -2477,6 +2478,87 @@ impl SheetApp {
                 }
                 net::NetEvent::AuditModeRejected { reason } => {
                     self.set_status_warn(reason);
+                }
+                net::NetEvent::RangeUnlockRequested {
+                    site,
+                    sheet,
+                    title,
+                    password,
+                } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) {
+                        let res = self.wb.verify_protected_range_unlock(sheet, &title, &password);
+                        match res {
+                            Ok(pr) => {
+                                if let Some(identity) =
+                                    self.wb.sheets.get(sheet).map(|sh| sh.identity)
+                                {
+                                    let entry = self
+                                        .doc
+                                        .collab
+                                        .peer_range_grants
+                                        .entry((site, identity))
+                                        .or_default();
+                                    if !entry.iter().any(|g| g == &pr) {
+                                        entry.push(pr);
+                                    }
+                                }
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reply_range_unlock(
+                                        site,
+                                        sheet,
+                                        title,
+                                        true,
+                                        String::new(),
+                                    );
+                                }
+                            }
+                            Err(reason) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reply_range_unlock(
+                                        site,
+                                        sheet,
+                                        title,
+                                        false,
+                                        reason.into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::RangeUnlockResult {
+                    sheet,
+                    title,
+                    granted,
+                    reason,
+                } => {
+                    if granted {
+                        if let Some((identity, pr)) = self.wb.sheets.get(sheet).and_then(|sh| {
+                            sh.protected_ranges
+                                .iter()
+                                .find(|r| r.title == title)
+                                .cloned()
+                                .map(|pr| (sh.identity, pr))
+                        }) {
+                            let exists = self.doc.analysis.range_grants.iter().any(|(d, sid, g)| {
+                                *d == self.doc_uid && *sid == identity && g == &pr
+                            });
+                            if !exists {
+                                self.doc
+                                    .analysis
+                                    .range_grants
+                                    .push((self.doc_uid, identity, pr));
+                            }
+                        }
+                        self.status = format!("已允许编辑区域「{title}」");
+                    } else {
+                        let msg = if reason.is_empty() {
+                            format!("解锁受保护区域「{title}」未获主持人通过")
+                        } else {
+                            reason
+                        };
+                        self.set_status_warn(msg);
+                    }
                 }
                 net::NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts } => {
                     doc_io::save::receive_host_save_with_receipts(

@@ -572,6 +572,7 @@ impl SheetApp {
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
+        doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
         doc.state.collab.host_closed_gracefully = false;
@@ -614,6 +615,7 @@ impl SheetApp {
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
+        doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
         doc.state.collab.host_closed_gracefully = false;
@@ -725,6 +727,7 @@ impl SheetApp {
                 self.discard_room_peer();
                 self.doc.collab.remote.clear();
                 self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
                 self.doc.collab.locks = sheetcore::sync::LockTable::default();
                 self.doc.collab.pending_edit = None;
                 self.doc.collab.my_lock = None;
@@ -784,6 +787,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -867,6 +871,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -951,6 +956,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -1411,6 +1417,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;

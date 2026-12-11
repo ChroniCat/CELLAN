@@ -581,6 +581,8 @@ pub(crate) struct DocCollabState {
     pub(crate) synced_wb_protection: Option<(u64, Option<sheetcore::protection::WorkbookProtection>)>,
     pub(crate) synced_calc_settings: Option<(u64, sheetcore::sync::CalcSettings)>,
     pub(crate) synced_open_password_cleared: Option<u64>,
+    /// 宿主为在线访客登记的每成员受保护区域密码解锁授权：`(site, sheet_identity) -> Vec<ProtectedRange>`。
+    pub(crate) peer_range_grants: HashMap<(u32, u64), Vec<sheetcore::protection::ProtectedRange>>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
@@ -669,6 +671,7 @@ impl DocCollabState {
             synced_wb_protection: None,
             synced_calc_settings: None,
             synced_open_password_cleared: None,
+            peer_range_grants: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
             rejoin_style_baseline: None,

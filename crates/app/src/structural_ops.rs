@@ -429,7 +429,12 @@ pub(crate) trait StructuralOpsHost {
         label: &str,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String>;
-    fn mark_peer_eq_meta_synced(&mut self, sheet: usize, kind: &sheetcore::sync::SheetMetaKind);
+    fn mark_peer_eq_meta_synced(
+        &mut self,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+        layout_ok_before: bool,
+    );
     fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook);
 }
 
@@ -4274,6 +4279,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         applied,
         undo_entry_id,
         prev_sheet_id,
+        layout_ok_before_by_sheet,
         meta_sync,
         meta_recalc,
         permutation,
@@ -4449,6 +4455,20 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         } else {
             ctx.undo.top_undo_id()
         };
+        let layout_ok_before_by_sheet: Vec<(u64, bool)> = ctx
+            .wb
+            .sheets
+            .iter()
+            .map(|sh| {
+                let ok = !sh.layout_dirty
+                    || ctx
+                        .collab
+                        .synced_layout_revs
+                        .get(&(ctx.doc_uid, sh.identity))
+                        .is_some_and(|&rev| rev == crate::collab_session::sheet_layout_revs(sh));
+                (sh.identity, ok)
+            })
+            .collect();
         let prev_sheet_id = ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity);
         let applied = if redo {
             ctx.undo.redo_workbook(ctx.wb, guard)
@@ -4509,6 +4529,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             applied,
             undo_entry_id,
             prev_sheet_id,
+            layout_ok_before_by_sheet,
             meta_sync,
             meta_recalc,
             permutation,
@@ -4716,7 +4737,16 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                         host.mark_sheet_filter_synced(sheet);
                     }
                     if let Some(ref k) = kind_for_mark {
-                        host.mark_peer_eq_meta_synced(sheet, k);
+                        let layout_ok_before = {
+                            let ctx = host.ctx_mut();
+                            ctx.wb.sheets.get(sheet).is_some_and(|sh| {
+                                layout_ok_before_by_sheet
+                                    .iter()
+                                    .find(|&&(id, _)| id == sh.identity)
+                                    .is_none_or(|&(_, ok)| ok)
+                            })
+                        };
+                        host.mark_peer_eq_meta_synced(sheet, k, layout_ok_before);
                     }
                     false
                 };
@@ -6453,7 +6483,12 @@ mod tests {
             Ok(true)
         }
 
-        fn mark_peer_eq_meta_synced(&mut self, _sheet: usize, _kind: &sheetcore::sync::SheetMetaKind) {}
+        fn mark_peer_eq_meta_synced(
+            &mut self,
+            _sheet: usize,
+            _kind: &sheetcore::sync::SheetMetaKind,
+            _layout_ok_before: bool,
+        ) {}
 
         fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook) {
             self.transferred_wbs.push(new_wb);

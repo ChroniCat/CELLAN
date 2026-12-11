@@ -235,6 +235,20 @@ pub enum NetEvent {
     AuditModeRejected {
         reason: String,
     },
+    /// Gen 6 访客请求宿主校验并解锁受密码保护的允许编辑区域
+    RangeUnlockRequested {
+        site: u32,
+        sheet: usize,
+        title: String,
+        password: String,
+    },
+    /// Gen 6 宿主回复访客的受保护区域密码解锁结果
+    RangeUnlockResult {
+        sheet: usize,
+        title: String,
+        granted: bool,
+        reason: String,
+    },
     /// 宿主主动优雅退出共享房间（此前已撤下共享目录占用卡与选主卡）；
     /// 客户端收到后立即停止对已退出旧宿主的退避重连，且不再紧随发送重复的 `Disconnected`。
     HostClosing {
@@ -6173,7 +6187,95 @@ impl Net {
         }
     }
 
-    /// 获取宿主当前权威房间水位 `(wm_seq, struct_rev)`（无未保存改动时直接回执用）。
+    /// Gen 6 访客向宿主发起受保护区域密码解锁请求（宿主校验后按成员隔离授信）。
+    pub(crate) fn request_range_unlock(
+        &self,
+        sheet: usize,
+        title: String,
+        password: String,
+    ) -> bool {
+        if self.hosting || !self.supports_peer_eq_meta() || !self.is_live() {
+            return false;
+        }
+        let msg = Msg::RangeUnlockReq {
+            site: self.site,
+            sheet,
+            title,
+            password,
+        };
+        if !msg.is_within_limits() {
+            return false;
+        }
+        let Ok(s) = serde_json::to_string(&msg) else {
+            return false;
+        };
+        self.cmd.send(Cmd::Broadcast(s)).is_ok()
+    }
+
+    /// Gen 6 宿主单播回复指定访客的受保护区域密码解锁结果（仅向支持 Gen 6 的成员发送）。
+    pub(crate) fn reply_range_unlock(
+        &self,
+        site: u32,
+        sheet: usize,
+        title: String,
+        granted: bool,
+        reason: String,
+    ) {
+        let Some(host) = self.shift_host.as_ref() else {
+            return;
+        };
+        let msg = Msg::RangeUnlockResult {
+            sheet,
+            title,
+            granted,
+            reason,
+        };
+        if !msg.is_within_limits() {
+            return;
+        }
+        let roster = lock_unpoison(&host.roster);
+        let target = roster.peers.get(&site).and_then(|(conn, tx, _)| {
+            roster
+                .peer_has_cap(site, *conn, |c| c.supports_peer_eq_meta())
+                .then(|| tx.clone())
+        });
+        drop(roster);
+        if let Some(peer) = target {
+            let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+        }
+    }
+
+    /// Preflight wire-size and Gen 6 capability check matching `broadcast_sheet_meta` so callers
+    /// can refuse oversize/unsendable Gen 6 metadata BEFORE mutating local state or marking synced.
+    pub(crate) fn can_send_peer_eq_meta(
+        &self,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+    ) -> bool {
+        if !kind.valid(sheet) {
+            return false;
+        }
+        if kind.is_peer_eq_meta() {
+            if !self.supports_peer_eq_meta() || !self.is_live() {
+                return false;
+            }
+            if !serde_json::to_vec(kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024) {
+                return false;
+            }
+            if !self.hosting {
+                let msg = Msg::SheetMetaOp {
+                    site: self.site,
+                    sheet,
+                    ts: 0,
+                    kind: kind.clone(),
+                };
+                if !serde_json::to_string(&msg).is_ok_and(|s| s.len() <= MAX_PLAIN_LINE) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     pub fn current_watermark_cursor(&self) -> Option<(u64, usize)> {
         if !self.hosting {
             return None;
@@ -6930,7 +7032,6 @@ impl Net {
         kind: Option<sheetcore::sync::SheetMetaKind>,
         accepted: bool,
         include_sender: bool,
-        resync_on_none: bool,
     ) -> bool {
         let Some(host) = self.shift_host.as_ref() else { return false };
         let _order = lock_unpoison(&host.order);
@@ -6951,7 +7052,7 @@ impl Net {
                 if let Some(kind) = kind {
                     let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() };
                     let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
-                } else if resync_on_none {
+                } else {
                     let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
                 }
                 emit_room_watermark(&self.cmd, &host.roster, seq, revision);
@@ -6960,12 +7061,7 @@ impl Net {
             if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
                 drop(roster);
                 let seq = lock_unpoison(&host.wm).bump();
-                if let Some(kind) = kind {
-                    let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() };
-                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
-                } else if resync_on_none {
-                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
-                }
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
                 emit_room_watermark(&self.cmd, &host.roster, seq, revision);
                 return false;
             }
@@ -7023,7 +7119,7 @@ impl Net {
                 return false;
             }
             if self.hosting {
-                return self.publish_peer_eq_meta(sheet, None, Some(kind.redacted()), true, false, false);
+                return self.publish_peer_eq_meta(sheet, None, Some(kind.redacted()), true, false);
             }
             let msg = Msg::SheetMetaOp { site: self.site, sheet, ts: 0, kind };
             let Ok(line) = serde_json::to_string(&msg) else { return false };
@@ -10281,6 +10377,30 @@ fn host_initialized(
                                     });
                                 }
                             }
+                            Msg::RangeUnlockReq {
+                                site: req_site,
+                                sheet,
+                                title,
+                                password,
+                            } => {
+                                let Some(conn_site) = hello_site else { break };
+                                if req_site != conn_site {
+                                    continue;
+                                }
+                                let allowed = lock_unpoison(&roster).peer_has_cap(
+                                    conn_site,
+                                    hello_conn_id,
+                                    |c| c.supports_peer_eq_meta(),
+                                );
+                                if allowed {
+                                    let _ = evt_tx.send(NetEvent::RangeUnlockRequested {
+                                        site: conn_site,
+                                        sheet,
+                                        title,
+                                        password,
+                                    });
+                                }
+                            }
                             Msg::Bye { site } => {
                                 let Some(conn_site) = hello_site else { break };
                                 if site == conn_site {
@@ -12047,6 +12167,19 @@ fn join_session(
                         }
                         Msg::AuditModeRejected { reason } => {
                             let _ = evt_tx.send(NetEvent::AuditModeRejected { reason });
+                        }
+                        Msg::RangeUnlockResult {
+                            sheet,
+                            title,
+                            granted,
+                            reason,
+                        } => {
+                            let _ = evt_tx.send(NetEvent::RangeUnlockResult {
+                                sheet,
+                                title,
+                                granted,
+                                reason,
+                            });
                         }
                         Msg::CursorMsg(c) => {
                             let _ = evt_tx.send_cursor(NetEvent::Cursor(c));

@@ -550,18 +550,85 @@ fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
         },
     );
 
-    // 2. Password-protected range unlock works IN COLLAB for both host & guest!
+    // 2. A4-app: End-to-end TCP unlock for password-protected range "AreaA" (A1:A2):
+    //    - wrong-password RangeUnlockReq is rejected by host;
+    //    - valid RangeUnlockReq grants per-peer host authorization;
+    //    - guest cell edit inside A1:A2 converges live on BOTH host & guest;
+    //    - guest cell edit outside A1:A2 (C1) is rejected & reverted by host!
     let sh_id = guest.wb.sheet(0).identity;
     assert!(!guest.range_edit_allowed(sh_id, &range));
-    assert!(range.verify("rng1"));
-    guest
-        .doc
-        .analysis
-        .range_grants
-        .push((guest.doc_uid, sh_id, range.clone()));
+    assert!(guest.request_protected_range_unlock(0, "AreaA", "BAD-PW").is_err());
     assert!(
-        guest.range_edit_allowed(sh_id, &range),
-        "unlocked password range must be editable in collab"
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .request_range_unlock(0, "AreaA".into(), "FORGED-PW".into())
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host rejects wrong-password RangeUnlockReq",
+        |p| p[1].status.contains("不正确") || p[1].status.contains("拒绝"),
+    );
+    assert!(!guest.range_edit_allowed(sh_id, &range));
+    assert!(host.doc.collab.peer_range_grants.is_empty());
+
+    assert_eq!(
+        guest
+            .request_protected_range_unlock(0, "AreaA", "rng1")
+            .expect("guest requests AreaA unlock"),
+        false
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host verifies RangeUnlockReq and grants guest per-peer AreaA access",
+        |p| {
+            p[1].range_edit_allowed(sh_id, &range)
+                && !p[0].doc.collab.peer_range_grants.is_empty()
+        },
+    );
+    // Guest edits cell A1 (0, 0) inside unlocked AreaA via real UI edit flow -> converges on host & guest!
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("777".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest acquires edit lock on unlocked AreaA cell A1",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(guest.commit_edit(None));
+    guest.drain_collab_outbox_all();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest edit inside unlocked AreaA converges on host",
+        |p| {
+            p[0].wb.sheet(0).value(0, 0) == Value::Number(777.0)
+                && p[1].wb.sheet(0).value(0, 0) == Value::Number(777.0)
+        },
+    );
+    // Guest attempts forged write to locked cell C1 (0, 2) outside AreaA -> host rejects & reverts!
+    let forged_op = guest
+        .doc
+        .collab
+        .peer
+        .as_mut()
+        .unwrap()
+        .local_set(0, 0, 2, &cell_num(999.0));
+    guest.wb.sheets[0].set(0, 2, cell_num(999.0));
+    guest.net.as_ref().unwrap().broadcast_ops(vec![forged_op]);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host rejects and reverts guest write outside unlocked AreaA",
+        |p| {
+            p[0].wb.sheet(0).value(0, 2) == Value::Empty
+                && p[1].wb.sheet(0).value(0, 2) == Value::Empty
+                && p[0].status.contains("拦截")
+        },
     );
 
     // 3. SECURITY: Forged guest SheetProtection unprotect with WRONG password MUST be rejected by host!
@@ -609,6 +676,10 @@ fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
     assert!(
         guest.doc.analysis.range_grants.is_empty(),
         "stale range_grants must be cleared when protection changes"
+    );
+    assert!(
+        host.doc.collab.peer_range_grants.is_empty(),
+        "host peer_range_grants must be cleared when sheet protection changes"
     );
 
     // 5. WorkbookProtection set & unset with password verification!
@@ -661,7 +732,9 @@ fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
         |p| p[0].wb.protection.is_none() && p[1].wb.protection.is_none(),
     );
 
-    // 6. ClearOpenPassword: forged wrong password fails; correct password clears both host & guest!
+    // 6. A6 ClearOpenPassword: forged wrong password fails & does not leave guest stuck silently;
+    //    correct password clears both host & guest; stale repeat echoes redacted clear without disconnect!
+    guest.status = "已向主持人发送取消打开密码请求…".into();
     assert!(
         guest
             .net
@@ -669,9 +742,18 @@ fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
             .unwrap()
             .broadcast_sheet_meta(0, SheetMetaKind::ClearOpenPassword { password: "nope".into() })
     );
-    std::thread::sleep(Duration::from_millis(120));
-    host.poll_net();
-    guest.poll_net();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "forged ClearOpenPassword triggers host resync feedback and guest recovers cleanly",
+        |p| {
+            p[0].wb.encryption.is_some()
+                && p[1].status != "已向主持人发送取消打开密码请求…"
+                && p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].net.as_ref().is_some_and(|n| n.is_live())
+        },
+    );
     assert!(
         host.wb.encryption.is_some(),
         "forged ClearOpenPassword must NOT clear host encryption"
@@ -710,6 +792,21 @@ fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
             .collab
             .synced_structural_meta
             .get(&(guest.doc_uid, guest.wb.sheet(0).identity)),
+    );
+    // Stale ClearOpenPassword when host encryption is already None echoes redacted clear cleanly!
+    guest.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("stale"));
+    assert!(
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .broadcast_sheet_meta(0, SheetMetaKind::ClearOpenPassword { password: "stale".into() })
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "stale ClearOpenPassword converges guest to cleared without disconnect",
+        |p| p[1].wb.encryption.is_none(),
     );
 
     guest.leave_session();
@@ -1164,4 +1261,159 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
 
     guest6.leave_session();
     host.leave_session();
+}
+
+#[test]
+fn b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta() {
+    let env = crate::test_env::TestEnv::new("b1-audit-a2-a3-a5");
+    let path = env.path("audit-guards.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(42.0));
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let (mut host, mut guest, _port) = connect_room(loaded, "audit-guards.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+
+    // 1. A2: Oversize/unsendable Gen 6 meta MUST fail BEFORE local mutation, undo push, or dirtying!
+    let depth_before = guest.undo.depth();
+    let page_before = guest.wb.sheet(0).page.clone();
+    let mut oversize_page = page_before.clone();
+    oversize_page.header = "H".repeat(sheetcore::sync::MAX_THREAD_ENTRY_TEXT_BYTES + 1);
+    let err = guest
+        .commit_peer_eq_meta(
+            0,
+            "超大页眉",
+            SheetMetaKind::PageSetup {
+                before: Box::new(page_before.clone()),
+                after: Box::new(oversize_page),
+            },
+        )
+        .expect_err("oversize PageSetup must be rejected before mutating");
+    assert!(err.contains("上限") || err.contains("限制") || err.contains("取消"), "{err}");
+    assert_eq!(guest.wb.sheet(0).page, page_before);
+    assert!(!guest.wb.sheet(0).page_dirty);
+    assert!(!guest.wb.dirty);
+    assert_eq!(guest.undo.depth(), depth_before);
+    assert!(guest.host_receipt_covers_workbook());
+
+    // 2. A3: Synced Outline edit MUST NOT mask a prior unsynced local layout_dirty change!
+    guest.wb.sheets[0].cols.set(0, 222.0);
+    guest.wb.sheets[0].layout_dirty = true;
+    guest.wb.dirty = true;
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "unsynced local col-width must make host_receipt_covers_workbook false"
+    );
+    let before_out = OutlineState::capture(guest.wb.sheet(0));
+    let mut after_out = before_out.clone();
+    after_out.row_levels.push((2, 1));
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "组合行",
+            SheetMetaKind::Outline {
+                before: Box::new(before_out),
+                after: Box::new(after_out),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Outline syncs to host",
+        |p| p[0].wb.sheet(0).row_levels.get(&2) == Some(&1),
+    );
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "Outline sync must NEVER overwrite synced_layout_revs and mask prior unsynced col-width!"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+
+    // 3. A5: CollabOutbox sheet-tab insert/delete/reorder MUST keep workbook-level metas pinned at sheet 0!
+    let mut outbox = crate::collab_outbox::CollabOutbox::new();
+    let blank_wb = Workbook::new_blank();
+    let calc_before = Box::new(CalcSettings::capture(&blank_wb));
+    let mut calc_after = CalcSettings::capture(&blank_wb);
+    calc_after.calc_manual = true;
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::CalcSettings {
+            before: calc_before,
+            after: Box::new(calc_after),
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::WorkbookProtection {
+            before: None,
+            after: None,
+            password: None,
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::ClearOpenPassword {
+            password: "pw".into(),
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::TabColor {
+            before: None,
+            after: Some([10, 20, 30]),
+        },
+    );
+    let pre = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+    let pre_after_ins = vec![
+        "Inserted".to_string(),
+        "Sheet1".to_string(),
+        "Sheet2".to_string(),
+    ];
+    let ins_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre.clone(),
+        after_sheets: pre_after_ins.clone(),
+        ops: vec![sheetcore::tx::SheetTabOp::Insert {
+            index: 0,
+            sheet: Box::new(sheetcore::room_tx::PortableNewSheet::blank("Inserted")),
+        }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre, &ins_patch, true);
+    let del_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre_after_ins.clone(),
+        after_sheets: pre.clone(),
+        ops: vec![sheetcore::tx::SheetTabOp::Delete {
+            index: 0,
+            name: "Inserted".into(),
+        }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre_after_ins, &del_patch, true);
+    let reorder_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre.clone(),
+        after_sheets: vec!["Sheet2".to_string(), "Sheet1".to_string()],
+        ops: vec![sheetcore::tx::SheetTabOp::Move { from: 0, to: 1 }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre, &reorder_patch, true);
+
+    let mut drained = Vec::new();
+    outbox.drain_matching(1, "s1", None, |payload| {
+        if let crate::collab_outbox::OutboxPayload::SheetMeta { sheet, kind } = payload {
+            drained.push((sheet, kind));
+        }
+        Ok(())
+    });
+    assert_eq!(drained.len(), 4, "no workbook-level meta may be deleted on sheet 0 delete");
+    assert_eq!(drained[0].0, 0, "CalcSettings must remain pinned at sheet 0");
+    assert_eq!(drained[1].0, 0, "WorkbookProtection must remain pinned at sheet 0");
+    assert_eq!(drained[2].0, 0, "ClearOpenPassword must remain pinned at sheet 0");
+    assert_eq!(drained[3].0, 1, "sheet-level TabColor must still remap with sheet Move 0 -> 1");
 }

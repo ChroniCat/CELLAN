@@ -674,7 +674,7 @@ impl SheetApp {
             }
             SheetMetaKind::Hyperlink { row, col, target, .. }
                 if (target.is_some() && !prot.can(ProtOp::InsertHyperlinks))
-                    || self.cell_locked_on(sheet, *row, *col) =>
+                    || self.cell_locked_for_site(site, sheet, *row, *col) =>
             {
                 let (r, c) = (*row, *col);
                 let (cur_target, cur_tooltip) = self
@@ -847,7 +847,11 @@ impl SheetApp {
                     changed = true;
                 }
                 if changed {
-                    self.mark_peer_eq_meta_synced(sheet, &SheetMetaKind::Freeze(f));
+                    self.mark_peer_eq_meta_synced(
+                        sheet,
+                        &SheetMetaKind::Freeze(f),
+                        layout_ok_before,
+                    );
                 }
             }
             SheetMetaKind::Note { row, col, text, author } => {
@@ -1097,6 +1101,10 @@ impl SheetApp {
                             .analysis
                             .range_grants
                             .retain(|(doc, sid, _)| (*doc, *sid) != (self.doc_uid, identity));
+                        self.doc
+                            .collab
+                            .peer_range_grants
+                            .retain(|&(_, sid), _| sid != identity);
                     }
                 }
                 if let SheetMetaKind::SheetView {
@@ -1117,7 +1125,7 @@ impl SheetApp {
                 {
                     layout_synced = true;
                 }
-                self.mark_peer_eq_meta_synced(sheet, &kind);
+                self.mark_peer_eq_meta_synced(sheet, &kind, layout_ok_before);
                 if meta_changed {
                     if needs_recalc && !snapshot {
                         if layout_synced {

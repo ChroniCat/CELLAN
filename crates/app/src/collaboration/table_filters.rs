@@ -168,7 +168,12 @@ impl SheetApp {
 
     /// Record only the acknowledged Gen 6 peer-equality metadata field(s) so delegated save
     /// receipt coverage reflects synced changes without masking unrelated local dirty state.
-    pub(crate) fn mark_peer_eq_meta_synced(&mut self, sheet: usize, kind: &SheetMetaKind) {
+    pub(crate) fn mark_peer_eq_meta_synced(
+        &mut self,
+        sheet: usize,
+        kind: &SheetMetaKind,
+        layout_ok_before: bool,
+    ) {
         let doc_uid = self.doc_uid;
         match kind {
             SheetMetaKind::Freeze(_) => {
@@ -207,10 +212,7 @@ impl SheetApp {
                         ));
                     }
                     if sh.layout_dirty {
-                        self.doc
-                            .collab
-                            .synced_layout_revs
-                            .insert(key, crate::collab_session::sheet_layout_revs(sh));
+                        self.mark_sheet_layout_synced(sheet, layout_ok_before);
                     }
                 }
             }
@@ -311,10 +313,17 @@ impl SheetApp {
             return;
         };
         let author = Some((site, conn, revision));
-        let resync_on_none = !matches!(kind, SheetMetaKind::ClearOpenPassword { .. });
         if !net.supports_peer_eq_meta() || self.wb.sheet_meta_admission(sheet, &kind).is_err() {
-            let correction = self.wb.capture_meta_correction(sheet, &kind);
-            net.publish_peer_eq_meta(sheet, author, correction, false, false, resync_on_none);
+            let correction = if matches!(kind, SheetMetaKind::ClearOpenPassword { .. })
+                && self.wb.encryption.is_none()
+            {
+                Some(SheetMetaKind::ClearOpenPassword {
+                    password: String::new(),
+                })
+            } else {
+                self.wb.capture_meta_correction(sheet, &kind)
+            };
+            net.publish_peer_eq_meta(sheet, author, correction, false, false);
             return;
         }
         let include_sender = matches!(kind, SheetMetaKind::ClearOpenPassword { .. });
@@ -325,7 +334,6 @@ impl SheetApp {
             Some(redacted.clone()),
             true,
             include_sender,
-            resync_on_none,
         ) {
             self.apply_remote_sheet_meta(
                 sheet,

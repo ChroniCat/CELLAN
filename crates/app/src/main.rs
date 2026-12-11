@@ -1763,8 +1763,13 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
 
-    fn mark_peer_eq_meta_synced(&mut self, sheet: usize, kind: &sheetcore::sync::SheetMetaKind) {
-        SheetApp::mark_peer_eq_meta_synced(self, sheet, kind);
+    fn mark_peer_eq_meta_synced(
+        &mut self,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+        layout_ok_before: bool,
+    ) {
+        SheetApp::mark_peer_eq_meta_synced(self, sheet, kind, layout_ok_before);
     }
 
     fn prepare_cloned_sheet_objects(
@@ -4414,6 +4419,90 @@ impl SheetApp {
             || self.doc.analysis.range_grants.iter().any(|(doc, sheet, grant)| {
                 *doc == self.doc_uid && *sheet == identity && grant == pr
             })
+    }
+
+    pub(crate) fn range_edit_allowed_for_site(
+        &self,
+        site: u32,
+        identity: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool {
+        if !pr.has_password() {
+            return true;
+        }
+        if self.net.as_ref().is_some_and(|n| n.site == site) {
+            return self.range_edit_allowed(identity, pr);
+        }
+        self.doc
+            .collab
+            .peer_range_grants
+            .get(&(site, identity))
+            .is_some_and(|grants| grants.iter().any(|g| g == pr))
+    }
+
+    pub(crate) fn cell_locked_for_site(&self, site: u32, sheet: usize, r: u32, c: u32) -> bool {
+        let sh = self.wb.sheet(sheet);
+        if sh
+            .protected_ranges
+            .iter()
+            .any(|pr| pr.contains(r, c) && self.range_edit_allowed_for_site(site, sh.identity, pr))
+        {
+            return false;
+        }
+        let sid = sh.style_of(r, c);
+        self.wb.styles.get(sid).locked
+    }
+
+    /// 请求解锁受密码保护的允许编辑区域：单机或主持人直接本地校验授信；
+    /// Gen 6 协作访客经主持人远端校验并登记每成员授权，确保后续跨网单元格编辑也被宿主放行。
+    pub(crate) fn request_protected_range_unlock(
+        &mut self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<bool, String> {
+        let pr = self
+            .wb
+            .verify_protected_range_unlock(sheet, title, password)
+            .map_err(|e| e.to_owned())?;
+        if self.is_collab_guest() {
+            let Some(net) = self.net.as_ref() else {
+                return Err("协作连接尚未就绪".into());
+            };
+            if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
+                let msg = "协作连接尚未就绪或已中断，暂无法向主持人申请解锁区域".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.supports_peer_eq_meta() {
+                let msg = "当前协作房间存在旧版客户端，暂不支持协作解锁受密码保护区域，请升级后再试".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.request_range_unlock(sheet, title.to_owned(), password.to_owned()) {
+                let msg = "发送区域解锁请求失败，请检查协作连接".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            self.status = format!("已向主持人申请解锁区域「{title}」…");
+            return Ok(false);
+        }
+        if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
+            let exists = self
+                .doc
+                .analysis
+                .range_grants
+                .iter()
+                .any(|(d, sid, g)| *d == self.doc_uid && *sid == identity && g == &pr);
+            if !exists {
+                self.doc
+                    .analysis
+                    .range_grants
+                    .push((self.doc_uid, identity, pr));
+            }
+        }
+        self.status = format!("已允许编辑区域「{title}」");
+        Ok(true)
     }
 
     fn local_has_any_locked(&self, sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
@@ -16026,6 +16115,14 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String> {
         SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+    fn request_protected_range_unlock(
+        &mut self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<bool, String> {
+        SheetApp::request_protected_range_unlock(self, sheet, title, password)
     }
 }
 

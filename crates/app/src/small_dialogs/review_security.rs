@@ -80,6 +80,12 @@ pub(crate) trait ReviewSecurityHost {
         label: &str,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String>;
+    fn request_protected_range_unlock(
+        &mut self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<bool, String>;
 }
 
 // ============================================================================
@@ -1945,15 +1951,18 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
         Vec::new()
     };
 
-    let ctx = host.ctx_mut();
     let mut open = true;
     let mut apply = false;
+    let mut unlock_req: Option<(String, String)> = None;
+    let si_for_unlock = *host.ctx_mut().sheet_idx;
     let title = if d.unprotect {
         tr("撤销工作表保护", "Unprotect Sheet")
     } else {
         tr("保护工作表", "Protect Sheet")
     };
-    ui_kit::window(egui_ctx, title, if en { 480.0_f32 } else { 424.0_f32 })
+    {
+        let ctx = host.ctx_mut();
+        ui_kit::window(egui_ctx, title, if en { 480.0_f32 } else { 424.0_f32 })
         .open(&mut open)
         .show(egui_ctx, |ui| {
             let pal = theme::palette();
@@ -2164,22 +2173,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                             } else if ui_kit::compact_button(ui, tr("解锁此区域", "Unlock Range"))
                                 .clicked()
                             {
-                                if pr.verify(&d.range_password) {
-                                    ctx.range_grants.push((d.scope.0, d.scope.1, pr.clone()));
-                                    *ctx.status = if en {
-                                        format!("Unlocked editable range \"{}\"", pr.title)
-                                    } else {
-                                        format!("已允许编辑区域「{}」", pr.title)
-                                    };
-                                    d.err.clear();
-                                    open = false;
-                                } else {
-                                    d.err = tr(
-                                        "区域密码不正确或需要 Windows 身份授权",
-                                        "Incorrect range password or Windows authorization required",
-                                    )
-                                    .into();
-                                }
+                                unlock_req = Some((pr.title.clone(), d.range_password.clone()));
                             }
                         });
                     }
@@ -2219,6 +2213,19 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                 open = false;
             }
         });
+    }
+    if let Some((range_title, range_pw)) = unlock_req {
+        match host.request_protected_range_unlock(si_for_unlock, &range_title, &range_pw) {
+            Ok(_) => {
+                d.err.clear();
+                open = false;
+            }
+            Err(err) => {
+                d.err = err;
+            }
+        }
+    }
+    let ctx = host.ctx_mut();
     if apply {
         if !d.unprotect && d.pw != d.confirm {
             d.err = tr("两次输入的密码不一致", "Passwords do not match").into();
@@ -2998,6 +3005,20 @@ mod tests {
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
             Ok(changed)
+        }
+        fn request_protected_range_unlock(
+            &mut self,
+            sheet: usize,
+            title: &str,
+            password: &str,
+        ) -> Result<bool, String> {
+            let pr = self
+                .wb
+                .verify_protected_range_unlock(sheet, title, password)
+                .map_err(|e| e.to_owned())?;
+            let id = self.wb.sheet(sheet).identity;
+            self.range_grants.push((1, id, pr));
+            Ok(true)
         }
     }
 

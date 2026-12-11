@@ -781,6 +781,12 @@ impl SheetApp {
                     return Err(msg);
                 }
             }
+            if !net.can_send_peer_eq_meta(sheet, &kind) {
+                let msg = "该工作表或工作簿设置超出协作同步单帧限制或连接不可用，已取消修改"
+                    .to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
         }
         if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
             self.set_status_warn(err);
@@ -796,6 +802,11 @@ impl SheetApp {
             return Ok(true);
         }
         let was_shared_only = self.only_shared_cell_edits();
+        let layout_ok_before = self
+            .wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh));
         let needs_recalc = self.wb.meta_kind_needs_recalc(&kind);
         let Some(edit) = self.wb.apply_local_sheet_meta(sheet, &kind) else {
             return Ok(false);
@@ -806,6 +817,10 @@ impl SheetApp {
                     .analysis
                     .range_grants
                     .retain(|(doc, sid, _)| (*doc, *sid) != (self.doc_uid, identity));
+                self.doc
+                    .collab
+                    .peer_range_grants
+                    .retain(|&(_, sid), _| sid != identity);
             }
         }
         if let SheetMetaKind::SheetView {
@@ -833,7 +848,7 @@ impl SheetApp {
         };
         let _ = self.commit_meta_tx(label, focus, edit, recalc, true, vec![(sheet, kind.clone())]);
         if self.net.is_some() {
-            self.mark_peer_eq_meta_synced(sheet, &kind);
+            self.mark_peer_eq_meta_synced(sheet, &kind, layout_ok_before);
             if was_shared_only {
                 self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }

@@ -601,10 +601,13 @@ impl CollabOutbox {
                             }
                         }
                     }
-                    OutboxPayload::Styles { sheet, .. }
-                    | OutboxPayload::Merge { sheet, .. }
-                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                    OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                         if *sheet >= at {
+                            *sheet += 1;
+                        }
+                    }
+                    OutboxPayload::SheetMeta { sheet, kind } => {
+                        if !kind.is_workbook_level() && *sheet >= at {
                             *sheet += 1;
                         }
                     }
@@ -636,10 +639,20 @@ impl CollabOutbox {
                             });
                             !ops.is_empty()
                         }
-                        OutboxPayload::Styles { sheet, .. }
-                        | OutboxPayload::Merge { sheet, .. }
-                        | OutboxPayload::SheetMeta { sheet, .. } => {
+                        OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                             if *sheet == at {
+                                false
+                            } else {
+                                if *sheet > at {
+                                    *sheet -= 1;
+                                }
+                                true
+                            }
+                        }
+                        OutboxPayload::SheetMeta { sheet, kind } => {
+                            if kind.is_workbook_level() {
+                                true
+                            } else if *sheet == at {
                                 false
                             } else {
                                 if *sheet > at {
@@ -680,10 +693,13 @@ impl CollabOutbox {
                             }
                         }
                     }
-                    OutboxPayload::Styles { sheet, .. }
-                    | OutboxPayload::Merge { sheet, .. }
-                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                    OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                         *sheet = map(*sheet);
+                    }
+                    OutboxPayload::SheetMeta { sheet, kind } => {
+                        if !kind.is_workbook_level() {
+                            *sheet = map(*sheet);
+                        }
                     }
                 }
             }
