@@ -7360,6 +7360,12 @@ impl UndoStack {
             if let Some(Entry::Tx(_, action)) = self.done.last()
                 && let crate::tx::TxDelta::Meta(edit) = &action.delta
             {
+                if edit.is_sheet_filter_edit()
+                    && !edit.is_explicit_hidden_filter()
+                    && wb.has_in_place_advanced_filter(edit.sheet)
+                {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((before_names, _)) = &edit.names {
                         wb.names = before_names.clone();
@@ -7430,6 +7436,12 @@ impl UndoStack {
             if let Some(Entry::Tx(_, action)) = self.undone.last()
                 && let crate::tx::TxDelta::Meta(edit) = &action.delta
             {
+                if edit.is_sheet_filter_edit()
+                    && !edit.is_explicit_hidden_filter()
+                    && wb.has_in_place_advanced_filter(edit.sheet)
+                {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((_, after_names)) = &edit.names {
                         wb.names = after_names.clone();

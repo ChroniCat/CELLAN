@@ -268,9 +268,13 @@ impl crate::Workbook {
         if after.is_some_and(|f| sh.overlaps_any_table(f.range())) {
             return false;
         }
-        if let Some(expected_hidden) = before_hidden
-            && sh.hidden_rows.intervals() != expected_hidden
-        {
+        if let Some(expected_hidden) = before_hidden {
+            if sh.hidden_rows.intervals() != expected_hidden {
+                return false;
+            }
+        } else if sh.has_in_place_advanced_filter(&self.styles, self.date_system) {
+            // A non-explicit `SheetFilter` request did not observe the host's active
+            // in-place Advanced Filter and must not silently wipe its hidden rows.
             return false;
         }
         true
@@ -355,12 +359,14 @@ impl crate::Workbook {
     }
 
     /// Local rollback for a failed ordinary/advanced filter send before recording history.
-    /// Returns `visibility_changed`.
+    /// Restores the prior `sh.filter_dirty` state so failed sends on a clean sheet never
+    /// poison delegated save coverage. Returns `visibility_changed`.
     pub fn restore_sheet_filter(
         &mut self,
         sheet: usize,
         before: Option<Filter>,
         before_hidden: HiddenIndices,
+        before_filter_dirty: bool,
     ) -> bool {
         let Some(sh) = self.sheets.get_mut(sheet) else {
             return false;
@@ -369,13 +375,14 @@ impl crate::Workbook {
         sh.filter = before;
         let vis_changed = sh.hidden_rows != before_hidden;
         sh.hidden_rows = before_hidden;
-        sh.filter_dirty = true;
+        sh.filter_dirty = before_filter_dirty;
         sh.bump_display_style_revision();
         vis_changed
     }
 
     /// Local rollback for a failed table filter send before recording history.
-    /// Returns `visibility_changed`.
+    /// Restores the prior `sh.filter_dirty` state so failed sends on a clean sheet never
+    /// poison delegated save coverage. Returns `visibility_changed`.
     pub fn restore_table_filter(
         &mut self,
         sheet: usize,
@@ -383,6 +390,7 @@ impl crate::Workbook {
         range: Rect,
         before: Option<Filter>,
         before_hidden: HiddenIndices,
+        before_filter_dirty: bool,
     ) -> bool {
         let Some(sh) = self.sheets.get_mut(sheet) else {
             return false;
@@ -390,6 +398,7 @@ impl crate::Workbook {
         sh.set_table_filter(name, range, before);
         let vis_changed = sh.hidden_rows != before_hidden;
         sh.hidden_rows = before_hidden;
+        sh.filter_dirty = before_filter_dirty;
         sh.bump_display_style_revision();
         vis_changed
     }
@@ -830,6 +839,22 @@ mod tests {
             other => panic!("expected explicit correction, got {other:?}"),
         }
 
+        // Bug C2: non-explicit SheetFilter (`before_hidden: None`) MUST fail CAS when host has an
+        // active in-place Advanced Filter, whereas an explicit request carrying the current hidden rows passes.
+        let new_ord = OverlayFilter::capture(&Filter::new(0, 2, 3, 3));
+        assert!(
+            !wb.check_sheet_filter_cas(0, None, Some(&new_ord), None),
+            "stale non-explicit SheetFilter must not silently clobber active in-place Advanced Filter"
+        );
+        assert!(
+            wb.check_sheet_filter_cas(0, None, Some(&new_ord), Some(&[(2, 3)])),
+            "explicit SheetFilter proving observation of active Advanced Filter hidden rows must pass CAS"
+        );
+        assert!(
+            !wb.check_sheet_filter_cas(0, None, Some(&new_ord), Some(&[(2, 2)])),
+            "mismatched before_hidden must fail CAS"
+        );
+
         // Clearing in-place Advanced Filter restores table-only hidden row 2 and omits `after_hidden` on correction.
         assert_eq!(wb.clear_in_place_advanced_filter(0), Some(true));
         assert!(!wb.has_in_place_advanced_filter(0));
@@ -839,6 +864,24 @@ mod tests {
             SheetMetaKind::SheetFilter { after_hidden: None, .. } => {}
             other => panic!("expected non-explicit correction after clear, got {other:?}"),
         }
+
+        // Bug C3: pre-history rollback after failed send restores exact `before_filter_dirty` (clean stays clean).
+        wb.sheets[0].filter_dirty = false;
+        let clean_hidden = wb.sheets[0].hidden_rows.clone();
+        wb.apply_ordinary_filter(0, Some(Filter::new(0, 2, 3, 3)));
+        assert!(wb.sheets[0].filter_dirty);
+        wb.restore_sheet_filter(0, None, clean_hidden.clone(), false);
+        assert!(!wb.sheets[0].filter_dirty, "rollback on clean sheet must restore filter_dirty = false");
+        assert!(wb.sheets[0].ordinary_filter().is_none());
+        assert_eq!(wb.sheets[0].hidden_rows, clean_hidden);
+
+        // Table filter rollback also restores exact `before_filter_dirty`.
+        let before_tbl = wb.sheets[0].filter_for_range((0, 0, 3, 0)).cloned();
+        wb.sheets[0].set_table_filter("TblLeft", (0, 0, 3, 0), None);
+        assert!(wb.sheets[0].filter_dirty);
+        wb.restore_table_filter(0, "TblLeft", (0, 0, 3, 0), before_tbl.clone(), clean_hidden.clone(), false);
+        assert!(!wb.sheets[0].filter_dirty);
+        assert_eq!(wb.sheets[0].filter_for_range((0, 0, 3, 0)), before_tbl.as_ref());
 
         // Reapply on unchanged cells is a clean no-op without dirtying `filter_dirty`.
         wb.sheets[0].filter_dirty = false;
@@ -932,5 +975,36 @@ mod tests {
         // If a peer alters hidden_rows before redo, redo CAS refuses cleanly.
         wb.sheets[0].hidden_rows.insert(7);
         assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+
+        // Replacing an active in-place Advanced Filter with an ordinary filter (`filter_hidden_explicit: true`)
+        // restores the exact Advanced Filter hidden rows on Undo and emits explicit before/after hidden intervals.
+        wb.sheets[0].set_ordinary_filter(None);
+        // Criteria `<150` hides row 2 (Amount=200), which is NOT hidden by `TblLeft` ({1, 3}).
+        wb.sheets[0].set(1, 5, text("<150"));
+        wb.run_in_place_advanced_filter(0, (0, 2, 3, 3), Some((0, 5, 1, 5)), false).unwrap();
+        assert!(wb.has_in_place_advanced_filter(0));
+        let prev_adv_hidden = wb.sheets[0].hidden_rows.clone();
+        let replacement = Filter::new(0, 2, 3, 3);
+        wb.apply_ordinary_filter(0, Some(replacement.clone()));
+        let after_replace_hidden = wb.sheets[0].hidden_rows.clone();
+        undo.push_meta(
+            "启用自动筛选",
+            (0, 0, 2),
+            MetaEdit {
+                sheet: 0,
+                filter: Some((None, Some(replacement), prev_adv_hidden.clone(), after_replace_hidden)),
+                filter_hidden_explicit: true,
+                ..Default::default()
+            },
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].ordinary_filter().is_none());
+        assert_eq!(wb.sheets[0].hidden_rows, prev_adv_hidden);
+        assert!(wb.has_in_place_advanced_filter(0));
+        let replace_syncs = undo.take_meta_sync();
+        assert!(matches!(
+            replace_syncs.as_slice(),
+            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: Some(_), after_hidden: Some(_) })]
+        ));
     }
 }
