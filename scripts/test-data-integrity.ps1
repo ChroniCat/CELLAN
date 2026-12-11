@@ -694,7 +694,8 @@ try {
         "aesthetics_settings_tests::financial_tabular_numerals_grid_rendering_exclusions_and_cache_invalidation",
         "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
-        "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration")
+        "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
+        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

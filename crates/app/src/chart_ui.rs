@@ -1791,19 +1791,20 @@ impl SheetApp {
         let mut needs_rebuild = false;
         let mut reanalyze_range = false;
         let en = is_en();
-        let wiz_w = if en { 900.0_f32 } else { 860.0_f32 };
+        let wiz_w = if en { 940.0_f32 } else { 880.0_f32 };
+        let wiz_h = if en { 616.0_f32 } else { 568.0_f32 };
 
         ui_kit::window(ctx, pick("新建智能图表", "Smart Chart Studio"), wiz_w)
             .collapsible(false)
             .resizable(true)
-            .default_size([wiz_w, if en { 640.0_f32 } else { 560.0_f32 }])
+            .default_size([wiz_w, wiz_h])
             .open(&mut open)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
                 ui.spacing_mut().item_spacing.y = 8.0;
                 // 顶部数据区域 + 智能数据画像条
                 ui_kit::dialog_card_frame(pal)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
@@ -1825,17 +1826,29 @@ impl SheetApp {
                             }
                             ui.separator();
                             let badge = |ui: &mut egui::Ui, txt: &str, col: Color32| {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26))
-                                    .stroke(Stroke::new(
+                                let galley = ui.painter().layout_no_wrap(
+                                    txt.to_owned(),
+                                    FontId::proportional(11.0),
+                                    col,
+                                );
+                                let size = galley.size() + Vec2::new(12.0, 4.0);
+                                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    r,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
+                                );
+                                p.rect_stroke(
+                                    r,
+                                    4.0,
+                                    Stroke::new(
                                         1.0_f32,
                                         Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105),
-                                    ))
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(txt).size(11.0).color(col));
-                                    });
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                p.galley(r.min + Vec2::new(6.0, 2.0), galley, col);
                             };
                             badge(
                                 ui,
@@ -1869,311 +1882,369 @@ impl SheetApp {
                         });
                     });
 
-                ui.columns(2, |cols| {
-                    // 左侧：智能推荐 + 22 种分类图型库
-                    cols[0].vertical(|ui| {
-                        ui_kit::dialog_section_title(
-                            ui,
-                            pick("智能推荐", "Recommended Charts"),
-                        );
-                        ui.add_space(4.0);
-                        ui.scope(|ui| {
-                            let base_widgets = ui.visuals().widgets.clone();
-                            ui_kit::style_list_scrollbar(ui);
-                            egui::ScrollArea::vertical()
-                                .id_salt("chart_wiz_left")
-                                .max_height(410.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.visuals_mut().widgets = base_widgets;
-                                    for rec in &w.recs {
-                                        let sel = w.selected_kind == rec.kind;
-                                        let fill = if sel {
-                                            pal.accent_tint
-                                        } else {
-                                            pal.surface_subtle()
-                                        };
-                                        let stroke = if sel {
-                                            Stroke::new(1.5_f32, pal.accent)
-                                        } else {
-                                            Stroke::new(1.0_f32, pal.card_border)
-                                        };
-                                        let resp = egui::Frame::NONE
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(chart_kind_label(rec.kind))
-                                                            .font(ui_kit::medium_in(ui.ctx(), 12.5)),
-                                                    );
-                                                    egui::Frame::NONE
-                                                        .fill(pal.info_bg)
-                                                        .corner_radius(4.0)
-                                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(rec_badge_label(rec.badge))
-                                                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
-                                                                    .color(pal.info_fg),
-                                                            );
-                                                        });
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(rec_reason_text(rec, &w.profile))
-                                                        .size(11.0)
-                                                        .color(pal.text_weak),
-                                                );
-                                            })
-                                            .response
-                                            .interact(Sense::click());
-                                        if resp.clicked() {
-                                            w.selected_kind = rec.kind;
-                                            w.gallery_cat = find_category_index(rec.kind);
-                                            needs_rebuild = true;
-                                        }
-                                        ui.add_space(4.0);
-                                    }
+                // 固定底栏留空（ui_kit::footer 占 10 + 12 留白 + 32 按钮高度 + 2pt 缓冲），
+                // 确保「插入图表 / 取消」在任意屏高或缩放下始终直接可见，无需先向下滚动。
+                const FOOTER_RESERVE: f32 = 56.0;
+                let body_w = ui.available_width().max(180.0);
+                let body_h =
+                    (ui.available_height() - ui.spacing().item_spacing.y - FOOTER_RESERVE).max(80.0);
+                let right_controls_est = if en { 256.0_f32 } else { 216.0_f32 };
+                let preview_h = (body_h - right_controls_est).clamp(180.0, 260.0);
+                let left_scroll_h = (body_h - 34.0).clamp(120.0, 560.0);
+                let min_columns_w = if en { 700.0_f32 } else { 660.0_f32 };
 
-                                    ui.add_space(6.0);
-                                    ui.separator();
-                                    ui.add_space(6.0);
+                ui.scope(|ui| {
+                    let body_widgets = ui.visuals().widgets.clone();
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::both()
+                        .id_salt("chart_wiz_body")
+                        .max_width(body_w)
+                        .max_height(body_h)
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.visuals_mut().widgets = body_widgets;
+                            // 极窄窗口下保留双栏可读宽度并在主体内横向滚动，防止撑破屏幕宽度
+                            ui.set_width(body_w.max(min_columns_w));
+                            ui.columns(2, |cols| {
+                                // 左侧：智能推荐 + 22 种分类图型库
+                                cols[0].vertical(|ui| {
                                     ui_kit::dialog_section_title(
                                         ui,
-                                        pick("全部图表类型", "All Chart Types"),
+                                        pick("智能推荐", "Recommended Charts"),
                                     );
                                     ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (ci, (cat_name, _)) in CHART_CATEGORIES.iter().enumerate() {
-                                            if ui.selectable_label(w.gallery_cat == ci, chart_category_label(cat_name)).clicked() {
-                                                w.gallery_cat = ci;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    let kinds = CHART_CATEGORIES[w.gallery_cat].1;
-                                    ui.horizontal_wrapped(|ui| {
-                                        for &k in kinds {
-                                            let active = w.selected_kind == k;
-                                            if ui_kit::dialog_chip(
-                                                ui,
-                                                active,
-                                                chart_kind_label(k),
-                                                false,
-                                                26.0,
-                                                "",
-                                            )
-                                            .clicked()
-                                            {
-                                                w.selected_kind = k;
-                                                needs_rebuild = true;
-                                            }
-                                        }
+                                    ui.scope(|ui| {
+                                        let base_widgets = ui.visuals().widgets.clone();
+                                        ui_kit::style_list_scrollbar(ui);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("chart_wiz_left")
+                                            .max_height(left_scroll_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.visuals_mut().widgets = base_widgets;
+                                                for rec in &w.recs {
+                                                    let sel = w.selected_kind == rec.kind;
+                                                    let fill = if sel {
+                                                        pal.accent_tint
+                                                    } else {
+                                                        pal.surface_subtle()
+                                                    };
+                                                    let stroke = if sel {
+                                                        Stroke::new(1.5_f32, pal.accent)
+                                                    } else {
+                                                        Stroke::new(1.0_f32, pal.card_border)
+                                                    };
+                                                    let resp = egui::Frame::NONE
+                                                        .fill(fill)
+                                                        .stroke(stroke)
+                                                        .corner_radius(6.0)
+                                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(ui.available_width());
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(chart_kind_label(rec.kind))
+                                                                        .font(ui_kit::medium_in(ui.ctx(), 12.5)),
+                                                                );
+                                                                egui::Frame::NONE
+                                                                    .fill(pal.info_bg)
+                                                                    .corner_radius(4.0)
+                                                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                                                    .show(ui, |ui| {
+                                                                        ui.label(
+                                                                            egui::RichText::new(rec_badge_label(rec.badge))
+                                                                                .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                                                                .color(pal.info_fg),
+                                                                        );
+                                                                    });
+                                                            });
+                                                            ui.label(
+                                                                egui::RichText::new(rec_reason_text(rec, &w.profile))
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                            );
+                                                        })
+                                                        .response
+                                                        .interact(Sense::click());
+                                                    if resp.clicked() {
+                                                        w.selected_kind = rec.kind;
+                                                        w.gallery_cat = find_category_index(rec.kind);
+                                                        needs_rebuild = true;
+                                                    }
+                                                    ui.add_space(4.0);
+                                                }
+
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                ui_kit::dialog_section_title(
+                                                    ui,
+                                                    pick("全部图表类型", "All Chart Types"),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (ci, (cat_name, _)) in CHART_CATEGORIES.iter().enumerate() {
+                                                        if ui.selectable_label(w.gallery_cat == ci, chart_category_label(cat_name)).clicked() {
+                                                            w.gallery_cat = ci;
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                let kinds = CHART_CATEGORIES[w.gallery_cat].1;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for &k in kinds {
+                                                        let active = w.selected_kind == k;
+                                                        if ui_kit::dialog_chip(
+                                                            ui,
+                                                            active,
+                                                            chart_kind_label(k),
+                                                            false,
+                                                            26.0,
+                                                            "",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            w.selected_kind = k;
+                                                            needs_rebuild = true;
+                                                        }
+                                                    }
+                                                });
+                                            });
                                     });
                                 });
-                        });
-                    });
 
-                    // 右侧：大尺寸实时交互预览 + 主题色板 + 标题/增强选项
-                    cols[1].vertical(|ui| {
-                        let avail_w = ui.available_width().max(320.0);
-                        let (prev_outer, prev_resp) = ui.allocate_exact_size(
-                            Vec2::new(avail_w, if en { 236.0_f32 } else { 260.0_f32 }),
-                            Sense::hover(),
-                        );
-                        let prev_rect = prev_outer.shrink(4.0);
-                        let painter = ui
-                            .painter()
-                            .with_clip_rect(prev_outer.expand(8.0).intersect(ui.clip_rect()));
-                        let shapes = chart_view::build_chart_shapes_in(
-                            &painter,
-                            prev_rect,
-                            &w.preview_chart,
-                            self.wb.date_system,
-                        );
-                        painter.extend(shapes);
-                        let ptr = prev_resp.hover_pos();
-                        let prev_out = chart_view::paint_chart_interactive_overlay(
-                            &painter,
-                            prev_rect,
-                            &w.preview_chart,
-                            ptr,
-                            None,
-                            None,
-                            false,
-                            self.wb.date_system,
-                        );
-                        if prev_out.hovered {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-
-                        ui.add_space(8.0);
-                        ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Themes"));
-                        ui.add_space(3.0);
-                        let swatch_w = if en { 126.0_f32 } else { 100.0_f32 };
-                        ui.horizontal_wrapped(|ui| {
-                            for &tid in ChartThemeId::all() {
-                                let spec = chart_view::effective_chart_theme_for_id(tid, false);
-                                let sel = w.theme == tid;
-                                let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(swatch_w, 24.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                let p = ui.painter();
-                                p.rect_filled(r, 4.0, rgb(spec.bg));
-                                p.rect_stroke(
-                                    r,
-                                    4.0,
-                                    if sel {
-                                        Stroke::new(1.8_f32, pal.accent)
-                                    } else if resp.hovered() {
-                                        Stroke::new(1.2_f32, pal.accent_border())
-                                    } else {
-                                        Stroke::new(1.0_f32, rgb(spec.border))
-                                    },
-                                    egui::StrokeKind::Inside,
-                                );
-                                for k in 0..3 {
-                                    p.circle_filled(
-                                        Pos2::new(r.min.x + 8.0 + k as f32 * 8.0, r.center().y),
-                                        3.0,
-                                        rgb(spec.palette[k]),
+                                // 右侧：大尺寸实时交互预览 + 4×2 主题色板 + 标题/增强选项
+                                cols[1].vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    let avail_w = ui.available_width().max(180.0);
+                                    let (prev_outer, prev_resp) = ui.allocate_exact_size(
+                                        Vec2::new(avail_w, preview_h),
+                                        Sense::hover(),
                                     );
-                                }
-                                let txt_clip = Rect::from_min_max(
-                                    Pos2::new(r.min.x + 31.0, r.min.y),
-                                    Pos2::new((r.max.x - 4.0).max(r.min.x + 32.0), r.max.y),
-                                )
-                                .intersect(p.clip_rect());
-                                p.with_clip_rect(txt_clip).text(
-                                    Pos2::new(r.min.x + 32.0, r.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    chart_theme_label(tid),
-                                    if sel {
-                                        ui_kit::medium_in(ui.ctx(), 11.0)
-                                    } else {
-                                        FontId::proportional(11.0)
-                                    },
-                                    rgb(spec.title_fg),
-                                );
-                                if resp.clicked() {
-                                    w.theme = tid;
-                                    needs_rebuild = true;
-                                }
-                            }
-                        });
+                                    let prev_rect = prev_outer.shrink(4.0);
+                                    let painter = ui
+                                        .painter()
+                                        .with_clip_rect(prev_outer.expand(8.0).intersect(ui.clip_rect()));
+                                    let shapes = chart_view::build_chart_shapes_in(
+                                        &painter,
+                                        prev_rect,
+                                        &w.preview_chart,
+                                        self.wb.date_system,
+                                    );
+                                    painter.extend(shapes);
+                                    let ptr = prev_resp.hover_pos();
+                                    let prev_out = chart_view::paint_chart_interactive_overlay(
+                                        &painter,
+                                        prev_rect,
+                                        &w.preview_chart,
+                                        ptr,
+                                        None,
+                                        None,
+                                        false,
+                                        self.wb.date_system,
+                                    );
+                                    if prev_out.hovered {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
 
-                        ui.add_space(6.0);
-                        ui_kit::dialog_card_frame(pal)
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                egui::Grid::new("chart_wiz_opts")
-                                    .num_columns(2)
-                                    .spacing([8.0, 5.0])
-                                    .show(ui, |ui| {
-                                        ui.label(pick("图表标题", "Chart Title"));
-                                        if ui_kit::singleline_edit(ui, &mut w.title, |te| {
-                                            te.desired_width(240.0)
-                                        })
-                                        .changed()
-                                        {
-                                            needs_rebuild = true;
+                                    ui.add_space(4.0);
+                                    ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Themes"));
+                                    let swatch_gap = 6.0_f32;
+                                    let swatch_cols: usize = if avail_w >= if en { 420.0 } else { 360.0 } {
+                                        4
+                                    } else if avail_w >= 260.0 {
+                                        3
+                                    } else {
+                                        2
+                                    };
+                                    let swatch_w = ((avail_w - (swatch_cols as f32 - 1.0) * swatch_gap)
+                                        / swatch_cols as f32)
+                                        .floor()
+                                        .max(76.0);
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(swatch_gap, swatch_gap);
+                                        for row_themes in ChartThemeId::all().chunks(swatch_cols) {
+                                            ui.horizontal(|ui| {
+                                                for &tid in row_themes {
+                                                    let spec = chart_view::effective_chart_theme_for_id(tid, false);
+                                                    let sel = w.theme == tid;
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(swatch_w, 24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    if resp.hovered() {
+                                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                    }
+                                                    let p = ui.painter();
+                                                    p.rect_filled(r, 4.0, rgb(spec.bg));
+                                                    p.rect_stroke(
+                                                        r,
+                                                        4.0,
+                                                        if sel {
+                                                            Stroke::new(1.8_f32, pal.accent)
+                                                        } else if resp.hovered() {
+                                                            Stroke::new(1.2_f32, pal.accent_border())
+                                                        } else {
+                                                            Stroke::new(1.0_f32, rgb(spec.border))
+                                                        },
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    for k in 0..3 {
+                                                        p.circle_filled(
+                                                            Pos2::new(r.min.x + 7.5 + k as f32 * 7.0, r.center().y),
+                                                            2.8,
+                                                            rgb(spec.palette[k]),
+                                                        );
+                                                    }
+                                                    let txt_x = r.min.x + 28.0;
+                                                    let txt_clip = Rect::from_min_max(
+                                                        Pos2::new(txt_x - 1.0, r.min.y),
+                                                        Pos2::new((r.max.x - 4.0).max(txt_x), r.max.y),
+                                                    )
+                                                    .intersect(p.clip_rect());
+                                                    p.with_clip_rect(txt_clip).text(
+                                                        Pos2::new(txt_x, r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        chart_theme_label(tid),
+                                                        if sel {
+                                                            ui_kit::medium_in(ui.ctx(), 11.0)
+                                                        } else {
+                                                            FontId::proportional(11.0)
+                                                        },
+                                                        rgb(spec.title_fg),
+                                                    );
+                                                    if resp.clicked() {
+                                                        w.theme = tid;
+                                                        needs_rebuild = true;
+                                                    }
+                                                }
+                                            });
                                         }
-                                        ui.end_row();
-                                        ui.label(pick("副标题", "Subtitle"));
-                                        if ui_kit::singleline_input(
-                                            ui,
-                                            &mut w.subtitle,
-                                            240.0,
-                                            pick(
-                                                "可选：单位、时间口径或结论摘要",
-                                                "Optional: units, time period, or key takeaway",
-                                            ),
-                                        )
-                                        .changed()
-                                        {
-                                            needs_rebuild = true;
-                                        }
-                                        ui.end_row();
                                     });
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .checkbox(
-                                            &mut w.switch_row_col,
-                                            pick("行列互换", "Switch Row/Col"),
-                                        )
-                                        .changed()
-                                    {
-                                        needs_rebuild = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut w.highlight_extrema,
-                                            pick("高亮极值", "Highlight Extrema"),
-                                        )
-                                        .changed()
-                                    {
-                                        needs_rebuild = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut w.show_growth_badge,
-                                            pick("增幅徽章", "Growth Badge"),
-                                        )
-                                        .changed()
-                                    {
-                                        needs_rebuild = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut w.show_summary_bar,
-                                            pick("底部统计条", "Summary Bar"),
-                                        )
-                                        .changed()
-                                    {
-                                        needs_rebuild = true;
-                                    }
+
+                                    ui.add_space(4.0);
+                                    ui_kit::dialog_card_frame(pal)
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let input_w = (ui.available_width()
+                                                - if en { 88.0 } else { 72.0 })
+                                            .clamp(120.0, 320.0);
+                                            egui::Grid::new("chart_wiz_opts")
+                                                .num_columns(2)
+                                                .spacing([8.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(pick("图表标题", "Chart Title"));
+                                                    if ui_kit::singleline_edit(ui, &mut w.title, |te| {
+                                                        te.desired_width(input_w)
+                                                    })
+                                                    .changed()
+                                                    {
+                                                        needs_rebuild = true;
+                                                    }
+                                                    ui.end_row();
+                                                    ui.label(pick("副标题", "Subtitle"));
+                                                    if ui_kit::singleline_input(
+                                                        ui,
+                                                        &mut w.subtitle,
+                                                        input_w,
+                                                        pick(
+                                                            "可选：单位、时间口径或结论摘要",
+                                                            "Optional: units, time period, or key takeaway",
+                                                        ),
+                                                    )
+                                                    .changed()
+                                                    {
+                                                        needs_rebuild = true;
+                                                    }
+                                                    ui.end_row();
+                                                });
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .checkbox(
+                                                        &mut w.switch_row_col,
+                                                        pick("行列互换", "Switch Row/Col"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    needs_rebuild = true;
+                                                }
+                                                if ui
+                                                    .checkbox(
+                                                        &mut w.highlight_extrema,
+                                                        pick("高亮极值", "Highlight Extrema"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    needs_rebuild = true;
+                                                }
+                                                if ui
+                                                    .checkbox(
+                                                        &mut w.show_growth_badge,
+                                                        pick("增幅徽章", "Growth Badge"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    needs_rebuild = true;
+                                                }
+                                                if ui
+                                                    .checkbox(
+                                                        &mut w.show_summary_bar,
+                                                        pick("底部统计条", "Summary Bar"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    needs_rebuild = true;
+                                                }
+                                            });
+                                        });
                                 });
                             });
-                    });
+                            ui_kit::scroll_to_focused_control(ui);
+                        });
                 });
 
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(if en {
-                                format!(
-                                    "Preview: {} · {} series (fine-tune anytime in Chart Studio)",
-                                    chart_kind_label(w.preview_chart.kind),
-                                    w.preview_chart.series.len()
-                                )
-                            } else {
-                                format!(
-                                    "当前预览：{} · {} 个系列（插入后可在右侧「图表设计」实时精调）",
-                                    w.preview_chart.kind.label(),
-                                    w.preview_chart.series.len()
-                                )
-                            })
-                            .size(11.0)
-                            .color(pal.text_weak),
+                let summary_text = if en {
+                    format!(
+                        "Preview: {} · {} series (fine-tune anytime in Chart Studio)",
+                        chart_kind_label(w.preview_chart.kind),
+                        w.preview_chart.series.len()
+                    )
+                } else {
+                    format!(
+                        "当前预览：{} · {} 个系列（插入后可在右侧「图表设计」实时精调）",
+                        w.preview_chart.kind.label(),
+                        w.preview_chart.series.len()
+                    )
+                };
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
+                        cancel = true;
+                    }
+                    if ui_kit::primary_button(ui, pick("插入图表", "Insert Chart")).clicked() {
+                        commit = true;
+                    }
+                    let rem_w = ui.available_width();
+                    if rem_w > 48.0 {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rem_w, 32.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(rem_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(summary_text)
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
-                    },
-                    |ui| {
-                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
-                            cancel = true;
-                        }
-                        if ui_kit::primary_button(ui, pick("插入图表", "Insert Chart")).clicked() {
-                            commit = true;
-                        }
-                    },
-                );
+                    }
+                });
             });
 
         if reanalyze_range {
@@ -5378,5 +5449,187 @@ mod tests {
         let _ = ctx.run(run_raw(), |ctx| {
             app.draw_chart_studio_sidebar(ctx);
         });
+    }
+
+    #[test]
+    fn chart_create_wizard_action_buttons_visible_without_scroll() {
+        let _env = TestEnv::new("chart-wizard-layout-bounds");
+        struct LangGuard(crate::i18n::AppLang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::sync_current_lang(self.0);
+            }
+        }
+        let _lang_guard = LangGuard(crate::i18n::current_lang());
+
+        let find_visible_text = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    s.clip_rect.contains(rect.center()).then_some(rect)
+                }
+                _ => None,
+            })
+        };
+
+        let seed_rich_profile_sheet = |app: &mut SheetApp| {
+            // 构造同时触发「时间序列」「量级差·双轴」「正负变动」多枚画像徽章的数据表
+            let sh = app.wb.sheet_mut(0);
+            let rows: &[(&str, f64, f64)] = &[
+                ("2025-01", 10000.0, 2.0),
+                ("2025-02", 8000.0, -1.5),
+                ("2025-03", 6000.0, 1.0),
+                ("2025-04", 4000.0, 0.5),
+            ];
+            sh.set(0, 0, Cell { value: Value::Text("月份".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("营收".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("增速".into()), formula: None });
+            for (i, (m, rev, rate)) in rows.iter().enumerate() {
+                let r = (i + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text((*m).into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(*rev), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(*rate), formula: None });
+            }
+        };
+
+        for (lang, title, ok_label, cancel_label, last_opt_label) in [
+            (
+                crate::i18n::AppLang::ZhCn,
+                "新建智能图表",
+                "插入图表",
+                "取消",
+                "底部统计条",
+            ),
+            (
+                crate::i18n::AppLang::EnUs,
+                "Smart Chart Studio",
+                "Insert Chart",
+                "Cancel",
+                "Summary Bar",
+            ),
+        ] {
+            crate::i18n::sync_current_lang(lang);
+            let area = egui::Id::new(("dlgwin", title)).with("area");
+
+            for (width, height, scale, expect_full_unscrolled) in [
+                (1920.0_f32, 1080.0_f32, 1.0_f32, true),
+                (1280.0, 800.0, 1.0, true),
+                (1280.0, 720.0, 1.25, true),
+                (1024.0, 600.0, 1.0, false),
+                (760.0, 420.0, 1.5, false),
+                (560.0, 480.0, 1.0, false),
+            ] {
+                let ctx = egui::Context::default();
+                crate::install_fonts(&ctx);
+                ctx.set_pixels_per_point(scale);
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                crate::i18n::sync_current_lang(lang);
+                seed_rich_profile_sheet(&mut app);
+                app.sel = (0, 0);
+                app.sel_end = (4, 2);
+                app.open_chart_create_wizard(None);
+                assert!(app.chart_studio.wizard.is_some());
+
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+                let mut last_out = None;
+                for _ in 0..6 {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| app.draw_chart_create_wizard(ctx),
+                    );
+                    last_out = Some(out);
+                }
+                let out = last_out.unwrap();
+                let dlg_rect = ctx
+                    .memory(|m| m.area_rect(area))
+                    .expect("wizard area_rect should exist");
+                assert!(
+                    screen.expand(1.0).contains_rect(dlg_rect),
+                    "{lang:?} {width}x{height}@{scale}: dialog {dlg_rect:?} overflows screen {screen:?}"
+                );
+
+                // 无需任何滚动，「插入图表」与「取消」必须完整可见并落在弹窗和屏幕内
+                let ok_rect = find_visible_text(&out, ok_label).unwrap_or_else(|| {
+                    panic!("{lang:?} {width}x{height}@{scale}: primary button '{ok_label}' not visible without scroll")
+                });
+                let cancel_rect = find_visible_text(&out, cancel_label).unwrap_or_else(|| {
+                    panic!("{lang:?} {width}x{height}@{scale}: cancel button '{cancel_label}' not visible without scroll")
+                });
+                assert!(
+                    dlg_rect.contains_rect(ok_rect) && screen.contains_rect(ok_rect),
+                    "{lang:?} {width}x{height}@{scale}: ok_rect {ok_rect:?} outside dlg {dlg_rect:?}"
+                );
+                assert!(
+                    dlg_rect.contains_rect(cancel_rect) && screen.contains_rect(cancel_rect),
+                    "{lang:?} {width}x{height}@{scale}: cancel_rect {cancel_rect:?} outside dlg {dlg_rect:?}"
+                );
+
+                if expect_full_unscrolled {
+                    // 常规屏下一屏直接可见全部 8 套配色（4×2 两行）以及底部选项复选框
+                    let mut theme_ys: Vec<f32> = Vec::new();
+                    for &tid in ChartThemeId::all() {
+                        let lbl = chart_theme_label(tid);
+                        let tr = find_visible_text(&out, lbl).unwrap_or_else(|| {
+                            panic!("{lang:?} {width}x{height}: theme '{lbl}' not visible")
+                        });
+                        assert!(dlg_rect.contains_rect(tr));
+                        if !theme_ys.iter().any(|y| (*y - tr.center().y).abs() < 4.0) {
+                            theme_ys.push(tr.center().y);
+                        }
+                    }
+                    assert_eq!(
+                        theme_ys.len(),
+                        2,
+                        "{lang:?} {width}x{height}: 8 chart themes should form 2 rows (4×2), got {} rows ({theme_ys:?})",
+                        theme_ys.len()
+                    );
+                    let opt_rect = find_visible_text(&out, last_opt_label).unwrap_or_else(|| {
+                        panic!("{lang:?} {width}x{height}: option '{last_opt_label}' not visible without scroll")
+                    });
+                    assert!(
+                        opt_rect.bottom() < ok_rect.top(),
+                        "{lang:?} {width}x{height}: option {opt_rect:?} should sit above footer {ok_rect:?}"
+                    );
+                }
+
+                // 真实指针直接点击「插入图表」，无需先滚动即可插入图表并关闭向导
+                let click_pos = ok_rect.center();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![egui::Event::PointerMoved(click_pos)],
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_chart_create_wizard(ctx),
+                );
+                for pressed in [true, false] {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events: vec![egui::Event::PointerButton {
+                                pos: click_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            }],
+                            ..Default::default()
+                        },
+                        |ctx| app.draw_chart_create_wizard(ctx),
+                    );
+                }
+                assert!(
+                    app.chart_studio.wizard.is_none(),
+                    "{lang:?} {width}x{height}@{scale}: clicking '{ok_label}' should close wizard"
+                );
+                assert_eq!(
+                    app.wb.sheet(0).charts.len(),
+                    1,
+                    "{lang:?} {width}x{height}@{scale}: clicking '{ok_label}' should insert chart"
+                );
+            }
+        }
     }
 }
