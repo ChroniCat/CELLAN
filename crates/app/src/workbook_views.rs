@@ -620,10 +620,7 @@ impl SheetApp {
         if !tiles.iter().any(|(i, _)| *i == panes.active) {
             panes.active = 3;
         }
-        let picking_formula = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let picking_formula = self.can_mouse_pick_formula_ref(false);
         if !self.chrome.dialog_modal
             && !self.chrome.palette_open
             && !self.chrome.file_menu_open

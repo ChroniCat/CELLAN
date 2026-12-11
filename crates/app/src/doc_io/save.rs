@@ -192,7 +192,11 @@ pub(crate) fn receive_host_save_with_watermark(
                     .collab
                     .synced_tables
                     .get(&(doc_uid, sh.identity))
-                    .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter)
+                    .is_some_and(|(tables, filter, hidden)| {
+                        *tables == sh.tables
+                            && *filter == sh.filter
+                            && *hidden == sh.hidden_rows
+                    })
             {
                 sh.tables_dirty = false;
                 sh.filter_dirty = false;
@@ -865,6 +869,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut active_cancel_stale_bg = false;
     let mut clear_load_incomplete = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
+    let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
         let (c, a) = host.io_mut();
         let mut export_failed = false;
@@ -896,11 +901,14 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         {
             c.tasks.save_poll_deps = Some(c.doc.calc.deps.clone());
         }
+        let prev_path_for_backup = c.wb.path.clone();
+        let uid_for_backup = *c.doc_uid;
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
             match result {
                 Ok((path, applied)) => {
+                    backup_saved.push((uid_for_backup, prev_path_for_backup, path.clone()));
                     let partial = !applied
                         && c.tasks.last_save_adoption == SaveCalcAdoption::PartialAdopted;
                     if applied || partial {
@@ -1060,9 +1068,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             {
                 doc.core.tasks.save_poll_deps = Some(doc.state.calc.deps.clone());
             }
+            let parked_prev_path = doc.core.wb.path.clone();
+            let parked_uid = doc.core.doc_uid;
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 match result {
                     Ok((path, applied)) => {
+                        backup_saved.push((parked_uid, parked_prev_path, path.clone()));
                         if new_path {
                             if let Some(source) = previous_host_path.as_deref() {
                                 H::stop_parked_doc_session_at(doc, Some(source));
@@ -1208,6 +1219,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     }
     for notice in notices_to_set {
         host.set_notice(notice);
+    }
+    for (uid, old_path, new_path) in backup_saved {
+        host.on_backup_doc_saved(uid, old_path, new_path);
     }
     let no_confirm = host.io_mut().0.workspace.tab_close_confirm.is_none();
     if let Some((uid, error)) = close_failure.filter(|_| no_confirm) {

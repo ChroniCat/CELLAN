@@ -229,7 +229,7 @@ impl SheetApp {
                 self.doc
                     .collab
                     .synced_tables
-                    .insert(key, (sh.tables.clone(), sh.filter.clone()));
+                    .insert(key, (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()));
             }
             if pre_sh.dv_ok && sh.dv_dirty {
                 self.doc.collab.synced_validations.insert(key, sh.dv.clone());
@@ -1516,7 +1516,15 @@ impl SheetApp {
                             .wb
                             .sheets
                             .iter()
-                            .map(|s| (s.tables.clone(), s.arrays.clone(), s.spilled.clone()))
+                            .map(|s| {
+                                (
+                                    s.tables.clone(),
+                                    s.arrays.clone(),
+                                    s.spilled.clone(),
+                                    s.filter.clone(),
+                                    s.hidden_rows.clone(),
+                                )
+                            })
                             .collect();
                         let all_sheets: Vec<usize> = (0..self.wb.sheets.len()).collect();
                         let canvas_guard = self.capture_canvas_ui_before_remote_mutation(
@@ -1582,13 +1590,20 @@ impl SheetApp {
                                 if self.wb.sheets[si].layout_dirty {
                                     self.mark_sheet_layout_synced(si, true);
                                 }
-                                if self.wb.sheets[si].tables_dirty || self.wb.sheets[si].filter_dirty
+                                if self.wb.sheets[si].tables_dirty
+                                    || self.wb.sheets[si].filter_dirty
                                     || !self.wb.sheets[si].tables.is_empty()
+                                    || self.wb.sheets[si].filter.is_some()
+                                    || !self.wb.sheets[si].hidden_rows.is_empty()
                                 {
                                     let sh = &self.wb.sheets[si];
                                     self.doc.collab.synced_tables.insert(
                                         (self.doc_uid, sh.identity),
-                                        (sh.tables.clone(), sh.filter.clone()),
+                                        (
+                                            sh.tables.clone(),
+                                            sh.filter.clone(),
+                                            sh.hidden_rows.clone(),
+                                        ),
                                     );
                                 }
                                 if self.wb.sheets[si].dv_dirty {
@@ -1674,10 +1689,12 @@ impl SheetApp {
                             overlay_needs_full_recalc = self.wb.names != names_before
                                 || self.wb.sheets.len() != tables_before.len()
                                 || self.wb.sheets.iter().zip(&tables_before).any(
-                                    |(s, (tables, arrays, spilled))| {
+                                    |(s, (tables, arrays, spilled, filter, hidden_rows))| {
                                         s.tables != *tables
                                             || s.arrays != *arrays
                                             || s.spilled != *spilled
+                                            || s.filter != *filter
+                                            || s.hidden_rows != *hidden_rows
                                     },
                                 );
                             self.doc.collab.shift_intro.applied_seq = seq;
@@ -2094,8 +2111,13 @@ impl SheetApp {
                     let _ = done.send(());
                 }
                 net::NetEvent::SheetMeta { site, sheet, kind, snapshot } => {
-                    if site == 0 && !snapshot && matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
-                        self.status = "该表格的筛选已变化，已恢复主持人的筛选条件".into();
+                    if site == 0 && !snapshot && kind.is_host_arbitrated_filter() {
+                        self.status = match &kind {
+                            sheetcore::sync::SheetMetaKind::TableFilter { .. } => {
+                                "该表格的筛选已变化，已恢复主持人的筛选条件".into()
+                            }
+                            _ => "工作表筛选已变化或受限，已恢复主持人的筛选状态".into(),
+                        };
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();

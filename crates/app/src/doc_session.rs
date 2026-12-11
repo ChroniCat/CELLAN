@@ -536,8 +536,14 @@ pub(crate) struct DocCollabState {
     /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
     pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64)>,
     pub(crate) synced_record_metadata: HashMap<(u64, u64), data_reorder::SharedRecordMetadata>,
-    pub(crate) synced_tables:
-        HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
+    pub(crate) synced_tables: HashMap<
+        (u64, u64),
+        (
+            Vec<sheetcore::table::Table>,
+            Option<sheetcore::sort_filter::Filter>,
+            sheetcore::layout::HiddenIndices,
+        ),
+    >,
     pub(crate) synced_validations: HashMap<(u64, u64), Vec<sheetcore::dv::DataValidation>>,
     pub(crate) synced_cf: HashMap<(u64, u64), sheetcore::cf::CfSheet>,
     pub(crate) synced_structural_meta: HashMap<(u64, u64), SharedStructuralMetadata>,

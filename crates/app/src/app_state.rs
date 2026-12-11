@@ -538,6 +538,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recovery_pw: Option<(String, String, String)>,
     pub(crate) recovery_open: Option<recovery::PendingRestore>,
     pub(crate) version_history: version_history::HistoryPanel,
+    /// 本地增量备份中心运行态（后台线程、目录缓存、定时调度与弹窗局部交互态）
+    pub(crate) backup_center: crate::backup_center::BackupCenterState,
     /// 外部链接后台全自动监控状态
     pub(crate) xlink_last_check: Option<Instant>,
     pub(crate) xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
@@ -640,9 +642,10 @@ pub(crate) struct EditorSessionState {
     pub(crate) wiz_pick_armed: bool,
     /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
     pub(crate) cse_pending: bool,
-    /// 编辑栏展开与自定义高度（底边拖拽调节 34..=220）
+    /// 编辑栏展开与自定义高度（点击展开默认自动适配公式全部内容，底边拖拽则锁定手动高度）
     pub(crate) fx_expanded: bool,
     pub(crate) fx_bar_height: f32,
+    pub(crate) fx_bar_height_manual: bool,
     /// 名称框宽度（分隔条拖拽调节 72..=260，默认 108px）
     pub(crate) name_box_w: f32,
     /// 名称框

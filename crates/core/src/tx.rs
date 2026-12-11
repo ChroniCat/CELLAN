@@ -3368,6 +3368,20 @@ impl WorkbookTx {
                         changed = true;
                     }
                 }
+                SheetMetaKind::SheetFilter {
+                    after,
+                    after_hidden,
+                    ..
+                } => {
+                    if let Some(vis_changed) = wb.apply_sheet_filter_wire(
+                        *si,
+                        after.as_deref(),
+                        after_hidden.as_deref(),
+                    ) {
+                        filter_changed |= vis_changed;
+                        changed = true;
+                    }
+                }
                 _ => {}
             }
             if changed {

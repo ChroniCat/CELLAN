@@ -2079,7 +2079,10 @@ impl SheetApp {
                         }
                         if s.table_edit.is_some() || (p.reorder_rect().is_some() && s.sheet == p.destination) {
                             let sh = self.wb.sheet(s.sheet);
-                            self.doc.collab.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
+                            self.doc.collab.synced_tables.insert(
+                                (self.doc_uid, sh.identity),
+                                (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()),
+                            );
                         }
                         if s.validations.is_some() {
                             let sh = self.wb.sheet(s.sheet);

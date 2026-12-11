@@ -314,6 +314,8 @@ pub(crate) trait StructuralOpsHost {
     fn sheet_layout_is_synced(&self, sh: &Sheet) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
     fn mark_table_filter_synced(&mut self, sheet: usize, name: &str, range: (u32, u32, u32, u32));
+    fn mark_sheet_filter_synced(&mut self, sheet: usize);
+    fn visibility_scope_for_sheet(&self, sheet: usize) -> RecalcScope;
     fn shift_collab_coordinates(&mut self, sheet: usize, op: &Structural);
 
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta>;
@@ -417,9 +419,7 @@ pub(crate) trait StructuralOpsHost {
     fn structural_updates(&self, sheet: usize, op: &Structural) -> recalc_sched::StructuralRecalc;
     fn recalc_all_and_deps_adaptive(&mut self);
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
-    fn recalc_filter_hidden(&mut self);
     fn recalc_filter_hidden_on(&mut self, sheet_idx: usize);
-    fn recalc_after_filter_visibility_change(&mut self, sheet_idx: usize);
     fn run_reorder(&mut self, rect: (u32, u32, u32, u32), operation: data_reorder::Operation);
     fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>);
     fn prepare_cloned_sheet_objects(&self, wb: &Workbook, sheet: &mut Sheet, orig_name: &str);
@@ -3585,10 +3585,29 @@ pub(crate) fn table_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -
     false
 }
 
+pub(crate) fn sheet_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -> bool {
+    let ctx = host.ctx_mut();
+    if ctx.collab.room_lost
+        || ctx.collab.in_snapshot
+        || ctx.net.is_some_and(|n| !n.is_live())
+    {
+        *ctx.status = "请等待协作连接和快照同步完成后再修改筛选".into();
+        return true;
+    }
+    if ctx.net.is_some_and(|n| !n.supports_sheet_filter_sync()) {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            "当前协作会话存在旧版本成员或宿主不支持同步工作表筛选，请升级后再试".into(),
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn block_unsynced_filter_edit(
     host: &mut impl StructuralOpsHost,
     range: grid::CellRect,
-    label: &str,
+    _label: &str,
 ) -> bool {
     let is_table_filter = {
         let ctx = host.ctx_mut();
@@ -3601,39 +3620,78 @@ pub(crate) fn block_unsynced_filter_edit(
     if is_table_filter {
         return table_filter_sync_unavailable(host);
     }
-    host.block_unsynced_guest_edit(label)
+    sheet_filter_sync_unavailable(host)
 }
 
 pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
-    let (si, range) = {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let (si, target_range, has_adv) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) else {
+        if let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) {
+            if !f.has_any_active() {
+                *ctx.status = "当前没有活动的筛选条件".into();
+                return false;
+            }
+            (si, Some(f.range), false)
+        } else if ctx.wb.has_in_place_advanced_filter(si) {
+            (si, None, true)
+        } else {
             *ctx.status = "请选择需要清除筛选条件的区域".into();
             return false;
-        };
-        if !f.has_any_active() {
-            *ctx.status = "当前没有活动的筛选条件".into();
+        }
+    };
+    if has_adv {
+        if sheet_filter_sync_unavailable(host) {
             return false;
         }
-        (si, f.range)
-    };
+        let (before_filter, before_hidden, before_filter_dirty) = {
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(si);
+            let before = (
+                sh.ordinary_filter().cloned(),
+                sh.hidden_rows.clone(),
+                sh.filter_dirty,
+            );
+            if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
+                return false;
+            }
+            before
+        };
+        if !record_sheet_filter_undo(
+            host,
+            "清除高级筛选",
+            before_filter,
+            before_hidden,
+            before_filter_dirty,
+            true,
+        ) {
+            return false;
+        }
+        *host.ctx_mut().status = "已清除高级筛选".into();
+        return true;
+    }
+    let range = target_range.expect("checked above");
     if block_unsynced_filter_edit(host, range, "清除筛选条件") {
         return false;
     }
-    let (before_hidden, before_filter) = {
-        let ctx = host.ctx_mut();
-        let before_hidden = ctx.wb.sheet(si).hidden_rows.clone();
-        let Some(filter) = ctx.wb.sheet_mut(si).filter_for_range_mut(range) else {
-            return false;
-        };
-        let before_filter = filter.clone();
-        filter.clear_all_criteria();
-        (before_hidden, before_filter)
+    let before_filter_dirty = host.ctx_mut().wb.sheet(si).filter_dirty;
+    let Some((before_filter, before_hidden, _)) =
+        host.ctx_mut().wb.clear_filter_criteria_for_range(si, range)
+    else {
+        return false;
     };
-    host.recalc_filter_hidden();
-    if !record_filter_undo_for_range(host, "清除筛选条件", Some(before_filter), before_hidden, range)
-    {
+    if !record_filter_undo_for_range(
+        host,
+        "清除筛选条件",
+        Some(before_filter),
+        before_hidden,
+        before_filter_dirty,
+        false,
+        range,
+    ) {
         return false;
     }
     *host.ctx_mut().status = "已清除筛选条件（筛选箭头保留）".into();
@@ -3645,6 +3703,8 @@ pub(crate) fn record_filter_undo_for_range(
     label: &str,
     before: Option<Filter>,
     before_hidden: HiddenIndices,
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
     range: grid::CellRect,
 ) -> bool {
     let table_info = {
@@ -3664,8 +3724,14 @@ pub(crate) fn record_filter_undo_for_range(
             })
     };
     let Some((si, name, after, after_hidden)) = table_info else {
-        record_filter_undo(host, label, before, before_hidden);
-        return true;
+        return record_sheet_filter_undo(
+            host,
+            label,
+            before,
+            before_hidden,
+            before_filter_dirty,
+            explicit_hidden,
+        );
     };
     if before == after {
         return true;
@@ -3679,9 +3745,14 @@ pub(crate) fn record_filter_undo_for_range(
         if let Some(net) = ctx.net {
             let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref());
             if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.set_table_filter(&name, range, before.clone());
-                sh.hidden_rows = before_hidden.clone();
+                ctx.wb.restore_table_filter(
+                    si,
+                    &name,
+                    range,
+                    before.clone(),
+                    before_hidden.clone(),
+                    before_filter_dirty,
+                );
                 true
             } else {
                 false
@@ -3691,10 +3762,14 @@ pub(crate) fn record_filter_undo_for_range(
         }
     };
     if broadcast_failed {
-        host.recalc_after_filter_visibility_change(si);
         *host.ctx_mut().status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
         return false;
     }
+    let recalc = if before_hidden != after_hidden {
+        host.visibility_scope_for_sheet(si)
+    } else {
+        RecalcScope::None
+    };
     host.commit_meta_tx(
         label,
         (si, range.0, range.1),
@@ -3704,8 +3779,8 @@ pub(crate) fn record_filter_undo_for_range(
             filter: Some((before, after, before_hidden, after_hidden)),
             ..Default::default()
         },
-        RecalcScope::None,
-        false,
+        recalc,
+        true,
         Vec::new(),
     );
     let has_net = host.ctx_mut().net.is_some();
@@ -3719,33 +3794,91 @@ pub(crate) fn record_filter_undo_for_range(
     true
 }
 
-/// 统一可撤销筛选事务：记录 `MetaEdit::filter` 供 Ctrl+Z 恢复筛选条件与隐藏行。
-pub(crate) fn record_filter_undo(
+/// 统一可撤销工作表筛选事务：同步普通自动筛选或原地高级筛选、失败时原子回滚并记录 `MetaEdit::filter`。
+pub(crate) fn record_sheet_filter_undo(
     host: &mut impl StructuralOpsHost,
     label: &str,
     before_filter: Option<Filter>,
     before_hidden: HiddenIndices,
-) {
+    before_filter_dirty: bool,
+    explicit_hidden: bool,
+) -> bool {
     let (si, sel, after_filter, after_hidden) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
-        (si, *ctx.sel, sh.filter.clone(), sh.hidden_rows.clone())
+        (
+            si,
+            *ctx.sel,
+            sh.ordinary_filter().cloned(),
+            sh.hidden_rows.clone(),
+        )
     };
-    if before_filter != after_filter || before_hidden != after_hidden {
-        host.commit_meta_tx(
-            label,
-            (si, sel.0, sel.1),
-            MetaEdit {
-                sheet: si,
-                filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-                ..Default::default()
-            },
-            RecalcScope::None,
-            false,
-            Vec::new(),
-        );
+    let vis_changed = before_hidden != after_hidden;
+    if before_filter == after_filter && !vis_changed {
+        return true;
     }
+    let shared = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let send_failed = {
+        let ctx = host.ctx_mut();
+        if let Some(net) = ctx.net {
+            let change = if explicit_hidden {
+                SheetMetaKind::sheet_filter_with_hidden(
+                    before_filter.as_ref(),
+                    after_filter.as_ref(),
+                    Some(&before_hidden),
+                    Some(&after_hidden),
+                )
+            } else {
+                SheetMetaKind::sheet_filter(before_filter.as_ref(), after_filter.as_ref())
+            };
+            if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
+                ctx.wb.restore_sheet_filter(
+                    si,
+                    before_filter.clone(),
+                    before_hidden.clone(),
+                    before_filter_dirty,
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if send_failed {
+        *host.ctx_mut().status = "工作表筛选未能同步，已保留原状态。请检查连接或缩小筛选范围".into();
+        return false;
+    }
+    let recalc = if vis_changed {
+        host.visibility_scope_for_sheet(si)
+    } else {
+        RecalcScope::None
+    };
+    host.commit_meta_tx(
+        label,
+        (si, sel.0, sel.1),
+        MetaEdit {
+            sheet: si,
+            filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
+            filter_hidden_explicit: explicit_hidden,
+            ..Default::default()
+        },
+        recalc,
+        true,
+        Vec::new(),
+    );
+    let has_net = host.ctx_mut().net.is_some();
+    if has_net {
+        host.mark_sheet_filter_synced(si);
+        if shared && delegated {
+            let ctx = host.ctx_mut();
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+    }
+    true
 }
 
 /// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
@@ -3779,39 +3912,69 @@ pub(crate) fn filter_match_summary_for_range(
 
 /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
 pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
-    let before = {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let (si, target_range, has_adv) = {
         let ctx = host.ctx_mut();
-        match selected_filter(ctx.wb, *ctx.sheet_idx, *ctx.sel).cloned() {
-            Some(f) => f,
-            None => {
-                *ctx.status = "请选择需要关闭筛选的区域".into();
-                return false;
-            }
+        let si = *ctx.sheet_idx;
+        if let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) {
+            (si, Some(f.range), false)
+        } else if ctx.wb.has_in_place_advanced_filter(si) {
+            (si, None, true)
+        } else {
+            *ctx.status = "请选择需要关闭筛选的区域".into();
+            return false;
         }
     };
-    let range = before.range;
+    if has_adv {
+        if sheet_filter_sync_unavailable(host) {
+            return false;
+        }
+        let (before_filter, before_hidden, before_filter_dirty) = {
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(si);
+            let before = (
+                sh.ordinary_filter().cloned(),
+                sh.hidden_rows.clone(),
+                sh.filter_dirty,
+            );
+            if ctx.wb.clear_in_place_advanced_filter(si).is_none() {
+                return false;
+            }
+            before
+        };
+        if !record_sheet_filter_undo(
+            host,
+            "关闭高级筛选",
+            before_filter,
+            before_hidden,
+            before_filter_dirty,
+            true,
+        ) {
+            return false;
+        }
+        *host.ctx_mut().status = "已清除高级筛选".into();
+        return true;
+    }
+    let range = target_range.expect("checked above");
     if block_unsynced_filter_edit(host, range, "关闭筛选") {
         return false;
     }
-    let before_hidden = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-        let before_hidden = sh.hidden_rows.clone();
-        if let Some(name) = sh
-            .tables
-            .iter()
-            .find(|t| t.filter_range() == Some(range))
-            .map(|t| t.name.clone())
-        {
-            sh.set_table_filter(&name, range, None);
-        } else {
-            sh.filter = None;
-            sh.filter_dirty = true;
-        }
-        before_hidden
+    let before_filter_dirty = host.ctx_mut().wb.sheet(si).filter_dirty;
+    let Some((before, before_hidden, _)) = host.ctx_mut().wb.disable_filter_for_range(si, range)
+    else {
+        return false;
     };
-    host.recalc_filter_hidden();
-    if !record_filter_undo_for_range(host, "关闭筛选", Some(before), before_hidden, range) {
+    if !record_filter_undo_for_range(
+        host,
+        "关闭筛选",
+        Some(before),
+        before_hidden,
+        before_filter_dirty,
+        false,
+        range,
+    ) {
         return false;
     }
     *host.ctx_mut().status = "已关闭筛选（箭头已移除）".into();
@@ -3820,19 +3983,45 @@ pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
 
 /// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
 pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
-    {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return false;
+    }
+    let si = {
         let ctx = host.ctx_mut();
-        if ctx.wb.sheet(*ctx.sheet_idx).filters().next().is_none() {
+        let si = *ctx.sheet_idx;
+        if ctx.wb.sheet(si).filters().next().is_none() {
             *ctx.status = "当前工作表没有筛选".into();
             return false;
         }
+        si
+    };
+    if sheet_filter_sync_unavailable(host) {
+        return false;
     }
-    host.recalc_filter_hidden();
-    let ctx = host.ctx_mut();
-    let n = ctx.wb.sheet(*ctx.sheet_idx).hidden_rows.len();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已重新应用筛选：隐藏 {n} 行");
+    let (before_filter, before_hidden, before_filter_dirty, n, vis_changed) = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        let before_filter = sh.ordinary_filter().cloned();
+        let before_hidden = sh.hidden_rows.clone();
+        let before_filter_dirty = sh.filter_dirty;
+        let Some((n, vis_changed)) = ctx.wb.reapply_sheet_filters(si) else {
+            return false;
+        };
+        (before_filter, before_hidden, before_filter_dirty, n, vis_changed)
+    };
+    if vis_changed
+        && !record_sheet_filter_undo(
+            host,
+            "重新应用筛选",
+            before_filter,
+            before_hidden,
+            before_filter_dirty,
+            true,
+        )
+    {
+        return false;
+    }
+    *host.ctx_mut().status = format!("已重新应用筛选：隐藏 {n} 行");
     true
 }
 
@@ -3884,21 +4073,30 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             if block_unsynced_filter_edit(host, range, "启用表格筛选") {
                 return;
             }
-            let before_hidden = {
+            let (before_filter_dirty, before_hidden) = {
                 let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-                let before_hidden = sh.hidden_rows.clone();
-                let f = Filter::new(range.0, range.1, range.2, range.3);
-                sh.set_table_filter(&name, range, Some(f));
-                before_hidden
+                let si = *ctx.sheet_idx;
+                let dirty = ctx.wb.sheet(si).filter_dirty;
+                let Some(bh) = ctx.wb.start_table_filter(si, &name, range) else {
+                    return;
+                };
+                (dirty, bh)
             };
-            if !record_filter_undo_for_range(host, "启用表格筛选", None, before_hidden, range) {
+            if !record_filter_undo_for_range(
+                host,
+                "启用表格筛选",
+                None,
+                before_hidden,
+                before_filter_dirty,
+                false,
+                range,
+            ) {
                 return;
             }
             *host.ctx_mut().status = format!("已启用表格 {name} 的筛选");
         }
         StartKind::EnableSheet(si, sel, sel_end) => {
-            if host.block_unsynced_guest_edit("自动筛选") {
+            if sheet_filter_sync_unavailable(host) {
                 return;
             }
             if host.cell_in_any_pivot(si, sel.0, sel.1) {
@@ -3921,30 +4119,33 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
                 *host.ctx_mut().status = "区域太小，无法筛选".into();
                 return;
             }
-            let (before_filter, before_hidden) = {
+            let (before_filter, before_hidden, before_filter_dirty, was_adv) = {
                 let ctx = host.ctx_mut();
-                let sheet = ctx.wb.sheet_mut(*ctx.sheet_idx);
-                if sheet.tables.iter().any(|t| {
-                    let (a, b, d, e) = t.range;
-                    a <= r2 && b <= c2 && d >= r1 && e >= c1
-                }) {
+                if ctx.wb.sheet(si).overlaps_any_table((r1, c1, r2, c2)) {
                     *ctx.status = "普通筛选区域不能与已有表格重叠".into();
                     return;
                 }
-                sheet.separate_table_filter();
-                let before_filter = sheet.filter.clone();
-                let before_hidden = sheet.hidden_rows.clone();
-                sheet.filter = Some(Filter::new(r1, c1, r2, c2));
-                sheet.filter_dirty = true;
-                (before_filter, before_hidden)
+                let before_filter_dirty = ctx.wb.sheet(si).filter_dirty;
+                let was_adv = ctx.wb.has_in_place_advanced_filter(si);
+                let Some((before_filter, before_hidden, _)) =
+                    ctx.wb.start_ordinary_filter(si, (r1, c1, r2, c2))
+                else {
+                    return;
+                };
+                (before_filter, before_hidden, before_filter_dirty, was_adv)
             };
-            host.recalc_filter_hidden();
-            record_filter_undo(host, "启用自动筛选", before_filter, before_hidden);
+            if !record_sheet_filter_undo(
+                host,
+                "启用自动筛选",
+                before_filter,
+                before_hidden,
+                before_filter_dirty,
+                was_adv,
+            ) {
+                return;
+            }
             host.clear_notice_tag("filter_err");
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            *ctx.status = "已启用筛选：点表头的箭头选择要显示的值".into();
+            *host.ctx_mut().status = "已启用筛选：点表头的箭头选择要显示的值".into();
         }
     }
 }
@@ -3996,6 +4197,15 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     }
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
     if next_changes_table_filter && table_filter_sync_unavailable(host) {
+        return false;
+    }
+    let next_changes_sheet_filter = host.ctx_mut().undo.next_changes_sheet_filter(redo);
+    if next_changes_sheet_filter && sheet_filter_sync_unavailable(host) {
+        return false;
+    }
+    if (next_changes_table_filter || next_changes_sheet_filter)
+        && host.prot_denied(ProtOp::AutoFilter, "使用自动筛选")
+    {
         return false;
     }
     if redo {
@@ -4474,6 +4684,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
         }
         for (sheet, kind) in meta_sync {
+            let is_sheet_filter = matches!(&kind, SheetMetaKind::SheetFilter { .. });
             let table = match &kind {
                 SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
                 _ => None,
@@ -4482,9 +4693,17 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             let sent = ctx.net.is_some_and(|net| {
                 ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
             });
-            if sent && let Some((name, range)) = table {
-                host.mark_table_filter_synced(sheet, &name, range);
-                if was_shared_only && delegated {
+            if sent {
+                let is_table_filter = if let Some((name, range)) = table {
+                    host.mark_table_filter_synced(sheet, &name, range);
+                    true
+                } else {
+                    if is_sheet_filter {
+                        host.mark_sheet_filter_synced(sheet);
+                    }
+                    false
+                };
+                if (is_table_filter || is_sheet_filter) && was_shared_only && delegated {
                     let ctx = host.ctx_mut();
                     ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
                 }
@@ -4759,10 +4978,103 @@ pub(crate) fn shrink_selection_edge(
     target
 }
 
-/// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算）
+pub(crate) const MAX_FREEZE_ROWS: u32 = 200;
+pub(crate) const MAX_FREEZE_COLS: u32 = 50;
+
+/// 当前视图生效的冻结行列数（页面视图下冻结关闭，与 `grid::draw_grid_contents` 保持同一真源）。
+#[inline]
+pub(crate) fn effective_freeze_panes(view_mode: u8, freeze: Option<(u32, u32)>) -> (u32, u32) {
+    if view_mode != 0 {
+        (0, 0)
+    } else {
+        let (fy, fx) = freeze.unwrap_or((0, 0));
+        (fy.min(MAX_FREEZE_ROWS), fx.min(MAX_FREEZE_COLS))
+    }
+}
+
+/// 按与 `grid::draw_grid_contents` 相同的规则计算列标总高（含列大纲轨道）。
+#[inline]
+pub(crate) fn effective_header_height(show_headings: bool, col_gutter_h: f32) -> f32 {
+    if show_headings {
+        col_gutter_h + HEAD_H
+    } else {
+        0.0
+    }
+}
+
+/// 按与 `grid::draw_grid_contents` 相同的规则计算行号列总宽（含大行号自适应与行大纲轨道）。
+#[inline]
+pub(crate) fn effective_header_width(
+    show_headings: bool,
+    row_gutter_w: f32,
+    last_vis_row: u32,
+) -> f32 {
+    if show_headings {
+        ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + row_gutter_w
+    } else {
+        0.0
+    }
+}
+
+/// 计算让正文区间 `[span_start, span_end]` 完整落在扣除冻结区后的正文视口
+/// `[frozen_extent + scroll, view_extent + scroll]` 内的新滚动偏移。
+///
+/// 关键不变量：
+/// - 只要 `span_start < frozen_extent + scroll`（目标被冻结区遮挡或在冻结区之上/左），立即对齐到冻结线后沿
+///   `(span_start - frozen_extent).max(0.0)`；
+/// - 当目标在视口底/右之外，若正文剩余可视区装不下目标（例如大冻结区 + 宽列/高行/合并格），
+///   优先对齐目标起点到冻结线后沿，确保目标左上角绝不被冻结单元格挡住；
+/// - 目标能装下时贴齐底/右沿，同时以 `align_start` 上限防御浮点舍入越过冻结线。
+#[inline]
+pub(crate) fn scroll_offset_for_span(
+    scroll: f32,
+    view_extent: f32,
+    frozen_extent: f32,
+    span_start: f32,
+    span_end: f32,
+) -> f32 {
+    let scroll = scroll.max(0.0);
+    let vis_start = frozen_extent + scroll;
+    let vis_end = view_extent + scroll;
+    let body_extent = view_extent - frozen_extent;
+    let span_size = (span_end - span_start).max(0.0);
+    let align_start = (span_start - frozen_extent).max(0.0);
+    if span_start < vis_start {
+        align_start
+    } else if span_end > vis_end {
+        if body_extent <= 0.0 || span_size > body_extent {
+            align_start
+        } else {
+            (span_end - view_extent).max(0.0).min(align_start)
+        }
+    } else {
+        scroll
+    }
+}
+
+#[inline]
+fn effective_data_extent(avail_extent: f32, head_extent: f32, fallback: f32) -> f32 {
+    if avail_extent > head_extent {
+        (avail_extent - head_extent).max(1.0)
+    } else {
+        fallback
+    }
+}
+
+/// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算；单格选中合并单元格时按合并范围整体展示并避开冻结区）。
 pub(crate) fn ensure_visible(host: &mut impl StructuralOpsHost) {
-    let (r, c) = *host.ctx_mut().sel;
-    ensure_cell_visible(host, r, c);
+    let (sel, sel_end) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sel, *ctx.sel_end)
+    };
+    if sel == sel_end
+        && let Some((mr1, mc1, mr2, mc2)) = host.merge_rect_at(sel.0, sel.1)
+    {
+        ensure_row_span_visible(host, mr1, mr2);
+        ensure_col_span_visible(host, mc1, mc2);
+        return;
+    }
+    ensure_cell_visible(host, sel.0, sel.1);
 }
 
 /// 让指定单元格 `(r, c)` 留在可视范围内（Shift+方向扩选时追踪 `sel_end`）。
@@ -4773,60 +5085,96 @@ pub(crate) fn ensure_cell_visible(host: &mut impl StructuralOpsHost, r: u32, c: 
 
 /// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
 pub(crate) fn ensure_row_visible(host: &mut impl StructuralOpsHost, r: u32) {
+    ensure_row_span_visible(host, r, r);
+}
+
+fn ensure_row_span_visible(host: &mut impl StructuralOpsHost, r1: u32, r2: u32) {
     let (_, rows) = host.view_axes();
+    let outline = outline_groups(host);
     let ctx = host.ctx_mut();
     *ctx.scroll_target = None;
-    let view_h = (ctx.last_view.y - HEAD_H).max(44.0);
-    let top = rows.pos(r);
-    let bot = top + rows.size(r);
-    if top < ctx.view.scroll.y {
-        ctx.view.scroll.y = top;
-    } else if bot > ctx.view.scroll.y + view_h {
-        ctx.view.scroll.y = bot - view_h;
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    let (fy, _) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+    if fy > 0 && r1 < fy {
+        return;
     }
+    let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+    let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+    let view_h = effective_data_extent(ctx.last_view.y, head_h, 44.0);
+    let frozen_h = rows.pos(fy);
+    let top = rows.pos(r1);
+    let bot = rows.pos(r2) + rows.size(r2);
+    ctx.view.scroll.y = scroll_offset_for_span(ctx.view.scroll.y, view_h, frozen_h, top, bot);
 }
 
 /// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
 pub(crate) fn ensure_col_visible(host: &mut impl StructuralOpsHost, c: u32) {
-    let (cols, _) = host.view_axes();
-    let ctx = host.ctx_mut();
-    *ctx.scroll_target = None;
-    let view_w = (ctx.last_view.x - HEAD_W).max(64.0);
-    let left = cols.pos(c);
-    let right = left + cols.size(c);
-    if left < ctx.view.scroll.x {
-        ctx.view.scroll.x = left;
-    } else if right > ctx.view.scroll.x + view_w {
-        ctx.view.scroll.x = right - view_w;
-    }
+    ensure_col_span_visible(host, c, c);
 }
 
-/// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
-pub(crate) fn visible_page_rows(rows: &Axis, last_view_y: f32, scroll_y: f32) -> u32 {
-    let view_h = (last_view_y - HEAD_H).max(44.0);
-    let start = rows.index_at(scroll_y);
+fn ensure_col_span_visible(host: &mut impl StructuralOpsHost, c1: u32, c2: u32) {
+    let (cols, rows) = host.view_axes();
+    let outline = outline_groups(host);
+    let ctx = host.ctx_mut();
+    *ctx.scroll_target = None;
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    let (_, fx) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+    if fx > 0 && c1 < fx {
+        return;
+    }
+    let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+    let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+    let last_vis_row =
+        rows.index_at((ctx.view.scroll.y + ctx.last_view.y - head_h).max(0.0)) + 1;
+    let head_w = effective_header_width(ctx.view.show_headings, om.row_gutter_w, last_vis_row);
+    let view_w = effective_data_extent(ctx.last_view.x, head_w, 64.0);
+    let frozen_w = cols.pos(fx);
+    let left = cols.pos(c1);
+    let right = cols.pos(c2) + cols.size(c2);
+    ctx.view.scroll.x = scroll_offset_for_span(ctx.view.scroll.x, view_w, frozen_w, left, right);
+}
+
+/// 当前视口实际可见的正文数据行数（扣除表头与冻结行并跳过隐藏行；含底部部分可见行）。
+pub(crate) fn visible_body_page_rows(
+    rows: &Axis,
+    last_view_y: f32,
+    head_h: f32,
+    frozen_h: f32,
+    fy: u32,
+    scroll_y: f32,
+) -> u32 {
+    let view_h = effective_data_extent(last_view_y, head_h, 44.0);
+    let vis_end = scroll_y + view_h;
+    if frozen_h + scroll_y >= vis_end {
+        return 1;
+    }
+    let start = rows.index_at(frozen_h + scroll_y).max(fy);
     let n = rows
         .visible_indices(start..1_048_576)
-        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take_while(|&r| rows.pos(r) < vis_end)
         .take(8192)
         .count() as u32;
     n.max(1)
 }
 
-/// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
-pub(crate) fn visible_page_bounds(
+/// 当前视口首/末可见正文数据行；和活动格无关，用来按原视口边界翻页。
+pub(crate) fn visible_body_page_bounds(
     rows: &Axis,
     last_view_y: f32,
+    head_h: f32,
+    frozen_h: f32,
+    fy: u32,
     scroll_y: f32,
     fallback_row: u32,
 ) -> (u32, u32) {
-    let view_h = (last_view_y - HEAD_H).max(44.0);
-    let start = rows.index_at(scroll_y);
+    let view_h = effective_data_extent(last_view_y, head_h, 44.0);
+    let vis_end = scroll_y + view_h;
+    let start = rows.index_at(frozen_h + scroll_y).max(fy);
     let mut first = None;
     let mut last = fallback_row;
     for r in rows
         .visible_indices(start..1_048_576)
-        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take_while(|&r| rows.pos(r) < vis_end)
         .take(8192)
     {
         first.get_or_insert(r);
@@ -4839,19 +5187,27 @@ pub(crate) fn visible_page_bounds(
 /// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
 pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: bool) {
     let (_, rows) = host.view_axes();
-    let (sel, sel_end, last_view_y, scroll_y) = {
+    let outline = outline_groups(host);
+    let (sel, sel_end, last_view_y, scroll_y, fy, head_h) = {
         let ctx = host.ctx_mut();
-        (*ctx.sel, *ctx.sel_end, ctx.last_view.y, ctx.view.scroll.y)
+        let sh = ctx.wb.sheet(*ctx.sheet_idx);
+        let (fy, _) = effective_freeze_panes(ctx.view.view_mode, sh.freeze);
+        let om =
+            grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
+        let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
+        (*ctx.sel, *ctx.sel_end, ctx.last_view.y, ctx.view.scroll.y, fy, head_h)
     };
+    let frozen_h = rows.pos(fy);
     let whole_cols = extend && sel.0 == 0 && sel_end.0 == MAX_ROWS - 1;
     if whole_cols {
         return;
     }
     let whole_rows = extend && sel.1 == 0 && sel_end.1 == MAX_COLS - 1;
-    let step = visible_page_rows(&rows, last_view_y, scroll_y)
+    let step = visible_body_page_rows(&rows, last_view_y, head_h, frozen_h, fy, scroll_y)
         .saturating_sub(1)
         .max(1);
-    let (first, _last) = visible_page_bounds(&rows, last_view_y, scroll_y, sel.0);
+    let (first, _last) =
+        visible_body_page_bounds(&rows, last_view_y, head_h, frozen_h, fy, scroll_y, sel.0);
     let (mut r, c) = if extend { sel_end } else { sel };
     let mut moved = 0u32;
     for _ in 0..step {
@@ -4895,12 +5251,12 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
             let mut top = first;
             for _ in 0..moved {
                 let nt = axis_step_visible(&rows, top, 1_048_575, down);
-                if nt == top {
+                if nt == top || (!down && nt < fy) {
                     break;
                 }
                 top = nt;
             }
-            ctx.view.scroll.y = rows.pos(top);
+            ctx.view.scroll.y = (rows.pos(top.max(fy)) - frozen_h).max(0.0);
         }
     }
     if extend {
@@ -5848,6 +6204,10 @@ mod tests {
 
         fn mark_sheet_layout_synced(&mut self, _si: usize, _ok: bool) {}
         fn mark_table_filter_synced(&mut self, _sheet: usize, _name: &str, _range: (u32, u32, u32, u32)) {}
+        fn mark_sheet_filter_synced(&mut self, _sheet: usize) {}
+        fn visibility_scope_for_sheet(&self, _sheet: usize) -> RecalcScope {
+            RecalcScope::None
+        }
         fn shift_collab_coordinates(&mut self, _sheet: usize, _op: &Structural) {}
 
         fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta> {
@@ -6043,9 +6403,7 @@ mod tests {
             sheetcore::formula::recalc_all(&mut self.wb);
         }
 
-        fn recalc_filter_hidden(&mut self) {}
         fn recalc_filter_hidden_on(&mut self, _sheet_idx: usize) {}
-        fn recalc_after_filter_visibility_change(&mut self, _sheet_idx: usize) {}
         fn run_reorder(&mut self, _rect: (u32, u32, u32, u32), _op: data_reorder::Operation) {}
         fn open_data_dlg_with_col(&mut self, _tab: u8, _preferred_col: Option<u32>) {}
 
@@ -6279,5 +6637,146 @@ mod tests {
         delete_sheet(&mut host, 3);
         assert!(host.delete_sheet_confirm.as_ref().is_some_and(|d| d.chart_count == 1));
         cancel_delete_sheet(&mut host);
+    }
+
+    #[test]
+    fn ensure_visible_and_page_move_respect_large_frozen_panes_merges_and_headers() {
+        // 1. Pure formula invariants across all branches
+        // Blind spot [scroll, scroll + frozen): previously ignored, now aligns to freeze seam
+        assert_eq!(scroll_offset_for_span(200.0, 600.0, 300.0, 390.0, 420.0), 90.0);
+        // Scrolling back past freeze seam: previously set scroll = span_start (buried under freeze)
+        assert_eq!(scroll_offset_for_span(1000.0, 600.0, 300.0, 360.0, 390.0), 60.0);
+        // Partially clipped by freeze seam
+        assert_eq!(scroll_offset_for_span(120.0, 600.0, 300.0, 400.0, 460.0), 100.0);
+        // Normal downward scroll fits inside body (body = 300 >= 30)
+        assert_eq!(scroll_offset_for_span(0.0, 600.0, 300.0, 1200.0, 1230.0), 630.0);
+        // Oversized target taller than remaining body (350 > 200): align leading edge to freeze seam
+        assert_eq!(scroll_offset_for_span(0.0, 600.0, 400.0, 1000.0, 1350.0), 600.0);
+        // Degenerate viewport where frozen >= view: still aligns leading edge safely (non-negative)
+        assert_eq!(scroll_offset_for_span(50.0, 300.0, 400.0, 500.0, 520.0), 100.0);
+        // Already fully visible in body: idempotent
+        assert_eq!(scroll_offset_for_span(200.0, 600.0, 300.0, 520.0, 560.0), 200.0);
+
+        // 2. Host integration: large frozen rows & columns, merges, outline headers, headings off, page mode
+        let mut host = MockStructuralHost::new();
+        host.last_view = Vec2::new(800.0, 600.0);
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.rows.set_default(20.0);
+            sh.cols.set_default(80.0);
+            // Large frozen header block: 10 rows (~340px tall) + 5 cols (~460px wide)
+            sh.freeze = Some((10, 5));
+            for r in 0..10 {
+                sh.rows.set(r, 34.0);
+            }
+            for c in 0..5 {
+                sh.cols.set(c, 92.0);
+            }
+            // Oversized body row & col larger than remaining body viewport
+            sh.rows.set(40, 300.0);
+            sh.cols.set(18, 400.0);
+            // Body merge block (rows 20..=23 = 80px, cols 8..=10 = 240px)
+            sh.merges.push((20, 8, 23, 10));
+            // Oversized body merge block (rows 50..=64 = 300px, cols 20..=24 = 400px)
+            sh.merges.push((50, 20, 64, 24));
+        }
+
+        let (cols, rows) = host.view_axes();
+        let frozen_h = rows.pos(10); // 340.0
+        let frozen_w = cols.pos(5); // 460.0
+        assert!((frozen_h - 340.0).abs() < 0.01);
+        assert!((frozen_w - 460.0).abs() < 0.01);
+
+        // 2a. Target in frozen blind spot [scroll, scroll + frozen)
+        host.view.scroll = Vec2::new(200.0, 200.0);
+        host.sel = (12, 6);
+        host.sel_end = (12, 6);
+        ensure_visible(&mut host);
+        assert!(
+            (host.view.scroll.y - (rows.pos(12) - frozen_h)).abs() < 0.01,
+            "row 12 in blind spot must scroll out from under frozen rows: scroll.y={}",
+            host.view.scroll.y
+        );
+        assert!(
+            (host.view.scroll.x - (cols.pos(6) - frozen_w)).abs() < 0.01,
+            "col 6 in blind spot must scroll out from under frozen cols: scroll.x={}",
+            host.view.scroll.x
+        );
+
+        // 2b. Scrolling back from far away to right after freeze seam must NOT bury cell under freeze
+        host.view.scroll = Vec2::new(1500.0, 1500.0);
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll.y, 0.0);
+        assert_eq!(host.view.scroll.x, 0.0);
+
+        // 2c. Target inside frozen pane must leave body scroll untouched on the frozen axis
+        host.view.scroll = Vec2::new(600.0, 700.0);
+        host.sel = (3, 2);
+        host.sel_end = (3, 2);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll, Vec2::new(600.0, 700.0));
+
+        // Mixed: row frozen (3 < 10), col in body blind spot (6 >= 5)
+        host.view.scroll = Vec2::new(200.0, 700.0);
+        host.sel = (3, 6);
+        host.sel_end = (3, 6);
+        ensure_visible(&mut host);
+        assert_eq!(host.view.scroll.y, 700.0, "frozen row must not disturb vertical scroll");
+        assert!((host.view.scroll.x - (cols.pos(6) - frozen_w)).abs() < 0.01);
+
+        // 2d. Oversized cell (row 40 = 300px > body_h = 241px, col 18 = 400px > body_w = 311px)
+        // must align leading edge to freeze seam instead of hiding top/left behind frozen pane
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (40, 18);
+        host.sel_end = (40, 18);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - (rows.pos(40) - frozen_h)).abs() < 0.01);
+        assert!((host.view.scroll.x - (cols.pos(18) - frozen_w)).abs() < 0.01);
+
+        // 2e. Merged cell that fits inside body (20..=23, 8..=10) becomes completely visible
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (20, 8);
+        host.sel_end = (20, 8);
+        ensure_visible(&mut host);
+        let view_h = 600.0 - HEAD_H;
+        let view_w = 800.0 - HEAD_W;
+        assert!(rows.pos(20) >= frozen_h + host.view.scroll.y - 0.01);
+        assert!(rows.pos(24) <= view_h + host.view.scroll.y + 0.01);
+        assert!(cols.pos(8) >= frozen_w + host.view.scroll.x - 0.01);
+        assert!(cols.pos(11) <= view_w + host.view.scroll.x + 0.01);
+
+        // Oversized merge (50..=64, 20..=24) aligns top-left anchor to freeze seam
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (50, 20);
+        host.sel_end = (50, 20);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - (rows.pos(50) - frozen_h)).abs() < 0.01);
+        assert!((host.view.scroll.x - (cols.pos(20) - frozen_w)).abs() < 0.01);
+
+        // 2f. PageDown/PageUp with large frozen rows pages by visible body rows and keeps target unoccluded
+        host.view.scroll = Vec2::ZERO;
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        page_move(&mut host, true, false);
+        let after_pgdn_row = host.sel.0;
+        assert!(after_pgdn_row > 10 && after_pgdn_row < 30, "step should match body height, got {after_pgdn_row}");
+        assert!(
+            rows.pos(after_pgdn_row) >= frozen_h + host.view.scroll.y - 0.01,
+            "PageDown destination must not be covered by frozen rows"
+        );
+        page_move(&mut host, false, false);
+        assert_eq!(host.sel.0, 10, "PageUp must return to first body row cleanly");
+        assert_eq!(host.view.scroll.y, 0.0);
+
+        // 2g. Page mode disables freeze panes (matching grid::draw_grid_contents)
+        host.view.view_mode = 1;
+        host.view.scroll = Vec2::new(1000.0, 1000.0);
+        host.sel = (10, 5);
+        host.sel_end = (10, 5);
+        ensure_visible(&mut host);
+        assert!((host.view.scroll.y - rows.pos(10)).abs() < 0.01);
+        assert!((host.view.scroll.x - cols.pos(5)).abs() < 0.01);
     }
 }

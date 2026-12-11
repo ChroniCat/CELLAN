@@ -928,7 +928,7 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
 
     let port = host.net.as_ref().unwrap().port;
     let pw = info.secret.clone();
-    let handshake_gen4 = move |site: u32| {
+    let handshake_peer = move |site: u32, proto_gen: u16, min_gen: u16| {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut w = stream.try_clone().unwrap();
@@ -941,10 +941,10 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         let rk = sheetcore::wire::RoomKey::derive(&pw, &room_salt);
         let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
         let hello = json!({
-            "t": "Hello", "site": site, "name": format!("Gen4Peer{site}"), "doc": "interop.xlsx",
-            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g4-{site}"),
-            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            "min_protocol_gen": 3,
+            "t": "Hello", "site": site, "name": format!("Gen{proto_gen}Peer{site}"), "doc": "interop.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g{proto_gen}-{site}"),
+            "protocol_gen": proto_gen,
+            "min_protocol_gen": min_gen,
             "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
             "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
             "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
@@ -962,17 +962,38 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         (stream, resp)
     };
 
-    let jh = std::thread::spawn({
-        let f = handshake_gen4.clone();
-        move || f(20)
+    // Retired Gen 4 peer (< PROTOCOL_GEN_MIN_SUPPORTED = 5) is denied immediately at handshake.
+    let jh_gen4 = std::thread::spawn({
+        let f = handshake_peer.clone();
+        move || f(19, 4, 3)
     });
-    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 handshake", |_| jh.is_finished());
-    let (gen4_stream, welcome) = jh.join().unwrap();
+    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 handshake denial", |_| jh_gen4.is_finished());
+    let (_, denied_gen4) = jh_gen4.join().unwrap();
+    assert_eq!(denied_gen4["t"], "Denied", "{denied_gen4}");
+    assert!(
+        denied_gen4["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("升级"),
+        "expected upgrade guidance on Gen 4 handshake denial: {denied_gen4}"
+    );
+
+    // Gen 5 (PROTOCOL_GEN_MIN_SUPPORTED) peer joins cleanly and keeps CanvasObjects enabled
+    // (Gen 5 supports CanvasObjects!), while Gen 6 sheet-filter sync is gated until Gen 5 leaves.
+    let jh = std::thread::spawn({
+        let f = handshake_peer.clone();
+        move || f(20, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 4)
+    });
+    poll_until(&mut [&mut host, &mut guest5], "wait Gen 5 handshake", |_| jh.is_finished());
+    let (gen5_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host disables canvas_object_tx while Gen 4 peer is online",
-        |p| !p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
+        "host keeps canvas_object_tx enabled while gating Gen 6 sheet filter for Gen 5 peer",
+        |p| {
+            p[0].net.as_ref().unwrap().supports_canvas_object_tx()
+                && !p[0].net.as_ref().unwrap().supports_sheet_filter_sync()
+        },
     );
 
     let tb_patch = CanvasObjectsPatch::prepare_textboxes(
@@ -987,45 +1008,18 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         "插入形状",
     )
     .unwrap();
-    // Host is refused locally with upgrade guidance.
-    let host_err = host
-        .submit_canvas_objects_in_room(tb_patch.clone())
-        .expect_err("host must gate CanvasObjectsPatch while Gen 4 peer is online");
-    assert!(host_err.contains("升级"), "unexpected host error: {host_err}");
-    // Guest5 request is refused by host with upgrade guidance.
-    guest5.submit_canvas_objects_in_room(tb_patch.clone()).unwrap();
-    poll_until(
-        &mut [&mut host, &mut guest5],
-        "guest5 canvas patch rejected by host while Gen 4 peer online",
-        |p| {
-            !p[1].net.as_ref().unwrap().pending_structure()
-                && p[1].status.contains("旧版本客户端")
-        },
-    );
-
-    // Gen 4 leaves -> CanvasObjectsPatch commits -> Gen 4 rejoin is DENIED.
-    drop(gen4_stream);
-    poll_until(
-        &mut [&mut host, &mut guest5],
-        "host re-enables canvas_object_tx after Gen 4 leaves",
-        |p| p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
-    );
+    // CanvasObjects commits cleanly with Gen 5 peer online!
     host.submit_canvas_objects_in_room(tb_patch).unwrap();
     poll_until(
         &mut [&mut host, &mut guest5],
-        "canvas patch commits after Gen 4 leaves",
+        "canvas patch commits while Gen 5 peer is online",
         |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
     );
-    let jh2 = std::thread::spawn(move || handshake_gen4(21));
-    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 rejoin denial", |_| jh2.is_finished());
-    let (_, denied) = jh2.join().unwrap();
-    assert_eq!(denied["t"], "Denied", "{denied}");
-    assert!(
-        denied["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("升级客户端"),
-        "expected upgrade guidance on Gen 4 rejoin denial: {denied}"
+    drop(gen5_stream);
+    poll_until(
+        &mut [&mut host, &mut guest5],
+        "host re-enables sheet_filter_sync after Gen 5 leaves",
+        |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
 
     guest5.leave_session();

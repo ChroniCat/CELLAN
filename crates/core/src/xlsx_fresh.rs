@@ -742,7 +742,10 @@ fn build_fresh_package_xmls(
         let manual_hidden: BTreeMap<String, Vec<(u32, u32)>> = wb
             .sheets
             .iter()
-            .filter(|s| !s.hidden_rows_user.is_empty())
+            .filter(|s| {
+                !s.hidden_rows_user.is_empty()
+                    || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
+            })
             .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
             .collect();
         if !manual_hidden.is_empty() {

@@ -834,6 +834,110 @@ pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
     c.doc.load.notice = carry_global_notice;
 }
 
+/// 在新标签页打开脱离原路径的只读/副本工作簿（供本地备份中心「在新标签打开」复用）。
+pub(crate) fn open_detached_workbook_in_new_tab(
+    host: &mut impl DocIoHost,
+    loaded: Workbook,
+    status_msg: String,
+    notice: Option<NoticeBanner>,
+) {
+    let has_open = host.io_ref().0.workspace.has_open_workbook;
+    if has_open {
+        if !host.finish_pending_edit() {
+            return;
+        }
+        host.drop_merge_confirmation();
+        host.cancel_bg_recalc_on_switch();
+        let is_editing = host.is_editing();
+        let untouched_blank = {
+            let (c, _) = host.io_ref();
+            c.workspace.tabs.len() == 1
+                && c.wb.path.is_none()
+                && !c.wb.dirty
+                && !is_editing
+                && c.net.is_none()
+                && c.wb.sheets.len() == 1
+                && c.wb.sheet(0).used_bounds().is_none()
+        };
+        if !untouched_blank {
+            host.release_lock();
+            let parked = park_current(host);
+            let (c, _) = host.io_mut();
+            let cur = c.workspace.active_tab;
+            c.workspace.tabs[cur] = TabSlot::Parked(parked);
+            c.workspace.tabs.push(TabSlot::Active);
+            c.workspace.active_tab = c.workspace.tabs.len() - 1;
+        } else {
+            host.detach_session_for_navigation();
+        }
+    } else {
+        host.detach_session_for_navigation();
+        let (c, _) = host.io_mut();
+        c.workspace.tabs = vec![TabSlot::Active];
+        c.workspace.active_tab = 0;
+    }
+    install_blank_doc_state(host, loaded);
+    host.reset_editor_state();
+    let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
+    host.set_deps(deps);
+    let (uid, need_recalc) = {
+        let (c, _) = host.io_mut();
+        c.doc.calc.deps_built = true;
+        let has_formulas = !c.doc.calc.manual_calc
+            && c.wb.sheets.iter().any(|s| s.has_formulas());
+        if has_formulas {
+            c.tasks.needs_full = true;
+        }
+        c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+        *c.doc_uid = next_doc_uid();
+        c.workspace.has_open_workbook = true;
+        c.workspace.show_start = false;
+        *c.status = status_msg;
+        (*c.doc_uid, has_formulas)
+    };
+    if need_recalc {
+        host.request_silent_bg_recalc();
+    }
+    if let Some(mut banner) = notice {
+        banner.target_doc_uid = Some(uid);
+        host.set_notice(banner);
+    }
+    host.ai_sync_sandbox_mounts(uid);
+}
+
+/// 将已验证的恢复工作簿原地替换到当前活动标签页（保留 `doc_uid` 以便未命名文档延续备份谱系）。
+pub(crate) fn replace_active_workbook_with_restored(
+    host: &mut impl DocIoHost,
+    loaded: Workbook,
+    status_msg: String,
+    notice: Option<NoticeBanner>,
+) {
+    host.release_lock();
+    host.finish_pivot_refreshes_before_park();
+    host.clear_transient_on_doc_switch(false);
+    host.invalidate_caches_on_doc_switch();
+    host.drop_merge_confirmation();
+    host.cancel_bg_recalc_on_switch();
+    install_blank_doc_state(host, loaded);
+    host.reset_editor_state();
+    let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
+    host.set_deps(deps);
+    let uid = {
+        let (c, _) = host.io_mut();
+        c.doc.calc.deps_built = true;
+        c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+        c.workspace.has_open_workbook = true;
+        c.workspace.show_start = false;
+        *c.status = status_msg;
+        *c.doc_uid
+    };
+    if let Some(mut banner) = notice {
+        banner.target_doc_uid = Some(uid);
+        host.set_notice(banner);
+    }
+    host.ai_sync_sandbox_mounts(uid);
+}
+
 /// 把当前文档从活动槽位“取下来”，打包为统一 `DocSession`。
 pub(crate) fn park_current(host: &mut impl DocIoHost) -> Box<DocSession> {
     park_current_inner(host, false)

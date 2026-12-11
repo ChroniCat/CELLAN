@@ -5723,6 +5723,19 @@ impl Net {
                 })
         }
     }
+    pub(crate) fn supports_sheet_filter_sync(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_sheet_filter_sync())
+            })
+        } else {
+            self.supports_table_filters()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed()
+                        && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_SHEET_FILTER_SYNC
+                })
+        }
+    }
     pub fn protocol_negotiation(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
         *lock_unpoison(&self.protocol_negotiation)
     }
@@ -6729,6 +6742,60 @@ impl Net {
         true
     }
 
+    /// Host publication path for Gen 6 worksheet AutoFilter & in-place Advanced Filter.
+    /// Keeps frames out of the generic metadata log and gates online rooms against Gen 5 peers.
+    pub(crate) fn publish_sheet_filter(
+        &self,
+        sheet: usize,
+        author: Option<(u32, u64, usize)>,
+        kind: Option<sheetcore::sync::SheetMetaKind>,
+        accepted: bool,
+    ) -> bool {
+        let Some(host) = self.shift_host.as_ref() else { return false };
+        let _order = lock_unpoison(&host.order);
+        let revision = lock_unpoison(&host.structs).len();
+        let roster = lock_unpoison(&host.roster);
+        if let Some((site, conn, expected_rev)) = author {
+            if !roster.peer_has_cap(site, conn, |c| c.supports_sheet_filter_sync()) {
+                return false;
+            }
+            let Some(peer) = roster.sender_of(site) else { return false };
+            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none() {
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                return false;
+            }
+            if !accepted {
+                drop(roster);
+                let Some(kind) = kind else { return false };
+                let seq = lock_unpoison(&host.wm).bump();
+                let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                return false;
+            }
+            if !roster.all_peers_have_cap(|c| c.supports_sheet_filter_sync()) {
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                return false;
+            }
+        } else if !roster.all_peers_have_cap(|c| c.supports_sheet_filter_sync()) {
+            return false;
+        }
+        let Some(kind) = kind else { return false };
+        let site = author.map_or(self.site, |(site, ..)| site);
+        let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
+            (id != site && roster.peer_has_cap(id, *conn, |c| c.supports_sheet_filter_sync())).then(|| tx.clone())
+        }).collect();
+        drop(roster);
+        host.note_sheet_filter_sync();
+        let seq = lock_unpoison(&host.wm).bump();
+        if !peers.is_empty() {
+            let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind };
+            let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+        }
+        emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+        true
+    }
+
     /// 广播工作表高频非单元格元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/工作表标签）。
     /// 返回 `true` 表示载荷合法并已提交发送队列；超限或非法载荷返回 `false`（调用方不得误标为已同步）。
     pub fn broadcast_sheet_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
@@ -6743,6 +6810,16 @@ impl Net {
             }
             if self.hosting {
                 return self.publish_table_filter(sheet, None, Some(kind), true);
+            }
+        }
+        if matches!(kind, sheetcore::sync::SheetMetaKind::SheetFilter { .. }) {
+            if !self.supports_sheet_filter_sync() || !self.is_live() || !kind.valid(sheet)
+                || !serde_json::to_vec(&kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024)
+            {
+                return false;
+            }
+            if self.hosting {
+                return self.publish_sheet_filter(sheet, None, Some(kind), true);
             }
         }
         if matches!(kind, sheetcore::sync::SheetMetaKind::ThreadChange { .. }) && !self.supports_thread_changes() {
@@ -9541,8 +9618,17 @@ fn host_initialized(
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
                                     continue;
                                 }
-                                if matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
-                                    if !lock_unpoison(&roster).peer_has_cap(conn_site, hello_conn_id, |c| c.supports_table_filter_bundle()) {
+                                if kind.is_host_arbitrated_filter() {
+                                    let allowed = match &kind {
+                                        sheetcore::sync::SheetMetaKind::TableFilter { .. } => {
+                                            lock_unpoison(&roster).peer_has_cap(conn_site, hello_conn_id, |c| c.supports_table_filter_bundle())
+                                        }
+                                        sheetcore::sync::SheetMetaKind::SheetFilter { .. } => {
+                                            lock_unpoison(&roster).peer_has_cap(conn_site, hello_conn_id, |c| c.supports_sheet_filter_sync())
+                                        }
+                                        _ => false,
+                                    };
+                                    if !allowed {
                                         continue;
                                     }
                                     let revision = lock_unpoison(&structs).len();
@@ -11630,7 +11716,7 @@ fn join_session(
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
-                            let correction = msite == 0 && matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. });
+                            let correction = msite == 0 && kind.is_host_arbitrated_filter();
                             if !in_initial_snapshot && !correction
                                 && msite != site
                                 && min_saved_wm_for_reader.load(Ordering::Acquire)
