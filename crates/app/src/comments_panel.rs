@@ -1631,6 +1631,7 @@ impl SheetApp {
                         total_deleted += 1;
                         self.doc.comments.pinned_comments.remove(&(sid, key));
                         self.doc.comments.comment_card_offsets.remove(&(sid, key));
+                        self.doc.comments.hidden_in_show_all.remove(&(sid, key));
                         if let Some(old_n) = rm_n {
                             note_diffs.push(((r, c), Some(old_n), None));
                         }
@@ -3340,6 +3341,9 @@ impl SheetApp {
                     self.sel_end = (r, c);
                     self.doc.view.extra_sel.clear();
                     self.ensure_visible();
+                    let sid = self.wb.sheet(self.sheet_idx).identity;
+                    let (ar, ac) = self.note_anchor(r, c);
+                    self.reveal_comment_display(sid, CellRef::new(ar, ac));
                 }
                 PanelAction::Edit(si, r, c) => {
                     if si != self.sheet_idx {

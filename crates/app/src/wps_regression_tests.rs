@@ -3279,6 +3279,365 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
 }
 
 #[test]
+fn comment_callout_close_button_hides_display_without_deleting() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::{new_ooxml_guid, Note, ThreadEntry, ThreadedComment};
+
+    let _env = crate::test_env::TestEnv::new("comment_callout_close_hides");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: "A1重要批注".into(),
+                author: "甲".into(),
+            },
+        );
+        sh.threads.insert(
+            CellRef::new(1, 4),
+            ThreadedComment {
+                r: 1,
+                c: 4,
+                resolved: false,
+                entries: vec![ThreadEntry {
+                    id: new_ooxml_guid(),
+                    author: "乙".into(),
+                    timestamp: "2026-12-11T10:00:00Z".into(),
+                    text: "E2线程讨论".into(),
+                }],
+            },
+        );
+        sh.merges.push((4, 0, 5, 1));
+        sh.notes.insert(
+            CellRef::new(4, 0),
+            Note {
+                r: 4,
+                c: 0,
+                text: "合并格保护批注".into(),
+                author: "丙".into(),
+            },
+        );
+    }
+    app.wb.dirty = false;
+    let sid = app.wb.sheet(0).identity;
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+    let mut fake_time = 1.0_f64;
+
+    let run_frame = |app: &mut SheetApp,
+                     ctx: &egui::Context,
+                     frame: &mut eframe::Frame,
+                     time: &mut f64,
+                     events: Vec<egui::Event>| {
+        *time += 0.05;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, frame),
+        );
+        let mut items = Vec::new();
+        for cs in &out.shapes {
+            collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
+        }
+        items
+    };
+    let close_btn_pos = |card_rect: egui::Rect| -> egui::Pos2 {
+        egui::pos2(card_rect.right() - 18.0, card_rect.top() + 15.0)
+    };
+    let click_at = |app: &mut SheetApp,
+                    ctx: &egui::Context,
+                    frame: &mut eframe::Frame,
+                    time: &mut f64,
+                    pos: egui::Pos2| {
+        let _ = run_frame(app, ctx, frame, time, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_frame(
+            app,
+            ctx,
+            frame,
+            time,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            app,
+            ctx,
+            frame,
+            time,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(app, ctx, frame, time, vec![egui::Event::PointerMoved(pos)])
+    };
+
+    // 1) 选中自动展开态：悬停右上角 × 提示「关闭显示」（非「删除批注」），点击后仅关闭显示且不删除批注
+    app.app.auto_show_selected_comment = true;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(items.iter().any(|(t, _)| t.contains("A1重要批注")));
+    let _a1_cell_rect = app
+        .interaction
+        .last_sel_cell_rect
+        .expect("应记录 A1 屏幕矩形");
+    let a1_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+
+    // 悬停若干帧触发 tooltip，确认文案为「关闭显示」而非「删除批注」
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(a1_close)],
+    );
+    fake_time += 1.0;
+    let tip_items = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(a1_close)],
+    );
+    assert!(
+        tip_items.iter().any(|(t, _)| t.contains("关闭显示")),
+        "批注浮签右上角 × 悬停提示应为「关闭显示」: {tip_items:?}"
+    );
+    assert!(
+        !tip_items.iter().any(|(t, _)| t.contains("删除批注")),
+        "批注浮签右上角 × 不应再提示「删除批注」"
+    );
+
+    let after_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, a1_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_close.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "点击右上角 × 后，当前选中格的批注浮签应立即关闭显示"
+    );
+    assert_eq!(
+        app.wb
+            .sheet(0)
+            .notes
+            .get(&CellRef::new(0, 0))
+            .map(|n| n.text.as_str()),
+        Some("A1重要批注"),
+        "点击右上角 × 绝不得删除批注内容"
+    );
+    assert!(!app.wb.dirty, "关闭批注显示不应标记工作簿为已修改");
+    assert!(!app.undo.can_undo(), "关闭批注显示不应产生撤销记录");
+    assert_eq!(app.sel, (0, 0), "关闭批注显示不应改动当前选区");
+
+    // 切离 A1 再切回 A1，自动展开恢复正常
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let reopened = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert!(
+        reopened.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "离开单元格再返回后，A1 批注应可重新自动显示"
+    );
+
+    // 2) 固定常显态（且另有其他多格选区）：点击 × 取消固定隐藏，且保留原选区与批注
+    assert!(app.toggle_pin_comment(0, 0, 0));
+    app.sel = (3, 3);
+    app.sel_end = (4, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    let pin_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_pin_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, pin_close);
+    assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_pin_close.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "固定常显批注点击 × 后应取消固定并立即关闭显示"
+    );
+    assert_eq!((app.sel, app.sel_end), ((3, 3), (4, 4)), "关闭固定批注不应破坏用户选区");
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(0, 0)));
+
+    // 3) 既固定又选中态：点击 × 应同时取消固定与本次选中自动展开，不会下一帧反弹
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.toggle_pin_comment(0, 0, 0));
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let both_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_both = click_at(&mut app, &ctx, &mut frame, &mut fake_time, both_close);
+    assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_both.iter().any(|(t, _)| t.contains("A1重要批注")),
+        "既固定又选中的批注点击 × 后不应因自动展开立即复现"
+    );
+
+    // 4) 「显示全部批注」模式：先关 A1 只隐 A1（E2 与合并格继续显示）；全部关闭后自动退出全部显示，所有批注完好
+    app.sel = (3, 4);
+    app.sel_end = (3, 4);
+    app.ribbon_action("ShowAllComments", &ctx);
+    assert!(app.app.show_all_comments);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let all_items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 3);
+    assert!(all_items.iter().any(|(t, _)| t.contains("A1重要批注")));
+    assert!(all_items.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    assert!(all_items.iter().any(|(t, _)| t.contains("合并格保护批注")));
+
+    let first_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_one = click_at(&mut app, &ctx, &mut frame, &mut fake_time, first_close);
+    assert_eq!(
+        app.interaction.last_comment_callout_rects.len(),
+        2,
+        "全部显示模式下关闭单张浮签后，其余批注应继续显示"
+    );
+    assert!(!after_one.iter().any(|(t, _)| t.contains("A1重要批注")));
+    assert!(after_one.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    assert!(app.app.show_all_comments);
+
+    for _ in 0..2 {
+        let next_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+        let _ = click_at(&mut app, &ctx, &mut frame, &mut fake_time, next_close);
+    }
+    assert!(app.interaction.last_comment_callout_rects.is_empty());
+    assert!(
+        !app.app.show_all_comments,
+        "全部显示模式下逐个关闭最后一张浮签后，应自动复位全部显示开关"
+    );
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(0, 0)));
+    assert!(app.wb.sheet(0).threads.contains_key(&CellRef::new(1, 4)));
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(4, 0)));
+
+    // 5) 受保护工作表（只读编辑禁写态）+ 合并单元格非锚点选中：右上角 × 仍可关闭显示且保留批注
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    assert!(app.is_edit_blocked());
+    app.sel = (5, 1);
+    app.sel_end = (5, 1);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let prot_items = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(prot_items.iter().any(|(t, _)| t.contains("合并格保护批注")));
+    let prot_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    let after_prot = click_at(&mut app, &ctx, &mut frame, &mut fake_time, prot_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_prot.iter().any(|(t, _)| t.contains("合并格保护批注")),
+        "受保护工作表中的合并格批注浮签也应能通过右上角 × 关闭显示"
+    );
+    assert!(app.wb.sheet(0).notes.contains_key(&CellRef::new(4, 0)));
+    app.wb.sheet_mut(0).protection = None;
+
+    // 6) 悬停触发且浮签拖到覆盖原格 E2：点击 × 后即使指针直接落回 E2 也不立即反弹，移开再悬停可复现
+    app.app.auto_show_selected_comment = false;
+    app.sel = (1, 4);
+    app.sel_end = (1, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let e2_cell_rect = app
+        .interaction
+        .last_sel_cell_rect
+        .expect("应记录 E2 屏幕矩形");
+    app.sel = (3, 4);
+    app.sel_end = (3, 4);
+    let _ = run_frame(&mut app, &ctx, &mut frame, &mut fake_time, vec![]);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let hover_items = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1);
+    assert!(hover_items.iter().any(|(t, _)| t.contains("E2线程讨论")));
+    let cur_card = app.interaction.last_comment_callout_rects[0];
+    let cur_close = close_btn_pos(cur_card);
+    // 将浮签偏移到右上角 × 正好压在 E2 格中心上方
+    app.doc
+        .comments
+        .comment_card_offsets
+        .insert((sid, CellRef::new(1, 4)), e2_cell_rect.center() - cur_close);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let shifted_close = close_btn_pos(app.interaction.last_comment_callout_rects[0]);
+    assert!(
+        e2_cell_rect.contains(shifted_close),
+        "测试前提：偏移后的 × 应位于 E2 单元格内部: e2={e2_cell_rect:?}, close={shifted_close:?}"
+    );
+    let after_hover_close = click_at(&mut app, &ctx, &mut frame, &mut fake_time, shifted_close);
+    assert!(
+        app.interaction.last_comment_callout_rects.is_empty()
+            && !after_hover_close.iter().any(|(t, _)| t.contains("E2线程讨论")),
+        "悬停浮签点击 × 后即使指针落在原单元格上也不应立即反弹复现"
+    );
+    assert!(app.wb.sheet(0).threads.contains_key(&CellRef::new(1, 4)));
+
+    // 指针移出 E2 再重新悬停 E2，浮签恢复正常弹出
+    let away_pos = egui::pos2(e2_cell_rect.right() + 260.0, e2_cell_rect.bottom() + 180.0);
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(away_pos)],
+    );
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    let rehover = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        &mut fake_time,
+        vec![egui::Event::PointerMoved(e2_cell_rect.center())],
+    );
+    assert!(
+        rehover.iter().any(|(t, _)| t.contains("E2线程讨论")),
+        "指针移离原格再重新悬停后，批注浮签应恢复悬停显示"
+    );
+    assert!(!app.wb.dirty);
+    assert!(!app.undo.can_undo());
+}
+
+#[test]
 fn comments_phase1_frozen_pane_callout_no_drift_and_no_bleed() {
     use sheetcore::model::CellRef;
     use sheetcore::notes::Note;

@@ -705,7 +705,8 @@ try {
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_cas_conflict_rollback_prot_denial_and_unsendable_oversize",
         "collaboration::sheet_filter_room_tests::collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo_and_clear",
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_late_join_reconnect_failover_delegated_save_and_xlsx_roundtrip",
-        "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin")
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin",
+        "wps_regression_tests::comment_callout_close_button_hides_display_without_deleting")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",

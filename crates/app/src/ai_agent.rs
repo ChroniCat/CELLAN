@@ -1862,6 +1862,7 @@ impl SheetApp {
         for key in removed {
             self.doc.comments.pinned_comments.remove(&(sheet_id,key));
             self.doc.comments.comment_card_offsets.remove(&(sheet_id,key));
+            self.doc.comments.hidden_in_show_all.remove(&(sheet_id,key));
         }
 
         let mut note_diffs = Vec::new();
