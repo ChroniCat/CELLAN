@@ -52,7 +52,6 @@ pub(crate) trait WhatIfFormulaHost {
     fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>);
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
-    fn finish_sheet_change(&mut self);
     fn ensure_visible(&mut self);
     fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool;
     fn submit_defined_name_intent(
@@ -2517,7 +2516,6 @@ mod tests {
             self.sheet_idx = idx;
             true
         }
-        fn finish_sheet_change(&mut self) {}
         fn ensure_visible(&mut self) {}
         fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool {
             !name.is_empty() && !refers.is_empty()

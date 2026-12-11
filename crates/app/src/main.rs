@@ -15956,9 +15956,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
-    fn finish_sheet_change(&mut self) {
-        SheetApp::finish_sheet_change(self);
-    }
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
     }
@@ -16025,8 +16022,6 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
             last_edit: &mut self.tasks.last_edit,
             range_grants: &mut self.doc.analysis.range_grants,
             rev: &self.doc.audit.rev,
-            has_net: self.net.is_some(),
-            room_lost: self.doc.collab.room_lost,
         }
     }
     fn sel_rect(&self) -> (u32, u32, u32, u32) {
@@ -16055,25 +16050,6 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
         SheetApp::txn_end(self, label, before);
-    }
-    fn commit_meta_tx(
-        &mut self,
-        label: &str,
-        anchor: (usize, u32, u32),
-        edit: sheetcore::undo::MetaEdit,
-        recalc: sheetcore::tx::RecalcScope,
-        clear_grid_press: bool,
-        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-    ) {
-        SheetApp::commit_meta_tx(
-            self,
-            label,
-            anchor,
-            edit,
-            recalc,
-            clear_grid_press,
-            broadcast_keys,
-        );
     }
     fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
         let _ = self.enqueue_collab_styles(sheet, items);
@@ -18272,7 +18248,6 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             wb: &mut self.wb,
             sheet_idx: self.sheet_idx,
             sel: self.sel,
-            doc_gen: &mut self.doc_gen,
             status: &mut self.status,
             cell_sheet: &mut self.dialogs.cell_sheet,
             audit_blame_popup: &mut self.dialogs.review.audit_blame_popup,

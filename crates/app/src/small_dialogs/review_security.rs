@@ -32,8 +32,6 @@ pub(crate) struct ReviewSecurityCtx<'a> {
     pub(crate) last_edit: &'a mut Option<Instant>,
     pub(crate) range_grants: &'a mut Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
     pub(crate) rev: &'a [sheetcore::revision::Entry],
-    pub(crate) has_net: bool,
-    pub(crate) room_lost: bool,
 }
 
 /// 审阅与安全弹窗窄接口宿主（所有写后钩子均在释放 `ctx_mut()` 后调用）。
@@ -48,15 +46,6 @@ pub(crate) trait ReviewSecurityHost {
     fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool;
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
     fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>);
-    fn commit_meta_tx(
-        &mut self,
-        label: &str,
-        anchor: (usize, u32, u32),
-        edit: sheetcore::undo::MetaEdit,
-        recalc: sheetcore::tx::RecalcScope,
-        clear_grid_press: bool,
-        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-    );
     fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>);
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
     fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]);
@@ -2912,8 +2901,6 @@ mod tests {
                 last_edit: &mut self.last_edit,
                 range_grants: &mut self.range_grants,
                 rev: &self.rev,
-                has_net: false,
-                room_lost: false,
             }
         }
         fn sel_rect(&self) -> (u32, u32, u32, u32) {
@@ -2950,17 +2937,6 @@ mod tests {
         }
         fn txn_end(&mut self, label: &str, _before: Vec<sheetcore::undo::CellDelta>) {
             self.txn_labels.push(label.to_string());
-        }
-        fn commit_meta_tx(
-            &mut self,
-            label: &str,
-            _anchor: (usize, u32, u32),
-            _edit: sheetcore::undo::MetaEdit,
-            _recalc: sheetcore::tx::RecalcScope,
-            _clear_grid_press: bool,
-            _broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-        ) {
-            self.meta_labels.push(label.to_string());
         }
         fn broadcast_style(
             &mut self,
