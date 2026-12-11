@@ -238,6 +238,7 @@ try {
         "doc_io::tests::manual_link_refresh_is_scoped_and_discards_stale_snapshots",
         "document_tests::workbench_review_save_as_text_uses_selected_sheet_preserves_dirty_workbook",
         "find_navigation::tests::worker_compressed_replace_replays_once_and_preserves_late_edits",
+        "find_navigation::tests::find_navigation_reveals_hits_past_large_frozen_panes_in_rendered_viewport",
         "grid::retained::tests::table_preview_reuses_region_and_invalidates_on_anchor_or_fork",
         "grid::tests::smooth_scroll_settles_at_page_limits_and_large_offsets",
         "merge_preserves_all_note_owners_through_undo_redo_and_save",

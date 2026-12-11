@@ -7,15 +7,15 @@ const OUTLINE_TICK: f32 = 5.0;
 const OUTLINE_DOT_R: f32 = 1.8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct OutlineMetrics {
-    pub(super) col_levels: u8,
-    pub(super) row_levels: u8,
-    pub(super) col_gutter_h: f32,
-    pub(super) row_gutter_w: f32,
+pub(crate) struct OutlineMetrics {
+    pub(crate) col_levels: u8,
+    pub(crate) row_levels: u8,
+    pub(crate) col_gutter_h: f32,
+    pub(crate) row_gutter_w: f32,
 }
 
 impl OutlineMetrics {
-    pub(super) fn from_sheet(show_headings: bool, symbols_on: bool, outline: &OutlineGroups) -> Self {
+    pub(crate) fn from_sheet(show_headings: bool, symbols_on: bool, outline: &OutlineGroups) -> Self {
         if !show_headings || !symbols_on {
             return Self::default();
         }

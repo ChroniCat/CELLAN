@@ -8,6 +8,7 @@ pub(crate) use retained::{CellRenderCtx, has_filter_button_at};
 pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
 mod headers;
+pub(crate) use headers::OutlineMetrics;
 #[cfg(test)]
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
@@ -858,11 +859,10 @@ impl SheetApp {
             self.wb.sheet(self.sheet_idx).outline_symbols,
             &outline,
         );
-        let hh = if self.doc.view.show_headings {
-            outline_metrics.col_gutter_h + HEAD_H
-        } else {
-            0.0
-        };
+        let hh = structural_ops::effective_header_height(
+            self.doc.view.show_headings,
+            outline_metrics.col_gutter_h,
+        );
         let grid_pal = self.effective_grid_palette();
         painter.rect_filled(resp.rect, 0.0, grid_pal.grid_bg);
 
@@ -878,10 +878,15 @@ impl SheetApp {
             (0, 0)
         } else if is_split {
             let s = self.doc.view.split_panes.unwrap_or((0, 0));
-            (s.0.min(200), s.1.min(50))
+            (
+                s.0.min(structural_ops::MAX_FREEZE_ROWS),
+                s.1.min(structural_ops::MAX_FREEZE_COLS),
+            )
         } else {
-            let f = self.wb.sheet(self.sheet_idx).freeze.unwrap_or((0, 0));
-            (f.0.min(200), f.1.min(50))
+            structural_ops::effective_freeze_panes(
+                self.doc.view.view_mode,
+                self.wb.sheet(self.sheet_idx).freeze,
+            )
         };
         let frozen_w = cols.pos(fx);
         let frozen_h = rows.pos(fy);
@@ -925,12 +930,11 @@ impl SheetApp {
                 } else {
                     Vec2::new(-d.x * scale_y, -d.y * scale_y)
                 };
-                let pre_head_w = if self.doc.view.show_headings {
-                    let lr = rows.index_at(self.doc.view.scroll.y + avail.y - hh) + 1;
-                    ((lr.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + outline_metrics.row_gutter_w
-                } else {
-                    0.0
-                };
+                let pre_head_w = structural_ops::effective_header_width(
+                    self.doc.view.show_headings,
+                    outline_metrics.row_gutter_w,
+                    rows.index_at(self.doc.view.scroll.y + avail.y - hh) + 1,
+                );
                 let in_split_top = is_split && fy > 0 && hover_pos.is_some_and(|p| p.y >= origin.y + hh && p.y < origin.y + hh + frozen_h);
                 let in_split_left = is_split && fx > 0 && hover_pos.is_some_and(|p| p.x >= origin.x + pre_head_w && p.x < origin.x + pre_head_w + frozen_w);
                 if in_split_top || in_split_left {
@@ -1058,12 +1062,11 @@ impl SheetApp {
         }
         // 行号列宽跟着最多位数的行号走（Excel 在滚到 5 位数行时会变宽），左侧独立留出行分级大纲轨道
         let last_vis_row = rows.index_at(off_y.max(split_off_y) + avail.y - hh) + 1;
-        let head_w = if self.doc.view.show_headings {
-            ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W)
-                + outline_metrics.row_gutter_w
-        } else {
-            0.0
-        };
+        let head_w = structural_ops::effective_header_width(
+            self.doc.view.show_headings,
+            outline_metrics.row_gutter_w,
+            last_vis_row,
+        );
         // 右键菜单（选区操作）；点在列标/行号/分级大纲区上时不弹单元格右键菜单
         let secondary_in_head = resp.secondary_clicked()
             && resp
