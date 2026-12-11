@@ -746,7 +746,10 @@ try {
         "backup_center::tests::backup_center_headless_ui_four_tabs_search_settings_and_collab_guard",
         "backup_center::tests::backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip",
         "backup_center::tests::backup_center_refresh_catalog_no_per_frame_flood",
-        "recovery::panel::backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw_reopens_center")
+        "recovery::panel::backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw_reopens_center",
+        "edit_regression_tests::formula_bar_expand_shows_entire_long_formula_immediately_without_clicking_edit",
+        "edit_regression_tests::formula_bar_expand_wraps_grid_edit_preview_and_respects_manual_drag_resize",
+        "edit_regression_tests::formula_bar_click_other_cell_commits_and_transfers_focus_unless_expecting_ref")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

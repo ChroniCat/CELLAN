@@ -108,6 +108,7 @@ impl SheetApp {
             self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
             return;
         }
+        self.clear_formula_pick_state();
         self.editor.edit_doc_uid = Some(self.doc_uid);
         self.editor.edit_sheet = Some(self.sheet_idx);
         self.editor.edit_sel = Some((r, c));
