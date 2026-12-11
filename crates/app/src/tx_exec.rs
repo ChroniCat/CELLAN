@@ -753,6 +753,94 @@ impl SheetApp {
         .entry_id
     }
 
+    /// Unified M6-clean local commit + Gen 6 collaborative sync entry for peer-equality
+    /// worksheet and workbook metadata (`Freeze`, `PageSetup`, `Outline`, `Sparklines`,
+    /// `TabColor`, `Scenarios`, `IgnoredErrors`, `SheetView`, `SheetProtection`,
+    /// `WorkbookProtection`, `ClearOpenPassword`, `CalcSettings`).
+    pub(crate) fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: impl Into<String>,
+        kind: SheetMetaKind,
+    ) -> Result<bool, String> {
+        let is_guest = self.is_collab_guest();
+        if let Some(net) = self.net.as_ref() {
+            if kind.requires_gen6_sync() {
+                if self.doc.collab.room_lost
+                    || !net.is_live()
+                    || (!net.hosting && !self.doc.collab.joined_doc)
+                {
+                    let msg = "协作连接尚未就绪或已中断，暂无法同步此设置".to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+                if !net.supports_peer_eq_meta() {
+                    let msg = "当前协作房间存在旧版客户端，暂不支持实时同步此设置，请升级客户端后再试"
+                        .to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+        if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
+            self.set_status_warn(err);
+            return Err(err.to_owned());
+        }
+        if matches!(kind, SheetMetaKind::ClearOpenPassword { .. }) && is_guest {
+            if !self.send_ordered_sheet_meta(0, kind) {
+                let msg = "发送取消打开密码请求失败，请检查协作连接".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            self.status = "已向主持人发送取消打开密码请求…".into();
+            return Ok(true);
+        }
+        let was_shared_only = self.only_shared_cell_edits();
+        let needs_recalc = self.wb.meta_kind_needs_recalc(&kind);
+        let Some(edit) = self.wb.apply_local_sheet_meta(sheet, &kind) else {
+            return Ok(false);
+        };
+        if matches!(kind, SheetMetaKind::SheetProtection { .. }) {
+            if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
+                self.doc
+                    .analysis
+                    .range_grants
+                    .retain(|(doc, sid, _)| (*doc, *sid) != (self.doc_uid, identity));
+            }
+        }
+        if let SheetMetaKind::SheetView {
+            show_gridlines,
+            show_headings,
+        } = &kind
+        {
+            if sheet == self.sheet_idx {
+                self.doc.view.show_gridlines = *show_gridlines;
+                self.doc.view.show_headings = *show_headings;
+            }
+        }
+        if let SheetMetaKind::CalcSettings { after, .. } = &kind {
+            self.doc.calc.manual_calc = after.calc_manual;
+        }
+        let focus = (
+            sheet.min(self.wb.sheets.len().saturating_sub(1)),
+            self.sel.0,
+            self.sel.1,
+        );
+        let recalc = if needs_recalc {
+            RecalcScope::Full
+        } else {
+            RecalcScope::None
+        };
+        let _ = self.commit_meta_tx(label, focus, edit, recalc, true, vec![(sheet, kind.clone())]);
+        if self.net.is_some() {
+            self.mark_peer_eq_meta_synced(sheet, &kind);
+            if was_shared_only {
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+        Ok(true)
+    }
+
     /// Commit a pre-applied rich-text cell batch as a unified `Entry::Tx(TxDelta::CellBatch)`
     /// through [`Self::finalize_local_commit`].
     pub(crate) fn commit_rich_cell_batch_tx(
@@ -1641,8 +1729,9 @@ impl SheetApp {
         styles: sheetcore::style::StyleTable,
         widths: &std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, f32>>,
     ) -> Result<Option<u64>, String> {
-        if !self.net.as_ref().is_some_and(|net| net.hosting && net.is_live())
-            || self.doc.collab.room_lost || !self.doc.collab.shift_intro.conditional_queue.is_empty()
+        if !self.net.as_ref().is_some_and(|net| {
+            net.is_live() && (net.hosting || net.supports_peer_eq_meta())
+        }) || self.doc.collab.room_lost || !self.doc.collab.shift_intro.conditional_queue.is_empty()
         {
             return Err("请等待协作连接和之前的编辑确认后再插入图片".into());
         }

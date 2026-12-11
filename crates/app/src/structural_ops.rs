@@ -423,6 +423,13 @@ pub(crate) trait StructuralOpsHost {
     fn run_reorder(&mut self, rect: (u32, u32, u32, u32), operation: data_reorder::Operation);
     fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>);
     fn prepare_cloned_sheet_objects(&self, wb: &Workbook, sheet: &mut Sheet, orig_name: &str);
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String>;
+    fn mark_peer_eq_meta_synced(&mut self, sheet: usize, kind: &sheetcore::sync::SheetMetaKind);
     fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook);
 }
 
@@ -1590,44 +1597,33 @@ pub(crate) fn selection_is_columns(host: &impl StructuralOpsHost) -> bool {
     r1 == 0 && r2 >= 1_048_000 && !(c1 == 0 && c2 >= 16_380)
 }
 
-pub(crate) fn record_outline_undo(
-    host: &mut impl StructuralOpsHost,
-    label: &str,
-    before_rows: HashMap<u32, u8>,
-    before_cols: HashMap<u32, u8>,
-) {
-    let (si, sel, after_rows, after_cols) = {
-        let ctx = host.ctx_mut();
-        let si = *ctx.sheet_idx;
-        let sh = ctx.wb.sheet(si);
-        (si, *ctx.sel, sh.row_levels.clone(), sh.col_levels.clone())
-    };
-    if before_rows != after_rows || before_cols != after_cols {
-        host.commit_meta_tx(
-            label,
-            (si, sel.0, sel.1),
-            MetaEdit {
-                sheet: si,
-                outline: Some((before_rows, after_rows, before_cols, after_cols)),
-                ..Default::default()
-            },
-            RecalcScope::None,
-            false,
-            Vec::new(),
-        );
+fn contiguous_runs(mut indices: Vec<u32>) -> Vec<(u32, u32)> {
+    indices.sort_unstable();
+    indices.dedup();
+    let mut out = Vec::new();
+    for idx in indices {
+        if let Some((_, hi)) = out.last_mut()
+            && idx == *hi + 1
+        {
+            *hi = idx;
+        } else {
+            out.push((idx, idx));
+        }
     }
+    out
 }
 
 /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
 pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
-    let (before_rows, before_cols, groups_added) = {
+    let (si, before, after, groups_added) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
         let Some((r1, c1, r2, c2)) = ctx.wb.sheet(si).used_bounds() else {
             *ctx.status = "当前工作表没有可分级的数据".into();
             return;
@@ -1702,67 +1698,75 @@ pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
             *ctx.status = "未检测到包含 SUM / SUBTOTAL 的汇总行或汇总列，无法自动分级".into();
             return;
         }
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            sh.row_levels = new_rows;
-            sh.col_levels = new_cols;
-            sh.layout_dirty = true;
-        }
-        (before_rows, before_cols, groups_added)
+        let mut after = before.clone();
+        after.row_levels = new_rows.into_iter().collect();
+        after.col_levels = new_cols.into_iter().collect();
+        (si, before, after.canonical(), groups_added)
     };
-    record_outline_undo(host, "自动分级显示", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            format!("已自动建立 {groups_added} 组分级显示（协作期间分级大纲仅保留在本机，暂不同步给其他成员）"),
-        );
-    } else {
-        *ctx.status = format!("已自动建立 {groups_added} 组分级显示");
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "自动分级显示",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        *host.ctx_mut().status = format!("已自动建立 {groups_added} 组分级显示");
     }
 }
 
 /// 清除工作表全部分级显示（支持 Ctrl+Z 撤销）
 pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
-    let (before_rows, before_cols) = {
+    let (si, before, after, unhide_rows, unhide_cols) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
-        if before_rows.is_empty() && before_cols.is_empty() {
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
+        if before.row_levels.is_empty() && before.col_levels.is_empty() {
             *ctx.status = "当前工作表没有分级显示".into();
             return;
         }
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for r in before_rows.keys() {
-                sh.hidden_rows_user.remove(r);
-            }
-            for c in before_cols.keys() {
-                sh.hidden_cols.remove(c);
-            }
-            sh.row_levels.clear();
-            sh.col_levels.clear();
-            sh.layout_dirty = true;
-        }
-        (before_rows, before_cols)
+        let sh = ctx.wb.sheet(si);
+        let unhide_rows: Vec<u32> = before
+            .row_levels
+            .iter()
+            .filter_map(|&(r, _)| sh.hidden_rows_user.contains(&r).then_some(r))
+            .collect();
+        let unhide_cols: Vec<u32> = before
+            .col_levels
+            .iter()
+            .filter_map(|&(c, _)| sh.hidden_cols.contains(&c).then_some(c))
+            .collect();
+        let mut after = before.clone();
+        after.row_levels.clear();
+        after.col_levels.clear();
+        (si, before, after, unhide_rows, unhide_cols)
     };
-    record_outline_undo(host, "清除分级显示", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            "已清除全部分级显示（协作期间分级大纲仅保留在本机，暂不同步给其他成员）".into(),
-        );
-    } else {
-        *ctx.status = "已清除全部分级显示".into();
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "清除分级显示",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        for (lo, hi) in contiguous_runs(unhide_rows) {
+            set_rows_hidden_undoable(host, lo, hi, false);
+        }
+        for (lo, hi) in contiguous_runs(unhide_cols) {
+            set_cols_hidden_undoable(host, lo, hi, false);
+        }
+        *host.ctx_mut().status = "已清除全部分级显示".into();
     }
 }
 
@@ -1784,87 +1788,83 @@ pub(crate) fn ungroup_selection(host: &mut impl StructuralOpsHost) {
 }
 
 pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
     let (_r1, c1, _r2, c2) = host.sel_rect();
-    let (before_rows, before_cols) = {
+    let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for c in c1..=c2 {
-                let next = sh
-                    .col_levels
-                    .get(&c)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1)
-                    .min(7);
-                sh.col_levels.insert(c, next);
-            }
-            sh.layout_dirty = true;
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
+        let mut cols: HashMap<u32, u8> = before.col_levels.iter().copied().collect();
+        for c in c1..=c2 {
+            let next = cols.get(&c).copied().unwrap_or(0).saturating_add(1).min(7);
+            cols.insert(c, next);
         }
-        (before_rows, before_cols)
+        let mut after = before.clone();
+        after.col_levels = cols.into_iter().collect();
+        (si, before, after.canonical())
     };
-    record_outline_undo(host, "组合列", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            format!("已组合 {}~{} 列（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", col_label(c1), col_label(c2)),
-        );
-    } else {
-        *ctx.status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "组合列",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        *host.ctx_mut().status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
     }
 }
 
 pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
     let (_r1, c1, _r2, c2) = host.sel_rect();
-    let (before_rows, before_cols) = {
+    let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for c in c1..=c2 {
-                if let Some(l) = sh.col_levels.get(&c).copied() {
-                    if l <= 1 {
-                        sh.col_levels.remove(&c);
-                    } else {
-                        sh.col_levels.insert(c, l - 1);
-                    }
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
+        let mut cols: HashMap<u32, u8> = before.col_levels.iter().copied().collect();
+        for c in c1..=c2 {
+            if let Some(l) = cols.get(&c).copied() {
+                if l <= 1 {
+                    cols.remove(&c);
+                } else {
+                    cols.insert(c, l - 1);
                 }
             }
-            sh.layout_dirty = true;
         }
-        (before_rows, before_cols)
+        let mut after = before.clone();
+        after.col_levels = cols.into_iter().collect();
+        (si, before, after.canonical())
     };
-    record_outline_undo(host, "取消组合列", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            format!("已取消组合 {}~{} 列（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", col_label(c1), col_label(c2)),
-        );
-    } else {
-        *ctx.status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "取消组合列",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        *host.ctx_mut().status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
     }
 }
 
 /// 组合：把选区整体升一级（Excel 的「组合」）
 pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
@@ -1872,78 +1872,74 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
         *host.ctx_mut().status = "单次组合行数上限为 10 万行，请缩小选区范围".into();
         return;
     }
-    let (before_rows, before_cols) = {
+    let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for r in r1..=r2 {
-                let next = sh
-                    .row_levels
-                    .get(&r)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1)
-                    .min(7);
-                sh.row_levels.insert(r, next);
-            }
-            sh.layout_dirty = true;
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
+        let mut rows: HashMap<u32, u8> = before.row_levels.iter().copied().collect();
+        for r in r1..=r2 {
+            let next = rows.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
+            rows.insert(r, next);
         }
-        (before_rows, before_cols)
+        let mut after = before.clone();
+        after.row_levels = rows.into_iter().collect();
+        (si, before, after.canonical())
     };
-    record_outline_undo(host, "组合行", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            format!("已组合第 {}~{} 行（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", r1 + 1, r2 + 1),
-        );
-    } else {
-        *ctx.status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "组合行",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        *host.ctx_mut().status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
     }
 }
 
 /// 取消组合：选区降一级，级别归零就从表里删掉
 pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
+    if host.edit_blocked() {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
-    let (before_rows, before_cols) = {
+    let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let before_rows = ctx.wb.sheet(si).row_levels.clone();
-        let before_cols = ctx.wb.sheet(si).col_levels.clone();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for r in r1..=r2 {
-                if let Some(l) = sh.row_levels.get(&r).copied() {
-                    if l <= 1 {
-                        sh.row_levels.remove(&r);
-                    } else {
-                        sh.row_levels.insert(r, l - 1);
-                    }
+        let Some(before) = ctx.wb.capture_outline_state(si) else {
+            return;
+        };
+        let mut rows: HashMap<u32, u8> = before.row_levels.iter().copied().collect();
+        for r in r1..=r2 {
+            if let Some(l) = rows.get(&r).copied() {
+                if l <= 1 {
+                    rows.remove(&r);
+                } else {
+                    rows.insert(r, l - 1);
                 }
             }
-            sh.layout_dirty = true;
         }
-        (before_rows, before_cols)
+        let mut after = before.clone();
+        after.row_levels = rows.into_iter().collect();
+        (si, before, after.canonical())
     };
-    record_outline_undo(host, "取消组合行", before_rows, before_cols);
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    if ctx.net.is_some() {
-        host.set_status_level(
-            crate::app_state::StatusLevel::Warn,
-            format!("已取消组合第 {}~{} 行（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", r1 + 1, r2 + 1),
-        );
-    } else {
-        *ctx.status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+    if host
+        .commit_peer_eq_meta(
+            si,
+            "取消组合行",
+            SheetMetaKind::Outline {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        )
+        .is_ok()
+    {
+        *host.ctx_mut().status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
     }
 }
 
@@ -4244,6 +4240,18 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             *ctx.status = "正在等待宿主确认上一项插删操作".into();
             return false;
         }
+        if ctx.undo.next_changes_gen6_meta(redo) {
+            if ctx.collab.room_lost {
+                *ctx.status = "协作连接中断，重连后再撤销或重做该工作表设置".into();
+                return false;
+            }
+            if let Some(net) = ctx.net
+                && !net.supports_peer_eq_meta()
+            {
+                *ctx.status = "当前协作房间存在旧版客户端，暂不支持撤销或重做新版工作表设置，请升级客户端后再试".into();
+                return false;
+            }
+        }
         ctx.undo.next_room_tx_patch(redo)
     };
     if let Some((id, patch)) = room_patch {
@@ -4684,11 +4692,17 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
         }
         for (sheet, kind) in meta_sync {
+            if matches!(&kind, SheetMetaKind::CalcSettings { .. }) {
+                let ctx = host.ctx_mut();
+                ctx.calc.manual_calc = ctx.wb.calc_manual;
+            }
             let is_sheet_filter = matches!(&kind, SheetMetaKind::SheetFilter { .. });
+            let is_peer_eq = kind.is_peer_eq_meta() || matches!(&kind, SheetMetaKind::Freeze(_));
             let table = match &kind {
                 SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
                 _ => None,
             };
+            let kind_for_mark = is_peer_eq.then(|| kind.clone());
             let ctx = host.ctx_mut();
             let sent = ctx.net.is_some_and(|net| {
                 ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
@@ -4701,9 +4715,15 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                     if is_sheet_filter {
                         host.mark_sheet_filter_synced(sheet);
                     }
+                    if let Some(ref k) = kind_for_mark {
+                        host.mark_peer_eq_meta_synced(sheet, k);
+                    }
                     false
                 };
-                if (is_table_filter || is_sheet_filter) && was_shared_only && delegated {
+                if (is_table_filter || is_sheet_filter || is_peer_eq)
+                    && was_shared_only
+                    && delegated
+                {
                     let ctx = host.ctx_mut();
                     ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
                 }
@@ -6274,6 +6294,29 @@ mod tests {
             sheet.renew_identity();
             sheet.edited = true;
         }
+
+        fn commit_peer_eq_meta(
+            &mut self,
+            sheet: usize,
+            label: &str,
+            kind: sheetcore::sync::SheetMetaKind,
+        ) -> Result<bool, String> {
+            self.wb
+                .sheet_meta_admission(sheet, &kind)
+                .map_err(|e| e.to_owned())?;
+            let Some(edit) = self.wb.apply_local_sheet_meta(sheet, &kind) else {
+                return Ok(false);
+            };
+            self.meta_commits.push(label.to_string());
+            if !edit.is_empty() {
+                let commit = sheetcore::tx::TxCommit::from_meta(label, (sheet, 0, 0), edit);
+                self.undo.push_tx(commit);
+            }
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok(true)
+        }
+
+        fn mark_peer_eq_meta_synced(&mut self, _sheet: usize, _kind: &sheetcore::sync::SheetMetaKind) {}
 
         fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook) {
             self.transferred_wbs.push(new_wb);

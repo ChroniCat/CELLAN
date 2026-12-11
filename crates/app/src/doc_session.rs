@@ -389,6 +389,9 @@ pub(crate) struct SharedStructuralMetadata {
     pub(crate) visibility: Option<sheetcore::model::SheetVisibility>,
     pub(crate) tab_color: Option<Option<[u8; 3]>>,
     pub(crate) protection: Option<Option<sheetcore::protection::SheetProtection>>,
+    pub(crate) protected_ranges: Option<Vec<sheetcore::protection::ProtectedRange>>,
+    pub(crate) scenarios: Option<sheetcore::sync::ScenarioState>,
+    pub(crate) sheet_view: Option<(bool, bool)>,
     pub(crate) outline_pr: Option<(bool, bool, bool)>,
 }
 
@@ -455,6 +458,29 @@ impl SharedStructuralMetadata {
 
     pub(crate) fn covers_protection(&self, sh: &sheetcore::Sheet) -> bool {
         !sh.protect_dirty || self.protection.as_ref().is_some_and(|p| *p == sh.protection)
+    }
+
+    pub(crate) fn covers_protected_ranges(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.protected_ranges_dirty
+            || self
+                .protected_ranges
+                .as_ref()
+                .is_some_and(|r| *r == sh.protected_ranges)
+    }
+
+    pub(crate) fn covers_scenarios(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.scenarios_dirty
+            || self
+                .scenarios
+                .as_ref()
+                .is_some_and(|s| *s == sheetcore::sync::ScenarioState::capture(sh))
+    }
+
+    pub(crate) fn covers_sheet_view(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.view_dirty
+            || self
+                .sheet_view
+                .is_some_and(|v| v == (sh.show_gridlines, sh.show_headings))
     }
 
     pub(crate) fn covers_outline_pr(&self, sh: &sheetcore::Sheet) -> bool {
@@ -534,7 +560,7 @@ pub(crate) struct DocCollabState {
     /// Latest document generation reached exclusively through replicated cell edits.
     pub(crate) shared_cell_generation: Option<(u64, u64)>,
     /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
-    pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64)>,
+    pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64, u64)>,
     pub(crate) synced_record_metadata: HashMap<(u64, u64), data_reorder::SharedRecordMetadata>,
     pub(crate) synced_tables: HashMap<
         (u64, u64),
@@ -552,6 +578,9 @@ pub(crate) struct DocCollabState {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
+    pub(crate) synced_wb_protection: Option<(u64, Option<sheetcore::protection::WorkbookProtection>)>,
+    pub(crate) synced_calc_settings: Option<(u64, sheetcore::sync::CalcSettings)>,
+    pub(crate) synced_open_password_cleared: Option<u64>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
@@ -637,6 +666,9 @@ impl DocCollabState {
             synced_cf: HashMap::new(),
             synced_structural_meta: HashMap::new(),
             synced_names: None,
+            synced_wb_protection: None,
+            synced_calc_settings: None,
+            synced_open_password_cleared: None,
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
             rejoin_style_baseline: None,

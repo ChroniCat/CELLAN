@@ -3010,20 +3010,33 @@ impl SheetApp {
 
         self.print_studio.hf_draft = Some(draft.clone());
         if ok {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            sh.page.different_first_page = draft.different_first;
-            sh.page.different_odd_even = draft.different_odd_even;
-            sh.page.header = compose_hf_zones(&draft.header);
-            sh.page.footer = compose_hf_zones(&draft.footer);
-            sh.page.first_header = compose_hf_zones(&draft.first_header);
-            sh.page.first_footer = compose_hf_zones(&draft.first_footer);
-            sh.page.even_header = compose_hf_zones(&draft.even_header);
-            sh.page.even_footer = compose_hf_zones(&draft.even_footer);
-            sh.page_dirty = true;
-            self.wb.dirty = true;
+            let si = self.sheet_idx;
+            if let Some(before) = self.wb.capture_page_setup(si) {
+                let mut after = before.clone();
+                after.different_first_page = draft.different_first;
+                after.different_odd_even = draft.different_odd_even;
+                after.header = compose_hf_zones(&draft.header);
+                after.footer = compose_hf_zones(&draft.footer);
+                after.first_header = compose_hf_zones(&draft.first_header);
+                after.first_footer = compose_hf_zones(&draft.first_footer);
+                after.even_header = compose_hf_zones(&draft.even_header);
+                after.even_footer = compose_hf_zones(&draft.even_footer);
+                if self
+                    .commit_peer_eq_meta(
+                        si,
+                        "更新页眉页脚",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.status = tr("已更新页眉页脚", "Header and footer updated").into();
+                }
+            }
             self.dialogs.page_setup.hf_dlg = false;
             self.print_studio.hf_draft = None;
-            self.status = tr("已更新页眉页脚", "Header and footer updated").into();
         } else if !open {
             self.dialogs.page_setup.hf_dlg = false;
             self.print_studio.hf_draft = None;

@@ -149,7 +149,11 @@ try {
         "backup::vault::tests::untitled_workbook_capture_fingerprint_and_rekey_migration",
         "backup::vault::tests::pin_protection_retention_quota_and_mark_sweep_gc",
         "backup::vault::tests::corruption_resilience_catalog_rebuild_tampered_chunk_and_unreadable_key",
-        "backup::vault::tests::capture_workbook_sanitizes_non_ooxml_ext_and_preserves_untitled_package_revision")
+        "backup::vault::tests::capture_workbook_sanitizes_non_ooxml_ext_and_preserves_untitled_package_revision",
+        "peer_meta::tests::gen6_peer_eq_wire_roundtrip_bounds_redaction_and_audit_mode_req",
+        "peer_meta::tests::gen6_peer_eq_protection_security_and_protop_admission",
+        "peer_meta::tests::gen6_peer_eq_local_apply_remote_sync_undo_redo_and_zoom_local",
+        "peer_meta::tests::gen6_overlay_captures_outline_pr_wb_protection_file_sharing_and_gen5_compat")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -704,7 +708,15 @@ try {
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_cas_conflict_rollback_prot_denial_and_unsendable_oversize",
         "collaboration::sheet_filter_room_tests::collab_in_place_advanced_filter_guest_sync_coexistence_with_table_filter_undo_and_clear",
         "collaboration::sheet_filter_room_tests::collab_sheet_filter_late_join_reconnect_failover_delegated_save_and_xlsx_roundtrip",
-        "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin")
+        "collaboration::sheet_filter_room_tests::collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin",
+        "collaboration::peer_equality_b1_tests::b1_ai_guest_cf_dv_and_host_scope_equal_access",
+        "collaboration::peer_equality_b1_tests::b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_lock",
+        "collaboration::peer_equality_b1_tests::b1_freeze_page_setup_breaks_and_outline_guest_host_sync_undo_roundtrip",
+        "collaboration::peer_equality_b1_tests::b1_protection_ranges_wb_protection_clear_open_password_and_security",
+        "collaboration::peer_equality_b1_tests::b1_sparklines_tab_color_scenarios_ignored_errors_view_zoom_and_calc_settings",
+        "collaboration::peer_equality_b1_tests::b1_guest_audit_opt_in_and_strict_upgrade_over_tcp",
+        "collaboration::peer_equality_b1_tests::b1_invite_code_guest_request_host_save_saved_and_untitled",
+        "collaboration::peer_equality_b1_tests::b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",

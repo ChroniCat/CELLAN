@@ -84,6 +84,9 @@ pub(crate) struct PreStructSheetCoverage {
     visibility_ok: bool,
     tab_color_ok: bool,
     protect_ok: bool,
+    protected_ranges_ok: bool,
+    scenarios_ok: bool,
+    view_ok: bool,
     outline_pr_ok: bool,
 }
 
@@ -91,6 +94,8 @@ pub(crate) struct PreStructCoverage {
     was_shared_only: bool,
     was_names_covered: bool,
     was_pivots_covered: bool,
+    was_wb_protection_covered: bool,
+    was_encryption_covered: bool,
     sheets: Vec<PreStructSheetCoverage>,
 }
 
@@ -112,6 +117,14 @@ impl SheetApp {
                 && wb.pivots_removed_parts.is_empty()
                 && wb.pivot_calc_fields.is_empty()
                 && wb.pivot_shifts.is_empty());
+        let was_wb_protection_covered = !wb.protection_dirty
+            || collab
+                .synced_wb_protection
+                .as_ref()
+                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+        let was_encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
+            == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
+            || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
         let sheets = wb
             .sheets
             .iter()
@@ -149,6 +162,11 @@ impl SheetApp {
                         || sm.is_some_and(|m| m.covers_tab_color(sh)),
                     protect_ok: !sh.protect_dirty
                         || sm.is_some_and(|m| m.covers_protection(sh)),
+                    protected_ranges_ok: !sh.protected_ranges_dirty
+                        || sm.is_some_and(|m| m.covers_protected_ranges(sh)),
+                    scenarios_ok: !sh.scenarios_dirty
+                        || sm.is_some_and(|m| m.covers_scenarios(sh)),
+                    view_ok: !sh.view_dirty || sm.is_some_and(|m| m.covers_sheet_view(sh)),
                     outline_pr_ok: !sh.outline_pr_dirty
                         || sm.is_some_and(|m| m.covers_outline_pr(sh)),
                 }
@@ -158,6 +176,8 @@ impl SheetApp {
             was_shared_only: self.only_shared_cell_edits(),
             was_names_covered,
             was_pivots_covered,
+            was_wb_protection_covered,
+            was_encryption_covered,
             sheets,
         }
     }
@@ -186,6 +206,16 @@ impl SheetApp {
                 self.wb.hidden_names.clone(),
             ));
         }
+        if pre.was_wb_protection_covered && self.wb.protection_dirty {
+            self.doc.collab.synced_wb_protection =
+                Some((doc_uid, self.wb.protection.clone()));
+        }
+        if pre.was_encryption_covered
+            && self.wb.encryption.is_none()
+            && self.wb.source_encryption.is_some()
+        {
+            self.doc.collab.synced_open_password_cleared = Some(doc_uid);
+        }
         if pre.was_pivots_covered {
             let pd = sheetcore::pivot_sync::pivots_digest(&self.wb);
             self.doc.collab.shift_intro.synced_pivots_digest = Some(pd);
@@ -213,6 +243,9 @@ impl SheetApp {
                 visibility_ok: true,
                 tab_color_ok: true,
                 protect_ok: true,
+                protected_ranges_ok: true,
+                scenarios_ok: true,
+                view_ok: true,
                 outline_pr_ok: true,
             };
             let pre_sh = match pre.sheets.iter().find(|s| s.identity == id) {
@@ -256,6 +289,9 @@ impl SheetApp {
                 || (pre_sh.visibility_ok && sh.hidden_dirty)
                 || (pre_sh.tab_color_ok && sh.tab_color_dirty)
                 || (pre_sh.protect_ok && sh.protect_dirty)
+                || (pre_sh.protected_ranges_ok && sh.protected_ranges_dirty)
+                || (pre_sh.scenarios_ok && sh.scenarios_dirty)
+                || (pre_sh.view_ok && sh.view_dirty)
                 || (pre_sh.outline_pr_ok && sh.outline_pr_dirty);
             if need_sm {
                 let entry = self
@@ -302,6 +338,15 @@ impl SheetApp {
                 }
                 if pre_sh.protect_ok && sh.protect_dirty {
                     entry.protection = Some(sh.protection.clone());
+                }
+                if pre_sh.protected_ranges_ok && sh.protected_ranges_dirty {
+                    entry.protected_ranges = Some(sh.protected_ranges.clone());
+                }
+                if pre_sh.scenarios_ok && sh.scenarios_dirty {
+                    entry.scenarios = Some(sheetcore::sync::ScenarioState::capture(sh));
+                }
+                if pre_sh.view_ok && sh.view_dirty {
+                    entry.sheet_view = Some((sh.show_gridlines, sh.show_headings));
                 }
                 if pre_sh.outline_pr_ok && sh.outline_pr_dirty {
                     entry.outline_pr = Some((
@@ -2110,6 +2155,10 @@ impl SheetApp {
                     self.accept_table_filter_request(site, conn, revision, sheet, kind);
                     let _ = done.send(());
                 }
+                net::NetEvent::PeerEqMetaRequest { site, conn, revision, sheet, kind, done } => {
+                    self.accept_peer_eq_meta_request(site, conn, revision, sheet, kind);
+                    let _ = done.send(());
+                }
                 net::NetEvent::SheetMeta { site, sheet, kind, snapshot } => {
                     if site == 0 && !snapshot && kind.is_host_arbitrated_filter() {
                         self.status = match &kind {
@@ -2118,6 +2167,8 @@ impl SheetApp {
                             }
                             _ => "工作表筛选已变化或受限，已恢复主持人的筛选状态".into(),
                         };
+                    } else if site == 0 && !snapshot && kind.is_host_arbitrated_meta() {
+                        self.set_status_warn("该工作表或工作簿设置已变化或受限，已恢复主持人最新状态");
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();
@@ -2322,8 +2373,19 @@ impl SheetApp {
                         self.revert_pending_home_join(Some(err_msg));
                     }
                 }
-                net::NetEvent::SaveRequested { .. } => {
-                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
+                net::NetEvent::SaveRequested { site, name } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_none() {
+                        if let Some(net) = self.net.as_ref() {
+                            net.reject_save_request(
+                                site,
+                                "主持人的共享工作簿尚未保存过，请先由主持人执行一次保存，或点击「另存为」保存本地副本"
+                                    .into(),
+                            );
+                        }
+                        self.set_status_warn(format!(
+                            "{name} 请求保存，但当前共享工作簿尚未命名保存，请按 Ctrl+S 先保存一次"
+                        ));
+                    } else if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
                         if self.wb.dirty
                             && self.tasks.saving.is_none()
                             && self.tasks.open_rx.is_none()
@@ -2371,6 +2433,9 @@ impl SheetApp {
                                     }
                                 }
                                 Err(msg) => {
+                                    if let Some(net) = self.net.as_ref() {
+                                        net.reject_save_request(site, format!("主持人保存失败：{msg}"));
+                                    }
                                     self.status = msg;
                                 }
                             }
@@ -2389,6 +2454,29 @@ impl SheetApp {
                             }
                         }
                     }
+                }
+                net::NetEvent::SaveRejected { reason } => {
+                    self.doc.collab.delegated_save_pending = None;
+                    self.set_status_warn(reason);
+                }
+                net::NetEvent::AuditModeRequested { site, name, strict } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) {
+                        match self.handle_guest_audit_mode_request(&name, strict) {
+                            Ok(log) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.publish_audit_sync(&log);
+                                }
+                            }
+                            Err(reason) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reject_audit_mode_request(site, reason);
+                                }
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::AuditModeRejected { reason } => {
+                    self.set_status_warn(reason);
                 }
                 net::NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts } => {
                     doc_io::save::receive_host_save_with_receipts(

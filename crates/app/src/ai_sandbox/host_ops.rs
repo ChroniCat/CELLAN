@@ -360,8 +360,11 @@ impl StagedWorkbookPatch {
                 embed_image_sheets.insert(si);
             }
         }
-        if !embed_image_sheets.is_empty() && app.block_unsynced_guest_edit("AI Python 插入图片") {
-            return Err(app.status.clone());
+        if !embed_image_sheets.is_empty()
+            && app.is_collab_guest()
+            && !app.net.as_ref().is_some_and(crate::net::Net::supports_peer_eq_meta)
+        {
+            return Err("协作主持人客户端版本较旧，暂不支持访客通过 AI 嵌入单元格图片，请升级主持人客户端后再试".into());
         }
         if !floating_pic_sheets.is_empty() {
             if app.doc.collab.room_lost {

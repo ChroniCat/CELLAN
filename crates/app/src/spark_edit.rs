@@ -171,28 +171,25 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
-        let before = self.wb.sheet(si).sparklines.clone();
-        let sh = self.wb.sheet_mut(si);
-        for sp in sh.sparklines.iter_mut() {
+        let Some(before) = self.wb.capture_sparklines_canonical(si) else {
+            return;
+        };
+        let mut after = before.clone();
+        for sp in after.iter_mut() {
             if anchors.contains(&(sp.r, sp.c)) {
                 f(sp);
             }
         }
-        let after = sh.sparklines.clone();
-        sh.sparklines_dirty = true;
-        self.commit_meta_tx(
-            "修改迷你图",
-            (si, self.sel.0, self.sel.1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                sparklines: Some((before, after)),
-                ..Default::default()
-            },
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
-        self.status = format!("已修改 {} 条迷你图", anchors.len());
+        if self
+            .commit_peer_eq_meta(
+                si,
+                "修改迷你图",
+                sheetcore::sync::SheetMetaKind::Sparklines { before, after },
+            )
+            .is_ok()
+        {
+            self.status = format!("已修改 {} 条迷你图", anchors.len());
+        }
     }
 
     /// 清除选区内的迷你图
@@ -204,24 +201,21 @@ impl SheetApp {
         }
         let si = self.sheet_idx;
         let n = anchors.len();
-        let before = self.wb.sheet(si).sparklines.clone();
-        let sh = self.wb.sheet_mut(si);
-        sh.sparklines.retain(|s| !anchors.contains(&(s.r, s.c)));
-        let after = sh.sparklines.clone();
-        sh.sparklines_dirty = true;
-        self.commit_meta_tx(
-            "清除迷你图",
-            (si, self.sel.0, self.sel.1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                sparklines: Some((before, after)),
-                ..Default::default()
-            },
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
-        self.status = format!("已清除 {n} 条迷你图");
+        let Some(before) = self.wb.capture_sparklines_canonical(si) else {
+            return;
+        };
+        let mut after = before.clone();
+        after.retain(|s| !anchors.contains(&(s.r, s.c)));
+        if self
+            .commit_peer_eq_meta(
+                si,
+                "清除迷你图",
+                sheetcore::sync::SheetMetaKind::Sparklines { before, after },
+            )
+            .is_ok()
+        {
+            self.status = format!("已清除 {n} 条迷你图");
+        }
     }
 
     /// 把对话框里的设置写进模型。返回错误文本（对话框里显示）。
@@ -278,43 +272,36 @@ impl SheetApp {
         } else if d.edit.len() > 1 {
             // 多格批量编辑且各迷你图源区域无法按单一矩形 1:1 重映射时：保留各条原数据范围，批量同步类型与样式属性
             let si = self.sheet_idx;
-            let before_sparks = self.wb.sheet(si).sparklines.clone();
+            let before_sparks = self
+                .wb
+                .capture_sparklines_canonical(si)
+                .unwrap_or_default();
+            let mut after_sparks = before_sparks.clone();
             let mut updated = 0usize;
-            {
-                let sh = self.wb.sheet_mut(si);
-                for sp in sh.sparklines.iter_mut() {
-                    if d.edit.contains(&(sp.r, sp.c)) {
-                        sp.kind = d.kind;
-                        sp.color = d.color;
-                        sp.markers = d.markers;
-                        sp.high = d.high;
-                        sp.low = d.low;
-                        sp.first = d.first;
-                        sp.last = d.last;
-                        sp.negative = d.negative;
-                        sp.axis = d.axis;
-                        sp.empty = d.empty;
-                        updated += 1;
-                    }
-                }
-                if updated > 0 {
-                    sh.sparklines_dirty = true;
+            for sp in after_sparks.iter_mut() {
+                if d.edit.contains(&(sp.r, sp.c)) {
+                    sp.kind = d.kind;
+                    sp.color = d.color;
+                    sp.markers = d.markers;
+                    sp.high = d.high;
+                    sp.low = d.low;
+                    sp.first = d.first;
+                    sp.last = d.last;
+                    sp.negative = d.negative;
+                    sp.axis = d.axis;
+                    sp.empty = d.empty;
+                    updated += 1;
                 }
             }
             if updated > 0 {
-                let after_sparks = self.wb.sheet(si).sparklines.clone();
-                self.commit_meta_tx(
+                self.commit_peer_eq_meta(
+                    si,
                     "批量修改迷你图",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        sparklines: Some((before_sparks, after_sparks)),
-                        ..Default::default()
+                    sheetcore::sync::SheetMetaKind::Sparklines {
+                        before: before_sparks,
+                        after: after_sparks,
                     },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
+                )?;
                 self.status = format!("已批量更新 {updated} 条迷你图的样式属性");
                 return Ok(updated);
             }
@@ -343,16 +330,19 @@ impl SheetApp {
             ..Default::default()
         };
         let si = self.sheet_idx;
-        let before_sparks = self.wb.sheet(si).sparklines.clone();
-        let sh = self.wb.sheet_mut(si);
+        let before_sparks = self
+            .wb
+            .capture_sparklines_canonical(si)
+            .unwrap_or_default();
+        let mut after_sparks = before_sparks.clone();
         // 编辑模式先摘掉被编辑的那几条，再按新设置写回去
         if !d.edit.is_empty() {
-            sh.sparklines.retain(|s| !d.edit.contains(&(s.r, s.c)));
+            after_sparks.retain(|s| !d.edit.contains(&(s.r, s.c)));
         }
         let mut made = 0usize;
         for ((r, c), rect) in plan {
-            sh.sparklines.retain(|s| !(s.r == r && s.c == c));
-            sh.sparklines.push(sheetcore::sparkline::Sparkline {
+            after_sparks.retain(|s| !(s.r == r && s.c == c));
+            after_sparks.push(sheetcore::sparkline::Sparkline {
                 r,
                 c,
                 rect,
@@ -361,22 +351,19 @@ impl SheetApp {
             made += 1;
         }
         // 同一锚点保持按行列有序，写回时同格式的自动成组
-        sh.sparklines.sort_by_key(|s| (s.c, s.r));
-        sh.sparklines_dirty = true;
-        let after_sparks = sh.sparklines.clone();
-        let first = sh.sparklines.iter().find(|s| s.c == loc.1 && s.r >= loc.0).map(|s| (s.r, s.c));
-        self.commit_meta_tx(
+        after_sparks.sort_by_key(|s| (s.c, s.r));
+        let first = after_sparks
+            .iter()
+            .find(|s| s.c == loc.1 && s.r >= loc.0)
+            .map(|s| (s.r, s.c));
+        self.commit_peer_eq_meta(
+            si,
             "创建迷你图",
-            (si, loc.0, loc.1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                sparklines: Some((before_sparks, after_sparks)),
-                ..Default::default()
+            sheetcore::sync::SheetMetaKind::Sparklines {
+                before: before_sparks,
+                after: after_sparks,
             },
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
+        )?;
         if let Some((r, c)) = first {
             self.sel = (r, c);
             self.sel_end = (r, c);

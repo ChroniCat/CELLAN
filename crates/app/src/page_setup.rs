@@ -39,13 +39,21 @@ impl SheetApp {
     /// Only an accepted page setup becomes eligible for saving.
     pub(super) fn apply_page_setup_draft(&mut self) {
         let draft = self.dialogs.page_setup.page_setup_draft.clone();
-        if self.wb.sheet(self.sheet_idx).page == draft {
+        let si = self.sheet_idx;
+        let Some(before) = self.wb.capture_page_setup(si) else {
+            return;
+        };
+        if before == draft {
             return;
         }
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        sh.page = draft;
-        sh.page_dirty = true;
-        self.wb.dirty = true;
+        let _ = self.commit_peer_eq_meta(
+            si,
+            "页面设置",
+            sheetcore::sync::SheetMetaKind::PageSetup {
+                before: Box::new(before),
+                after: Box::new(draft),
+            },
+        );
     }
 
     pub(super) fn cancel_page_setup(&mut self) {

@@ -1306,7 +1306,12 @@ fn collab_ux_fix_2a_live_cf_sync_format_painter_and_undo() {
         "delegated guest CF edits via ConditionalPastePatch must keep host_receipt_covers_workbook true"
     );
     let clock = guest.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
-    doc_io::save::receive_host_save(&mut guest, clock);
+    let wm = host
+        .net
+        .as_ref()
+        .and_then(|n| n.current_watermark_cursor())
+        .map(|(w, _)| w);
+    doc_io::save::receive_host_save_with_watermark(&mut guest, clock, wm);
     assert!(
         !guest.wb.sheet(0).cf_dirty,
         "delegated host save receipt must clear synced cf_dirty"
@@ -1470,7 +1475,43 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
         "toggle_detail must mark layout synced so guest host_receipt_covers_workbook stays true"
     );
 
-    // 2. Guest can clear_hyperlinks_in_sel and it syncs live to host
+    // 2. Gen 6 Batch 1: group_rows and PageBreakInsert now live-sync symmetrically for guest & host!
+    guest.sel = (5, 0);
+    guest.sel_end = (6, 0);
+    structural_ops::group_rows(&mut guest);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest group_rows syncs live to host",
+        |p| {
+            p[0].wb.sheet(0).row_levels.get(&5) == Some(&1)
+                && p[0].wb.sheet(0).row_levels.get(&6) == Some(&1)
+                && p[1].wb.sheet(0).row_levels.get(&5) == Some(&1)
+        },
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "synced guest group_rows must keep host_receipt_covers_workbook true"
+    );
+
+    guest.sel = (4, 0);
+    guest.sel_end = (4, 0);
+    guest.ribbon_action("PageBreakInsert", &ctx);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest PageBreakInsert syncs live to host",
+        |p| {
+            p[0].wb.sheet(0).page.row_breaks.contains(&4)
+                && p[1].wb.sheet(0).page.row_breaks.contains(&4)
+        },
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "synced guest PageBreakInsert must keep host_receipt_covers_workbook true"
+    );
+
+    // 3. Guest can clear_hyperlinks_in_sel and it syncs live to host
     guest.sel = (0, 0);
     guest.sel_end = (0, 0);
     guest.clear_hyperlinks_in_sel();
@@ -1481,13 +1522,6 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
         |p| !p[0].wb.sheet(0).hyperlinks.contains_key(&(0, 0)),
     );
     assert!(!guest.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
-
-    // 3. Guest is blocked on unsynced local-only ops: group_rows, tb_delete, PageBreakInsert
-    guest.sel = (5, 0);
-    guest.sel_end = (6, 0);
-    structural_ops::group_rows(&mut guest);
-    assert!(!guest.wb.sheet(0).row_levels.contains_key(&5));
-    assert!(guest.status.contains("访客"), "{}", guest.status);
 
     // Gen 5: TextBoxes/Shapes sync via snapshot overlay & RoomTx with full host+guest equality.
     assert_eq!(guest.wb.sheet(0).textboxes.len(), 1);
@@ -1519,26 +1553,28 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
         |p| p[0].wb.sheet(0).textboxes.is_empty() && p[1].wb.sheet(0).textboxes.is_empty(),
     );
 
-    guest.sel = (4, 0);
-    guest.sel_end = (4, 0);
-    guest.ribbon_action("PageBreakInsert", &ctx);
-    assert!(guest.wb.sheet(0).page.row_breaks.is_empty());
-    assert!(guest.status.contains("访客"), "{}", guest.status);
-
-    // 4. Host gets explicit StatusLevel::Warn on unsynced local-only ops: group_rows, PageBreakInsert
-    host.sel = (5, 0);
-    host.sel_end = (6, 0);
+    // 4. Host group_rows and PageBreakInsert also live-sync to guest without stale unsynced warnings.
+    host.sel = (7, 0);
+    host.sel_end = (8, 0);
     structural_ops::group_rows(&mut host);
-    assert!(host.wb.sheet(0).row_levels.contains_key(&5));
-    assert_eq!(host.app.status_level, crate::app_state::StatusLevel::Warn);
-    assert!(host.status.contains("暂不同步"), "{}", host.status);
+    assert!(!host.status.contains("暂不同步"), "{}", host.status);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host group_rows syncs live to guest",
+        |p| p[1].wb.sheet(0).row_levels.get(&7) == Some(&1),
+    );
 
-    host.sel = (4, 0);
-    host.sel_end = (4, 0);
+    host.sel = (9, 0);
+    host.sel_end = (9, 0);
     host.ribbon_action("PageBreakInsert", &ctx);
-    assert!(host.wb.sheet(0).page.row_breaks.contains(&4));
-    assert_eq!(host.app.status_level, crate::app_state::StatusLevel::Warn);
-    assert!(host.status.contains("暂不同步"), "{}", host.status);
+    assert!(!host.status.contains("暂不同步"), "{}", host.status);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host PageBreakInsert syncs live to guest",
+        |p| p[1].wb.sheet(0).page.row_breaks.contains(&9),
+    );
 
     guest.leave_session();
     host.leave_session();
@@ -1917,10 +1953,10 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
     let wb = book(99.0);
     let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, false);
 
-    // 1. Guest is blocked from opening Protect Sheet dialog
+    // 1. Gen 6 Batch 1: Guest can now open Protect Sheet dialog symmetrically (host still arbitrates).
     guest.open_protect_sheet_dialog();
-    assert!(guest.dialogs.security.protect_dlg.is_none());
-    assert!(guest.status.contains("访客"), "{}", guest.status);
+    assert!(guest.dialogs.security.protect_dlg.is_some());
+    guest.dialogs.security.protect_dlg = None;
 
     // 2. Host turns on Sheet Protection (denying InsertRows, FormatColumns, FormatRows, EditObjects, InsertHyperlinks)
     host.wb.sheet_mut(0).protection = Some(SheetProtection {

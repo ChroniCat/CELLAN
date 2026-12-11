@@ -1754,6 +1754,19 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::open_data_dlg_with_col(self, tab, preferred_col);
     }
 
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+
+    fn mark_peer_eq_meta_synced(&mut self, sheet: usize, kind: &sheetcore::sync::SheetMetaKind) {
+        SheetApp::mark_peer_eq_meta_synced(self, sheet, kind);
+    }
+
     fn prepare_cloned_sheet_objects(
         &self,
         wb: &Workbook,
@@ -3258,13 +3271,8 @@ impl SheetApp {
         false
     }
 
-    fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
-        (
-            sh.cols.revision(),
-            sh.rows.revision(),
-            sh.hidden_rows_user.revision(),
-            sh.hidden_cols.revision(),
-        )
+    fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
+        collab_session::sheet_layout_revs(sh)
     }
 
     fn sheet_layout_is_synced(&self, sh: &sheetcore::model::Sheet) -> bool {
@@ -3321,6 +3329,7 @@ impl SheetApp {
     fn receive_host_save_with_watermark(&mut self, clock: u64, watermark_seq: Option<u64>) { doc_io::save::receive_host_save_with_watermark(self, clock, watermark_seq); }
     fn format_save_error_detail(wb: &Workbook, error: String) -> String { doc_io::save::format_save_error_detail(wb, error) }
     fn save(&mut self, force_dialog: bool) { doc_io::save::save(self, force_dialog); }
+    pub(crate) fn request_host_save(&mut self) -> bool { doc_io::save::request_host_save(self) }
     fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) { doc_io::save::save_with_certificate(self, force_dialog, certificate); }
     fn save_host(&self) -> Option<(String, u64, Option<(u64, usize)>)> { doc_io::save::save_host(self) }
     fn check_save_host(path: &std::path::Path, my_session: Option<&str>) -> Option<String> { doc_io::save::check_save_host(path, my_session) }
@@ -4401,8 +4410,10 @@ impl SheetApp {
     }
 
     fn range_edit_allowed(&self, identity:u64, pr:&sheetcore::protection::ProtectedRange) -> bool {
-        !pr.has_password() || (self.net.is_none() && !self.doc.collab.room_lost &&
-            self.doc.analysis.range_grants.iter().any(|(doc,sheet,grant)| *doc==self.doc_uid && *sheet==identity && grant==pr))
+        !pr.has_password()
+            || self.doc.analysis.range_grants.iter().any(|(doc, sheet, grant)| {
+                *doc == self.doc_uid && *sheet == identity && grant == pr
+            })
     }
 
     fn local_has_any_locked(&self, sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
@@ -4559,9 +4570,6 @@ impl SheetApp {
     }
 
     pub(crate) fn open_protect_sheet_dialog(&mut self) {
-        if self.block_unsynced_guest_edit("保护工作表") {
-            return;
-        }
         let lock_wb = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
         let sh=self.wb.sheet(self.sheet_idx);
         self.dialogs.security.protect_dlg = Some(ProtectDlg {
@@ -6139,6 +6147,9 @@ impl SheetApp {
                 }
                 members_ui::MembersUiAction::LeaveSession => {
                     self.leave_session();
+                }
+                members_ui::MembersUiAction::RequestHostSave => {
+                    self.request_host_save();
                 }
                 members_ui::MembersUiAction::OpenFirewallPort => {
                     self.open_firewall_port();
@@ -10614,6 +10625,9 @@ impl SheetApp {
         season_len: usize,
         confidence_pct: u8,
     ) -> Result<String, String> {
+        if !self.can_change_sheets() {
+            return Err(self.status.clone());
+        }
         let Some(raw_rect) = Self::parse_rect(range) else {
             return Err(format!("区域「{range}」看不懂，写成 A1:B13 或 A1:A13"));
         };
@@ -10744,20 +10758,31 @@ impl SheetApp {
             sh.set(r, 7, Cell { value: Value::Text((*k2).into()), formula: None });
             sh.set(r, 8, Cell { value: Value::Number(*v), formula: None });
         }
-        self.wb.sheets.push(sh);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let idx = self.wb.sheets.len() - 1;
-        self.switch_sheet_view(idx);
-        self.sel = (0, 0);
-        self.sel_end = (0, 0);
-        self.status = format!(
-            "已生成 ETS 预测表「{name}」：季节周期={}，RMSE={:.4}，R²={:.3}，外推 {} 期（{pct_lbl}% 置信区间）",
-            ets.season_len,
-            ets.rmse,
-            ets.r2,
-            periods
+        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let was_collab = self.net.is_some();
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
         );
+        self.execute_local_tx(intent, Some("生成预测工作表".into()), prev_focus)
+            .map_err(|_| {
+                if !was_collab {
+                    self.status = "无法创建预测工作表".into();
+                }
+                self.status.clone()
+            })?;
+        if !was_collab {
+            let idx = self.wb.sheets.len().saturating_sub(1);
+            self.switch_sheet_view(idx);
+            self.sel = (0, 0);
+            self.sel_end = (0, 0);
+            self.status = format!(
+                "已生成 ETS 预测表「{name}」：季节周期={}，RMSE={:.4}，R²={:.3}，外推 {} 期（{pct_lbl}% 置信区间）",
+                ets.season_len,
+                ets.rmse,
+                ets.r2,
+                periods
+            );
+        }
         Ok(self.status.clone())
     }
 
@@ -11671,9 +11696,24 @@ impl SheetApp {
                     self.register_file_association(true);
                 }
                 backstage_ui::BackstageAction::ClearOpenPassword => {
-                    self.wb.encryption = None;
-                    self.wb.dirty = true;
-                    self.status = "已取消打开密码，保存后生效".into();
+                    let password = self
+                        .wb
+                        .encryption
+                        .as_ref()
+                        .map(|e| e.password.clone())
+                        .unwrap_or_default();
+                    let was_guest = self.is_collab_guest();
+                    if self
+                        .commit_peer_eq_meta(
+                            0,
+                            "取消打开密码",
+                            sheetcore::sync::SheetMetaKind::ClearOpenPassword { password },
+                        )
+                        .unwrap_or(false)
+                        && !was_guest
+                    {
+                        self.status = "已取消打开密码，保存后生效".into();
+                    }
                 }
                 backstage_ui::BackstageAction::OpenEncryptDialog => {
                     self.dialogs.security.enc_dlg =
@@ -11723,6 +11763,7 @@ impl SheetApp {
         if !self.dialogs.collab_chart_app.options_dlg_open {
             return;
         }
+        let before_calc = self.wb.capture_calc_settings();
         let actions = {
             let mut octx = backstage_ui::OptionsCtx {
                 open: &mut self.dialogs.collab_chart_app.options_dlg_open,
@@ -11752,12 +11793,20 @@ impl SheetApp {
                     self.doc_gen = self.doc_gen.wrapping_add(1);
                 }
                 backstage_ui::OptionsAction::CalcSettingsChanged => {
-                    self.finish_post_mutation_effects(
-                        &sheetcore::tx::RecalcScope::None,
-                        true,
-                        false,
-                        false,
-                        None,
+                    let after_calc = self.wb.capture_calc_settings();
+                    let restore = sheetcore::sync::SheetMetaKind::CalcSettings {
+                        before: Box::new(after_calc.clone()),
+                        after: Box::new(before_calc.clone()),
+                    };
+                    let _ = self.wb.apply_remote_peer_eq_meta(0, &restore);
+                    self.doc.calc.manual_calc = before_calc.calc_manual;
+                    let _ = self.commit_peer_eq_meta(
+                        0,
+                        "更改计算设置",
+                        sheetcore::sync::SheetMetaKind::CalcSettings {
+                            before: Box::new(before_calc.clone()),
+                            after: Box::new(after_calc),
+                        },
                     );
                 }
                 backstage_ui::OptionsAction::RecalcAll => self.recalc_all_async(),
@@ -12863,10 +12912,20 @@ impl SheetApp {
     }
 
     fn set_page<F: Fn(&mut sheetcore::page::PageSetup)>(&mut self, f: F) {
-        let sheet = self.wb.sheet_mut(self.sheet_idx);
-        f(&mut sheet.page);
-        sheet.page_dirty = true;
-        self.wb.dirty = true;
+        let si = self.sheet_idx;
+        let Some(before) = self.wb.capture_page_setup(si) else {
+            return;
+        };
+        let mut after = before.clone();
+        f(&mut after);
+        let _ = self.commit_peer_eq_meta(
+            si,
+            "页面设置",
+            sheetcore::sync::SheetMetaKind::PageSetup {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        );
     }
 
 
@@ -13152,15 +13211,6 @@ impl SheetApp {
     /// 选区是不是「整列」（点列标选出来的：从第 1 行贯穿到末行且非全表）
     fn selection_is_columns(&self) -> bool {
         structural_ops::selection_is_columns(self)
-    }
-
-    fn record_outline_undo(
-        &mut self,
-        label: &str,
-        before_rows: std::collections::HashMap<u32, u8>,
-        before_cols: std::collections::HashMap<u32, u8>,
-    ) {
-        structural_ops::record_outline_undo(self, label, before_rows, before_cols);
     }
 
     /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
@@ -15718,6 +15768,14 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
         SheetApp::set_sheet_name(self, idx, name)
     }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
 }
 
 impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
@@ -15797,6 +15855,36 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         focus: (usize, u32, u32),
     ) -> Result<bool, sheetcore::tx::TxError> {
         SheetApp::submit_defined_name_intent(self, intent, label, focus)
+    }
+    fn can_change_sheets(&mut self) -> bool {
+        SheetApp::can_change_sheets(self)
+    }
+    fn append_sheet_tab(
+        &mut self,
+        sheet: sheetcore::model::Sheet,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        let was_collab = self.net.is_some();
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet },
+        );
+        self.execute_local_tx(intent, Some(label.to_owned()), focus)
+            .map_err(|_| {
+                if !was_collab {
+                    self.status = crate::i18n::pick("新建工作表失败", "Failed to create sheet").into();
+                }
+                self.status.clone()
+            })?;
+        Ok(!was_collab)
+    }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
 }
 
@@ -15902,6 +15990,14 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn reload_revisions(&mut self) {
         SheetApp::reload_revisions(self);
+    }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
 }
 
@@ -18065,6 +18161,15 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
 
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
+    }
+
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
 
     fn exec_op(&mut self, op: ctx_menu_ops::CtxHostOp, ctx: &egui::Context) {

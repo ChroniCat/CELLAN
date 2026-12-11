@@ -226,12 +226,85 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
     let env = TestEnv::new("sbx-images-room");
     let mounts = photos(&env, 201);
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+    // 1) Gen 6 peer equality: guest embedded image batch succeeds via ConditionalPaste,
+    //    converges on host & guest, and supports guest undo + redo!
+    let guest_receipt = stage(&guest, &mounts, 3)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .expect("Gen 6 guest embedded batch must succeed");
+    let guest_tx = guest_receipt.pending_room_tx.unwrap();
+    assert!(guest_receipt.undo_ids.is_empty() && !guest_receipt.mutated_workbook);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 3 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_eq!(
+        guest.poll_sandbox_image_receipt(guest_tx),
+        Some(Ok(guest.undo.top_undo_id().unwrap()))
+    );
+    for app in [&host, &guest] {
+        assert_embedded(&app.wb, 3);
+    }
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 3 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+
+    // 2) Clean rejections still enforced for guest:
+    //    (a) Protected sheet (edit_objects = false)
+    let mut prot_no_obj = sheetcore::protection::SheetProtection::new_with_password("");
+    prot_no_obj.perms.edit_objects = false;
+    prot_no_obj.objects = true;
+    guest.wb.sheet_mut(0).protection = Some(prot_no_obj);
     assert!(
-        stage(&guest, &mounts, 2)
+        stage(&guest, &mounts, 1)
             .into_patch()
             .commit_to_app(&mut guest)
-            .is_err()
+            .is_err(),
+        "protected sheet without EditObjects must reject guest embedded batch"
     );
+    //    (b) Protected sheet with EditObjects allowed, but target cell B1 is locked
+    let mut prot_locked_cell = sheetcore::protection::SheetProtection::new_with_password("");
+    prot_locked_cell.perms.edit_objects = true;
+    prot_locked_cell.objects = false;
+    guest.wb.sheet_mut(0).protection = Some(prot_locked_cell);
+    assert!(
+        stage(&guest, &mounts, 1)
+            .into_patch()
+            .commit_to_app(&mut guest)
+            .is_err(),
+        "locked cell on protected sheet must reject guest embedded batch"
+    );
+    guest.wb.sheet_mut(0).protection = None;
+    //    (c) Gen 5 host negotiation cleanly rejects guest embedded batch with upgrade guidance
+    let saved_neg = guest.net.as_ref().unwrap().protocol_negotiation();
+    guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+        sheetcore::sync::negotiate_with_current(
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        ),
+    ));
+    let gen5_err = stage(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .unwrap_err();
+    assert!(gen5_err.contains("升级"), "expected upgrade guidance: {gen5_err}");
+    guest
+        .net
+        .as_ref()
+        .unwrap()
+        .set_protocol_negotiation_for_test(saved_neg);
+    assert!(host.wb.cell_images.is_empty() && guest.wb.cell_images.is_empty());
+
+    // 3) Mixed unsupported host edit + full 201-image host batch & undo/redo
     let mut unsupported = stage(&host, &mounts, 2);
     call(
         &mut unsupported,

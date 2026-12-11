@@ -174,9 +174,27 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
             (*a, *b) = range;
             true
         }
-        // Table and worksheet filters are conditional requests. Their original
-        // criteria/range are part of the host's compare-and-set check, not movable.
-        TableFilter { .. } | SheetFilter { .. } | SheetTab(_) | Freeze(None) | AutoFilter { range: None } => true,
+        IgnoredErrors(items) => {
+            items.retain_mut(|(row, col, _)| map(if rows { row } else { col }));
+            !items.is_empty()
+        }
+        // Table/worksheet filters and Gen 6 CAS/non-coordinate peer-equality metadata
+        // are host-arbitrated or worksheet-level and do not shift by local coordinates.
+        TableFilter { .. }
+        | SheetFilter { .. }
+        | SheetTab(_)
+        | Freeze(None)
+        | AutoFilter { range: None }
+        | PageSetup { .. }
+        | Outline { .. }
+        | Sparklines { .. }
+        | TabColor { .. }
+        | Scenarios { .. }
+        | SheetView { .. }
+        | SheetProtection { .. }
+        | WorkbookProtection { .. }
+        | ClearOpenPassword { .. }
+        | CalcSettings { .. } => true,
     }
 }
 

@@ -147,7 +147,12 @@ pub(crate) fn receive_host_save_with_watermark(
         .net
         .as_ref()
         .is_none_or(|n| n.save_watermark_satisfied(watermark_seq));
-    if delegated
+    let remote_guest = c.net.as_ref().is_some_and(|n| !n.hosting)
+        && !c.doc.collab.room_lost
+        && c.doc.collab.joined_doc
+        && c.wb.path.is_none();
+    let eligible = delegated || (remote_guest && was_waiting);
+    if eligible
         && covers
         && wm_ok
         && c.tasks.saving.is_none()
@@ -252,6 +257,15 @@ pub(crate) fn receive_host_save_with_watermark(
                 if sh.protect_dirty && sm.covers_protection(sh) {
                     sh.protect_dirty = false;
                 }
+                if sh.protected_ranges_dirty && sm.covers_protected_ranges(sh) {
+                    sh.protected_ranges_dirty = false;
+                }
+                if sh.scenarios_dirty && sm.covers_scenarios(sh) {
+                    sh.scenarios_dirty = false;
+                }
+                if sh.view_dirty && sm.covers_sheet_view(sh) {
+                    sh.view_dirty = false;
+                }
                 if sh.outline_pr_dirty && sm.covers_outline_pr(sh) {
                     sh.outline_pr_dirty = false;
                 }
@@ -294,6 +308,39 @@ pub(crate) fn receive_host_save_with_watermark(
             .collab
             .synced_structural_meta
             .retain(|&(uid, _), _| uid != doc_uid);
+        if c.wb.protection_dirty
+            && c.doc
+                .collab
+                .synced_wb_protection
+                .as_ref()
+                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == c.wb.protection)
+        {
+            c.wb.protection_dirty = false;
+        }
+        if c.wb.encryption.is_none()
+            && c.doc.collab.synced_open_password_cleared == Some(doc_uid)
+        {
+            c.wb.source_encryption = None;
+        }
+        if c.doc
+            .collab
+            .synced_wb_protection
+            .as_ref()
+            .is_some_and(|(uid, _)| *uid == doc_uid)
+        {
+            c.doc.collab.synced_wb_protection = None;
+        }
+        if c.doc
+            .collab
+            .synced_calc_settings
+            .as_ref()
+            .is_some_and(|(uid, _)| *uid == doc_uid)
+        {
+            c.doc.collab.synced_calc_settings = None;
+        }
+        if c.doc.collab.synced_open_password_cleared == Some(doc_uid) {
+            c.doc.collab.synced_open_password_cleared = None;
+        }
         if c.doc
             .collab
             .synced_names
@@ -306,8 +353,17 @@ pub(crate) fn receive_host_save_with_watermark(
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
         if was_waiting {
             c.doc.collab.delegated_save_pending = None;
-            *c.status = "原文件已同步保存".into();
+            *c.status = if delegated {
+                "原文件已同步保存".into()
+            } else {
+                "主持人已保存共享工作簿".into()
+            };
         }
+    } else if remote_guest && was_waiting && wm_ok && !covers {
+        c.doc.collab.delegated_save_pending = None;
+        *c.status =
+            "主持人已保存共享工作簿，但本机仍有主持人无法确认的本地改动，请使用「另存为」保留副本"
+                .into();
     }
 }
 
@@ -324,6 +380,45 @@ pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
     } else {
         humanized
     }
+}
+
+/// 邀请码访客（或任意在线协作访客）显式向主持人发送远程保存请求（`Msg::SaveReq`），
+/// 同时保留本地 `Ctrl+S` / 另存为本地副本互不冲突。
+pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
+    let covers = host.host_receipt_covers_workbook();
+    let (can_send, doc_uid) = {
+        let (c, _) = host.io_mut();
+        let Some(net) = c.net.as_ref() else {
+            *c.status = "当前未连接协作会话".into();
+            return false;
+        };
+        if net.hosting {
+            *c.status = "当前已是协作主持人，请直接按 Ctrl+S 保存".into();
+            return false;
+        }
+        if c.doc.collab.room_lost || !net.is_live() || !c.doc.collab.joined_doc {
+            *c.status = "请等待协作连接就绪后再请求主持人保存，或使用「另存为」保存本地副本".into();
+            return false;
+        }
+        if !covers {
+            *c.status =
+                "当前工作簿含有主持人无法确认的本地改动，请使用「另存为」保留副本".into();
+            return false;
+        }
+        (true, *c.doc_uid)
+    };
+    if !can_send {
+        return false;
+    }
+    host.guest_send_audit_attest_before_save();
+    let (c, _) = host.io_mut();
+    if let Some(net) = c.net.as_ref() {
+        net.request_save();
+        c.doc.collab.delegated_save_pending = Some((doc_uid, std::time::Instant::now()));
+        *c.status = "已向主持人发送保存请求…".into();
+        return true;
+    }
+    false
 }
 
 pub(crate) fn save<H: DocIoHost>(host: &mut H, force_dialog: bool) {

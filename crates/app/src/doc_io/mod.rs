@@ -279,13 +279,8 @@ pub(crate) trait DocIoHost {
     );
 }
 
-pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
-    (
-        sh.cols.revision(),
-        sh.rows.revision(),
-        sh.hidden_rows_user.revision(),
-        sh.hidden_cols.revision(),
-    )
+pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
+    crate::collab_session::sheet_layout_revs(sh)
 }
 
 #[cfg(test)]

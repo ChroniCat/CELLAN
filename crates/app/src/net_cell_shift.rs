@@ -93,6 +93,7 @@ pub(super) struct ShiftJournal {
     used_sheet_tab_tx: bool,
     used_canvas_object_tx: bool,
     used_sheet_filter_sync: bool,
+    used_peer_eq_meta_sync: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
 }
@@ -1833,6 +1834,10 @@ impl CellShiftHost {
         lock_unpoison(&self.transactions).used_sheet_filter_sync = true;
     }
 
+    pub(super) fn note_peer_eq_meta_sync(&self) {
+        lock_unpoison(&self.transactions).used_peer_eq_meta_sync = true;
+    }
+
     pub(super) fn capture_intro<'a>(
         &'a self,
         mut order: MutexGuard<'a, ()>,
@@ -1864,6 +1869,9 @@ impl CellShiftHost {
                 }
                 if j.used_sheet_filter_sync && !caps.supports_sheet_filter_sync() {
                     return Err("该房间已使用工作表筛选同步，请升级客户端后加入".into());
+                }
+                if j.used_peer_eq_meta_sync && !caps.supports_peer_eq_meta() {
+                    return Err("该房间已使用新版工作表元数据或保护同步，请升级客户端后加入".into());
                 }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;

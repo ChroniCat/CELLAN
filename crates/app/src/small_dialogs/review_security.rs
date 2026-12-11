@@ -74,6 +74,12 @@ pub(crate) trait ReviewSecurityHost {
         revert: &mut Option<usize>,
     );
     fn reload_revisions(&mut self);
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String>;
 }
 
 // ============================================================================
@@ -1444,33 +1450,23 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
     }
     if ignore_sel {
-        let commit_info = {
+        let target = {
             let ctx = host.ctx_mut();
             let (r, c) = *ctx.sel;
             let si = *ctx.sheet_idx;
-            let was = ctx.wb.sheet(si).ignored_errors.contains(&(r, c));
-            if !was {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.ignored_errors.insert((r, c));
-                sh.ignored_errors_dirty = true;
-                Some((si, r, c))
-            } else {
-                None
-            }
+            (!ctx.wb.sheet(si).ignored_errors.contains(&(r, c))).then_some((si, r, c))
         };
-        if let Some((si, r, c)) = commit_info {
-            host.commit_meta_tx(
-                tr("忽略错误", "Ignore error"),
-                (si, r, c),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    ignored_errors: vec![((r, c), false, true)],
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
+        if let Some((si, r, c)) = target {
+            if host
+                .commit_peer_eq_meta(
+                    si,
+                    tr("忽略错误", "Ignore error"),
+                    sheetcore::sync::SheetMetaKind::IgnoredErrors(vec![(r, c, true)]),
+                )
+                .is_err()
+            {
+                return;
+            }
         }
         let ctx = host.ctx_mut();
         let (r, c) = *ctx.sel;
@@ -1485,47 +1481,34 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         };
     }
     if ignore_all {
-        let (si, sel, n, diffs) = {
+        let (si, n, items) = {
             let ctx = host.ctx_mut();
             let si = *ctx.sheet_idx;
-            let sel = *ctx.sel;
+            let sh = ctx.wb.sheet(si);
             let all: Vec<(u32, u32)> = ctx
                 .formula_dlg
                 .error_list
                 .iter()
                 .map(|i| (i.row, i.col))
                 .collect();
-            let mut diffs = Vec::new();
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                for &k in &all {
-                    if sh.ignored_errors.insert(k) {
-                        diffs.push((k, false, true));
-                    }
-                }
-                if !diffs.is_empty() {
-                    sh.ignored_errors_dirty = true;
+            let mut items = Vec::new();
+            for &(r, c) in &all {
+                if !sh.ignored_errors.contains(&(r, c)) {
+                    items.push((r, c, true));
                 }
             }
-            if diffs.is_empty() {
-                ctx.wb.dirty = true;
-                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            }
-            (si, sel, all.len(), diffs)
+            (si, all.len(), items)
         };
-        if !diffs.is_empty() {
-            host.commit_meta_tx(
-                tr("忽略全部错误", "Ignore all errors"),
-                (si, sel.0, sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    ignored_errors: diffs,
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
+        if !items.is_empty()
+            && host
+                .commit_peer_eq_meta(
+                    si,
+                    tr("忽略全部错误", "Ignore all errors"),
+                    sheetcore::sync::SheetMetaKind::IgnoredErrors(items),
+                )
+                .is_err()
+        {
+            return;
         }
         let ctx = host.ctx_mut();
         if !ctx.caches.error_marks.is_empty() {
@@ -1543,41 +1526,28 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         host.ctx_mut().formula_dlg.ec_options = true;
     }
     if reset_ignored {
-        let (si, sel, prev) = {
+        let (si, prev) = {
             let ctx = host.ctx_mut();
             let si = *ctx.sheet_idx;
-            let sel = *ctx.sel;
-            let prev: Vec<((u32, u32), bool, bool)> = ctx
+            let prev: Vec<(u32, u32, bool)> = ctx
                 .wb
                 .sheet(si)
                 .ignored_errors
                 .iter()
-                .map(|&pos| (pos, true, false))
+                .map(|&(r, c)| (r, c, false))
                 .collect();
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.ignored_errors.clear();
-                sh.ignored_errors_dirty = true;
-            }
-            if prev.is_empty() {
-                ctx.wb.dirty = true;
-                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            }
-            (si, sel, prev)
+            (si, prev)
         };
-        if !prev.is_empty() {
-            host.commit_meta_tx(
-                tr("重置忽略错误", "Reset ignored errors"),
-                (si, sel.0, sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    ignored_errors: prev,
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
+        if !prev.is_empty()
+            && host
+                .commit_peer_eq_meta(
+                    si,
+                    tr("重置忽略错误", "Reset ignored errors"),
+                    sheetcore::sync::SheetMetaKind::IgnoredErrors(prev),
+                )
+                .is_err()
+        {
+            return;
         }
         let ctx = host.ctx_mut();
         ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
@@ -1694,53 +1664,53 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
         }
         2 => {
             let rects = host.sel_rects();
-            let (si, sel, diffs) = {
+            let (si, items) = {
                 let ctx = host.ctx_mut();
                 let si = *ctx.sheet_idx;
                 let sel = *ctx.sel;
-                let mut diffs = Vec::new();
+                let sh = ctx.wb.sheet(si);
+                let mut seen = std::collections::HashSet::new();
+                let mut items = Vec::new();
                 for (r1, c1, r2, c2) in rects {
                     if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
                         continue;
                     }
                     for r in r1..=r2 {
                         for c in c1..=c2 {
-                            if ctx.caches.error_marks.contains(&(r, c)) || (r, c) == sel {
-                                if ctx.wb.sheet_mut(si).ignored_errors.insert((r, c)) {
-                                    diffs.push(((r, c), false, true));
-                                }
-                                if ctx.caches.error_marks.remove(&(r, c)) {
-                                    ctx.caches.error_marks_rev =
-                                        ctx.caches.error_marks_rev.wrapping_add(1);
-                                }
+                            if (ctx.caches.error_marks.contains(&(r, c)) || (r, c) == sel)
+                                && seen.insert((r, c))
+                                && !sh.ignored_errors.contains(&(r, c))
+                            {
+                                items.push((r, c, true));
                             }
                         }
                     }
                 }
-                if !diffs.is_empty() {
-                    ctx.wb.sheet_mut(si).ignored_errors_dirty = true;
-                }
-                (si, sel, diffs)
+                (si, items)
             };
-            if !diffs.is_empty() {
-                let n = diffs.len();
-                host.commit_meta_tx(
-                    tr("忽略错误", "Ignore error"),
-                    (si, sel.0, sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        ignored_errors: diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-                *host.ctx_mut().status = if en {
-                    format!("Ignored {n} error(s)")
-                } else {
-                    format!("已忽略 {n} 处错误")
-                };
+            if !items.is_empty() {
+                let n = items.len();
+                let applied = host
+                    .commit_peer_eq_meta(
+                        si,
+                        tr("忽略错误", "Ignore error"),
+                        sheetcore::sync::SheetMetaKind::IgnoredErrors(items.clone()),
+                    )
+                    .unwrap_or(false);
+                if applied {
+                    let ctx = host.ctx_mut();
+                    for &(r, c, _) in &items {
+                        if ctx.caches.error_marks.remove(&(r, c)) {
+                            ctx.caches.error_marks_rev =
+                                ctx.caches.error_marks_rev.wrapping_add(1);
+                        }
+                    }
+                    *ctx.status = if en {
+                        format!("Ignored {n} error(s)")
+                    } else {
+                        format!("已忽略 {n} 处错误")
+                    };
+                }
             }
             *host.ctx_mut().error_badge_open = false;
         }
@@ -1879,14 +1849,40 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
         );
     });
     if reset_all {
+        let si = *ctx.sheet_idx;
+        let items: Vec<(u32, u32, bool)> = ctx
+            .wb
+            .sheet(si)
+            .ignored_errors
+            .iter()
+            .map(|&(r, c)| (r, c, false))
+            .collect();
+        drop(ctx);
+        if !items.is_empty()
+            && host
+                .commit_peer_eq_meta(
+                    si,
+                    tr("重置忽略错误", "Reset ignored errors"),
+                    sheetcore::sync::SheetMetaKind::IgnoredErrors(items),
+                )
+                .is_err()
         {
-            let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-            sh.ignored_errors.clear();
-            sh.ignored_errors_dirty = true;
+            return;
         }
-        ctx.wb.dirty = true;
+        let ctx = host.ctx_mut();
         changed = true;
         *ctx.status = tr("已重置本表忽略的错误", "Ignored errors reset for this sheet").into();
+        if changed {
+            ctx.ec.save();
+            ctx.caches.diagnostics.reset_marks();
+            if ctx.formula_dlg.error_dlg {
+                ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+            }
+        }
+        if !open {
+            ctx.formula_dlg.ec_options = false;
+        }
+        return;
     }
     if changed {
         ctx.ec.save();
@@ -2142,7 +2138,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                         d.ranges.remove(i);
                     }
                 });
-            } else if !d.ranges.is_empty() && !ctx.has_net && !ctx.room_lost {
+            } else if !d.ranges.is_empty() {
                 ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
@@ -2229,10 +2225,11 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             ctx.security.protect_dlg = Some(d);
             return;
         }
+        let si = *ctx.sheet_idx;
         if d.unprotect
             && !ctx
                 .wb
-                .sheet(*ctx.sheet_idx)
+                .sheet(si)
                 .protection
                 .as_ref()
                 .is_some_and(|p| p.verify(&d.pw))
@@ -2242,8 +2239,9 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             return;
         }
         let prior_lock = ctx.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
-        if d.lock_wb_structure != prior_lock {
-            if let Some(wp) = ctx.wb.protection.as_mut() {
+        let wb_kind = if d.lock_wb_structure != prior_lock {
+            let before_wb = ctx.wb.protection.clone().map(Box::new);
+            let after_wb = if let Some(mut wp) = ctx.wb.protection.clone() {
                 if !wp.verify(&d.wb_pw) {
                     d.err = tr(
                         "工作簿结构保护密码不正确",
@@ -2254,59 +2252,78 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     return;
                 }
                 wp.lock_structure = d.lock_wb_structure;
-                if !wp.lock_structure && !wp.lock_windows {
-                    ctx.wb.protection = None;
-                }
+                (wp.lock_structure || wp.lock_windows).then(|| Box::new(wp))
             } else {
-                ctx.wb.protection = Some(
+                Some(Box::new(
                     sheetcore::protection::WorkbookProtection::new_with_password(
                         &d.wb_pw, true, false,
                     ),
-                );
-            }
-            ctx.wb.protection_dirty = true;
-            ctx.wb.dirty = true;
-        }
-        ctx.range_grants
-            .retain(|(doc, sheet, _)| (*doc, *sheet) != d.scope);
-        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-        if !d.unprotect && d.ranges != sh.protected_ranges {
-            sh.protected_ranges = std::mem::take(&mut d.ranges);
-            sh.protected_ranges_dirty = true;
-        }
-        if d.unprotect {
-            sh.protection = None;
-            sh.protect_dirty = true;
-            ctx.wb.dirty = true;
-            *ctx.status = if ctx.has_net {
-                tr(
-                    "已撤销工作表保护（协作期间暂不支持实时推送保护状态，在线访客重连后生效）",
-                    "Sheet unprotected (protection changes take effect for guests after reconnecting)",
-                )
-                .into()
-            } else {
-                tr("已撤销工作表保护", "Sheet unprotected").into()
+                ))
             };
+            Some(sheetcore::sync::SheetMetaKind::WorkbookProtection {
+                before: before_wb,
+                after: after_wb,
+                password: (!d.wb_pw.is_empty()).then(|| d.wb_pw.clone()),
+            })
+        } else {
+            None
+        };
+        let sh_cur = ctx.wb.sheet(si);
+        let before_sh = sh_cur.protection.clone().map(Box::new);
+        let before_ranges = sh_cur.protected_ranges.clone();
+        let after_ranges = if d.unprotect {
+            before_ranges.clone()
+        } else {
+            d.ranges.clone()
+        };
+        let after_sh = if d.unprotect {
+            None
         } else {
             let mut p = sheetcore::protection::SheetProtection::new_with_password(&d.pw);
             p.perms = d.perms;
             // objects/scenarios 与「编辑对象/编辑方案」是同一件事的两种写法
             p.objects = !d.perms.edit_objects;
             p.scenarios = !d.perms.edit_scenarios;
-            sh.protection = Some(p);
-            sh.protect_dirty = true;
-            ctx.wb.dirty = true;
-            *ctx.status = if ctx.has_net {
-                tr(
-                    "工作表已保护（协作期间暂不支持实时推送保护状态，在线访客重连后生效）",
-                    "Sheet protected (protection changes take effect for guests after reconnecting)",
-                )
-                .into()
-            } else {
-                tr("工作表已保护", "Sheet protected").into()
-            };
+            Some(Box::new(p))
+        };
+        let sh_kind = sheetcore::sync::SheetMetaKind::SheetProtection {
+            before: before_sh,
+            after: after_sh,
+            before_ranges,
+            after_ranges,
+            password: (d.unprotect && !d.pw.is_empty()).then(|| d.pw.clone()),
+        };
+        drop(ctx);
+        if let Some(wk) = wb_kind
+            && let Err(err) = host.commit_peer_eq_meta(
+                0,
+                tr("保护工作簿结构", "Protect Workbook Structure"),
+                wk,
+            )
+        {
+            d.err = err;
+            host.ctx_mut().security.protect_dlg = Some(d);
+            return;
         }
-        open = false;
+        let sh_label = if d.unprotect {
+            tr("撤销工作表保护", "Unprotect Sheet")
+        } else {
+            tr("保护工作表", "Protect Sheet")
+        };
+        if let Err(err) = host.commit_peer_eq_meta(si, sh_label, sh_kind) {
+            d.err = err;
+            host.ctx_mut().security.protect_dlg = Some(d);
+            return;
+        }
+        let ctx = host.ctx_mut();
+        ctx.range_grants
+            .retain(|(doc, sheet, _)| (*doc, *sheet) != d.scope);
+        *ctx.status = if d.unprotect {
+            tr("已撤销工作表保护", "Sheet unprotected").into()
+        } else {
+            tr("工作表已保护", "Sheet protected").into()
+        };
+        return;
     }
     if open {
         ctx.security.protect_dlg = Some(d);
@@ -2966,6 +2983,22 @@ mod tests {
         ) {
         }
         fn reload_revisions(&mut self) {}
+        fn commit_peer_eq_meta(
+            &mut self,
+            sheet: usize,
+            label: &str,
+            kind: sheetcore::sync::SheetMetaKind,
+        ) -> Result<bool, String> {
+            self.wb
+                .sheet_meta_admission(sheet, &kind)
+                .map_err(|e| e.to_owned())?;
+            let changed = self.wb.apply_local_sheet_meta(sheet, &kind).is_some();
+            if changed {
+                self.meta_labels.push(label.to_string());
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+            }
+            Ok(changed)
+        }
     }
 
     #[test]

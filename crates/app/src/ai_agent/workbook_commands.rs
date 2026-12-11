@@ -109,13 +109,6 @@ fn native_consent_needed(app: &SheetApp) -> bool {
             .is_some_and(|s| s.has_private_parts())
 }
 
-fn host_metadata_scope(app: &SheetApp, command: &Command) -> Option<&'static str> {
-    (app.net.as_ref().is_some_and(|n| n.hosting)
-        && !matches!(command, Command::Structure(_))
-        && !matches!(command, Command::Rule(r) if r.is_synced_filter()))
-        .then_some("此工作簿元数据保存在主持人文档中。在线访客看到的网格可能只包含部分结果；完整规则和对象以主持人保存的文件为准。")
-}
-
 fn structural_examples(
     sheet: &sheetcore::Sheet,
     op: &Structural,
@@ -196,13 +189,6 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
             .is_some_and(crate::net::Net::pending_structure)
     {
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
-    }
-    if !matches!(
-        name,
-        "edit_structure" | "manage_pivot" | "manage_chart" | "set_filter"
-    ) && app.is_collab_guest()
-    {
-        return Err("该工作簿元数据操作需由协作主持人执行".into());
     }
     let site = app.net.as_ref().map_or(0, |n| n.site);
     if let Some(((.., r, c), h)) = app.doc.collab.locks.iter().find(|((s, r, c), h)| {
@@ -326,15 +312,11 @@ impl Plan {
                 (rect, affected.to_string(), after)
             }
         };
-        let mut label = format!(
+        let label = format!(
             "{}!{} · {after}",
             app.wb.sheet(self.sheet).name,
             range_label((r1, c1), (r2, c2))
         );
-        if let Some(scope) = host_metadata_scope(app, &self.command) {
-            label.push_str("。");
-            label.push_str(scope);
-        }
         let mut cells = if let Command::Structure(op) = &self.command {
             structural_examples(app.wb.sheet(self.sheet), op)
         } else {
@@ -358,7 +340,6 @@ impl Plan {
         let scoped = AiSelectionScope::enter(app, self.sheet, r1, c1, r2, c2);
         let app = &mut *scoped.app;
         let checkpoint = app.undo.checkpoint();
-        let scope = host_metadata_scope(app, &self.command);
         app.ai.pending_canvas_room_tx = None;
         match self.command {
             Command::Object(obj) => {
@@ -400,12 +381,8 @@ impl Plan {
                 }
             }
         }
-        let mut result = json!({"ok":true,"changed":!app.undo.ids_since(checkpoint).is_empty(),
-            "range":range_label((r1,c1),(r2,c2))});
-        if let Some(scope) = scope {
-            result["collaboration"] = json!(scope);
-        }
-        Ok(result)
+        Ok(json!({"ok":true,"changed":!app.undo.ids_since(checkpoint).is_empty(),
+            "range":range_label((r1,c1),(r2,c2))}))
     }
 }
 
@@ -443,7 +420,7 @@ impl SheetApp {
         };
         let _ = receipt.result.set(result);
     }
-    pub(super) fn stage_ai_workbook_command(
+    pub(crate) fn stage_ai_workbook_command(
         &self,
         call: &ToolCallSpec,
     ) -> Result<(String, AiPendingPreview), String> {

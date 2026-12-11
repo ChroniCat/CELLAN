@@ -348,10 +348,6 @@ impl RulePlan {
         }
     }
 
-    pub(super) fn is_synced_filter(&self) -> bool {
-        matches!(self, Self::Filter(_))
-    }
-
     pub(super) fn apply(self, app: &mut SheetApp, rect: Region) -> Result<(), String> {
         match self {
             Self::Filter(next) => {

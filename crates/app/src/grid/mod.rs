@@ -776,11 +776,7 @@ impl SheetApp {
         self.doc.view.scroll.x = ((cols.pos(cx) + fx_frac * cols.size(cx) - fw) * ratio).max(0.0);
         self.doc.view.scroll.y = ((rows.pos(cy) + fy_frac * rows.size(cy) - fh) * ratio).max(0.0);
         let pct = (z * 100.0).round().clamp(10.0, 400.0) as u16;
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        if sh.zoom_scale != pct {
-            sh.zoom_scale = pct;
-            sh.view_dirty = true;
-        }
+        self.wb.set_sheet_zoom_local(self.sheet_idx, pct);
     }
 
     /// 交互式连续缩放（Ribbon 视图滑杆 / 状态栏滑杆）：统一走表格几何缩放（绝不污染 `egui::Context::set_zoom_factor`），

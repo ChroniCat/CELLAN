@@ -896,6 +896,12 @@ pub(crate) trait CtxMenuHost {
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn exec_op(&mut self, op: CtxHostOp, ctx: &egui::Context);
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String>;
 }
 
 /// 执行右键菜单动作（所有跨宿主调用前均释放 `ctx_mut()` 短生命周期借用）。
@@ -1125,16 +1131,29 @@ pub(crate) fn run_ctx_menu_action(
             host.exec_op(CtxHostOp::OpenProtectSheetDialog, ctx);
         }
         CtxAct::TabColor(rgb) => {
-            let c = host.ctx_mut();
-            if let Some(sh) = c.wb.sheets.get_mut(idx) {
-                sh.tab_color = rgb;
-                sh.tab_color_dirty = true;
-                c.wb.dirty = true;
-                *c.doc_gen = c.doc_gen.wrapping_add(1);
-                *c.status = match rgb {
-                    Some(_) => "已设置工作表标签颜色".into(),
-                    None => "已清除工作表标签颜色".into(),
+            let before = {
+                let c = host.ctx_mut();
+                c.wb.sheets.get(idx).map(|sh| sh.tab_color)
+            };
+            if let Some(before) = before {
+                let label = if rgb.is_some() {
+                    "设置工作表标签颜色"
+                } else {
+                    "清除工作表标签颜色"
                 };
+                if host
+                    .commit_peer_eq_meta(
+                        idx,
+                        label,
+                        sheetcore::sync::SheetMetaKind::TabColor { before, after: rgb },
+                    )
+                    .is_ok()
+                {
+                    *host.ctx_mut().status = match rgb {
+                        Some(_) => "已设置工作表标签颜色".into(),
+                        None => "已清除工作表标签颜色".into(),
+                    };
+                }
             }
         }
         CtxAct::PivotRefresh => host.exec_op(CtxHostOp::RunPivotCommand("PivotRefresh"), ctx),
@@ -1346,6 +1365,22 @@ mod tests {
 
         fn exec_op(&mut self, op: CtxHostOp, _ctx: &egui::Context) {
             self.ops.push(op);
+        }
+
+        fn commit_peer_eq_meta(
+            &mut self,
+            sheet: usize,
+            _label: &str,
+            kind: sheetcore::sync::SheetMetaKind,
+        ) -> Result<bool, String> {
+            self.wb
+                .sheet_meta_admission(sheet, &kind)
+                .map_err(|e| e.to_owned())?;
+            let changed = self.wb.apply_local_sheet_meta(sheet, &kind).is_some();
+            if changed {
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+            }
+            Ok(changed)
         }
     }
 
