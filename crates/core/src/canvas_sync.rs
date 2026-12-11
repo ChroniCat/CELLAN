@@ -3464,6 +3464,19 @@ mod tests {
 
         // Failover save from guest (after refreshing shared-file disk revision on `Msg::Saved`)
         // must rewrite `chart1.xml` with `"ConcurrentPostSaveTitle"`.
+        // Also test Save As copy BEFORE refreshing disk revision (guest still holds T0 base zip
+        // with 0 charts while `ch.part == "xl/charts/chart1.xml"`): copy MUST attach the chart!
+        let copy_path = dir.path().join("t0_base_save_as_copy.xlsx");
+        crate::xlsx::save_atomic(&copy_path, &guest).unwrap();
+        crate::xlsx::verify_saved_package(&copy_path).unwrap();
+        let reloaded_copy = crate::xlsx::load(&copy_path).unwrap();
+        assert_eq!(
+            reloaded_copy.sheets[0].charts.len(),
+            1,
+            "Save As from T0 disk-backed guest after OoxmlChartSaveReceipt must attach missing chart part"
+        );
+        assert_eq!(reloaded_copy.sheets[0].charts[0].title, "ConcurrentPostSaveTitle");
+
         guest.path = Some(path.clone());
         guest
             .package_revision

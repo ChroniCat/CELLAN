@@ -6090,15 +6090,29 @@ fn save_plain_at(
         .context("名称回写失败")?;
     }
 
-    // 图表删除、内容改写、锚点移动与引用改写（新建基准包 fresh_base 下尚无旧图表部件，交由下方新图表写入统一生成）
+    // 收集当前目标包实际已存在的部件集合：
+    // - 新建基准包（fresh_base）尚无旧图表部件；
+    // - 共享盘访客从 T0 基准包另存副本或接管保存时，宿主随后落盘并经 `OoxmlChartSaveReceipt`
+    //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
+    let base_zip_parts: std::collections::HashSet<String> = if fresh_base {
+        std::collections::HashSet::new()
+    } else {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .map(|z| z.file_names().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+
+    // 图表删除、内容改写、锚点移动与引用改写（仅对当前目标包内真实存在的旧图表部件执行原地更新）
     if !fresh_base {
         for sheet in wb.sheets.iter() {
             if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
                 continue;
             }
-            // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中则跳过）
+            // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中或不在当前基准包中则跳过）
             for (drawing, part) in &sheet.deleted_charts {
-                if drawing.is_empty() || part.is_empty() {
+                if drawing.is_empty() || part.is_empty() || !base_zip_parts.contains(part) {
                     continue;
                 }
                 if sheet.charts.iter().any(|c| c.part == *part) {
@@ -6106,13 +6120,22 @@ fn save_plain_at(
                 }
                 let _ = crate::chart_write::delete_chart(path, drawing, part);
             }
-            // 2. 更新已有图表的锚点、内容或引用
+            // 2. 更新当前基准包内已有图表的锚点、内容或引用
             for ch in &sheet.charts {
-                if ch.part.is_empty() { continue; }
-                if ch.content_dirty && !ch.is_chartex && !matches!(ch.kind, crate::charts::ChartKind::Unknown) {
+                if ch.part.is_empty() || !base_zip_parts.contains(&ch.part) {
+                    continue;
+                }
+                if ch.content_dirty
+                    && !ch.is_chartex
+                    && !matches!(ch.kind, crate::charts::ChartKind::Unknown)
+                {
                     let mut committed = ch.clone();
                     if committed.series.iter().any(|s| !s.val_ref.is_empty()) {
-                        let _ = crate::chart_write::refresh_series_from_refs(wb, &sheet.name, &mut committed);
+                        let _ = crate::chart_write::refresh_series_from_refs(
+                            wb,
+                            &sheet.name,
+                            &mut committed,
+                        );
                     }
                     must_save!(
                         "chart-replace",
@@ -6525,7 +6548,7 @@ fn save_plain_at(
             .enumerate()
             .filter(|(_, ch)| {
                 ch.part.is_empty()
-                    || (fresh_base
+                    || (!base_zip_parts.contains(&ch.part)
                         && !ch.is_chartex
                         && !matches!(ch.kind, crate::charts::ChartKind::Unknown))
             })
@@ -6536,12 +6559,9 @@ fn save_plain_at(
         let existing_parts: std::collections::HashSet<String> = if fresh_base {
             std::collections::HashSet::new()
         } else {
-            sheet
-                .charts
-                .iter()
-                .filter(|c| !c.part.is_empty())
-                .map(|c| c.part.clone())
-                .collect()
+            crate::charts::load_charts(path, &sheet.name)
+                .map(|list| list.into_iter().map(|c| c.part).collect())
+                .unwrap_or_default()
         };
         for (_, chart) in &new_charts {
             let mut committed = (*chart).clone();
@@ -6566,22 +6586,24 @@ fn save_plain_at(
             created_charts.insert((sheet.identity, i), (chart.part, chart.drawing));
         }
     }
-    for sheet in wb
-        .sheets
-        .iter()
-        .filter(|sh| (fresh_base || sh.charts_dirty || sh.pictures_dirty) && !sh.charts.is_empty())
-    {
+    for sheet in wb.sheets.iter().filter(|sh| {
+        !sh.charts.is_empty()
+            && (fresh_base
+                || sh.charts_dirty
+                || sh.pictures_dirty
+                || created_charts.keys().any(|(id, _)| *id == sh.identity))
+    }) {
         let on_disk = crate::charts::load_charts(path, &sheet.name)?;
         let drawings: std::collections::HashSet<_> = on_disk.iter().map(|c| c.drawing.as_str()).collect();
         for drawing in drawings {
             let original: Vec<_> = on_disk.iter().filter(|ch| ch.drawing == drawing).collect();
             let wanted: Vec<_> = sheet.charts.iter().enumerate().filter_map(|(i, ch)| {
-                let (part, owner) = if fresh_base {
-                    let (part, owner) = created_charts.get(&(sheet.identity, i))?;
+                let (part, owner) = if let Some((part, owner)) = created_charts.get(&(sheet.identity, i)) {
                     (part.as_str(), owner.as_str())
+                } else if !fresh_base && !ch.part.is_empty() && base_zip_parts.contains(&ch.part) {
+                    (ch.part.as_str(), ch.drawing.as_str())
                 } else {
-                    created_charts.get(&(sheet.identity, i))
-                        .map_or((ch.part.as_str(), ch.drawing.as_str()), |(part, owner)| (part.as_str(), owner.as_str()))
+                    return None;
                 };
                 (owner == drawing).then_some((part, ch.anchor, ch.rotation, ch.picture_depth))
             }).collect();
