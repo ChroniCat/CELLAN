@@ -134,7 +134,7 @@ try {
         "canvas_sync::tests::ooxml_chart_save_receipt_and_xlsx_roundtrip_of_guest_created_canvas_objects",
         "canvas_sync::tests::ooxml_chart_save_receipt_stale_watermark_preserves_content_dirty_for_failover_save",
         "canvas_sync::tests::chart_edit_delete_undo_before_save_preserves_edited_title_on_xlsx_save",
-        "cell_shift_patch::overlay::tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes")
+        "cell_shift_patch::overlay::pivot_overlay_tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
