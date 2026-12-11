@@ -1592,17 +1592,6 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::commit_meta_tx(self, label, focus, edit, recalc, invalidate_render_caches, sync_kinds)
     }
 
-    fn commit_structure_tx(
-        &mut self,
-        label: String,
-        focus: (usize, u32, u32),
-        before: sheetcore::undo::StructureSnapshot,
-        after: sheetcore::undo::StructureSnapshot,
-        effects: sheetcore::tx::TxEffects,
-    ) -> u64 {
-        SheetApp::commit_structure_tx(self, label, focus, before, after, effects)
-    }
-
     fn finish_post_mutation_effects(
         &mut self,
         recalc: &sheetcore::tx::RecalcScope,

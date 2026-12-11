@@ -21,7 +21,7 @@ use sheetcore::structural::Structural;
 use sheetcore::sync::{SheetMetaKind, MAX_COLS, MAX_ROWS};
 use sheetcore::table::Table;
 use sheetcore::tx::{RecalcScope, SheetTabIntent, TxEffects, TxError, TxIntent};
-use sheetcore::undo::{CellDelta, MetaEdit, StructureSnapshot, UndoStack};
+use sheetcore::undo::{CellDelta, MetaEdit, UndoStack};
 
 use crate::doc_session::{DocCalcState, DocCollabState, DocViewState, SheetViewState, TabSlot};
 use crate::document_tasks::DocumentTasks;
@@ -331,14 +331,6 @@ pub(crate) trait StructuralOpsHost {
         recalc: RecalcScope,
         invalidate_render_caches: bool,
         sync_kinds: Vec<(usize, SheetMetaKind)>,
-    ) -> u64;
-    fn commit_structure_tx(
-        &mut self,
-        label: String,
-        focus: (usize, u32, u32),
-        before: StructureSnapshot,
-        after: StructureSnapshot,
-        effects: TxEffects,
     ) -> u64;
     fn finish_post_mutation_effects(
         &mut self,
@@ -6045,21 +6037,6 @@ mod tests {
             self.doc_gen
         }
 
-        fn commit_structure_tx(
-            &mut self,
-            label: String,
-            focus: (usize, u32, u32),
-            before: StructureSnapshot,
-            after: StructureSnapshot,
-            _effects: TxEffects,
-        ) -> u64 {
-            self.structure_commits.push(label.clone());
-            self.undo.push_structure(label, before, after, focus);
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.doc_gen
-        }
-
         fn finish_post_mutation_effects(
             &mut self,
             _recalc: &RecalcScope,
@@ -6111,10 +6088,11 @@ mod tests {
             let focus = (sheet, self.sel.0, self.sel.1);
             self.execute_local_tx(
                 TxIntent::from_delete_row_intervals(sheet, intervals),
-                Some(label),
+                Some(label.clone()),
                 focus,
             )
             .map_err(|e| e.message().to_string())?;
+            self.structure_commits.push(label);
             Ok(true)
         }
 
