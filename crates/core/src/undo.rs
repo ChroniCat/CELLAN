@@ -508,12 +508,21 @@ pub(crate) fn cell_heap_bytes(cell: &Cell) -> usize {
 }
 
 /// Includes the retained heap size, which can be measured on a worker.
-pub struct PreparedAction(Action, usize);
+pub struct PreparedAction(Action, usize, Option<(Box<CowBatchAction>, usize)>);
 
 impl PreparedAction {
+    /// Build the large single-sheet undo journal alongside the staged replacement.
+    /// Retain deltas until commit so late conflicts can still be removed exactly.
+    pub fn precompress_replacement(&mut self) {
+        self.2 = CowBatchAction::from_action_with_notes(&self.0, None)
+            .map(|(cow, bytes)| (Box::new(cow), bytes));
+    }
+
     /// Remove late replacement conflicts from a coordinate-sorted journal.
     /// Look up every index before swap-removing so surviving order is irrelevant.
     pub fn skip_sorted_cells(&mut self, conflicts: &[(usize,u32,u32)]) -> &[CellDelta] {
+        // The compact masks cover the original set. Never replay a rejected cell.
+        self.2 = None;
         let deltas = &mut self.0.deltas;
         let mut indices: Vec<_> = conflicts.iter().filter_map(|key|
             deltas.binary_search_by_key(key, |d| (d.sheet,d.row,d.col)).ok()).collect();
@@ -531,7 +540,7 @@ impl PreparedAction {
 impl Action {
     pub fn prepare(self) -> PreparedAction {
         let bytes = self.payload_bytes();
-        PreparedAction(self, bytes)
+        PreparedAction(self, bytes, None)
     }
 
     fn payload_bytes(&self) -> usize {
@@ -6460,16 +6469,37 @@ impl UndoStack {
 
     pub fn push_prepared_replacement_with_notes(
         &mut self,
-        prepared: PreparedAction,
+        mut prepared: PreparedAction,
         before: &Workbook,
         notes: Option<NoteUndoEdit>,
     ) {
+        if let Some((mut cow, bytes)) = prepared.2.take()
+            && before.sheets.get(cow.sheet).is_some_and(|sh| sh.spilled.is_empty())
+            && notes.as_ref().is_none_or(|n| {
+                n.notes.iter().all(|&(si, ..)| si == cow.sheet)
+                    && n.threads.iter().all(|&(si, ..)| si == cow.sheet)
+            })
+        {
+            // Site and rich text are authoritative only after live access checks.
+            if cow.by_site == 0 {
+                cow.by_site = self.site;
+            }
+            cow.notes = notes.filter(|n| !n.is_empty());
+            let total = bytes + cow.notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+            self.push_done(Entry::CowBatch(next_entry(total), cow));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+            // Releasing hundreds of thousands of text references can stall a frame.
+            // If spawning fails the closure simply drops its buffer on this thread.
+            let _ = std::thread::Builder::new().name("replace-history-drop".into())
+                .spawn(move || drop(prepared));
+            return;
+        }
         self.push_prepared_inner(prepared, Some(before), notes);
     }
 
     fn push_prepared_inner(
         &mut self,
-        PreparedAction(action, bytes): PreparedAction,
+        PreparedAction(action, bytes, _): PreparedAction,
         before: Option<&Workbook>,
         notes: Option<NoteUndoEdit>,
     ) {

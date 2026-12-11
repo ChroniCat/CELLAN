@@ -809,6 +809,59 @@ fn one_cell_dynamic_arrays_recalculate_in_scope_and_expand_with_tail_dependents(
 }
 
 #[test]
+fn first_large_sequence_defers_before_array_allocation_and_preserves_small_spills() {
+    for (text, cells) in [("=SEQUENCE(4095)", 4095), ("=SEQUENCE(64,64)", 4096),
+        ("=sequence(4097)", 4097), ("=SEQUENCE(100000,1)", 100000)] {
+        let mut wb = Workbook::new_blank();
+        formula(&mut wb, 0, 0, text);
+        let deps = deps::Deps::build(&wb);
+        let seeds = [(0, 0, 0)];
+        let plan = recalc_interactive_plan(&mut wb, &deps, &seeds, true);
+        if cells <= 4096 {
+            assert_eq!(plan, InteractiveRecalc::Complete);
+        } else {
+            assert_eq!(plan, InteractiveRecalc::BackgroundDirty);
+            assert!(wb.sheets[0].spilled.is_empty());
+            assert!(wb.sheets[0].spill_shapes.is_empty());
+            recalc_dirty(&mut wb, &deps, &seeds);
+        }
+        assert_eq!(wb.sheets[0].spilled.len(), cells - 1);
+        let (r, c) = if cells == 4096 { (63, 63) } else { (cells as u32 - 1, 0) };
+        assert_eq!(wb.sheets[0].value(r, c), Value::Number(cells as f64));
+    }
+    let mut small = Workbook::new_blank();
+    number(&mut small, 0, 0, 3.0);
+    formula(&mut small, 0, 1, "=SEQUENCE(A1)");
+    let deps = deps::Deps::build(&small);
+    assert_eq!(recalc_interactive_plan(&mut small, &deps, &[(0, 0, 1)], true),
+        InteractiveRecalc::Complete);
+    assert_eq!(small.sheets[0].value(2, 1), Value::Number(3.0));
+
+    // Remote edit polling must see small nested spills without a background frame.
+    formula(&mut small, 0, 2, r#"=IF(SEQUENCE(3)>0,"  spill  ","")"#);
+    let deps = deps::Deps::build(&small);
+    assert_eq!(recalc_interactive_plan(&mut small, &deps, &[(0, 0, 2)], true),
+        InteractiveRecalc::Complete);
+    assert_eq!(small.sheets[0].value(2, 2), Value::Text("  spill  ".into()));
+    assert!(small.sheets[0].spilled.contains(&crate::CellRef::new(2, 2)));
+
+    for padding in [0, 1300] {
+        let mut wb = Workbook::new_blank();
+        for r in 0..padding { number(&mut wb, r, 4, 1.0); }
+        number(&mut wb, 0, 0, 5000.0);
+        formula(&mut wb, 0, 1, "=SUM(SEQUENCE(A1))");
+        let deps = deps::Deps::build(&wb);
+        let seeds = [(0, 0, 1)];
+        let before = wb.sheets[0].value(0, 1);
+        assert!(!eval_formula_seeds_budgeted(&mut wb, &seeds, std::time::Duration::from_secs(10)));
+        assert_eq!(recalc_interactive_plan(&mut wb, &deps, &seeds, true), InteractiveRecalc::BackgroundDirty);
+        assert_eq!(wb.sheets[0].value(0, 1), before);
+        recalc_dirty(&mut wb, &deps, &seeds);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(12_502_500.0));
+    }
+}
+
+#[test]
 fn editing_a_large_spill_anchor_defers_evaluation_as_well_as_writeback() {
     let mut wb = Workbook::new_blank();
     number(&mut wb, 0, 0, 10.0);

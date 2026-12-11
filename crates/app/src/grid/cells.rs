@@ -58,7 +58,7 @@ impl SheetApp {
             let preview_table_rect = lp
                 .table_style_name
                 .as_ref()
-                .map(|_| super::retained::compute_preview_table_rect(sh, self.sel_rect()));
+                .map(|_| super::retained::compute_preview_table_rect(painter.ctx(), sh, self.sel_rect()));
             super::retained::apply_live_preview_to_cell(
                 base_st,
                 lp,

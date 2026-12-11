@@ -2107,6 +2107,32 @@ impl DateGroupItem {
     }
 }
 
+/// Compile once per filter application or popup refresh. Imported groups may
+/// contain year/month wildcards, while the picker emits individual dates.
+pub struct DateGroupMatcher<'a> {
+    groups: &'a [DateGroupItem],
+    index: Option<FxHashSet<DateGroupItem>>,
+}
+
+impl<'a> DateGroupMatcher<'a> {
+    pub fn new(groups: &'a [DateGroupItem]) -> Self {
+        Self {
+            groups,
+            index: (groups.len() > 8).then(|| groups.iter().copied().collect()),
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, year: i32, month: u32, day: u32) -> bool {
+        let Some(index) = &self.index else {
+            return self.groups.iter().any(|g| g.matches(year, month, day));
+        };
+        let has = |month, day| index.contains(&DateGroupItem { year, month, day });
+        has(Some(month), Some(day)) || has(Some(month), None)
+            || has(None, None) || has(None, Some(day))
+    }
+}
+
 /// 筛选列里的日期树（年 -> 月 -> 日）、各日期/颜色计数、唯一填充/字体颜色及空白格状态。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnFilterMeta {
@@ -2876,6 +2902,10 @@ impl Filter {
             .iter()
             .filter_map(|&col| self.allows.get(&col).map(|a| (col, AllowsMatcher::new(a))))
             .collect();
+        let date_matchers: Vec<_> = self.date_groups.iter()
+            .filter(|&(col, groups)| (c1..=c2).contains(col) && !groups.is_empty())
+            .map(|(&col, groups)| (col, DateGroupMatcher::new(groups)))
+            .collect();
         let mut is_date_style_cache: Vec<Option<bool>> = if !has_date_groups {
             Vec::new()
         } else {
@@ -2887,10 +2917,8 @@ impl Filter {
                 continue;
             }
             let mut keep = true;
-            for (&col, groups) in &self.date_groups {
-                if col < c1 || col > c2 || groups.is_empty() {
-                    continue;
-                }
+            for (col, groups) in &date_matchers {
+                let col = *col;
                 let (er, ec) = resolve_cell(r, col);
                 let val_cow = sheet.value_ref(er, ec);
                 let val = val_cow.as_ref();
@@ -2906,7 +2934,7 @@ impl Filter {
                 let date_matched = match val {
                     Value::Number(n) if is_date_fmt => {
                         crate::formula::functions::serial_to_date_in(sys, *n)
-                            .is_some_and(|(y, m, d)| groups.iter().any(|g| g.matches(y, m, d)))
+                            .is_some_and(|(y, m, d)| groups.matches(y, m, d))
                     }
                     _ => false,
                 };
@@ -5408,6 +5436,31 @@ mod tests {
         f.clear_all_criteria();
         assert!(!f.has_any_active());
         assert_eq!(f.range, (0, 0, 4, 0));
+    }
+
+    #[test]
+    fn indexed_date_groups_match_linear_wildcards_duplicates_and_thresholds() {
+        let mut groups = vec![
+            DateGroupItem { year: 2023, month: None, day: None },
+            DateGroupItem { year: 2024, month: Some(2), day: None },
+            DateGroupItem { year: 2025, month: None, day: Some(7) },
+        ];
+        groups.extend((0..1000).map(|i| DateGroupItem {
+            year: 2026 + i / 28, month: Some(3), day: Some((i % 28 + 1) as u32),
+        }));
+        groups.push(groups[3]);
+        for n in [0, 1, 7, 8, 9, groups.len()] {
+            let items = &groups[..n];
+            let matcher = DateGroupMatcher::new(items);
+            assert_eq!(matcher.index.is_some(), n > 8);
+            for y in [2022, 2023, 2024, 2025, 2026, 2052] {
+                for m in 1..=12 {
+                    for d in 1..=28 {
+                        assert_eq!(matcher.matches(y, m, d), items.iter().any(|g| g.matches(y, m, d)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -14,6 +14,9 @@
 //!   never touches `CELLAN_ACCEPTANCE_DIR`.
 //! - Optional local-only mapping file path can be passed via `CELLAN_PERF_MAP_FILE`.
 
+#[path = "perf_interaction_tests.rs"]
+mod interactions;
+
 use super::*;
 use crate::app_state::{CloseReason, RightSidebarSlot};
 use crate::selection_stats::StatNumberSep;

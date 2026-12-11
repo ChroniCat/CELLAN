@@ -34,7 +34,7 @@ use crate::net;
 use crate::recovery;
 use crate::single_instance;
 use crate::ui_prefs;
-use crate::{CsvExportDlg, HomeRecentEntry, NoticeBanner, UpdateUiState, XlinkWatchResult};
+use crate::{CsvExportDlg, HomeRecentEntry, NoticeBanner, UpdateUiState};
 
 /// 核心单文档与工作区可变投影（保留原始 `wb` 与 `undo` 字段名，确保 M1 棘轮 1:1 透明可见）。
 pub(crate) struct DocIoCore<'a> {
@@ -80,7 +80,7 @@ pub(crate) struct DocIoAppRefs<'a> {
     pub(crate) xlink_resolved: &'a mut HashMap<(u64, usize), Option<PathBuf>>,
     pub(crate) xlink_tab_gens: &'a mut HashMap<(u64, usize), (u64, u64, u64)>,
     pub(crate) xlink_tab_uids: &'a mut HashMap<(u64, usize), u64>,
-    pub(crate) xlink_bg_rx: &'a mut Option<Receiver<XlinkWatchResult>>,
+    pub(crate) xlink_bg_rx: &'a mut Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: &'a mut HashSet<u64>,
     pub(crate) macro_run_rx: &'a mut Option<Receiver<Result<(String, PathBuf), String>>>,
     pub(crate) macro_result_dlg: &'a mut Option<(String, PathBuf)>,
@@ -172,6 +172,7 @@ pub(crate) trait DocIoHost {
     fn put_csv_dlg(&mut self, dlg: CsvDlg);
     fn csv_dlg_is_valid(&self, dlg: &CsvDlg) -> bool;
     fn invalidate_cf_stats(&mut self);
+    fn commit_link_cache_change(&mut self);
     fn forget_image_links(&mut self, doc_uid: u64);
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 
@@ -329,7 +330,7 @@ mod tests {
         xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
         xlink_tab_gens: HashMap<(u64, usize), (u64, u64, u64)>,
         xlink_tab_uids: HashMap<(u64, usize), u64>,
-        xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
+        xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
         xlinks_trusted_docs: HashSet<u64>,
         macro_run_rx: Option<Receiver<Result<(String, PathBuf), String>>>,
         macro_result_dlg: Option<(String, PathBuf)>,
@@ -540,6 +541,7 @@ mod tests {
         fn put_csv_dlg(&mut self, dlg: CsvDlg) { self.csv_dlg = Some(dlg); }
         fn csv_dlg_is_valid(&self, _: &CsvDlg) -> bool { true }
         fn invalidate_cf_stats(&mut self) {}
+        fn commit_link_cache_change(&mut self) { self.doc_gen = self.doc_gen.wrapping_add(1); }
         fn forget_image_links(&mut self, _: u64) {}
         fn set_reveal_probe_selection(&mut self, _: bool) {}
         fn flush_revision_writer(&mut self) {}
@@ -671,6 +673,61 @@ mod tests {
     }
 
     #[test]
+    fn csv_export_polls_parked_snapshot_recalculates_and_guards_approved_target() {
+        use sheetcore::csv::Encoding;
+        use sheetcore::xlsx::SaveTarget;
+        use sheetcore::{Cell, Value};
+        let env = TestEnv::new("csv_export_snapshot");
+        let mut host = MockDocIoHost::new();
+        let out = env.path("selected.csv");
+        let wait = |host: &mut MockDocIoHost| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            while save::has_pending_save(host) && Instant::now() < deadline {
+                save::poll_save(host);
+                std::thread::yield_now();
+            }
+            assert!(!save::has_pending_save(host), "{}", host.status);
+        };
+        host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(4.0), formula: None });
+        host.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+        host.wb.dirty = true;
+        host.tasks.needs_full = true;
+        let approved = SaveTarget::new_file(&out).unwrap();
+        save::start_csv_export(&mut host.io_mut().0, approved, &[], ',', Encoding::Utf8, false).unwrap();
+        host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        assert!(save::has_pending_save(&host));
+        tabs::open_in_new_tab(&mut host, PathBuf::new());
+        assert!(save::other_document_paths(&host, 1).contains(&out));
+        tabs::request_close_tab(&mut host, 0);
+        assert_eq!(host.workspace.tabs.len(), 2);
+        wait(&mut host);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "4,12\n");
+        assert_eq!(host.workspace.active_tab, 1);
+        let TabSlot::Parked(parked) = &host.workspace.tabs[0] else { panic!("missing owner") };
+        assert_eq!(parked.core.wb.sheets[0].value(0, 0), Value::Number(7.0));
+        assert!(parked.core.wb.dirty);
+
+        let approved = SaveTarget::capture(&out).unwrap();
+        std::fs::write(&out, "newer contents").unwrap();
+        host.workspace.pending_tab_closes.push(host.doc_uid);
+        assert!(save::start_csv_export(
+            &mut host.io_mut().0, approved.clone(), &[], ',', Encoding::Utf8, true,
+        ).is_err());
+        host.workspace.pending_tab_closes.clear();
+        assert!(save::start_csv_export(
+            &mut host.io_mut().0, approved.clone(), std::slice::from_ref(&out), ',', Encoding::Utf8, true,
+        ).is_err());
+        save::start_csv_export(&mut host.io_mut().0, approved, &[], ',', Encoding::Utf16Le, false).unwrap();
+        host.workspace.save_all_before_exit = true;
+        host.workspace.prompt_next_dirty_on_exit = true;
+        wait(&mut host);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "newer contents");
+        assert!(!host.workspace.save_all_before_exit);
+        assert!(!host.workspace.prompt_next_dirty_on_exit);
+        assert_eq!(host.doc.load.notice.as_ref().and_then(|n| n.tag), Some("csv_export_error"));
+    }
+
+    #[test]
     fn open_csv_routes_delimited_text_and_renames_sheet() {
         let env = TestEnv::new("doc_io_open_csv");
         let csv = env.root().join("sales_report.csv");
@@ -680,6 +737,111 @@ mod tests {
         open::open_path_plain(&mut host, csv.clone());
         assert_eq!(host.wb.sheet(0).name, "sales_report");
         assert_eq!(host.opened_csv_paths, vec![csv]);
+    }
+
+    fn linked_source_fixture(env: &TestEnv, rows: u32) -> MockDocIoHost {
+        let mut host = MockDocIoHost::new();
+        host.wb.path = Some(env.path("destination.xlsx"));
+        let mut source = Workbook::new_blank();
+        source.sheets[0].name = "Sheet1".into();
+        for row in 0..rows {
+            for col in 0..5 {
+                source.sheets[0].set(row, col, sheetcore::Cell {
+                    formula: None,
+                    value: sheetcore::Value::Number((1 + row * 5 + col) as f64),
+                });
+            }
+        }
+        let first = env.path("src1.xlsx");
+        sheetcore::xlsx::save_atomic(&first, &source).unwrap();
+        for index in 1..=3 {
+            let name = format!("src{index}.xlsx");
+            if index > 1 {
+                std::fs::copy(&first, env.path(&name)).unwrap();
+            }
+            host.wb.links.push(sheetcore::xlinks::ExternalBook {
+                index,
+                target: name,
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            });
+            host.wb.sheets[0].set(index as u32, 0, sheetcore::Cell {
+                formula: Some(format!("=[{index}]Sheet1!A1").into()),
+                value: sheetcore::Value::Empty,
+            });
+        }
+        host
+    }
+
+    fn wait_for_links(host: &mut MockDocIoHost, ctx: &egui::Context) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while host.xlink_bg_rx.is_some() {
+            xlinks::poll_auto_xlinks(host, ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn manual_link_refresh_is_scoped_and_discards_stale_snapshots() {
+        let env = TestEnv::new("scoped-link-refresh");
+        let ctx = egui::Context::default();
+        let mut host = linked_source_fixture(&env, 5);
+        xlinks::request_refresh(&mut host, &ctx, Some(2));
+        assert!(host.wb.links.iter().all(|l| l.cache.is_empty()));
+        assert!(host.xlink_bg_rx.is_some());
+        wait_for_links(&mut host, &ctx);
+        assert!(host.xlinks_trusted_docs.is_empty());
+        assert_eq!(host.xlink_resolved.len(), 1);
+        assert_eq!(host.wb.links[1].cache.get(&(0, 0, 0)), Some(&sheetcore::Value::Number(1.0)));
+        assert!(host.wb.links[0].cache.is_empty() && host.wb.links[2].cache.is_empty());
+
+        xlinks::request_refresh(&mut host, &ctx, Some(1));
+        host.doc_gen += 1;
+        wait_for_links(&mut host, &ctx);
+        assert!(host.wb.links[0].cache.is_empty());
+        xlinks::request_refresh(&mut host, &ctx, Some(3));
+        host.wb.links[2].target = "other.xlsx".into();
+        wait_for_links(&mut host, &ctx);
+        assert!(host.wb.links[2].cache.is_empty());
+        host.wb.links[2].target = "src3.xlsx".into();
+        xlinks::request_refresh(&mut host, &ctx, None);
+        wait_for_links(&mut host, &ctx);
+        assert!(host.xlinks_trusted_docs.contains(&host.doc_uid));
+        assert!(host.wb.links.iter().all(|l| l.cache.len() == 1));
+
+        host.wb.sheets[0].set(1, 0, sheetcore::Cell {
+            formula: Some("=[1]Sheet1!Z100".into()),
+            value: sheetcore::Value::Empty,
+        });
+        host.wb.links[0].cache.clear();
+        host.wb.links[0].refreshed = false;
+        xlinks::request_refresh(&mut host, &ctx, Some(1));
+        wait_for_links(&mut host, &ctx);
+        assert!(host.wb.links[0].refreshed && host.wb.links[0].cache.is_empty());
+
+        std::fs::remove_file(env.path("src2.xlsx")).unwrap();
+        xlinks::request_refresh(&mut host, &ctx, Some(2));
+        wait_for_links(&mut host, &ctx);
+        assert_eq!(host.wb.links[1].cache.get(&(0, 0, 0)), Some(&sheetcore::Value::Number(1.0)));
+        assert!(host.status.contains("失败") || host.status.contains("failed"));
+    }
+
+    #[test]
+    #[ignore = "explicit large-file dispatch and completion measurement"]
+    fn benchmark_manual_link_refresh() {
+        let env = TestEnv::new("bench-link-refresh");
+        let ctx = egui::Context::default();
+        let mut host = linked_source_fixture(&env, 100_000);
+        for only in [Some(2), None] {
+            let start = Instant::now();
+            xlinks::request_refresh(&mut host, &ctx, only);
+            let dispatch = start.elapsed();
+            wait_for_links(&mut host, &ctx);
+            eprintln!("link refresh {only:?} dispatch={dispatch:?} completed={:?}", start.elapsed());
+            assert_eq!(host.wb.links.iter().filter(|l| !l.cache.is_empty()).count(),
+                if only.is_some() { 1 } else { 3 });
+        }
     }
 
     #[test]

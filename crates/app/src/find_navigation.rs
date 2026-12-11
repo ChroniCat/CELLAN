@@ -266,6 +266,13 @@ impl ReplacementPlan {
             result.history = Some(sheetcore::undo::Action { label: "全部替换".into(), focus: (first.sheet,first.row,first.col),
                 deltas, merges: None, pictures: None, shapes: None, snap_before: None, snap_after: None,
                 refresh_sizes: None, by_site: 0 }.prepare());
+            if result.changes > sheetcore::undo::COW_BATCH_THRESHOLD
+                && result.sheets.len() == 1
+                && result.sheets.keys().all(|&si| result.before.sheet(si).spilled.is_empty())
+                && !cancelled.load(Ordering::Relaxed)
+            {
+                result.history.as_mut().unwrap().precompress_replacement();
+            }
         }
         Some(result)
     }
@@ -530,6 +537,13 @@ impl SheetApp {
             }
         }
         if !conflicts.is_empty() {
+            if plan.changes > sheetcore::undo::COW_BATCH_THRESHOLD && plan.sheets.len() == 1 {
+                // Rebuild compressed history from the latest snapshot off-thread.
+                // The original hit set and command-time values remain authoritative.
+                self.find_jobs.find_scan.as_mut().unwrap().worker = None;
+                std::thread::spawn(move || drop(plan));
+                return;
+            }
             let deltas = plan.history.as_mut().unwrap().skip_sorted_cells(&conflicts);
             plan.changes = deltas.len();
             plan.sample = deltas.iter().take(sheetcore::revision::MAX_CELLS).cloned().collect();
@@ -1441,6 +1455,37 @@ mod tests {
         assert_eq!(app.wb.sheets[0].value(2499,0),Value::Text("old".into()));
         assert_eq!(app.wb.sheets[0].value(5,0),Value::Text("old edited by another user".into()));
         assert_eq!(app.wb.sheets[0].value(4,1),Value::Text("unrelated".into()));
+    }
+
+    #[test]
+    fn worker_compressed_replace_replays_once_and_preserves_late_edits() {
+        let _env = crate::test_env::TestEnv::new("compressed-replace");
+        let end = sheetcore::undo::COW_BATCH_THRESHOLD as u32 + 2;
+        for conflict in [false, true] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            for r in 0..end { app.wb.sheets[0].set(r, 0, text("old")); }
+            app.find.find = "old".into();
+            app.find.replace = "new".into();
+            app.replace_all();
+            wait_for_index(&mut app);
+            app.poll_find_scan();
+            assert!(app.find_jobs.find_scan.as_ref().unwrap().is_worker_started());
+            if conflict { app.wb.sheets[0].set(7, 0, text("late")); }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.find_jobs.find_scan.is_some() {
+                app.poll_find_scan();
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            assert_eq!(app.undo.depth(), (1, 0));
+            for (redo, expected) in [(false, "old"), (true, "new")] {
+                app.do_undo(redo);
+                for r in [0, 7, end - 1] {
+                    let value = if conflict && r == 7 { "late" } else { expected };
+                    assert_eq!(app.wb.sheets[0].get(r, 0).as_deref(), Some(&text(value)));
+                }
+            }
+        }
     }
 
     #[test]

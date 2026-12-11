@@ -65,8 +65,43 @@ pub(super) struct PreviewOverlay {
     pub(super) clear_pattern: bool,
 }
 
+/// Cache only the automatically inferred region. Table membership and totals
+/// are read from the current model even if its cell storage has not changed.
+#[derive(Clone)]
+struct PreviewRegion {
+    sheet_id: u64,
+    cells: sheetcore::store::CellVersion,
+    anchor: (u32, u32),
+    rect: CellRect,
+}
+
+fn preview_region(
+    ctx: &egui::Context,
+    sh: &sheetcore::Sheet,
+    anchor: (u32, u32),
+    infer: impl FnOnce(&sheetcore::Sheet, u32, u32) -> CellRect,
+) -> CellRect {
+    let id = egui::Id::new("grid_table_preview_region");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<PreviewRegion>(id))
+        && hit.sheet_id == sh.identity
+        && hit.anchor == anchor
+        && &hit.cells == sh.cell_version()
+    {
+        return hit.rect;
+    }
+    let rect = infer(sh, anchor.0, anchor.1);
+    ctx.data_mut(|d| d.insert_temp(id, PreviewRegion {
+        sheet_id: sh.identity,
+        cells: sh.cell_version().clone(),
+        anchor,
+        rect,
+    }));
+    rect
+}
+
 /// 计算套用表格样式实时预览的目标矩形 `(r1, c1, r2, c2, has_totals_row)`（零模型修改）。
 pub(super) fn compute_preview_table_rect(
+    ctx: &egui::Context,
     sh: &sheetcore::Sheet,
     sel_rect: (u32, u32, u32, u32),
 ) -> (u32, u32, u32, u32, bool) {
@@ -80,7 +115,7 @@ pub(super) fn compute_preview_table_rect(
     }
     let (r1, c1, r2, c2) = sel_rect;
     if r1 == r2 && c1 == c2 {
-        let reg = sheetcore::sort_filter::current_region(sh, r1, c1);
+        let reg = preview_region(ctx, sh, (r1, c1), sheetcore::sort_filter::current_region);
         if reg.2 > reg.0 && reg.3 > reg.1 {
             return (reg.0, reg.1, reg.2, reg.3, false);
         }
@@ -2504,6 +2539,30 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_preview_reuses_region_and_invalidates_on_anchor_or_fork() {
+        let _env = crate::test_env::TestEnv::new("table-preview-region");
+        let ctx = egui::Context::default();
+        let mut sh = sheetcore::Sheet::new("data");
+        let value = || sheetcore::Cell { value: sheetcore::Value::Number(1.0), formula: None };
+        for r in 0..1000 {
+            sh.set(r, 0, value());
+            sh.set(r, 1, value());
+        }
+        let anchor = (0, 0, 0, 0);
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 999, 1, false));
+        let unexpected = |_: &sheetcore::Sheet, _, _| -> CellRect { panic!("repeat region scan") };
+        assert_eq!(preview_region(&ctx, &sh, (0, 0), unexpected), (0, 0, 999, 1));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 0, 2, 1)), (0, 0, 2, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 9, 0, 9)), (0, 9, 0, 9, false));
+        let mut fork = sh.clone();
+        sh.set(1000, 0, value());
+        fork.set(0, 2, value());
+        assert_eq!(sh.cell_revision(), fork.cell_revision());
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 1000, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &fork, anchor), (0, 0, 999, 2, false));
+    }
 
     #[test]
     fn dark_mode_adapts_charcoal_text_and_preserves_colors_and_explicit_fills() {

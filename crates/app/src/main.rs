@@ -14224,7 +14224,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.poll_silent_recalc();
         self.refresh_diagnostics(ctx);
         self.commit_edit_before_close(ctx);
-        self.poll_net();
+        self.poll_net_frame(ctx);
         self.poll_queued_paste();
         self.poll_open();
         self.poll_reorder();
@@ -16619,6 +16619,9 @@ impl doc_io::DocIoHost for SheetApp {
     fn put_csv_dlg(&mut self, dlg: CsvDlg) { self.dialogs.data.csv_dlg = Some(dlg); }
     fn csv_dlg_is_valid(&self, dlg: &CsvDlg) -> bool { dlg.valid(self) }
     fn invalidate_cf_stats(&mut self) { self.caches.cf_stats_gen = u64::MAX; }
+    fn commit_link_cache_change(&mut self) {
+        self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
+    }
     fn forget_image_links(&mut self, doc_uid: u64) { self.caches.image_links.forget(doc_uid); }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
 

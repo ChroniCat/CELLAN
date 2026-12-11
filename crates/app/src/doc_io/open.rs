@@ -382,7 +382,7 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
 
 pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
     // Keep the saving document alive, including its result/error channel.
-    if host.io_mut().0.tasks.saving.is_some() {
+    if host.io_ref().0.tasks.saving.is_some() || host.io_ref().0.tasks.csv_export.is_some() {
         tabs::open_in_new_tab(host, path);
         return;
     }

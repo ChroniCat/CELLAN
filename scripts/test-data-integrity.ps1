@@ -55,6 +55,12 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "sparse::tests::linked_values_filter_preserves_cached_results_and_validates_the_whole_sheet",
+        "xlinks::tests::broken_link_sheet_never_replaces_a_valid_cache",
+        "csv::tests::sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields",
+        "csv::tests::sparse_csv_writer_bounds_chunks_and_propagates_write_failures",
+        "sort_filter::tests::indexed_date_groups_match_linear_wildcards_duplicates_and_thresholds",
+        "formula::performance_tests::first_large_sequence_defers_before_array_allocation_and_preserves_small_spills",
         "csv::tests::bounded_records_keep_blank_positions_and_reject_partial_input",
         "undo::tests::merge_diff_batch_preserves_order_duplicates_and_atomic_conflicts",
         "flashfill::planning::tests::flash_fill_source_scope_and_grouped_summaries",
@@ -207,6 +213,18 @@ try {
         "sort_order_specialized_paths_and_prefix_tiebreak_parity",
         "undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "cell_edit::ctrl_enter_tests::cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit",
+        "cell_edit::ctrl_enter_tests::cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order",
+        "chart_view::tests::dense_scatter_batches_markers_and_shares_exact_hover_hit",
+        "collaboration::events::frame_budget_tests::control_event_burst_yields_and_keeps_fifo",
+        "collaboration::events::frame_budget_tests::live_frame_budget_keeps_structural_barrier_fifo_and_schedules_tail",
+        "collaboration::events::frame_budget_tests::parked_frame_budget_keeps_whole_events_and_full_drain_for_paste",
+        "doc_io::tests::csv_export_polls_parked_snapshot_recalculates_and_guards_approved_target",
+        "doc_io::tests::manual_link_refresh_is_scoped_and_discards_stale_snapshots",
+        "document_tests::workbench_review_save_as_text_uses_selected_sheet_preserves_dirty_workbook",
+        "find_navigation::tests::worker_compressed_replace_replays_once_and_preserves_late_edits",
+        "grid::retained::tests::table_preview_reuses_region_and_invalidates_on_anchor_or_fork",
+        "grid::tests::smooth_scroll_settles_at_page_limits_and_large_offsets",
         "merge_preserves_all_note_owners_through_undo_redo_and_save",
         "merge_confirm_dialog_actions_join_text_cancel_and_across",
         "merge_confirmation_is_scoped_to_document_sheet_rect_and_content",

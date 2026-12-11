@@ -2,6 +2,46 @@
 
 use crate::*;
 
+// Bound the number of live chunks merged into a single UI pass. Stop only
+// between complete events. Room transactions, sort commits and snapshot
+// barriers must remain indivisible and in the same FIFO as cell/style edits.
+const NET_FRAME_ITEMS: usize = 8 * sheetcore::sync::LIVE_OP_BATCH;
+const NET_FRAME_MESSAGES: usize = 128;
+
+#[derive(Clone, Copy)]
+struct NetFrameBudget<'a> {
+    ctx: &'a egui::Context,
+    items: usize,
+    messages: usize,
+}
+
+fn receive_net_batch(
+    net: &net::Net,
+    batch: &mut Vec<net::NetEvent>,
+    budget: Option<NetFrameBudget<'_>>,
+) {
+    if net.hosting {
+        net.enable_cell_shift_authority();
+    }
+    let mut items = 0usize;
+    while let Ok(event) = net.events.try_recv() {
+        items += match &event {
+            net::NetEvent::Ops(ops) => ops.len(),
+            net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
+            _ => 1,
+        };
+        batch.push(event);
+        if let Some(limit) = budget
+            && (items >= limit.items || batch.len() >= limit.messages)
+        {
+            // The remaining events stay on their original connection. They
+            // cannot leak into a replacement session after disconnect.
+            limit.ctx.request_repaint();
+            break;
+        }
+    }
+}
+
 /// Capture `CellShiftOverlay` off the UI thread from an O(pages) CoW `Workbook` snapshot so
 /// guest joins with large pictures, ZIP part reads, or full-file `crypto::decrypt` never stall frames.
 fn spawn_overlay_capture(
@@ -399,8 +439,29 @@ impl SheetApp {
         Some(result)
     }
 
-    /// 轮询所有后台挂起标签页（`TabSlot::Parked`）的网络事件与协作发件箱，确保切走标签后持续保活。
-    pub(crate) fn poll_parked_collab_tabs(&mut self) {
+    /// Split the frame allowance across live documents. Every connected tab
+    /// gets at least one whole event, even if another room is continuously busy.
+    pub(crate) fn poll_net_frame(&mut self, ctx: &egui::Context) {
+        let rooms = usize::from(self.net.is_some()) + self.workspace.tabs.iter()
+            .filter(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.net.is_some()))
+            .count();
+        let budget = NetFrameBudget {
+            ctx,
+            items: NET_FRAME_ITEMS.div_ceil(rooms.max(1)),
+            messages: NET_FRAME_MESSAGES.div_ceil(rooms.max(1)),
+        };
+        if let Some(net) = &self.net {
+            receive_net_batch(net, &mut self.doc.collab.pending_bg_net_events, Some(budget));
+        }
+        if self.doc.collab.pending_bg_net_events.is_empty() {
+            self.poll_queued_paste();
+        } else {
+            self.poll_net();
+        }
+        self.poll_parked_collab_tabs(Some(budget));
+    }
+
+    fn poll_parked_collab_tabs(&mut self, budget: Option<NetFrameBudget<'_>>) {
         let tab_count = self.workspace.tabs.len();
         for idx in 0..tab_count {
             if idx == self.workspace.active_tab {
@@ -409,12 +470,7 @@ impl SheetApp {
             let has_events = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
                     if let Some(n) = doc.core.net.as_ref() {
-                        if n.hosting {
-                            n.enable_cell_shift_authority();
-                        }
-                        while let Ok(ev) = n.events.try_recv() {
-                            doc.state.collab.pending_bg_net_events.push(ev);
-                        }
+                        receive_net_batch(n, &mut doc.state.collab.pending_bg_net_events, budget);
                     }
                     !doc.state.collab.pending_bg_net_events.is_empty()
                 }
@@ -431,16 +487,17 @@ impl SheetApp {
 
     pub(crate) fn poll_net(&mut self) {
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
-        if let Some(n) = self.net.as_ref() {
-            if n.hosting { n.enable_cell_shift_authority(); }
-            while let Ok(e) = n.events.try_recv() {
-                raw_events.push(e);
-            }
+        // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
+        // callers (notably the background paste coordinate guard) need a full
+        // drain so an already queued structural change cannot be overtaken.
+        let prefetched = !raw_events.is_empty();
+        if !prefetched && let Some(n) = self.net.as_ref() {
+            receive_net_batch(n, &mut raw_events, None);
         }
         if raw_events.is_empty() {
             if !self.workspace.polling_parked_collab {
                 self.poll_queued_paste();
-                self.poll_parked_collab_tabs();
+                self.poll_parked_collab_tabs(None);
             }
             return;
         }
@@ -2421,9 +2478,120 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
-        if !self.workspace.polling_parked_collab {
-            self.poll_parked_collab_tabs();
+        if !prefetched && !self.workspace.polling_parked_collab {
+            self.poll_parked_collab_tabs(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+    use crate::net::NetEvent;
+    use sheetcore::sync::{LIVE_OP_BATCH, Op, Peer, ValueWire};
+
+    fn host(ctx: &egui::Context) -> SheetApp {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.net = Some(net::host_for_test(1, "A", "frame", "pw").0);
+        app.doc.collab.peer = Some(Peer::new(1));
+        app.doc.calc.manual_calc = true;
+        app
+    }
+
+    fn inject_rows(app: &SheetApp, rows: usize) {
+        let net = app.net.as_ref().unwrap();
+        for start in (0..rows).step_by(LIVE_OP_BATCH) {
+            let ops = (start..(start + LIVE_OP_BATCH).min(rows)).map(|i| Op {
+                sheet: 0, row: i as u32, col: 0, site: 2, ts: i as u64 + 1,
+                formula: None, value: ValueWire::Number((i + 1) as f64),
+            }).collect();
+            net.inject_event_for_test(NetEvent::Ops(ops));
+        }
+    }
+
+    #[test]
+    fn live_frame_budget_keeps_structural_barrier_fifo_and_schedules_tail() {
+        let _env = crate::test_env::TestEnv::new("net-frame-fifo");
+        for rows in [NET_FRAME_ITEMS - 1, NET_FRAME_ITEMS, NET_FRAME_ITEMS + 1] {
+            let ctx = egui::Context::default();
+            let mut app = host(&ctx);
+            inject_rows(&app, rows);
+            let net = app.net.as_ref().unwrap();
+            net.inject_event_for_test(NetEvent::Structural {
+                site: 2, sheet: 0, op: sheetcore::structural::Structural::InsertRows { at: 0, n: 1 },
+            });
+            net.inject_event_for_test(NetEvent::Ops(vec![Op {
+                sheet: 0, row: 0, col: 0, site: 2, ts: rows as u64 + 1,
+                formula: None, value: ValueWire::Number(-1.0),
+            }]));
+            let out = ctx.run(egui::RawInput::default(), |ctx| app.poll_net_frame(ctx));
+            assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+            assert_eq!(app.doc.collab.peer.as_ref().unwrap().clock, rows.min(NET_FRAME_ITEMS) as u64);
+            if rows >= NET_FRAME_ITEMS {
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+                assert_eq!(app.wb.sheet(0).value(NET_FRAME_ITEMS as u32, 0), Value::Empty);
+            } else {
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            }
+            app.poll_net_frame(&ctx);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(-1.0));
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.0));
+            assert_eq!(app.wb.sheet(0).value(rows as u32, 0), Value::Number(rows as f64));
+        }
+    }
+
+    #[test]
+    fn parked_frame_budget_keeps_whole_events_and_full_drain_for_paste() {
+        let _env = crate::test_env::TestEnv::new("net-frame-parked");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        app.new_document();
+        assert_eq!(app.workspace.tabs.len(), 2);
+        app.net = Some(net::host_for_test(3, "C", "other", "pw").0);
+        app.doc.collab.peer = Some(Peer::new(3));
+        app.doc.calc.manual_calc = true;
+        let share = NET_FRAME_ITEMS / 2;
+        let parked = match &app.workspace.tabs[0] {
+            TabSlot::Parked(doc) => doc.core.net.as_ref().unwrap(),
+            _ => panic!("first room should be parked"),
+        };
+        // A single style event must not be split at the budget boundary.
+        let mut style = sheetcore::style::CellStyle::default();
+        style.bold = true;
+        parked.inject_event_for_test(NetEvent::Styles {
+            site: 2, snapshot: false,
+            items: (0..=share).map(|r| (0, r as u32, 0, style.clone())).collect(),
+        });
+        parked.inject_event_for_test(NetEvent::PeerRenamed(2, "after-styles".into()));
+        inject_rows(&app, NET_FRAME_ITEMS + 1);
+        app.poll_net_frame(&ctx);
+        assert_eq!(app.wb.sheet(0).value(share as u32, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(share as u32 - 1, 0), Value::Number(share as f64));
+        let TabSlot::Parked(doc) = &app.workspace.tabs[0] else { unreachable!() };
+        let wb = &doc.core.wb;
+        assert!(wb.styles.get(wb.sheet(0).style_of(share as u32, 0)).bold);
+        assert!(!doc.state.collab.peers_list.iter().any(|p| p.1 == "after-styles"));
+        app.poll_net();
+        assert_eq!(app.wb.sheet(0).value(NET_FRAME_ITEMS as u32, 0),
+            Value::Number((NET_FRAME_ITEMS + 1) as f64));
+        let TabSlot::Parked(doc) = &app.workspace.tabs[0] else { unreachable!() };
+        assert!(doc.state.collab.peers_list.iter().any(|p| p.1 == "after-styles"));
+    }
+
+    #[test]
+    fn control_event_burst_yields_and_keeps_fifo() {
+        let _env = crate::test_env::TestEnv::new("net-frame-messages");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        for i in 0..=NET_FRAME_MESSAGES {
+            app.net.as_ref().unwrap().inject_event_for_test(NetEvent::Error(i.to_string()));
+        }
+        app.poll_net_frame(&ctx);
+        assert_eq!(app.status, (NET_FRAME_MESSAGES - 1).to_string());
+        app.poll_net_frame(&ctx);
+        assert_eq!(app.status, NET_FRAME_MESSAGES.to_string());
     }
 }
 

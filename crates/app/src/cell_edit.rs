@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Keep the original Lamport order (active cell, anchor, table fills, then the
+/// rectangle in row order). The rectangle never repeats a coordinate, so only
+/// the prefix needs an index, even for a million-cell array.
+fn cse_broadcast_keys(
+    touched: &[(usize, u32, u32)],
+    sheet: usize,
+    (top, left, bottom, right): grid::CellRect,
+) -> Vec<(usize, u32, u32)> {
+    let mut prefix = std::collections::HashSet::with_capacity(touched.len());
+    let area = (bottom - top + 1) as usize * (right - left + 1) as usize;
+    let mut keys = Vec::with_capacity(area.min(sheetcore::undo::MAX_DENSE_RECT_KEYS));
+    keys.extend(touched.iter().copied().filter(|&key| prefix.insert(key)));
+    for row in top..=bottom {
+        for col in left..=right {
+            let key = (sheet, row, col);
+            if !prefix.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 impl SheetApp {
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
         let trimmed = draft.trim();
@@ -546,8 +569,11 @@ impl SheetApp {
                     self.restore_edit_origin_markers();
                     return false;
                 }
-                let cse_keys = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
-                if !self.write_preflight(&cse_keys, "写入数组公式") {
+                // rect_keys truncates dense selections. Check even empty cells and
+                // leases beyond that cutoff before changing the first input.
+                let access = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx)
+                    .with_content_rect((cse_r1, cse_c1, cse_r2, cse_c2));
+                if self.preflight_access(&access, "写入数组公式").is_err() {
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
                     return false;
@@ -650,11 +676,19 @@ impl SheetApp {
                 return false;
             }
             let mut main_keys: Vec<(u32, u32)> = if is_cse {
-                let mut k = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
-                if !k.contains(&(r, c)) {
-                    k.push((r, c));
+                // Only the anchor, the active cell (possible quote-style change)
+                // and existing inputs can change. Capture all of them without
+                // allocating undo deltas for millions of already empty cells.
+                let rect = (cse_r1, cse_c1, cse_r2, cse_c2);
+                let anchor = (cse_r1, cse_c1);
+                let mut keys = vec![anchor];
+                keys.extend(self.wb.sheet(self.sheet_idx).iter_rect_views(rect)
+                    .map(|(p, _)| (p.row, p.col))
+                    .filter(|&p| p != anchor && p != (r, c)));
+                if (r, c) != anchor {
+                    keys.push((r, c));
                 }
-                k
+                keys
             } else {
                 vec![(r, c)]
             };
@@ -690,12 +724,13 @@ impl SheetApp {
 
             if is_cse {
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                for rr in cse_r1..=cse_r2 {
-                    for cc in cse_c1..=cse_c2 {
-                        if (rr, cc) != (cse_r1, cse_c1) {
-                            sheet.remove(rr, cc);
-                        }
-                    }
+                // Clear complete pages in bulk, leaving the anchor for Sheet::set.
+                // The two disjoint rectangles cover exactly the non-anchor cells.
+                if cse_r1 < cse_r2 {
+                    sheet.clear_cells_rect(cse_r1 + 1, cse_c1, cse_r2, cse_c2);
+                }
+                if cse_c1 < cse_c2 {
+                    sheet.clear_cells_rect(cse_r1, cse_c1 + 1, cse_r1, cse_c2);
                 }
                 sheet.set(cse_r1, cse_c1, cell);
                 sheet.arrays.retain(|(a, _)| *a != sheetcore::model::CellRef::new(cse_r1, cse_c1));
@@ -934,18 +969,10 @@ impl SheetApp {
                 );
             }
             if self.doc.collab.peer.is_some() && self.net.is_some() {
-                let mut broadcast_keys = touched_keys.clone();
-                if is_cse {
-                    for rr in cse_r1..=cse_r2 {
-                        for cc in cse_c1..=cse_c2 {
-                            let bk = (self.sheet_idx, rr, cc);
-                            if !broadcast_keys.contains(&bk) {
-                                broadcast_keys.push(bk);
-                            }
-                        }
-                    }
-                }
-                let _ = self.enqueue_collab_cell_ops(&broadcast_keys);
+                let array_keys = is_cse.then(|| cse_broadcast_keys(
+                    &touched_keys, self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2),
+                ));
+                let _ = self.enqueue_collab_cell_ops(array_keys.as_deref().unwrap_or(&touched_keys));
                 if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
@@ -2221,6 +2248,73 @@ fn fvalue_to_scalar_dv_probe(fv: sheetcore::formula::FValue) -> Option<Value> {
 mod ctrl_enter_tests {
     use super::*;
     use sheetcore::richtext::RichRun;
+
+    #[test]
+    fn cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order() {
+        let _env = crate::test_env::TestEnv::new("cse-broadcast-order");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.net = Some(net::host_for_test(1, "A", "CSE", "pw").0);
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+        app.doc.calc.manual_calc = true;
+        app.sel = (255, 15);
+        app.sel_end = (0, 0);
+        app.editing = Some(EditState::new("=1+2".into()));
+        app.editor.cse_pending = true;
+        assert!(app.commit_edit(None), "{}", app.status);
+        let peer = app.doc.collab.peer.as_ref().unwrap();
+        assert_eq!(peer.clock, 4096);
+        assert_eq!(peer.cells.get_overlay(&(0, 255, 15)).unwrap().ts, 1);
+        let anchor = peer.cells.get_overlay(&(0, 0, 0)).unwrap();
+        assert_eq!(anchor.ts, 2);
+        assert_eq!(anchor.formula.as_deref(), Some("=1+2"));
+        assert_eq!(peer.cells.get_overlay(&(0, 0, 1)).unwrap().ts, 3);
+        assert_eq!(peer.cells.get_overlay(&(0, 255, 14)).unwrap().ts, 4096);
+        assert_eq!(app.undo.depth(), (1, 0));
+
+        // A calculated-column fill may add a key already present in the prefix.
+        assert_eq!(
+            cse_broadcast_keys(&[(2, 1, 1), (2, 0, 0), (2, 0, 0), (2, 3, 1)], 2, (0, 0, 1, 1)),
+            [(2, 1, 1), (2, 0, 0), (2, 3, 1), (2, 0, 1), (2, 1, 0)],
+        );
+    }
+
+    #[test]
+    fn cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit() {
+        let _env = crate::test_env::TestEnv::new("cse-full-rect");
+        let limit = sheetcore::undo::MAX_DENSE_RECT_KEYS as u32;
+        for rows in [limit - 1, limit, limit + 1] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            app.doc.calc.manual_calc = true;
+            app.wb.calc_manual = true;
+            let last = rows - 1;
+            app.sel = (0, 0);
+            app.sel_end = (last, 0);
+            app.wb.sheet_mut(0).set(last, 0, Cell { value: Value::Number(42.0), formula: None });
+            app.wb.dirty = false;
+            let generation = app.doc_gen;
+            let now = app.lock_now();
+            app.doc.collab.locks.request(0, last, 0, 2, "B", now);
+            app.editing = Some(EditState::new("=1+2".into()));
+            app.editor.cse_pending = true;
+            assert!(!app.commit_edit(None));
+            assert_eq!(app.doc_gen, generation);
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+            assert_eq!(app.wb.sheet(0).value(last, 0), Value::Number(42.0));
+            assert!(app.wb.sheet(0).arrays.is_empty());
+
+            assert!(app.doc.collab.locks.release(0, last, 0, 2));
+            app.editor.cse_pending = true;
+            assert!(app.commit_edit(None), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).arrays[0].1, (0, 0, last, 0));
+            assert!(app.wb.sheet(0).authored_input(last, 0).is_none());
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).value(last, 0), Value::Number(42.0));
+            assert!(app.wb.sheet(0).arrays.is_empty());
+            assert!(app.apply_undo(true));
+            assert!(app.wb.sheet(0).authored_input(last, 0).is_none());
+        }
+    }
 
     fn rich_selection(text: &str) -> SheetApp {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);

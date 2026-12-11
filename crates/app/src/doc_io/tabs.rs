@@ -1104,14 +1104,20 @@ pub(crate) fn switch_tab(host: &mut impl DocIoHost, idx: usize) {
     if let TabSlot::Parked(doc) = target {
         activate_parked(host, doc);
     }
-    {
+    let cancelled_update = {
         let (_, a) = host.io_mut();
-        *a.xlink_bg_rx = None;
         *a.xlink_last_check = None;
-    }
+        a.xlink_bg_rx.take().is_some_and(|w| w.is_manual())
+    };
     let synced = xlinks::sync_xlinks_from_open_tabs(host, None);
     let title = tab_title(host, idx);
-    *host.io_mut().0.status = if synced.is_empty() {
+    *host.io_mut().0.status = if cancelled_update {
+        if crate::i18n::is_en() {
+            format!("Switched to {title}. Previous workbook link update cancelled.")
+        } else {
+            format!("已切到 {title}，原工作簿的外部链接更新已取消")
+        }
+    } else if synced.is_empty() {
         format!("已切到 {title}")
     } else {
         format!("已切到 {title}（已实时同步外部链接：{}）", synced.join("、"))
@@ -1252,6 +1258,17 @@ pub(crate) fn find_tab_by_uid(host: &impl DocIoHost, uid: u64) -> Option<usize> 
 /// 存在未保存更改时弹出“保存 / 不保存 / 取消”确认（不静默覆盖原文件）；正在保存中的标签待落盘后关闭。
 pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
     if idx >= host.io_ref().0.workspace.tabs.len() {
+        return;
+    }
+    let (c, _) = host.io_ref();
+    let exporting = match &c.workspace.tabs[idx] {
+        TabSlot::Active => c.tasks.csv_export.is_some(),
+        TabSlot::Parked(doc) => doc.core.tasks.csv_export.is_some(),
+    };
+    if exporting {
+        *host.io_mut().0.status = crate::i18n::pick(
+            "正在导出 CSV，完成后可关闭此标签", "Wait for CSV export to finish before closing this tab.",
+        ).into();
         return;
     }
     if host.workbook_draft_window(tab_uid(host, idx)).is_some() {

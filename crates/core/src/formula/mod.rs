@@ -7096,6 +7096,14 @@ impl<'a> Calc<'a> {
         }
         let mut args = self.function_args_named(id, name.as_str(), nodes, si);
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
+        // The first evaluation has no spill_shapes entry. Check the resolved
+        // dimensions before allocating the array, even when nested in SUM.
+        if self.deadline.is_some() && name.as_str() == "SEQUENCE"
+            && array::sequence_shape(&args).is_ok_and(|(_, _, n)| n > INTERACTIVE_SPILL_CELLS)
+        {
+            self.aborted = true;
+            return FValue::Error(ErrKind::Ref);
+        }
         if matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER") {
             // A trailing comma omits the fallback. A supplied empty cell is a
             // real argument, both here and in the occurrence position.
@@ -14523,7 +14531,7 @@ pub fn mark_pending(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey
 /// 增量重算：只算受影响的公式单元格，其余用缓存值。
 /// 返回实际重算的格子数。
 pub fn recalc_dirty(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey]) -> usize {
-    recalc_dirty_impl(wb, deps, seeds, None).unwrap_or_default()
+    recalc_dirty_impl(wb, deps, seeds, None, false).unwrap_or_default()
 }
 
 /// A cancelled worker snapshot must be discarded; a completed snapshot is ready to publish.
@@ -14533,7 +14541,7 @@ pub fn recalc_dirty_cancelable(
     seeds: &[deps::CellKey],
     cancel: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    recalc_dirty_impl(wb, deps, seeds, Some(cancel)).is_some()
+    recalc_dirty_impl(wb, deps, seeds, Some(cancel), false).is_some()
 }
 
 /// Reuse the recorded footprint or seed its actual owner when a materialized
@@ -14782,6 +14790,7 @@ fn recalc_dirty_impl(
     deps: &deps::Deps,
     seeds: &[deps::CellKey],
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    small_interactive: bool,
 ) -> Option<usize> {
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     if cancelled() { return None; }
@@ -14808,6 +14817,11 @@ fn recalc_dirty_impl(
     // the workbook quantizes each formula before its dependents can read the result.
     let use_dirty = !wb.precision_as_displayed && !deps.requires_full_recalc() && !has_registered_data_tables(wb);
     let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
+        if small_interactive && wb.sheets.iter().any(|sh| sh.formula_cells().any(|(key, cell)| {
+            cell.formula.as_ref().is_some_and(|src| sequence_needs_budget(sh, src, key.row, key.col))
+        })) {
+            return None;
+        }
         let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
         return recalc_all_force_impl(wb, cancel, None).then_some(count);
     };
@@ -14832,6 +14846,13 @@ fn recalc_dirty_impl(
         order.sort_unstable();
     }
     order.dedup();
+    // Inspect only the dirty closure, not every formula on each keystroke.
+    // Hand expensive work back to the budgeted planner before any writeback.
+    if small_interactive && order.iter().any(|&(si, r, c)| {
+        wb.sheets[si].formula_arc_of(r, c).is_some_and(|src| sequence_needs_budget(&wb.sheets[si], src, r, c))
+    }) {
+        return None;
+    }
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
     let eval_ctx = functions::EvalCtx::from_workbook(wb);
 
@@ -15048,8 +15069,62 @@ fn recalc_dirty_impl(
     Some(total_evaluated)
 }
 
+const INTERACTIVE_SPILL_CELLS: usize = 4096;
+
 fn large_spill(&(rows, cols): &(u32, u32)) -> bool {
-    u64::from(rows) * u64::from(cols) > 4096
+    u64::from(rows) * u64::from(cols) > INTERACTIVE_SPILL_CELLS as u64
+}
+
+// Small books normally bypass the deadline. Only dimensions known from
+// literals can safely bypass it. Cached formula results may still change.
+fn sequence_needs_budget(
+    sh: &crate::Sheet, src: &std::sync::Arc<str>, row: u32, col: u32,
+) -> bool {
+    if !src.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"SEQUENCE")) {
+        return false;
+    }
+    compiled::with_shifted_arc(src, row, col, |node, dr, dc| {
+        let literal = |arg: &Node| -> Option<f64> {
+            match arg {
+                Node::Number(n) => Some(*n),
+                Node::Ref(a) if a.book.is_none() && a.sheet.is_none() && a.sheet2.is_none() => {
+                    let r = u32::try_from(a.row + if a.row_abs { 0 } else { dr }).ok()?;
+                    let c = u32::try_from(a.col + if a.col_abs { 0 } else { dc }).ok()?;
+                    let input = sh.authored_input(r, c)?;
+                    match (&input.formula, &input.value) {
+                        (None, crate::Value::Number(n)) => Some(*n),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        // The enclosing formula may be IF, arithmetic or an aggregate. Keep
+        // its normal immediate semantics when every SEQUENCE is known small.
+        fn needs_budget(node: &Node, literal: &impl Fn(&Node) -> Option<f64>) -> bool {
+            match node {
+                Node::Func(name, args) if name.as_str() == "SEQUENCE" => {
+                    let Some(rows) = args.first().and_then(literal) else { return true };
+                    let cols = match args.get(1) {
+                        None | Some(Node::Empty) => 1.0,
+                        Some(arg) => match literal(arg) {
+                            Some(n) => n,
+                            None => return true,
+                        },
+                    };
+                    rows.trunc() * cols.trunc() > INTERACTIVE_SPILL_CELLS as f64
+                        || args.iter().skip(2).any(|arg| needs_budget(arg, literal))
+                }
+                Node::Func(_, args) | Node::Union(args) => args.iter().any(|n| needs_budget(n, literal)),
+                Node::Unary(_, n) | Node::Implicit(n) | Node::Percent(n) => needs_budget(n, literal),
+                Node::Binary(_, a, b) | Node::DynRange(a, b) | Node::Intersect(a, b) => {
+                    needs_budget(a, literal) || needs_budget(b, literal)
+                }
+                _ => false,
+            }
+        }
+        needs_budget(node, &literal)
+    }).unwrap_or(false)
 }
 
 pub const INTERACTIVE_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
@@ -15200,8 +15275,8 @@ pub fn recalc_interactive_plan_with_deadline(
     if deps_ready
         && total_cells <= 1_200
         && !wb.sheets.iter().any(|sh| sh.spill_shapes.values().any(large_spill))
+        && recalc_dirty_impl(wb, deps, seeds, None, true).is_some()
     {
-        recalc_dirty(wb, deps, seeds);
         return Complete;
     }
     if wb.precision_as_displayed || has_registered_data_tables(wb) {

@@ -4785,6 +4785,8 @@ fn workbench_review_save_as_text_uses_selected_sheet_preserves_dirty_workbook() 
         let out = env.path(&format!("导出.{ext}"));
         env.sc("SC_SAVE_AS", out.to_str().unwrap());
         app.save(true);
+        assert!(app.tasks.csv_export.is_some(), "{}", app.status);
+        wait_for_background_saves(&mut app);
         let bytes = std::fs::read(out).unwrap_or_else(|e| panic!("{}: {e}", app.status));
         assert!(bytes.starts_with(&[0xef, 0xbb, 0xbf]));
         assert_eq!(

@@ -779,12 +779,12 @@ impl SheetApp {
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let mut open = self.dialogs.formula.xlink_dlg;
-        let mut do_refresh = false;
+        // None = no command, Some(None) = all, Some(Some(index)) = this relationship.
+        let mut refresh = None;
         let mut forget: Option<usize> = None;
         let mut change: Option<usize> = None;
         let mut open_source: Option<PathBuf> = None;
         let mut switch_open_tab: Option<usize> = None;
-        let hints = self.xlink_hint_paths();
         let uid = self.doc_uid;
         let win_w = if en { 720.0_f32 } else { 640.0_f32 };
         ui_kit::window(ctx, tr("外部链接", "External Links"), win_w)
@@ -842,14 +842,8 @@ impl SheetApp {
                                         for (i, l) in self.wb.links.iter().enumerate() {
                                             let open_tab = self.find_open_tab_for_link(l);
                                             // 区分“尚未解析(None)”与“已解析但文件缺失(Some(None))”，绝不在每帧渲染时重复扫目录或访问离线网络盘
-                                            let resolved = match self.app.xlink_resolved.get(&(uid, l.index)) {
-                                                Some(cached) => cached.clone(),
-                                                None => {
-                                                    let found = sheetcore::xlinks::resolve_link_path_with_hints(&self.wb, l, &hints);
-                                                    self.app.xlink_resolved.insert((uid, l.index), found.clone());
-                                                    found
-                                                }
-                                            };
+                                            let resolved = self.app.xlink_resolved.get(&(uid, l.index))
+                                                .cloned().flatten();
                                             let hover_src = resolved
                                                 .as_ref()
                                                 .map(|p| {
@@ -932,7 +926,7 @@ impl SheetApp {
                                                 ))
                                                 .clicked()
                                             {
-                                                do_refresh = true;
+                                                refresh = Some(Some(l.index));
                                             }
                                             ui.horizontal(|ui| {
                                                 if let Some(ti) = open_tab {
@@ -988,7 +982,7 @@ impl SheetApp {
                                 ))
                                 .clicked()
                             {
-                                do_refresh = true;
+                                refresh = Some(None);
                             }
                         },
                         |ui| {
@@ -1009,7 +1003,7 @@ impl SheetApp {
             self.dialogs.formula.xlink_dlg = false;
         }
         if let Some(i) = change {
-            if i < self.wb.links.len() {
+            if i < self.wb.links.len() && !self.edit_blocked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(tr("Excel 工作簿", "Excel Workbooks"), &["xlsx", "xlsm", "xls"])
                     .pick_file()
@@ -1032,41 +1026,16 @@ impl SheetApp {
                         l.cache.clear();
                         l.refreshed = true; // persist the cleared cache even when the new source cannot be read
                     }
-                    self.app.xlinks_trusted_docs.insert(uid);
                     self.app.xlink_stamps.remove(&(uid, link_idx));
                     self.app.xlink_tab_gens.remove(&(uid, link_idx));
                     self.app.xlink_tab_uids.remove(&(uid, link_idx));
                     self.app.xlink_resolved.insert((uid, link_idx), Some(p));
-                    let new_hints = self.xlink_hint_paths();
-                    let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &new_hints);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.caches.cf_stats_gen = u64::MAX;
-                    self.tasks.last_edit = None;
+                    self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
+                    self.app.xlink_bg_rx = None;
+                    // A missing or empty replacement source must not leave formulas
+                    // displaying values from the old workbook.
                     self.request_silent_bg_recalc();
-                    self.status = if rep.failed.is_empty() {
-                        if en {
-                            format!("Source changed and synced {} link(s)", rep.ok)
-                        } else {
-                            format!("已更改源并自动同步 {} 个链接", rep.ok)
-                        }
-                    } else if en {
-                        format!(
-                            "Source changed, {} link(s) failed: {}",
-                            rep.failed.len(),
-                            rep.failed
-                                .iter()
-                                .map(|(n, e)| format!("{n} ({e})"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    } else {
-                        format!(
-                            "改源后仍有 {} 个失败：{}",
-                            rep.failed.len(),
-                            rep.failed.iter().map(|(n, e)| format!("{n}（{e}）")).collect::<Vec<_>>().join("，")
-                        )
-                    };
+                    refresh = Some(Some(link_idx));
                 }
             }
         }
@@ -1154,6 +1123,7 @@ impl SheetApp {
                         self.app.xlink_tab_uids.insert((uid, k - 1), v);
                     }
                 }
+                self.app.xlink_bg_rx = None;
                 self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                 self.doc.calc.deps_built = true;
                 self.wb.dirty = true;
@@ -1165,52 +1135,8 @@ impl SheetApp {
                 };
             }
         }
-        if do_refresh {
-            self.app.xlinks_trusted_docs.insert(uid);
-            if self
-                .doc.load.notice
-                .as_ref()
-                .is_some_and(|n| n.tag == Some("xlink_trust"))
-            {
-                self.doc.load.notice = None;
-            }
-            let tab_synced = self.sync_xlinks_from_open_tabs(Some(ctx));
-            let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &hints);
-            for l in &mut self.wb.links {
-                if !l.cache.is_empty() {
-                    l.refreshed = true;
-                }
-            }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.caches.cf_stats_gen = u64::MAX;
-            self.tasks.last_edit = None;
-            self.request_silent_bg_recalc();
-            self.status = if rep.failed.is_empty() {
-                if en {
-                    format!("Synced {} external link(s)", rep.ok.max(tab_synced.len()))
-                } else {
-                    format!("已同步 {} 个外部链接", rep.ok.max(tab_synced.len()))
-                }
-            } else if en {
-                format!(
-                    "Synced {}, {} source(s) not found (kept cached values): {}",
-                    rep.ok,
-                    rep.failed.len(),
-                    rep.failed
-                        .iter()
-                        .map(|(n, e)| format!("{n} ({e})"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else {
-                format!(
-                    "已同步 {} 个，未找到源文件 {} 个（保留内嵌缓存）：{}",
-                    rep.ok,
-                    rep.failed.len(),
-                    rep.failed.iter().map(|(n, e)| format!("{n}（{e}）")).collect::<Vec<_>>().join("，")
-                )
-            };
+        if let Some(only) = refresh {
+            crate::doc_io::xlinks::request_refresh(self, ctx, only);
         }
         if !open {
             self.dialogs.formula.xlink_dlg = false;

@@ -11,6 +11,26 @@ use crate::{NoticeAction, NoticeBanner, NoticeLevel, XlinkWatchResult};
 
 use super::{DocIoHost, save};
 
+/// Discard a result if a relationship was repointed, reindexed, or the
+/// destination was saved under another name while its XML was being read.
+pub(crate) struct XlinkWatch {
+    rx: std::sync::mpsc::Receiver<XlinkWatchResult>,
+    path: Option<PathBuf>,
+    manual: Option<ManualRefresh>,
+    targets: Vec<(usize, usize, String, Option<String>)>,
+}
+
+impl XlinkWatch {
+    pub(crate) fn is_manual(&self) -> bool { self.manual.is_some() }
+}
+
+struct ManualRefresh {
+    only: Option<usize>,
+    generation: u64,
+    tabs: usize,
+}
+
+
 /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）。
 pub(crate) fn xlink_file_targets(
     workbook: Option<&Path>,
@@ -139,24 +159,30 @@ fn find_open_tab_for_link_parts(
     if let Some(&src_uid) = xlink_tab_uids.get(&(doc_uid, link.index)) {
         if let Some(ti) = tabs
             .iter()
-            .position(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.doc_uid == src_uid))
+            .position(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.doc_uid == src_uid && doc.core.tasks.open_rx.is_none()))
         {
             return Some(ti);
         }
     }
     if let Some(want_path) = candidate_link_path_parts(doc_uid, wb_path, xlink_resolved, link) {
         if let Some(ti) = tabs.iter().position(|tab| match tab {
-            TabSlot::Parked(doc) => doc
+            TabSlot::Parked(doc) => doc.core.tasks.open_rx.is_none() && doc
                 .core
                 .wb
                 .path
                 .as_deref()
-                .or(doc.core.tasks.open_path.as_deref())
                 .is_some_and(|p| paths_match_for_xlink(p, &want_path)),
             _ => false,
         }) {
             return Some(ti);
         }
+    }
+    // An explicit source must never bind to a different open file just because
+    // both directories contain a workbook with the same name.
+    if link.abs.is_some() || link.target.contains(['/', '\\'])
+        || xlink_resolved.get(&(doc_uid, link.index)).is_some_and(Option::is_some)
+    {
+        return None;
     }
     let want_name = link.file_name().to_lowercase();
     if want_name.is_empty() {
@@ -164,6 +190,7 @@ fn find_open_tab_for_link_parts(
     }
     for (ti, tab) in tabs.iter().enumerate() {
         let TabSlot::Parked(doc) = tab else { continue };
+        if doc.core.tasks.open_rx.is_some() { continue; }
         let matches_name = doc
             .core
             .wb
@@ -203,6 +230,14 @@ pub(crate) fn sync_xlinks_from_open_tabs_inline_with_filters(
     host: &mut impl DocIoHost,
     filters: &[sheetcore::xlinks::BookFilter],
 ) -> Vec<String> {
+    sync_open_sources(host, filters, None)
+}
+
+fn sync_open_sources(
+    host: &mut impl DocIoHost,
+    filters: &[sheetcore::xlinks::BookFilter],
+    only: Option<usize>,
+) -> Vec<String> {
     let (c, a) = host.io_mut();
     if c.wb.links.is_empty() {
         return Vec::new();
@@ -213,6 +248,9 @@ pub(crate) fn sync_xlinks_from_open_tabs_inline_with_filters(
     for li in 0..c.wb.links.len() {
         let Some(bf) = filters.get(li) else { continue };
         let link_idx = c.wb.links[li].index;
+        if only.is_some_and(|idx| idx != link_idx) {
+            continue;
+        }
         let Some(ti) = find_open_tab_for_link_parts(
             uid,
             wb_path.as_deref(),
@@ -467,6 +505,15 @@ pub(crate) fn spawn_xlink_bg_watch(
     filters: &[sheetcore::xlinks::BookFilter],
     wake: Option<egui::Context>,
 ) {
+    start_watch(host, filters, wake, None);
+}
+
+fn start_watch(
+    host: &mut impl DocIoHost,
+    filters: &[sheetcore::xlinks::BookFilter],
+    wake: Option<egui::Context>,
+    manual: Option<ManualRefresh>,
+) {
     let (mut hints, load_recent_in_bg) = {
         let (c, a) = host.io_ref();
         if c.wb.links.is_empty() {
@@ -480,7 +527,8 @@ pub(crate) fn spawn_xlink_bg_watch(
         return;
     }
     let uid = *c.doc_uid;
-    let trusted = a.xlinks_trusted_docs.contains(&uid);
+    let forced = manual.is_some();
+    let trusted = forced || a.xlinks_trusted_docs.contains(&uid);
     let base = c
         .wb
         .path
@@ -493,6 +541,7 @@ pub(crate) fn spawn_xlink_bg_watch(
     }
     let load_recent_in_bg = trusted && load_recent_in_bg;
     // 仅克隆轻量元数据与被引用范围（不克隆大体积 cache），每 1.5s 轮询开销接近零
+    let mut targets = Vec::new();
     let metas: Vec<(
         usize,
         sheetcore::xlinks::ExternalBook,
@@ -506,6 +555,16 @@ pub(crate) fn spawn_xlink_bg_watch(
         .enumerate()
         .filter_map(|(li, l)| {
             let bf = filters.get(li)?;
+            if let Some(command) = &manual {
+                if command.only.is_some_and(|idx| idx != l.index) || !bf.any_ref
+                    || find_open_tab_for_link_parts(
+                        uid, c.wb.path.as_deref(), &c.workspace.tabs, a.xlink_tab_uids,
+                        a.xlink_resolved, l,
+                    ).is_some()
+                {
+                    return None;
+                }
+            }
             let slim = sheetcore::xlinks::ExternalBook {
                 index: l.index,
                 part: l.part.clone(),
@@ -518,12 +577,18 @@ pub(crate) fn spawn_xlink_bg_watch(
             };
             let prev_stamp = a.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
             let prev_res = a.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
+            targets.push((li, l.index, l.target.clone(), l.abs.clone()));
             Some((l.index, slim, bf.clone(), prev_stamp, prev_res))
         })
         .collect();
 
     let (tx, rx) = std::sync::mpsc::channel();
-    *a.xlink_bg_rx = Some(rx);
+    *a.xlink_bg_rx = Some(XlinkWatch {
+        rx,
+        path: c.wb.path.clone(),
+        manual,
+        targets,
+    });
     std::thread::spawn(move || {
         if load_recent_in_bg {
             for p in recent::load() {
@@ -554,18 +619,20 @@ pub(crate) fn spawn_xlink_bg_watch(
                         let still_writing = mtime
                             .and_then(|t| now.duration_since(t).ok())
                             .is_some_and(|age| age < std::time::Duration::from_millis(120));
-                        if !still_writing {
+                        if forced || !still_writing {
                             let ns = mtime
                                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                                 .map(|d| d.as_nanos())
                                 .unwrap_or(0);
                             let stamp = (p.clone(), md.len(), ns, bf.fingerprint());
-                            if prev_stamp.as_ref() != Some(&stamp) {
+                            if forced || prev_stamp.as_ref() != Some(&stamp) {
                                 if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
                                     p,
                                     &slim.sheets,
                                     Some(&bf),
-                                ) {
+                                ) && std::fs::metadata(p).is_ok_and(|after| {
+                                    after.len() == md.len() && after.modified().ok() == mtime
+                                }) {
                                     updates.push((link_idx, stamp, snap));
                                 }
                             }
@@ -576,7 +643,7 @@ pub(crate) fn spawn_xlink_bg_watch(
             resolved.insert(link_idx, found);
         }
 
-        let notify = !updates.is_empty() || any_res_diff;
+        let notify = forced || !updates.is_empty() || any_res_diff;
         let _ = tx.send(XlinkWatchResult {
             doc_uid: uid,
             resolved,
@@ -740,50 +807,79 @@ pub(crate) fn maybe_show_untrusted_xlink_banner_with_hint(
 }
 
 pub(crate) fn trust_and_refresh_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
-    {
+    request_refresh(host, ctx, None);
+}
+
+/// A row click authorizes that source only. Only Update All or the trust banner
+/// enables automatic reads outside the document directory for the whole book.
+pub(crate) fn request_refresh(
+    host: &mut impl DocIoHost,
+    ctx: &egui::Context,
+    only: Option<usize>,
+) {
+    let filters = {
         let (c, a) = host.io_mut();
-        a.xlinks_trusted_docs.insert(*c.doc_uid);
-        if c.doc
-            .load
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.tag == Some("xlink_trust"))
-        {
-            c.doc.load.notice = None;
+        if c.wb.links.is_empty() || only.is_some_and(|idx| !c.wb.links.iter().any(|l| l.index == idx)) {
+            return;
         }
+        if a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual) {
+            *c.status = crate::i18n::pick("正在同步外部链接，请稍候", "An update is already in progress").into();
+            return;
+        }
+        // Supersede a periodic read. Its detached sender cannot publish to this receiver.
+        *a.xlink_bg_rx = None;
+        *a.xlink_last_check = Some(std::time::Instant::now());
+        if only.is_none() {
+            a.xlinks_trusted_docs.insert(*c.doc_uid);
+            if c.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("xlink_trust")) {
+                c.doc.load.notice = None;
+            }
+        }
+        sheetcore::xlinks::build_book_filters(c.wb)
+    };
+    let changed = sync_open_sources(host, &filters, only);
+    if !changed.is_empty() {
+        host.commit_link_cache_change();
+        host.invalidate_cf_stats();
+        host.request_silent_bg_recalc();
     }
-    let hints = xlink_hint_paths(host);
-    let tab_synced = sync_xlinks_from_open_tabs(host, Some(ctx));
-    {
-        let (c, a) = host.io_mut();
-        let (rep, _) = sheetcore::xlinks::refresh_with_hints(c.wb, &hints);
-        *a.xlink_last_check = None;
-        *c.doc_gen = c.doc_gen.wrapping_add(1);
-        c.tasks.last_edit = None;
-        *c.status = if rep.failed.is_empty() {
-            format!("已启用并同步 {} 个外部链接", rep.ok.max(tab_synced.len()))
-        } else {
-            format!(
-                "已启用外部链接：成功 {} 个，未找到 {} 个",
-                rep.ok,
-                rep.failed.len()
-            )
-        };
-    }
-    host.invalidate_cf_stats();
-    host.request_silent_bg_recalc();
+    let tabs = {
+        let (c, _) = host.io_ref();
+        c.wb.links.iter().zip(&filters).filter(|(l, bf)| {
+            only.is_none_or(|idx| idx == l.index) && bf.any_ref && find_open_tab_for_link(host, l).is_some()
+        }).count()
+    };
+    let (c, _) = host.io_mut();
+    *c.status = crate::i18n::pick("正在同步外部链接…", "Updating external links…").into();
+    let command = ManualRefresh { only, generation: *c.doc_gen, tabs };
+    start_watch(host, &filters, Some(ctx.clone()), Some(command));
 }
 
 pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let mut updated_from_bg = false;
+    let mut persist_refresh = false;
     {
         let (c, a) = host.io_mut();
-        let received = a.xlink_bg_rx.as_ref().map(|rx| rx.try_recv());
+        let received = a.xlink_bg_rx.as_ref().map(|watch| watch.rx.try_recv());
         if let Some(rx_res) = received {
             match rx_res {
                 Ok(res) => {
-                    *a.xlink_bg_rx = None;
-                    if res.doc_uid == *c.doc_uid {
+                    let watch = a.xlink_bg_rx.take().expect("received from active watcher");
+                    let manual = watch.manual.is_some();
+                    let current = res.doc_uid == *c.doc_uid
+                        && watch.path == c.wb.path
+                        && watch.manual.as_ref().is_none_or(|m| m.generation == *c.doc_gen)
+                        && watch.targets.iter().all(|(pos, idx, target, abs)| {
+                            c.wb.links.get(*pos)
+                                .is_some_and(|l| l.index == *idx && l.target == *target && l.abs == *abs)
+                        });
+                    if !current {
+                        *a.xlink_last_check = manual.then(std::time::Instant::now);
+                        if manual && res.doc_uid == *c.doc_uid {
+                            *c.status = crate::i18n::pick("工作簿已更改，请重新同步", "Workbook changed. Update links again.").into();
+                        }
+                    } else {
+                        let mut successful = 0usize;
                         let uid = *c.doc_uid;
                         for (link_idx, path_opt) in res.resolved {
                             if path_opt.is_none() {
@@ -799,7 +895,6 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                         let mut changed_names = Vec::new();
                         let wb_path = c.wb.path.clone();
                         for (link_idx, stamp, (new_sheets, new_cache, new_dnames)) in res.updates {
-                            a.xlink_stamps.insert((uid, link_idx), Some(stamp));
                             let Some(pos) = c.wb.links.iter().position(|l| l.index == link_idx)
                             else {
                                 continue;
@@ -813,12 +908,18 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                 a.xlink_resolved,
                                 &c.wb.links[pos],
                             ) {
-                                if matches!(&c.workspace.tabs[ti], TabSlot::Parked(d) if d.core.wb.dirty)
+                                if manual || matches!(&c.workspace.tabs[ti], TabSlot::Parked(d) if d.core.wb.dirty)
                                 {
                                     continue;
                                 }
                             }
                             let bf = &filters[pos];
+                            if bf.fingerprint() != stamp.3 {
+                                *a.xlink_last_check = None;
+                                continue;
+                            }
+                            a.xlink_stamps.insert((uid, link_idx), Some(stamp));
+                            successful += 1;
                             let link = &mut c.wb.links[pos];
                             if sheetcore::xlinks::link_differs_on_filter(
                                 link,
@@ -826,7 +927,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                 &new_sheets,
                                 &new_cache,
                                 &new_dnames,
-                            ) {
+                            ) || (manual && !link.refreshed) {
                                 let lbl = sheetcore::xlinks::label(link);
                                 link.sheets = new_sheets;
                                 link.cache = sheetcore::xlinks::ExternalCache::from_map(new_cache);
@@ -837,23 +938,39 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                 changed_names.push(lbl);
                             }
                         }
-                        if !changed_names.is_empty() {
+                        if let Some(command) = watch.manual {
+                            let failed = watch.targets.len().saturating_sub(successful);
+                            let count = successful + command.tabs;
+                            *c.status = match (crate::i18n::is_en(), failed) {
+                                (true, 0) => format!("Synced {count} external link(s)"),
+                                (false, 0) => format!("已同步 {count} 个外部链接"),
+                                (true, _) => format!("Synced {count}, {failed} failed (kept cached values)"),
+                                (false, _) => format!("已同步 {count} 个，{failed} 个读取失败，保留原缓存"),
+                            };
+                            persist_refresh = !changed_names.is_empty();
+                        } else if !changed_names.is_empty() {
                             *c.doc_gen = c.doc_gen.wrapping_add(1);
+                            *c.status = format!("外部链接已自动同步更新：{}", changed_names.join("、"));
+                        }
+                        updated_from_bg = !changed_names.is_empty();
+                        if updated_from_bg {
                             c.tasks.last_edit = None;
-                            *c.status =
-                                format!("外部链接已自动同步更新：{}", changed_names.join("、"));
-                            updated_from_bg = true;
                         }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    *a.xlink_bg_rx = None;
+                    if a.xlink_bg_rx.take().is_some_and(|watch| watch.manual.is_some()) {
+                        *c.status = crate::i18n::pick("外部链接同步中断，已保留缓存", "Update interrupted. Kept cached values.").into();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
     if updated_from_bg {
+        if persist_refresh {
+            host.commit_link_cache_change();
+        }
         host.invalidate_cf_stats();
         host.request_silent_bg_recalc();
         ctx.request_repaint();

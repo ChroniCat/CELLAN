@@ -2117,7 +2117,7 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
 /// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 8),
-    ("crates/app/src/app_dialogs/formulas.rs", 3),
+    ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 2),
     ("crates/app/src/cell_edit_ops.rs", 4),
     ("crates/app/src/chart_ui.rs", 1),

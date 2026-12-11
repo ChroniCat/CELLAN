@@ -2678,9 +2678,11 @@ fn load_sheet_values_filtered(
         }
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
-    let is_ooxml = crate::crypto::has_magic(path, b"PK");
+    // XLSB and ODS are also ZIP containers. Preserve their native calamine
+    // readers, but never expand a broken XML workbook into a dense range.
+    let is_ooxml = matches!(&book, calamine::Sheets::Xlsx(_));
     let targets = if is_ooxml {
-        crate::patch::sheet_targets(path).unwrap_or_default()
+        crate::patch::sheet_targets(path)?
     } else {
         HashMap::new()
     };
@@ -2700,19 +2702,18 @@ fn load_sheet_values_filtered(
         if is_ooxml {
             if let Some(part) = targets.get(name) {
                 let ss = shared_ss.get_or_insert_with(|| crate::sparse::shared_strings(path));
-                if let Ok(cells) = crate::sparse::read_sheet(path, part, ss) {
-                    for ((r, c), cell) in cells {
-                        if !cell.value.is_empty()
-                            && resolved
-                                .as_ref()
-                                .is_none_or(|rf| rf.includes_cell(sid, r, c))
-                        {
-                            out.insert((sid, r, c), cell.value);
-                        }
+                let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
+                // A known XML part that failed validation must not silently replace
+                // a valid cache with empty values or fall back to a dense range.
+                let cells = crate::sparse::read_link_values(path, part, ss, &include)?;
+                for ((r, c), cell) in cells {
+                    if !cell.value.is_empty() {
+                        out.insert((sid, r, c), cell.value);
                     }
-                    continue;
                 }
+                continue;
             }
+            anyhow::bail!("外部工作表缺少有效的 XML 关系：{name}");
         }
         let range = match book.worksheet_range(name) {
             Ok(r) => r,
@@ -3192,6 +3193,34 @@ mod tests {
         );
         assert!(books_in_formula("=SUM(表[列])").is_empty());
         assert_eq!(books_in_formula("=[预算.xlsx]明细!A1"), vec!["预算.xlsx"]);
+    }
+
+    #[test]
+    fn broken_link_sheet_never_replaces_a_valid_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.xlsx");
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "Sheet1".into();
+        src.sheets[0].set(0, 0, crate::Cell { formula: None, value: Value::Number(23.0) });
+        crate::xlsx::save_atomic(&path, &src).unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(dir.path().join("dest.xlsx"));
+        wb.links.push(ExternalBook {
+            index: 1, target: "src.xlsx".into(), sheets: vec!["Sheet1".into()], ..Default::default()
+        });
+        wb.sheets[0].set(0, 0, crate::Cell {
+            value: Value::Empty, formula: Some("=[1]Sheet1!A1".into()),
+        });
+        assert_eq!(refresh_with_hints(&mut wb, &[]).0.ok, 1);
+        crate::patch::rewrite_zip(&path, |part, bytes| {
+            if part == "xl/worksheets/sheet1.xml" {
+                b"<worksheet><sheetData><row>".to_vec()
+            } else { bytes }
+        }).unwrap();
+        let (report, changed) = refresh_with_hints(&mut wb, &[]);
+        assert_eq!(report.failed.len(), 1);
+        assert!(changed.is_empty());
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(23.0)));
     }
 
     #[test]

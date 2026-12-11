@@ -147,20 +147,25 @@ pub(super) fn select_filter_cells(
     Ok(Some(arr(Array::new(out_rows, out_cols, out))))
 }
 
+pub(super) fn sequence_shape(args: &[Arg]) -> Result<(usize, usize, usize), ErrKind> {
+    let rows = int_arg(args, 0)?;
+    let cols = opt_int_arg(args, 1, 1)?;
+    if rows < 0 || cols < 0 {
+        return Err(ErrKind::Value);
+    }
+    if rows == 0 || cols == 0 {
+        return Err(ErrKind::Calc);
+    }
+    let rows = usize::try_from(rows).map_err(|_| ErrKind::Num)?;
+    let cols = usize::try_from(cols).map_err(|_| ErrKind::Num)?;
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    Ok((rows, cols, total))
+}
+
 pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
     let v = match name {
         "SEQUENCE" => r(|| {
-            let rows_i = int_arg(args, 0)?;
-            let cols_i = opt_int_arg(args, 1, 1)?;
-            if rows_i < 0 || cols_i < 0 {
-                return Err(ErrKind::Value);
-            }
-            if rows_i == 0 || cols_i == 0 {
-                return Err(ErrKind::Calc);
-            }
-            let rows = usize::try_from(rows_i).map_err(|_| ErrKind::Num)?;
-            let cols = usize::try_from(cols_i).map_err(|_| ErrKind::Num)?;
-            let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+            let (rows, cols, total) = sequence_shape(args)?;
             let start = opt_num(args, 2, 1.0)?;
             let step = opt_num(args, 3, 1.0)?;
             let mut data = Vec::with_capacity(total);

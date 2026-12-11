@@ -361,8 +361,32 @@ pub fn fix_shared_children(xml: &str) -> Vec<(u32, u32, String)> {
 
 /// 工作表 XML → 单元格表。单拎出来是为了能直接用字符串写测试。
 pub fn parse_sheet_xml(xml: &str, ss: &[String]) -> Result<HashMap<(u32, u32), Cell>> {
+    parse_selected_cells(xml, ss, None)
+}
+
+/// Links need only the cached values. Validate the full XML without building
+/// a cell map for unreferenced coordinates or expanding shared formulas.
+pub(crate) fn read_link_values(
+    path: &Path,
+    part: &str,
+    ss: &[String],
+    include: &dyn Fn(u32, u32) -> bool,
+) -> Result<HashMap<(u32, u32), Cell>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let mut entry = zip.by_name(part)?;
+    let xml = crate::fixups::read_zip_entry_string_limited(
+        &mut entry, crate::fixups::MAX_SHEET_PART_BYTES,
+    )?;
+    parse_selected_cells(&xml, ss, Some(include))
+}
+
+fn parse_selected_cells(
+    xml: &str,
+    ss: &[String],
+    values_only: Option<&dyn Fn(u32, u32) -> bool>,
+) -> Result<HashMap<(u32, u32), Cell>> {
     let mut ss_arcs: Vec<Option<std::sync::Arc<str>>> = vec![None; ss.len()];
-    parse_sheet_xml_impl(xml, ss.len(), |idx, pool| {
+    parse_sheet_xml_impl(xml, ss.len(), values_only, |idx, pool| {
         let s = ss.get(idx)?;
         if s.is_empty() {
             return Some(None);
@@ -381,7 +405,7 @@ pub fn parse_sheet_xml_arc(
     xml: &str,
     ss: &[std::sync::Arc<str>],
 ) -> Result<HashMap<(u32, u32), Cell>> {
-    parse_sheet_xml_impl(xml, ss.len(), |idx, _pool| {
+    parse_sheet_xml_impl(xml, ss.len(), None, |idx, _pool| {
         let s = ss.get(idx)?;
         if s.is_empty() {
             Some(None)
@@ -394,6 +418,7 @@ pub fn parse_sheet_xml_arc(
 fn parse_sheet_xml_impl(
     xml: &str,
     ss_len: usize,
+    values_only: Option<&dyn Fn(u32, u32) -> bool>,
     mut get_shared: impl FnMut(usize, &mut crate::model::StringPool) -> Option<Option<std::sync::Arc<str>>>,
 ) -> Result<HashMap<(u32, u32), Cell>> {
     let mut out: HashMap<(u32, u32), Cell> = HashMap::new();
@@ -419,6 +444,14 @@ fn parse_sheet_xml_impl(
     macro_rules! flush {
         () => {
             if let Some((r, c)) = cell_ref.take() {
+                if values_only.is_some_and(|include| !include(r, c)) {
+                    if cell_type == "s" && val.trim().parse::<usize>().map_or(true, |i| i >= ss_len) {
+                        bad_shared += 1;
+                    }
+                    val.clear();
+                    formula = None;
+                    continue;
+                }
                 let text = std::mem::take(&mut val);
                 let value = match cell_type.as_str() {
                     "s" => {
@@ -491,7 +524,7 @@ fn parse_sheet_xml_impl(
                     cell_ref = r_attr.or(Some((row, 0)));
                 }
                 "v" => in_v = true,
-                "f" => {
+                "f" if values_only.is_none() => {
                     in_t = false;
                     f_si = None;
                     let mut is_shared = false;
@@ -545,7 +578,7 @@ fn parse_sheet_xml_impl(
                 }
             }
             Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == "f" {
+                if values_only.is_none() && e.local_name().as_ref() == "f" {
                     let mut shared = false;
                     let mut si = String::new();
                     for a in e.attributes().flatten() {
@@ -570,7 +603,7 @@ fn parse_sheet_xml_impl(
                 "v" => in_v = false,
                 "t" => in_t = false,
                 "is" => in_is = false,
-                "f" => {
+                "f" if values_only.is_none() => {
                     let here = cell_ref;
                     if let Some(si) = f_si.take() {
                         let body = formula
@@ -637,6 +670,23 @@ fn parse_sheet_xml_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_values_filter_preserves_cached_results_and_validates_the_whole_sheet() {
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f t="shared" si="4">A1+1</f><v>12</v></c></row><row r="2"><c r="B2"><f t="shared" si="4"/><v>13</v></c><c r="C2" t="inlineStr"><is><t>x&amp;y</t></is></c></row></sheetData></worksheet>"#;
+        let ss = vec!["first".to_string()];
+        let full = parse_sheet_xml(xml, &ss).unwrap();
+        let include = |r, c| r == 1 || c == 0;
+        let filtered = parse_selected_cells(xml, &ss, Some(&include)).unwrap();
+        assert_eq!(filtered.len(), 3);
+        for (&key, cell) in &filtered {
+            assert!(include(key.0, key.1));
+            assert_eq!(cell.value, full[&key].value);
+            assert!(cell.formula.is_none());
+        }
+        assert!(parse_selected_cells(xml.trim_end_matches("</worksheet>"), &ss, Some(&include)).is_err());
+        assert!(parse_selected_cells(xml, &[], Some(&|_, _| false)).is_err());
+    }
 
     #[test]
     fn parses_cell_refs() {

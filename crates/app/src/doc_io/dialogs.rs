@@ -729,33 +729,11 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
                     return;
                 }
             };
-            let (c, _) = host.io_mut();
-            let mut pending_snapshot;
-            let snapshot = if !c.doc.calc.manual_calc
-                && (c.tasks.recalc_pending() || c.doc.calc.deps_pending)
-            {
-                pending_snapshot = c.wb.clone();
-                sheetcore::formula::recalc_all(&mut pending_snapshot);
-                &pending_snapshot
-            } else {
-                &*c.wb
-            };
-            let sh = snapshot.sheet(*c.sheet_idx);
-            match sheetcore::csv::export_sheet_csv_to_target(
-                sh,
-                &snapshot.styles,
-                snapshot.date_system,
-                &target,
-                delim,
-                enc,
-                bom,
-            ) {
+            let others = save::other_document_paths(host, host.io_ref().0.workspace.active_tab);
+            let (mut c, _) = host.io_mut();
+            match save::start_csv_export(&mut c, target, &others, delim, enc, bom) {
                 Ok(()) => {
-                    *c.status = if en {
-                        format!("Exported CSV: {}", path.display())
-                    } else {
-                        format!("已导出 CSV：{}", path.display())
-                    };
+                    ctx.request_repaint();
                     open_win = false;
                 }
                 Err(e) => {

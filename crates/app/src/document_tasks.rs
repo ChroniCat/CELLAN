@@ -262,6 +262,11 @@ impl Drop for OpenControl {
     }
 }
 
+pub(crate) struct PendingCsvExport {
+    pub target: PathBuf,
+    pub rx: Receiver<Result<(), String>>,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
@@ -348,6 +353,7 @@ pub(crate) struct DocumentTasks {
     pub base_hash_rx: Option<Receiver<(PathBuf, String)>>,
     /// 大表后台 PDF 导出通道
     pub pdf_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
+    pub csv_export: Option<PendingCsvExport>,
     pub multiselect_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 下一次保存时自动附加防篡改审计提交所需的基线与署名上下文（由 `start_save_checked` 消费）
     pub next_audit_ctx: Option<AuditSaveContext>,
@@ -1094,7 +1100,11 @@ impl DocumentTasks {
     }
 
     pub fn recalc_pending(&self) -> bool {
-        self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
+        self.has_pending_calculation(false)
+    }
+
+    pub(crate) fn has_pending_calculation(&self, deps_pending: bool) -> bool {
+        deps_pending || self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
 }
 

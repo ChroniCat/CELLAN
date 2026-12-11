@@ -2084,11 +2084,12 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 tab,
                 TabSlot::Parked(doc)
                     if doc.core.tasks.saving.is_some()
+                        || doc.core.tasks.csv_export.is_some()
                         || doc.core.tasks.open_rx.is_some()
                         || doc.core.tasks.busy
             )
         });
-        if r.tasks.busy || r.tasks.saving.is_some() || parked_busy {
+        if r.tasks.busy || r.tasks.saving.is_some() || r.tasks.csv_export.is_some() || parked_busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

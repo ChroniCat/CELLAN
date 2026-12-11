@@ -121,6 +121,60 @@ mod tests {
     }
 
     #[test]
+    fn sparse_csv_streams_wide_gaps_all_encodings_and_preserves_exact_fields() {
+        use crate::model::{Cell, Value, Workbook};
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 1, Cell { value: Value::Text("a界\"🙂\n".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Number(1.5), formula: None });
+        sh.set(2, 16_383, Cell { value: Value::Bool(true), formula: None });
+        let gap = "界".repeat(16_383);
+        let expected = format!("界\"a界\"\"🙂\n\"{}\n{gap}\n1.5{gap}TRUE\n", "界".repeat(16_382));
+        for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Gb18030] {
+            for bom in [false, true] {
+                let bytes = export_sheet_csv_bytes(sh, &wb.styles, wb.date_system, '界', encoding, bom).unwrap();
+                let oracle = match encoding {
+                    Encoding::Utf8 => [if bom { "\u{feff}" } else { "" }, &expected].concat().into_bytes(),
+                    Encoding::Utf16Le => "\u{feff}".encode_utf16().chain(expected.encode_utf16())
+                        .flat_map(u16::to_le_bytes).collect(),
+                    Encoding::Utf16Be => "\u{feff}".encode_utf16().chain(expected.encode_utf16())
+                        .flat_map(u16::to_be_bytes).collect(),
+                    Encoding::Gb18030 => encoding_rs::GB18030.encode(&expected).0.into_owned(),
+                };
+                assert_eq!(bytes, oracle, "{encoding:?} bom={bom}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_csv_writer_bounds_chunks_and_propagates_write_failures() {
+        use crate::model::{Cell, Value, Workbook};
+        #[derive(Default)]
+        struct Sink { total: usize, writes: usize, stop: bool }
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 256 * 1024);
+                if self.stop { return Err(std::io::Error::other("full")); }
+                self.total += bytes.len();
+                self.writes += 1;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(256, 16_383, Cell { value: Value::Number(7.0), formula: None });
+        for (encoding, width, bom) in [(Encoding::Utf8, 1, 0), (Encoding::Utf16Le, 2, 2)] {
+            let mut sink = Sink::default();
+            write_encoded_csv(sh, &wb.styles, wb.date_system, &mut sink, ',', encoding, false).unwrap();
+            assert_eq!(sink.total, (257 * 16_384 + 1) * width + bom);
+            assert!((2..=64).contains(&sink.writes));
+            sink.stop = true;
+            assert!(write_encoded_csv(sh, &wb.styles, wb.date_system, &mut sink, ',', encoding, false).is_err());
+        }
+    }
+
+    #[test]
     fn simd_scan_partition_and_streaming_csv_export_roundtrip() {
         let mut csv_text = String::with_capacity(600_000);
         csv_text.push_str("id,label,amount\n");
@@ -974,30 +1028,78 @@ pub fn export_sheet_csv_writer(
     sheet: &crate::model::Sheet,
     styles: &crate::style::StyleTable,
     date_system: crate::model::DateSystem,
-    mut writer: impl std::io::Write,
+    writer: impl std::io::Write,
     delim: char,
 ) -> std::io::Result<()> {
-    let Some((min_r, min_c, max_r, max_c)) = sheet.used_bounds() else {
+    write_encoded_csv(sheet, styles, date_system, writer, delim, Encoding::Utf8, false)
+}
+
+fn encode_chunk<'a>(text: &'a str, encoding: Encoding, scratch: &'a mut Vec<u8>) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    match encoding {
+        Encoding::Utf8 => Cow::Borrowed(text.as_bytes()),
+        Encoding::Gb18030 => encoding_rs::GB18030.encode(text).0,
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            scratch.clear();
+            for unit in text.encode_utf16() {
+                let bytes = if encoding == Encoding::Utf16Le { unit.to_le_bytes() } else { unit.to_be_bytes() };
+                scratch.extend_from_slice(&bytes);
+            }
+            Cow::Borrowed(scratch.as_slice())
+        }
+    }
+}
+
+/// Stream the approved encoding directly. Only one field, a bounded run of
+/// delimiters and the file buffer are retained, independent of the row count.
+fn write_encoded_csv(
+    sheet: &crate::model::Sheet,
+    styles: &crate::style::StyleTable,
+    date_system: crate::model::DateSystem,
+    writer: impl std::io::Write,
+    delim: char,
+    encoding: Encoding,
+    utf8_bom: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, writer);
+    match encoding {
+        Encoding::Utf8 if utf8_bom => writer.write_all(b"\xef\xbb\xbf")?,
+        Encoding::Utf16Le => writer.write_all(b"\xff\xfe")?,
+        Encoding::Utf16Be => writer.write_all(b"\xfe\xff")?,
+        _ => {}
+    }
+    let Some((_, _, max_r, max_c)) = sheet.used_bounds() else {
         return writer.flush();
     };
-    let _ = min_r;
-    let _ = min_c;
-    let mut delim_utf8 = [0u8; 4];
-    let delim_bytes = delim.encode_utf8(&mut delim_utf8).as_bytes();
-    let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut scratch = Vec::new();
+    let newline = encode_chunk("\n", encoding, &mut scratch).into_owned();
+    let mut delim_utf8 = [0; 4];
+    let delim_bytes = encode_chunk(delim.encode_utf8(&mut delim_utf8), encoding, &mut scratch);
+    let width = delim_bytes.len();
+    let block = max_c.clamp(1, 16_384);
+    let separators = delim_bytes.repeat(block as usize);
+    let write_gap = |writer: &mut std::io::BufWriter<_>, mut count: u32| -> std::io::Result<()> {
+        while count > 0 {
+            let n = count.min(block);
+            writer.write_all(&separators[..n as usize * width])?;
+            count -= n;
+        }
+        Ok(())
+    };
+    let mut buf = Vec::new();
     let mut it = sheet.cells().iter_rect_views((0, 0, max_r, max_c)).peekable();
 
     for r in 0..=max_r {
-        let mut next_col = 0u32;
+        let mut last_col = 0u32;
         while let Some(&(pos, view)) = it.peek() {
             if pos.row != r {
                 break;
             }
             let _ = it.next();
-            while next_col < pos.col {
-                buf.extend_from_slice(delim_bytes);
-                next_col += 1;
-            }
+            write_gap(&mut writer, pos.col - last_col)?;
+            last_col = pos.col;
+            buf.clear();
             let sid = sheet.style_of(pos.row, pos.col);
             let fmt = if sid == 0 {
                 ""
@@ -1031,23 +1133,15 @@ pub fn export_sheet_csv_writer(
                     write_csv_escaped_bytes(&mut buf, &rendered, delim);
                 }
             }
-            if pos.col < max_c {
-                buf.extend_from_slice(delim_bytes);
+            if encoding == Encoding::Utf8 {
+                writer.write_all(&buf)?;
+            } else {
+                let text = std::str::from_utf8(&buf).map_err(std::io::Error::other)?;
+                writer.write_all(&encode_chunk(text, encoding, &mut scratch))?;
             }
-            next_col = pos.col + 1;
         }
-        while next_col < max_c {
-            buf.extend_from_slice(delim_bytes);
-            next_col += 1;
-        }
-        buf.push(b'\n');
-        if buf.len() >= 192 * 1024 {
-            writer.write_all(&buf)?;
-            buf.clear();
-        }
-    }
-    if !buf.is_empty() {
-        writer.write_all(&buf)?;
+        write_gap(&mut writer, max_c - last_col)?;
+        writer.write_all(&newline)?;
     }
     writer.flush()
 }
@@ -1072,42 +1166,9 @@ pub fn export_sheet_csv_bytes(
     encoding: Encoding,
     utf8_bom: bool,
 ) -> std::io::Result<Vec<u8>> {
-    let mut utf8_buf = Vec::new();
-    export_sheet_csv_writer(sheet, styles, date_system, &mut utf8_buf, delim)?;
-    let text = String::from_utf8(utf8_buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    match encoding {
-        Encoding::Utf8 => {
-            if utf8_bom {
-                let mut out = Vec::with_capacity(3 + text.len());
-                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-                out.extend_from_slice(text.as_bytes());
-                Ok(out)
-            } else {
-                Ok(text.into_bytes())
-            }
-        }
-        Encoding::Gb18030 => {
-            let (cow, _, _) = encoding_rs::GB18030.encode(&text);
-            Ok(cow.into_owned())
-        }
-        Encoding::Utf16Le => {
-            let mut out = Vec::with_capacity(2 + text.len() * 2);
-            out.extend_from_slice(&[0xFF, 0xFE]);
-            for u in text.encode_utf16() {
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            Ok(out)
-        }
-        Encoding::Utf16Be => {
-            let mut out = Vec::with_capacity(2 + text.len() * 2);
-            out.extend_from_slice(&[0xFE, 0xFF]);
-            for u in text.encode_utf16() {
-                out.extend_from_slice(&u.to_be_bytes());
-            }
-            Ok(out)
-        }
-    }
+    let mut out = Vec::new();
+    write_encoded_csv(sheet, styles, date_system, &mut out, delim, encoding, utf8_bom)?;
+    Ok(out)
 }
 
 /// 按指定编码与分隔符导出工作表到 CSV/TSV 文件。
@@ -1124,6 +1185,45 @@ pub fn export_sheet_csv_encoded(
     export_sheet_csv_to_target(sheet, styles, date_system, &target, delim, encoding, utf8_bom)
 }
 
+/// Immutable view at export dispatch. Only a pending calculation needs a
+/// workbook snapshot, since its inputs may reference other worksheets.
+pub enum CsvExportSnapshot {
+    Ready(Box<crate::Sheet>, crate::style::StyleTable, crate::model::DateSystem),
+    Pending(Box<crate::Workbook>, usize),
+}
+
+impl CsvExportSnapshot {
+    pub fn capture(wb: &crate::Workbook, si: usize, needs_calculation: bool) -> Self {
+        if needs_calculation && !wb.calc_manual {
+            Self::Pending(Box::new(wb.clone()), si)
+        } else {
+            Self::Ready(Box::new(wb.sheet(si).clone()), wb.styles.clone(), wb.date_system)
+        }
+    }
+
+    /// Consume only the detached copy. Export never acknowledges a save or
+    /// installs calculated cells back into the document being edited.
+    pub fn write_to_target(
+        self,
+        target: &crate::xlsx::SaveTarget,
+        delim: char,
+        encoding: Encoding,
+        utf8_bom: bool,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Ready(sheet, styles, system) => {
+                export_sheet_csv_to_target(&sheet, &styles, system, target, delim, encoding, utf8_bom)
+            }
+            Self::Pending(mut wb, si) => {
+                crate::formula::recalc_all(&mut wb);
+                export_sheet_csv_to_target(
+                    wb.sheet(si), &wb.styles, wb.date_system, target, delim, encoding, utf8_bom,
+                )
+            }
+        }
+    }
+}
+
 /// Export to the exact destination the user approved before recalculating the sheet.
 pub fn export_sheet_csv_to_target(
     sheet: &crate::model::Sheet,
@@ -1135,16 +1235,9 @@ pub fn export_sheet_csv_to_target(
     utf8_bom: bool,
 ) -> std::io::Result<()> {
     let path = target.path();
-    use std::io::Write;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    if matches!(encoding, Encoding::Utf8) {
-        if utf8_bom { temp.write_all(b"\xef\xbb\xbf")?; }
-        export_sheet_csv_writer(sheet, styles, date_system, temp.as_file_mut(), delim)?;
-    } else {
-        let bytes = export_sheet_csv_bytes(sheet, styles, date_system, delim, encoding, utf8_bom)?;
-        temp.write_all(&bytes)?;
-    }
+    write_encoded_csv(sheet, styles, date_system, temp.as_file_mut(), delim, encoding, utf8_bom)?;
     temp.as_file().sync_all()?;
     target.commit_export(&temp.into_temp_path())
 }

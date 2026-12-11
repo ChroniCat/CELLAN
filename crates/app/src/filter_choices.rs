@@ -853,7 +853,8 @@ impl FilterPopup {
     pub(super) fn set_filter_meta(&mut self, filter: &Filter, meta: sheetcore::sort_filter::ColumnFilterMeta) {
         self.date_selected.clear();
         if !meta.dates.is_empty() {
-            let groups = filter.date_groups.get(&self.col);
+            let groups = filter.date_groups.get(&self.col)
+                .map(|items| sheetcore::sort_filter::DateGroupMatcher::new(items));
             let allows = filter.allows.get(&self.col);
             let no_dates = groups.is_none()
                 && allows.is_some_and(|values| values.is_empty() || (values.len() == 1 && values.contains("")));
@@ -861,7 +862,7 @@ impl FilterPopup {
             draft.initial.clear();
             for &date in meta.date_counts.keys() {
                 let (y, m, d) = date;
-                let checked = !no_dates && groups.is_none_or(|items| items.iter().any(|g| g.matches(y, m, d)));
+                let checked = !no_dates && groups.as_ref().is_none_or(|items| items.matches(y, m, d));
                 draft.initial.push(checked);
                 if draft.changed.get(&date).copied().unwrap_or(checked) {
                     self.date_selected.insert(date);

@@ -787,12 +787,15 @@ pub(crate) struct ChartLayout {
     pub legend_items: Vec<LegendEntry>,
     pub has_y2: bool,
     pub has_pareto: bool,
+    // Reuse the scales measured for axis labels in both drawing and hit tests.
+    scatter: Option<ScatterScales>,
 }
 
 fn estimate_axis_label_widths(
     painter: Option<&egui::Painter>,
     chart: &Chart,
     sys: DateSystem,
+    scatter: &mut Option<ScatterScales>,
 ) -> (f32, f32) {
     let font = FontId::proportional(10.0);
     let vis: Vec<(usize, &Series)> = chart
@@ -885,8 +888,9 @@ fn estimate_axis_label_widths(
             )
         }
         ChartKind::Scatter | ChartKind::Bubble => {
-            if let Some((_, ysc, y2sc, _)) = scatter_scales(chart, &vis) {
-                (ysc, y2sc)
+            *scatter = scatter_scales(chart, &vis);
+            if let Some((_, ysc, y2sc, _)) = scatter.as_ref() {
+                (ysc.clone(), y2sc.clone())
             } else {
                 return (32.0, 32.0);
             }
@@ -1302,10 +1306,11 @@ pub(crate) fn compute_chart_layout_in(
             | ChartKind::Funnel
             | ChartKind::Treemap
     );
+    let mut scatter = None;
     let (left_lbl_w, right_lbl_w) = if non_axis {
         (0.0, 0.0)
     } else {
-        estimate_axis_label_widths(painter, chart, sys)
+        estimate_axis_label_widths(painter, chart, sys, &mut scatter)
     };
     let y_ax = chart.effective_y_axis();
     let left_pad = if non_axis {
@@ -1351,6 +1356,7 @@ pub(crate) fn compute_chart_layout_in(
         legend_items,
         has_y2,
         has_pareto,
+        scatter,
     }
 }
 
@@ -1622,7 +1628,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
         ChartKind::Histogram => paint_histogram(cv, layout.inner, plot, chart, &th, sys),
         ChartKind::BoxWhisker => paint_box_whisker(cv, layout.inner, plot, chart, &th, sys),
         ChartKind::Scatter | ChartKind::Bubble => {
-            paint_scatter_bubble(cv, layout.inner, plot, chart, &th, sys, None, false)
+            paint_scatter_bubble(cv, &layout, chart, &th, sys, None, false)
         }
         _ => paint_cartesian(cv, layout.inner, plot, chart, &th, sys, None, false),
     }
@@ -3761,7 +3767,9 @@ fn xy_points(series: &Series) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
     })
 }
 
-fn scatter_scales(chart: &Chart, vis: &[(usize, &Series)]) -> Option<(AxisScale, AxisScale, AxisScale, f64)> {
+type ScatterScales = (AxisScale, AxisScale, AxisScale, f64);
+
+fn scatter_scales(chart: &Chart, vis: &[(usize, &Series)]) -> Option<ScatterScales> {
     let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut ybounds = [(f64::INFINITY, f64::NEG_INFINITY); 2];
     let mut smax = 1.0_f64;
@@ -3787,8 +3795,7 @@ fn scatter_scales(chart: &Chart, vis: &[(usize, &Series)]) -> Option<(AxisScale,
 #[allow(clippy::too_many_arguments)]
 fn paint_scatter_bubble(
     cv: &mut ChartCanvas<'_>,
-    inner: Rect,
-    plot: Rect,
+    layout: &ChartLayout,
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
@@ -3801,7 +3808,8 @@ fn paint_scatter_bubble(
         .enumerate()
         .filter(|(_, s)| !s.hidden)
         .collect();
-    let Some((xsc, ysc, y2sc, smax)) = scatter_scales(chart, &vis) else { return; };
+    let (inner, plot) = (layout.inner, layout.plot);
+    let Some((xsc, ysc, y2sc, smax)) = layout.scatter.as_ref() else { return };
     let x_ax = chart.effective_x_axis();
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let tick_font = FontId::proportional(10.0);
@@ -3812,12 +3820,12 @@ fn paint_scatter_bubble(
             plot,
             chart,
             th,
-            &ysc,
+            ysc,
             &chart.effective_y_axis(),
             sys,
             plot_only,
         );
-        paint_secondary_axis(cv, inner, plot, chart, th, &y2sc, sys, plot_only);
+        paint_secondary_axis(cv, inner, plot, chart, th, y2sc, sys, plot_only);
         let mut last_tick_right = f32::NEG_INFINITY;
         for &tx in &xsc.ticks {
             let x = plot.min.x + plot.width() * xsc.norm(tx);
@@ -3858,16 +3866,16 @@ fn paint_scatter_bubble(
             if trans_focus_only && is_dimmed {
                 continue;
             }
-            let yscale = if s.secondary { &y2sc } else { &ysc };
+            let yscale = if s.secondary { y2sc } else { ysc };
             paint_xy_series(
                 cv,
                 plot,
                 chart,
                 si,
                 s,
-                &xsc,
+                xsc,
                 yscale,
-                smax,
+                *smax,
                 chart.kind == ChartKind::Bubble,
                 th,
                 sys,
@@ -3883,6 +3891,62 @@ fn paint_scatter_bubble(
             placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
         }
     }
+}
+
+const DENSE_XY_THRESHOLD: usize = 2_000;
+
+/// Four bounded slots for the fully faded-in overlay. Changing focus, axes,
+/// data, marker or plot geometry immediately invalidates a slot. Keep exact
+/// coordinates because edits may replace values in place without moving a Vec.
+#[derive(PartialEq)]
+struct ScatterBatchKey {
+    plot: Rect,
+    axes: [(f64, f64, Option<f64>, bool); 2],
+    color: Color32,
+    focused: bool,
+    marker: MarkerStyle,
+}
+
+struct ScatterBatch {
+    key: ScatterBatchKey,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    mesh: std::sync::Arc<egui::Mesh>,
+}
+
+/// The normal scatter marker has the same fill and stroke color. Reuse a
+/// small antialiased mask instead of tessellating two shapes per point. A
+/// separate texture keeps cached chart meshes independent of font atlas growth.
+fn dense_marker_texture(ctx: &egui::Context, style: MarkerStyle) -> egui::TextureId {
+    let id = egui::Id::new(("chart_scatter_marker", style));
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return handle.id();
+    }
+    const N: usize = 32;
+    let mut rgba = Vec::with_capacity(N * N * 4);
+    for row in 0..N {
+        for col in 0..N {
+            let x = ((col as f32 + 0.5) * (2.0 / N as f32) - 1.0).abs();
+            let y = (row as f32 + 0.5) * (2.0 / N as f32) - 1.0;
+            let distance = match style {
+                MarkerStyle::Square => {
+                    // Match the rounded corners on the small-series square.
+                    let q = Vec2::new(x, y.abs()) - Vec2::splat(0.75);
+                    q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0) + 0.75
+                }
+                MarkerStyle::Diamond => x + y.abs(),
+                MarkerStyle::Triangle => (y / 0.8).max(x * (1.8 / 0.95) - y),
+                _ => x.hypot(y),
+            };
+            let alpha = ((1.0 - distance) * 6.0).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0).round() as u8]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([N, N], &rgba);
+    let handle = ctx.load_texture("chart-scatter-marker", image, egui::TextureOptions::LINEAR);
+    let texture = handle.id();
+    ctx.data_mut(|d| d.insert_temp(id, handle));
+    texture
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3922,7 +3986,7 @@ fn paint_xy_series(
         Vec::new()
     };
     // 2D 像素网格去重位图：海量散点/气泡图（>2000 点）在同一 2x2 像素格仅绘制首个标记，避免提交十万级重复圆/多边形。
-    let dedup_grid = s.vals.len() > 2000;
+    let dedup_grid = s.vals.len() > DENSE_XY_THRESHOLD;
     let gw = if dedup_grid {
         ((plot.width().ceil() as usize) / 2).clamp(1, 1024)
     } else {
@@ -3933,16 +3997,46 @@ fn paint_xy_series(
     } else {
         0
     };
-    let mut seen_bits = if dedup_grid {
-        vec![0u64; (gw * gh).div_ceil(64)]
-    } else {
-        Vec::new()
-    };
     let marker_style = if s.marker == MarkerStyle::Auto {
         MarkerStyle::Circle
     } else {
         s.marker
     };
+    let batch_markers = dedup_grid && !is_bubble && marker_style != MarkerStyle::None;
+    let cache_slot = (batch_markers && !need_trend && !has_data_labels
+        && si < 4 && s.vals.len() <= 65_536 && s.xv.len() <= 65_536
+        && focus.is_some_and(|f| f.t >= 1.0))
+        .then(|| {
+            let axis = |a: &AxisScale| (a.min, a.max, a.log_base, a.reverse);
+            (egui::Id::new(("scatter_focused_batch", si)), ScatterBatchKey {
+                plot,
+                axes: [axis(xsc), axis(ysc)],
+                color: col,
+                focused: is_focused,
+                marker: marker_style,
+            })
+        });
+    if let Some((id, key)) = &cache_slot
+        && let Some(batch) = cv.painter.ctx().data(|d| d.get_temp::<std::sync::Arc<ScatterBatch>>(*id))
+        && batch.key == *key && batch.x == s.xv && batch.y == s.vals
+    {
+        cv.add(egui::Shape::Mesh(batch.mesh.clone()));
+        return;
+    }
+    let mut seen_bits = if dedup_grid {
+        vec![0u64; (gw * gh).div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let mut marker_batch = batch_markers
+        .then(|| {
+            let mut mesh = egui::Mesh::with_texture(dense_marker_texture(cv.painter.ctx(), marker_style));
+            // A large source may occupy only a few buckets.
+            let capacity = s.vals.len().min(gw * gh).min(4096);
+            mesh.vertices.reserve(capacity * 4);
+            mesh.indices.reserve(capacity * 6);
+            mesh
+        });
     for (i, x, y) in xy_points(s) {
         if need_trend {
             raw_xy.push((x, y));
@@ -3972,7 +4066,23 @@ fn paint_xy_series(
             rad
         } else {
             let mrad = if is_focused { 4.3 } else { 3.8 };
-            cv.marker(Pos2::new(px, py), mrad, marker_style, col, col);
+            if let Some(mesh) = marker_batch.as_mut() {
+                let half_extent = match marker_style {
+                    MarkerStyle::Square => mrad * 0.95,
+                    MarkerStyle::Diamond => mrad * 1.25 + 0.5,
+                    MarkerStyle::Triangle => mrad * 1.3 + 0.5,
+                    // epaint places a circle stroke outside its supplied radius.
+                    _ => mrad + 1.6,
+                };
+                mesh.add_rect_with_uv(
+                    // Pad the quad by 10% to accommodate the filtered alpha edge.
+                    Rect::from_center_size(Pos2::new(px, py), Vec2::splat(half_extent * 2.2)),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    col,
+                );
+            } else {
+                cv.marker(Pos2::new(px, py), mrad, marker_style, col, col);
+            }
             4.0
         };
         if has_data_labels && i % lbl_stride == 0 {
@@ -3998,6 +4108,16 @@ fn paint_xy_series(
                 deferred_labels.push((lp, al, txt, lbl_text_fg));
             }
         }
+    }
+    if let Some(mesh) = marker_batch.filter(|m| !m.is_empty()) {
+        let mesh = std::sync::Arc::new(mesh);
+        if let Some((id, key)) = cache_slot {
+            let batch = std::sync::Arc::new(ScatterBatch {
+                key, x: s.xv.clone(), y: s.vals.clone(), mesh: mesh.clone(),
+            });
+            cv.painter.ctx().data_mut(|d| d.insert_temp(id, batch));
+        }
+        cv.add(egui::Shape::Mesh(mesh));
     }
     for tl in &s.trendlines {
         if let Some(comp) = compute_trendline(&raw_xy, tl) {
@@ -4800,14 +4920,70 @@ fn chart_supports_series_focus(chart: &Chart) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScatterHit {
+    series: usize,
+    pos: Pos2,
+    x: f64,
+    y: f64,
+    size: Option<f64>,
+}
+
+/// Focus and the tooltip share one exact hit. Check the original data even
+/// when two points paint to the same 2 px bucket. Keep the first tie, as before.
+fn scatter_hit(layout: &ChartLayout, chart: &Chart, pp: Pos2) -> Option<ScatterHit> {
+    if !chart.series.iter().any(|s| !s.hidden
+        && matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble))
+    {
+        return None;
+    }
+    let plot = layout.plot;
+    let vis: Vec<_> = chart.series.iter().enumerate().filter(|(_, s)| !s.hidden).collect();
+    let mixed;
+    let (xsc, primary, secondary, _) = if let Some(scales) = layout.scatter.as_ref() {
+        scales
+    } else {
+        // Mixed charts share Y with their columns and lines, but keep numeric X.
+        let mut scales = scatter_scales(chart, &vis)?;
+        if chart.kind == ChartKind::Combo {
+            (scales.1, scales.2, _) = compute_cartesian_scales(chart, &vis);
+        }
+        mixed = scales;
+        &mixed
+    };
+    let mut best = None;
+    let mut best_sq = 26.0 * 26.0;
+    for &(si, s) in &vis {
+        if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) {
+            continue;
+        }
+        let ysc = if s.secondary { secondary } else { primary };
+        for (i, x, y) in xy_points(s) {
+            let px = plot.min.x + plot.width() * xsc.norm(x);
+            if (px - pp.x).abs() > 26.0 { continue; }
+            let pos = Pos2::new(px, plot.max.y - plot.height() * ysc.norm(y));
+            let d = pos.distance_sq(pp);
+            if d <= best_sq && (best.is_none() || d < best_sq) {
+                best_sq = d;
+                best = Some(ScatterHit { series: si, pos, x, y, size: s.sizes.get(i).copied() });
+            }
+        }
+    }
+    best
+}
+
 /// 命中测试绘图区内当前悬停的具体系列（或饼/环扇区），供交互式系列聚焦淡化与富 Tooltip 联动。
 fn detect_plot_hover_focus(
     plot: Rect,
     chart: &Chart,
     pp: Pos2,
+    scatter: Option<ScatterHit>,
 ) -> Option<HoverFocusTarget> {
     if !chart_supports_series_focus(chart) {
         return None;
+    }
+    if let Some(hit) = scatter {
+        return Some(HoverFocusTarget::Series(hit.series));
     }
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -4817,33 +4993,6 @@ fn detect_plot_hover_focus(
         .collect();
     if vis.is_empty() {
         return None;
-    }
-
-    // 1. 散点 / 气泡 / 组合图中的散点系列优先命中
-    if let Some((xsc, mut primary, mut secondary, _)) = scatter_scales(chart, &vis) {
-        if chart.kind == ChartKind::Combo {
-            (primary, secondary, _) = compute_cartesian_scales(chart, &vis);
-        }
-        let mut best: Option<(f32, usize)> = None;
-        for &(si, s) in &vis {
-            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) {
-                continue;
-            }
-            let ysc = if s.secondary { &secondary } else { &primary };
-            for (_, x, y) in xy_points(s) {
-                let pos = Pos2::new(
-                    plot.min.x + plot.width() * xsc.norm(x),
-                    plot.max.y - plot.height() * ysc.norm(y),
-                );
-                let dist = pos.distance(pp);
-                if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
-                    best = Some((dist, si));
-                }
-            }
-        }
-        if let Some((_, si)) = best {
-            return Some(HoverFocusTarget::Series(si));
-        }
     }
 
     match chart.kind {
@@ -5287,7 +5436,7 @@ fn paint_focused_plot_overlay(
             if chart.style.transparent_bg {
                 cv.rect_filled(plot, 2.0, rgb(th.plot_bg).gamma_multiply(0.60 * focus.t));
             }
-            paint_scatter_bubble(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
+            paint_scatter_bubble(&mut cv, layout, chart, th, sys, Some(focus), true);
             clipped.extend(cv.shapes);
         }
         ChartKind::Waterfall
@@ -5389,7 +5538,8 @@ fn paint_chart_overlay_local(
         .then_some(pointer_pos)
         .flatten()
         .filter(|pp| layout.plot.contains(*pp) && out.quick_action.is_none());
-    let plot_hover_target = plot_pp.and_then(|pp| detect_plot_hover_focus(layout.plot, chart, pp));
+    let scatter = plot_pp.and_then(|pp| scatter_hit(&layout, chart, pp));
+    let plot_hover_target = plot_pp.and_then(|pp| detect_plot_hover_focus(layout.plot, chart, pp, scatter));
     let hovered_target = legend_hover_target.or(plot_hover_target);
 
     if supports_focus {
@@ -5427,7 +5577,7 @@ fn paint_chart_overlay_local(
         Some(HoverFocusTarget::Series(si)) => Some(si),
         _ => None,
     };
-    paint_hover_tooltip(painter, rect, layout.plot, chart, pp, &th, sys, focused_series_hint);
+    paint_hover_tooltip(painter, rect, layout.plot, chart, pp, &th, sys, focused_series_hint, scatter);
     out
 }
 
@@ -5527,6 +5677,7 @@ fn paint_hover_tooltip(
     th: &ChartThemeSpec,
     sys: DateSystem,
     focused_series_hint: Option<usize>,
+    scatter: Option<ScatterHit>,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -5541,41 +5692,21 @@ fn paint_hover_tooltip(
     let mut header = String::new();
     let mut rows: Vec<(Option<Color32>, String, bool)> = Vec::new();
 
-    if let Some((xsc, mut primary, mut secondary, _)) = scatter_scales(chart, &vis) {
-        if chart.kind == ChartKind::Combo {
-            (primary, secondary, _) = compute_cartesian_scales(chart, &vis);
+    if let Some(ScatterHit { series: si, pos, x, y, size: sz }) = scatter {
+        let c = series_color_in(chart, th, si);
+        painter.circle_stroke(pos, 7.0, Stroke::new(2.0_f32, c));
+        header = chart.series[si].name.clone();
+        let mut line = format!(
+            "X={}  Y={}",
+            format_chart_number(x, &chart.effective_x_axis().num_fmt, sys),
+            format_chart_number(y, if chart.series[si].secondary { &chart.y2_axis.num_fmt } else { &fmt }, sys)
+        );
+        if chart.series[si].effective_kind(chart.kind) == ChartKind::Bubble
+            && let Some(sv) = sz
+        {
+            line.push_str(&format!("  体量={}", format_chart_number(sv, "", sys)));
         }
-        let mut best: Option<(f32, usize, usize, Pos2, f64, f64, Option<f64>)> = None;
-        for &(si, s) in &vis {
-            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) { continue; }
-            let ysc = if s.secondary { &secondary } else { &primary };
-            for (i, x, y) in xy_points(s) {
-                let pos = Pos2::new(
-                    plot.min.x + plot.width() * xsc.norm(x),
-                    plot.max.y - plot.height() * ysc.norm(y),
-                );
-                let dist = pos.distance(pp);
-                if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
-                    best = Some((dist, si, i, pos, x, y, s.sizes.get(i).copied()));
-                }
-            }
-        }
-        if let Some((_, si, _, pos, x, y, sz)) = best {
-            let c = series_color_in(chart, th, si);
-            painter.circle_stroke(pos, 7.0, Stroke::new(2.0_f32, c));
-            header = chart.series[si].name.clone();
-            let mut line = format!(
-                "X={}  Y={}",
-                format_chart_number(x, &chart.effective_x_axis().num_fmt, sys),
-                format_chart_number(y, if chart.series[si].secondary { &chart.y2_axis.num_fmt } else { &fmt }, sys)
-            );
-            if chart.series[si].effective_kind(chart.kind) == ChartKind::Bubble
-                && let Some(sv) = sz
-            {
-                line.push_str(&format!("  体量={}", format_chart_number(sv, "", sys)));
-            }
-            rows.push((Some(c), line, true));
-        }
+        rows.push((Some(c), line, true));
     }
     match chart.kind {
         _ if !rows.is_empty() => {},
@@ -6248,6 +6379,92 @@ fn paint_hover_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_scatter_batches_markers_and_shares_exact_hover_hit() {
+        let _env = crate::test_env::TestEnv::new("dense-scatter-hover");
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
+        let axis = |max| AxisConfig { min: Some(0.0), max: Some(max), reverse: true, ..Default::default() };
+        let colors = [[37, 99, 235], [245, 158, 11]];
+        let mut chart = Chart {
+            kind: ChartKind::Scatter,
+            legend: false,
+            x_axis: axis(10.0),
+            y2_axis: axis(200.0),
+            ..Default::default()
+        };
+        let out = ctx.run(egui::RawInput { time: Some(0.0), ..Default::default() }, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            for n in [DENSE_XY_THRESHOLD - 1, DENSE_XY_THRESHOLD, DENSE_XY_THRESHOLD + 1] {
+                chart.series = vec![
+                    Series {
+                        name: "primary".into(), color: Some(colors[0]),
+                        xv: vec![8.0; n], vals: vec![2.0; n],
+                        ..Default::default()
+                    },
+                    Series {
+                        name: "secondary".into(), color: Some(colors[1]), secondary: true,
+                        xv: (0..n).map(|i| 3.0 + (i % 99) as f64 / 20.0).collect(),
+                        vals: (0..n).map(|i| (i * 13 % 197) as f64).collect(),
+                        ..Default::default()
+                    },
+                ];
+                // The second point shares a paint bucket with the first but is closer.
+                chart.series[1].xv[..2].copy_from_slice(&[2.001, 2.0]);
+                chart.series[1].vals[..2].copy_from_slice(&[50.0, 50.0]);
+                let shapes = build_chart_shapes(&painter, rect, &chart);
+                let circles = shapes.iter().filter(|s| matches!(s, egui::Shape::Circle(_))).count();
+                if n <= DENSE_XY_THRESHOLD {
+                    assert!(circles >= n);
+                } else {
+                    assert!(circles < 10);
+                    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m) if m.vertices.len() > 1000)));
+                }
+            }
+            let layout = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let plot = layout.plot;
+            let pp = plot.min + Vec2::new(0.8 * plot.width(), 0.25 * plot.height());
+            let hit = scatter_hit(&layout, &chart, pp).unwrap();
+            assert_eq!((hit.series, hit.x, hit.y), (1, 2.0, 50.0));
+            assert!(hit.pos.distance(pp) < 0.001);
+            let result = paint_chart_interactive_overlay(
+                &painter, rect, &chart, Some(pp), None, None, false, DateSystem::D1900,
+            );
+            assert!(result.hovered);
+            chart.series[1].hidden = true;
+            assert!(scatter_hit(&layout, &chart, pp).is_none());
+            chart.series[1].hidden = false;
+            let focused_batch = |chart: &Chart| {
+                let mut cv = ChartCanvas { painter: &painter, shapes: Vec::new() };
+                let focus = SeriesFocus { target: HoverFocusTarget::Series(1), t: 1.0 };
+                paint_scatter_bubble(
+                    &mut cv, &layout, chart, &effective_chart_theme(chart),
+                    DateSystem::D1900, Some(focus), true,
+                );
+                cv.shapes.into_iter().find_map(|shape| match shape {
+                    egui::Shape::Mesh(m) if m.vertices.len() > 1000 => Some(m),
+                    _ => None,
+                }).expect("dense overlay should produce a single marker batch")
+            };
+            let first = focused_batch(&chart);
+            assert!(std::sync::Arc::ptr_eq(&first, &focused_batch(&chart)));
+            chart.series[1].xv[103] = 0.5;
+            let changed = focused_batch(&chart);
+            assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+            chart.series[1].marker = MarkerStyle::Triangle;
+            assert_ne!(changed.texture_id, focused_batch(&chart).texture_id);
+        });
+        let has_mesh = |focused: bool| out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Mesh(m) => m.vertices.first().is_some_and(|v| {
+                if focused { v.color == rgb(colors[1]) } else { v.color.a() < 255 }
+            }),
+            _ => false,
+        });
+        assert!(has_mesh(true) && has_mesh(false), "focused and dimmed overlay batches");
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 7.0)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("X="))));
+    }
 
     #[test]
     fn decimation_bounds_hundred_thousand_point_series_while_preserving_extrema() {

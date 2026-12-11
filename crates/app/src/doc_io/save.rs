@@ -361,7 +361,7 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         return;
     }
     let chosen = {
-        let (c, _) = host.io_mut();
+        let (mut c, _) = host.io_mut();
         if force_dialog || c.wb.path.is_none() {
             let selection = match pick_save_path(c.wb, true) {
                 Ok(Some(selection)) => selection,
@@ -377,41 +377,12 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
             let path = selection.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
-                if other_paths
-                    .iter()
-                    .any(|p| single_instance::same_file_path(p, &path))
-                {
-                    *c.status = "目标文件正在另一个标签中使用，请选择其他路径".into();
-                    return;
-                }
-                if let Some(message) =
-                    check_save_host(&path, c.net.as_ref().map(|n| n.session_id.as_str()))
-                {
-                    *c.status = message;
-                    return;
-                }
-                let mut pending_snapshot;
-                let snapshot = if c.tasks.recalc_pending() || c.doc.calc.deps_pending {
-                    pending_snapshot = c.wb.clone();
-                    sheetcore::formula::recalc_all(&mut pending_snapshot);
-                    &pending_snapshot
-                } else {
-                    &*c.wb
-                };
-                let sheet = snapshot.sheet(*c.sheet_idx);
                 let delim = if ext.eq_ignore_ascii_case("tsv") { '\t' } else { ',' };
-                *c.status = match sheetcore::csv::export_sheet_csv_to_target(
-                    sheet,
-                    &snapshot.styles,
-                    snapshot.date_system,
-                    &selection,
-                    delim,
-                    sheetcore::csv::Encoding::Utf8,
-                    true,
+                if let Err(message) = start_csv_export(
+                    &mut c, selection, &other_paths, delim, sheetcore::csv::Encoding::Utf8, true,
                 ) {
-                    Ok(()) => format!("已将工作表「{}」另存为 {}", sheet.name, path.display()),
-                    Err(e) => format!("另存为文本失败：{e}"),
-                };
+                    *c.status = message;
+                }
                 return;
             }
             Some(selection)
@@ -500,8 +471,53 @@ pub(crate) fn other_document_paths(host: &impl DocIoHost, owner: usize) -> Vec<P
         };
         paths.extend(wb.path.iter().chain(tasks.open_path.iter()).cloned());
         paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
+        paths.extend(tasks.csv_export.iter().map(|job| job.target.clone()));
     }
     paths
+}
+
+/// Both text export commands capture the selected sheet and approved destination
+/// together. The worker never reads the live workbook or rebinds the target.
+pub(super) fn start_csv_export(
+    c: &mut super::DocIoCore<'_>,
+    target: sheetcore::xlsx::SaveTarget,
+    other_paths: &[PathBuf],
+    delim: char,
+    encoding: sheetcore::csv::Encoding,
+    bom: bool,
+) -> Result<(), String> {
+    if c.tasks.csv_export.is_some() {
+        return Err(crate::i18n::pick("当前工作簿正在导出文本，请稍候", "A text export is already in progress").into());
+    }
+    if c.workspace.save_all_before_exit || c.workspace.tab_close_confirm == Some(*c.doc_uid)
+        || c.workspace.pending_tab_closes.contains(c.doc_uid)
+    {
+        return Err(crate::i18n::pick("工作簿正在关闭，请先取消关闭再导出", "Cancel closing the workbook before exporting.").into());
+    }
+    let path = target.path().to_owned();
+    if other_paths.iter().chain(c.wb.path.iter()).chain(c.tasks.open_path.iter())
+        .chain(c.tasks.saving.iter().map(|save| &save.target))
+        .any(|p| single_instance::same_file_path(p, &path))
+    {
+        return Err(crate::i18n::pick("目标文件正在工作簿中使用，请选择其他路径", "The destination is in use. Choose another file.").into());
+    }
+    let session = c.net.as_ref().map(|n| n.session_id.clone());
+    let snapshot = sheetcore::csv::CsvExportSnapshot::capture(
+        c.wb, *c.sheet_idx,
+        !c.doc.calc.manual_calc && c.tasks.has_pending_calculation(c.doc.calc.deps_pending),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::recalc_sched::save_worker_pool().submit(move || {
+        let result = if let Some(message) = check_save_host(target.path(), session.as_deref()) {
+            Err(message)
+        } else {
+            snapshot.write_to_target(&target, delim, encoding, bom).map_err(|e| e.to_string())
+        };
+        let _ = tx.send(result);
+    }).map_err(|e| format!("无法启动后台 CSV 导出线程：{e}"))?;
+    c.tasks.csv_export = Some(crate::document_tasks::PendingCsvExport { target: path, rx });
+    *c.status = crate::i18n::pick("正在导出 CSV…", "Exporting CSV…").into();
+    Ok(())
 }
 
 /// Bind the current version before asking to replace it. A file picker may
@@ -663,6 +679,9 @@ pub(crate) fn start_document_save_to(
         _ => pick_save_path(wb, false)?.ok_or_else(|| "已取消保存".to_string())?,
     };
     let path = selection.path().to_owned();
+    if tasks.csv_export.as_ref().is_some_and(|job| single_instance::same_file_path(&job.target, &path)) {
+        return Err("此路径正在导出 CSV，请选择其他目标".into());
+    }
     if !sheetcore::xlsx::can_save_document_to(wb, &path) {
         return Err("此格式仅支持导入，请另存为 .xlsx、.xlsm 或 .xls 工作簿".into());
     }
@@ -737,6 +756,45 @@ pub(crate) fn start_document_save_to(
     }
 }
 
+/// The export dialog closes at dispatch. Report failures on the owning
+/// document, including parked tabs, and keep the window open on failure.
+fn poll_csv_export(
+    tasks: &mut DocumentTasks,
+    doc: &mut crate::doc_session::DocState,
+    uid: u64,
+    status: &mut String,
+    export_failed: &mut bool,
+) {
+    let Some(job) = tasks.csv_export.as_ref() else { return };
+    let result = match job.rx.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) =>
+            Err(crate::i18n::pick("后台导出任务意外中止", "The export worker stopped unexpectedly").into()),
+    };
+    let path = job.target.display();
+    match result {
+        Ok(()) => {
+            doc.load.clear_notice_tag("csv_export_error");
+            *status = format!("{} {path}", crate::i18n::pick("已导出 CSV", "Exported CSV"));
+        }
+        Err(error) => {
+            *export_failed = true;
+            let title = crate::i18n::pick("CSV 导出失败", "CSV export failed");
+            *status = format!("{title} {path} · {error}");
+            doc.load.push_notice(NoticeBanner {
+                level: NoticeLevel::Error,
+                title: title.into(),
+                detail: format!("{path} · {error}"),
+                actions: Vec::new(),
+                tag: Some("csv_export_error"),
+                target_doc_uid: Some(uid),
+            });
+        }
+    }
+    tasks.csv_export = None;
+}
+
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
@@ -754,6 +812,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     {
         let (c, a) = host.io_mut();
+        let mut export_failed = false;
+        poll_csv_export(c.tasks, c.doc, *c.doc_uid, c.status, &mut export_failed);
         let quiet =
             c.tasks.saving.as_ref().is_some_and(|s| s.quiet) && c.tasks.autosave_retry_at.is_none();
         let saved_host = c
@@ -897,6 +957,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let mut parked_save_err: Option<(u64, String, String)> = None;
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
+            poll_csv_export(
+                &mut doc.core.tasks, &mut doc.state, doc.core.doc_uid, c.status,
+                &mut export_failed,
+            );
             let saved_host = doc
                 .core
                 .tasks
@@ -1044,6 +1108,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             }
             doc.core.tasks.save_poll_deps = None;
         }
+        if export_failed {
+            c.workspace.save_all_before_exit = false;
+            c.workspace.prompt_next_dirty_on_exit = false;
+            c.workspace.resume_exit_after_close_choice = false;
+        }
         if let Some((uid, title, error)) = parked_save_err {
             notices_to_set.push(NoticeBanner {
                 level: NoticeLevel::Error,
@@ -1084,11 +1153,11 @@ pub(crate) fn has_pending_save(host: &impl DocIoHost) -> bool {
         return true;
     }
     let (c, _) = host.io_ref();
-    c.tasks.saving.is_some()
+    c.tasks.saving.is_some() || c.tasks.csv_export.is_some()
         || c.workspace
             .tabs
             .iter()
-            .any(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some()))
+            .any(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some() || doc.core.tasks.csv_export.is_some()))
 }
 
 pub(crate) fn guest_can_save_local_copy(host: &impl DocIoHost) -> bool {

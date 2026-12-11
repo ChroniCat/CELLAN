@@ -10,7 +10,10 @@ param(
     [double]$PerfMemWarnPct = 15.0,
     [double]$PerfMinMs = 1.0,
     [switch]$SkipAppPerf,
-    [switch]$FailOnRegression
+    [switch]$FailOnRegression,
+    # Reuse an optimized test harness for targeted performance work.
+    [ValidateSet("test", "bench")]
+    [string]$FastProfile = "test"
 )
 
 Set-StrictMode -Version Latest
@@ -605,7 +608,7 @@ function Run-FastSuites {
         $env:CELLAN_ARCH_STRICT_RATCHET = "1"
         return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
             $argsForTest = @("test", "--locked", "--offline", "-p", "app", "--no-default-features",
-                "--features", "glow", "--bin", "app", "--", "--test-threads=1")
+                "--features", "glow", "--bin", "app", "--profile", $FastProfile, "--", "--test-threads=1")
             $checks = @()
             foreach ($filter in @("arch_guard_tests::", "m6_") + $RelatedTests) {
                 if ([string]::IsNullOrWhiteSpace($filter) -or $filter.StartsWith("-")) {

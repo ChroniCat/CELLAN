@@ -2303,7 +2303,10 @@ impl SheetApp {
             self.status = "替换计划与历史记录不一致，已取消操作".into();
             return Err(TxError::WriteBlocked);
         }
-        let mut all_keys = Vec::with_capacity(prepared.changes);
+        // Large offline plans use Full/None recalc. No coordinate copy is
+        // needed unless the outbox will actually consume it.
+        let collect_keys = !prepared.large || (self.net.is_some() && self.doc.collab.peer.is_some());
+        let mut all_keys = Vec::with_capacity(if collect_keys { prepared.changes } else { 0 });
         let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
         for (&si, (staged, keys)) in &mut prepared.sheets {
             let sh = &mut self.wb.sheets[si];
@@ -2357,8 +2360,8 @@ impl SheetApp {
                     sh.set_style(r, c, sid);
                 }
             }
-            for &(r, c) in keys.iter() {
-                all_keys.push((si, r, c));
+            if collect_keys {
+                all_keys.extend(keys.iter().map(|&(r, c)| (si, r, c)));
             }
         }
 

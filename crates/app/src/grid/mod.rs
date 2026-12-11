@@ -26,6 +26,22 @@ pub(crate) use geometry::{
 };
 use super::*;
 
+/// The target must remain reachable after paging, resizing or zooming. At large
+/// offsets a sub-ULP interpolation step can round back to the current position.
+fn advance_smooth_scroll(scroll: &mut Vec2, target: &mut Option<Vec2>, limit: Vec2, dt: f32) -> bool {
+    let clamp = |p: Vec2| egui::vec2(p.x.clamp(0.0, limit.x), p.y.clamp(0.0, limit.y));
+    *scroll = clamp(*scroll);
+    let Some(dest) = target.map(clamp) else { return false };
+    let alpha = 1.0 - (-18.0 * dt.clamp(0.001, 0.05)).exp();
+    let step = |from: f32, to: f32| {
+        let next = from + (to - from) * alpha;
+        if (to - from).abs() <= 0.6 || next == from { to } else { next }
+    };
+    *scroll = egui::vec2(step(scroll.x, dest.x), step(scroll.y, dest.y));
+    *target = (*scroll != dest).then_some(dest);
+    target.is_some()
+}
+
 /// 上一帧网格视口的轻量命中快照（O(1) 拷贝），供帧首 OS 文件拖放把落点坐标精确映射到目标单元格。
 pub(crate) struct GridHitSnapshot {
     pub(crate) doc_uid: u64,
@@ -939,19 +955,6 @@ impl SheetApp {
                 }
             }
         }
-        if let Some(target) = self.interaction.scroll_target {
-            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
-            let alpha = 1.0 - (-18.0 * dt).exp();
-            let diff = target - self.doc.view.scroll;
-            if diff.length_sq() <= 0.36 {
-                self.doc.view.scroll = target;
-                self.interaction.scroll_target = None;
-            } else {
-                self.doc.view.scroll += diff * alpha;
-                ctx.request_repaint();
-            }
-        }
-
         let mut pg: Option<std::sync::Arc<PageGeo>> = None;
         self.interaction.paint_scale = 1.0;
         if page_mode {
@@ -1025,8 +1028,14 @@ impl SheetApp {
             Some(g) => (g.total_h + PAGE_PAD - (avail.y - hh)).max(0.0),
             None => (rows.pos(1_048_576) - avail.y).max(0.0),
         };
-        self.doc.view.scroll.x = self.doc.view.scroll.x.clamp(0.0, max_x);
-        self.doc.view.scroll.y = self.doc.view.scroll.y.clamp(0.0, max_y);
+        if advance_smooth_scroll(
+            &mut self.doc.view.scroll,
+            &mut self.interaction.scroll_target,
+            egui::vec2(max_x, max_y),
+            ui.input(|i| i.stable_dt),
+        ) {
+            ctx.request_repaint();
+        }
         if is_split {
             self.doc.view.split_scroll.x = self.doc.view.split_scroll.x.clamp(0.0, max_x);
             self.doc.view.split_scroll.y = self.doc.view.split_scroll.y.clamp(0.0, max_y);
@@ -1602,7 +1611,7 @@ impl SheetApp {
         let preview_table_rect = live_preview
             .as_ref()
             .filter(|lp| lp.table_style_name.is_some())
-            .map(|_| retained::compute_preview_table_rect(self.wb.sheet(si), self.sel_rect()));
+            .map(|_| retained::compute_preview_table_rect(ctx, self.wb.sheet(si), self.sel_rect()));
 
         let viewport_hit = !dumping
             && !has_live_preview
@@ -3572,6 +3581,40 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smooth_scroll_settles_at_page_limits_and_large_offsets() {
+        let _env = crate::test_env::TestEnv::new("smooth-scroll-limits");
+        let mut current = egui::vec2(100.0, 800.0);
+        let mut target = Some(current + egui::vec2(60.0, 60.0));
+        let limit = current;
+        assert!(!advance_smooth_scroll(&mut current, &mut target, limit, 0.016));
+        assert_eq!(current, limit);
+        assert_eq!(target, None);
+        // One reverse wheel tick must move immediately. A resized pane can
+        // invalidate both the in-flight target and the current position.
+        target = Some(current - egui::vec2(0.0, 60.0));
+        assert!(advance_smooth_scroll(&mut current, &mut target, limit, 0.016));
+        assert!(current.y < 800.0 && current.y > 740.0);
+        let smaller = egui::vec2(90.0, 600.0);
+        assert!(!advance_smooth_scroll(&mut current, &mut target, smaller, 0.016));
+        assert_eq!(current, smaller);
+        assert_eq!(target, None);
+        for start in [1_000.0, 9_000_000.0, 16_800_000.0] {
+            current = egui::vec2(120.0, start);
+            target = Some(egui::vec2(-5.0, start + 60.0));
+            let limit = egui::vec2(100.0, 21_000_000.0);
+            assert!(advance_smooth_scroll(&mut current, &mut target, limit, 0.016));
+            assert_eq!(target.unwrap().x, 0.0);
+            for _ in 0..90 {
+                if !advance_smooth_scroll(&mut current, &mut target, limit, 0.016) {
+                    break;
+                }
+            }
+            assert_eq!(current, egui::vec2(0.0, start + 60.0));
+            assert_eq!(target, None);
+        }
+    }
 
     #[test]
     fn selection_frame_rounding_rounds_only_fully_visible_non_split_quads() {

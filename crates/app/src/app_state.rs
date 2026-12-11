@@ -52,7 +52,7 @@ use crate::{
     HomeRecentEntry, LastFillState, MergePending, NameBoxMatchKey, OutlineGroups, PageGeo,
     PageScaleCacheKey, PendingImageDrop, PicDrag, ProtectDlg, RepeatAction, RevisionLogWriter,
     RichDlg, SessionMonitor, SheetMoveDlg, ShiftCellsDlg, SortWarnDlg, SubtotalDlg, TbDrag,
-    UpdateUiState, ViewAxesCache, XlinkWatchResult,
+    UpdateUiState, ViewAxesCache,
 };
 
 /// 1. 多标签工作区、关闭退出队列、拖放队列与多窗口视图（22 字段）。
@@ -544,7 +544,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
     pub(crate) xlink_tab_gens: HashMap<(u64, usize), (u64, u64, u64)>,
     pub(crate) xlink_tab_uids: HashMap<(u64, usize), u64>,
-    pub(crate) xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
+    pub(crate) xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: HashSet<u64>,
     /// 异步打印/打印机枚举/宏/CSV导入回传通道
     pub(crate) bg_print_rx: Option<Receiver<Result<String, String>>>,
