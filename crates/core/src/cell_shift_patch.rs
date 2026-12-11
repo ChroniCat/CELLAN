@@ -5,6 +5,7 @@ mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
 pub use overlay::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter};
+pub(crate) use overlay::valid_row_intervals;
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;

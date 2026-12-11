@@ -3347,14 +3347,14 @@ fn parse_adv_cell_criterion(expr: &str) -> Criterion {
     }
 }
 
-/// Excel 高级筛选：支持条件区域（同行 AND、多行 OR、比较运算符与 `*`/`?` 通配符）、原地隐藏或复制到目标位置、选择不重复记录。
-pub fn advanced_filter(
-    sheet: &mut Sheet,
+/// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges and
+/// returns `(matched_rows, total_data_rows)` without mutating `sheet`.
+fn eval_advanced_filter_matches(
+    sheet: &Sheet,
     list_range: (u32, u32, u32, u32),
     criteria_range: Option<(u32, u32, u32, u32)>,
-    copy_to: Option<(u32, u32)>,
     unique_only: bool,
-) -> Result<AdvFilterReport, String> {
+) -> Result<(Vec<u32>, usize), String> {
     let (lr1, lc1, lr2, lc2) = list_range;
     if lr2 <= lr1 || lc2 < lc1 {
         return Err("列表区域至少包含表头和一行数据".into());
@@ -3417,6 +3417,54 @@ pub fn advanced_filter(
         }
         matched_rows.push(r);
     }
+    Ok((matched_rows, total))
+}
+
+/// Pure in-place Advanced Filter evaluation: returns `(AdvFilterReport, hidden_rows)`
+/// without mutating `sheet`, so callers can atomically preserve table filters and roll back on error.
+pub(crate) fn compute_advanced_filter_hidden(
+    sheet: &Sheet,
+    list_range: (u32, u32, u32, u32),
+    criteria_range: Option<(u32, u32, u32, u32)>,
+    unique_only: bool,
+) -> Result<(AdvFilterReport, crate::layout::HiddenIndices), String> {
+    let (lr1, _, lr2, _) = list_range;
+    let (matched_rows, total) =
+        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
+    let kept: HashSet<u32> = matched_rows.iter().copied().collect();
+    let mut ivs: Vec<(u32, u32)> = Vec::new();
+    for r in (lr1 + 1)..=lr2 {
+        if !kept.contains(&r) {
+            if let Some(last) = ivs.last_mut()
+                && r == last.1.saturating_add(1)
+            {
+                last.1 = r;
+            } else {
+                ivs.push((r, r));
+            }
+        }
+    }
+    Ok((
+        AdvFilterReport {
+            matched: matched_rows.len(),
+            total,
+            copied_range: None,
+        },
+        crate::layout::HiddenIndices::from_intervals(ivs),
+    ))
+}
+
+/// Excel 高级筛选：支持条件区域（同行 AND、多行 OR、比较运算符与 `*`/`?` 通配符）、原地隐藏或复制到目标位置、选择不重复记录。
+pub fn advanced_filter(
+    sheet: &mut Sheet,
+    list_range: (u32, u32, u32, u32),
+    criteria_range: Option<(u32, u32, u32, u32)>,
+    copy_to: Option<(u32, u32)>,
+    unique_only: bool,
+) -> Result<AdvFilterReport, String> {
+    let (lr1, lc1, lr2, lc2) = list_range;
+    let (matched_rows, total) =
+        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
 
     if let Some((dr, dc)) = copy_to {
         // 先校验完整输出范围（含表头行）是否落在工作表最大行列上限内，绝不写入越界坐标或留下半截结果

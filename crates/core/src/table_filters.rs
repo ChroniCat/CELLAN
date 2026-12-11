@@ -1,6 +1,8 @@
 //! Resolve worksheet and ListObject filters without copying or swapping their criteria.
 use crate::{
-    Sheet, layout::HiddenIndices, model::DateSystem, sort_filter::Filter, style::StyleTable,
+    Sheet, cell_shift_patch::OverlayFilter, layout::HiddenIndices, model::DateSystem,
+    protection::ProtOp, sort_filter::{AdvFilterReport, Filter}, style::StyleTable,
+    sync::SheetMetaKind,
 };
 
 type Rect = (u32, u32, u32, u32);
@@ -26,6 +28,51 @@ impl Sheet {
 
     pub fn filter_for_range(&self, range: Rect) -> Option<&Filter> {
         self.filters().find(|f| f.range == range)
+    }
+
+    /// Returns the ordinary worksheet AutoFilter (`self.filter`), excluding any
+    /// ListObject filter that still occupies the legacy single-table slot.
+    pub fn ordinary_filter(&self) -> Option<&Filter> {
+        self.filter
+            .as_ref()
+            .filter(|f| !self.tables.iter().any(|t| t.filter_range() == Some(f.range)))
+    }
+
+    pub fn overlaps_any_table(&self, range: Rect) -> bool {
+        self.tables.iter().any(|t| {
+            let (a, b, d, e) = t.range;
+            a <= range.2 && b <= range.3 && d >= range.0 && e >= range.1
+        })
+    }
+
+    /// Install or remove the ordinary worksheet AutoFilter without clobbering any
+    /// ListObject filter sitting in the legacy `self.filter` slot. Rejects ranges
+    /// that overlap any existing table or exceed Excel bounds.
+    pub fn set_ordinary_filter(&mut self, filter: Option<Filter>) -> bool {
+        if let Some(ref f) = filter {
+            if f.range.0 > f.range.2
+                || f.range.1 > f.range.3
+                || f.range.2 >= crate::sync::MAX_ROWS
+                || f.range.3 >= crate::sync::MAX_COLS
+                || self.overlaps_any_table(f.range)
+            {
+                return false;
+            }
+        }
+        self.separate_table_filter();
+        self.filter = filter;
+        self.filter_dirty = true;
+        self.bump_display_style_revision();
+        true
+    }
+
+    /// True when the sheet currently has filter-hidden rows without an ordinary
+    /// worksheet AutoFilter that are not explained by active table filters alone
+    /// (i.e. an active in-place Advanced Filter).
+    pub fn has_in_place_advanced_filter(&self, styles: &StyleTable, sys: DateSystem) -> bool {
+        self.ordinary_filter().is_none()
+            && !self.hidden_rows.is_empty()
+            && self.hidden_rows != self.filtered_rows(styles, sys)
     }
 
     pub fn filter_for_range_mut(&mut self, range: Rect) -> Option<&mut Filter> {
@@ -189,5 +236,701 @@ impl crate::Workbook {
                 sh.filter_dirty = true;
             }
         }
+    }
+
+    pub fn has_in_place_advanced_filter(&self, sheet: usize) -> bool {
+        self.sheets
+            .get(sheet)
+            .is_some_and(|sh| sh.has_in_place_advanced_filter(&self.styles, self.date_system))
+    }
+
+    /// Host-side CAS precondition check for incoming Gen 6 `SheetMetaKind::SheetFilter`.
+    pub fn check_sheet_filter_cas(
+        &self,
+        sheet: usize,
+        before: Option<&OverlayFilter>,
+        after: Option<&OverlayFilter>,
+        before_hidden: Option<&[(u32, u32)]>,
+    ) -> bool {
+        let Some(sh) = self.sheets.get(sheet) else {
+            return false;
+        };
+        if sh
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(ProtOp::AutoFilter))
+        {
+            return false;
+        }
+        if sh.ordinary_filter().map(OverlayFilter::capture).as_ref() != before {
+            return false;
+        }
+        if after.is_some_and(|f| sh.overlaps_any_table(f.range())) {
+            return false;
+        }
+        if let Some(expected_hidden) = before_hidden
+            && sh.hidden_rows.intervals() != expected_hidden
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Build an authoritative host rollback correction frame for `SheetMetaKind::SheetFilter`.
+    /// Carries `after_hidden` whenever the host's current `hidden_rows` differs from
+    /// `filtered_rows()` (e.g. active in-place Advanced Filter or un-reapplied rows).
+    pub fn capture_sheet_filter_correction(&self, sheet: usize) -> Option<SheetMetaKind> {
+        let sh = self.sheets.get(sheet)?;
+        let cur = sh.ordinary_filter();
+        let expected_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let after_hidden = (sh.hidden_rows != expected_hidden).then_some(&sh.hidden_rows);
+        Some(SheetMetaKind::sheet_filter_with_hidden(
+            None,
+            cur,
+            None,
+            after_hidden,
+        ))
+    }
+
+    /// Apply a local ordinary worksheet AutoFilter change and recompute `hidden_rows`.
+    /// Returns `Some(visibility_changed)`, or `None` if sheet missing / overlaps a table.
+    pub fn apply_ordinary_filter(&mut self, sheet: usize, after: Option<Filter>) -> Option<bool> {
+        let sh = self.sheets.get_mut(sheet)?;
+        if !sh.set_ordinary_filter(after) {
+            return None;
+        }
+        let hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != hidden;
+        if vis_changed {
+            sh.hidden_rows = hidden;
+        }
+        Some(vis_changed)
+    }
+
+    /// Apply an authoritative remote or rollback `SheetMetaKind::SheetFilter` payload.
+    /// Preserves `hidden_rows_user` and all independent ListObject table filters.
+    /// Returns `Some(visibility_changed)` when accepted, or `None` if invalid/overlapping.
+    pub fn apply_sheet_filter_wire(
+        &mut self,
+        sheet: usize,
+        after: Option<&OverlayFilter>,
+        after_hidden: Option<&[(u32, u32)]>,
+    ) -> Option<bool> {
+        let sh = self.sheets.get_mut(sheet)?;
+        let target = after.map(OverlayFilter::to_filter);
+        if !sh.set_ordinary_filter(target) {
+            return None;
+        }
+        let new_hidden = match after_hidden {
+            Some(ivs) => HiddenIndices::from_intervals(ivs.iter().copied()),
+            None => sh.filtered_rows(&self.styles, self.date_system),
+        };
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some(vis_changed)
+    }
+
+    /// Apply a remote or rollback `SheetMetaKind::TableFilter` payload and recompute
+    /// `hidden_rows` across all active worksheet and table filters.
+    pub fn apply_table_filter_wire(
+        &mut self,
+        sheet: usize,
+        name: &str,
+        range: Rect,
+        after: Option<&OverlayFilter>,
+    ) -> Option<bool> {
+        let sh = self.sheets.get_mut(sheet)?;
+        if !sh.set_table_filter(name, range, after.map(OverlayFilter::to_filter)) {
+            return None;
+        }
+        sh.bump_display_style_revision();
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some(vis_changed)
+    }
+
+    /// Local rollback for a failed ordinary/advanced filter send before recording history.
+    /// Returns `visibility_changed`.
+    pub fn restore_sheet_filter(
+        &mut self,
+        sheet: usize,
+        before: Option<Filter>,
+        before_hidden: HiddenIndices,
+    ) -> bool {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return false;
+        };
+        sh.separate_table_filter();
+        sh.filter = before;
+        let vis_changed = sh.hidden_rows != before_hidden;
+        sh.hidden_rows = before_hidden;
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        vis_changed
+    }
+
+    /// Local rollback for a failed table filter send before recording history.
+    /// Returns `visibility_changed`.
+    pub fn restore_table_filter(
+        &mut self,
+        sheet: usize,
+        name: &str,
+        range: Rect,
+        before: Option<Filter>,
+        before_hidden: HiddenIndices,
+    ) -> bool {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return false;
+        };
+        sh.set_table_filter(name, range, before);
+        let vis_changed = sh.hidden_rows != before_hidden;
+        sh.hidden_rows = before_hidden;
+        sh.bump_display_style_revision();
+        vis_changed
+    }
+
+    /// Execute in-place Advanced Filter atomically: preserves `hidden_rows_user` and all
+    /// active `sh.tables[*].filter` rows, clears any ordinary worksheet AutoFilter so it
+    /// cannot contradict the advanced row mask, and leaves `sheet` untouched on error.
+    pub fn run_in_place_advanced_filter(
+        &mut self,
+        sheet: usize,
+        list_rect: Rect,
+        crit_rect: Option<Rect>,
+        unique_only: bool,
+    ) -> Result<(AdvFilterReport, bool), String> {
+        let sh = self
+            .sheets
+            .get_mut(sheet)
+            .ok_or_else(|| "工作表不存在".to_string())?;
+        let (rep, adv_hidden) = crate::sort_filter::compute_advanced_filter_hidden(
+            sh,
+            list_rect,
+            crit_rect,
+            unique_only,
+        )?;
+        sh.separate_table_filter();
+        sh.filter = None;
+        let table_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let final_hidden = if table_hidden.is_empty() {
+            adv_hidden
+        } else if adv_hidden.is_empty() {
+            table_hidden
+        } else {
+            let mut ivs = adv_hidden.intervals().to_vec();
+            ivs.extend_from_slice(table_hidden.intervals());
+            HiddenIndices::from_intervals(ivs)
+        };
+        let vis_changed = sh.hidden_rows != final_hidden;
+        sh.hidden_rows = final_hidden;
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        Ok((rep, vis_changed))
+    }
+
+    /// Clear an active in-place Advanced Filter while preserving `hidden_rows_user` and
+    /// any active ListObject table filters. Returns `Some(visibility_changed)`.
+    pub fn clear_in_place_advanced_filter(&mut self, sheet: usize) -> Option<bool> {
+        if !self.has_in_place_advanced_filter(sheet) {
+            return None;
+        }
+        let sh = self.sheets.get_mut(sheet)?;
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        sh.hidden_rows = new_hidden;
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        Some(vis_changed)
+    }
+
+    /// Re-evaluate all active worksheet/table filters against current cell values/styles.
+    /// Returns `Some((hidden_row_count, visibility_changed))`, or `None` if no filter exists.
+    /// Leaves `filter_dirty` untouched when visibility is unchanged (clean no-op).
+    pub fn reapply_sheet_filters(&mut self, sheet: usize) -> Option<(usize, bool)> {
+        let sh = self.sheets.get_mut(sheet)?;
+        if sh.filters().next().is_none() {
+            return None;
+        }
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        Some((sh.hidden_rows.len(), vis_changed))
+    }
+
+    /// Enable an ordinary worksheet AutoFilter on `range`. Rejects overlaps with tables.
+    /// Returns `Some((before_ordinary_filter, before_hidden, visibility_changed))`.
+    pub fn start_ordinary_filter(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+    ) -> Option<(Option<Filter>, HiddenIndices, bool)> {
+        let sh = self.sheets.get_mut(sheet)?;
+        if sh.overlaps_any_table(range) {
+            return None;
+        }
+        sh.separate_table_filter();
+        let before_filter = sh.ordinary_filter().cloned();
+        let before_hidden = sh.hidden_rows.clone();
+        if !sh.set_ordinary_filter(Some(Filter::new(range.0, range.1, range.2, range.3))) {
+            return None;
+        }
+        let hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != hidden;
+        if vis_changed {
+            sh.hidden_rows = hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+
+    /// Enable a ListObject table filter on `range`. Returns `Some(before_hidden)`.
+    pub fn start_table_filter(
+        &mut self,
+        sheet: usize,
+        name: &str,
+        range: Rect,
+    ) -> Option<HiddenIndices> {
+        let sh = self.sheets.get_mut(sheet)?;
+        let before_hidden = sh.hidden_rows.clone();
+        let f = Filter::new(range.0, range.1, range.2, range.3);
+        if !sh.set_table_filter(name, range, Some(f)) {
+            return None;
+        }
+        sh.bump_display_style_revision();
+        Some(before_hidden)
+    }
+
+    /// Clear all criteria on the filter (ordinary or table) owning `range`, keeping its arrows.
+    /// Returns `Some((before_filter, before_hidden, visibility_changed))`.
+    pub fn clear_filter_criteria_for_range(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+    ) -> Option<(Filter, HiddenIndices, bool)> {
+        let sh = self.sheets.get_mut(sheet)?;
+        let before_hidden = sh.hidden_rows.clone();
+        let filter = sh.filter_for_range_mut(range)?;
+        let before_filter = filter.clone();
+        filter.clear_all_criteria();
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+
+    /// Disable the filter (ordinary or table) owning `range` and recompute `hidden_rows`.
+    /// Returns `Some((before_filter, before_hidden, visibility_changed))`.
+    pub fn disable_filter_for_range(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+    ) -> Option<(Filter, HiddenIndices, bool)> {
+        let sh = self.sheets.get_mut(sheet)?;
+        let before_filter = sh.filter_for_range(range)?.clone();
+        let before_hidden = sh.hidden_rows.clone();
+        if let Some(name) = sh
+            .tables
+            .iter()
+            .find(|t| t.filter_range() == Some(range))
+            .map(|t| t.name.clone())
+        {
+            if !sh.set_table_filter(&name, range, None) {
+                return None;
+            }
+            sh.bump_display_style_revision();
+        } else if !sh.set_ordinary_filter(None) {
+            return None;
+        }
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+
+    /// Replace the filter (ordinary or table) owning `range` (used by AI `set_filter`).
+    /// Returns `Some((before_filter, before_hidden, visibility_changed))`.
+    pub fn apply_filter_for_range(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+        next: Option<Filter>,
+    ) -> Option<(Option<Filter>, HiddenIndices, bool)> {
+        let sh = self.sheets.get_mut(sheet)?;
+        let before_hidden = sh.hidden_rows.clone();
+        let before_filter = if let Some(name) = sh
+            .tables
+            .iter()
+            .find(|t| t.filter_range() == Some(range))
+            .map(|t| t.name.clone())
+        {
+            let before = sh.filter_for_range(range).cloned();
+            if !sh.set_table_filter(&name, range, next) {
+                return None;
+            }
+            sh.bump_display_style_revision();
+            before
+        } else {
+            let before = sh.ordinary_filter().cloned();
+            if !sh.set_ordinary_filter(next) {
+                return None;
+            }
+            before
+        };
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+
+    /// Mutate an existing filter (ordinary or table) owning `range` and recompute `hidden_rows`.
+    /// Returns `Some((before_filter, before_hidden, visibility_changed))`.
+    pub fn edit_filter_for_range<F>(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+        edit: F,
+    ) -> Option<(Filter, HiddenIndices, bool)>
+    where
+        F: FnOnce(&mut Filter),
+    {
+        let sh = self.sheets.get_mut(sheet)?;
+        let before_hidden = sh.hidden_rows.clone();
+        let filter = sh.filter_for_range_mut(range)?;
+        let before_filter = filter.clone();
+        edit(filter);
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+
+    /// Apply a cell-context filter (by value / fill color / font color) on `range`,
+    /// implicitly enabling the filter if absent, clearing prior criteria on `col`,
+    /// running `apply`, and recomputing `hidden_rows`.
+    pub fn apply_cell_filter_for_range<F>(
+        &mut self,
+        sheet: usize,
+        range: Rect,
+        table_name: Option<&str>,
+        col: u32,
+        apply: F,
+    ) -> Option<(Option<Filter>, HiddenIndices, bool)>
+    where
+        F: FnOnce(&mut Filter),
+    {
+        let sh = self.sheets.get_mut(sheet)?;
+        if table_name.is_none() {
+            if sh.overlaps_any_table(range) {
+                return None;
+            }
+            sh.separate_table_filter();
+        }
+        let before_filter = if table_name.is_some() {
+            sh.filter_for_range(range).cloned()
+        } else {
+            sh.ordinary_filter().cloned()
+        };
+        let before_hidden = sh.hidden_rows.clone();
+        let needs_new = before_filter.as_ref().is_none_or(|f| f.range != range);
+        if needs_new {
+            let f = Filter::new(range.0, range.1, range.2, range.3);
+            if let Some(name) = table_name {
+                if !sh.set_table_filter(name, range, Some(f)) {
+                    return None;
+                }
+            } else if !sh.set_ordinary_filter(Some(f)) {
+                return None;
+            }
+        }
+        let filter = sh.filter_for_range_mut(range)?;
+        filter.clear_col_all(col);
+        apply(filter);
+        sh.filter_dirty = true;
+        sh.bump_display_style_revision();
+        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some((before_filter, before_hidden, vis_changed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Cell, Value, Workbook,
+        protection::SheetProtection,
+        sort_filter::{CmpOp, Criterion},
+        table::Table,
+        undo::{MetaEdit, UndoStack},
+    };
+
+    fn text(s: &str) -> Cell {
+        Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        }
+    }
+
+    fn num(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+
+    fn sample_table_and_ordinary_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        // Legacy single table at A1:A4 whose filter starts in `sh.filter` (legacy single slot).
+        let tbl_range = (0, 0, 3, 0);
+        let mut tbl_filter = Filter::new(0, 0, 3, 0);
+        tbl_filter.allows.insert(0, ["Keep".into()].into_iter().collect());
+        sh.tables.push(Table {
+            name: "TblLeft".into(),
+            display: "TblLeft".into(),
+            range: tbl_range,
+            columns: vec!["Tag".into()],
+            column_ids: vec![1],
+            header_row: true,
+            ..Default::default()
+        });
+        sh.filter = Some(tbl_filter);
+        for (r, v) in [(0, "Tag"), (1, "Keep"), (2, "Drop"), (3, "Keep")] {
+            sh.set(r, 0, text(v));
+        }
+        // Ordinary data region at C1:D4.
+        sh.set(0, 2, text("Region"));
+        sh.set(0, 3, text("Amount"));
+        sh.set(1, 2, text("East"));
+        sh.set(1, 3, num(100.0));
+        sh.set(2, 2, text("West"));
+        sh.set(2, 3, num(200.0));
+        sh.set(3, 2, text("East"));
+        sh.set(3, 3, num(50.0));
+        // Criteria area for Advanced Filter at F1:F2: Amount > 80.
+        sh.set(0, 5, text("Amount"));
+        sh.set(1, 5, text(">80"));
+        sh.hidden_rows_user.insert(9);
+        sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+        wb
+    }
+
+    #[test]
+    fn gen6_sheet_filter_coexists_with_legacy_table_slot_and_rejects_overlap() {
+        let mut wb = sample_table_and_ordinary_wb();
+        // Table filter sits in legacy `sh.filter`, so ordinary_filter() MUST be None!
+        assert!(wb.sheets[0].ordinary_filter().is_none());
+        assert!(wb.sheets[0].hidden_rows.contains(&2));
+        assert!(wb.sheets[0].hidden_rows_user.contains(&9));
+
+        // Overlapping table range is rejected without mutating sheet.
+        assert!(wb.start_ordinary_filter(0, (0, 0, 3, 2)).is_none());
+        let overlap_f = OverlayFilter::capture(&Filter::new(0, 0, 3, 2));
+        assert!(!wb.check_sheet_filter_cas(0, None, Some(&overlap_f), None));
+
+        // Enabling ordinary filter separates the legacy table filter into `tables[0].filter`.
+        let mut ord = Filter::new(0, 2, 3, 3);
+        ord.criteria.insert(3, Criterion::new(CmpOp::Gt, "80"));
+        let ord_ov = OverlayFilter::capture(&ord);
+        assert!(wb.check_sheet_filter_cas(0, None, Some(&ord_ov), None));
+        assert_eq!(wb.apply_sheet_filter_wire(0, Some(&ord_ov), None), Some(true));
+        assert_eq!(wb.sheets[0].ordinary_filter(), Some(&ord));
+        assert!(
+            wb.sheets[0].tables[0].filter.is_some(),
+            "legacy single-table filter must relocate into table.filter"
+        );
+        // Union of table filter (row 2) and ordinary filter (row 3) is hidden; manual row 9 stays separate.
+        assert!(wb.sheets[0].hidden_rows.contains(&2));
+        assert!(wb.sheets[0].hidden_rows.contains(&3));
+        assert!(!wb.sheets[0].hidden_rows.contains(&1));
+        assert!(wb.sheets[0].hidden_rows_user.contains(&9));
+
+        // Stale CAS (`before: None`) is rejected now that ordinary filter is active.
+        assert!(!wb.check_sheet_filter_cas(0, None, None, None));
+        // Matching CAS passes unless sheet protection forbids AutoFilter.
+        assert!(wb.check_sheet_filter_cas(0, Some(&ord_ov), None, None));
+        wb.sheets[0].protection = Some(SheetProtection {
+            sheet: true,
+            perms: crate::protection::ProtPerms {
+                auto_filter: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!wb.check_sheet_filter_cas(0, Some(&ord_ov), None, None));
+        wb.sheets[0].protection = None;
+
+        // Switching ordinary filter to another range via `apply_cell_filter_for_range` returns prior ordinary filter.
+        let (before_f, _, _) = wb
+            .apply_cell_filter_for_range(0, (5, 2, 7, 2), None, 2, |f| {
+                f.allows.insert(2, ["A".into()].into_iter().collect());
+            })
+            .expect("cell filter switch");
+        assert_eq!(before_f.as_ref(), Some(&ord));
+        assert!(wb.sheets[0].tables[0].filter.is_some());
+    }
+
+    #[test]
+    fn gen6_in_place_advanced_filter_reapply_clear_and_correction() {
+        let mut wb = sample_table_and_ordinary_wb();
+        // Error case leaves sheet completely untouched.
+        assert!(wb.run_in_place_advanced_filter(0, (0, 2, 0, 3), None, false).is_err());
+        assert!(!wb.has_in_place_advanced_filter(0));
+
+        // Install an ordinary filter first, then run in-place Advanced Filter (Amount > 80 -> hides row 3).
+        let mut ord = Filter::new(0, 2, 3, 3);
+        ord.allows.insert(2, ["East".into()].into_iter().collect());
+        wb.apply_ordinary_filter(0, Some(ord));
+        assert!(wb.sheets[0].ordinary_filter().is_some());
+
+        let (rep, vis_changed) = wb
+            .run_in_place_advanced_filter(0, (0, 2, 3, 3), Some((0, 5, 1, 5)), false)
+            .expect("in-place advanced filter");
+        assert_eq!((rep.matched, rep.total), (2, 3));
+        assert!(vis_changed);
+        assert!(wb.sheets[0].ordinary_filter().is_none(), "ordinary AutoFilter cleared by Advanced Filter");
+        assert!(wb.has_in_place_advanced_filter(0));
+        // Both table filter row 2 AND advanced filter row 3 are hidden; row 1 visible; manual row 9 preserved.
+        assert!(wb.sheets[0].hidden_rows.contains(&2));
+        assert!(wb.sheets[0].hidden_rows.contains(&3));
+        assert!(!wb.sheets[0].hidden_rows.contains(&1));
+        assert!(wb.sheets[0].hidden_rows_user.contains(&9));
+
+        // Host correction must carry explicit `after_hidden` while in-place Advanced Filter is active.
+        match wb.capture_sheet_filter_correction(0).unwrap() {
+            SheetMetaKind::SheetFilter {
+                before: None,
+                after: None,
+                before_hidden: None,
+                after_hidden: Some(ivs),
+            } => assert_eq!(ivs, vec![(2, 3)]),
+            other => panic!("expected explicit correction, got {other:?}"),
+        }
+
+        // Clearing in-place Advanced Filter restores table-only hidden row 2 and omits `after_hidden` on correction.
+        assert_eq!(wb.clear_in_place_advanced_filter(0), Some(true));
+        assert!(!wb.has_in_place_advanced_filter(0));
+        assert!(wb.sheets[0].hidden_rows.contains(&2));
+        assert!(!wb.sheets[0].hidden_rows.contains(&3));
+        match wb.capture_sheet_filter_correction(0).unwrap() {
+            SheetMetaKind::SheetFilter { after_hidden: None, .. } => {}
+            other => panic!("expected non-explicit correction after clear, got {other:?}"),
+        }
+
+        // Reapply on unchanged cells is a clean no-op without dirtying `filter_dirty`.
+        wb.sheets[0].filter_dirty = false;
+        assert_eq!(wb.reapply_sheet_filters(0), Some((1, false)));
+        assert!(!wb.sheets[0].filter_dirty);
+
+        // Editing table cell A2 from "Keep" -> "Drop" and calling reapply hides row 1 too.
+        wb.sheets[0].set(1, 0, text("Drop"));
+        assert_eq!(wb.reapply_sheet_filters(0), Some((2, true)));
+        assert!(wb.sheets[0].hidden_rows.contains(&1) && wb.sheets[0].hidden_rows.contains(&2));
+        assert!(wb.sheets[0].filter_dirty);
+    }
+
+    #[test]
+    fn gen6_sheet_filter_undo_redo_cas_and_table_filter_independence() {
+        let mut wb = sample_table_and_ordinary_wb();
+        let mut undo = UndoStack::new();
+        undo.site = 2;
+
+        // 1. Apply ordinary filter and record MetaEdit.
+        let mut ord = Filter::new(0, 2, 3, 3);
+        ord.criteria.insert(3, Criterion::new(CmpOp::Gt, "80"));
+        let before_h = wb.sheets[0].hidden_rows.clone();
+        wb.apply_ordinary_filter(0, Some(ord.clone()));
+        let after_h = wb.sheets[0].hidden_rows.clone();
+        undo.push_meta(
+            "按条件筛选",
+            (0, 0, 2),
+            MetaEdit {
+                sheet: 0,
+                filter: Some((None, Some(ord.clone()), before_h.clone(), after_h.clone())),
+                ..Default::default()
+            },
+        );
+        assert!(undo.next_changes_sheet_filter(false));
+        assert!(!undo.next_changes_table_filter(false));
+
+        // 2. Concurrent peer modifies Table1's filter to keep "Drop" (so table now hides rows 1 & 3, NOT row 2).
+        let mut new_tbl = Filter::new(0, 0, 3, 0);
+        new_tbl.allows.insert(0, ["Drop".into()].into_iter().collect());
+        assert!(wb.sheets[0].set_table_filter("TblLeft", (0, 0, 3, 0), Some(new_tbl.clone())));
+        wb.sheets[0].hidden_rows = wb.sheets[0].filtered_rows(&wb.styles, wb.date_system);
+
+        // 3. Undo ordinary filter: emits SheetFilter (after_hidden: None) AND keeps concurrent table filter rows!
+        let applied = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ordinary filter");
+        assert_eq!(applied.label, "按条件筛选");
+        assert!(wb.sheets[0].ordinary_filter().is_none());
+        assert_eq!(wb.sheets[0].filter_for_range((0, 0, 3, 0)), Some(&new_tbl));
+        assert!(wb.sheets[0].hidden_rows.contains(&1) && wb.sheets[0].hidden_rows.contains(&3));
+        assert!(!wb.sheets[0].hidden_rows.contains(&2));
+        let syncs = undo.take_meta_sync();
+        assert!(matches!(
+            syncs.as_slice(),
+            [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: None, after_hidden: None })]
+        ));
+
+        // 4. Stale redo is refused if a peer changed the ordinary filter concurrently.
+        let peer_ord = Filter::new(0, 2, 3, 3);
+        wb.apply_ordinary_filter(0, Some(peer_ord));
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+
+        // Restore ordinary filter to None, then redo succeeds and emits SheetFilter.
+        wb.apply_ordinary_filter(0, None);
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].ordinary_filter(), Some(&ord));
+
+        // 5. In-place Advanced Filter undo/redo preserves explicit hidden intervals & CAS-checks hidden_rows.
+        let adv_before_f = wb.sheets[0].ordinary_filter().cloned();
+        let adv_before_h = wb.sheets[0].hidden_rows.clone();
+        wb.run_in_place_advanced_filter(0, (0, 2, 3, 3), Some((0, 5, 1, 5)), false).unwrap();
+        let adv_after_h = wb.sheets[0].hidden_rows.clone();
+        undo.push_meta(
+            "高级筛选",
+            (0, 0, 2),
+            MetaEdit {
+                sheet: 0,
+                filter: Some((adv_before_f.clone(), None, adv_before_h.clone(), adv_after_h.clone())),
+                filter_hidden_explicit: true,
+                ..Default::default()
+            },
+        );
+        assert!(undo.next_changes_sheet_filter(false));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].ordinary_filter(), adv_before_f.as_ref());
+        assert_eq!(wb.sheets[0].hidden_rows, adv_before_h);
+        let adv_syncs = undo.take_meta_sync();
+        assert!(matches!(
+            adv_syncs.as_slice(),
+            [(0, SheetMetaKind::SheetFilter { before_hidden: Some(_), after_hidden: Some(_), .. })]
+        ));
+        // If a peer alters hidden_rows before redo, redo CAS refuses cleanly.
+        wb.sheets[0].hidden_rows.insert(7);
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
     }
 }

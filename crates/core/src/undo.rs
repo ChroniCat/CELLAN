@@ -954,6 +954,10 @@ pub struct MetaEdit {
     )>,
     /// When present, the filter delta addresses this ListObject only.
     pub filter_table: Option<(String, (u32, u32, u32, u32))>,
+    /// When true (or when `fb == fa` without `filter_table`/`tables`), the filter
+    /// delta records explicit worksheet `hidden_rows` (in-place Advanced Filter,
+    /// Reapply Filter, or clearing an in-place Advanced Filter).
+    pub filter_hidden_explicit: bool,
     pub tables: Option<(Vec<crate::table::Table>, Vec<crate::table::Table>)>,
     pub outline: Option<(
         std::collections::HashMap<u32, u8>,
@@ -982,6 +986,16 @@ pub struct MetaEdit {
 }
 
 impl MetaEdit {
+    fn is_sheet_filter_edit(&self) -> bool {
+        self.filter.is_some() && self.filter_table.is_none() && self.tables.is_none()
+    }
+
+    fn is_explicit_hidden_filter(&self) -> bool {
+        self.is_sheet_filter_edit()
+            && (self.filter_hidden_explicit
+                || self.filter.as_ref().is_some_and(|(fb, fa, ..)| fb == fa))
+    }
+
     fn filter_matches(&self, sheets: &[Sheet], redo: bool) -> bool {
         if let Some((before, after)) = &self.tables {
             let Some(sh) = sheets.get(self.sheet) else { return false };
@@ -995,13 +1009,32 @@ impl MetaEdit {
                 }
             }
         }
-        let Some((name, range)) = &self.filter_table else { return true };
-        let Some((before, after, ..)) = &self.filter else { return false };
-        let expected = if redo { before } else { after };
-        sheets.get(self.sheet).is_some_and(|sh| {
-            sh.tables.iter().any(|t| t.name == *name && t.filter_range() == Some(*range))
-                && sh.filter_for_range(*range) == expected.as_ref()
-        })
+        if let Some((name, range)) = &self.filter_table {
+            let Some((before, after, ..)) = &self.filter else { return false };
+            let expected = if redo { before } else { after };
+            return sheets.get(self.sheet).is_some_and(|sh| {
+                sh.tables.iter().any(|t| t.name == *name && t.filter_range() == Some(*range))
+                    && sh.filter_for_range(*range) == expected.as_ref()
+            });
+        }
+        if self.is_sheet_filter_edit() {
+            let Some((fb, fa, hb, ha)) = &self.filter else { return false };
+            let (expected_filter, target_filter) = if redo { (fb, fa) } else { (fa, fb) };
+            let expected_hidden = if redo { hb } else { ha };
+            return sheets.get(self.sheet).is_some_and(|sh| {
+                if sh.ordinary_filter() != expected_filter.as_ref() {
+                    return false;
+                }
+                if target_filter.as_ref().is_some_and(|f| sh.overlaps_any_table(f.range)) {
+                    return false;
+                }
+                if self.is_explicit_hidden_filter() && sh.hidden_rows != *expected_hidden {
+                    return false;
+                }
+                true
+            });
+        }
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1202,16 +1235,41 @@ impl MetaEdit {
                         name, *range, old.as_ref(), new.as_ref(),
                     )));
                 }
+                sh.hidden_rows = if redo { ha.clone() } else { hb.clone() };
+                sh.filter_dirty = true;
+                sh.bump_display_style_revision();
+            } else if self.tables.is_none() {
+                let (old_h, new_h) = if redo { (hb, ha) } else { (ha, hb) };
+                let explicit_hidden = self.is_explicit_hidden_filter();
+                if sh.set_ordinary_filter(new.clone()) {
+                    sh.hidden_rows = new_h.clone();
+                    if explicit_hidden {
+                        syncs.push((
+                            self.sheet,
+                            SheetMetaKind::sheet_filter_with_hidden(
+                                old.as_ref(),
+                                new.as_ref(),
+                                Some(old_h),
+                                Some(new_h),
+                            ),
+                        ));
+                    } else {
+                        syncs.push((
+                            self.sheet,
+                            SheetMetaKind::sheet_filter(old.as_ref(), new.as_ref()),
+                        ));
+                    }
+                }
             } else {
                 sh.filter = new.clone();
                 syncs.push((self.sheet, SheetMetaKind::AutoFilter {
                     range: sh.filter.as_ref().map(|f| f.range),
                 }));
+                sh.hidden_rows = if redo { ha.clone() } else { hb.clone() };
+                sh.filter_dirty = true;
+                sh.layout_dirty = true;
+                sh.bump_display_style_revision();
             }
-            sh.hidden_rows = if redo { ha.clone() } else { hb.clone() };
-            sh.filter_dirty = true;
-            sh.layout_dirty |= self.filter_table.is_none();
-            sh.bump_display_style_revision();
         }
         if let Some((tb, ta)) = &self.tables {
             sh.tables = if redo { ta.clone() } else { tb.clone() };
@@ -7231,6 +7289,12 @@ impl UndoStack {
             if edit.filter_table.is_some())
     }
 
+    pub fn next_changes_sheet_filter(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        matches!(next, Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
+            if edit.is_sheet_filter_edit())
+    }
+
     pub fn next_changes_conditional_formats(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
@@ -7257,9 +7321,15 @@ impl UndoStack {
     fn rebuild_filter_visibility(&self, wb: &mut Workbook) {
         // Whole-sheet hidden snapshots predate independent edits to other tables.
         // Re-evaluate against the current cells and styles, including overlapping rows.
+        // Explicit hidden-row frames (in-place Advanced Filter / Reapply) carry
+        // `after_hidden: Some(_)` and retain their exact restored intervals.
         for (si, change) in &self.last_meta_sync {
             if let Some(sh) = wb.sheets.get_mut(*si)
                 && (matches!(change, crate::sync::SheetMetaKind::TableFilter { .. })
+                    || matches!(
+                        change,
+                        crate::sync::SheetMetaKind::SheetFilter { after_hidden: None, .. }
+                    )
                     || (matches!(change, crate::sync::SheetMetaKind::AutoFilter { .. })
                         && !sh.tables.is_empty()))
             {
