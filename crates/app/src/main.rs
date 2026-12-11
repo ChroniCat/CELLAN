@@ -2672,6 +2672,8 @@ impl SheetApp {
                 dv_query: String::new(),
                 dv_hilite: 0,
                 note_hover_hold: None,
+                dismissed_selected_comment: None,
+                dismissed_hover_comment: None,
                 last_comment_callout_rects: Vec::new(),
                 callout_scroll_cmds: std::collections::HashMap::new(),
                 last_view: Vec2::new(800.0, 600.0),
@@ -9706,6 +9708,7 @@ impl SheetApp {
                 }
                 self.doc.comments.pinned_comments.remove(&(sheet_id, *k));
                 self.doc.comments.comment_card_offsets.remove(&(sheet_id, *k));
+                self.doc.comments.hidden_in_show_all.remove(&(sheet_id, *k));
             }
             if !note_diffs.is_empty() {
                 sh.notes_dirty = true;
@@ -9914,6 +9917,7 @@ impl SheetApp {
             false
         } else {
             self.doc.comments.pinned_comments.insert((sid, key));
+            self.reveal_comment_display(sid, key);
             self.status = format!("已固定显示批注 {}", cell_name(ar, ac));
             true
         }
@@ -9959,6 +9963,8 @@ impl SheetApp {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, key);
         let sh = self.wb.sheet(self.sheet_idx);
         let cur = sh
             .threads
@@ -10000,6 +10006,8 @@ impl SheetApp {
         self.sel = target;
         self.sel_end = target;
         self.ensure_visible();
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, sheetcore::model::CellRef::new(target.0, target.1));
         self.status = format!("批注 {}", cell_name(target.0, target.1));
     }
 
@@ -10015,11 +10023,17 @@ impl SheetApp {
             sh.notes.contains_key(&key) || sh.threads.contains_key(&key)
         };
         if has_cur {
+            let sid = self.wb.sheet(si).identity;
             if self.app.show_all_comments {
-                self.app.show_all_comments = false;
-                let sid = self.wb.sheet(si).identity;
-                self.doc.comments.pinned_comments.remove(&(sid, key));
-                self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                if self.doc.comments.hidden_in_show_all.remove(&(sid, key)) {
+                    self.reveal_comment_display(sid, key);
+                    self.status = format!("已显示批注 {}", cell_name(r, c));
+                } else {
+                    self.app.show_all_comments = false;
+                    self.doc.comments.hidden_in_show_all.clear();
+                    self.doc.comments.pinned_comments.remove(&(sid, key));
+                    self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                }
             } else {
                 self.toggle_pin_comment(si, r, c);
             }
@@ -10034,7 +10048,9 @@ impl SheetApp {
             self.sel_end = t;
             self.ensure_visible();
             let sid = self.wb.sheet(si).identity;
-            self.doc.comments.pinned_comments.insert((sid, sheetcore::model::CellRef::new(t.0, t.1)));
+            let first_key = sheetcore::model::CellRef::new(t.0, t.1);
+            self.doc.comments.pinned_comments.insert((sid, first_key));
+            self.reveal_comment_display(sid, first_key);
             self.status = format!("已定位并固定显示批注 {}", cell_name(t.0, t.1));
         }
     }

@@ -65,6 +65,82 @@ impl SheetApp {
         arc
     }
 
+    /// 显式重新显示批注浮签（取消同格的关闭抑制与「显示全部」隐藏状态）。
+    pub(crate) fn reveal_comment_display(
+        &mut self,
+        sheet_id: u64,
+        key: sheetcore::model::CellRef,
+    ) {
+        self.doc.comments.hidden_in_show_all.remove(&(sheet_id, key));
+        if self.interaction.dismissed_selected_comment == Some((sheet_id, key)) {
+            self.interaction.dismissed_selected_comment = None;
+        }
+        if self.interaction.dismissed_hover_comment == Some((sheet_id, key)) {
+            self.interaction.dismissed_hover_comment = None;
+        }
+    }
+
+    /// 批注浮签右上角 `×`：仅关闭该批注浮签的显示，不删除批注内容，也不改动当前选区与撤销历史。
+    pub(crate) fn close_comment_callout(
+        &mut self,
+        ctx: &egui::Context,
+        sid: u64,
+        key: sheetcore::model::CellRef,
+        readonly: bool,
+    ) {
+        if !readonly {
+            self.doc.comments.pinned_comments.remove(&(sid, key));
+            let active_sheet_id = self.wb.sheet(self.sheet_idx).identity;
+            let (sr1, sc1, _, _) = self
+                .wb
+                .sheet(self.sheet_idx)
+                .merge_at(self.sel.0, self.sel.1)
+                .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+            let sel_anchor = sheetcore::model::CellRef::new(sr1, sc1);
+            if sid == active_sheet_id && key == sel_anchor {
+                self.interaction.dismissed_selected_comment = Some((sid, key));
+            }
+            if self.app.show_all_comments {
+                self.doc.comments.hidden_in_show_all.insert((sid, key));
+                let keys = self.cached_show_all_comment_keys(ctx);
+                let sh = self.wb.sheet(self.sheet_idx);
+                let any_remaining = keys.iter().any(|&(kr, kc)| {
+                    let (mr1, mc1, _, _) = sh.merge_at(kr, kc).unwrap_or((kr, kc, kr, kc));
+                    !self
+                        .doc
+                        .comments
+                        .hidden_in_show_all
+                        .contains(&(active_sheet_id, sheetcore::model::CellRef::new(mr1, mc1)))
+                });
+                if !any_remaining {
+                    if self
+                        .doc
+                        .comments
+                        .hidden_in_show_all
+                        .contains(&(active_sheet_id, sel_anchor))
+                    {
+                        self.interaction.dismissed_selected_comment =
+                            Some((active_sheet_id, sel_anchor));
+                    }
+                    self.app.show_all_comments = false;
+                    self.doc.comments.hidden_in_show_all.clear();
+                }
+            }
+        }
+        if self
+            .interaction
+            .note_hover_hold
+            .is_some_and(|(hsid, hkey, _)| hsid == sid && hkey == key)
+        {
+            self.interaction.note_hover_hold = None;
+        }
+        if readonly || !self.app.show_all_comments {
+            self.interaction.dismissed_hover_comment = Some((sid, key));
+        }
+        self.status = format!("已关闭 {} 的批注显示", cell_name(key.row, key.col));
+        ctx.request_repaint();
+    }
+
     pub(super) fn draw_grid_comments(&mut self, ctx: &egui::Context, surface: &GridSurface, has_notes: bool) {
         let view = surface.view;
         let pg = surface.view.page;
@@ -156,14 +232,25 @@ impl SheetApp {
         };
 
         // 记录当前活动格（归一化合并锚点）的屏幕矩形，供就地便签式批注编辑器贴近单元格弹出
-        if !readonly {
+        let sel_anchor = if !readonly {
+            let active_sheet_id = self.wb.sheet(self.sheet_idx).identity;
             let (sr1, sc1, sr2, sc2) = self
                 .wb
                 .sheet(self.sheet_idx)
                 .merge_at(self.sel.0, self.sel.1)
                 .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+            let anchor = sheetcore::model::CellRef::new(sr1, sc1);
             self.interaction.last_sel_cell_rect = cell_screen_bounds(sr1, sc1, sr2, sc2).map(|(r, _)| r);
-        }
+            if self.interaction.dismissed_selected_comment != Some((active_sheet_id, anchor)) {
+                self.interaction.dismissed_selected_comment = None;
+            }
+            if !self.app.show_all_comments && !self.doc.comments.hidden_in_show_all.is_empty() {
+                self.doc.comments.hidden_in_show_all.clear();
+            }
+            Some(anchor)
+        } else {
+            None
+        };
 
         // 交互式批注浮签展示（支持：冻结窗格精准定位、单格固定常显、全部显示自动防重叠、
         // 悬停 180ms 离开宽限、文本可选中/一键复制、点击直编、拖拽调位、长批注内部滚动条）
@@ -191,7 +278,7 @@ impl SheetApp {
                 Copy(u32, u32, String),
                 Edit(u32, u32, egui::Pos2),
                 TogglePin(u32, u32),
-                Delete(u32, u32),
+                Close(u64, sheetcore::model::CellRef),
                 DragOffset(u64, sheetcore::model::CellRef, egui::Vec2),
                 ResetOffset(u64, sheetcore::model::CellRef),
                 ScrollJump(u64, sheetcore::model::CellRef, bool),
@@ -249,6 +336,15 @@ impl SheetApp {
                 let keys = self.cached_show_all_comment_keys(ctx);
                 for &(kr, kc) in keys.iter() {
                     if let Some(card) = resolve_card(kr, kc, false) {
+                        let card_key = sheetcore::model::CellRef::new(card.mr1, card.mc1);
+                        if self
+                            .doc
+                            .comments
+                            .hidden_in_show_all
+                            .contains(&(cur_sheet_id, card_key))
+                        {
+                            continue;
+                        }
                         if seen_keys.insert((card.mr1, card.mc1)) {
                             cards.push(card);
                         }
@@ -274,10 +370,26 @@ impl SheetApp {
                 }
                 // 2) 动态悬停（含 360ms 移出宽限，便于鼠标跨缝滑入卡片滚轮翻阅/复制/点击编辑）
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                let hovered_cell_card = resp
+                let raw_hovered_cell_card = resp
                     .hover_pos()
                     .filter(|pos| pos.x > origin.x + head_w && pos.y > origin.y + hh)
                     .and_then(|pos| resolve_card(view.y.index_at(pos.y), view.x.index_at(pos.x), true));
+                let hovered_cell_card = match raw_hovered_cell_card {
+                    Some(hc)
+                        if self.interaction.dismissed_hover_comment
+                            == Some((cur_sheet_id, sheetcore::model::CellRef::new(hc.mr1, hc.mc1))) =>
+                    {
+                        None
+                    }
+                    other => {
+                        if let Some((dsid, _)) = self.interaction.dismissed_hover_comment {
+                            if dsid == cur_sheet_id || other.is_some() {
+                                self.interaction.dismissed_hover_comment = None;
+                            }
+                        }
+                        other
+                    }
+                };
                 let now = std::time::Instant::now();
                 let mut dynamic_card: Option<CalloutCard> = None;
                 if let Some(hc) = hovered_cell_card {
@@ -308,6 +420,9 @@ impl SheetApp {
                     && !readonly
                     && self.editing.is_none()
                     && self.app.auto_show_selected_comment
+                    && sel_anchor.map_or(true, |a| {
+                        self.interaction.dismissed_selected_comment != Some((cur_sheet_id, a))
+                    })
                 {
                     dynamic_card = resolve_card(self.sel.0, self.sel.1, true);
                 }
@@ -375,7 +490,7 @@ impl SheetApp {
                 } else {
                     380.0f32.min(screen_max_w)
                 };
-                let min_card_w = (if edit_blocked_now { 184.0f32 } else { 236.0f32 }).min(max_card_w);
+                let min_card_w = (if edit_blocked_now { 200.0f32 } else { 236.0f32 }).min(max_card_w);
                 let screen_body_cap = (screen.height() - 108.0).max(110.0);
                 let max_body_h = if multi_mode {
                     (screen.height() * 0.30).clamp(150.0, 240.0).min(screen_body_cap)
@@ -397,8 +512,8 @@ impl SheetApp {
                     ui_kit::medium_in(ctx, 12.0),
                     hdr_color,
                 );
-                // 预留头像(22px) + 右侧 14px 图标按钮组(编辑态 4×22px，只读态 1×22px)与左右内边距
-                let toolbar_extra = if edit_blocked_now { 66.0 } else { 134.0 };
+                // 预留头像(22px) + 右侧 14px 图标按钮组(编辑态 4×22px，只读态 2×22px)与左右内边距
+                let toolbar_extra = if edit_blocked_now { 88.0 } else { 134.0 };
                 let box_w = (hdr_g.size().x + toolbar_extra)
                     .max(body_g_initial.size().x + 26.0)
                     .clamp(min_card_w, max_card_w);
@@ -605,20 +720,20 @@ impl SheetApp {
                                                 } else {
                                                     Color32::from_black_alpha(16)
                                                 };
+                                                if icon_btn(
+                                                    ui,
+                                                    "close",
+                                                    crate::ui_icons::Icon::Close,
+                                                    hdr_color,
+                                                    subtle_hover,
+                                                    None,
+                                                    tr("关闭显示", "Hide comment"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(CalloutAction::Close(cur_sheet_id, key));
+                                                }
                                                 if !edit_blocked_now {
-                                                    if icon_btn(
-                                                        ui,
-                                                        "del",
-                                                        crate::ui_icons::Icon::Close,
-                                                        pal.err_fg,
-                                                        pal.err_bg,
-                                                        None,
-                                                        tr("删除批注", "Delete comment"),
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        actions.push(CalloutAction::Delete(card.mr1, card.mc1));
-                                                    }
                                                     let pin_col = if card.pinned {
                                                         pal.accent
                                                     } else {
@@ -987,13 +1102,8 @@ impl SheetApp {
                         self.toggle_pin_comment(self.sheet_idx, cr, cc);
                         ctx.request_repaint();
                     }
-                    CalloutAction::Delete(cr, cc) => {
-                        self.sel = (cr, cc);
-                        self.sel_end = (cr, cc);
-                        self.doc.view.extra_sel.clear();
-                        self.interaction.note_hover_hold = None;
-                        self.delete_comments_in_selection("删除批注");
-                        ctx.request_repaint();
+                    CalloutAction::Close(sid, k) => {
+                        self.close_comment_callout(ctx, sid, k, readonly);
                     }
                     CalloutAction::DragOffset(sid, k, delta) => {
                         let e = self.doc.comments.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);

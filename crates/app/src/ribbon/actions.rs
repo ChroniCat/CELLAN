@@ -169,7 +169,8 @@ impl SheetApp {
                 } else {
                     let (ar, ac) = self.note_anchor(self.sel.0, self.sel.1);
                     let key = sheetcore::model::CellRef::new(ar, ac);
-                    st.checked = self.app.show_all_comments
+                    st.checked = (self.app.show_all_comments
+                        && !self.doc.comments.hidden_in_show_all.contains(&(sh.identity, key)))
                         || self.doc.comments.pinned_comments.contains(&(sh.identity, key));
                     st.tip = Some(if st.checked {
                         "当前批注已固定显示：再点一次取消固定".into()
@@ -1746,6 +1747,11 @@ impl SheetApp {
             "ShowComment" => self.note_show(),
             "ShowAllComments" => {
                 self.app.show_all_comments = !self.app.show_all_comments;
+                self.doc.comments.hidden_in_show_all.clear();
+                if self.app.show_all_comments {
+                    self.interaction.dismissed_selected_comment = None;
+                    self.interaction.dismissed_hover_comment = None;
+                }
                 self.status = if self.app.show_all_comments {
                     "已显示当前工作表的全部批注".into()
                 } else {

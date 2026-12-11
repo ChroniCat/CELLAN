@@ -684,7 +684,8 @@ try {
         "canvas_objects::collab_canvas_ui_tests::collab_canvas_ui_entrypoints_and_protection_guards",
         "ai_agent::turn::room_receipt::tests::canvas_object_receipt_requires_exact_transaction_document_and_connection",
         "ai_agent::workbook_commands::analysis_objects::tests::ai_manage_chart_collab_guest_create_update_delete_and_undo",
-        "ai_sandbox::host_ops::image_batch_tests::floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split")
+        "ai_sandbox::host_ops::image_batch_tests::floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split",
+        "wps_regression_tests::comment_callout_close_button_hides_display_without_deleting")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",
