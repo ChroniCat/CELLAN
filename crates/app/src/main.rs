@@ -11692,7 +11692,13 @@ impl SheetApp {
                 },
             )
         };
+        let keep_open = actions
+            .iter()
+            .any(|a| matches!(a, note_editor_dialog::NoteDialogAction::KeepOpen));
         note_editor_dialog::apply_note_dialog_actions(self, Some(ctx), target, actions);
+        if keep_open {
+            self.dialogs.note.note_edit = Some((r, c, text));
+        }
     }
     /// 画一个单元格：底色、条件格式、文字、边框、批注标记。
     /// 冻结窗格要复用它，所以单独拎出来。
@@ -16585,6 +16591,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
+    fn is_note_editing(&self) -> bool { self.dialogs.note.note_edit.is_some() }
     fn editing_is_formula(&self) -> bool {
         self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
     }

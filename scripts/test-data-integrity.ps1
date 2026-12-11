@@ -717,7 +717,10 @@ try {
         "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll",
         "wps_regression_tests::comment_editor_next_prev_accesskit_no_reparent_and_state_isolation",
         "wps_regression_tests::comment_editor_singleline_ime_enter_guard_blocks_premature_commit",
-        "wps_regression_tests::comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges")
+        "wps_regression_tests::comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges",
+        "perf_typing_input_tests::perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortcuts",
+        "perf_typing_input_tests::perf_typing_note_editor_find_empty_query_noop_and_culled_highlights_with_jump",
+        "perf_typing_input_tests::perf_typing_comments_sidebar_virtualizes_viewport_and_preserves_expand_search")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

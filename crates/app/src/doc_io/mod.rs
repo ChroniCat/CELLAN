@@ -111,6 +111,7 @@ pub(crate) trait DocIoHost {
 
     // Lightweight state queries
     fn is_editing(&self) -> bool;
+    fn is_note_editing(&self) -> bool { false }
     fn editing_is_formula(&self) -> bool;
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
     fn ai_is_busy(&self) -> bool;

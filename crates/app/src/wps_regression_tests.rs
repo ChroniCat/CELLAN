@@ -3944,39 +3944,47 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     );
 
     // 验证「底部」与「顶部」快捷滚动指令确实驱动批注正文 ScrollArea 偏移
+    let find_galley_row_y = |shapes: &[egui::epaint::ClippedShape], needle: &str, last_row: bool| -> Option<(f32, f32)> {
+        fn walk(sh: &egui::epaint::Shape, needle: &str, last_row: bool) -> Option<(f32, f32)> {
+            match sh {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    let row = if last_row {
+                        t.galley.rows.last()?
+                    } else {
+                        t.galley.rows.first()?
+                    };
+                    Some((t.pos.y, t.pos.y + row.min_y()))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle, last_row)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle, last_row))
+    };
+
     app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Bottom);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_bot = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
-    let mut bot_items = Vec::new();
-    for cs in &out_bot.shapes {
-        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut bot_items);
-    }
-    let tail_pos = bot_items
-        .iter()
-        .find(|(t, _)| t.contains("FINAL_TAIL_MARK"))
-        .map(|(_, p)| *p)
+    let (bot_galley_top, tail_row_y) = find_galley_row_y(&out_bot.shapes, "FINAL_TAIL_MARK", true)
         .expect("滚到底部后应渲染末尾行文本");
     let win_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
     assert!(
-        tail_pos.y >= win_rect.top() && tail_pos.y <= win_rect.bottom(),
-        "滚到底部后末尾行应位于编辑窗可视区域内: tail_pos={tail_pos:?}, win_rect={win_rect:?}"
+        tail_row_y >= win_rect.top() && tail_row_y <= win_rect.bottom(),
+        "滚到底部后末尾行应位于编辑窗可视区域内: tail_row_y={tail_row_y}, bot_galley_top={bot_galley_top}, win_rect={win_rect:?}"
     );
 
     app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Top);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_top = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
-    let mut top_items = Vec::new();
-    for cs in &out_top.shapes {
-        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut top_items);
-    }
-    let head_pos = top_items
-        .iter()
-        .find(|(t, _)| t.contains("YK901"))
-        .map(|(_, p)| *p)
+    let (top_galley_top, head_row_y) = find_galley_row_y(&out_top.shapes, "YK901", false)
         .expect("回顶后首行文本应可见");
     assert!(
-        head_pos.y >= win_rect.top() && head_pos.y <= win_rect.bottom(),
-        "回顶后首行应位于编辑窗可视区域内: head_pos={head_pos:?}, win_rect={win_rect:?}"
+        head_row_y >= win_rect.top() && head_row_y <= win_rect.bottom(),
+        "回顶后首行应位于编辑窗可视区域内: head_row_y={head_row_y}, win_rect={win_rect:?}"
+    );
+    assert!(
+        bot_galley_top + 100.0 < top_galley_top,
+        "滚动到底部与回顶应真实驱动正文 ScrollArea 纵向偏移: bot_top={bot_galley_top}, top_top={top_galley_top}"
     );
 
     // 验证大窗切换仍严格约束在视口内
@@ -7237,5 +7245,14 @@ fn comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges() {
     assert_eq!(ui_st.find_cache_builds, 3, "正文变更应重建缓存");
     ui_st.reset();
     assert_eq!(ui_st.cached_find_matches("单号").len(), 0);
-    assert_eq!(ui_st.find_cache_builds, 4);
+    assert_eq!(
+        ui_st.find_cache_builds, 3,
+        "空关键词必须直接短路，不得复制文本或重建查找缓存"
+    );
+    ui_st.find_query = "单号".into();
+    assert_eq!(ui_st.cached_find_matches("单号").len(), 1);
+    assert_eq!(
+        ui_st.find_cache_builds, 4,
+        "reset 后重新输入非空关键词应重建缓存"
+    );
 }

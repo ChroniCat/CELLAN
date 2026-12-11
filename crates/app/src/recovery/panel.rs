@@ -278,6 +278,8 @@ impl SheetApp {
         let max_defer = interval.saturating_add(std::time::Duration::from_secs(60));
         let hard_max_defer = max_defer.saturating_add(std::time::Duration::from_secs(30));
         let typing_active = self.editing.is_some()
+            || self.dialogs.note.note_edit.is_some()
+            || ctx.wants_keyboard_input()
             || self
                 .app.last_typing_input
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));

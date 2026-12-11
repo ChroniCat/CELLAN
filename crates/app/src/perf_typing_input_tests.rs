@@ -459,3 +459,613 @@ fn perf_typing_collab_dynamic_formula_commit_preserves_dependency_watches() {
         "协作会话中提交新 OFFSET 后其动态监听不得被二次 update_dependency 清除"
     );
 }
+
+fn run_app_frame_with_mods(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+        events,
+        modifiers,
+        ..Default::default()
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+}
+
+fn key_event_mod(key: Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn shape_contains_text(shape: &egui::Shape, needle: &str) -> bool {
+    match shape {
+        egui::Shape::Text(t) => t.galley.text().contains(needle),
+        egui::Shape::Vec(vs) => vs.iter().any(|s| shape_contains_text(s, needle)),
+        _ => false,
+    }
+}
+
+fn has_rendered_substr(out: &egui::FullOutput, needle: &str) -> bool {
+    out.shapes
+        .iter()
+        .any(|s| shape_contains_text(&s.shape, needle))
+}
+
+fn count_filled_rects_with_colors(
+    out: &egui::FullOutput,
+    colors: &[egui::Color32],
+) -> usize {
+    fn walk(sh: &egui::Shape, colors: &[egui::Color32]) -> usize {
+        match sh {
+            egui::Shape::Rect(r) if colors.contains(&r.fill) => 1,
+            egui::Shape::Vec(vs) => vs.iter().map(|s| walk(s, colors)).sum(),
+            _ => 0,
+        }
+    }
+    out.shapes.iter().map(|cs| walk(&cs.shape, colors)).sum()
+}
+
+fn find_galley_top_y(out: &egui::FullOutput, needle: &str) -> Option<f32> {
+    fn walk(sh: &egui::Shape, needle: &str) -> Option<f32> {
+        match sh {
+            egui::Shape::Text(t) if t.galley.text().contains(needle) => Some(t.pos.y),
+            egui::Shape::Vec(vs) => vs.iter().find_map(|s| walk(s, needle)),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+}
+
+#[test]
+fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortcuts() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    let _env = crate::test_env::TestEnv::new("perf-typing-comment-drain");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.prefs.name_onboarded = true;
+    app.wb.dirty = true;
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: "首行批注\n第二行".into(),
+                author: "审阅甲".into(),
+            },
+        );
+        sh.notes.insert(
+            CellRef::new(0, 1),
+            Note {
+                r: 0,
+                c: 1,
+                text: "B1第二条批注".into(),
+                author: "审阅乙".into(),
+            },
+        );
+    }
+
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+
+    // 1) 打开 A1 批注弹窗并稳定焦点到正文多行框
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.open_note_editor(Some(&ctx));
+    let te_id = crate::note_editor_dialog::note_editor_text_id(0, 0, 0);
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(
+        ctx.memory(|m| m.has_focus(te_id)),
+        "打开批注编辑器后正文多行框必须稳定持焦"
+    );
+
+    // 2) ASCII 键入 + KeyUp：不得触发 0ms 级联重绘风暴，且未变更帧命中记忆化 layouter 与布局缓存
+    let out_a = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![key_event(Key::A, true), egui::Event::Text("a".into())],
+    );
+    assert!(
+        app.dialogs
+            .note
+            .note_edit
+            .as_ref()
+            .is_some_and(|(_, _, t)| t.ends_with('a')),
+        "批注正文应即时追加字符 a"
+    );
+    assert!(app.app.last_typing_input.is_some());
+    assert!(
+        !out_a.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注正文 ASCII KeyDown 不得触发 0ms 级联重绘风暴; delay={:?}",
+        out_a.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+
+    let galley_hits_before_up = app.dialogs.note.note_editor_ui.galley_cache_hits;
+    let out_a_up = run_app_frame(&mut app, &ctx, vec![key_event(Key::A, false)]);
+    assert!(
+        !out_a_up.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注正文 KeyUp 松键帧不得触发 0ms 级联重绘风暴; delay={:?}",
+        out_a_up.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+    assert!(
+        app.dialogs.note.note_editor_ui.galley_cache_hits > galley_hits_before_up,
+        "文本未变帧应命中批注正文记忆化 layouter 缓存"
+    );
+    // 布局缓存在 KeyUp 帧见到新文本后重建一次，随后的未变帧必须直接命中缓存
+    let layout_builds_settled = app.dialogs.note.note_editor_ui.layout_cache_builds;
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.layout_cache_builds, layout_builds_settled,
+        "文本未变帧应命中批注窗口布局缓存"
+    );
+
+    // 3) 中文 IME Preedit + Commit + Disabled + KeyUp：均不得触发 0ms 级联重绘风暴
+    let out_preedit = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("zh".into())),
+        ],
+    );
+    assert!(
+        !out_preedit.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注正文中文 IME Preedit 帧不得触发 0ms 级联重绘风暴; delay={:?}",
+        out_preedit.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+
+    let out_commit = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            key_event(Key::Space, false),
+        ],
+    );
+    assert!(
+        app.dialogs
+            .note
+            .note_edit
+            .as_ref()
+            .is_some_and(|(_, _, t)| t.ends_with("a中")),
+        "批注正文中文 IME 上屏必须干净落字为 a中"
+    );
+    assert!(
+        !out_commit.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注正文中文 IME Commit+KeyUp 不得触发 0ms 级联重绘风暴; delay={:?}",
+        out_commit.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+
+    // 4) 批注编辑期间后台外部链接轮询必须暂停，不得在打字时触发后台探测/wb.clone
+    app.wb.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "Z:\\nonexistent_dir\\ext.xlsx".into(),
+        ..Default::default()
+    });
+    app.app.xlink_last_check = None;
+    app.poll_auto_xlinks(&ctx);
+    assert!(
+        app.app.xlink_bg_rx.is_none(),
+        "批注编辑期间 poll_auto_xlinks 必须暂停后台探测"
+    );
+    app.wb.links.clear();
+
+    // 5) 对话框快捷键与 Tab 焦点遍历必须完整保留
+    let out_tab = run_app_frame(&mut app, &ctx, vec![key_event(Key::Tab, true)]);
+    assert_eq!(
+        out_tab.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "批注弹窗内按 Tab 必须保留事件以驱动焦点遍历重绘"
+    );
+    ctx.memory_mut(|m| m.request_focus(te_id));
+    for _ in 0..2 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let len_before_stamp = app.dialogs.note.note_edit.as_ref().unwrap().2.len();
+    let _ = run_app_frame_with_mods(
+        &mut app,
+        &ctx,
+        vec![key_event_mod(Key::Semicolon, true, ctrl)],
+        ctrl,
+    );
+    assert!(
+        app.dialogs.note.note_edit.as_ref().unwrap().2.len() > len_before_stamp,
+        "Ctrl+; 必须继续支持在批注内插入时间戳"
+    );
+
+    let _ = run_app_frame_with_mods(&mut app, &ctx, vec![key_event_mod(Key::F, true, ctrl)], ctrl);
+    assert!(
+        app.dialogs.note.note_editor_ui.find_open,
+        "Ctrl+F 必须继续支持打开批注内查找条"
+    );
+
+    let _ = run_app_frame(&mut app, &ctx, vec![key_event(Key::Escape, true)]);
+    assert!(
+        !app.dialogs.note.note_editor_ui.find_open && app.dialogs.note.note_edit.is_some(),
+        "Esc 必须先关闭查找条且保留批注窗口"
+    );
+
+    let alt = egui::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let _ = run_app_frame_with_mods(
+        &mut app,
+        &ctx,
+        vec![key_event_mod(Key::ArrowDown, true, alt)],
+        alt,
+    );
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((0, 1)),
+        "Alt+↓ 必须保存 A1 并步进到 B1 批注"
+    );
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let _ = run_app_frame_with_mods(
+        &mut app,
+        &ctx,
+        vec![key_event_mod(Key::ArrowUp, true, alt)],
+        alt,
+    );
+    assert_eq!(
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        Some((0, 0)),
+        "Alt+↑ 必须步回 A1 批注"
+    );
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let _ = run_app_frame_with_mods(
+        &mut app,
+        &ctx,
+        vec![key_event_mod(Key::Enter, true, ctrl)],
+        ctrl,
+    );
+    assert!(
+        app.dialogs.note.note_edit.is_none(),
+        "Ctrl+Enter 必须保存并关闭批注编辑器"
+    );
+    assert!(
+        app.wb
+            .sheet(0)
+            .notes
+            .get(&CellRef::new(0, 0))
+            .is_some_and(|n| n.text.contains("a中")),
+        "提交后的 A1 批注应保留键入的 ASCII 与中文 IME 内容"
+    );
+
+    // 6) 批注侧边栏行内回复框打字（ASCII + KeyUp + 中文 IME）也必须清空已消费事件并保留 Tab
+    app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
+    app.comments_panel.reply_target = Some((0, 0, 0));
+    let reply_id = egui::Id::new(("comments_panel_reply_draft", 0usize, 0u32, 0u32));
+    // 等待侧边栏 140ms 滑入展开动画完成，再测量稳态打字帧的 repaint_delay
+    for _ in 0..12 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    ctx.memory_mut(|m| m.request_focus(reply_id));
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(
+        ctx.memory(|m| m.has_focus(reply_id)),
+        "批注侧边栏行内回复框必须稳定持焦"
+    );
+
+    let out_rx = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![key_event(Key::X, true), egui::Event::Text("x".into())],
+    );
+    assert_eq!(app.comments_panel.reply_draft, "x");
+    assert!(
+        !out_rx.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注侧边栏回复框 ASCII 键入不得触发 0ms 级联重绘风暴; delay={:?}",
+        out_rx.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+
+    let out_rx_up = run_app_frame(&mut app, &ctx, vec![key_event(Key::X, false)]);
+    assert!(
+        !out_rx_up.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注侧边栏回复框 KeyUp 不得触发 0ms 级联重绘风暴"
+    );
+
+    let out_r_ime = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("hao".into())),
+        ],
+    );
+    assert!(
+        !out_r_ime.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注侧边栏回复框 IME Preedit 不得触发 0ms 级联重绘风暴"
+    );
+    let out_r_commit = run_app_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("好".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            key_event(Key::Space, false),
+        ],
+    );
+    assert_eq!(app.comments_panel.reply_draft, "x好");
+    assert!(
+        !out_r_commit.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "批注侧边栏回复框 IME Commit 不得触发 0ms 级联重绘风暴"
+    );
+
+    let out_r_tab = run_app_frame(&mut app, &ctx, vec![key_event(Key::Tab, true)]);
+    assert_eq!(
+        out_r_tab.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "批注侧边栏回复框按 Tab 必须保留事件触发焦点遍历重绘"
+    );
+}
+
+#[test]
+fn perf_typing_note_editor_find_empty_query_noop_and_culled_highlights_with_jump() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
+
+    let _env = crate::test_env::TestEnv::new("perf-typing-note-find-cull");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.prefs.name_onboarded = true;
+
+    let long_body = (0..120)
+        .map(|i| format!("第{i:03}行核对记录 MATCH_TOKEN 凭证明细"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let entries: Vec<ThreadEntry> = (0..30)
+        .map(|i| ThreadEntry {
+            id: format!("entry-{i:02}"),
+            author: format!("用户{i:02}"),
+            timestamp: "2026-12-11T10:00:00Z".into(),
+            text: if i == 0 {
+                long_body.clone()
+            } else {
+                format!("THREAD_ENTRY_{i:02} 复核意见内容")
+            },
+        })
+        .collect();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note {
+                r: 0,
+                c: 0,
+                text: long_body,
+                author: "审阅人".into(),
+            },
+        );
+        sh.threads.insert(
+            CellRef::new(0, 0),
+            ThreadedComment {
+                r: 0,
+                c: 0,
+                resolved: false,
+                entries,
+            },
+        );
+    }
+
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.open_note_editor(Some(&ctx));
+    app.dialogs.note.note_editor_ui.find_open = true;
+    app.dialogs.note.note_editor_ui.find_query.clear();
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+
+    // 1) find_open 且关键词为空时连续键入不得触发任何查找缓存构建或全文拷贝
+    for ch in ["a", "b", "c"] {
+        let _ = run_app_frame(&mut app, &ctx, vec![egui::Event::Text(ch.into())]);
+    }
+    assert_eq!(
+        app.dialogs.note.note_editor_ui.find_cache_builds, 0,
+        "find_open 但关键词为空时打字必须短路，零缓存重建/文本复制"
+    );
+
+    // 2) 非空关键词：120 处匹配只绘制可见视口内的高亮矩形，且线程历史区亦虚拟化裁剪屏外条目
+    app.dialogs.note.note_editor_ui.find_query = "MATCH_TOKEN".into();
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_top = run_app_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.dialogs.note.note_editor_ui.find_cache_builds, 1);
+    let highlight_colors = [
+        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 138),
+        egui::Color32::from_rgba_unmultiplied(250, 204, 21, 82),
+    ];
+    let top_hi_count = count_filled_rects_with_colors(&out_top, &highlight_colors);
+    assert!(
+        top_hi_count > 0 && top_hi_count < 40,
+        "120 处匹配应按 clip_rect 裁剪仅绘制可视区域内高亮，实际绘制={top_hi_count}"
+    );
+    assert!(
+        has_rendered_substr(&out_top, "MATCH_TOKEN"),
+        "线程历史首条与正文应可见"
+    );
+    assert!(
+        !has_rendered_substr(&out_top, "THREAD_ENTRY_28"),
+        "线程历史列表应虚拟化裁剪屏外条目，不得渲染全部 30 条"
+    );
+    let bot_galley_y =
+        find_galley_top_y(&out_top, "第000行核对记录").expect("末尾打字后应渲染批注正文 galley");
+
+    // 3) 跳转到首处匹配项（第 1 处）应滚回顶部，再跳到第 116 处应滚回底部，双向高亮均裁剪至视口内
+    app.dialogs.note.note_editor_ui.find_idx = 0;
+    app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Match(0));
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_first = run_app_frame(&mut app, &ctx, vec![]);
+    let first_galley_y =
+        find_galley_top_y(&out_first, "第000行核对记录").expect("跳至首处匹配后应渲染批注正文 galley");
+    assert!(
+        first_galley_y > bot_galley_y + 500.0,
+        "跳转到首处匹配必须真实向上滚动编辑区: bot_y={bot_galley_y}, first_y={first_galley_y}"
+    );
+    let first_hi_count = count_filled_rects_with_colors(&out_first, &highlight_colors);
+    assert!(
+        first_hi_count > 0 && first_hi_count < 40,
+        "跳回顶部后应仅绘制可视区内的裁剪高亮，实际绘制={first_hi_count}"
+    );
+
+    app.dialogs.note.note_editor_ui.find_idx = 115;
+    app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Match(115));
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_jump = run_app_frame(&mut app, &ctx, vec![]);
+    let jump_galley_y =
+        find_galley_top_y(&out_jump, "第000行核对记录").expect("跳转后应渲染批注正文 galley");
+    assert!(
+        jump_galley_y + 500.0 < first_galley_y,
+        "跳转到第 116 处匹配必须真实向下滚动编辑区: first_y={first_galley_y}, jump_y={jump_galley_y}"
+    );
+    let jump_hi_count = count_filled_rects_with_colors(&out_jump, &highlight_colors);
+    assert!(
+        jump_hi_count > 0 && jump_hi_count < 40,
+        "跳转后仍应仅绘制可视区内的裁剪高亮，实际绘制={jump_hi_count}"
+    );
+}
+
+#[test]
+fn perf_typing_comments_sidebar_virtualizes_viewport_and_preserves_expand_search() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    let _env = crate::test_env::TestEnv::new("perf-typing-sidebar-virt");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.prefs.name_onboarded = true;
+    app.sel = (0, 5);
+    app.sel_end = (0, 5);
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        for i in 0..45u32 {
+            let body = if i == 0 {
+                (0..10)
+                    .map(|l| {
+                        if l == 9 {
+                            "第10行 LONG_EXPAND_MARKER_0".to_string()
+                        } else {
+                            format!("CARD_ITEM_00 第{}行说明文字", l + 1)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                format!("CARD_ITEM_{i:02} 财务核对批注内容")
+            };
+            sh.notes.insert(
+                CellRef::new(i, 0),
+                Note {
+                    r: i,
+                    c: 0,
+                    text: body,
+                    author: format!("审阅员{}", i % 3),
+                },
+            );
+        }
+    }
+
+    app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out = run_app_frame(&mut app, &ctx, vec![]);
+
+    let rendered_cards = (0..45u32)
+        .filter(|i| has_rendered_substr(&out, &format!("CARD_ITEM_{i:02}")))
+        .count();
+    assert!(
+        rendered_cards >= 3 && rendered_cards <= 16,
+        "45 条批注在侧边栏必须按视口虚拟化，仅渲染可视卡片，实际渲染={rendered_cards}"
+    );
+    assert!(
+        has_rendered_substr(&out, "CARD_ITEM_00"),
+        "顶部首条卡片必须可见"
+    );
+    assert!(
+        !has_rendered_substr(&out, "CARD_ITEM_44"),
+        "尾部屏外卡片不得在首屏渲染"
+    );
+    assert!(
+        !has_rendered_substr(&out, "LONG_EXPAND_MARKER_0"),
+        "超长批注默认应处于折叠态，不渲染第 10 行内容"
+    );
+
+    // 展开首条长批注后必须显示完整末尾行，收起后重新隐藏
+    app.comments_panel.expanded_cards.insert((0, 0, 0));
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_exp = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        has_rendered_substr(&out_exp, "LONG_EXPAND_MARKER_0"),
+        "展开长批注卡片后应渲染完整末尾行"
+    );
+
+    app.comments_panel.expanded_cards.remove(&(0, 0, 0));
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_col = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        !has_rendered_substr(&out_col, "LONG_EXPAND_MARKER_0"),
+        "收起长批注卡片后应重新隐藏末尾行"
+    );
+
+    // 搜索定位到第 45 条后必须正确过滤并渲染目标卡片
+    app.comments_panel.query = "CARD_ITEM_44".into();
+    let _ = run_app_frame(&mut app, &ctx, vec![]);
+    let out_search = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(
+        has_rendered_substr(&out_search, "CARD_ITEM_44"),
+        "搜索关键词后应立即渲染匹配的第 45 条卡片"
+    );
+    assert!(
+        !has_rendered_substr(&out_search, "CARD_ITEM_00"),
+        "不匹配搜索词的卡片应被过滤隐藏"
+    );
+}
