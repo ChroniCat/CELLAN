@@ -936,7 +936,7 @@ impl SheetApp {
             return false;
         };
         if before == after {
-            return false;
+            return true;
         }
         self.sync_gen6_meta_after_local_change(
             sheet,

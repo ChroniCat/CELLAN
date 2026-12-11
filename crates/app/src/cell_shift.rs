@@ -1781,6 +1781,9 @@ impl SheetApp {
         &mut self,
         intent: sheetcore::room_tx::SubtotalIntent,
     ) -> Result<String, String> {
+        if !self.finish_pending_edit() {
+            return Err(self.status.clone());
+        }
         if self.waiting_for_shared_snapshot() {
             return Err(self.status.clone());
         }
@@ -1961,10 +1964,10 @@ impl SheetApp {
             );
         }
         if patch.needs_peer_eq_gen6() && !net.supports_peer_eq_meta() {
-            return Err(
-                "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行表格或批量删行操作"
-                    .into(),
-            );
+            return Err(format!(
+                "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行{}",
+                patch.label()
+            ));
         }
         self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
         let Ok(id) = getrandom::u64() else {

@@ -429,6 +429,7 @@ pub(crate) trait StructuralOpsHost {
         patch: sheetcore::tx::SheetTabPatch,
         pending: crate::doc_session::PendingCrossTabSheetMove,
     ) -> Result<(), String>;
+    fn lock_now(&self) -> u64;
 }
 
 // ============================================================================
@@ -2689,6 +2690,7 @@ pub(crate) fn transfer_sheet_to_workbook(
         return true;
     }
 
+    let lock_now_ms = host.lock_now();
     let collab_transfer = {
         let ctx = host.ctx_mut();
         if target_doc >= ctx.tabs.len() || target_doc == ctx.active_tab {
@@ -2751,7 +2753,7 @@ pub(crate) fn transfer_sheet_to_workbook(
                     let now = ctx
                         .collab
                         .locks
-                        .conflicts_sheet(from, my_site, 0)
+                        .conflicts_sheet(from, my_site, lock_now_ms)
                         .map(|((r, c), h)| (h.name.clone(), r, c));
                     if let Some((holder, r, c)) = now {
                         *ctx.status = format!(
@@ -6403,6 +6405,10 @@ mod tests {
             _pending: crate::doc_session::PendingCrossTabSheetMove,
         ) -> Result<(), String> {
             Err("mock host does not support parked collab transfer".into())
+        }
+
+        fn lock_now(&self) -> u64 {
+            0
         }
     }
 

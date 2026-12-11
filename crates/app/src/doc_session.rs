@@ -496,7 +496,20 @@ impl SharedStructuralMetadata {
     }
 
     pub(crate) fn covers_arrays(&self, sh: &sheetcore::Sheet) -> bool {
-        self.arrays.as_ref().is_none_or(|a| *a == sh.arrays)
+        let Some(synced) = self.arrays.as_ref() else {
+            return true;
+        };
+        if synced.len() != sh.arrays.len() {
+            return false;
+        }
+        if *synced == sh.arrays {
+            return true;
+        }
+        let mut a = synced.clone();
+        let mut b = sh.arrays.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
     }
 }
 

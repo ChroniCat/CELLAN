@@ -1797,6 +1797,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
     ) -> Result<(), String> {
         SheetApp::submit_parked_tab_sheet_transfer(self, target_doc, patch, pending)
     }
+
+    fn lock_now(&self) -> u64 {
+        SheetApp::lock_now(self)
+    }
 }
 
 impl recalc_sched::RecalcSchedHost for SheetApp {

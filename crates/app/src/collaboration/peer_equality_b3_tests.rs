@@ -940,6 +940,44 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
         "synced CSE LegacyArrays must pass doc_host_receipt_covers_workbook"
     );
 
+    // Re-editing the same CSE array in place (identical anchor & rect -> unchanged canonical arrays)
+    // must keep `shared_cell_generation` covered so delegated host save is NOT falsely blocked!
+    guest.sel = (0, 3);
+    guest.sel_end = (1, 3);
+    guest.editing = Some(EditState {
+        buf: "=A1:A2*B1:B2+1".into(),
+        spot: EditSpot::Grid,
+        caret: 14,
+        ..Default::default()
+    });
+    guest.editor.cse_pending = true;
+    assert!(guest.commit_edit(None), "in-place CSE re-edit must succeed");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host receives in-place CSE re-edit values",
+        |p| {
+            p[0].wb.sheet(0).value(0, 3) == Value::Number(21.0)
+                && p[0].wb.sheet(0).value(1, 3) == Value::Number(61.0)
+        },
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "in-place CSE re-edit with unchanged sh.arrays must stay covered for delegated host save"
+    );
+
+    // Undo in-place edit first so subsequent Undo removes sh.arrays cleanly.
+    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host observes in-place CSE edit Undo",
+        |p| {
+            p[0].wb.sheet(0).value(0, 3) == Value::Number(20.0)
+                && p[0].wb.sheet(0).value(1, 3) == Value::Number(60.0)
+        },
+    );
+
     // Guest Undo removes `sh.arrays` on BOTH Host & Guest; Redo restores it on BOTH!
     assert!(crate::structural_ops::apply_undo(&mut guest, false));
     poll_until(

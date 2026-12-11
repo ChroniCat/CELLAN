@@ -263,7 +263,7 @@ impl CellShiftHost {
         }
         if peer_eq_gen6 && !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
             return Err(
-                "房间中有旧版本客户端，请所有成员升级后再执行表格或批量删行协作操作".into(),
+                "房间中有旧版本客户端，请所有成员升级后再执行该新版协作操作".into(),
             );
         }
         if sheet_tab_tx && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
@@ -2555,9 +2555,10 @@ impl Net {
             );
         }
         if patch.needs_peer_eq_gen6() && !self.supports_peer_eq_meta() {
-            return Err(
-                "协作宿主或房间成员版本较旧，请所有成员升级客户端后再执行表格或批量删行操作".into(),
-            );
+            return Err(format!(
+                "协作宿主或房间成员版本较旧，请所有成员升级客户端后再执行{}",
+                patch.label()
+            ));
         }
         fingerprint_room_tx(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {
