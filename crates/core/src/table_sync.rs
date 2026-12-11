@@ -89,6 +89,50 @@ fn same_col_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+fn table_eq_ignoring_filter(a: &Table, b: &Table) -> bool {
+    a.name == b.name
+        && a.display == b.display
+        && a.range == b.range
+        && a.header_row == b.header_row
+        && a.totals_row == b.totals_row
+        && a.style_name == b.style_name
+        && a.columns == b.columns
+        && a.column_ids == b.column_ids
+        && a.totals_fns == b.totals_fns
+        && a.calculated_columns == b.calculated_columns
+}
+
+fn ordinary_filter_of(
+    tables: &[Table],
+    sheet_filter: Option<&OverlayFilter>,
+) -> Option<OverlayFilter> {
+    let f = sheet_filter?;
+    if tables.iter().any(|t| t.filter_range() == Some(f.range())) {
+        None
+    } else {
+        Some(f.clone())
+    }
+}
+
+fn effective_table_filter(
+    tables: &[Table],
+    sheet_filter: Option<&OverlayFilter>,
+    table: &Table,
+) -> Option<OverlayFilter> {
+    if let Some(f) = &table.filter {
+        return Some(OverlayFilter::capture(f));
+    }
+    let range = table.filter_range()?;
+    let sf = sheet_filter?;
+    (sf.range() == range
+        && tables
+            .iter()
+            .filter(|t| t.filter_range() == Some(range))
+            .count()
+            == 1)
+        .then(|| sf.clone())
+}
+
 fn cell_is_locked(wb: &Workbook, sh: &Sheet, r: u32, c: u32) -> bool {
     if sh.protection.as_ref().is_none_or(|p| !p.sheet) {
         return false;
@@ -1434,20 +1478,50 @@ impl TablePatch {
         Ok(())
     }
 
+    fn creation_headers_match(&self, wb: &Workbook) -> bool {
+        if !self.is_table_creation() {
+            return true;
+        }
+        let Some(tb) = self
+            .sheet_tables
+            .first()
+            .and_then(|st| st.after_tables.last())
+        else {
+            return false;
+        };
+        if !tb.header_row {
+            return true;
+        }
+        let (r1, c1, _, c2) = tb.range;
+        let width = (c2 - c1 + 1) as usize;
+        if tb.columns.len() != width {
+            return false;
+        }
+        for (i, expected_col) in tb.columns.iter().enumerate() {
+            let col = c1 + i as u32;
+            // Header cells rewritten/styled by this patch are already CAS-checked in `self.cells`.
+            if self
+                .cells
+                .binary_search_by_key(&(self.table_sheet, r1, col), |c| (c.sheet, c.row, c.col))
+                .is_ok()
+            {
+                continue;
+            }
+            if wb.display_cell(self.table_sheet, r1, col) != *expected_col {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Strict CAS match against `wb` for forward (`true`) or undo (`false`).
+    ///
+    /// Ignores live filter criteria differences on surviving tables whose `filter_range()`
+    /// is unchanged across the transition (matching `MetaEdit::tables` replay so editing a
+    /// sibling table's filter never blocks Undo/Redo of another table's creation or style).
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
         if !self.can_install(wb) {
             return false;
-        }
-        for st in &self.sheet_tables {
-            let expected = if forward {
-                &st.before_tables
-            } else {
-                &st.after_tables
-            };
-            if wb.sheets[st.sheet].tables != *expected {
-                return false;
-            }
         }
         let expected_filter = if forward {
             self.before_filter.as_ref()
@@ -1458,14 +1532,51 @@ impl TablePatch {
             .filter
             .as_ref()
             .map(OverlayFilter::capture);
-        if live_filter.as_ref() != expected_filter {
-            return false;
+        for st in &self.sheet_tables {
+            let (expected, target) = if forward {
+                (&st.before_tables, &st.after_tables)
+            } else {
+                (&st.after_tables, &st.before_tables)
+            };
+            let live_tables = &wb.sheets[st.sheet].tables;
+            if live_tables.len() != expected.len() {
+                return false;
+            }
+            for (live_tb, exp_tb) in live_tables.iter().zip(expected) {
+                if !table_eq_ignoring_filter(live_tb, exp_tb) {
+                    return false;
+                }
+                let surviving = exp_tb.filter_range().is_some()
+                    && target
+                        .iter()
+                        .any(|t| t.name == exp_tb.name && t.filter_range() == exp_tb.filter_range());
+                if !surviving {
+                    let filter_matches = if st.sheet == self.table_sheet {
+                        effective_table_filter(live_tables, live_filter.as_ref(), live_tb)
+                            == effective_table_filter(expected, expected_filter, exp_tb)
+                    } else {
+                        live_tb.filter == exp_tb.filter
+                    };
+                    if !filter_matches {
+                        return false;
+                    }
+                }
+            }
+            if st.sheet == self.table_sheet
+                && ordinary_filter_of(live_tables, live_filter.as_ref())
+                    != ordinary_filter_of(expected, expected_filter)
+            {
+                return false;
+            }
         }
         if !self
             .cells
             .iter()
             .all(|c| c.matches_workbook(wb, forward))
         {
+            return false;
+        }
+        if forward && !self.creation_headers_match(wb) {
             return false;
         }
         for rd in &self.rich {
@@ -1501,7 +1612,9 @@ impl TablePatch {
             return None;
         }
         // Rebase table creation onto live host state (unique Table{n} + separated table filters).
-        if !self.cells.iter().all(|c| c.matches_workbook(wb, true)) {
+        if !self.cells.iter().all(|c| c.matches_workbook(wb, true))
+            || !self.creation_headers_match(wb)
+        {
             return None;
         }
         for rd in &self.rich {
@@ -1656,6 +1769,39 @@ impl TablePatch {
             sh.rich_dirty = true;
             sh.bump_display_style_revision();
         }
+        // Capture live filter criteria for surviving tables (present in both before and after
+        // with unchanged `filter_range()`) before replacing `sh.tables` / `sh.filter`, so a
+        // sibling table's live filter is preserved across create/theme/totals undo & redo.
+        let mut surviving_by_sheet: Vec<(usize, Vec<(String, (u32, u32, u32, u32), Option<Filter>)>)> =
+            Vec::new();
+        for st in &self.sheet_tables {
+            let (expected_tables, target_tables) = if forward {
+                (&st.before_tables, &st.after_tables)
+            } else {
+                (&st.after_tables, &st.before_tables)
+            };
+            let sh = &wb.sheets[st.sheet];
+            let surviving: Vec<_> = target_tables
+                .iter()
+                .filter_map(|t| {
+                    let range = t.filter_range()?;
+                    if !expected_tables
+                        .iter()
+                        .any(|e| e.name == t.name && e.filter_range() == Some(range))
+                    {
+                        return None;
+                    }
+                    let old = sh
+                        .tables
+                        .iter()
+                        .find(|old| old.name == t.name && old.filter_range() == Some(range))?;
+                    Some((old.name.clone(), range, sh.filter_for_range(range).cloned()))
+                })
+                .collect();
+            if !surviving.is_empty() {
+                surviving_by_sheet.push((st.sheet, surviving));
+            }
+        }
         for st in &self.sheet_tables {
             let target_tables = if forward {
                 &st.after_tables
@@ -1669,6 +1815,7 @@ impl TablePatch {
                 sh.bump_display_style_revision();
             }
         }
+        let mut filter_sheets_to_refresh: BTreeSet<usize> = BTreeSet::new();
         if self.filter_changed {
             let target_filter = if forward {
                 self.after_filter.as_ref()
@@ -1677,9 +1824,28 @@ impl TablePatch {
             };
             let sh = &mut wb.sheets[self.table_sheet];
             sh.filter = target_filter.map(OverlayFilter::to_filter);
-            sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
             sh.filter_dirty = true;
             sh.bump_display_style_revision();
+            filter_sheets_to_refresh.insert(self.table_sheet);
+        }
+        for (si, surviving) in surviving_by_sheet {
+            let sh = &mut wb.sheets[si];
+            let mut reattached = false;
+            for (name, range, filter) in surviving {
+                if sh.filter_for_range(range) != filter.as_ref() {
+                    sh.set_table_filter(&name, range, filter);
+                    sh.filter_dirty = true;
+                    reattached = true;
+                }
+            }
+            if reattached {
+                sh.tables_dirty = true;
+                sh.bump_display_style_revision();
+                filter_sheets_to_refresh.insert(si);
+            }
+        }
+        for si in filter_sheets_to_refresh {
+            wb.refresh_table_filter_rows(si);
         }
         wb.dirty = true;
         Some(deltas)
@@ -1799,6 +1965,25 @@ mod tests {
         )
         .unwrap();
         assert!(overlap.canonical_forward(&host).is_none());
+
+        // Audit C1: Concurrent edit to a non-empty unique header cell (when `cells` is empty)
+        // must fail BOTH `matches(wb, true)` and `canonical_forward(wb)` instead of desyncing
+        // `Table.columns` from the live header cell!
+        let mut drifted = sample_wb();
+        let make_non_empty = TablePatch::prepare(
+            &drifted,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert!(make_non_empty.cells().is_empty());
+        drifted.sheets[0].set(0, 0, Cell { value: Value::text("RenamedItem"), formula: None });
+        assert!(!make_non_empty.matches(&drifted, true));
+        assert!(make_non_empty.canonical_forward(&drifted).is_none());
     }
 
     #[test]
@@ -2012,5 +2197,61 @@ mod tests {
             ),
             Err(TablePatchError::Overlap(_))
         ));
+    }
+
+    #[test]
+    fn table_replay_preserves_sibling_table_live_filter_criteria_across_undo_and_redo() {
+        let mut wb = sample_wb();
+        wb.sheets[0].set(0, 4, Cell { value: Value::text("K"), formula: None });
+        wb.sheets[0].set(0, 5, Cell { value: Value::text("V"), formula: None });
+        wb.sheets[0].set(1, 4, Cell { value: Value::text("a"), formula: None });
+        wb.sheets[0].set(1, 5, Cell { value: Value::Number(1.0), formula: None });
+        wb.sheets[0].set(2, 4, Cell { value: Value::text("b"), formula: None });
+        wb.sheets[0].set(2, 5, Cell { value: Value::Number(2.0), formula: None });
+
+        let mut undo = UndoStack::new();
+        let c1 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            }),
+            (0, 0, 0),
+        )
+        .unwrap();
+        undo.push_tx(c1);
+        let c2 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::Table(TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 4, 2, 5),
+                style_name: None,
+                paint_cells: false,
+            }),
+            (0, 0, 4),
+        )
+        .unwrap();
+        undo.push_tx(c2);
+
+        // Mutate sibling Table1's filter criteria after Table2 was created.
+        let mut newer = Filter::new(0, 0, 2, 2);
+        newer.allows.insert(0, ["Book".to_string()].into_iter().collect());
+        assert!(wb.sheets[0].set_table_filter("Table1", newer.range, Some(newer.clone())));
+        wb.refresh_table_filter_rows(0);
+
+        // Undo & redo Table2 creation must preserve Table1's live criteria and hidden rows!
+        for redo in [false, true] {
+            let applied = if redo {
+                undo.redo_workbook(&mut wb, |_, _, _, _| true)
+            } else {
+                undo.undo_workbook(&mut wb, |_, _, _, _| true)
+            };
+            assert!(applied.is_some(), "redo={redo} must succeed despite sibling filter edit");
+            assert_eq!(wb.sheets[0].tables.len(), 1 + usize::from(redo));
+            assert_eq!(wb.sheets[0].filter_at(0, 0), Some(&newer));
+            assert!(wb.sheets[0].hidden_rows.contains(&1) && !wb.sheets[0].hidden_rows.contains(&2));
+        }
     }
 }
