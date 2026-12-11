@@ -16,6 +16,7 @@ use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, updat
 pub(crate) enum HomePageAction {
     OpenAbout,
     OpenOptions,
+    OpenBackupCenter,
     TogglePin(PathBuf),
     RemoveRecent(PathBuf),
     PruneMissingRecent,
@@ -30,6 +31,7 @@ pub(crate) enum HomePageAction {
 pub(crate) struct HomePageCtx<'a> {
     pub(crate) has_open_workbook: bool,
     pub(crate) modal_blocking_escape: bool,
+    pub(crate) crash_draft_count: usize,
     pub(crate) home_query: &'a mut String,
     pub(crate) recent_entries: &'a [HomeRecentEntry],
     pub(crate) home_thumbs: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -91,6 +93,7 @@ fn draw_home_page(
     let mut new_template: Option<usize> = None;
     let mut open_about = false;
     let mut open_options = false;
+    let mut open_backup_center = false;
 
     let view_id = egui::Id::new("home_page_view_mode");
     let mut view_mode: u8 = ui.ctx().data(|d| d.get_temp::<u8>(view_id).unwrap_or(0));
@@ -124,6 +127,7 @@ fn draw_home_page(
         (crate::i18n::pick("AI 助手", "AI Assistant"), 3),
         (crate::i18n::pick("局域网协作", "LAN Collab"), 4),
         (crate::i18n::pick("模板库", "Templates"), 5),
+        (crate::i18n::pick("备份中心", "Backup Center"), 6),
     ];
     let mut open_ai_from_home = false;
     let mut open_members_from_home = false;
@@ -190,9 +194,17 @@ fn draw_home_page(
             3 => ui_icons::draw_mono(&p, ir, Icon::AiSparkle, ic_col),
             4 => ui_icons::draw_mono(&p, ir, Icon::Share, ic_col),
             5 => ui_icons::draw_mono(&p, ir, Icon::Table, ic_col),
+            6 => ui_icons::draw_mono(&p, ir, Icon::Revision, ic_col),
             _ => ui_icons::draw_mono(&p, ir, Icon::Home, ic_col),
         }
         if mini_rail {
+            if kind == 6 && ctx.crash_draft_count > 0 {
+                p.circle_filled(
+                    egui::pos2(row.right() - 6.0, row.top() + 8.0),
+                    4.0,
+                    pal.warn_fg,
+                );
+            }
             r.clone().on_hover_text(label);
         } else if active {
             ui_kit::paint_medium(
@@ -211,6 +223,22 @@ fn draw_home_page(
                 FontId::proportional(12.0),
                 pal.text,
             );
+            if kind == 6 && ctx.crash_draft_count > 0 {
+                let badge = ctx.crash_draft_count.to_string();
+                let bw = (badge.len() as f32 * 7.0 + 10.0).max(20.0);
+                let br = Rect::from_center_size(
+                    egui::pos2(row.right() - bw * 0.5 - 8.0, row.center().y),
+                    Vec2::new(bw, 18.0),
+                );
+                p.rect_filled(br, 9.0, pal.warn_bg);
+                p.text(
+                    br.center(),
+                    Align2::CENTER_CENTER,
+                    badge,
+                    FontId::proportional(10.5),
+                    pal.warn_fg,
+                );
+            }
         }
         ui_kit::tab_focus_ring(ui, &r, row, 8.0, active);
         if r.clicked() {
@@ -219,6 +247,7 @@ fn draw_home_page(
                 3 => open_ai_from_home = true,
                 4 => open_members_from_home = true,
                 5 => view_mode = 1,
+                6 => open_backup_center = true,
                 _ => {}
             }
         }
@@ -1193,6 +1222,9 @@ fn draw_home_page(
     if open_options {
         actions.push(HomePageAction::OpenOptions);
     }
+    if open_backup_center {
+        actions.push(HomePageAction::OpenBackupCenter);
+    }
     if let Some(p) = pin_wanted {
         actions.push(HomePageAction::TogglePin(p));
     } else if let Some(p) = remove_wanted {
@@ -1928,6 +1960,7 @@ mod tests {
                 let mut hctx = HomePageCtx {
                     has_open_workbook: true,
                     modal_blocking_escape: false,
+                    crash_draft_count: 0,
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
@@ -1961,6 +1994,7 @@ mod tests {
                 let mut hctx = HomePageCtx {
                     has_open_workbook: false,
                     modal_blocking_escape: false,
+                    crash_draft_count: 0,
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
@@ -2018,6 +2052,7 @@ mod tests {
                         let mut hctx = HomePageCtx {
                             has_open_workbook: false,
                             modal_blocking_escape: false,
+                            crash_draft_count: 0,
                             home_query: &mut query,
                             recent_entries: &[],
                             home_thumbs: &mut thumbs,
@@ -2122,6 +2157,7 @@ mod tests {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: true,
                                 modal_blocking_escape: modal_blocking,
+                                crash_draft_count: 0,
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
@@ -2313,6 +2349,7 @@ mod tests {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: false,
                                 modal_blocking_escape: false,
+                                crash_draft_count: 0,
                                 home_query: &mut query,
                                 recent_entries: &[],
                                 home_thumbs: &mut thumbs,
@@ -2385,6 +2422,7 @@ mod tests {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: false,
                                 modal_blocking_escape: false,
+                                crash_draft_count: 0,
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,

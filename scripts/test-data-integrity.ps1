@@ -141,7 +141,15 @@ try {
         "table_filters::tests::gen6_sheet_filter_undo_redo_cas_and_table_filter_independence",
         "cell_shift_patch::overlay::pivot_overlay_tests::overlay_preserves_sheet_filter_and_in_place_advanced_hidden_rows",
         "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_alongside_manual_hidden_rows",
-        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows")
+        "xlsx::tests::in_place_advanced_filter_survives_xlsx_roundtrip_without_manual_hidden_rows",
+        "backup::vault::tests::multi_sheet_and_media_xlsx_incremental_dedup_and_roundtrip",
+        "backup::vault::tests::large_single_sheet_fastcdc_dedup_on_small_edit",
+        "backup::vault::tests::auto_skip_identical_vs_manual_and_prerestore_zero_added_bytes",
+        "backup::vault::tests::password_encrypted_and_binary_raw_chunks_exact_roundtrip",
+        "backup::vault::tests::untitled_workbook_capture_fingerprint_and_rekey_migration",
+        "backup::vault::tests::pin_protection_retention_quota_and_mark_sweep_gc",
+        "backup::vault::tests::corruption_resilience_catalog_rebuild_tampered_chunk_and_unreadable_key",
+        "backup::vault::tests::capture_workbook_sanitizes_non_ooxml_ext_and_preserves_untitled_package_revision")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -727,7 +735,18 @@ try {
         "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
         "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
-        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll")
+        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll",
+        "ui_prefs::view_tests::backup_center_prefs_roundtrip_clamp_and_keep_legacy_ini_compat",
+        "backup_center::tests::backup_center_timed_incremental_and_idle_skip_for_saved_and_untitled",
+        "backup_center::tests::backup_center_save_capture_and_untitled_rekey_lineage",
+        "backup_center::tests::backup_center_manual_backup_preview_formatted_display_and_export_roundtrip",
+        "backup_center::tests::backup_center_restore_creates_prerestore_safety_snapshot_before_replacing",
+        "backup_center::tests::backup_center_pin_protection_retention_cleanup_and_catalog_rebuild",
+        "backup_center::tests::backup_center_crash_recovery_orphan_detection_and_export",
+        "backup_center::tests::backup_center_headless_ui_four_tabs_search_settings_and_collab_guard",
+        "backup_center::tests::backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip",
+        "backup_center::tests::backup_center_refresh_catalog_no_per_frame_flood",
+        "recovery::panel::backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw_reopens_center")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
