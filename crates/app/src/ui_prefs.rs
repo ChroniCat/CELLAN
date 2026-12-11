@@ -50,6 +50,18 @@ pub struct UiPrefs {
     /// 后台自动恢复草稿间隔（秒），默认 60 秒。
     pub autorecover_secs: u32,
     pub local_history: bool,
+    /// 本地备份中心：定时增量备份总开关（默认开启）
+    pub backup_enabled: bool,
+    /// 定时增量备份间隔（秒，默认 300 秒，范围 60..=3600）
+    pub backup_interval_secs: u32,
+    /// 保存工作簿时自动留存本地备份快照（默认开启）
+    pub backup_on_save: bool,
+    /// 本地备份总空间上限（MB，默认 1024 MB，范围 128..=10240）
+    pub backup_max_mb: u32,
+    /// 单文档最多保留快照版本数（默认 50，范围 5..=500）
+    pub backup_max_versions: u32,
+    /// 自动保留天数（默认 30 天；0 表示永久保留，上限 3650）
+    pub backup_retain_days: u32,
     /// 界面语言：0 跟随系统 / 1 简体中文 / 2 English。
     pub lang: u8,
     /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比 / 4 跟随系统。
@@ -108,6 +120,12 @@ impl Default for UiPrefs {
             autorecover: true,
             autorecover_secs: 60,
             local_history: true,
+            backup_enabled: true,
+            backup_interval_secs: 300,
+            backup_on_save: true,
+            backup_max_mb: 1024,
+            backup_max_versions: 50,
+            backup_retain_days: 30,
             lang: crate::i18n::AppLang::Auto as u8,
             theme: crate::theme::AppTheme::System as u8,
             accent: crate::theme::AppAccent::Cobalt as u8,
@@ -425,6 +443,28 @@ impl UiPrefs {
                 "autosave" => me.autosave = v == "1",
                 "autorecover" => me.autorecover = v == "1",
                 "local_history" => me.local_history = v == "1",
+                "backup_enabled" => me.backup_enabled = v == "1",
+                "backup_interval_secs" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        me.backup_interval_secs = n.clamp(60, 3600);
+                    }
+                }
+                "backup_on_save" => me.backup_on_save = v == "1",
+                "backup_max_mb" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        me.backup_max_mb = n.clamp(128, 10240);
+                    }
+                }
+                "backup_max_versions" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        me.backup_max_versions = n.clamp(5, 500);
+                    }
+                }
+                "backup_retain_days" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        me.backup_retain_days = n.min(3650);
+                    }
+                }
                 "autorecover_secs" => {
                     if let Ok(n) = v.parse::<u32>() {
                         me.autorecover_secs = n.clamp(10, 3600);
@@ -538,6 +578,12 @@ impl UiPrefs {
             sanitize_ini_value(&self.gpu_backend_env),
         );
         text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
+        text.push_str(if self.backup_enabled { "backup_enabled=1\n" } else { "backup_enabled=0\n" });
+        text.push_str(&format!("backup_interval_secs={}\n", self.backup_interval_secs.clamp(60, 3600)));
+        text.push_str(if self.backup_on_save { "backup_on_save=1\n" } else { "backup_on_save=0\n" });
+        text.push_str(&format!("backup_max_mb={}\n", self.backup_max_mb.clamp(128, 10240)));
+        text.push_str(&format!("backup_max_versions={}\n", self.backup_max_versions.clamp(5, 500)));
+        text.push_str(&format!("backup_retain_days={}\n", self.backup_retain_days.min(3650)));
         text.push_str(if self.flash_fill_source_totals { "flash_fill_source_totals=1\n" } else { "flash_fill_source_totals=0\n" });
         text.push_str(if self.flash_fill_preview { "flash_fill_preview=1\n" } else { "flash_fill_preview=0\n" });
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
@@ -1109,6 +1155,77 @@ mod view_tests {
             assert_eq!(loaded.tabular_nums, tnum);
             assert_eq!(loaded.mica_backdrop, mica);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_center_prefs_roundtrip_clamp_and_keep_legacy_ini_compat() {
+        let dir = crate::test_env::scratch("ui-prefs-backup-center");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+
+        let def = UiPrefs::default();
+        assert!(def.backup_enabled);
+        assert_eq!(def.backup_interval_secs, 300);
+        assert!(def.backup_on_save);
+        assert_eq!(def.backup_max_mb, 1024);
+        assert_eq!(def.backup_max_versions, 50);
+        assert_eq!(def.backup_retain_days, 30);
+
+        // Legacy ui.ini lacking backup keys falls back to defaults.
+        std::fs::write(&file, "theme=1\nautorecover=1\nlocal_history=1\n").unwrap();
+        let legacy = UiPrefs::load_from(&file);
+        assert!(legacy.backup_enabled);
+        assert_eq!(legacy.backup_interval_secs, 300);
+        assert!(legacy.backup_on_save);
+        assert_eq!(legacy.backup_max_mb, 1024);
+        assert_eq!(legacy.backup_max_versions, 50);
+        assert_eq!(legacy.backup_retain_days, 30);
+
+        let custom = UiPrefs {
+            backup_enabled: false,
+            backup_interval_secs: 600,
+            backup_on_save: false,
+            backup_max_mb: 2048,
+            backup_max_versions: 120,
+            backup_retain_days: 0,
+            ..UiPrefs::default()
+        };
+        custom.save_to(&file);
+        let back = UiPrefs::load_from(&file);
+        assert!(!back.backup_enabled);
+        assert_eq!(back.backup_interval_secs, 600);
+        assert!(!back.backup_on_save);
+        assert_eq!(back.backup_max_mb, 2048);
+        assert_eq!(back.backup_max_versions, 120);
+        assert_eq!(back.backup_retain_days, 0);
+
+        // Out-of-range values are clamped on load and save.
+        std::fs::write(
+            &file,
+            "backup_interval_secs=5\nbackup_max_mb=16\nbackup_max_versions=1\nbackup_retain_days=99999\n",
+        )
+        .unwrap();
+        let clamped = UiPrefs::load_from(&file);
+        assert_eq!(clamped.backup_interval_secs, 60);
+        assert_eq!(clamped.backup_max_mb, 128);
+        assert_eq!(clamped.backup_max_versions, 5);
+        assert_eq!(clamped.backup_retain_days, 3650);
+
+        let high = UiPrefs {
+            backup_interval_secs: 99999,
+            backup_max_mb: 99999,
+            backup_max_versions: 9999,
+            backup_retain_days: 99999,
+            ..UiPrefs::default()
+        };
+        high.save_to(&file);
+        let back_high = UiPrefs::load_from(&file);
+        assert_eq!(back_high.backup_interval_secs, 3600);
+        assert_eq!(back_high.backup_max_mb, 10240);
+        assert_eq!(back_high.backup_max_versions, 500);
+        assert_eq!(back_high.backup_retain_days, 3650);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

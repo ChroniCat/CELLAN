@@ -211,6 +211,7 @@ mod session_lock;
 mod single_instance;
 mod recovery;
 mod version_history;
+mod backup_center;
 mod theme;
 mod win_chrome;
 
@@ -2556,6 +2557,7 @@ impl SheetApp {
                 recovery_pw: None,
                 recovery_open: None,
                 version_history: Default::default(),
+                backup_center: Default::default(),
                 xlink_last_check: None,
                 xlink_stamps: std::collections::HashMap::new(),
                 xlink_resolved: std::collections::HashMap::new(),
@@ -3010,12 +3012,16 @@ impl SheetApp {
             if !orphans.is_empty() {
                 let count = orphans.len();
                 app.app.recovery_orphans = orphans;
-                app.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                app.app.backup_center.open_window(
+                    Some(backup_center::types::BackupCenterTab::CrashRecovery),
+                    app.workspace.has_open_workbook,
+                    count,
+                );
                 app.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
                     detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。".into(),
-                    actions: vec![("查看恢复文件".into(), NoticeAction::OpenRecovery)],
+                    actions: vec![("打开备份中心".into(), NoticeAction::OpenRecovery)],
                     tag: Some("recovery"),
                     target_doc_uid: None,
                 });
@@ -3357,6 +3363,531 @@ impl SheetApp {
     fn pause_close(&mut self, uid: u64, error: Option<String>) { doc_io::save::pause_close(self, uid, error); }
     fn tab_close_confirm_dialog(&mut self, ctx: &egui::Context) { doc_io::dialogs::tab_close_confirm_dialog(self, ctx); }
 
+    /// 打开本地备份中心弹窗并同步扫描异常退出草稿（自动退场旧异常恢复侧栏避免重复窗口）。
+    pub(crate) fn open_backup_center(&mut self, tab: Option<backup_center::types::BackupCenterTab>) {
+        if self.is_non_ai_sidebar_open(app_state::RightSidebarSlot::Recovery) {
+            self.close_non_ai_sidebar(
+                app_state::RightSidebarSlot::Recovery,
+                app_state::CloseReason::Preempted,
+            );
+        }
+        self.app.recovery_orphans = recovery::scan_orphaned_entries();
+        self.app.backup_center.open_window(
+            tab,
+            self.workspace.has_open_workbook,
+            self.app.recovery_orphans.len(),
+        );
+    }
+
+    /// 立即为当前工作簿创建一条手动本地增量快照。
+    pub(crate) fn trigger_manual_backup_now(&mut self, note: String) {
+        if !self.workspace.has_open_workbook {
+            let msg = "当前没有已打开的工作簿，无法创建手动备份".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.tasks.has_io() {
+            let msg = "当前文档正在读写中，请稍后再手动备份".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        let title = self.tab_title(self.workspace.active_tab);
+        if self.app.backup_center.trigger_manual_backup(
+            None,
+            self.doc_uid,
+            title,
+            &self.wb,
+            note,
+            &self.app.prefs,
+        ) {
+            self.status = "正在创建本地增量备份快照…".into();
+        } else {
+            let msg = "无法初始化本地备份目录，请检查应用数据目录权限".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+        }
+    }
+
+    /// 文档保存成功后自动衔接未命名备份谱系并按策略记录保存后快照。
+    pub(crate) fn on_backup_doc_saved(
+        &mut self,
+        doc_uid: u64,
+        old_path: Option<PathBuf>,
+        new_path: PathBuf,
+    ) {
+        self.app.backup_center.on_doc_saved(
+            None,
+            doc_uid,
+            old_path,
+            new_path,
+            &self.app.prefs,
+        );
+    }
+
+    /// 每帧定时增量备份调度与后台备份结果轮询。
+    pub(crate) fn tick_backup_center(&mut self, ctx: &egui::Context) {
+        let typing_active = self.editing.is_some()
+            || self
+                .app
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        let user_busy = typing_active
+            || self
+                .app
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+            || self
+                .tasks
+                .last_edit
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+            || self.doc.calc.bg_recalc_rx.is_some()
+            || self.pivot_ui.bg_rx.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+            || self.interaction.col_drag.is_some()
+            || self.interaction.row_drag.is_some()
+            || self.interaction.fill_drag.is_some()
+            || self.interaction.chart_drag.is_some()
+            || self.interaction.pic_drag.is_some();
+
+        if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
+            let active_title = self.tab_title(self.workspace.active_tab);
+            let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
+            candidates.push(backup_center::TimedBackupCandidate {
+                doc_uid: self.doc_uid,
+                title: active_title,
+                wb: &self.wb,
+                opening_or_saving: self.tasks.has_io(),
+            });
+            for tab in &self.workspace.tabs {
+                if let TabSlot::Parked(doc) = tab {
+                    candidates.push(backup_center::TimedBackupCandidate {
+                        doc_uid: doc.core.doc_uid,
+                        title: doc.title.clone(),
+                        wb: &doc.core.wb,
+                        opening_or_saving: doc.core.tasks.has_io(),
+                    });
+                }
+            }
+            self.app.backup_center.tick_timed_backups(
+                ctx,
+                &self.app.prefs,
+                self.workspace.has_open_workbook,
+                typing_active,
+                user_busy,
+                &candidates,
+            );
+        }
+
+        let active_doc_id = self
+            .workspace
+            .has_open_workbook
+            .then(|| backup_center::doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1);
+        let active_path = self.wb.path.clone();
+        let effects = self.app.backup_center.poll_worker(
+            Some(ctx),
+            active_doc_id,
+            active_path,
+            &self.app.prefs,
+        );
+        if !effects.is_empty() {
+            self.apply_backup_host_effects(ctx, effects);
+        }
+    }
+
+    /// 渲染本地备份中心模态窗口并派发用户动作。
+    pub(crate) fn draw_backup_center(&mut self, ctx: &egui::Context) {
+        if !self.app.backup_center.open {
+            return;
+        }
+        let title = if self.workspace.has_open_workbook {
+            self.tab_title(self.workspace.active_tab)
+        } else {
+            String::new()
+        };
+        let active = backup_center::ActiveDocContext {
+            has_active_doc: self.workspace.has_open_workbook,
+            doc_uid: self.doc_uid,
+            title,
+            path: self.wb.path.clone(),
+            is_collab: self.net.is_some(),
+            is_busy: self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some(),
+            crash_orphans: &self.app.recovery_orphans,
+            prefs: &self.app.prefs,
+        };
+        let effects = self.app.backup_center.show_window(ctx, &active);
+        if !effects.is_empty() {
+            self.apply_backup_host_effects(ctx, effects);
+        }
+        if self.app.backup_center.open {
+            self.chrome.dialog_modal = true;
+        }
+    }
+
+    /// 底部状态栏本地备份状态徽章（点击直达本地备份中心对应标签页）。
+    pub(crate) fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette();
+        let en = i18n::is_en();
+        let orphan_cnt = self.app.recovery_orphans.len();
+        let busy = self.app.backup_center.is_busy();
+        let (label, fg, bg, target_tab, tip) = if orphan_cnt > 0 {
+            let lbl = if en {
+                format!("Recover {orphan_cnt}")
+            } else {
+                format!("待恢复 {orphan_cnt} 份")
+            };
+            let tip = i18n::pick(
+                "检测到异常退出恢复草稿 · 点击打开本地备份中心「异常恢复」",
+                "Crash recovery drafts available · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.warn_fg,
+                pal.warn_bg,
+                backup_center::types::BackupCenterTab::CrashRecovery,
+                tip,
+            )
+        } else if busy {
+            let lbl = i18n::pick("正在备份…", "Backing up…").to_string();
+            let tip = i18n::pick(
+                "后台正在写入本地增量备份快照 · 点击打开本地备份中心",
+                "Capturing local incremental snapshot · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.accent,
+                pal.accent_tint,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        } else if let Some(hhmm) = self.app.backup_center.last_backup_hhmm.as_deref() {
+            let lbl = if en {
+                format!("Backed up {hhmm}")
+            } else {
+                format!("已备份 {hhmm}")
+            };
+            let tip = i18n::pick(
+                "本地增量备份已就绪 · 点击打开本地备份中心",
+                "Local incremental backup ready · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.text_weak,
+                pal.hover,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        } else {
+            let lbl = i18n::pick("备份中心", "Backup").to_string();
+            let tip = i18n::pick(
+                "打开本地备份中心（历史快照、异常恢复与备份策略）",
+                "Open Local Backup Center (snapshots, crash recovery & settings)",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.text_weak,
+                Color32::TRANSPARENT,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        };
+
+        ui.add_space(4.0);
+        let font = FontId::proportional(11.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font, Color32::PLACEHOLDER);
+        let pill_w = (galley.size().x + 28.0).max(66.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 19.0), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if resp.hovered() {
+            if bg == Color32::TRANSPARENT {
+                pal.hover
+            } else {
+                ui_kit::lerp_color(bg, pal.accent_tint, 0.35)
+            }
+        } else {
+            bg
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 9.5, fill);
+        }
+        ui_icons::draw_mono(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(rect.left() + 10.5, rect.center().y), Vec2::splat(11.5)),
+            ui_icons::Icon::Revision,
+            fg,
+        );
+        let text_pos = Align2::LEFT_CENTER
+            .anchor_size(egui::pos2(rect.left() + 20.0, rect.center().y), galley.size())
+            .min;
+        ui.painter()
+            .galley_with_override_text_color(text_pos, galley, fg);
+        ui_kit::a11y_name(&resp, &label, true, Some(self.app.backup_center.open));
+        ui_kit::focus_ring(ui, &resp, rect, 9.5);
+        if resp.on_hover_text(tip).clicked() {
+            self.open_backup_center(Some(target_tab));
+        }
+    }
+
+    /// 执行本地备份中心发回的宿主级副作用（保持备份中心模块对 `SheetApp` 零耦合）。
+    fn apply_backup_host_effects(
+        &mut self,
+        ctx: &egui::Context,
+        effects: Vec<backup_center::BackupHostEffect>,
+    ) {
+        use backup_center::BackupHostEffect;
+        for effect in effects {
+            match effect {
+                BackupHostEffect::StatusMessage(msg) => {
+                    self.status = msg;
+                }
+                BackupHostEffect::SavePrefs(new_settings) => {
+                    backup_center::apply_settings_to_prefs(&mut self.app.prefs, &new_settings);
+                    self.app.prefs.save();
+                    self.app.backup_center.set_feedback("备份设置已保存", false);
+                    ctx.request_repaint();
+                }
+                BackupHostEffect::OpenNewTab {
+                    title,
+                    snap_id: _,
+                    book,
+                } => {
+                    let banner = NoticeBanner {
+                        level: NoticeLevel::Info,
+                        title: format!("已在新标签打开历史备份副本「{title}」"),
+                        detail: "当前为脱离原路径的独立副本，查看或编辑后可点击「另存为」保存到正式路径。".into(),
+                        actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                        tag: Some("backup_copy"),
+                        target_doc_uid: None,
+                    };
+                    doc_io::tabs::open_detached_workbook_in_new_tab(
+                        self,
+                        *book,
+                        format!("已打开历史备份副本：{title}"),
+                        Some(banner),
+                    );
+                }
+                BackupHostEffect::RestoreReloadOnDisk {
+                    doc_uid,
+                    path,
+                    pre_restore_snap_id: _,
+                    password,
+                } => {
+                    recovery::remove_for_doc(doc_uid);
+                    if self.doc_uid == doc_uid {
+                        if let Some(pw) = password {
+                            self.detach_session_for_navigation();
+                            self.doc.collab.room_password.clear();
+                            self.doc.collab.collab_ui_cache = None;
+                            self.doc.collab.collab_ui_probe_rx = None;
+                            self.doc.collab.collab_ui_probe_path = None;
+                            self.workspace.has_open_workbook = true;
+                            self.workspace.show_start = false;
+                            self.app.recent_cache = None;
+                            doc_io::open::open_path_with_password_inner(self, path, pw, true);
+                        } else {
+                            self.open_path(path);
+                        }
+                        self.set_notice(NoticeBanner {
+                            level: NoticeLevel::Info,
+                            title: "已恢复至选定的历史快照".into(),
+                            detail: "恢复前已自动在本地备份中心保存一份「恢复前保护」快照，可随时回退。".into(),
+                            actions: Vec::new(),
+                            tag: Some("backup_restored"),
+                            target_doc_uid: None,
+                        });
+                    } else {
+                        self.status = "历史快照已写回磁盘（恢复前保护快照已保存）".into();
+                    }
+                    self.app.backup_center.mark_needs_refresh();
+                }
+                BackupHostEffect::RestoreReplaceInMemory {
+                    doc_uid,
+                    book,
+                    pre_restore_snap_id: _,
+                } => {
+                    recovery::remove_for_doc(doc_uid);
+                    if self.doc_uid == doc_uid {
+                        let banner = NoticeBanner {
+                            level: NoticeLevel::Info,
+                            title: "已恢复至选定的历史快照".into(),
+                            detail: "恢复前已自动在本地备份中心保存一份「恢复前保护」快照，可随时回退。".into(),
+                            actions: Vec::new(),
+                            tag: Some("backup_restored"),
+                            target_doc_uid: Some(doc_uid),
+                        };
+                        doc_io::tabs::replace_active_workbook_with_restored(
+                            self,
+                            *book,
+                            "已恢复至历史快照（已自动保存恢复前保护快照）".into(),
+                            Some(banner),
+                        );
+                        self.finish_post_mutation_effects(
+                            &sheetcore::tx::RecalcScope::Full,
+                            false,
+                            true,
+                            true,
+                            None,
+                        );
+                    }
+                    self.app.backup_center.mark_needs_refresh();
+                }
+                BackupHostEffect::RecoverCrashDraft { token, password } => {
+                    if self.app.recovery_open.is_some() {
+                        self.app.backup_center.set_feedback("正在加载另一份恢复草稿，请稍候", true);
+                        continue;
+                    }
+                    let Some(entry) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .find(|e| e.token == token)
+                        .cloned()
+                    else {
+                        self.app.backup_center.set_feedback("未找到对应的恢复草稿，可能已被清理", true);
+                        continue;
+                    };
+                    match recovery::PendingRestore::start(entry, password, ctx.clone()) {
+                        Ok(pending) => {
+                            self.app.recovery_open = Some(pending);
+                            self.app.backup_center.set_pending_crash_restore(true);
+                            self.app.backup_center.close_window();
+                            self.status = "正在加载异常恢复草稿…".into();
+                        }
+                        Err(err) => {
+                            self.app.backup_center.set_feedback(
+                                format!("无法启动异常恢复线程：{err}"),
+                                true,
+                            );
+                        }
+                    }
+                }
+                BackupHostEffect::DeleteCrashDraft { token } => {
+                    if let Some(pos) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .position(|e| e.token == token)
+                    {
+                        let entry = self.app.recovery_orphans.remove(pos);
+                        recovery::remove_entry(&entry);
+                        if self.app.recovery_orphans.is_empty() {
+                            self.clear_notice_tag("recovery");
+                        }
+                        self.app.backup_center.set_feedback("已删除指定的异常退出草稿", false);
+                    }
+                }
+                BackupHostEffect::ClearAllCrashDrafts => {
+                    for entry in self.app.recovery_orphans.drain(..) {
+                        recovery::remove_entry(&entry);
+                    }
+                    self.clear_notice_tag("recovery");
+                    self.app.backup_center.set_feedback("已清空全部异常退出草稿", false);
+                }
+                BackupHostEffect::RequestManualBackup { note } => {
+                    self.trigger_manual_backup_now(note);
+                }
+                BackupHostEffect::RequestRestoreCurrent {
+                    doc_id,
+                    snap_id,
+                    password,
+                } => {
+                    if !self.workspace.has_open_workbook {
+                        self.app.backup_center.set_feedback("当前没有已打开的工作簿可恢复", true);
+                        continue;
+                    }
+                    if self.net.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前处于局域网协作会话，禁止直接覆盖恢复；请先退出协作或改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前文档正在执行保存、打开或透视表刷新任务，请稍后再恢复",
+                            true,
+                        );
+                        continue;
+                    }
+                    if !self.finish_pending_edit() {
+                        self.app.backup_center.set_feedback("请先完成或取消当前单元格编辑后再恢复", true);
+                        continue;
+                    }
+                    let title = self.tab_title(self.workspace.active_tab);
+                    let effective_pw = password
+                        .or_else(|| self.wb.encryption.as_ref().map(|e| e.password.clone()));
+                    self.app.backup_center.dispatch_restore_to_current(
+                        Some(ctx),
+                        self.doc_uid,
+                        title,
+                        &self.wb,
+                        doc_id,
+                        snap_id,
+                        effective_pw,
+                    );
+                }
+                BackupHostEffect::RequestExportSnapshot {
+                    doc_id,
+                    snap_id,
+                    is_legacy_clv,
+                    suggested_name,
+                } => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(&suggested_name)
+                        .save_file()
+                    {
+                        self.app.backup_center.dispatch_export_snapshot(
+                            Some(ctx),
+                            doc_id,
+                            snap_id,
+                            is_legacy_clv,
+                            dest,
+                        );
+                    }
+                }
+                BackupHostEffect::RequestExportCrashDraft {
+                    token,
+                    suggested_name,
+                } => {
+                    let Some(entry) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .find(|e| e.token == token)
+                        .cloned()
+                    else {
+                        self.app.backup_center.set_feedback("未找到对应的异常恢复草稿", true);
+                        continue;
+                    };
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(&suggested_name)
+                        .save_file()
+                    {
+                        self.app.backup_center.dispatch_export_crash_draft(
+                            Some(ctx),
+                            &entry,
+                            dest,
+                        );
+                    }
+                }
+                BackupHostEffect::OpenBackupFolder(root) => {
+                    if let Err(err) = backup_center::open_folder_in_explorer(&root) {
+                        self.app.backup_center.set_feedback(err, true);
+                    }
+                }
+            }
+        }
+    }
+
     fn poll_bg_panic(&mut self) {
         if let Ok(mut slot) = BG_PANIC_NOTICE.lock() {
             if let Some(msg) = slot.take() {
@@ -3641,7 +4172,7 @@ impl SheetApp {
                     }
                 }
                 NoticeAction::OpenRecovery => {
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                 }
                 NoticeAction::RestartForUpdate => {
                     if doc_io::tabs::can_manual_restart_after_update(self) {
@@ -11114,14 +11645,22 @@ impl SheetApp {
                     self.dialogs.collab_chart_app.options_dlg_open = true;
                     close = true;
                 }
+                backstage_ui::BackstageAction::OpenBackupCenter => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CurrentDoc));
+                    close = true;
+                }
+                backstage_ui::BackstageAction::BackupNow => {
+                    self.trigger_manual_backup_now(String::new());
+                    close = true;
+                }
                 backstage_ui::BackstageAction::OpenVersionHistory => {
                     if let Some(path) = self.wb.path.clone() {
                         self.open_version_history_sidebar(ctx, &path);
                     }
                 }
                 backstage_ui::BackstageAction::OpenRecovery => {
-                    self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
+                    close = true;
                 }
                 backstage_ui::BackstageAction::SaveAs => self.save(true),
                 backstage_ui::BackstageAction::ExportPdf => self.export_pdf_dialog(),
@@ -11226,9 +11765,11 @@ impl SheetApp {
                 backstage_ui::OptionsAction::RegisterFileAssoc => {
                     self.register_file_association(true);
                 }
+                backstage_ui::OptionsAction::OpenBackupCenter => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::Settings));
+                }
                 backstage_ui::OptionsAction::OpenRecovery => {
-                    self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                 }
                 backstage_ui::OptionsAction::OpenVersionHistory => {
                     if let Some(path) = self.wb.path.clone() {
@@ -12774,10 +13315,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                 has_open_workbook: self.workspace.has_open_workbook,
                 modal_blocking_escape: self.chrome.dialog_modal
                     || ui_kit::is_dialog_blocking(ui.ctx())
+                    || self.app.backup_center.open
                     || self.dialogs.collab_chart_app.options_dlg_open
                     || self.dialogs.collab_chart_app.about_open
                     || self.dialogs.collab_chart_app.help_open
                     || self.dialogs.collab_chart_app.profile_open,
+                crash_draft_count: self.app.recovery_orphans.len(),
                 home_query: &mut self.app.home_query,
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
@@ -12792,6 +13335,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                 home_page::HomePageAction::OpenOptions => {
                     self.dialogs.collab_chart_app.options_dlg_tab = 0;
                     self.dialogs.collab_chart_app.options_dlg_open = true;
+                }
+                home_page::HomePageAction::OpenBackupCenter => {
+                    self.open_backup_center(None);
                 }
                 home_page::HomePageAction::TogglePin(p) => {
                     recent::toggle_pin(&p);
@@ -13941,6 +14487,7 @@ impl SheetApp {
     fn has_any_non_grid_overlay(&self) -> bool {
         self.workspace.show_start
             || self.app.backstage
+            || self.app.backup_center.open
             || self.chrome.dialog_modal
             || self.dialogs.page_setup.print_preview
             || self.chrome.palette_open
@@ -14572,6 +15119,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context) { SheetApp::set_zoom_interactive(self, zoom, ctx); }
     fn toggle_spotlight(&mut self) { SheetApp::toggle_spotlight(self); }
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_audit_status_pill(self, ui); }
+    fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_backup_status_pill(self, ui); }
+    fn tick_backup_center(&mut self, ctx: &egui::Context) { SheetApp::tick_backup_center(self, ctx); }
+    fn draw_backup_center(&mut self, ctx: &egui::Context) { SheetApp::draw_backup_center(self, ctx); }
     fn is_biff8_compat_inplace_open(&self, diag: &sheetcore::xlsx::LoadDiag) -> bool {
         SheetApp::is_biff8_compat_inplace_open(&self.wb, diag)
     }
@@ -16825,6 +17375,9 @@ impl doc_io::DocIoHost for SheetApp {
     fn release_lock(&mut self) { SheetApp::release_lock(self); }
     fn open_resign_dialog(&mut self) { SheetApp::open_resign_dialog(self); }
     fn poll_history_warnings(&mut self) { SheetApp::poll_history_warnings(self); }
+    fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf) {
+        SheetApp::on_backup_doc_saved(self, doc_uid, old_path, new_path);
+    }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }
 

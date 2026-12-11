@@ -416,6 +416,9 @@ pub(crate) trait FramePipelineHost {
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context);
     fn toggle_spotlight(&mut self);
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui);
+    fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui);
+    fn tick_backup_center(&mut self, ctx: &egui::Context);
+    fn draw_backup_center(&mut self, ctx: &egui::Context);
     fn is_biff8_compat_inplace_open(&self, diag: &sheetcore::xlsx::LoadDiag) -> bool;
     fn conflict_drafts_button_label(&self) -> String;
     fn copy_cancelled_offline_drafts_to_clipboard(&mut self);
@@ -2072,6 +2075,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         }
     }
     host.run_phase1_async_polls(ctx);
+    host.tick_backup_center(ctx);
     {
         let r = host.ctx();
         // 有 dump 待写时也要保持刷新，否则窗口静止就永远等不到那一帧
@@ -2089,7 +2093,12 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                         || doc.core.tasks.busy
             )
         });
-        if r.tasks.busy || r.tasks.saving.is_some() || r.tasks.csv_export.is_some() || parked_busy {
+        if r.tasks.busy
+            || r.tasks.saving.is_some()
+            || r.tasks.csv_export.is_some()
+            || parked_busy
+            || r.app.backup_center.is_busy()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -2143,6 +2152,7 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
     };
     host.run_phase2_pivot_dialogs(ctx, show_slicers);
     host.run_phase2_tool_and_overlay_dialogs(ctx);
+    host.draw_backup_center(ctx);
 }
 
 // ============================================================================
@@ -4691,6 +4701,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         host.toggle_spotlight();
                     }
                     host.draw_audit_status_pill(ui);
+                    host.draw_backup_status_pill(ui);
                     let links_len = host.ctx().wb.links.len();
                     if links_len > 0 {
                         ui.add_space(8.0);

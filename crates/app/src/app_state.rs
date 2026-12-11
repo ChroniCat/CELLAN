@@ -538,6 +538,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recovery_pw: Option<(String, String, String)>,
     pub(crate) recovery_open: Option<recovery::PendingRestore>,
     pub(crate) version_history: version_history::HistoryPanel,
+    /// 本地增量备份中心运行态（后台线程、目录缓存、定时调度与弹窗局部交互态）
+    pub(crate) backup_center: crate::backup_center::BackupCenterState,
     /// 外部链接后台全自动监控状态
     pub(crate) xlink_last_check: Option<Instant>,
     pub(crate) xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,

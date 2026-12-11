@@ -99,6 +99,23 @@ impl SheetApp {
                     });
                 }
             }
+            "OpenBackupCenter" => {
+                st.checked = self.app.backup_center.open;
+            }
+            "BackupNow" => {
+                st.enabled = !self.app.backup_center.is_busy()
+                    && !self.tasks.has_io()
+                    && !self.workspace.show_start;
+                if !st.enabled {
+                    st.tip = Some(
+                        crate::i18n::pick(
+                            "正在执行备份或文档读写任务，请稍候",
+                            "Backup or file task in progress, please wait",
+                        )
+                        .into(),
+                    );
+                }
+            }
             "Font" => {
                 st.text = Some(if cur.font.is_empty() {
                     "默认".to_string()
@@ -773,6 +790,8 @@ impl SheetApp {
             "FileOpen" => self.open(),
             "FileSave" => self.save(false),
             "FileSaveAs" => self.save(true),
+            "OpenBackupCenter" => self.open_backup_center(None),
+            "BackupNow" => self.trigger_manual_backup_now(String::new()),
             "PrintPreview" => {
                 self.dialogs.page_setup.preview_page = 0;
                 self.dialogs.page_setup.print_preview = true;

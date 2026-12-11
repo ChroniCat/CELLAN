@@ -1,0 +1,1155 @@
+//! 本地备份中心专用后台线程（`cellan-backup`）。
+//!
+//! 职责：
+//! - 串行化访问本地加密去重备份库（`sheetcore::backup::vault::Vault`），避免磁盘 I/O 与大工作簿序列化阻塞 UI 线程；
+//! - 支持手动备份、定时增量备份、保存后入库与未命名工作簿 `rekey_untitled` 谱系迁移；
+//! - 支持快照内联 6×5 表格预览（经 `format_cell_display` 预格式化）、新标签副本加载、恢复前强制保护快照与原地替换、另存导出、收藏/删除、配额清理与索引校验重建；
+//! - 只读桥接旧版 `%LOCALAPPDATA%\CELLAN\versions\*.clv` 历史版本，确保升级后旧版本仍可预览、打开与导出。
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use sheetcore::Workbook;
+use sheetcore::backup::timeline;
+use sheetcore::backup::vault::{
+    BackupTrigger, CaptureFileRequest, CaptureOutcome, CaptureWorkbookRequest, DocCatalogEntry,
+    DocKey, RetentionPolicy, RetentionReport, SnapshotMeta, SnapshotPreview, Vault, VaultError,
+    VaultStats,
+};
+
+use super::types::{
+    BackupDocItem, BackupSnapshotItem, PreviewGridData, SnapshotTriggerKind, VaultUsageView,
+};
+
+/// 后台线程接收的工作指令。
+pub(crate) enum BackupWorkerCmd {
+    CaptureWorkbook {
+        doc_uid: u64,
+        fingerprint: u64,
+        book: Box<Workbook>,
+        req: CaptureWorkbookRequest,
+        policy: Option<RetentionPolicy>,
+        manual: bool,
+    },
+    RekeyAndCaptureSaved {
+        untitled_uid: u64,
+        old_path: Option<PathBuf>,
+        new_path: PathBuf,
+        title: String,
+        capture_on_save: bool,
+        policy: RetentionPolicy,
+    },
+    RefreshCatalog {
+        active_doc_id: Option<String>,
+        active_path: Option<PathBuf>,
+        selected_doc_id: Option<String>,
+        policy: RetentionPolicy,
+    },
+    LoadDocSnapshots {
+        doc_id: String,
+        original_path: Option<PathBuf>,
+    },
+    PreviewSnapshot {
+        doc_id: String,
+        snap_id: String,
+        password: Option<String>,
+        legacy: Option<(PathBuf, timeline::Version)>,
+    },
+    OpenAsNewTab {
+        doc_id: String,
+        snap_id: String,
+        title: String,
+        password: Option<String>,
+        legacy: Option<(PathBuf, timeline::Version)>,
+    },
+    RestoreToCurrentDoc {
+        current_doc_uid: u64,
+        current_doc_key: DocKey,
+        current_title: String,
+        current_path: Option<PathBuf>,
+        current_book: Box<Workbook>,
+        target_doc_id: String,
+        target_snap_id: String,
+        password: Option<String>,
+    },
+    ExportSnapshot {
+        doc_id: String,
+        snap_id: String,
+        dest: PathBuf,
+        legacy: Option<timeline::Version>,
+    },
+    ExportCrashDraft {
+        source_path: PathBuf,
+        dest: PathBuf,
+    },
+    SetPinned {
+        doc_id: String,
+        snap_id: String,
+        pinned: bool,
+    },
+    DeleteSnapshot {
+        doc_id: String,
+        snap_id: String,
+    },
+    CleanupExpired {
+        policy: RetentionPolicy,
+    },
+    VerifyAndRebuildCatalog,
+}
+
+/// 恢复至当前文档的后台完成载荷。
+pub(crate) enum RestorePayload {
+    /// 原文件已通过原子替换写回磁盘，由宿主通过标准打开管线重新加载。
+    ReloadOnDisk {
+        doc_uid: u64,
+        path: PathBuf,
+        #[allow(dead_code)]
+        pre_restore_snap_id: String,
+        password: Option<String>,
+    },
+    /// 未命名文档或扩展名变化：已验证并脱离临时路径，由宿主原地安装。
+    ReplaceInMemory {
+        doc_uid: u64,
+        book: Box<Workbook>,
+        #[allow(dead_code)]
+        pre_restore_snap_id: String,
+    },
+}
+
+/// 加载历史快照时的结构化错误（区分密码缺失/错误与普通 I/O 错误）。
+pub(crate) enum LoadSnapError {
+    NeedsPassword,
+    WrongPassword(String),
+    Other(String),
+}
+
+/// 后台线程回传给 UI 的结构化结果。
+pub(crate) enum BackupWorkerResult {
+    CapturedWorkbook {
+        doc_uid: u64,
+        fingerprint: u64,
+        manual: bool,
+        outcome: Result<CaptureOutcome, String>,
+    },
+    SavedDocCaptured {
+        rekeyed_doc_id: Option<String>,
+        outcome: Result<Option<CaptureOutcome>, String>,
+    },
+    CatalogLoaded {
+        docs: Vec<BackupDocItem>,
+        current_doc_id: Option<String>,
+        current_snaps: Vec<BackupSnapshotItem>,
+        current_legacy: Vec<(String, PathBuf, timeline::Version)>,
+        selected_doc_id: Option<String>,
+        selected_snaps: Vec<BackupSnapshotItem>,
+        selected_legacy: Vec<(String, PathBuf, timeline::Version)>,
+        usage: VaultUsageView,
+        error: Option<String>,
+    },
+    DocSnapshotsLoaded {
+        doc_id: String,
+        snaps: Vec<BackupSnapshotItem>,
+        legacy: Vec<(String, PathBuf, timeline::Version)>,
+        error: Option<String>,
+    },
+    PreviewLoaded(PreviewGridData),
+    OpenAsNewTabReady {
+        doc_id: String,
+        snap_id: String,
+        title: String,
+        result: Result<Box<Workbook>, LoadSnapError>,
+    },
+    RestoreToCurrentReady {
+        doc_id: String,
+        snap_id: String,
+        result: Result<RestorePayload, LoadSnapError>,
+    },
+    ExportDone {
+        dest: PathBuf,
+        result: Result<(), String>,
+    },
+    PinUpdated {
+        result: Result<SnapshotMeta, String>,
+    },
+    Deleted {
+        doc_id: String,
+        snap_id: String,
+        result: Result<(), String>,
+    },
+    CleanupDone {
+        result: Result<RetentionReport, String>,
+    },
+    VerifyRebuildDone {
+        result: Result<(VaultStats, usize, usize), String>,
+    },
+    WorkerPanicked {
+        capture_doc_uid: Option<u64>,
+        message: String,
+    },
+}
+
+/// 本地备份中心后台工作线程句柄。
+pub(crate) struct BackupWorker {
+    tx: Sender<BackupWorkerCmd>,
+    rx: Receiver<BackupWorkerResult>,
+    wake_slot: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl BackupWorker {
+    pub(crate) fn spawn(root: PathBuf, wake: Option<egui::Context>) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<BackupWorkerCmd>();
+        let (res_tx, res_rx) = mpsc::channel::<BackupWorkerResult>();
+        let wake_slot = Arc::new(Mutex::new(wake));
+        let wake_bg = wake_slot.clone();
+        let builder = std::thread::Builder::new().name("cellan-backup".into());
+        let spawned = builder.spawn(move || {
+            worker_loop(root, cmd_rx, res_tx, wake_bg);
+        });
+        if let Err(err) = spawned {
+            eprintln!("[backup_center] failed to spawn worker thread: {err}");
+        }
+        Self {
+            tx: cmd_tx,
+            rx: res_rx,
+            wake_slot,
+        }
+    }
+
+    pub(crate) fn bind_wake(&self, ctx: &egui::Context) {
+        if let Ok(mut guard) = self.wake_slot.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+    }
+
+    pub(crate) fn send(&self, cmd: BackupWorkerCmd) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+
+    pub(crate) fn drain_results(&self) -> Vec<BackupWorkerResult> {
+        let mut out = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            out.push(item);
+        }
+        out
+    }
+}
+
+fn worker_loop(
+    root: PathBuf,
+    cmd_rx: Receiver<BackupWorkerCmd>,
+    res_tx: Sender<BackupWorkerResult>,
+    wake_slot: Arc<Mutex<Option<egui::Context>>>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        let capture_doc_uid = match &cmd {
+            BackupWorkerCmd::CaptureWorkbook { doc_uid, .. } => Some(*doc_uid),
+            _ => None,
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_cmd(&root, cmd)
+        }));
+        let msg = match res {
+            Ok(out) => out,
+            Err(_) => BackupWorkerResult::WorkerPanicked {
+                capture_doc_uid,
+                message: "本地备份后台任务异常中断，请重试".into(),
+            },
+        };
+        let _ = res_tx.send(msg);
+        crate::recalc_sched::collect_current_thread_heap_light();
+        if let Ok(guard) = wake_slot.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn handle_cmd(root: &Path, cmd: BackupWorkerCmd) -> BackupWorkerResult {
+    match cmd {
+        BackupWorkerCmd::CaptureWorkbook {
+            doc_uid,
+            fingerprint,
+            book,
+            req,
+            policy,
+            manual,
+        } => {
+            let outcome = (|| -> Result<CaptureOutcome, String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let out = vault
+                    .capture_workbook(&book, req)
+                    .map_err(|e| e.to_string())?;
+                if let Some(pol) = policy.as_ref() {
+                    let _ = vault.enforce_retention(pol);
+                }
+                Ok(out)
+            })();
+            BackupWorkerResult::CapturedWorkbook {
+                doc_uid,
+                fingerprint,
+                manual,
+                outcome,
+            }
+        }
+        BackupWorkerCmd::RekeyAndCaptureSaved {
+            untitled_uid,
+            old_path,
+            new_path,
+            title,
+            capture_on_save,
+            policy,
+        } => {
+            let mut rekeyed_doc_id = None;
+            let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                if old_path.is_none() {
+                    if let Ok(Some(new_id)) =
+                        vault.rekey_untitled(&untitled_uid.to_string(), &new_path, &title)
+                    {
+                        rekeyed_doc_id = Some(new_id);
+                    }
+                }
+                if !capture_on_save || !new_path.is_file() {
+                    return Ok(None);
+                }
+                let ext = new_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let norm = sheetcore::backup::vault::normalize_doc_path(&new_path);
+                let req = CaptureFileRequest {
+                    source_path: new_path.clone(),
+                    doc_key: DocKey::Path(norm),
+                    title: title.clone(),
+                    original_path: Some(new_path),
+                    ext,
+                    trigger: BackupTrigger::PostSave,
+                    note: String::new(),
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_names: Vec::new(),
+                };
+                let out = vault.capture_file(req).map_err(|e| e.to_string())?;
+                let _ = vault.enforce_retention(&policy);
+                Ok(Some(out))
+            })();
+            BackupWorkerResult::SavedDocCaptured {
+                rekeyed_doc_id,
+                outcome,
+            }
+        }
+        BackupWorkerCmd::RefreshCatalog {
+            active_doc_id,
+            active_path,
+            selected_doc_id,
+            policy,
+        } => {
+            let backup_dir_display = root.display().to_string();
+            let vault = match Vault::open(root.to_path_buf()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return BackupWorkerResult::CatalogLoaded {
+                        docs: Vec::new(),
+                        current_doc_id: active_doc_id,
+                        current_snaps: Vec::new(),
+                        current_legacy: Vec::new(),
+                        selected_doc_id,
+                        selected_snaps: Vec::new(),
+                        selected_legacy: Vec::new(),
+                        usage: VaultUsageView {
+                            quota_bytes: policy.max_total_bytes,
+                            backup_dir_display,
+                            ..Default::default()
+                        },
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+            let docs_raw = match vault.list_docs() {
+                Ok(d) => d,
+                Err(err) => {
+                    return BackupWorkerResult::CatalogLoaded {
+                        docs: Vec::new(),
+                        current_doc_id: active_doc_id,
+                        current_snaps: Vec::new(),
+                        current_legacy: Vec::new(),
+                        selected_doc_id,
+                        selected_snaps: Vec::new(),
+                        selected_legacy: Vec::new(),
+                        usage: VaultUsageView {
+                            quota_bytes: policy.max_total_bytes,
+                            backup_dir_display,
+                            ..Default::default()
+                        },
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+            let stats = vault.stats().unwrap_or_default();
+            let docs: Vec<BackupDocItem> = docs_raw
+                .iter()
+                .map(|entry| map_doc_item(entry, active_doc_id.as_deref()))
+                .collect();
+
+            let (current_snaps, current_legacy) = match active_doc_id.as_deref() {
+                Some(doc_id) => {
+                    load_doc_snaps_with_legacy(&vault, doc_id, active_path.as_deref())
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+
+            let effective_selected = selected_doc_id
+                .filter(|id| docs.iter().any(|d| &d.doc_id == id))
+                .or_else(|| docs.first().map(|d| d.doc_id.clone()));
+
+            let (selected_snaps, selected_legacy) = match effective_selected.as_deref() {
+                Some(doc_id) if active_doc_id.as_deref() == Some(doc_id) => {
+                    (current_snaps.clone(), current_legacy.clone())
+                }
+                Some(doc_id) => {
+                    let orig = docs
+                        .iter()
+                        .find(|d| d.doc_id == doc_id)
+                        .and_then(|d| d.original_path.as_deref())
+                        .map(PathBuf::from);
+                    load_doc_snaps_with_legacy(&vault, doc_id, orig.as_deref())
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+
+            let usage = map_usage_view(&stats, policy.max_total_bytes, backup_dir_display);
+            BackupWorkerResult::CatalogLoaded {
+                docs,
+                current_doc_id: active_doc_id,
+                current_snaps,
+                current_legacy,
+                selected_doc_id: effective_selected,
+                selected_snaps,
+                selected_legacy,
+                usage,
+                error: None,
+            }
+        }
+        BackupWorkerCmd::LoadDocSnapshots {
+            doc_id,
+            original_path,
+        } => match Vault::open(root.to_path_buf()) {
+            Ok(vault) => {
+                let (snaps, legacy) =
+                    load_doc_snaps_with_legacy(&vault, &doc_id, original_path.as_deref());
+                BackupWorkerResult::DocSnapshotsLoaded {
+                    doc_id,
+                    snaps,
+                    legacy,
+                    error: None,
+                }
+            }
+            Err(err) => BackupWorkerResult::DocSnapshotsLoaded {
+                doc_id,
+                snaps: Vec::new(),
+                legacy: Vec::new(),
+                error: Some(err.to_string()),
+            },
+        },
+        BackupWorkerCmd::PreviewSnapshot {
+            doc_id,
+            snap_id,
+            password,
+            legacy,
+        } => {
+            if let Some((original, version)) = legacy {
+                return BackupWorkerResult::PreviewLoaded(preview_legacy_version(
+                    &doc_id,
+                    &snap_id,
+                    &original,
+                    &version,
+                    password.as_deref(),
+                ));
+            }
+            let preview = match Vault::open(root.to_path_buf()) {
+                Ok(vault) => match vault.preview_snapshot(&doc_id, &snap_id, password.as_deref(), 6, 5) {
+                    Ok(sp) => map_snapshot_preview(sp),
+                    Err(VaultError::NeedsPassword) => PreviewGridData {
+                        doc_id,
+                        snap_id,
+                        needs_password: true,
+                        ..Default::default()
+                    },
+                    Err(VaultError::WrongPassword) => PreviewGridData {
+                        doc_id,
+                        snap_id,
+                        needs_password: true,
+                        error: Some("打开密码不正确，请重新输入".into()),
+                        ..Default::default()
+                    },
+                    Err(err) => PreviewGridData {
+                        doc_id,
+                        snap_id,
+                        error: Some(err.to_string()),
+                        ..Default::default()
+                    },
+                },
+                Err(err) => PreviewGridData {
+                    doc_id,
+                    snap_id,
+                    error: Some(err.to_string()),
+                    ..Default::default()
+                },
+            };
+            BackupWorkerResult::PreviewLoaded(preview)
+        }
+        BackupWorkerCmd::OpenAsNewTab {
+            doc_id,
+            snap_id,
+            title,
+            password,
+            legacy,
+        } => {
+            let result = if let Some((original, version)) = legacy {
+                load_legacy_detached(&original, &version, password.as_deref())
+            } else {
+                (|| -> Result<Box<Workbook>, LoadSnapError> {
+                    let vault = Vault::open(root.to_path_buf())
+                        .map_err(|e| LoadSnapError::Other(e.to_string()))?;
+                    let mat = vault
+                        .materialize_to_temp(&doc_id, &snap_id)
+                        .map_err(|e| LoadSnapError::Other(e.to_string()))?;
+                    load_verified_detached(mat.path(), password.as_deref())
+                })()
+            };
+            BackupWorkerResult::OpenAsNewTabReady {
+                doc_id,
+                snap_id,
+                title,
+                result,
+            }
+        }
+        BackupWorkerCmd::RestoreToCurrentDoc {
+            current_doc_uid,
+            current_doc_key,
+            current_title,
+            current_path,
+            current_book,
+            target_doc_id,
+            target_snap_id,
+            password,
+        } => {
+            let doc_id_out = target_doc_id.clone();
+            let snap_id_out = target_snap_id.clone();
+            let result = (|| -> Result<RestorePayload, LoadSnapError> {
+                let vault = Vault::open(root.to_path_buf())
+                    .map_err(|e| LoadSnapError::Other(e.to_string()))?;
+                // 先校验目标快照可物化并能正常解密/读取（避免因缺密码白白产生无意义的恢复前快照）
+                let mat = vault
+                    .materialize_to_temp(&target_doc_id, &target_snap_id)
+                    .map_err(|e| LoadSnapError::Other(format!("无法提取历史快照：{e}")))?;
+                let loaded = load_verified_detached(mat.path(), password.as_deref())?;
+                let verified_pw = if sheetcore::crypto::needs_password(mat.path()) {
+                    password.filter(|p| !p.is_empty())
+                } else {
+                    None
+                };
+
+                // 强制先为当前文档落盘一份恢复前保护快照，失败则立即中止恢复！
+                let cur_ext = current_path
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+                let pre_req = CaptureWorkbookRequest {
+                    doc_key: current_doc_key,
+                    title: current_title,
+                    original_path: current_path.clone(),
+                    ext: cur_ext,
+                    trigger: BackupTrigger::PreRestore,
+                    note: "恢复前自动保护".into(),
+                };
+                let pre_outcome = vault
+                    .capture_workbook(&current_book, pre_req)
+                    .map_err(|e| {
+                        LoadSnapError::Other(format!("恢复前自动保护快照写入失败，已取消恢复：{e}"))
+                    })?;
+                let pre_restore_snap_id = pre_outcome.meta().snap_id.clone();
+
+                // 若当前文档已保存到磁盘且扩展名一致，则原子替换目标文件后由宿主走标准重载管线
+                if let Some(dest) = current_path {
+                    let dest_ext = dest
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let snap_ext = mat.meta().ext.to_ascii_lowercase();
+                    if !dest_ext.is_empty() && dest_ext == snap_ext {
+                        atomic_copy_replace(mat.path(), &dest).map_err(|e| {
+                            LoadSnapError::Other(format!(
+                                "无法覆盖写入原文件（可能被其他程序占用，已保留恢复前保护快照）：{e}"
+                            ))
+                        })?;
+                        return Ok(RestorePayload::ReloadOnDisk {
+                            doc_uid: current_doc_uid,
+                            path: dest,
+                            pre_restore_snap_id,
+                            password: verified_pw,
+                        });
+                    }
+                }
+                Ok(RestorePayload::ReplaceInMemory {
+                    doc_uid: current_doc_uid,
+                    book: loaded,
+                    pre_restore_snap_id,
+                })
+            })();
+            BackupWorkerResult::RestoreToCurrentReady {
+                doc_id: doc_id_out,
+                snap_id: snap_id_out,
+                result,
+            }
+        }
+        BackupWorkerCmd::ExportSnapshot {
+            doc_id,
+            snap_id,
+            dest,
+            legacy,
+        } => {
+            let result = if let Some(version) = legacy {
+                version.export_new(&dest).map_err(|e| format!("{e:#}"))
+            } else {
+                (|| -> Result<(), String> {
+                    let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                    vault
+                        .export_snapshot(&doc_id, &snap_id, &dest)
+                        .map_err(|e| e.to_string())
+                })()
+            };
+            BackupWorkerResult::ExportDone { dest, result }
+        }
+        BackupWorkerCmd::ExportCrashDraft { source_path, dest } => {
+            let result = export_new_file_safe(&source_path, &dest);
+            BackupWorkerResult::ExportDone { dest, result }
+        }
+        BackupWorkerCmd::SetPinned {
+            doc_id,
+            snap_id,
+            pinned,
+        } => {
+            let result = (|| -> Result<SnapshotMeta, String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                vault
+                    .set_pinned(&doc_id, &snap_id, pinned)
+                    .map_err(|e| e.to_string())
+            })();
+            BackupWorkerResult::PinUpdated { result }
+        }
+        BackupWorkerCmd::DeleteSnapshot { doc_id, snap_id } => {
+            let result = (|| -> Result<(), String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                vault
+                    .delete_snapshot(&doc_id, &snap_id)
+                    .map_err(|e| e.to_string())?;
+                let _ = vault.gc();
+                Ok(())
+            })();
+            BackupWorkerResult::Deleted {
+                doc_id,
+                snap_id,
+                result,
+            }
+        }
+        BackupWorkerCmd::CleanupExpired { policy } => {
+            let result = (|| -> Result<RetentionReport, String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                vault
+                    .enforce_retention(&policy)
+                    .map_err(|e| e.to_string())
+            })();
+            BackupWorkerResult::CleanupDone { result }
+        }
+        BackupWorkerCmd::VerifyAndRebuildCatalog => {
+            let result = (|| -> Result<(VaultStats, usize, usize), String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let stats = vault.rebuild_catalog().map_err(|e| e.to_string())?;
+                let docs = vault.list_docs().map_err(|e| e.to_string())?;
+                let mut checked = 0usize;
+                let mut corrupted = 0usize;
+                for doc in docs {
+                    if let Ok(snaps) = vault.list_snapshots(&doc.doc_id) {
+                        for snap in snaps {
+                            checked += 1;
+                            match vault.verify_snapshot(&doc.doc_id, &snap.snap_id) {
+                                Ok(rep) if rep.ok => {}
+                                _ => corrupted += 1,
+                            }
+                        }
+                    }
+                }
+                let _ = vault.gc();
+                Ok((stats, checked, corrupted))
+            })();
+            BackupWorkerResult::VerifyRebuildDone { result }
+        }
+    }
+}
+
+fn load_doc_snaps_with_legacy(
+    vault: &Vault,
+    doc_id: &str,
+    original_path: Option<&Path>,
+) -> (
+    Vec<BackupSnapshotItem>,
+    Vec<(String, PathBuf, timeline::Version)>,
+) {
+    let mut items: Vec<BackupSnapshotItem> = vault
+        .list_snapshots(doc_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(map_snapshot_item)
+        .collect();
+    let mut legacy_out = Vec::new();
+    if let (Some(orig), Some(legacy_root)) = (original_path, crate::version_history::storage_root())
+    {
+        if let Ok(versions) = timeline::list(&legacy_root, orig) {
+            let title = orig
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "工作簿".into());
+            let ext = orig
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("xlsx")
+                .to_ascii_lowercase();
+            for (idx, ver) in versions.into_iter().enumerate() {
+                let snap_id = format!("legacy:{idx}:{}", ver.stamp);
+                items.push(BackupSnapshotItem {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.clone(),
+                    title: title.clone(),
+                    ext: ext.clone(),
+                    trigger: SnapshotTriggerKind::LegacyVersion,
+                    created_unix_ms: 0,
+                    time_label: ver.stamp.clone(),
+                    pinned: false,
+                    note: "旧版历史版本（只读）".into(),
+                    logical_bytes: ver.bytes,
+                    added_bytes: ver.bytes,
+                    is_encrypted: false,
+                    is_signed: false,
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_count: 0,
+                    sheet_names: Vec::new(),
+                    is_legacy_clv: true,
+                    legacy_path: Some(orig.to_path_buf()),
+                    corrupted: false,
+                });
+                legacy_out.push((snap_id, orig.to_path_buf(), ver));
+            }
+        }
+    }
+    (items, legacy_out)
+}
+
+fn load_verified_detached(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Box<Workbook>, LoadSnapError> {
+    let mut loaded = if sheetcore::crypto::needs_password(path) {
+        let Some(pw) = password.filter(|p| !p.is_empty()) else {
+            return Err(LoadSnapError::NeedsPassword);
+        };
+        sheetcore::xlsx::load_with_password(path, pw)
+            .map_err(|e| LoadSnapError::WrongPassword(format!("打开密码不正确：{e:#}")))?
+    } else {
+        sheetcore::xlsx::load(path)
+            .map_err(|e| LoadSnapError::Other(format!("读取快照失败：{e:#}")))?
+    };
+    if loaded.load_incomplete {
+        return Err(LoadSnapError::Other("备份快照未能完整读取，已中止加载".into()));
+    }
+    sheetcore::xlsx::detach_as_base_package(&mut loaded, path)
+        .map_err(|e| LoadSnapError::Other(format!("无法分离临时备份包：{e:#}")))?;
+    Ok(Box::new(loaded))
+}
+
+fn load_legacy_detached(
+    original: &Path,
+    version: &timeline::Version,
+    password: Option<&str>,
+) -> Result<Box<Workbook>, LoadSnapError> {
+    let mut inner_err: Option<LoadSnapError> = None;
+    let res = version.preview(original, |path| match load_verified_detached(path, password) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) => {
+            inner_err = Some(e);
+            Ok(None)
+        }
+    });
+    if let Some(err) = inner_err {
+        return Err(err);
+    }
+    match res {
+        Ok(Some(b)) => Ok(b),
+        Ok(None) => Err(LoadSnapError::Other("读取旧版历史快照失败".into())),
+        Err(e) => Err(LoadSnapError::Other(format!("{e:#}"))),
+    }
+}
+
+fn preview_legacy_version(
+    doc_id: &str,
+    snap_id: &str,
+    original: &Path,
+    version: &timeline::Version,
+    password: Option<&str>,
+) -> PreviewGridData {
+    let res = version.preview(original, |path| {
+        let book = if sheetcore::crypto::needs_password(path) {
+            let Some(pw) = password.filter(|p| !p.is_empty()) else {
+                return Ok(PreviewGridData {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.to_owned(),
+                    needs_password: true,
+                    ..Default::default()
+                });
+            };
+            match sheetcore::xlsx::load_with_password(path, pw) {
+                Ok(b) => b,
+                Err(_) => {
+                    return Ok(PreviewGridData {
+                        doc_id: doc_id.to_owned(),
+                        snap_id: snap_id.to_owned(),
+                        needs_password: true,
+                        error: Some("打开密码不正确，请重新输入".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+        } else {
+            sheetcore::xlsx::load(path)?
+        };
+        let sheet_names: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
+        let active_sheet = sheet_names.first().cloned().unwrap_or_default();
+        let mut start_row = 1u32;
+        let mut headers = Vec::new();
+        let mut rows = Vec::new();
+        if let Some(sheet) = book.sheets.first() {
+            if let Some((r1, c1, r2, c2)) = sheet.used_bounds() {
+                start_row = r1.saturating_add(1);
+                let end_r = r2.min(r1.saturating_add(5));
+                let end_c = c2.min(c1.saturating_add(4));
+                for c in c1..=end_c {
+                    headers.push(col_index_label(c));
+                }
+                for r in r1..=end_r {
+                    let row = (c1..=end_c)
+                        .map(|c| {
+                            sheetcore::style::format_cell_display(
+                                sheet,
+                                &book.styles,
+                                book.date_system,
+                                r,
+                                c,
+                            )
+                            .chars()
+                            .take(100)
+                            .collect()
+                        })
+                        .collect();
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(PreviewGridData {
+            doc_id: doc_id.to_owned(),
+            snap_id: snap_id.to_owned(),
+            sheet_names,
+            active_sheet,
+            start_row,
+            headers,
+            rows,
+            loading: false,
+            needs_password: false,
+            error: None,
+        })
+    });
+    match res {
+        Ok(data) => data,
+        Err(err) => PreviewGridData {
+            doc_id: doc_id.to_owned(),
+            snap_id: snap_id.to_owned(),
+            error: Some(format!("{err:#}")),
+            ..Default::default()
+        },
+    }
+}
+
+fn map_snapshot_preview(sp: SnapshotPreview) -> PreviewGridData {
+    let sheet_names: Vec<String> = sp.sheets.iter().map(|s| s.name.clone()).collect();
+    let first = sp.sheets.into_iter().next();
+    match first {
+        Some(sh) => PreviewGridData {
+            doc_id: sp.doc_id,
+            snap_id: sp.snap_id,
+            sheet_names,
+            active_sheet: sh.name,
+            start_row: sh.start_row,
+            headers: sh.headers,
+            rows: sh.rows,
+            loading: false,
+            needs_password: false,
+            error: None,
+        },
+        None => PreviewGridData {
+            doc_id: sp.doc_id,
+            snap_id: sp.snap_id,
+            sheet_names,
+            active_sheet: String::new(),
+            start_row: 1,
+            headers: Vec::new(),
+            rows: Vec::new(),
+            loading: false,
+            needs_password: false,
+            error: None,
+        },
+    }
+}
+
+fn col_index_label(mut col: u32) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    out.into_iter().rev().collect()
+}
+
+pub(crate) fn map_trigger(t: BackupTrigger) -> SnapshotTriggerKind {
+    match t {
+        BackupTrigger::Manual => SnapshotTriggerKind::Manual,
+        BackupTrigger::TimedIncremental => SnapshotTriggerKind::TimedIncremental,
+        BackupTrigger::PreSave => SnapshotTriggerKind::PreSave,
+        BackupTrigger::PostSave => SnapshotTriggerKind::PostSave,
+        BackupTrigger::PreRestore => SnapshotTriggerKind::PreRestore,
+        BackupTrigger::AutoRecover => SnapshotTriggerKind::AutoRecover,
+    }
+}
+
+pub(crate) fn map_doc_item(entry: &DocCatalogEntry, active_doc_id: Option<&str>) -> BackupDocItem {
+    let path_exists = entry
+        .original_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).exists());
+    BackupDocItem {
+        doc_id: entry.doc_id.clone(),
+        title: entry.title.clone(),
+        original_path: entry.original_path.clone(),
+        path_exists,
+        is_untitled: entry.doc_key.is_untitled(),
+        is_active: active_doc_id == Some(entry.doc_id.as_str()),
+        ext: entry.ext.clone(),
+        latest_time_label: format_unix_ms_local(entry.latest_created_unix_ms),
+        latest_unix_ms: entry.latest_created_unix_ms,
+        snapshot_count: entry.snapshot_count,
+        pinned_count: entry.pinned_count,
+        latest_logical_bytes: entry.latest_logical_bytes,
+        total_added_bytes: entry.total_added_bytes,
+    }
+}
+
+pub(crate) fn map_snapshot_item(meta: SnapshotMeta) -> BackupSnapshotItem {
+    BackupSnapshotItem {
+        doc_id: meta.doc_id,
+        snap_id: meta.snap_id,
+        title: meta.title,
+        ext: meta.ext,
+        trigger: map_trigger(meta.trigger),
+        created_unix_ms: meta.created_unix_ms,
+        time_label: format_unix_ms_local(meta.created_unix_ms),
+        pinned: meta.pinned,
+        note: meta.note,
+        logical_bytes: meta.logical_bytes,
+        added_bytes: meta.added_bytes,
+        is_encrypted: meta.is_encrypted,
+        is_signed: meta.is_signed,
+        is_unsigned_draft: meta.is_unsigned_draft,
+        load_incomplete: meta.load_incomplete,
+        sheet_count: meta.sheet_count,
+        sheet_names: meta.sheet_names,
+        is_legacy_clv: false,
+        legacy_path: None,
+        corrupted: false,
+    }
+}
+
+pub(crate) fn map_usage_view(
+    stats: &VaultStats,
+    quota_bytes: u64,
+    backup_dir_display: String,
+) -> VaultUsageView {
+    VaultUsageView {
+        doc_count: stats.doc_count,
+        snapshot_count: stats.snapshot_count,
+        pinned_count: stats.pinned_count,
+        total_logical_bytes: stats.total_logical_bytes,
+        total_stored_bytes: stats.total_stored_bytes,
+        dedup_saved_bytes: stats.dedup_saved_bytes,
+        quota_bytes,
+        pinned_exceeds_quota: stats.pinned_exceeds_quota,
+        backup_dir_display,
+    }
+}
+
+/// 将 Unix 毫秒时间戳格式化为面向用户的紧凑本地日期时间（UTC+8，零外部依赖）。
+pub(crate) fn format_unix_ms_local(unix_ms: u64) -> String {
+    if unix_ms == 0 {
+        return "-".into();
+    }
+    format_unix_secs_local(unix_ms / 1000)
+}
+
+/// 将 Unix 秒时间戳格式化为 `YYYY-MM-DD HH:MM:SS`（UTC+8）。
+pub(crate) fn format_unix_secs_local(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "-".into();
+    }
+    let shifted = unix_secs.saturating_add(8 * 3600);
+    let days = (shifted / 86_400) as i64;
+    let rem = shifted % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// 仅提取 `HH:MM`（用于状态栏紧凑徽章）。
+pub(crate) fn format_unix_ms_hhmm(unix_ms: u64) -> String {
+    if unix_ms == 0 {
+        return String::new();
+    }
+    let shifted = (unix_ms / 1000).saturating_add(8 * 3600);
+    let rem = shifted % 86_400;
+    format!("{:02}:{:02}", rem / 3600, (rem % 3600) / 60)
+}
+
+fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
+    let z = days_since_unix + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn unique_temp_path(parent: &Path, stem: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".{stem}.{pid}.{nanos}.tmp"))
+}
+
+fn atomic_copy_replace(src: &Path, dest: &Path) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少目标目录"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = unique_temp_path(parent, "cellan-restore");
+    let copy_res = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create(&tmp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file_atomic(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn export_new_file_safe(src: &Path, dest: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(dest).map_err(|e| e.to_string())?;
+    let parent_raw = absolute
+        .parent()
+        .ok_or_else(|| "缺少导出目标目录".to_string())?;
+    fs::create_dir_all(parent_raw).map_err(|e| e.to_string())?;
+    let parent = parent_raw.canonicalize().map_err(|e| e.to_string())?;
+    let file_name = absolute
+        .file_name()
+        .ok_or_else(|| "缺少导出文件名".to_string())?;
+    let final_dest = parent.join(file_name);
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&final_dest)
+        .map_err(|e| format!("无法创建导出文件（目标可能已存在）：{e}"))?;
+    let res = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        drop(writer);
+        let _ = fs::remove_file(&final_dest);
+        return Err(format!("导出备份副本失败：{err}"));
+    }
+    Ok(())
+}
+
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dest)
+    }
+}

@@ -57,6 +57,89 @@ fn asynchronous_encrypted_restore_keeps_source_until_the_new_tab_is_ready() {
 
 #[cfg(test)]
 #[test]
+fn backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw_reopens_center() {
+    let _env = crate::test_env::TestEnv::new("bc-untitled-restore-and-crash-pw");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.open_in_new_tab(PathBuf::new());
+
+    // Build an untitled workbook v1 with formula =A1*2 (cached 0 -> must recalc to 20).
+    let mut restored_book = Workbook::new_blank();
+    restored_book.sheets[0].set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(10.0),
+            formula: None,
+        },
+    );
+    restored_book.sheets[0].set(
+        0,
+        1,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(0.0),
+            formula: Some("=A1*2".into()),
+        },
+    );
+    let target_uid = app.doc_uid;
+    let gen_before = app.doc_gen;
+    app.apply_backup_host_effects(
+        &ctx,
+        vec![crate::backup_center::BackupHostEffect::RestoreReplaceInMemory {
+            doc_uid: target_uid,
+            book: Box::new(restored_book),
+            pre_restore_snap_id: "pre-1".into(),
+        }],
+    );
+    assert!(app.wb.dirty, "untitled restore must mark workbook dirty so closing prompts save");
+    assert!(app.doc_gen > gen_before, "untitled restore must increment doc_gen");
+    assert!(app.doc.calc.deps_built, "untitled restore must keep deps_built true");
+    assert_eq!(
+        app.wb.sheets[0].value(0, 1),
+        sheetcore::Value::Number(20.0),
+        "untitled restore must recalculate formulas"
+    );
+
+    // Wrong password on crash recovery started from Backup Center must reopen Backup Center (not legacy Recovery sidebar).
+    let mut enc_wb = Workbook::new_blank();
+    enc_wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+        password: "secret".into(),
+        spin: 1000,
+    });
+    let mut entry = recovery::build_entry(62, "enc-draft", None, false);
+    entry.pid = 0;
+    entry.token = recovery::make_token(0, 62);
+    recovery::write_recovery_snapshot(&entry, &enc_wb).unwrap();
+    app.app.recovery_orphans = recovery::scan_orphaned_entries();
+    app.apply_backup_host_effects(
+        &ctx,
+        vec![crate::backup_center::BackupHostEffect::RecoverCrashDraft {
+            token: entry.token.clone(),
+            password: Some("wrong".into()),
+        }],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.app.recovery_open.is_some() && std::time::Instant::now() < deadline {
+        app.tick_recovery(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        app.app.backup_center.open,
+        "wrong password must reopen Backup Center"
+    );
+    assert_eq!(
+        app.app.backup_center.ui_state.active_tab,
+        crate::backup_center::types::BackupCenterTab::CrashRecovery
+    );
+    assert!(
+        !app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Recovery),
+        "must not pop open duplicate legacy Recovery sidebar"
+    );
+    recovery::remove_entry(&entry);
+}
+
+#[cfg(test)]
+#[test]
 fn recovery_saves_newer_active_and_parked_edits_while_document_save_is_pending() {
     use std::time::{Duration, Instant};
     use sheetcore::{Cell, Value};
@@ -154,7 +237,7 @@ enum RestoreOutcome {
 }
 
 impl PendingRestore {
-    fn start(
+    pub(crate) fn start(
         entry: recovery::RecoveryEntry,
         password: Option<String>,
         ctx: egui::Context,
@@ -351,12 +434,23 @@ impl SheetApp {
             Err(_) => Err(anyhow::anyhow!("恢复读取线程已中断")),
         };
         let PendingRestore { entry, uid, .. } = self.app.recovery_open.take().unwrap();
+        let from_backup_center = self.app.backup_center.take_pending_crash_restore();
         match result {
             Ok(RestoreOutcome::Password(reason)) => {
-                self.app.recovery_pw = Some((entry.token, String::new(), reason));
-                self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Recovery);
+                self.app.recovery_pw = Some((entry.token.clone(), String::new(), reason.clone()));
+                if from_backup_center {
+                    self.app.backup_center.reopen_crash_password_prompt(entry.token, reason);
+                } else {
+                    self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Recovery);
+                }
             }
-            Err(error) => self.status = format!("无法读取恢复副本（已保留草稿）：{error:#}"),
+            Err(error) => {
+                let msg = format!("无法读取恢复副本（已保留草稿）：{error:#}");
+                self.status = msg.clone();
+                if from_backup_center {
+                    self.app.backup_center.reopen_crash_error(msg);
+                }
+            }
             Ok(RestoreOutcome::Ready(wb)) => {
                 if !self.finish_pending_edit() {
                     recovery::remove_for_doc(uid);
