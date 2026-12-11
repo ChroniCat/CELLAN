@@ -1,0 +1,1092 @@
+//! Comprehensive multi-peer TCP room tests for Protocol Gen 5 Collaborative Canvas Objects:
+//! Shapes/TextBoxes, Regular Charts + `OoxmlChartSaveReceipt`, Floating Pictures,
+//! atomic Picture-to-Cell embed (`_xlfn.DISPIMG`), Undo/Redo, CAS/Lock/Protection arbitration,
+//! late-join & delta reconnect, failover takeover, Gen 5<->Gen 4 interop, and BIFF8 `.xls` safety.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sheetcore::canvas_sync::{CanvasPatchError, ChartDepthChange};
+use sheetcore::cell_images::CellImage;
+use sheetcore::charts::{Chart, ChartKind};
+use sheetcore::model::{Cell, Value, Workbook};
+use sheetcore::pic::Picture;
+use sheetcore::protection::SheetProtection;
+use sheetcore::sync::{CellShiftPhase, Peer};
+use sheetcore::textbox::{ShapeArrowEnd, ShapeLineDash, TextBox};
+use sheetcore::tx::CanvasObjectsPatch;
+
+use crate::{SheetApp, net, session_lock};
+
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn cell_text(s: &str) -> Cell {
+    Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    }
+}
+
+fn cell_num(n: f64) -> Cell {
+    Cell {
+        value: Value::Number(n),
+        formula: None,
+    }
+}
+
+fn make_chart_workbook() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.name = "Report".into();
+    sh.set(0, 0, cell_text("Month"));
+    sh.set(0, 1, cell_text("Revenue"));
+    sh.set(1, 0, cell_text("Jan"));
+    sh.set(1, 1, cell_num(120.0));
+    sh.set(2, 0, cell_text("Feb"));
+    sh.set(2, 1, cell_num(180.0));
+    sh.set(3, 0, cell_text("Mar"));
+    sh.set(3, 1, cell_num(240.0));
+    wb.dirty = false;
+    wb
+}
+
+fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.my_name = name.into();
+    app.wb = wb;
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app
+}
+
+fn join_invite_guest(
+    site: u32,
+    name: &str,
+    addr: &str,
+    pw: &str,
+    doc_title: &str,
+) -> SheetApp {
+    let mut guest = make_app_with_wb(Workbook::new_blank(), name);
+    guest.dialogs.collab_chart_app.join_addr = addr.into();
+    guest.doc.collab.room_password = pw.into();
+    let net = net::join(site, name.into(), doc_title.into(), addr, pw.into())
+        .expect("join invite guest");
+    net.enable_fast_snapshot_handoff_with_styles(&guest.wb.styles);
+    guest.doc.collab.peer = Some(Peer::new(site));
+    guest.doc.collab.peers_list = vec![(site, name.into(), (site % 7) as u8)];
+    guest.undo.set_site(site);
+    guest.net = Some(net);
+    guest
+}
+
+fn poll_until(
+    apps: &mut [&mut SheetApp],
+    desc: &str,
+    mut cond: impl FnMut(&mut [&mut SheetApp]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        for app in apps.iter_mut() {
+            app.poll_net();
+            app.poll_save();
+        }
+        if cond(apps) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {desc}; statuses={:?}",
+            apps.iter().map(|a| a.status.as_str()).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn make_picture(part: &str, name: &str, rect: (u32, u32, u32, u32)) -> Picture {
+    Picture {
+        part: part.into(),
+        name: name.into(),
+        rect,
+        off: [0, 0, 120_000, 120_000],
+        data: Some(Arc::new(PNG_1X1.to_vec())),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn collab_canvas_shapes_full_matrix_undo_redo_cas_prot_and_xlsx_roundtrip() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-shapes-matrix");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("shapes_room.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_path, &make_chart_workbook()).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+
+    // Disk-backed GuestA (via lock card) + Invite-code GuestB (blank workbook)
+    let mut guest_a = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestA");
+    guest_a.join_lock(&info);
+    let mut guest_b = join_invite_guest(3, "GuestB", &info.host, &info.secret, "shapes_room.xlsx");
+
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "initial join for GuestA & GuestB",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+
+    // 1. Host creates a WPS Star12->Star8 shape parsed from OOXML drawing XML (with imported_guides),
+    //    plus arrows, dash, rotation, and fill.
+    let parsed_star = sheetcore::textbox::parse_drawing(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="77" name="StarBadge"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="star12"><a:avLst><a:gd name="adj" fmla="val 38000"/></a:avLst></a:prstGeom></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#,
+    );
+    let mut star_tb = parsed_star.into_iter().next().expect("parsed star12 shape");
+    assert!(star_tb.imported_guides.is_some(), "fixture should carry imported_guides");
+    let expected_kind = star_tb.kind;
+    let mut after_tbs = host.wb.sheet(0).textboxes.clone();
+    let shape1_id = sheetcore::textbox::next_stable_textbox_id(&after_tbs);
+    star_tb.id = shape1_id;
+    star_tb.name = "StarBadge".into();
+    star_tb.text = "重点指标".into();
+    star_tb.bold = true;
+    star_tb.fill = Some([255, 220, 80]);
+    star_tb.line = Some([40, 80, 160]);
+    star_tb.line_dash = ShapeLineDash::Dash;
+    star_tb.head_arrow = ShapeArrowEnd::Triangle;
+    star_tb.rot_deg = 22.5;
+    after_tbs.push(star_tb);
+    let p1 = CanvasObjectsPatch::prepare_textboxes(&host.wb, 0, &after_tbs, "插入星形").unwrap();
+    host.submit_canvas_objects_in_room(p1).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "host shape1 converges on all peers",
+        |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
+    );
+    for peer in [&host, &guest_a, &guest_b] {
+        let tb = &peer.wb.sheet(0).textboxes[0];
+        assert_eq!(tb.id, shape1_id);
+        assert_eq!(tb.kind, expected_kind);
+        assert_eq!(tb.text, "重点指标");
+        assert_eq!(tb.rot_deg, 22.5);
+        assert_eq!(tb.line_dash, ShapeLineDash::Dash);
+        assert_eq!(tb.head_arrow, ShapeArrowEnd::Triangle);
+        assert!(tb.imported_guides.is_some(), "imported_guides must survive wire sync");
+    }
+
+    // 2. GuestA edits text, rotates, and duplicates shape1; Host's local undo stack is NOT cleared!
+    assert_eq!(host.undo.depth().0, 1, "host must keep its shape creation undo entry");
+    let stale_before_edit = guest_b.wb.clone();
+    let mut ga_tbs = guest_a.wb.sheet(0).textboxes.clone();
+    ga_tbs[0].text = "访客A已修订".into();
+    ga_tbs[0].rot_deg = 45.0;
+    let mut dup = ga_tbs[0].clone();
+    dup.id = sheetcore::textbox::next_stable_textbox_id(&ga_tbs);
+    dup.name = "StarBadgeCopy".into();
+    dup.from = (6, 0, 1, 0);
+    dup.to = (9, 0, 5, 0);
+    ga_tbs.push(dup);
+    // Z-order swap: move duplicate behind original.
+    ga_tbs.swap(0, 1);
+    let p2 = CanvasObjectsPatch::prepare_textboxes(&guest_a.wb, 0, &ga_tbs, "修订并复制形状").unwrap();
+    guest_a.submit_canvas_objects_in_room(p2).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "guest_a edit+duplicate+zorder converges",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).textboxes.len() == 2
+                    && a.wb.sheet(0).textboxes[0].name == "StarBadgeCopy"
+                    && a.wb.sheet(0).textboxes[1].text == "访客A已修订"
+            })
+        },
+    );
+    assert_eq!(
+        host.undo.depth().0,
+        1,
+        "remote canvas object edit must NOT clear host's local undo stack"
+    );
+
+    // 3. Stale CAS conflict refusal: patch prepared against stale_before_edit is rejected cleanly.
+    let mut stale_after = stale_before_edit.sheet(0).textboxes.clone();
+    stale_after[0].text = "过期修改".into();
+    let stale_patch =
+        CanvasObjectsPatch::prepare_textboxes(&stale_before_edit, 0, &stale_after, "过期形状修改")
+            .unwrap();
+    let host_check = host.check_room_tx(
+        3,
+        CellShiftPhase::Forward,
+        &sheetcore::room_tx::RoomTxPatch::CanvasObjects(stale_patch),
+    );
+    assert!(
+        host_check.is_err(),
+        "host CAS must reject stale CanvasObjectsPatch"
+    );
+
+    // 4. GuestA Undo -> Redo converges cleanly across all 3 peers.
+    assert!(guest_a.apply_undo(false), "guest_a undo should dispatch room replay");
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "guest_a undo converges to 1 original shape",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).textboxes.len() == 1 && a.wb.sheet(0).textboxes[0].text == "重点指标"
+            })
+        },
+    );
+    assert!(guest_a.apply_undo(true), "guest_a redo should dispatch room replay");
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "guest_a redo converges back to 2 shapes",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).textboxes.len() == 2
+                    && a.wb.sheet(0).textboxes[1].text == "访客A已修订"
+            })
+        },
+    );
+
+    // 5. Sheet protection (`ProtOp::EditObjects = false`) refuses both local prepare and host check.
+    let mut prot = SheetProtection::default();
+    prot.sheet = true;
+    prot.perms.edit_objects = false;
+    host.wb.sheet_mut(0).protection = Some(prot.clone());
+    let mut blocked_tbs = guest_a.wb.sheet(0).textboxes.clone();
+    blocked_tbs[0].text = "受保护修改".into();
+    let blocked_patch =
+        CanvasObjectsPatch::prepare_textboxes(&guest_a.wb, 0, &blocked_tbs, "受保护修改").unwrap();
+    let prot_err = host
+        .check_room_tx(
+            2,
+            CellShiftPhase::Forward,
+            &sheetcore::room_tx::RoomTxPatch::CanvasObjects(blocked_patch),
+        )
+        .expect_err("ProtOp::EditObjects must reject remote canvas object mutation");
+    assert!(prot_err.contains("受保护"), "unexpected error: {prot_err}");
+    assert_eq!(
+        CanvasObjectsPatch::prepare_textboxes(&host.wb, 0, &blocked_tbs, "本地受保护"),
+        Err(CanvasPatchError::ProtectedSheet)
+    );
+    host.wb.sheet_mut(0).protection = None;
+
+    // 6. Late joiners (invite blank GuestC + disk-backed GuestD) AND delta reconnect (GuestA) converge!
+    let mut guest_c = join_invite_guest(4, "GuestC", &info.host, &info.secret, "shapes_room.xlsx");
+    let mut guest_d = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestD");
+    guest_d.join_lock(&info);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b, &mut guest_c, &mut guest_d],
+        "late joiners GuestC & GuestD converge on 2 shapes",
+        |p| {
+            p[3].doc.collab.joined_doc
+                && !p[3].doc.collab.in_snapshot
+                && p[4].doc.collab.joined_doc
+                && !p[4].doc.collab.in_snapshot
+                && p[3].wb.sheet(0).textboxes.len() == 2
+                && p[4].wb.sheet(0).textboxes.len() == 2
+        },
+    );
+
+    // Disconnect GuestA, host adds shape3 while GuestA is offline, GuestA reconnects via delta resume.
+    guest_a.net.as_ref().unwrap().request_snapshot_resync();
+    let mut host_tbs3 = host.wb.sheet(0).textboxes.clone();
+    let id3 = sheetcore::textbox::next_stable_textbox_id(&host_tbs3);
+    host_tbs3.push(TextBox {
+        id: id3,
+        name: "OfflineDeltaShape".into(),
+        text: "断线期间新增".into(),
+        ..Default::default()
+    });
+    let p3 = CanvasObjectsPatch::prepare_textboxes(&host.wb, 0, &host_tbs3, "新增第3个形状").unwrap();
+    host.submit_canvas_objects_in_room(p3).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b, &mut guest_c, &mut guest_d],
+        "all peers including reconnecting GuestA converge to 3 shapes",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).textboxes.len() == 3
+                    && a.wb.sheet(0).textboxes[2].text == "断线期间新增"
+            })
+        },
+    );
+
+    // 7. Delegated save from GuestA -> Host saves `.xlsx` -> GuestA dirty clears -> reopen verifies!
+    assert!(
+        guest_a.host_receipt_covers_workbook(),
+        "GuestA must be covered by host receipt after collaborative shape mutations"
+    );
+    guest_a.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b, &mut guest_c, &mut guest_d],
+        "delegated save clears dirty on host & GuestA",
+        |p| !p[0].wb.dirty && !p[1].wb.dirty && !p[1].wb.sheet(0).textboxes_dirty,
+    );
+    let reopened = sheetcore::xlsx::load(&shared_path).expect("reload saved shapes xlsx");
+    assert_eq!(reopened.sheet(0).textboxes.len(), 3);
+    assert_eq!(reopened.sheet(0).textboxes[1].text, "访客A已修订");
+    assert_eq!(reopened.sheet(0).textboxes[2].text, "断线期间新增");
+
+    guest_d.leave_session();
+    guest_c.leave_session();
+    guest_b.leave_session();
+    guest_a.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_canvas_charts_delegated_save_ooxml_receipt_post_save_delete_undo_and_failover() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-charts-ooxml-receipt");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("charts_room.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let initial_chart = sheetcore::chart_write::chart_from_selection(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "初始营收图",
+        ChartKind::Column,
+    );
+    seed_wb.sheet_mut(0).charts.push(initial_chart);
+    seed_wb.sheet_mut(0).charts_dirty = true;
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    assert_eq!(host.wb.sheet(0).charts.len(), 1);
+    assert!(!host.wb.sheet(0).charts[0].part.is_empty());
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+
+    let mut guest_a = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestA");
+    guest_a.join_lock(&info);
+    let mut guest_b = join_invite_guest(3, "GuestB", &info.host, &info.secret, "charts_room.xlsx");
+
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "invite GuestB receives initial regular chart with no collab_skipped_charts notice",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+                && p[2].wb.sheet(0).charts.len() == 1
+        },
+    );
+    assert_ne!(
+        guest_b.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_skipped_charts"),
+        "Gen 5 invite guest must receive regular charts without skipped-chart warning"
+    );
+
+    // 1. GuestA inserts a NEW regular chart (`part == ""`, `drawing == ""`).
+    let mut new_chart = sheetcore::chart_write::chart_from_selection(
+        guest_a.wb.sheet(0),
+        &guest_a.wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "访客新增折线图",
+        ChartKind::Line,
+    );
+    new_chart.anchor = (2, 4, 14, 10);
+    let mut after_charts = guest_a.wb.sheet(0).charts.to_vec();
+    after_charts.push(new_chart);
+    let deleted_unchanged = guest_a.wb.sheet(0).deleted_charts.clone();
+    let ins_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &after_charts,
+        &deleted_unchanged,
+        "插入折线图",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(ins_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "new regular chart converges across all peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).charts.len() == 2
+                    && a.wb.sheet(0).charts[1].title == "访客新增折线图"
+            })
+        },
+    );
+    assert!(guest_a.wb.sheet(0).charts[1].part.is_empty());
+    assert!(
+        guest_a.host_receipt_covers_workbook(),
+        "GuestA must be covered for delegated save after inserting a chart"
+    );
+
+    // 2. Delegated Host Save: Host writes `.xlsx` and broadcasts `OoxmlChartSaveReceipt` in `Msg::Saved`!
+    guest_a.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "delegated save stamps persisted (part, drawing) onto GuestA & GuestB",
+        |p| {
+            !p[0].wb.dirty
+                && !p[1].wb.dirty
+                && !p[0].wb.sheet(0).charts[1].part.is_empty()
+                && p[1].wb.sheet(0).charts[1].part == p[0].wb.sheet(0).charts[1].part
+                && p[1].wb.sheet(0).charts[1].drawing == p[0].wb.sheet(0).charts[1].drawing
+                && !p[1].wb.sheet(0).charts[1].content_dirty
+                && p[2].wb.sheet(0).charts[1].part == p[0].wb.sheet(0).charts[1].part
+        },
+    );
+    let persisted_part = host.wb.sheet(0).charts[1].part.clone();
+    let persisted_drawing = host.wb.sheet(0).charts[1].drawing.clone();
+    assert!(!persisted_part.is_empty() && !persisted_drawing.is_empty());
+    assert!(guest_a.host_receipt_covers_workbook());
+
+    // 3. Post-save edit + post-save delete + Undo -> Redo (zero duplication, zero resurrection!).
+    let mut edited_charts = guest_a.wb.sheet(0).charts.to_vec();
+    edited_charts[1].title = "保存后改名折线图".into();
+    edited_charts[1].content_dirty = true;
+    let edit_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &edited_charts,
+        &guest_a.wb.sheet(0).deleted_charts,
+        "修改图表标题",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(edit_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "post-save chart edit converges",
+        |p| p.iter().all(|a| a.wb.sheet(0).charts[1].title == "保存后改名折线图"),
+    );
+
+    // Delete the persisted second chart.
+    let mut after_del = guest_a.wb.sheet(0).charts.to_vec();
+    let removed = after_del.remove(1);
+    let mut deleted_after = guest_a.wb.sheet(0).deleted_charts.clone();
+    deleted_after.push((removed.drawing.clone(), removed.part.clone()));
+    let del_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &after_del,
+        &deleted_after,
+        "删除图表",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(del_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "post-save chart delete records deleted_charts on all peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).charts.len() == 1
+                    && a.wb
+                        .sheet(0)
+                        .deleted_charts
+                        .contains(&(persisted_drawing.clone(), persisted_part.clone()))
+            })
+        },
+    );
+
+    // Undo delete -> restores chart with its persisted (part, drawing) and clears deleted_charts!
+    assert!(guest_a.apply_undo(false));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "undo post-save chart delete restores persisted part without duplication",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).charts.len() == 2
+                    && a.wb.sheet(0).charts[1].part == persisted_part
+                    && a.wb.sheet(0).deleted_charts.is_empty()
+            })
+        },
+    );
+
+    // Redo delete -> removes chart again and restores deleted_charts entry!
+    assert!(guest_a.apply_undo(true));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "redo post-save chart delete removes chart again",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).charts.len() == 1
+                    && a.wb
+                        .sheet(0)
+                        .deleted_charts
+                        .contains(&(persisted_drawing.clone(), persisted_part.clone()))
+            })
+        },
+    );
+
+    // 4. Second delegated save persists the deletion & purges `deleted_charts` on BOTH Host and GuestA!
+    guest_a.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "second delegated save purges deleted_charts and clears dirty",
+        |p| {
+            !p[0].wb.dirty
+                && !p[1].wb.dirty
+                && p[0].wb.sheet(0).deleted_charts.is_empty()
+                && p[1].wb.sheet(0).deleted_charts.is_empty()
+        },
+    );
+    let reopened = sheetcore::xlsx::load(&shared_path).expect("reload after chart deletion");
+    assert_eq!(
+        reopened.sheet(0).charts.len(),
+        1,
+        "deleted chart must NOT resurrect in saved .xlsx"
+    );
+    assert_eq!(reopened.sheet(0).charts[0].title, "初始营收图");
+
+    // 5. Failover takeover: Host leaves cleanly, GuestA takes over hosting, edits surviving chart,
+    //    and saves `.xlsx` with zero duplicate charts!
+    guest_b.leave_session();
+    host.leave_session();
+    guest_a.leave_session();
+    guest_a.start_host();
+    let mut failover_charts = guest_a.wb.sheet(0).charts.to_vec();
+    failover_charts[0].title = "接管后更新营收图".into();
+    failover_charts[0].content_dirty = true;
+    let fo_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &failover_charts,
+        &guest_a.wb.sheet(0).deleted_charts,
+        "接管后编辑图表",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(fo_patch).unwrap();
+    poll_until(
+        &mut [&mut guest_a],
+        "new host commits chart edit after failover",
+        |p| p[0].wb.sheet(0).charts[0].title == "接管后更新营收图",
+    );
+    assert!(
+        guest_a.wb.dirty && guest_a.wb.sheet(0).charts_dirty && guest_a.wb.sheet(0).charts[0].content_dirty,
+        "after failover edit: dirty={} charts_dirty={} content_dirty={} part={:?} status={}",
+        guest_a.wb.dirty,
+        guest_a.wb.sheet(0).charts_dirty,
+        guest_a.wb.sheet(0).charts[0].content_dirty,
+        guest_a.wb.sheet(0).charts[0].part,
+        guest_a.status,
+    );
+    guest_a.save(false);
+    poll_until(&mut [&mut guest_a], "new host saves .xlsx", |p| {
+        p[0].tasks.saving.is_none() && !p[0].wb.dirty
+    });
+    assert!(
+        !guest_a.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("save_err")),
+        "failover save must not fail: status={} notice={:?}",
+        guest_a.status,
+        guest_a.doc.load.notice
+    );
+    let reopened_failover = sheetcore::xlsx::load(&shared_path).expect("reload after failover save");
+    assert_eq!(reopened_failover.sheet(0).charts.len(), 1);
+    assert_eq!(
+        reopened_failover.sheet(0).charts[0].title,
+        "接管后更新营收图",
+        "status={} path={:?} part={:?} drawing={:?}",
+        guest_a.status,
+        guest_a.wb.path,
+        guest_a.wb.sheet(0).charts[0].part,
+        guest_a.wb.sheet(0).charts[0].drawing,
+    );
+
+    guest_a.leave_session();
+}
+
+#[test]
+fn collab_canvas_pictures_zero_byte_metadata_combined_delete_embed_dispimg_and_limits() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-pics-embed");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("pics_room.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let mut ch = Chart::default();
+    ch.title = "DepthChart".into();
+    ch.anchor = (2, 4, 12, 9);
+    ch.picture_depth = 1;
+    seed_wb.sheet_mut(0).charts.push(ch);
+    seed_wb.sheet_mut(0).charts_dirty = true;
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.wb.sheet_mut(0).charts[0].picture_depth = 1;
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+
+    let mut guest_a = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestA");
+    guest_a.join_lock(&info);
+    let mut guest_b = join_invite_guest(3, "GuestB", &info.host, &info.secret, "pics_room.xlsx");
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "initial join for picture room",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+
+    // 1. Oversized single floating picture (> 8 MiB) is rejected upfront.
+    let huge_pic = Picture {
+        part: "xl/media/huge.png".into(),
+        name: "Huge".into(),
+        rect: (1, 1, 5, 5),
+        data: Some(Arc::new(vec![0u8; sheetcore::canvas_sync::MAX_CANVAS_PICTURE_BYTES + 1])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        CanvasObjectsPatch::prepare_pictures(&guest_a.wb, 0, &[huge_pic], vec![], "超大图片"),
+        Err(CanvasPatchError::PictureTooLarge { .. })
+    ));
+
+    // 2. GuestA inserts 2 floating pictures + 1 textbox in one atomic combined patch.
+    let pic0 = make_picture("xl/media/logo0.png", "Logo0", (1, 1, 4, 4));
+    let pic1 = make_picture("xl/media/logo1.png", "Logo1", (6, 1, 9, 4));
+    let tb0 = TextBox {
+        id: 101,
+        name: "CaptionBox".into(),
+        text: "图注".into(),
+        ..Default::default()
+    };
+    let ins_patch = CanvasObjectsPatch::prepare_pictures_and_textboxes(
+        &guest_a.wb,
+        0,
+        &[pic0.clone(), pic1.clone()],
+        vec![],
+        &[tb0],
+        "插入图片与图注",
+    )
+    .unwrap();
+    assert_eq!(ins_patch.picture_assets.len(), 2);
+    guest_a.submit_canvas_objects_in_room(ins_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "2 pictures + 1 textbox converge with bytes",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 2
+                    && a.wb.sheet(0).pictures[0].data.as_deref() == Some(&PNG_1X1.to_vec())
+                    && a.wb.sheet(0).pictures[1].data.as_deref() == Some(&PNG_1X1.to_vec())
+                    && a.wb.sheet(0).textboxes.len() == 1
+            })
+        },
+    );
+
+    // 3. Pure metadata edit (move/resize/crop/rotate/z-order) carries ZERO image bytes on wire!
+    let mut moved_pics = guest_a.wb.sheet(0).pictures.clone();
+    moved_pics[0].rect = (2, 2, 5, 5);
+    moved_pics[0].crop = [0.05, 0.05, 0.1, 0.1];
+    moved_pics[0].rot_deg = 15.0;
+    moved_pics.swap(0, 1);
+    let meta_patch =
+        CanvasObjectsPatch::prepare_pictures(&guest_a.wb, 0, &moved_pics, vec![], "移动旋转图片")
+            .unwrap();
+    assert!(
+        meta_patch.picture_assets.is_empty(),
+        "pure metadata edit must transmit 0 picture bytes on the wire"
+    );
+    guest_a.submit_canvas_objects_in_room(meta_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "zero-byte metadata edit converges keeping intact PNG bytes",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 2
+                    && a.wb.sheet(0).pictures[0].part == "xl/media/logo1.png"
+                    && a.wb.sheet(0).pictures[1].part == "xl/media/logo0.png"
+                    && a.wb.sheet(0).pictures[1].rot_deg == 15.0
+                    && a.wb.sheet(0).pictures[1].data.as_deref() == Some(&PNG_1X1.to_vec())
+            })
+        },
+    );
+
+    // 4. Atomic combined delete (pic[0] + textbox[0] + chart.picture_depth 1 -> 0), then Undo -> Redo.
+    let mut pics_after_del = guest_a.wb.sheet(0).pictures.clone();
+    pics_after_del.remove(0);
+    let chart_part = guest_a.wb.sheet(0).charts[0].part.clone();
+    let comb_del = CanvasObjectsPatch::prepare_pictures_and_textboxes(
+        &guest_a.wb,
+        0,
+        &pics_after_del,
+        vec![ChartDepthChange {
+            chart_index: 0,
+            chart_part,
+            before_depth: Some(1),
+            after_depth: Some(0),
+        }],
+        &[],
+        "删除选中图片与形状",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(comb_del).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "combined delete converges across all peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 1
+                    && a.wb.sheet(0).textboxes.is_empty()
+                    && a.wb.sheet(0).charts[0].picture_depth == 0
+            })
+        },
+    );
+
+    // Undo restores deleted picture (with PNG bytes on invite GuestB!), textbox, and chart.picture_depth == 1!
+    assert!(guest_a.apply_undo(false));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "undo combined delete restores pic bytes, textbox, and chart.picture_depth",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 2
+                    && a.wb.sheet(0).pictures[0].data.as_deref() == Some(&PNG_1X1.to_vec())
+                    && a.wb.sheet(0).textboxes.len() == 1
+                    && a.wb.sheet(0).charts[0].picture_depth == 1
+            })
+        },
+    );
+    assert!(guest_a.apply_undo(true));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "redo combined delete removes pic0 + textbox again",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 1
+                    && a.wb.sheet(0).textboxes.is_empty()
+                    && a.wb.sheet(0).charts[0].picture_depth == 0
+            })
+        },
+    );
+
+    // 5. Atomic `pic_embed_in_cell` (`_xlfn.DISPIMG`): lock conflict refusal, then commit + Undo + Redo + `.xlsx` roundtrip!
+    let embed_asset = CellImage {
+        data: Arc::new(PNG_1X1.to_vec()),
+        width: 1,
+        height: 1,
+        ext: "png".into(),
+        alt: "Logo0".into(),
+    };
+    let image_id = "ID_EMBED_LOGO0".to_string();
+    let embed_patch = CanvasObjectsPatch::prepare_embed_picture_to_cell(
+        &guest_a.wb,
+        0,
+        0,
+        (2, 2),
+        image_id.clone(),
+        embed_asset,
+        "图片嵌入单元格",
+    )
+    .unwrap();
+
+    // Host holds edit lock on C3 (2, 2) -> GuestA embed request must be rejected cleanly both
+    // by local preflight (when lock is known locally) AND by host arbitration (lock race)!
+    host.sel = (2, 2);
+    host.sel_end = (2, 2);
+    host.begin_edit(Some("占用中".into()));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "host edit lock on C3 propagates to host & guest_a",
+        |p| {
+            p[0].doc.collab.locks.is_locked_by_other(0, 2, 2, 2)
+                && p[1].doc.collab.locks.is_locked_by_other(0, 2, 2, 2)
+        },
+    );
+    let local_err = guest_a
+        .submit_canvas_objects_in_room(embed_patch.clone())
+        .expect_err("guest_a local preflight must reject embed onto locked C3");
+    assert!(
+        local_err.contains("其他成员编辑") || local_err.contains("正在编辑"),
+        "unexpected local lock error: {local_err}"
+    );
+    // Simulate lock race where guest_a hasn't received the lock packet yet -> host still rejects!
+    guest_a.doc.collab.locks = sheetcore::sync::LockTable::default();
+    guest_a.submit_canvas_objects_in_room(embed_patch.clone()).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "guest_a embed rejected by host arbitration while C3 is locked by host",
+        |p| {
+            !p[1].net.as_ref().unwrap().pending_structure()
+                && (p[1].status.contains("其他成员编辑") || p[1].status.contains("正在编辑"))
+        },
+    );
+    assert_eq!(host.wb.sheet(0).pictures.len(), 1);
+    assert!(host.wb.sheet(0).get(2, 2).is_none());
+
+    // Host cancels edit -> releases lock -> GuestA embed succeeds atomically on all peers!
+    host.cancel_edit();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "host releases C3 lock",
+        |p| !p[0].doc.collab.locks.is_locked_by_other(0, 2, 2, 2),
+    );
+    guest_a.submit_canvas_objects_in_room(embed_patch).unwrap();
+    let expected_formula = format!("_xlfn.DISPIMG(\"{image_id}\",1)");
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "embed picture into C3 converges atomically on all peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.is_empty()
+                    && a.wb.cell_images.contains_key(&image_id)
+                    && a.wb
+                        .sheet(0)
+                        .get(2, 2)
+                        .is_some_and(|c| c.formula.as_deref() == Some(expected_formula.as_str()))
+            })
+        },
+    );
+
+    // Undo embed -> floating picture restored WITH bytes, C3 restored empty, cell_images cleaned!
+    assert!(guest_a.apply_undo(false));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "undo embed restores floating picture bytes and clears C3",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.len() == 1
+                    && a.wb.sheet(0).pictures[0].data.as_deref() == Some(&PNG_1X1.to_vec())
+                    && a.wb
+                        .sheet(0)
+                        .get(2, 2)
+                        .is_none_or(|c| c.formula.is_none() && c.value == Value::Empty)
+                    && !a.wb.cell_images.contains_key(&image_id)
+            })
+        },
+    );
+
+    // Redo embed + delegated `.xlsx` save + disk reload roundtrip!
+    assert!(guest_a.apply_undo(true));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "redo embed restores DISPIMG on all peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).pictures.is_empty()
+                    && a.wb.cell_images.contains_key(&image_id)
+                    && a.wb
+                        .sheet(0)
+                        .get(2, 2)
+                        .is_some_and(|c| c.formula.as_deref() == Some(expected_formula.as_str()))
+            })
+        },
+    );
+    guest_a.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "delegated save after embed completes cleanly",
+        |p| !p[0].wb.dirty && !p[1].wb.dirty,
+    );
+    let reopened = sheetcore::xlsx::load(&shared_path).expect("reload embedded dispimg xlsx");
+    assert!(reopened.sheet(0).pictures.is_empty());
+    assert!(reopened.cell_images.contains_key(&image_id));
+    assert!(
+        reopened
+            .sheet(0)
+            .get(2, 2)
+            .is_some_and(|c| c.formula.as_deref().is_some_and(|f| {
+                sheetcore::cell_images::resolve(&reopened, 0, 2, 2, f)
+                    .is_some_and(|spec| !spec.remote && spec.source == image_id)
+            })),
+        "reopened C3 must resolve to embedded DISPIMG {image_id:?}, got {:?}",
+        reopened.sheet(0).get(2, 2)
+    );
+
+    guest_b.leave_session();
+    guest_a.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-gen5-gen4-biff8");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // --- Part A: Gen 5 <-> Gen 4 interop gate ---
+    let xlsx_path = env.path("interop.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &make_chart_workbook()).unwrap();
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&xlsx_path).expect("host lock card");
+    let mut guest5 = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Guest5");
+    guest5.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest5], "guest5 joins", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot
+    });
+    assert!(host.net.as_ref().unwrap().supports_canvas_object_tx());
+
+    let port = host.net.as_ref().unwrap().port;
+    let pw = info.secret.clone();
+    let handshake_gen4 = move |site: u32| {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive(&pw, &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        let hello = json!({
+            "t": "Hello", "site": site, "name": format!("Gen4Peer{site}"), "doc": "interop.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g4-{site}"),
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "min_protocol_gen": 3,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let resp: serde_json::Value =
+            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+        (stream, resp)
+    };
+
+    let jh = std::thread::spawn({
+        let f = handshake_gen4.clone();
+        move || f(20)
+    });
+    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 handshake", |_| jh.is_finished());
+    let (gen4_stream, welcome) = jh.join().unwrap();
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
+    poll_until(
+        &mut [&mut host, &mut guest5],
+        "host disables canvas_object_tx while Gen 4 peer is online",
+        |p| !p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
+    );
+
+    let tb_patch = CanvasObjectsPatch::prepare_textboxes(
+        &host.wb,
+        0,
+        &[TextBox {
+            id: 1,
+            name: "Box1".into(),
+            text: "Hi".into(),
+            ..Default::default()
+        }],
+        "插入形状",
+    )
+    .unwrap();
+    // Host is refused locally with upgrade guidance.
+    let host_err = host
+        .submit_canvas_objects_in_room(tb_patch.clone())
+        .expect_err("host must gate CanvasObjectsPatch while Gen 4 peer is online");
+    assert!(host_err.contains("升级"), "unexpected host error: {host_err}");
+    // Guest5 request is refused by host with upgrade guidance.
+    guest5.submit_canvas_objects_in_room(tb_patch.clone()).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest5],
+        "guest5 canvas patch rejected by host while Gen 4 peer online",
+        |p| {
+            !p[1].net.as_ref().unwrap().pending_structure()
+                && p[1].status.contains("旧版本客户端")
+        },
+    );
+
+    // Gen 4 leaves -> CanvasObjectsPatch commits -> Gen 4 rejoin is DENIED.
+    drop(gen4_stream);
+    poll_until(
+        &mut [&mut host, &mut guest5],
+        "host re-enables canvas_object_tx after Gen 4 leaves",
+        |p| p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
+    );
+    host.submit_canvas_objects_in_room(tb_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest5],
+        "canvas patch commits after Gen 4 leaves",
+        |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
+    );
+    let jh2 = std::thread::spawn(move || handshake_gen4(21));
+    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 rejoin denial", |_| jh2.is_finished());
+    let (_, denied) = jh2.join().unwrap();
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(
+        denied["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("升级客户端"),
+        "expected upgrade guidance on Gen 4 rejoin denial: {denied}"
+    );
+
+    guest5.leave_session();
+    host.leave_session();
+
+    // --- Part B: BIFF8 `.xls` fail-closed safety ---
+    let xls_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/office-compat/metadata.xls");
+    let xls_path = env.path("legacy_canvas.xls");
+    std::fs::copy(&xls_fixture, &xls_path).expect("copy real BIFF8 .xls fixture");
+    let orig_bytes = std::fs::read(&xls_path).unwrap();
+    let (xls_wb, _) = sheetcore::xlsx::load_diag(&xls_path).unwrap();
+    assert!(xls_wb.biff8_source.is_some(), "fixture must load as BIFF8 .xls");
+
+    let mut xls_host = make_app_with_wb(xls_wb, "XlsHost");
+    xls_host.start_host();
+    let xls_info = session_lock::read(&xls_path).expect("xls host lock card");
+    let (xls_guest_wb, _) = sheetcore::xlsx::load_diag(&xls_path).unwrap();
+    let mut xls_guest = make_app_with_wb(xls_guest_wb, "XlsGuest");
+    xls_guest.join_lock(&xls_info);
+    poll_until(&mut [&mut xls_host, &mut xls_guest], "xls guest joins", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot
+    });
+
+    let xls_tb_patch = CanvasObjectsPatch::prepare_textboxes(
+        &xls_guest.wb,
+        0,
+        &[TextBox {
+            id: 7,
+            name: "XlsShape".into(),
+            text: "BIFF8测试".into(),
+            ..Default::default()
+        }],
+        "插入形状",
+    )
+    .unwrap();
+    xls_guest.submit_canvas_objects_in_room(xls_tb_patch).unwrap();
+    poll_until(
+        &mut [&mut xls_host, &mut xls_guest],
+        "xls shape patch converges in memory",
+        |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
+    );
+
+    // Host attempts in-place `.xls` save -> must FAIL CLOSED preserving original `.xls` bytes
+    // and NOT clearing guest dirty via bogus `Biff8SaveReceipt`!
+    xls_host.save(false);
+    poll_until(
+        &mut [&mut xls_host, &mut xls_guest],
+        "xls host save finishes failing closed",
+        |p| p[0].tasks.saving.is_none(),
+    );
+    assert_eq!(
+        std::fs::read(&xls_path).unwrap(),
+        orig_bytes,
+        "BIFF8 .xls original bytes MUST remain untouched on canvas-object in-place save refusal"
+    );
+    assert!(
+        xls_host.wb.dirty && xls_guest.wb.dirty,
+        "dirty flags must remain true after fail-closed BIFF8 save refusal"
+    );
+
+    xls_guest.leave_session();
+    xls_host.leave_session();
+}

@@ -126,7 +126,12 @@ try {
         "undo::array_edit_tests::long_session_pivot_shape_chart_compaction_reduces_footprint_and_preserves_top_invariants",
         "xlinks::tests::build_book_filters_survives_abs_resolution_and_invalidates_on_full_path_dependency",
         "xlinks::tests::sync_link_from_workbook_filtered_uses_rect_views_and_skips_noop_refreshed_on_matching_cache",
-        "xlsx::fresh::tests::xml_check_state_merge_speculative_fails_closed_on_malformed_and_split_boundaries")
+        "xlsx::fresh::tests::xml_check_state_merge_speculative_fails_closed_on_malformed_and_split_boundaries",
+        "canvas_sync::tests::canvas_textbox_lifecycle_all_52_shapes_imported_guides_and_cas",
+        "canvas_sync::tests::canvas_chart_lifecycle_uid_preservation_post_save_canonicalization_and_undo_redo_delete",
+        "canvas_sync::tests::canvas_picture_zero_byte_geometry_zorder_depth_coupling_and_size_caps",
+        "canvas_sync::tests::canvas_cell_embed_atomic_forward_undo_redo_protection_and_shared_image_refcount",
+        "canvas_sync::tests::ooxml_chart_save_receipt_and_xlsx_roundtrip_of_guest_created_canvas_objects")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -666,7 +671,16 @@ try {
         "collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_delegated_save",
         "collab_sheet_tab_delete_lock_conflict_lock_structure_and_last_visible_are_atomic_noops",
         "collab_sheet_tab_undo_redo_and_modified_insert_cas_refusal",
-        "collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade")
+        "collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade",
+        "collaboration::canvas_object_room_tests::collab_canvas_shapes_full_matrix_undo_redo_cas_prot_and_xlsx_roundtrip",
+        "collaboration::canvas_object_room_tests::collab_canvas_charts_delegated_save_ooxml_receipt_post_save_delete_undo_and_failover",
+        "collaboration::canvas_object_room_tests::collab_canvas_pictures_zero_byte_metadata_combined_delete_embed_dispimg_and_limits",
+        "collaboration::canvas_object_room_tests::collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety",
+        "canvas_objects::collab_canvas_ui_tests::remote_mutation_guard_remaps_and_preempts_canvas_focus_and_dialogs",
+        "canvas_objects::collab_canvas_ui_tests::collab_canvas_ui_entrypoints_and_protection_guards",
+        "ai_agent::turn::room_receipt::tests::canvas_object_receipt_requires_exact_transaction_document_and_connection",
+        "ai_agent::workbook_commands::analysis_objects::tests::ai_manage_chart_collab_guest_create_update_delete_and_undo",
+        "ai_sandbox::host_ops::image_batch_tests::floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",

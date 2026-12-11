@@ -159,6 +159,11 @@ impl SheetApp {
         self.interaction.layout_drag_target = None;
         self.interaction.chart_drag = None;
         self.interaction.pic_drag = None;
+        if let Some(d) = self.interaction.tb_drag.take() {
+            self.wb
+                .preview_sheet_textboxes_transient(self.sheet_idx, d.before);
+            self.interaction.tb_align_guides.clear();
+        }
         self.interaction.col_drag = None;
         self.interaction.row_drag = None;
         self.interaction.cell_move = None;
@@ -168,7 +173,7 @@ impl SheetApp {
         self.clear_grid_press();
     }
 
-    fn finish_on_drag_sheet(&mut self) -> bool {
+    pub(super) fn finish_on_drag_sheet(&mut self) -> bool {
         self.interaction.layout_drag_target
             .take()
             .is_some_and(|target| target.sheet == self.sheet_idx && target.valid(self))
@@ -189,6 +194,23 @@ impl SheetApp {
         }
         self.flush_chart_pending_undo();
         let si = self.sheet_idx;
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let sh = self.wb.sheet(si);
+            let Some(ch) = sh.charts.get(d.idx) else {
+                return;
+            };
+            if ch.uid.raw() != d.uid || ch.anchor != d.anchor {
+                return;
+            }
+            let mut after = sh.charts.to_vec();
+            after[d.idx].anchor = anchor;
+            let deleted = sh.deleted_charts.clone();
+            match self.submit_charts_patch_in_room(si, label, after, deleted) {
+                Ok(_) => self.set_status_info("图表位置已更新（Ctrl+Z 可撤销）"),
+                Err(err) => self.set_status_warn(err),
+            }
+            return;
+        }
         let sh = self.wb.sheet_mut(si);
         let Some(ch) = sh.charts.get(d.idx) else {
             return;
@@ -207,11 +229,7 @@ impl SheetApp {
             deleted_after: sh.deleted_charts.clone(),
         };
         self.commit_chart_tx(label, (si, self.sel.0, self.sel.1), edit);
-        if self.net.is_some() {
-            self.set_status_info("图表位置已更新（协作期间不支持结构撤销）");
-        } else {
-            self.set_status_info("图表位置已更新（Ctrl+Z 可撤销）");
-        }
+        self.set_status_info("图表位置已更新（Ctrl+Z 可撤销）");
     }
 
     pub(super) fn finish_picture_drag(&mut self, d: PicDrag) {
@@ -225,6 +243,23 @@ impl SheetApp {
             "缩放图片"
         };
         if !self.object_edit_allowed(label) {
+            return;
+        }
+        if self.net.is_some() {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if sh.pictures.get(d.idx) != Some(&d.before)
+                || (d.before.rect, d.before.off) == (rect, off)
+            {
+                return;
+            }
+            let mut after = sh.pictures.clone();
+            after[d.idx].rect = rect;
+            after[d.idx].off = off;
+            self.submit_pictures_patch_in_room(
+                label,
+                after,
+                Vec::new(),
+            );
             return;
         }
         let sh = self.wb.sheet_mut(self.sheet_idx);

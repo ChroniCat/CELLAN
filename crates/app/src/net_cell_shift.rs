@@ -91,6 +91,7 @@ pub(super) struct ShiftJournal {
     used_validation_sync: bool,
     used_full_overlay_tx: bool,
     used_sheet_tab_tx: bool,
+    used_canvas_object_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
 }
@@ -232,6 +233,7 @@ impl CellShiftHost {
         journal.coord_ack_seq != 0 && journal.acks.get(&site) != Some(&(conn, journal.coord_ack_seq))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_room_tx(
         &self,
         site: u32,
@@ -243,6 +245,7 @@ impl CellShiftHost {
         table_image_sync: bool,
         validation_sync: bool,
         sheet_tab_tx: bool,
+        canvas_object_tx: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -254,6 +257,11 @@ impl CellShiftHost {
         if sheet_tab_tx && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
+            );
+        }
+        if canvas_object_tx && !roster.all_peers_have_cap(|c| c.supports_canvas_object_tx()) {
+            return Err(
+                "房间中有旧版本客户端，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
         if table_image_sync && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
@@ -349,6 +357,29 @@ impl CellShiftHost {
                                 name,
                                 sheetcore::cell_name(r, c)
                             ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::CanvasObjects(co) => {
+                if let Some((sheet, row, col)) = co.embed_cell_coord() {
+                    let locks = lock_unpoison(&self.locks);
+                    let now = self.t0.elapsed().as_millis() as u64;
+                    if let Some(holder) = locks.holder_other(sheet, row, col, site, now) {
+                        return Err(format!(
+                            "{} 正在编辑 {}，无法将图片嵌入单元格",
+                            holder.name,
+                            sheetcore::cell_name(row, col)
+                        ));
+                    }
+                    if phase != CellShiftPhase::Forward {
+                        let state = lock_unpoison(&self.state);
+                        if state
+                            .get(&(sheet, row, col))
+                            .is_none_or(|op| op.site != site)
+                        {
+                            return Err("嵌入目标单元格已由其他成员更改，已保留历史记录".into());
                         }
                     }
                 }
@@ -680,6 +711,7 @@ impl CellShiftHost {
                 patch.needs_table_image_sync(),
                 patch.needs_validation_sync(),
                 patch.needs_sheet_tab_sync(),
+                patch.needs_canvas_object_sync(),
             )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
@@ -726,6 +758,7 @@ impl CellShiftHost {
             canonical.needs_table_image_sync(),
             canonical.needs_validation_sync(),
             canonical.needs_sheet_tab_sync(),
+            canonical.needs_canvas_object_sync(),
         )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -837,6 +870,27 @@ impl CellShiftHost {
                 let seq = self.record_sheet_tab_patch_state(&mut wm, site, first_ts, st, forward);
                 (seq, st.changes_sheet_topology())
             }
+            RoomTxPatch::CanvasObjects(co) => {
+                let op_count = co.cell_op_count_for_phase(forward);
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                    if let Some(op) = co.embed_cell_op(forward, site, first_ts) {
+                        wm.record_ops(std::iter::once(&op));
+                        update_host_shared_ops(
+                            &self.state,
+                            &self.delta,
+                            &self.formula_keys,
+                            &self.clock,
+                            std::iter::once(Arc::new(op)),
+                        );
+                        self.clock.fetch_max(first_ts, Ordering::AcqRel);
+                    }
+                }
+                (wm.bump(), false)
+            }
         };
         let accepted_ts = canonical
             .cell_op_count_for_phase(forward)
@@ -858,6 +912,7 @@ impl CellShiftHost {
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
+        journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -1799,6 +1854,9 @@ impl CellShiftHost {
                 if j.used_sheet_tab_tx && !caps.supports_sheet_tab_tx() {
                     return Err("该房间已增删、改名或调整工作表，请升级客户端后加入".into());
                 }
+                if j.used_canvas_object_tx && !caps.supports_canvas_object_tx() {
+                    return Err("该房间已编辑形状、图表或图片，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;
                     match &receipt.payload {
@@ -2083,6 +2141,11 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级后再增删、改名、移动、复制或隐藏工作表"
                     .into(),
+            );
+        }
+        if matches!(*patch, RoomTxPatch::CanvasObjects(_)) && !self.supports_canvas_object_tx() {
+            return Err(
+                "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
         fingerprint_room_tx(&patch)?;

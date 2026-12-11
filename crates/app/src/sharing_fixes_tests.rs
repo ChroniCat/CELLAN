@@ -1378,44 +1378,38 @@ fn collab_ux_fix_2b_2c_chart_host_warn_and_invite_guest_missing_chart_notice() {
     );
     wb.sheet_mut(0).charts.push(ch.clone());
 
-    // Invite-code guest starts from a blank workbook (no local charts) -> must receive collab_skipped_charts notice!
+    // Gen 5: Invite-code guest receives full regular charts via CellShiftOverlay (no collab_skipped_charts notice).
     let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, true);
-    assert_eq!(guest.wb.sheet(0).charts.len(), 0);
-    let guest_banner = guest
-        .doc
-        .load
-        .notice
-        .as_ref()
-        .expect("invite-code guest joining workbook with charts must see NoticeBanner");
-    assert_eq!(guest_banner.level, crate::NoticeLevel::Warn);
-    assert_eq!(guest_banner.tag, Some("collab_skipped_charts"));
-    assert!(
-        guest_banner.detail.contains("1 张图表"),
-        "unexpected guest banner detail: {}",
-        guest_banner.detail
+    assert_eq!(guest.wb.sheet(0).charts.len(), 1);
+    assert_eq!(guest.wb.sheet(0).charts[0].title, "营收图");
+    assert_ne!(
+        guest.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_skipped_charts"),
+        "Gen 5 invite guest must receive regular charts without skipped-chart notice"
     );
 
-    // Host inserts a chart during active collab -> gets collab_chart_local_only NoticeBanner + Warn history entry
-    // while preserving the honest structural-undo status text.
+    // Gen 5: Host inserts a chart during active collab -> syncs via RoomTx to both host and guest
+    // (no local-only warning banner or structural-undo disclaimer).
     host.doc.load.notice = None;
     let idx = host.insert_chart_in_memory(ch).expect("host can insert chart");
-    assert!(host.status.contains("协作期间不支持结构撤销"), "{}", host.status);
-    let host_banner = host
-        .doc
-        .load
-        .notice
-        .as_ref()
-        .expect("host chart edit during collab must surface NoticeBanner");
-    assert_eq!(host_banner.level, crate::NoticeLevel::Warn);
-    assert_eq!(host_banner.tag, Some("collab_chart_local_only"));
-    assert!(
-        host.app
-            .status_history
-            .iter()
-            .any(|e| e.level == crate::app_state::StatusLevel::Warn && e.text.contains("图表")),
-        "host status_history must record Warn for chart local-only edit"
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host chart insert syncs via Gen 5 RoomTx",
+        |p| p[0].wb.sheet(0).charts.len() == 2 && p[1].wb.sheet(0).charts.len() == 2,
+    );
+    assert_ne!(
+        host.doc.load.notice.as_ref().and_then(|n| n.tag),
+        Some("collab_chart_local_only"),
+        "Gen 5 chart insert must not surface local-only warning when all peers support Gen 5"
     );
     host.delete_chart_at(idx);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host chart delete syncs via Gen 5 RoomTx",
+        |p| p[0].wb.sheet(0).charts.len() == 1 && p[1].wb.sheet(0).charts.len() == 1,
+    );
 
     guest.leave_session();
     host.leave_session();
@@ -1495,34 +1489,35 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     assert!(!guest.wb.sheet(0).row_levels.contains_key(&5));
     assert!(guest.status.contains("访客"), "{}", guest.status);
 
-    // Simulate a pre-existing textbox loaded from the shared file on disk (textboxes are not synced in snapshot overlay)
-    if guest.wb.sheet(0).textboxes.is_empty() {
-        guest.wb.sheet_mut(0).textboxes.push(sheetcore::textbox::TextBox {
-            text: "备注框".into(),
-            ..Default::default()
-        });
-    }
-    let tb_before = guest.wb.sheet(0).textboxes.len();
-    guest.tb_open_edit(0);
-    assert!(guest.dialogs.collab_chart_app.tb_dlg.is_none());
-    assert!(guest.status.contains("访客"), "{}", guest.status);
-    let mut edited_tb = guest.wb.sheet(0).textboxes[0].clone();
-    edited_tb.text = "未授权修改".into();
-    guest.tb_commit(0, edited_tb.clone());
+    // Gen 5: TextBoxes/Shapes sync via snapshot overlay & RoomTx with full host+guest equality.
+    assert_eq!(guest.wb.sheet(0).textboxes.len(), 1);
     assert_eq!(guest.wb.sheet(0).textboxes[0].text, "备注框");
-    assert!(guest.status.contains("访客"), "{}", guest.status);
+    guest.tb_open_edit(0);
+    assert!(guest.dialogs.collab_chart_app.tb_dlg.is_some());
+    guest.dialogs.collab_chart_app.tb_dlg = None;
     let tb_rects = vec![(0usize, (0.0, 0.0, 100.0, 60.0))];
     let tbs_snap = guest.wb.sheet(0).textboxes.clone();
-    assert!(guest.tb_drag_begin(egui::pos2(50.0, 30.0), &tb_rects, &tbs_snap).is_none());
-    guest.tb_delete(0);
-    assert_eq!(guest.wb.sheet(0).textboxes.len(), tb_before);
-    assert!(guest.status.contains("访客"), "{}", guest.status);
-
-    // Host tb_commit succeeds locally and emits StatusLevel::Warn
-    host.tb_commit(0, edited_tb);
-    assert_eq!(host.wb.sheet(0).textboxes[0].text, "未授权修改");
-    assert_eq!(host.app.status_level, crate::app_state::StatusLevel::Warn);
-    assert!(host.status.contains("暂不同步"), "{}", host.status);
+    assert!(guest.tb_drag_begin(egui::pos2(50.0, 30.0), &tb_rects, &tbs_snap).is_some());
+    let mut edited_tb = guest.wb.sheet(0).textboxes[0].clone();
+    edited_tb.text = "协同修订备注".into();
+    guest.tb_commit(0, edited_tb);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest tb_commit syncs live to host",
+        |p| {
+            p[0].wb.sheet(0).textboxes.len() == 1
+                && p[0].wb.sheet(0).textboxes[0].text == "协同修订备注"
+                && p[1].wb.sheet(0).textboxes[0].text == "协同修订备注"
+        },
+    );
+    host.tb_delete(0);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host tb_delete syncs live to guest",
+        |p| p[0].wb.sheet(0).textboxes.is_empty() && p[1].wb.sheet(0).textboxes.is_empty(),
+    );
 
     guest.sel = (4, 0);
     guest.sel_end = (4, 0);

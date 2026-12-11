@@ -191,7 +191,451 @@ fn compute_floating_image_box_px(
     ((slot_x0, slot_y0, slot_x0 + draw_w, slot_y0 + draw_h), false)
 }
 
+/// Snapshot of focused canvas object & open modal identities captured BEFORE
+/// applying a remote/committed `CanvasObjectsPatch` or `CellShiftOverlay`.
+pub(crate) struct CanvasUiRemoteGuard {
+    active: bool,
+    sheet_idx: usize,
+    affected_shapes: bool,
+    affected_charts: bool,
+    affected_pics: bool,
+    focus_before: GuardFocusBefore,
+    inline_edit_before: Option<(usize, u32, String)>,
+    tb_dlg_before: Option<(usize, u32)>,
+    pic_crop_before: Option<(usize, String, String)>,
+    chart_title_before: Option<(usize, u64)>,
+}
+
+enum GuardFocusBefore {
+    None,
+    Chart {
+        idx: usize,
+        uid: u64,
+    },
+    Picture {
+        idx: usize,
+        part: String,
+        name: String,
+    },
+    Shape {
+        primary_idx: usize,
+        primary_id: u32,
+        selected: Vec<(usize, u32)>,
+    },
+}
+
+impl CanvasUiRemoteGuard {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            sheet_idx: 0,
+            affected_shapes: false,
+            affected_charts: false,
+            affected_pics: false,
+            focus_before: GuardFocusBefore::None,
+            inline_edit_before: None,
+            tb_dlg_before: None,
+            pic_crop_before: None,
+            chart_title_before: None,
+        }
+    }
+}
+
 impl SheetApp {
+    /// Capture canvas focus/modal identities and revert any conflicting transient
+    /// drags/slider previews (WITHOUT flushing stale drafts) before a remote or
+    /// host-committed canvas object update mutates `self.wb`.
+    pub(crate) fn capture_canvas_ui_before_remote_mutation(
+        &mut self,
+        sheets: &[usize],
+        shapes: bool,
+        charts: bool,
+        pics: bool,
+    ) -> CanvasUiRemoteGuard {
+        if self.workspace.polling_parked_collab {
+            return CanvasUiRemoteGuard::inactive();
+        }
+        let touches = |si: usize| sheets.is_empty() || sheets.contains(&si);
+        if shapes
+            && let Some((si, _, _)) = self.dialogs.collab_chart_app.shape_studio_pending_undo.as_ref()
+            && touches(*si)
+            && let Some((si, _, before)) = self.dialogs.collab_chart_app.shape_studio_pending_undo.take()
+        {
+            self.wb.preview_sheet_textboxes_transient(si, before);
+        }
+        if charts
+            && let Some((si, _, _, _)) = self.chart_studio.pending_undo.as_ref()
+            && touches(*si)
+            && let Some((si, _, before, _)) = self.chart_studio.pending_undo.take()
+        {
+            self.wb.preview_sheet_charts(si, before);
+        }
+        let cur_si = self.sheet_idx;
+        if !touches(cur_si) {
+            return CanvasUiRemoteGuard::inactive();
+        }
+        if shapes {
+            if let Some(d) = self.interaction.tb_drag.take() {
+                self.wb.preview_sheet_textboxes_transient(cur_si, d.before);
+                self.interaction.tb_align_guides.clear();
+                self.interaction.layout_drag_target = None;
+            }
+            self.interaction.tb_ctx_menu = None;
+            self.interaction.tb_change_picker = None;
+        }
+        if charts && self.interaction.chart_drag.take().is_some() {
+            self.interaction.layout_drag_target = None;
+        }
+        if pics && self.interaction.pic_drag.take().is_some() {
+            self.interaction.layout_drag_target = None;
+        }
+        let Some(sh) = self.wb.sheets.get(cur_si) else {
+            return CanvasUiRemoteGuard::inactive();
+        };
+        let focus_before = match self.interaction.canvas_focus() {
+            crate::app_state::CanvasFocus::Grid => GuardFocusBefore::None,
+            crate::app_state::CanvasFocus::Chart(ci) => GuardFocusBefore::Chart {
+                idx: *ci,
+                uid: sh.charts.get(*ci).map_or(0, |c| c.uid.raw()),
+            },
+            crate::app_state::CanvasFocus::Picture(pi) => {
+                let (part, name) = sh
+                    .pictures
+                    .get(*pi)
+                    .map(|p| (p.part.clone(), p.name.clone()))
+                    .unwrap_or_default();
+                GuardFocusBefore::Picture {
+                    idx: *pi,
+                    part,
+                    name,
+                }
+            }
+            crate::app_state::CanvasFocus::Shape { primary, selected } => GuardFocusBefore::Shape {
+                primary_idx: *primary,
+                primary_id: sh.textboxes.get(*primary).map_or(0, |t| t.id),
+                selected: selected
+                    .iter()
+                    .map(|&i| (i, sh.textboxes.get(i).map_or(0, |t| t.id)))
+                    .collect(),
+            },
+        };
+        let inline_edit_before = if shapes {
+            self.interaction.tb_inline_edit.as_ref().map(|(i, _, _)| {
+                let (id, txt) = sh
+                    .textboxes
+                    .get(*i)
+                    .map(|t| (t.id, t.text.clone()))
+                    .unwrap_or_default();
+                (*i, id, txt)
+            })
+        } else {
+            None
+        };
+        let tb_dlg_before = if shapes {
+            self.dialogs
+                .collab_chart_app
+                .tb_dlg
+                .as_ref()
+                .map(|(i, _)| (*i, sh.textboxes.get(*i).map_or(0, |t| t.id)))
+        } else {
+            None
+        };
+        let pic_crop_before = if pics {
+            self.dialogs.collab_chart_app.pic_crop_dlg.map(|i| {
+                let (part, name) = sh
+                    .pictures
+                    .get(i)
+                    .map(|p| (p.part.clone(), p.name.clone()))
+                    .unwrap_or_default();
+                (i, part, name)
+            })
+        } else {
+            None
+        };
+        let chart_title_before = if charts {
+            self.chart_studio
+                .inline_title_modal
+                .as_ref()
+                .map(|(ci, _, _)| (*ci, sh.charts.get(*ci).map_or(0, |c| c.uid.raw())))
+        } else {
+            None
+        };
+        CanvasUiRemoteGuard {
+            active: true,
+            sheet_idx: cur_si,
+            affected_shapes: shapes,
+            affected_charts: charts,
+            affected_pics: pics,
+            focus_before,
+            inline_edit_before,
+            tb_dlg_before,
+            pic_crop_before,
+            chart_title_before,
+        }
+    }
+
+    /// Reconcile canvas focus, sidebars, inline editors, and dialogs AFTER a
+    /// remote/committed `CanvasObjectsPatch` or `CellShiftOverlay` mutates `self.wb`.
+    pub(crate) fn reconcile_canvas_ui_after_remote_mutation(
+        &mut self,
+        guard: CanvasUiRemoteGuard,
+        patch: Option<&sheetcore::tx::CanvasObjectsPatch>,
+        forward: bool,
+        local_author: bool,
+    ) {
+        if !guard.active || self.workspace.polling_parked_collab {
+            return;
+        }
+        let si = self.sheet_idx;
+        if si != guard.sheet_idx || si >= self.wb.sheets.len() {
+            self.interaction.tb_inline_edit = None;
+            self.dialogs.collab_chart_app.tb_dlg = None;
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
+            self.chart_studio.inline_title_modal = None;
+            self.clear_canvas_focus();
+            return;
+        }
+
+        let remap_shape = |wb: &sheetcore::Workbook, old_idx: usize, old_id: u32| -> Option<usize> {
+            let tbs = &wb.sheet(si).textboxes;
+            if let Some(p) = patch {
+                p.remap_textbox_index(si, old_idx, forward)
+                    .filter(|&ni| ni < tbs.len())
+            } else if old_id != 0 {
+                tbs.iter().position(|t| t.id == old_id)
+            } else {
+                (old_idx < tbs.len()).then_some(old_idx)
+            }
+        };
+        let remap_chart = |wb: &sheetcore::Workbook, old_idx: usize, old_uid: u64| -> Option<usize> {
+            let charts = &wb.sheet(si).charts;
+            if let Some(p) = patch {
+                p.remap_chart_index(si, old_idx, forward)
+                    .filter(|&ni| ni < charts.len())
+            } else if old_uid != 0 {
+                charts.iter().position(|c| c.uid.raw() == old_uid)
+            } else {
+                (old_idx < charts.len()).then_some(old_idx)
+            }
+        };
+        let remap_pic = |wb: &sheetcore::Workbook, old_idx: usize, part: &str, name: &str| -> Option<usize> {
+            let pics = &wb.sheet(si).pictures;
+            if let Some(p) = patch {
+                p.remap_picture_index(si, old_idx, forward)
+                    .filter(|&ni| ni < pics.len())
+            } else {
+                pics.iter()
+                    .position(|p| p.part == part && p.name == name)
+                    .or_else(|| pics.iter().position(|p| p.part == part))
+            }
+        };
+
+        // A) Reconcile inline shape editor & dialogs before touching focus (prevents stale flushes).
+        if let Some((old_idx, old_id, orig_text)) = guard.inline_edit_before {
+            let survived = remap_shape(&self.wb, old_idx, old_id).filter(|&ni| {
+                self.wb
+                    .sheet(si)
+                    .textboxes
+                    .get(ni)
+                    .is_some_and(|t| t.text == orig_text)
+            });
+            if let Some(ni) = survived {
+                if let Some((edit_idx, _, before_snap)) = self.interaction.tb_inline_edit.as_mut() {
+                    *edit_idx = ni;
+                    *before_snap = self.wb.sheet(si).textboxes.clone();
+                }
+            } else {
+                self.interaction.tb_inline_edit = None;
+            }
+        }
+        if let Some((old_idx, old_id)) = guard.tb_dlg_before {
+            if let Some(ni) = remap_shape(&self.wb, old_idx, old_id) {
+                if let Some((dlg_idx, _)) = self.dialogs.collab_chart_app.tb_dlg.as_mut() {
+                    *dlg_idx = ni;
+                }
+            } else {
+                self.dialogs.collab_chart_app.tb_dlg = None;
+            }
+        }
+        if let Some((old_idx, part, name)) = guard.pic_crop_before {
+            self.dialogs.collab_chart_app.pic_crop_dlg = remap_pic(&self.wb, old_idx, &part, &name);
+        }
+        if let Some((old_idx, old_uid)) = guard.chart_title_before {
+            if let Some(ni) = remap_chart(&self.wb, old_idx, old_uid) {
+                if let Some((modal_ci, _, _)) = self.chart_studio.inline_title_modal.as_mut() {
+                    *modal_ci = ni;
+                }
+            } else {
+                self.chart_studio.inline_title_modal = None;
+            }
+        }
+
+        // B) Reconcile CanvasFocus & contextual sidebars.
+        let mut applied_local_focus = false;
+        if local_author
+            && let Some(p) = patch
+            && let Some(post) = p.post_commit_focus(forward)
+        {
+            match post {
+                sheetcore::canvas_sync::CanvasPostCommitFocus::Shape { sheet, index, .. }
+                    if sheet == si && index < self.wb.sheet(si).textboxes.len() =>
+                {
+                    let keep_multi = if forward
+                        && let GuardFocusBefore::Shape {
+                            primary_idx,
+                            primary_id,
+                            ref selected,
+                        } = guard.focus_before
+                        && selected.len() > 1
+                        && p.canvas_sheets
+                            .iter()
+                            .find(|s| s.sheet == si)
+                            .and_then(|s| s.textboxes.as_ref())
+                            .is_some_and(|td| td.after.len() == td.before.len())
+                    {
+                        let remapped: Vec<usize> = selected
+                            .iter()
+                            .filter_map(|&(oi, oid)| remap_shape(&self.wb, oi, oid))
+                            .collect();
+                        if remapped.len() > 1 {
+                            let new_primary = remap_shape(&self.wb, primary_idx, primary_id)
+                                .or_else(|| remapped.last().copied());
+                            self.focus_shape_multi(new_primary, remapped);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !keep_multi {
+                        self.tb_select_single(Some(index));
+                    }
+                    applied_local_focus = true;
+                }
+                sheetcore::canvas_sync::CanvasPostCommitFocus::Chart { sheet, index }
+                    if sheet == si && index < self.wb.sheet(si).charts.len() =>
+                {
+                    let inserted_new_chart = forward
+                        && p.canvas_sheets
+                            .iter()
+                            .find(|s| s.sheet == si)
+                            .and_then(|s| s.charts.as_ref())
+                            .is_some_and(|cd| cd.after.len() > cd.before.len());
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(index));
+                    if inserted_new_chart {
+                        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
+                        self.chart_studio.selected_series = 0;
+                        self.chrome.ribbon_tab = 101;
+                    }
+                    applied_local_focus = true;
+                }
+                sheetcore::canvas_sync::CanvasPostCommitFocus::Picture { sheet, index }
+                    if sheet == si && index < self.wb.sheet(si).pictures.len() =>
+                {
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(index));
+                    applied_local_focus = true;
+                }
+                sheetcore::canvas_sync::CanvasPostCommitFocus::GridCell { sheet, row, col }
+                    if sheet == si =>
+                {
+                    self.clear_canvas_focus();
+                    self.sel = (row, col);
+                    self.sel_end = (row, col);
+                    self.doc.view.extra_sel.clear();
+                    applied_local_focus = true;
+                }
+                sheetcore::canvas_sync::CanvasPostCommitFocus::Clear { sheet } if sheet == si => {
+                    self.clear_canvas_focus();
+                    applied_local_focus = true;
+                }
+                _ => {}
+            }
+        }
+        if !applied_local_focus {
+            match guard.focus_before {
+                GuardFocusBefore::None => {}
+                GuardFocusBefore::Chart { idx, uid } if guard.affected_charts => {
+                    if let Some(ni) = remap_chart(&self.wb, idx, uid) {
+                        if ni != idx {
+                            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ni));
+                        }
+                    } else {
+                        self.clear_canvas_focus();
+                    }
+                }
+                GuardFocusBefore::Picture { idx, part, name } if guard.affected_pics => {
+                    if let Some(ni) = remap_pic(&self.wb, idx, &part, &name) {
+                        if ni != idx {
+                            self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(ni));
+                        }
+                    } else {
+                        self.clear_canvas_focus();
+                    }
+                }
+                GuardFocusBefore::Shape {
+                    primary_idx,
+                    primary_id,
+                    selected,
+                } if guard.affected_shapes => {
+                    let remapped: Vec<usize> = selected
+                        .iter()
+                        .filter_map(|&(oi, oid)| remap_shape(&self.wb, oi, oid))
+                        .collect();
+                    let new_primary = remap_shape(&self.wb, primary_idx, primary_id);
+                    if remapped.is_empty() {
+                        self.clear_canvas_focus();
+                    } else {
+                        let next_focus =
+                            crate::app_state::CanvasFocus::from_shape_selection(new_primary, remapped);
+                        if self.interaction.canvas_focus() != &next_focus {
+                            self.set_canvas_focus(next_focus);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // C) Clamp series selector & run final focus sanitizer.
+        if let Some(ci) = self.interaction.selected_chart()
+            && let Some(ch) = self.wb.sheets.get(si).and_then(|s| s.charts.get(ci))
+            && self.chart_studio.selected_series >= ch.series.len()
+        {
+            self.chart_studio.selected_series = ch.series.len().saturating_sub(1);
+        }
+        self.sanitize_canvas_focus();
+    }
+
+    /// Submit a floating-picture diff via Gen 5 `CanvasObjectsPatch` in collaboration mode.
+    pub(crate) fn submit_pictures_patch_in_room(
+        &mut self,
+        label: &str,
+        after: Vec<sheetcore::pic::Picture>,
+        chart_depths: Vec<sheetcore::canvas_sync::ChartDepthChange>,
+    ) -> bool {
+        match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+            &self.wb,
+            self.sheet_idx,
+            &after,
+            chart_depths,
+            label,
+        ) {
+            Ok(patch) => match self.submit_canvas_objects_in_room(patch) {
+                Ok(_) => true,
+                Err(err) => {
+                    self.set_status_warn(err);
+                    false
+                }
+            },
+            Err(sheetcore::canvas_sync::CanvasPatchError::NoChange) => false,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                false
+            }
+        }
+    }
+
     /// 记录一次图片改动（插入/移动/缩放/删除）到撤销栈
     pub(crate) fn pic_commit(&mut self, label: &str, before: Vec<sheetcore::pic::Picture>) {
         self.pic_commit_layers(label,before,vec![]);
@@ -241,9 +685,6 @@ impl SheetApp {
             return 0;
         }
         if !self.object_edit_allowed("插入图片") {
-            if self.is_collab_guest() {
-                self.status = "协作访客暂不支持同步浮动图片，可按住 Shift 拖入以单元格图片同步插入".into();
-            }
             return 0;
         }
         let mut loaded = Vec::with_capacity(paths.len());
@@ -338,41 +779,48 @@ impl SheetApp {
         }
 
         let inserted = new_pics.len();
-        let last_idx = {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            sh.pictures.extend(new_pics);
-            sh.pictures.len() - 1
-        };
         let label = if inserted == 1 {
             "插入图片".to_string()
         } else {
             format!("插入 {inserted} 张图片")
         };
-        self.sel = first_anchor;
-        self.sel_end = first_anchor;
-        self.doc.view.extra_sel.clear();
-        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(last_idx));
-        self.pic_commit(&label, before);
-
         let failed = paths.len().saturating_sub(inserted);
         let cell_lbl = cell_name(first_anchor.0, first_anchor.1);
-        self.status = if inserted == 1 && failed == 0 {
+        let ok_status = if inserted == 1 && failed == 0 {
             format!("已插入图片到 {cell_lbl}（可拖动缩放，或点上方「嵌入单元格」）")
         } else if failed == 0 {
             format!("已从 {cell_lbl} 起插入 {inserted} 张图片（可撤销）")
         } else {
             format!("已从 {cell_lbl} 起插入 {inserted} 张图片（{failed} 张失败，可撤销）")
         };
+        if self.net.is_some() {
+            let mut after = before;
+            after.extend(new_pics);
+            if self.submit_pictures_patch_in_room(&label, after, Vec::new()) {
+                self.sel = first_anchor;
+                self.sel_end = first_anchor;
+                self.doc.view.extra_sel.clear();
+                return inserted;
+            }
+            return 0;
+        }
+        let mut after = before.clone();
+        after.extend(new_pics);
+        let last_idx = after.len() - 1;
+        self.wb.preview_sheet_pictures(self.sheet_idx, after);
+        self.sel = first_anchor;
+        self.sel_end = first_anchor;
+        self.doc.view.extra_sel.clear();
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(last_idx));
+        self.pic_commit(&label, before);
+
+        self.status = ok_status;
         inserted
     }
 
     /// 读取工作表上某张浮动图片的原始字节（兼容未保存的内存图与已保存的工作簿包内图）。
     fn read_picture_bytes(&self, pic: &sheetcore::pic::Picture) -> Option<Vec<u8>> {
-        if let Some(data) = &pic.data {
-            return Some(data.as_ref().clone());
-        }
-        let wb_path = self.wb.path.as_deref()?;
-        sheetcore::pic::read_part(wb_path, &pic.part)
+        self.wb.read_picture_bytes(pic)
     }
 
     /// 将选中的浮动图片等比居中贴合到其左上角锚点所在单元格（或合并单元格）内（可撤销）。
@@ -409,6 +857,19 @@ impl SheetApp {
             picture_anchor_for_px(&sh.cols, &sh.rows, x0, y0, x1, y1)
         };
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+        if self.net.is_some() {
+            let mut after = before;
+            if let Some(p) = after.get_mut(i) {
+                p.rect = rect;
+                p.off = off;
+            }
+            self.submit_pictures_patch_in_room(
+                "图片贴合单元格",
+                after,
+                Vec::new(),
+            );
+            return;
+        }
         if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(i) {
             p.rect = rect;
             p.off = off;
@@ -449,19 +910,24 @@ impl SheetApp {
             }
         };
 
-        if self.net.is_some() || self.doc.collab.room_lost {
-            if let Err(e) = self.insert_cell_image_at(anchor, asset) {
-                self.status = e.to_string();
-                return;
+        if self.net.is_some() {
+            let id = crate::cell_images::allocate_cell_image_id(&self.wb, &asset);
+            match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_embed_picture_to_cell(
+                &self.wb,
+                self.sheet_idx,
+                i,
+                anchor,
+                id,
+                asset,
+                "图片嵌入单元格",
+            ) {
+                Ok(patch) => {
+                    if let Err(err) = self.submit_canvas_objects_in_room(patch) {
+                        self.set_status_warn(err);
+                    }
+                }
+                Err(err) => self.set_status_warn(err.message()),
             }
-            self.pic_delete(i);
-            self.sel = anchor;
-            self.sel_end = anchor;
-            self.doc.view.extra_sel.clear();
-            self.status = format!(
-                "已将图片嵌入单元格 {}",
-                cell_name(anchor.0, anchor.1)
-            );
             return;
         }
 
@@ -568,6 +1034,26 @@ impl SheetApp {
         if i >= before.len() {
             return;
         }
+        if self.net.is_some() {
+            let mut after = before;
+            after.remove(i);
+            let mut after_charts = self.wb.sheet(self.sheet_idx).charts.to_vec();
+            for chart in &mut after_charts {
+                if chart.picture_depth != usize::MAX && i < chart.picture_depth {
+                    chart.picture_depth -= 1;
+                }
+            }
+            let depths = sheetcore::canvas_sync::compute_chart_depth_changes(
+                self.wb.sheet(self.sheet_idx).charts.as_slice(),
+                &after_charts,
+            );
+            self.submit_pictures_patch_in_room(
+                "删除图片",
+                after,
+                depths,
+            );
+            return;
+        }
         let depths = {
             let sh = self.wb.sheet_mut(self.sheet_idx);
             sh.pictures.remove(i);
@@ -600,6 +1086,16 @@ impl SheetApp {
         if i >= before.len() {
             return;
         }
+        if self.net.is_some() {
+            let mut after = before;
+            after[i].rot_deg = (after[i].rot_deg + 90.0).rem_euclid(360.0);
+            self.submit_pictures_patch_in_room(
+                "旋转图片",
+                after,
+                Vec::new(),
+            );
+            return;
+        }
         let next_deg = {
             let pic = &mut self.wb.sheet_mut(self.sheet_idx).pictures[i];
             pic.rot_deg = (pic.rot_deg + 90.0).rem_euclid(360.0);
@@ -621,6 +1117,32 @@ impl SheetApp {
         }
         let target = if to_front { before.len() - 1 } else { 0 };
         let count = before.len();
+        if self.net.is_some() {
+            let mut after_charts = self.wb.sheet(self.sheet_idx).charts.to_vec();
+            for chart in &mut after_charts {
+                let depth = chart.picture_depth.min(count);
+                let next = depth - usize::from(i < depth) + usize::from(!to_front);
+                if next != depth {
+                    chart.picture_depth = next;
+                }
+            }
+            let depths = sheetcore::canvas_sync::compute_chart_depth_changes(
+                self.wb.sheet(self.sheet_idx).charts.as_slice(),
+                &after_charts,
+            );
+            if i == target && depths.is_empty() {
+                return;
+            }
+            let mut after = before;
+            let pic = after.remove(i);
+            after.insert(target, pic);
+            self.submit_pictures_patch_in_room(
+                if to_front { "图片置顶" } else { "图片置底" },
+                after,
+                depths,
+            );
+            return;
+        }
         let mut chart_depths = Vec::new();
         for chart in &mut self.wb.sheet_mut(self.sheet_idx).charts {
             let old = chart.picture_depth;
@@ -658,6 +1180,16 @@ impl SheetApp {
             dup.rect.3.saturating_add(1),
         );
         dup.name = format!("{} 副本", dup.name);
+        if self.net.is_some() {
+            let mut after = before;
+            after.push(dup);
+            self.submit_pictures_patch_in_room(
+                "复制图片",
+                after,
+                Vec::new(),
+            );
+            return;
+        }
         let new_idx = {
             let sh = self.wb.sheet_mut(self.sheet_idx);
             sh.pictures.push(dup);
@@ -685,6 +1217,16 @@ impl SheetApp {
         }
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
         if i >= before.len() {
+            return;
+        }
+        if self.net.is_some() {
+            let mut after = before;
+            after[i].crop = crop;
+            self.submit_pictures_patch_in_room(
+                "裁剪图片",
+                after,
+                Vec::new(),
+            );
             return;
         }
         self.wb.sheet_mut(self.sheet_idx).pictures[i].crop = crop;
@@ -751,12 +1293,25 @@ impl SheetApp {
         if reset {
             if self.object_edit_allowed("还原图片变换") {
                 let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+                if self.net.is_some() {
+                    let mut after = before;
+                    if let Some(p) = after.get_mut(idx) {
+                        p.crop = [0.0; 4];
+                        p.rot_deg = 0.0;
+                    }
+                    self.submit_pictures_patch_in_room(
+                        "还原图片变换",
+                        after,
+                        Vec::new(),
+                    );
+                } else {
                 if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
                     p.crop = [0.0; 4];
                     p.rot_deg = 0.0;
                 }
                 self.pic_commit("还原图片变换", before);
                 self.status = "已还原图片裁剪与旋转".into();
+                }
             }
         } else if apply {
             if self.object_edit_allowed("调整图片裁剪与旋转") {
@@ -769,6 +1324,26 @@ impl SheetApp {
                     crop[3].clamp(0.0, 0.9),
                 ];
                 let mut changed = false;
+                if self.net.is_some() {
+                    let mut after = before;
+                    if let Some(p) = after.get_mut(idx) {
+                        if (p.rot_deg - next_rot).abs() > 0.01 {
+                            p.rot_deg = next_rot;
+                            changed = true;
+                        }
+                        if p.crop != next_crop {
+                            p.crop = next_crop;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.submit_pictures_patch_in_room(
+                            "裁剪与旋转图片",
+                            after,
+                            Vec::new(),
+                        );
+                    }
+                } else {
                 if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
                     if (p.rot_deg - next_rot).abs() > 0.01 {
                         p.rot_deg = next_rot;
@@ -782,6 +1357,7 @@ impl SheetApp {
                 if changed {
                     self.pic_commit("裁剪与旋转图片", before);
                     self.status = "已应用图片裁剪与旋转".into();
+                }
                 }
             }
             open = false;
@@ -955,6 +1531,32 @@ impl SheetApp {
         if before == after {
             return false;
         }
+        if self.net.is_some() {
+            // Revert any transient drag/slider preview back to the last host-confirmed state
+            // before preparing CAS diff so host arbitration & replica echo match cleanly.
+            self.wb
+                .preview_sheet_textboxes_transient(self.sheet_idx, before);
+            self.sanitize_canvas_focus();
+            return match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_textboxes(
+                &self.wb,
+                self.sheet_idx,
+                &after,
+                label,
+            ) {
+                Ok(patch) => match self.submit_canvas_objects_in_room(patch) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        self.set_status_warn(err);
+                        false
+                    }
+                },
+                Err(sheetcore::canvas_sync::CanvasPatchError::NoChange) => false,
+                Err(err) => {
+                    self.set_status_warn(err.message());
+                    false
+                }
+            };
+        }
         self.wb.preview_sheet_textboxes(self.sheet_idx, after.clone());
         self.commit_cell_action_tx(
             sheetcore::undo::Action {
@@ -977,14 +1579,7 @@ impl SheetApp {
             sheetcore::tx::RecalcScope::None,
             false,
         );
-        let msg = status_msg.unwrap_or_else(|| label.to_string());
-        if self.net.is_some() {
-            self.set_status_warn(format!(
-                "{msg}（协作期间形状修改仅保留在本机，暂不同步给其他成员）"
-            ));
-        } else {
-            self.status = msg;
-        }
+        self.status = status_msg.unwrap_or_else(|| label.to_string());
         true
     }
 
@@ -1024,16 +1619,14 @@ impl SheetApp {
         h: f32,
         kind: sheetcore::textbox::ShapeKind,
     ) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入形状")
-            || self.block_unsynced_guest_edit("插入形状")
-        {
+        if !self.object_edit_allowed("插入形状") {
             return;
         }
         self.tb_record_recent(kind);
         let (cols, rows) = self.view_axes();
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
-        let max_id = before.iter().map(|t| t.id).max().unwrap_or(1);
-        let mut tb = Self::tb_build_default_shape(kind, max_id + 1, before.len() + 1);
+        let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
+        let mut tb = Self::tb_build_default_shape(kind, next_id, before.len() + 1);
         let (dw, dh) = if kind.is_line_like() {
             (w.max(0.0), h.max(0.0))
         } else {
@@ -1049,10 +1642,15 @@ impl SheetApp {
         } else {
             "拖拽手柄变形、顶部圆柄旋转、双击直接输入文字，顶栏已激活「绘图工具」"
         };
-        self.tb_commit_shapes_vec(
+        let ok = self.tb_commit_shapes_vec(
             &label, before, after, Some(format!("已插入{}（{hint}）", kind.label())),
         );
-        self.tb_select_single(Some(idx));
+        if self.net.is_none() {
+            self.tb_select_single(Some(idx));
+        } else if ok && self.interaction.selected_shape().is_some() {
+            // Avoid InsertTextBox opening inline edit on an unrelated previous shape before RoomTx commits.
+            self.tb_select_single(None);
+        }
     }
 
     pub(crate) fn tb_mutate_selected_text(
@@ -1086,21 +1684,20 @@ impl SheetApp {
 
     /// 提交原地文字编辑并入撤销栈。
     pub(crate) fn tb_commit_inline_edit(&mut self) {
-        let Some((idx, draft, before)) = self.interaction.tb_inline_edit.take() else {
+        let Some((idx, draft, _)) = self.interaction.tb_inline_edit.take() else {
             return;
         };
-        let mut after = self.wb.sheet(self.sheet_idx).textboxes.clone();
+        let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
+        let mut after = before.clone();
         if let Some(tb) = after.get_mut(idx) {
             tb.text = draft;
         }
         self.tb_commit_shapes_vec("编辑形状文字", before, after, Some("已更新形状文字".into()));
     }
 
-    /// 取消原地文字编辑并还原快照。
+    /// 取消原地文字编辑（原地编辑不直接修改工作簿，无需回滚快照）。
     pub(crate) fn tb_cancel_inline_edit(&mut self) {
-        if let Some((_, _, before)) = self.interaction.tb_inline_edit.take() {
-            self.wb.preview_sheet_textboxes(self.sheet_idx, before);
-        }
+        self.interaction.tb_inline_edit = None;
     }
 
     /// 选中的文本框进编辑（兼容旧调用：优先校验权限并打开兼容编辑对话框）。
@@ -1434,7 +2031,9 @@ impl SheetApp {
             }
             after.push(tb);
         }
-        if self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}"))) {
+        if self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}")))
+            && self.net.is_none()
+        {
             let next_primary = new_primary.or_else(|| new_multi.last().copied());
             self.focus_shape_multi(next_primary, new_multi);
         }
@@ -1642,7 +2241,7 @@ impl SheetApp {
         };
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let mut after = before.clone();
-        let mut next_id = before.iter().map(|t| t.id).max().unwrap_or(1) + 1;
+        let mut next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
         let mut new_indices = Vec::with_capacity(selected.len());
         for idx in selected {
             if let Some(orig) = before.get(idx) {
@@ -1656,7 +2255,9 @@ impl SheetApp {
                 new_indices.push(after.len() - 1);
             }
         }
-        if self.tb_commit_shapes_vec("复制形状", before, after, Some("已复制选中形状".into())) {
+        if self.tb_commit_shapes_vec("复制形状", before, after, Some("已复制选中形状".into()))
+            && self.net.is_none()
+        {
             let primary = new_indices.last().copied();
             self.focus_shape_multi(primary, new_indices);
         }
@@ -1701,7 +2302,7 @@ impl SheetApp {
         };
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let mut after = before.clone();
-        let mut next_id = before.iter().map(|t| t.id).max().unwrap_or(1) + 1;
+        let mut next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
         let mut pasted_indices = Vec::new();
         for mut tb in self.clipboard.tb_clip_objs.clone() {
             tb.id = next_id;
@@ -1712,7 +2313,9 @@ impl SheetApp {
             after.push(tb);
             pasted_indices.push(after.len() - 1);
         }
-        if self.tb_commit_shapes_vec("粘贴形状", before, after, Some("已粘贴形状（可撤销）".into())) {
+        if self.tb_commit_shapes_vec("粘贴形状", before, after, Some("已粘贴形状（可撤销）".into()))
+            && self.net.is_none()
+        {
             let primary = pasted_indices.last().copied();
             self.focus_shape_multi(primary, pasted_indices);
         }
@@ -1825,27 +2428,32 @@ impl SheetApp {
         let mut next = self.wb.sheet(self.sheet_idx).textboxes.clone();
         if d.idx == usize::MAX {
             let kind = d.draw_kind.unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
-            let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
-            let mut tb = Self::tb_build_default_shape(kind, max_id + 1, next.len() + 1);
+            let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
+            let mut tb = Self::tb_build_default_shape(kind, next_id, next.len() + 1);
             tb.set_rect_px(&cols, &rows, x0, y0, x1 - x0, y1 - y0);
             next.push(tb);
             let new_idx = next.len() - 1;
             d.idx = new_idx;
-            self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+            self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
             self.tb_select_single(Some(new_idx));
         } else if let Some(tb) = next.get_mut(d.idx) {
             tb.set_rect_px(&cols, &rows, x0, y0, x1 - x0, y1 - y0);
-            self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+            self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
         }
     }
 
     /// 松手：变化进撤销栈；清理对齐辅助线；若未开启锁定绘图模式则自动退出绘制态。
     pub(crate) fn tb_drag_end(&mut self, mut d: TbDrag) {
         self.interaction.tb_align_guides.clear();
+        if d.screen_space && !self.finish_on_drag_sheet() {
+            return;
+        }
         if d.idx == usize::MAX {
             if let Some(last) = self.wb.sheet(self.sheet_idx).textboxes.len().checked_sub(1) {
                 d.idx = last;
-                self.tb_select_single(Some(last));
+                if self.net.is_none() {
+                    self.tb_select_single(Some(last));
+                }
             }
         }
         let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
@@ -1866,14 +2474,19 @@ impl SheetApp {
                 after,
                 Some(format!("{label}（保存后写回 Excel）")),
             );
-            if let Some(copy_i) = d.ctrl_copy_idx {
+            if self.net.is_none()
+                && let Some(copy_i) = d.ctrl_copy_idx
+            {
                 self.tb_select_single(Some(copy_i));
             }
         }
         if was_draw_mode && !self.interaction.tb_lock_draw_mode {
             self.interaction.tb_insert = false;
             self.interaction.tb_insert_kind = None;
-            if !d.screen_space && d.idx < self.wb.sheet(self.sheet_idx).textboxes.len() {
+            if self.net.is_none()
+                && !d.screen_space
+                && d.idx < self.wb.sheet(self.sheet_idx).textboxes.len()
+            {
                 self.tb_open_edit(d.idx);
             }
         }
@@ -1891,7 +2504,9 @@ impl SheetApp {
         let mut after = before.clone();
         after.remove(idx);
         self.tb_commit_shapes_vec("删除文本框", before, after, Some("已删除文本框".into()));
-        self.tb_select_single(None);
+        if self.net.is_none() {
+            self.tb_select_single(None);
+        }
     }
 
     /// 删除全部选中形状（支持多选批量一步撤销）。
@@ -1916,7 +2531,9 @@ impl SheetApp {
             "批量删除形状"
         };
         self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}")));
-        self.tb_select_single(None);
+        if self.net.is_none() {
+            self.tb_select_single(None);
+        }
     }
 
     /// 右侧停靠「设置对象格式」实时面板（对标 WPS 右侧对象属性面板，滑块拖动自动合并为单条撤销）。
@@ -2031,7 +2648,7 @@ impl SheetApp {
                         }
                     }
                 }
-                self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
             }
         }
         if out.commit_now {
@@ -2048,6 +2665,10 @@ impl SheetApp {
         let Some((idx, mut d)) = self.dialogs.collab_chart_app.tb_dlg.clone() else {
             return;
         };
+        if idx >= self.wb.sheet(self.sheet_idx).textboxes.len() {
+            self.dialogs.collab_chart_app.tb_dlg = None;
+            return;
+        }
         let en = crate::i18n::is_en();
         let mut open = true;
         let mut ok = false;
@@ -3171,5 +3792,334 @@ mod drag_drop_image_tests {
         );
         assert!(app.wb.dirty);
         assert_eq!(app.undo.depth().0, 1);
+    }
+}
+
+#[cfg(test)]
+mod collab_canvas_ui_tests {
+    use super::*;
+    use crate::app_state::{CanvasFocus, RightSidebarSlot};
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use crate::test_env::TestEnv;
+
+    fn sample_png_2x2() -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 120, 210, 255]))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn remote_mutation_guard_remaps_and_preempts_canvas_focus_and_dialogs() {
+        let _env = TestEnv::new("canvas-remote-ui-guard");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 1) Shapes: reorder remaps focus/inline-edit/dialog; remote delete preempts ShapeStudio
+        //    and drops transient slider/drag previews WITHOUT flushing or setting wb.dirty.
+        let mut tb1 = SheetApp::tb_build_default_shape(sheetcore::textbox::ShapeKind::Rect, 10, 1);
+        tb1.text = "ShapeA".into();
+        let mut tb2 = SheetApp::tb_build_default_shape(sheetcore::textbox::ShapeKind::Star5, 20, 2);
+        tb2.text = "ShapeB".into();
+        app.wb.preview_sheet_textboxes_transient(0, vec![tb1.clone(), tb2.clone()]);
+        app.wb.dirty = false;
+        app.set_canvas_focus(CanvasFocus::Shape {
+            primary: 1,
+            selected: vec![1],
+        });
+        app.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
+        app.interaction.tb_inline_edit = Some((1, "DraftEdit".into(), vec![tb1.clone(), tb2.clone()]));
+        app.dialogs.collab_chart_app.tb_dlg = Some((1, tb2.clone()));
+
+        // Simulate active ShapeStudio slider + TbDrag transient preview (wb.dirty must stay false).
+        let mut preview_tbs = vec![tb1.clone(), tb2.clone()];
+        preview_tbs[1].rot_deg = 45.0;
+        app.dialogs.collab_chart_app.shape_studio_pending_undo = Some((0, "旋转形状".into(), vec![tb1.clone(), tb2.clone()]));
+        app.wb.preview_sheet_textboxes_transient(0, preview_tbs);
+        app.interaction.tb_drag = Some(crate::TbDrag {
+            idx: 1,
+            mode: 0,
+            start: egui::Pos2::ZERO,
+            rect: (10.0, 10.0, 80.0, 40.0),
+            before: vec![tb1.clone(), tb2.clone()],
+            multi_rects: Vec::new(),
+            orig_rot_deg: 0.0,
+            orig_flip_h: false,
+            orig_flip_v: false,
+            ctrl_copy_idx: None,
+            draw_kind: None,
+            hud_text: String::new(),
+            screen_space: false,
+        });
+        assert!(!app.wb.dirty, "transient shape preview must not set wb.dirty");
+
+        // Remote reorder swaps [tb1(10), tb2(20)] -> [tb2(20), tb1(10)]
+        let guard = app.capture_canvas_ui_before_remote_mutation(&[0], true, false, false);
+        assert!(app.interaction.tb_drag.is_none());
+        assert!(app.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
+        assert_eq!(app.wb.sheet(0).textboxes[1].rot_deg, 0.0);
+        assert!(!app.wb.dirty);
+        let reordered = vec![tb2.clone(), tb1.clone()];
+        let patch_reorder =
+            sheetcore::canvas_sync::CanvasObjectsPatch::prepare_textboxes(&app.wb, 0, &reordered, "重排形状")
+                .unwrap();
+        app.wb.preview_sheet_textboxes_transient(0, reordered.clone());
+        app.reconcile_canvas_ui_after_remote_mutation(guard, Some(&patch_reorder), true, false);
+        assert_eq!(
+            app.interaction.canvas_focus(),
+            &CanvasFocus::Shape {
+                primary: 0,
+                selected: vec![0],
+            }
+        );
+        assert_eq!(app.interaction.tb_inline_edit.as_ref().map(|(i, _, _)| *i), Some(0));
+        assert_eq!(app.dialogs.collab_chart_app.tb_dlg.as_ref().map(|(i, _)| *i), Some(0));
+        assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::ShapeStudio));
+
+        // Remote delete removes tb2 (at index 0) while ShapeStudio + pending slider are active
+        let mut stale_preview = reordered.clone();
+        stale_preview[0].rot_deg = 90.0;
+        app.dialogs.collab_chart_app.shape_studio_pending_undo = Some((0, "旋转形状".into(), reordered.clone()));
+        app.wb.preview_sheet_textboxes_transient(0, stale_preview);
+        let guard_del = app.capture_canvas_ui_before_remote_mutation(&[0], true, false, false);
+        let after_del = vec![tb1.clone()];
+        let patch_del =
+            sheetcore::canvas_sync::CanvasObjectsPatch::prepare_textboxes(&app.wb, 0, &after_del, "删除形状")
+                .unwrap();
+        app.wb.preview_sheet_textboxes_transient(0, after_del);
+        app.reconcile_canvas_ui_after_remote_mutation(guard_del, Some(&patch_del), true, false);
+        assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Grid);
+        assert!(app.active_non_ai_sidebar().is_none(), "ShapeStudio must close when focused shape is deleted");
+        assert!(app.interaction.tb_inline_edit.is_none());
+        assert!(app.dialogs.collab_chart_app.tb_dlg.is_none());
+        assert!(app.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
+        assert!(!app.wb.dirty);
+
+        // 2) Charts: reorder remaps ChartFocus & inline_title_modal, clamps selected_series;
+        //    delete clears ChartFocus, closes ChartStudio, and discards pending_undo.
+        let mut ch1 = sheetcore::charts::Chart::default();
+        ch1.title = "C1".into();
+        let mut ch2 = sheetcore::charts::Chart::default();
+        ch2.title = "C2".into();
+        ch2.series = vec![
+            sheetcore::charts::Series::default(),
+            sheetcore::charts::Series::default(),
+            sheetcore::charts::Series::default(),
+        ];
+        let charts_init: sheetcore::model::SharedList<sheetcore::charts::Chart> =
+            vec![ch1.clone(), ch2.clone()].into();
+        app.wb.preview_sheet_charts(0, charts_init.clone());
+        app.wb.dirty = false;
+        app.set_canvas_focus(CanvasFocus::Chart(1));
+        app.open_non_ai_sidebar(RightSidebarSlot::ChartStudio);
+        app.chart_studio.selected_series = 2;
+        app.chart_studio.inline_title_modal = Some((1, "DraftTitle".into(), String::new()));
+        app.chart_studio.pending_undo = Some((
+            0,
+            "调图".into(),
+            charts_init,
+            Vec::new(),
+        ));
+        let mut ch2_shrunk = ch2.clone();
+        ch2_shrunk.series.truncate(1);
+        let guard_ch_reorder = app.capture_canvas_ui_before_remote_mutation(&[0], false, true, false);
+        let after_ch_reorder = vec![ch2_shrunk.clone(), ch1.clone()];
+        let patch_ch_reorder = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_charts(
+            &app.wb,
+            0,
+            &after_ch_reorder,
+            &[],
+            "重排图表",
+        )
+        .unwrap();
+        app.wb.preview_sheet_charts(0, after_ch_reorder.into());
+        app.reconcile_canvas_ui_after_remote_mutation(guard_ch_reorder, Some(&patch_ch_reorder), true, false);
+        assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Chart(0));
+        assert_eq!(app.chart_studio.inline_title_modal.as_ref().map(|(i, _, _)| *i), Some(0));
+        assert_eq!(app.chart_studio.selected_series, 0, "selected_series must clamp to new series len");
+        assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio));
+
+        let guard_ch_del = app.capture_canvas_ui_before_remote_mutation(&[0], false, true, false);
+        let after_ch_del = vec![ch1.clone()];
+        let patch_ch_del = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_charts(
+            &app.wb,
+            0,
+            &after_ch_del,
+            &[],
+            "删除图表",
+        )
+        .unwrap();
+        app.wb.preview_sheet_charts(0, after_ch_del.into());
+        app.reconcile_canvas_ui_after_remote_mutation(guard_ch_del, Some(&patch_ch_del), true, false);
+        assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Grid);
+        assert!(app.active_non_ai_sidebar().is_none(), "ChartStudio must close when focused chart is deleted");
+        assert!(app.chart_studio.inline_title_modal.is_none());
+        assert!(app.chart_studio.pending_undo.is_none());
+
+        // 3) Pictures: reorder remaps PictureFocus & pic_crop_dlg; delete clears both.
+        let png = std::sync::Arc::new(sample_png_2x2());
+        let p1 = sheetcore::pic::Picture {
+            part: "xl/media/image1.png".into(),
+            name: "Pic1".into(),
+            rect: (0, 0, 2, 2),
+            data: Some(png.clone()),
+            ..Default::default()
+        };
+        let p2 = sheetcore::pic::Picture {
+            part: "xl/media/image2.png".into(),
+            name: "Pic2".into(),
+            rect: (3, 0, 5, 2),
+            data: Some(png),
+            ..Default::default()
+        };
+        app.wb.preview_sheet_pictures(0, vec![p1.clone(), p2.clone()]);
+        app.set_canvas_focus(CanvasFocus::Picture(1));
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(1);
+
+        let guard_p_reorder = app.capture_canvas_ui_before_remote_mutation(&[0], false, false, true);
+        let after_p_reorder = vec![p2.clone(), p1.clone()];
+        let patch_p_reorder = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+            &app.wb,
+            0,
+            &after_p_reorder,
+            Vec::new(),
+            "重排图片",
+        )
+        .unwrap();
+        app.wb.preview_sheet_pictures(0, after_p_reorder);
+        app.reconcile_canvas_ui_after_remote_mutation(guard_p_reorder, Some(&patch_p_reorder), true, false);
+        assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Picture(0));
+        assert_eq!(app.dialogs.collab_chart_app.pic_crop_dlg, Some(0));
+
+        let guard_p_del = app.capture_canvas_ui_before_remote_mutation(&[0], false, false, true);
+        let after_p_del = vec![p1];
+        let patch_p_del = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+            &app.wb,
+            0,
+            &after_p_del,
+            Vec::new(),
+            "删除图片",
+        )
+        .unwrap();
+        app.wb.preview_sheet_pictures(0, after_p_del);
+        app.reconcile_canvas_ui_after_remote_mutation(guard_p_del, Some(&patch_p_del), true, false);
+        assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Grid);
+        assert!(app.dialogs.collab_chart_app.pic_crop_dlg.is_none());
+    }
+
+    #[test]
+    fn collab_canvas_ui_entrypoints_and_protection_guards() {
+        let env = TestEnv::new("canvas-ui-collab-entrypoints");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("A".into()), formula: None });
+            sh.set(1, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Number(10.0), formula: None });
+        });
+
+        // 1) Sheet protection (ProtOp::EditObjects denied) & room_lost / in_snapshot gates block cleanly.
+        guest.doc.collab.room_lost = true;
+        assert!(!guest.object_edit_allowed("插入形状"));
+        guest.doc.collab.room_lost = false;
+        guest.doc.collab.in_snapshot = true;
+        assert!(!guest.object_edit_allowed("插入形状"));
+        guest.doc.collab.in_snapshot = false;
+
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.sheet = true;
+        prot.objects = true;
+        prot.perms.edit_objects = false;
+        guest.wb.sheet_mut(0).protection = Some(prot);
+        guest.tb_create_kind(20.0, 20.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        guest.clipboard.clip_pic = Some((2, 2, sample_png_2x2()));
+        guest.paste_as_picture(&ctx);
+        assert!(guest.wb.sheet(0).textboxes.is_empty());
+        assert!(guest.wb.sheet(0).pictures.is_empty());
+        assert!(!guest.net.as_ref().unwrap().pending_structure());
+        guest.wb.sheet_mut(0).protection = None;
+
+        // 2) Guest tb_create_kind -> host+guest converge -> auto-focuses shape -> undo/redo.
+        guest.tb_create_kind(20.0, 20.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::RoundedRect);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).textboxes.len() == 1 && g.wb.sheet(0).textboxes.len() == 1
+        });
+        assert_eq!(
+            guest.interaction.canvas_focus(),
+            &CanvasFocus::Shape {
+                primary: 0,
+                selected: vec![0],
+            }
+        );
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).textboxes.is_empty() && g.wb.sheet(0).textboxes.is_empty()
+        });
+        assert!(guest.apply_undo(true), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).textboxes.len() == 1 && g.wb.sheet(0).textboxes.len() == 1
+        });
+
+        // 3) Guest paste_as_picture -> rotate -> crop -> duplicate -> embed-to-cell -> undo/redo.
+        guest.sel = (2, 1);
+        guest.sel_end = (2, 1);
+        guest.clipboard.clip_pic = Some((2, 2, sample_png_2x2()));
+        guest.paste_as_picture(&ctx);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.len() == 1 && g.wb.sheet(0).pictures.len() == 1
+        });
+        guest.pic_rotate_90(0);
+        until(&mut host, &mut guest, |h, g| {
+            (h.wb.sheet(0).pictures[0].rot_deg - 90.0).abs() < 0.01
+                && (g.wb.sheet(0).pictures[0].rot_deg - 90.0).abs() < 0.01
+        });
+        guest.pic_set_crop(0, [0.1, 0.0, 0.1, 0.0]);
+        until(&mut host, &mut guest, |h, g| {
+            (h.wb.sheet(0).pictures[0].crop[0] - 0.1).abs() < 0.001
+                && (g.wb.sheet(0).pictures[0].crop[0] - 0.1).abs() < 0.001
+        });
+        guest.pic_duplicate(0);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.len() == 2 && g.wb.sheet(0).pictures.len() == 2
+        });
+
+        // Atomic pic_embed_in_cell(0): removes floating picture 0 and writes _xlfn.DISPIMG on BOTH peers!
+        let embed_anchor = guest.wb.sheet(0).pictures[0].rect;
+        guest.pic_embed_in_cell(0);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.len() == 1
+                && g.wb.sheet(0).pictures.len() == 1
+                && !h.wb.cell_images.is_empty()
+                && h.wb.cell_images == g.wb.cell_images
+        });
+        assert!(host.wb.sheet(0).formula_of(embed_anchor.0, embed_anchor.1).is_some_and(|f| f.contains("DISPIMG")));
+        assert!(guest.wb.sheet(0).formula_of(embed_anchor.0, embed_anchor.1).is_some_and(|f| f.contains("DISPIMG")));
+
+        // Undo embed restores floating picture and clears cell image on BOTH peers.
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.len() == 2
+                && g.wb.sheet(0).pictures.len() == 2
+                && h.wb.sheet(0).formula_of(embed_anchor.0, embed_anchor.1).is_none()
+                && g.wb.sheet(0).formula_of(embed_anchor.0, embed_anchor.1).is_none()
+        });
+
+        // 4) Guest delete_pictures_and_textboxes_in_sel covering both pictures & textbox -> atomic delete + undo!
+        guest.sel = (0, 0);
+        guest.sel_end = (20, 20);
+        guest.delete_pictures_and_textboxes_in_sel();
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.is_empty()
+                && g.wb.sheet(0).pictures.is_empty()
+                && h.wb.sheet(0).textboxes.is_empty()
+                && g.wb.sheet(0).textboxes.is_empty()
+        });
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).pictures.len() == 2
+                && g.wb.sheet(0).pictures.len() == 2
+                && h.wb.sheet(0).textboxes.len() == 1
+                && g.wb.sheet(0).textboxes.len() == 1
+        });
     }
 }

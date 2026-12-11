@@ -394,3 +394,83 @@ fn embedded_room_ai_undo_waits_for_each_receipt_and_leaves_manual_edits() {
     assert!(host.ai.messages[0].undo_ids.is_empty());
     assert_embedded(&host.wb, 1);
 }
+
+#[test]
+fn floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split() {
+    let env = TestEnv::new("sbx-floating-images-room");
+    let mounts = photos(&env, 3);
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+    // 1) Mixed floating picture + cell edit in collaboration must be rejected cleanly (split rule).
+    let mut mixed = WorkbookBridge::from_app(&guest, &mounts, None).unwrap();
+    call(
+        &mut mixed,
+        "wb_insert_image",
+        vec![json!(1), json!(1), json!("/input/0.png")],
+        json!({"fit": "contain"}),
+    );
+    call(
+        &mut mixed,
+        "wb_set_cell",
+        vec![json!(2), json!(1), json!("混写")],
+        json!({}),
+    );
+    assert!(
+        mixed.into_patch().commit_to_app(&mut guest).is_err(),
+        "mixed floating picture + cell edit in collab must ask AI to split"
+    );
+    assert!(guest.wb.sheet(0).pictures.is_empty());
+    assert!(!guest.net.as_ref().unwrap().pending_structure());
+
+    // 2) Guest floating picture insert submits Gen 5 CanvasObjectsPatch, awaits receipt, syncs to both peers!
+    let mut guest_bridge = WorkbookBridge::from_app(&guest, &mounts, None).unwrap();
+    call(
+        &mut guest_bridge,
+        "wb_insert_image",
+        vec![json!(1), json!(2), json!("/input/0.png")],
+        json!({"fit": "contain"}),
+    );
+    let receipt = guest_bridge.into_patch().commit_to_app(&mut guest).unwrap();
+    assert!(receipt.pending_canvas_objects);
+    let guest_tx = receipt.pending_room_tx.unwrap();
+    assert!(receipt.undo_ids.is_empty() && !receipt.mutated_workbook);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).pictures.len() == 1 && g.wb.sheet(0).pictures.len() == 1
+    });
+    assert!(guest.undo.room_tx_undo_id(guest_tx).is_some());
+    assert_eq!(host.wb.sheet(0).pictures[0].name, "0.png");
+    assert_eq!(guest.wb.sheet(0).pictures[0].name, "0.png");
+    assert!(host.wb.sheet(0).pictures[0].data.is_some());
+
+    // 3) Host floating picture insert also commits via CanvasObjectsPatch and syncs to guest!
+    let mut host_bridge = WorkbookBridge::from_app(&host, &mounts, None).unwrap();
+    call(
+        &mut host_bridge,
+        "wb_insert_image",
+        vec![json!(5), json!(2), json!("/input/1.png")],
+        json!({"fit": "contain"}),
+    );
+    let host_receipt = host_bridge.into_patch().commit_to_app(&mut host).unwrap();
+    assert!(host_receipt.pending_canvas_objects);
+    let host_tx = host_receipt.pending_room_tx.unwrap();
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).pictures.len() == 2 && g.wb.sheet(0).pictures.len() == 2
+    });
+    assert!(host.undo.room_tx_undo_id(host_tx).is_some());
+    assert_eq!(guest.wb.sheet(0).pictures[1].name, "1.png");
+
+    // 4) Host undo/redo & Guest undo/redo on floating pictures converge cleanly across peers!
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).pictures.len() == 1 && g.wb.sheet(0).pictures.len() == 1
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).pictures.is_empty() && g.wb.sheet(0).pictures.is_empty()
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).pictures.len() == 1 && g.wb.sheet(0).pictures.len() == 1
+    });
+    assert_eq!(host.wb.sheet(0).pictures[0].name, "0.png");
+}

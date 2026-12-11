@@ -1518,6 +1518,7 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
     host.sel = p_anchor;
     host.sel_end = p_anchor;
     assert!(host.run_pivot_command("PivotChart"));
+    poll_all(&mut [&mut host], |apps| apps[0].wb.sheet(0).charts.len() == 1);
     assert_eq!(host.wb.sheet(0).charts.len(), 1);
     assert!(!host.wb.sheet(0).charts[0].pivot_source.is_empty());
 
@@ -1525,6 +1526,7 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
     plain_chart.title = "PlainChart".into();
     plain_chart.anchor = (18, 4, 28, 10);
     assert!(host.insert_chart_in_memory(plain_chart).is_some());
+    poll_all(&mut [&mut host], |apps| apps[0].wb.sheet(0).charts.len() == 2);
     assert_eq!(host.wb.sheet(0).charts.len(), 2);
 
     // Save a disk-backed copy so Guest opens the same workbook with both charts present
@@ -1567,8 +1569,8 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
             && apps[1].wb.sheet(0).charts[0].series == expected_series
     });
 
-    // 2) Connected Guest: PivotChart (index 0) mutate, reorder, drag, delete ALL succeed
-    //    while regular non-pivot Chart remains gated by `object_edit_allowed`!
+    // 2) Connected Guest (Gen 5): PivotChart (index 0) AND regular Chart (index 1) mutate,
+    //    reorder, and drag ALL succeed via RoomTx and converge on both peers!
     assert!(
         guest.mutate_chart_at(0, "修改透视图标题", |ch| {
             ch.title = "GuestPivotTitle".into();
@@ -1576,20 +1578,27 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
         }),
         "connected guest must be able to mutate PivotChart"
     );
-    assert_eq!(guest.wb.sheet(0).charts[0].title, "GuestPivotTitle");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[0].wb.sheet(0).charts[0].title == "GuestPivotTitle"
+            && apps[1].wb.sheet(0).charts[0].title == "GuestPivotTitle"
+    });
     assert!(
-        !guest.mutate_chart_at(1, "修改普通图表标题", |ch| {
-            ch.title = "Blocked".into();
+        guest.mutate_chart_at(1, "修改普通图表标题", |ch| {
+            ch.title = "GuestPlainTitle".into();
             true
         }),
-        "regular non-pivot chart must remain gated for guests"
+        "Gen 5 connected guest must be able to mutate regular chart via RoomTx"
     );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[0].wb.sheet(0).charts[1].title == "GuestPlainTitle"
+            && apps[1].wb.sheet(0).charts[1].title == "GuestPlainTitle"
+    });
     // Reorder PivotChart to front (moves from idx 0 to idx 1).
     guest.reorder_chart(0, true);
-    assert!(
-        !guest.wb.sheet(0).charts[1].pivot_source.is_empty(),
-        "connected guest must be able to reorder PivotChart"
-    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        !apps[0].wb.sheet(0).charts[1].pivot_source.is_empty()
+            && !apps[1].wb.sheet(0).charts[1].pivot_source.is_empty()
+    });
     // Drag PivotChart on connected guest via `finish_chart_drag`.
     let old_anchor = guest.wb.sheet(0).charts[1].anchor;
     let uid_raw = guest.wb.sheet(0).charts[1].uid.raw();
@@ -1604,11 +1613,10 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
         uid: uid_raw,
         preview: Some(new_anchor),
     });
-    assert_eq!(
-        guest.wb.sheet(0).charts[1].anchor,
-        new_anchor,
-        "connected guest must be able to drag PivotChart"
-    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[0].wb.sheet(0).charts[1].anchor == new_anchor
+            && apps[1].wb.sheet(0).charts[1].anchor == new_anchor
+    });
 
     // 3) Offline (`room_lost`) Guest: PivotChart edit & delete STILL succeed, while sheet protection
     //    (`ProtOp::EditObjects` denied) is still respected!

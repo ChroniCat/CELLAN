@@ -22,11 +22,22 @@ pub(crate) fn receive_host_save(host: &mut impl DocIoHost, clock: u64) {
     receive_host_save_with_watermark(host, clock, None);
 }
 
+#[allow(dead_code)]
 pub(crate) fn receive_host_save_with_biff8(
     host: &mut impl DocIoHost,
     clock: u64,
     watermark_seq: Option<u64>,
     biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
+) {
+    receive_host_save_with_receipts(host, clock, watermark_seq, biff8_receipt, None);
+}
+
+pub(crate) fn receive_host_save_with_receipts(
+    host: &mut impl DocIoHost,
+    clock: u64,
+    watermark_seq: Option<u64>,
+    biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
+    ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
 ) {
     // Phase A: Keep shared-file BIFF8 peers aligned with the host's updated on-disk `.xls`
     // digest and rebase committed `biff8_row_ops` even when concurrent post-save edits keep
@@ -73,6 +84,45 @@ pub(crate) fn receive_host_save_with_biff8(
         }
     }
     receive_host_save_with_watermark(host, clock, watermark_seq);
+    // Phase B: After host receipt coverage has been checked and dirty flags cleared,
+    // stamp persisted OOXML chart `(part, drawing)` and purge `deleted_charts` on guests
+    // so subsequent guest edits/deletes/undos and failover takeovers match the saved `.xlsx`.
+    if let Some(ooxml) = ooxml_charts.as_ref() {
+        let (c, _) = host.io_mut();
+        if c.tasks.saving.is_none() && c.net.as_ref().is_some_and(|n| !n.hosting) {
+            let doc_uid = *c.doc_uid;
+            let pre_covered: Vec<(u64, bool)> = c
+                .wb
+                .sheets
+                .iter()
+                .map(|sh| {
+                    let ok = !sh.charts_dirty
+                        || c.doc
+                            .collab
+                            .synced_structural_meta
+                            .get(&(doc_uid, sh.identity))
+                            .is_some_and(|m| m.covers_charts(sh));
+                    (sh.identity, ok)
+                })
+                .collect();
+            if c.wb.apply_ooxml_chart_save_receipt(ooxml) {
+                for sh in &c.wb.sheets {
+                    if sh.charts_dirty
+                        && pre_covered
+                            .iter()
+                            .any(|&(id, ok)| id == sh.identity && ok)
+                    {
+                        c.doc
+                            .collab
+                            .synced_structural_meta
+                            .entry((doc_uid, sh.identity))
+                            .or_default()
+                            .charts = Some(sh.charts.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn receive_host_save_with_watermark(
@@ -876,6 +926,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
                     let biff8_receipt = c.tasks.last_biff8_save_receipt.take();
+                    let ooxml_charts = c.tasks.last_ooxml_chart_save_receipt.take();
                     if c.wb.path.as_deref() == Some(path.as_path()) {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
@@ -887,7 +938,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
                         }
                         if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
-                            net.notify_saved_receipt_with_biff8(clock, cursor, biff8_receipt);
+                            net.notify_saved_receipt_with_receipts(
+                                clock,
+                                cursor,
+                                biff8_receipt,
+                                ooxml_charts,
+                            );
                         }
                     }
                     if !c.wb.dirty {
@@ -1025,6 +1081,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // 挂起的文档保存成功同样要解除旧诊断：否则切回来还会拿
                         // 已经修好的旧缺口挡住保存。
                         let biff8_receipt = doc.core.tasks.last_biff8_save_receipt.take();
+                        let ooxml_charts = doc.core.tasks.last_ooxml_chart_save_receipt.take();
                         if doc.core.wb.path.as_deref() == Some(path.as_path()) {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()
@@ -1048,7 +1105,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if let (Some(net), Some((clock, cursor))) =
                                 (doc.core.net.as_ref(), saved_host)
                             {
-                                net.notify_saved_receipt_with_biff8(clock, cursor, biff8_receipt);
+                                net.notify_saved_receipt_with_receipts(
+                                    clock,
+                                    cursor,
+                                    biff8_receipt,
+                                    ooxml_charts,
+                                );
                             }
                         }
                         if !doc.core.wb.dirty {

@@ -380,6 +380,9 @@ pub(crate) struct DocumentTasks {
     /// BIFF8 in-place save receipt from the most recent completed `poll_save`, consumed by
     /// `doc_io::save::poll_save` to sync `wb_base_hash` and broadcast `Msg::Saved`.
     pub(crate) last_biff8_save_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
+    /// OOXML chart disk-part receipt from the most recent completed `poll_save`, consumed by
+    /// `doc_io::save::poll_save` to broadcast `Msg::Saved { ooxml_charts }`.
+    pub(crate) last_ooxml_chart_save_receipt: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
 }
 
 impl DocumentTasks {
@@ -1199,6 +1202,7 @@ impl DocumentTasks {
         self.save_start_generation = generation;
         self.autosave_paused_for_format = None;
         self.last_biff8_save_receipt = None;
+        self.last_ooxml_chart_save_receipt = None;
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
@@ -1634,6 +1638,7 @@ impl DocumentTasks {
         let poll_deps = self.save_poll_deps.take();
         self.last_save_adoption = SaveCalcAdoption::None;
         self.last_biff8_save_receipt = None;
+        self.last_ooxml_chart_save_receipt = None;
         Some(match result {
             Ok((receipt, calculated, workbook_time)) => {
                 self.last_save_ms = Some(workbook_time.as_millis() as u64);
@@ -1728,6 +1733,7 @@ impl DocumentTasks {
                     &pending.target,
                     !calculated_on_save || applied,
                 );
+                self.last_ooxml_chart_save_receipt = receipt.ooxml_chart_save_receipt(wb);
                 if !retired.is_empty() {
                     crate::recalc_sched::dispose_large_value((retired, receipt));
                 } else {

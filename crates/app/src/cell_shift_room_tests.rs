@@ -5523,7 +5523,7 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     });
     let port = host.net.as_ref().unwrap().port;
 
-    let handshake_gen3 = move |site: u32| -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    let handshake_with_gen = move |site: u32, proto_gen: u16, min_gen: u16| -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -5538,10 +5538,10 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         let rk = sheetcore::wire::RoomKey::derive("sort", &room_salt);
         let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
         let hello = json!({
-            "t": "Hello", "site": site, "name": format!("Gen3Peer{site}"), "doc": "doc",
-            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g3-{site}"),
-            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            "min_protocol_gen": 2,
+            "t": "Hello", "site": site, "name": format!("Gen{proto_gen}Peer{site}"), "doc": "doc",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g{proto_gen}-{site}"),
+            "protocol_gen": proto_gen,
+            "min_protocol_gen": min_gen,
             "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
             "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
             "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
@@ -5559,12 +5559,12 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         (stream, sess, resp)
     };
 
-    let spawn_handshake_gen3 = |site: u32| {
-        std::thread::spawn(move || handshake_gen3(site))
+    let spawn_handshake = |site: u32, proto_gen: u16, min_gen: u16| {
+        std::thread::spawn(move || handshake_with_gen(site, proto_gen, min_gen))
     };
-    let wait_gen3_handshake = |host: &mut SheetApp,
-                               guest4: &mut SheetApp,
-                               jh: std::thread::JoinHandle<(
+    let wait_handshake = |host: &mut SheetApp,
+                          guest4: &mut SheetApp,
+                          jh: std::thread::JoinHandle<(
         std::net::TcpStream,
         sheetcore::wire::Session,
         serde_json::Value,
@@ -5575,63 +5575,100 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
             guest4.poll_net();
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for Gen 3 handshake"
+                "timed out waiting for peer handshake"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         jh.join().unwrap()
     };
 
-    // 1. Gen 3 (N - 1) peer joins cleanly before any SheetTab tx
-    let jh = spawn_handshake_gen3(3);
-    let (gen3_stream, _gen3_sess, welcome) = wait_gen3_handshake(&mut host, &mut guest4, jh);
-    assert_eq!(welcome["t"], "Welcome", "Gen 3 peer should be admitted: {welcome}");
-    poll_peers_until(
-        &mut [&mut host, &mut guest4],
-        6000,
-        "host sees Gen 3 peer join and disables sheet-tab tx",
-        |p| !p[0].net.as_ref().unwrap().supports_sheet_tab_tx(),
+    // 1. Retired Gen 3 peer (below PROTOCOL_GEN_MIN_SUPPORTED = 4) is denied immediately at handshake.
+    let jh_retired = spawn_handshake(30, 3, 2);
+    let (_, _, retired_denial) = wait_handshake(&mut host, &mut guest4, jh_retired);
+    assert_eq!(
+        retired_denial["t"], "Denied",
+        "Gen 3 peer below min supported window must be denied: {retired_denial}"
     );
     assert!(
-        host.sheet_structure_unavailable_reason()
-            .is_some_and(|r| r.contains("升级")),
-        "host UI should guide upgrade while Gen 3 peer is online"
+        retired_denial["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("升级"),
+        "expected upgrade guidance for Gen 3 peer: {retired_denial}"
     );
 
-    // Gen 4 guest requesting a SheetTab tx while Gen 3 peer is online is rejected cleanly by host
-    guest4.add_sheet();
+    // 2. Gen 4 (N - 1) peer joins cleanly before any CanvasObjects tx; SheetTab stays enabled,
+    //    while CanvasObjects tx is gated until the Gen 4 peer leaves.
+    let jh = spawn_handshake(3, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 3);
+    let (gen4_stream, _gen4_sess, welcome) = wait_handshake(&mut host, &mut guest4, jh);
+    assert_eq!(welcome["t"], "Welcome", "Gen 4 peer should be admitted: {welcome}");
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "guest4 sheet-tab tx rejected while Gen 3 peer is online",
-        |p| p[1].status.contains("旧版本客户端") && !p[1].net.as_ref().unwrap().pending_structure(),
+        "host sees Gen 4 peer join and disables canvas-object tx while keeping sheet-tab tx",
+        |p| {
+            p[0].net.as_ref().unwrap().supports_sheet_tab_tx()
+                && !p[0].net.as_ref().unwrap().supports_canvas_object_tx()
+        },
     );
-    assert_eq!(host.wb.sheets.len(), 1);
 
-    // 2. Gen 3 peer leaves -> SheetTab tx becomes enabled -> host commits add_sheet
-    drop(gen3_stream);
-    poll_peers_until(
-        &mut [&mut host, &mut guest4],
-        6000,
-        "host re-enables sheet-tab tx after Gen 3 peer leaves",
-        |p| p[0].net.as_ref().unwrap().supports_sheet_tab_tx(),
-    );
+    // SheetTab tx still commits while Gen 4 peer is online (Gen 4 supports SheetTab!).
     host.add_sheet();
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         8000,
-        "host add_sheet commits after Gen 3 peer leaves",
+        "SheetTab add_sheet commits with Gen 4 peer online",
         |p| p.iter().all(|a| a.wb.sheets.len() == 2),
     );
 
-    // 3. Gen 3 peer attempting to rejoin AFTER SheetTab tx committed is denied with upgrade message
-    let jh2 = spawn_handshake_gen3(4);
-    let (_, _, refusal) = wait_gen3_handshake(&mut host, &mut guest4, jh2);
+    // Gen 5 guest requesting a CanvasObjects tx while Gen 4 peer is online is rejected cleanly by host.
+    let mut after_tbs = guest4.wb.sheet(0).textboxes.clone();
+    after_tbs.push(sheetcore::textbox::TextBox {
+        id: sheetcore::textbox::next_stable_textbox_id(&after_tbs),
+        name: "GatedShape".into(),
+        text: "BlockedByGen4".into(),
+        ..Default::default()
+    });
+    let tb_patch = sheetcore::tx::CanvasObjectsPatch::prepare_textboxes(
+        &guest4.wb,
+        0,
+        &after_tbs,
+        "插入形状",
+    )
+    .unwrap();
+    let _ = guest4.submit_canvas_objects_in_room(tb_patch.clone());
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        6000,
+        "guest5 canvas-object tx rejected while Gen 4 peer is online",
+        |p| p[1].status.contains("旧版本客户端") && !p[1].net.as_ref().unwrap().pending_structure(),
+    );
+    assert!(host.wb.sheet(0).textboxes.is_empty());
+
+    // 3. Gen 4 peer leaves -> CanvasObjects tx becomes enabled -> host commits CanvasObjectsPatch.
+    drop(gen4_stream);
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        6000,
+        "host re-enables canvas-object tx after Gen 4 peer leaves",
+        |p| p[0].net.as_ref().unwrap().supports_canvas_object_tx(),
+    );
+    host.submit_canvas_objects_in_room(tb_patch).unwrap();
+    poll_peers_until(
+        &mut [&mut host, &mut guest4],
+        8000,
+        "host canvas-object tx commits after Gen 4 peer leaves",
+        |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
+    );
+
+    // 4. Gen 4 peer attempting to rejoin AFTER CanvasObjects tx committed is denied with upgrade message.
+    let jh2 = spawn_handshake(4, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 3);
+    let (_, _, refusal) = wait_handshake(&mut host, &mut guest4, jh2);
     assert_eq!(refusal["t"], "Denied", "expected Denied, got {refusal}");
     let reason = refusal["reason"].as_str().unwrap_or("");
     assert!(
-        reason.contains("工作表") && reason.contains("升级客户端"),
-        "unexpected Gen 3 rejoin denial reason: {reason}"
+        reason.contains("形状、图表或图片") && reason.contains("升级客户端"),
+        "unexpected Gen 4 rejoin denial reason: {reason}"
     );
 
     guest4.leave_session();

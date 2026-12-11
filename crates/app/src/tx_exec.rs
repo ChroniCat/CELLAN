@@ -522,7 +522,9 @@ impl SheetApp {
     }
 
     fn local_tx_delivery_state(&self) -> TxDeliveryState {
-        if self.doc.collab.shift_intro.applying_room_sheet_tab {
+        if self.doc.collab.shift_intro.applying_room_sheet_tab
+            || self.doc.collab.shift_intro.applying_room_canvas_objects
+        {
             TxDeliveryState::RemoteApplied
         } else if self.net.as_ref().is_some_and(|n| n.hosting) {
             TxDeliveryState::HostConfirmed
@@ -817,12 +819,17 @@ impl SheetApp {
         let entry_id = self
             .finalize_local_commit(commit, LocalCommitOptions::local_only())
             .entry_id;
-        if self.net.is_some() {
-            self.set_status_warn("图表修改仅保留在本机，协作期间暂不会同步给其他成员");
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| !n.supports_canvas_object_tx())
+            && !self.doc.collab.room_lost
+        {
+            self.set_status_warn("房间中有旧版本成员，图表修改仅保留在本机，暂不会同步给其他成员");
             self.set_notice(crate::NoticeBanner {
                 level: crate::NoticeLevel::Warn,
                 title: "图表修改仅保留在本机".into(),
-                detail: "协作期间图表的新增、编辑、移动与删除暂不会同步给协作成员；如需让成员看到图表，请保存后由对方打开原文件。".into(),
+                detail: "当前房间存在旧版本客户端，图表的新增、编辑、移动与删除暂不会同步给协作成员；请所有成员升级到最新版以开启完整图表协同。".into(),
                 actions: Vec::new(),
                 tag: Some("collab_chart_local_only"),
                 target_doc_uid: Some(self.doc_uid),

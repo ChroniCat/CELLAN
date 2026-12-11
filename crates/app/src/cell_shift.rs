@@ -172,6 +172,8 @@ pub(super) struct ShiftIntro {
     pub(super) replay_pivot_queue: std::collections::VecDeque<RejoinPivotEntry>,
     /// True only while applying a host-confirmed `RoomTxPatch::SheetTab` through `execute_local_tx`.
     pub(crate) applying_room_sheet_tab: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::CanvasObjects` through `execute_local_tx`.
+    pub(crate) applying_room_canvas_objects: bool,
 }
 
 impl ShiftIntro {
@@ -193,6 +195,7 @@ impl ShiftIntro {
         self.pending_pivot_sync.clear();
         self.replay_pivot_queue.clear();
         self.applying_room_sheet_tab = false;
+        self.applying_room_canvas_objects = false;
         self.clear_peer_shift_tracking();
     }
 
@@ -1566,6 +1569,33 @@ impl SheetApp {
         Ok(transaction)
     }
 
+    pub(crate) fn submit_canvas_objects_in_room(
+        &mut self,
+        patch: sheetcore::tx::CanvasObjectsPatch,
+    ) -> Result<u64, String> {
+        let wait_label = patch.label().to_owned();
+        let transaction = self.request_room_tx(RoomTxPatch::CanvasObjects(patch))?;
+        self.status = format!("正在等待主持人确认{wait_label}");
+        Ok(transaction)
+    }
+
+    fn apply_room_canvas_objects_locally(
+        &mut self,
+        patch: &sheetcore::tx::CanvasObjectsPatch,
+        forward: bool,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_canvas_objects = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_canvas_objects(Arc::new(patch.clone()), forward),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_canvas_objects = false;
+        res.is_ok()
+    }
+
     fn apply_room_sheet_tab_locally(
         &mut self,
         patch: &sheetcore::tx::SheetTabPatch,
@@ -1603,6 +1633,11 @@ impl SheetApp {
                     .into(),
             );
         }
+        if matches!(patch, RoomTxPatch::CanvasObjects(_)) && !net.supports_canvas_object_tx() {
+            return Err(
+                "协作主持人或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
+            );
+        }
         self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
@@ -1638,6 +1673,33 @@ impl SheetApp {
                     self.status = "关联工作表已更改，已保留历史记录".into();
                     return false;
                 }
+                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
+            if let RoomTxPatch::CanvasObjects(co) = &*patch {
+                let sheets = co.referenced_sheets();
+                let any_shapes = sheets.iter().any(|&s| co.affects_textboxes(s));
+                let any_charts = sheets.iter().any(|&s| co.affects_charts(s));
+                let any_pics = sheets.iter().any(|&s| co.affects_pictures(s));
+                let ui_guard = self.capture_canvas_ui_before_remote_mutation(
+                    &sheets,
+                    any_shapes,
+                    any_charts,
+                    any_pics,
+                );
+                if !co.matches_replica(&self.wb, redo)
+                    || !self.apply_room_canvas_objects_locally(co, redo, label)
+                {
+                    self.reconcile_canvas_ui_after_remote_mutation(ui_guard, None, redo, false);
+                    self.status = "关联画布对象已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), redo, true);
                 self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
                 self.status = if redo {
                     format!("已重做{label}")
@@ -1864,6 +1926,53 @@ impl SheetApp {
                             sheetcore::cell_name(r, c)
                         ));
                     }
+                }
+                Ok(())
+            }
+            RoomTxPatch::CanvasObjects(co) => {
+                for (si, name) in &co.sheet_names {
+                    let Some(sh) = self.wb.sheets.get(*si) else {
+                        return Err("目标工作表已变更，请重新操作".into());
+                    };
+                    if sh.name != *name {
+                        return Err("目标工作表已变更，请重新操作".into());
+                    }
+                    if sh.protection.as_ref().is_some_and(|p| {
+                        p.sheet && !p.can(sheetcore::protection::ProtOp::EditObjects)
+                    }) {
+                        return Err("工作表已受保护，不允许编辑对象".into());
+                    }
+                }
+                if let Some(embed) = &co.cell_embed {
+                    if let Err(reason) = embed.cell_write_allowed(&self.wb) {
+                        return Err(reason.into());
+                    }
+                    if !self.wb.cell_images.contains_key(&embed.image_id) {
+                        crate::cell_images::check_shared_asset(&embed.image_asset)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if self
+                        .doc
+                        .collab
+                        .locks
+                        .is_locked_by_other(embed.sheet, embed.row, embed.col, site)
+                    {
+                        return Err("目标单元格正由其他成员编辑，无法将图片嵌入单元格".into());
+                    }
+                    if !matches!(phase, CellShiftPhase::Forward)
+                        && self
+                            .doc
+                            .collab
+                            .peer
+                            .as_ref()
+                            .and_then(|peer| peer.cells.get(&(embed.sheet, embed.row, embed.col)))
+                            .is_some_and(|op| op.site != site)
+                    {
+                        return Err("嵌入目标单元格已由其他成员修改，已保留历史记录".into());
+                    }
+                }
+                if !co.matches(&self.wb, forward) {
+                    return Err("画布对象已由其他成员修改，请重新操作".into());
                 }
                 Ok(())
             }
@@ -2135,6 +2244,62 @@ impl SheetApp {
                     } else {
                         self.set_status_info(format!("{who}：{label}"));
                     }
+                }
+                true
+            }
+            RoomTxPatch::CanvasObjects(co) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let sheets = co.referenced_sheets();
+                let any_shapes = sheets.iter().any(|&s| co.affects_textboxes(s));
+                let any_charts = sheets.iter().any(|&s| co.affects_charts(s));
+                let any_pics = sheets.iter().any(|&s| co.affects_pictures(s));
+                let ui_guard = self.capture_canvas_ui_before_remote_mutation(
+                    &sheets,
+                    any_shapes,
+                    any_charts,
+                    any_pics,
+                );
+                let op_count = co.cell_op_count_for_phase(forward);
+                if local && op_count > 0 && first_ts > 0 {
+                    self.doc
+                        .collab
+                        .shift_intro
+                        .committed_shift_ts_ranges
+                        .push((first_ts, first_ts + op_count as u64 - 1));
+                }
+                if !self.apply_room_canvas_objects_locally(co, forward, label) {
+                    self.reconcile_canvas_ui_after_remote_mutation(ui_guard, None, forward, false);
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                if let Some(op) = co.embed_cell_op(forward, site, first_ts)
+                    && let Some(peer) = self.doc.collab.peer.as_mut()
+                {
+                    let _ = peer.apply(op);
+                }
+                self.record_post_structural_coverage(pre_cov);
+                self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), forward, local);
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.finish_room_tx_history(
+                        id,
+                        phase,
+                        Arc::new(TxPatch::CanvasObjects(co.clone())),
+                    );
+                    self.status = match phase {
+                        CellShiftPhase::Forward => format!("已{label}"),
+                        CellShiftPhase::Undo => format!("已撤销{label}"),
+                        CellShiftPhase::Redo => format!("已重做{label}"),
+                    };
+                } else {
+                    let target = co
+                        .target_sheet()
+                        .min(self.wb.sheets.len().saturating_sub(1));
+                    self.record_remote_note_revision(site, "远端画布对象变更", target, label.into());
+                    let who = self.peer_display_name(site);
+                    self.set_status_info(format!("{who}：{label}"));
                 }
                 true
             }
@@ -2570,7 +2735,9 @@ impl SheetApp {
         patch: Arc<TxPatch>,
     ) {
         let image_redo = self.queued_local_image_redo(id);
-        let ai_undo = if phase == CellShiftPhase::Undo && matches!(&*patch, TxPatch::SheetTab(_)) {
+        let ai_undo = if phase == CellShiftPhase::Undo
+            && matches!(&*patch, TxPatch::SheetTab(_) | TxPatch::CanvasObjects(_))
+        {
             self.doc.collab.shift_intro.sheet_ai_undo.take()
                 .filter(|(tx, _, _)| *tx == id)
                 .map(|(_, message, entry)| (message, entry))

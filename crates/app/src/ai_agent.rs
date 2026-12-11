@@ -321,6 +321,7 @@ pub struct AiState {
     object_job: Option<ObjectPreviewJob>,
     pending_object: Option<workbook_commands::PreparedObject>,
     structure_receipt: Option<workbook_commands::StructureReceipt>,
+    pub(super) pending_canvas_room_tx: Option<u64>,
     pub(crate) pending_preview: Option<Arc<AiPendingPreview>>,
     /// 当前会话用户显式授权的只读挂载目录列表（映射为 /input、/input_2…）
     pub sandbox_mounts: Vec<std::path::PathBuf>,
@@ -490,6 +491,7 @@ impl Default for AiState {
             object_job: None,
             pending_object: None,
             structure_receipt: None,
+            pending_canvas_room_tx: None,
             pending_preview: None,
             sandbox_mounts: Vec::new(),
             sandbox_mount_meta: std::collections::HashMap::new(),
@@ -662,6 +664,7 @@ impl AiState {
         self.object_job = None;
         self.pending_object = None;
         self.structure_receipt = None;
+        self.pending_canvas_room_tx = None;
         self.status_hint.clear();
         self.settings_error = None;
         self.stick_bottom_active = false;

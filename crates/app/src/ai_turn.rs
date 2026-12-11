@@ -1802,6 +1802,7 @@ impl SheetApp {
         self.ai.object_job = None;
         self.ai.pending_object = None;
         self.ai.structure_receipt = None;
+        self.ai.pending_canvas_room_tx = None;
         if let Some(c) = self.ai.cancel.take() {
             c.cancel();
         }
@@ -1855,6 +1856,7 @@ impl SheetApp {
         self.ai.object_job = None;
         self.ai.pending_object = None;
         self.ai.structure_receipt = None;
+        self.ai.pending_canvas_room_tx = None;
         self.ai.rx = None;
         self.ai.cancel = None;
         self.ai.busy = false;
@@ -2940,6 +2942,10 @@ impl SheetApp {
                 if let Some(plan) = self.ai.pending_object.take() {
                     let checkpoint = self.undo.checkpoint();
                     let (label,result) = plan.apply(self);
+                    if let Some(id) = result.get("pending_room_tx").and_then(JsonValue::as_u64) {
+                        self.wait_ai_room(call, label, result, id, None);
+                        return;
+                    }
                     if let Some(last) = self.ai.messages.last_mut() {
                         last.undo_ids.extend(self.undo.ids_since(checkpoint));
                     }
@@ -3110,7 +3116,7 @@ impl SheetApp {
             }
             match output {
                 AiToolOutput::Ready(label, result) => {
-                    if call.spec.name == "manage_sheet"
+                    if matches!(call.spec.name.as_str(), "manage_sheet" | "manage_chart")
                         && let Some(id) = result.get("pending_room_tx").and_then(JsonValue::as_u64)
                     {
                         self.wait_ai_room(call, label, result, id, None);
@@ -4547,7 +4553,18 @@ impl SheetApp {
         let fields = result.as_object_mut().unwrap();
         fields.remove("pending_room_tx");
         let sheet = fields.remove("pending_room_sheet").and_then(|v| v.as_u64());
-        let edit = if report.is_none() || fields.remove("pending_sheet_tab").is_some() {
+        let edit = if fields.remove("pending_canvas_objects").is_some() {
+            let Some(net) = &self.net else {
+                self.fail_ai_round("协作会话已结束，无法确认画布对象操作".into(), false);
+                return;
+            };
+            RoomEdit::CanvasObjects {
+                doc: self.doc_uid,
+                room: net.outbox_session_id(),
+                switch_to: sheet,
+                rejection: None,
+            }
+        } else if report.is_none() || fields.remove("pending_sheet_tab").is_some() {
             let Some(net) = &self.net else {
                 self.fail_ai_round("协作会话已结束，无法确认工作表操作".into(), false);
                 return;
@@ -4586,27 +4603,35 @@ impl SheetApp {
     // The transport validates the transaction and phase before emitting a
     // rejection. Only one structural request can be outstanding per room.
     pub(crate) fn reject_ai_room_sheet(&mut self, reason: &str) {
-        if let Some(PendingCalculation::Room {
-            edit:
+        if let Some(PendingCalculation::Room { edit, .. }) = self
+            .ai
+            .active_round
+            .as_mut()
+            .and_then(|t| t.calculation.as_mut())
+        {
+            let (doc, room, rejection) = match edit {
                 RoomEdit::SheetTab {
                     doc,
                     room,
                     rejection,
                     ..
-                },
-            ..
-        }) = self
-            .ai
-            .active_round
-            .as_mut()
-            .and_then(|t| t.calculation.as_mut())
-            && *doc == self.doc_uid
-            && self
-                .net
-                .as_ref()
-                .is_some_and(|n| n.outbox_session_id() == *room)
-        {
-            *rejection = Some(reason.to_owned());
+                }
+                | RoomEdit::CanvasObjects {
+                    doc,
+                    room,
+                    rejection,
+                    ..
+                } => (doc, room, rejection),
+                RoomEdit::Image { .. } => return,
+            };
+            if *doc == self.doc_uid
+                && self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.outbox_session_id() == *room)
+            {
+                *rejection = Some(reason.to_owned());
+            }
         }
     }
 
@@ -4634,7 +4659,9 @@ impl SheetApp {
         let mut stop_reason = None;
         let response = match &edit {
             RoomEdit::Image { .. } => self.poll_sandbox_image_receipt(transaction),
-            RoomEdit::SheetTab { .. } => self.poll_ai_sheet_receipt(&edit, transaction),
+            RoomEdit::SheetTab { .. } | RoomEdit::CanvasObjects { .. } => {
+                self.poll_ai_sheet_receipt(&edit, transaction)
+            }
         };
         match response {
             None => {
@@ -4656,7 +4683,7 @@ impl SheetApp {
                     message.undo_ids.push(undo_id);
                 }
                 let switch = match &edit {
-                    RoomEdit::Image { switch_to } => {
+                    RoomEdit::Image { switch_to } | RoomEdit::CanvasObjects { switch_to, .. } => {
                         switch_to.map(|id| self.ai_sheet_by_identity(id))
                     }
                     RoomEdit::SheetTab { switch_to, .. } => switch_to
@@ -4698,6 +4725,9 @@ impl SheetApp {
                 let unconfirmed = matches!(
                     edit,
                     RoomEdit::SheetTab {
+                        rejection: None,
+                        ..
+                    } | RoomEdit::CanvasObjects {
                         rejection: None,
                         ..
                     }
@@ -4841,7 +4871,9 @@ impl SheetApp {
                 });
                 if let Some(id) = receipt.pending_room_tx {
                     result.as_object_mut().unwrap().remove("ok");
-                    if !receipt.created_sheets.is_empty() || !receipt.renamed_sheets.is_empty() {
+                    if receipt.pending_canvas_objects {
+                        result["pending_canvas_objects"] = json!(true);
+                    } else if !receipt.created_sheets.is_empty() || !receipt.renamed_sheets.is_empty() {
                         result["pending_sheet_tab"] = json!(true);
                         if switched {
                             result["pending_tab_target"] = json!(receipt.active_sheet);

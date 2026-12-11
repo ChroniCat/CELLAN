@@ -3321,16 +3321,18 @@ beat={}
         assert_eq!(legacy.negotiate_protocol(), None);
 
         // 3. Adjacent N - 1 lock card negotiates UpgradeRecommended (allowed).
+        let prev_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+        let prev_min = prev_gen.saturating_sub(1).max(1);
         std::fs::write(
             lock_path(&f),
             format!(
-                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=Gen2Host\nmachine=PC\npid=9\nbeat={}\nsession=sess-g2\nstarted_ms=1000\nproto_gen=2\nmin_proto_gen=1\n",
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=PrevGenHost\nmachine=PC\npid=9\nbeat={}\nsession=sess-prev\nstarted_ms=1000\nproto_gen={prev_gen}\nmin_proto_gen={prev_min}\n",
                 now_secs()
             ),
         )
         .unwrap();
-        let gen2 = read(&f).expect("read gen2 lock card");
-        assert!(gen2.negotiate_protocol().unwrap().is_upgrade_recommended());
+        let prev = read(&f).expect("read prev-gen lock card");
+        assert!(prev.negotiate_protocol().unwrap().is_upgrade_recommended());
 
         // 4. Too-old Gen 1 lock card negotiates RejectedTooOld with host-upgrade guidance.
         std::fs::write(
@@ -3350,20 +3352,22 @@ beat={}
                 .contains("升级宿主")
         );
 
-        // 5. Future Gen 5 (min 4) lock card negotiates RejectedTooOld with client-upgrade guidance.
+        // 5. Future Gen N+2 (min N+1) lock card negotiates RejectedTooOld with client-upgrade guidance.
+        let future_gen = sheetcore::sync::PROTOCOL_GEN_CURRENT + 2;
+        let future_min = sheetcore::sync::PROTOCOL_GEN_CURRENT + 1;
         std::fs::write(
             lock_path(&f),
             format!(
-                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=FutureHost\nmachine=PC\npid=9\nbeat={}\nsession=sess-g5\nstarted_ms=1000\nproto_gen=5\nmin_proto_gen=4\n",
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=FutureHost\nmachine=PC\npid=9\nbeat={}\nsession=sess-future\nstarted_ms=1000\nproto_gen={future_gen}\nmin_proto_gen={future_min}\n",
                 now_secs()
             ),
         )
         .unwrap();
-        let gen5 = read(&f).expect("read gen5 lock card");
-        let neg5 = gen5.negotiate_protocol().unwrap();
-        assert!(neg5.is_rejected());
+        let future = read(&f).expect("read future lock card");
+        let neg_future = future.negotiate_protocol().unwrap();
+        assert!(neg_future.is_rejected());
         assert!(
-            neg5.denial_message(sheetcore::sync::ProtocolRole::Guest)
+            neg_future.denial_message(sheetcore::sync::ProtocolRole::Guest)
                 .unwrap()
                 .contains("升级客户端")
         );

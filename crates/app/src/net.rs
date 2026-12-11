@@ -176,6 +176,7 @@ pub enum NetEvent {
         clock: u64,
         watermark_seq: Option<u64>,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+        ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     },
     /// 房间内有成员持有经过官方公钥校验的新版本可执行文件
     PeerUpdateOffer {
@@ -5708,6 +5709,20 @@ impl Net {
                 })
         }
     }
+    pub(crate) fn supports_canvas_object_tx(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_canvas_object_tx())
+            })
+        } else {
+            self.supports_room_tx()
+                && self.supports_full_tx_overlay()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed()
+                        && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_CANVAS_OBJECT_TX
+                })
+        }
+    }
     pub fn protocol_negotiation(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
         *lock_unpoison(&self.protocol_negotiation)
     }
@@ -6195,7 +6210,7 @@ impl Net {
     /// 使用拍保存快照时刻捕获的 `(wm_seq, struct_rev)` 异步校验文件 `(len, modified)` 稳定后登记检查点并广播 `Saved`。
     #[allow(dead_code)]
     pub fn broadcast_saved_with_cursor(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.send_saved_receipt_impl(clock, cursor, true, None);
+        self.send_saved_receipt_impl(clock, cursor, true, None, None);
     }
 
     fn send_saved_receipt_impl(
@@ -6204,6 +6219,7 @@ impl Net {
         cursor: Option<(u64, usize)>,
         explicit_cursor: bool,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+        ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     ) {
         if !self.hosting {
             return;
@@ -6301,6 +6317,7 @@ impl Net {
             clock,
             watermark_seq,
             biff8,
+            ooxml_charts,
         };
         if let Some(roster) = &self.host_roster {
             queue_room_change(&self.cmd, roster, None, RoomChange::Message(msg));
@@ -6312,31 +6329,44 @@ impl Net {
     /// 宿主保存完成后的统一回执广播入口（按是否持有快照时刻游标自动分派，供活动与后台宿主复用）。
     #[allow(dead_code)]
     pub fn notify_saved_receipt(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.notify_saved_receipt_with_biff8(clock, cursor, None);
+        self.notify_saved_receipt_with_receipts(clock, cursor, None, None);
     }
 
     /// 宿主保存完成后的统一回执广播入口（支持随附 BIFF8 `.xls` 新摘要与已落盘整行记录）。
+    #[allow(dead_code)]
     pub fn notify_saved_receipt_with_biff8(
         &self,
         clock: u64,
         cursor: Option<(u64, usize)>,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
     ) {
+        self.notify_saved_receipt_with_receipts(clock, cursor, biff8, None);
+    }
+
+    /// 宿主保存完成后的统一回执广播入口（支持随附 BIFF8 `.xls` 回执与 OOXML 图表部件分配回执）。
+    pub fn notify_saved_receipt_with_receipts(
+        &self,
+        clock: u64,
+        cursor: Option<(u64, usize)>,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+        ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+    ) {
         if cursor.is_some() {
-            self.send_saved_receipt_impl(clock, cursor, true, biff8);
+            self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts);
         } else {
-            self.send_saved_receipt_auto(clock, biff8);
+            self.send_saved_receipt_auto(clock, biff8, ooxml_charts);
         }
     }
 
     pub fn broadcast_saved(&self, clock: u64) {
-        self.send_saved_receipt_auto(clock, None);
+        self.send_saved_receipt_auto(clock, None, None);
     }
 
     fn send_saved_receipt_auto(
         &self,
         clock: u64,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+        ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     ) {
         if !self.hosting {
             return;
@@ -6350,7 +6380,7 @@ impl Net {
             }
         };
         if let Some(cur) = staged {
-            self.send_saved_receipt_impl(clock, Some(cur), true, biff8);
+            self.send_saved_receipt_impl(clock, Some(cur), true, biff8, ooxml_charts);
             return;
         }
         let cursor = (|| {
@@ -6367,7 +6397,7 @@ impl Net {
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
         })();
-        self.send_saved_receipt_impl(clock, cursor, false, biff8);
+        self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts);
     }
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
@@ -11663,8 +11693,8 @@ fn join_session(
                         Msg::LockRelease { site, sheet, row, col } => {
                             let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
                         }
-                        Msg::Saved { clock, watermark_seq, biff8, .. } => {
-                            let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq, biff8 });
+                        Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, .. } => {
+                            let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts });
                         }
                         Msg::CursorMsg(c) => {
                             let _ = evt_tx.send_cursor(NetEvent::Cursor(c));

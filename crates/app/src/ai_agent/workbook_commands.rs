@@ -195,7 +195,8 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
     {
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
     }
-    if !matches!(name, "edit_structure" | "manage_pivot") && app.is_collab_guest() {
+    if !matches!(name, "edit_structure" | "manage_pivot" | "manage_chart") && app.is_collab_guest()
+    {
         return Err("该工作簿元数据操作需由协作主持人执行".into());
     }
     let site = app.net.as_ref().map_or(0, |n| n.site);
@@ -353,8 +354,18 @@ impl Plan {
         let app = &mut *scoped.app;
         let checkpoint = app.undo.checkpoint();
         let scope = host_metadata_scope(app, &self.command);
+        app.ai.pending_canvas_room_tx = None;
         match self.command {
-            Command::Object(obj) => obj.apply(app)?,
+            Command::Object(obj) => {
+                obj.apply(app)?;
+                if let Some(tx_id) = app.ai.pending_canvas_room_tx.take() {
+                    return Ok(json!({
+                        "pending_room_tx": tx_id,
+                        "pending_canvas_objects": true,
+                        "range": range_label((r1, c1), (r2, c2))
+                    }));
+                }
+            }
             Command::Rule(rule) => rule.apply(app, self.range)?,
             Command::Structure(op) => {
                 if native_consent_needed(app) {
@@ -451,7 +462,7 @@ impl SheetApp {
     ) -> (String, JsonValue) {
         match Plan::build(self, name, args).and_then(|plan| plan.apply(self)) {
             Ok(result) => (
-                if result["pending_structure"] == true {
+                if result["pending_structure"] == true || result.get("pending_room_tx").is_some() {
                     "正在等待主持人确认".into()
                 } else {
                     format!("已处理 {name}")

@@ -772,7 +772,11 @@ impl SheetApp {
         if let Some((pi, act)) = pic_bar_act {
             match act {
                 1 => self.pic_rotate_90(pi),
-                2 => self.dialogs.collab_chart_app.pic_crop_dlg = Some(pi),
+                2 => {
+                    if self.object_edit_allowed("裁剪图片") {
+                        self.dialogs.collab_chart_app.pic_crop_dlg = Some(pi);
+                    }
+                }
                 3 => self.pic_zorder(pi, true),
                 4 => self.pic_zorder(pi, false),
                 5 => self.pic_duplicate(pi),
@@ -1092,13 +1096,13 @@ impl SheetApp {
                                 if ctrl_down {
                                     // Ctrl+拖动：复制一份在手下移动，原形状纹丝不动
                                     let mut next = tbs.clone();
-                                    let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                    let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
                                     let mut dup = tbs[hit_i].clone();
-                                    dup.id = max_id + 1;
+                                    dup.id = next_id;
                                     dup.name = format!("{} {}", dup.kind.label(), next.len() + 1);
                                     next.push(dup);
                                     let new_i = next.len() - 1;
-                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                     drag_idx = new_i;
                                     ctrl_copy_idx = Some(new_i);
                                     multi_rects.push((
@@ -1141,6 +1145,7 @@ impl SheetApp {
 
                     self.interaction.tb_drag = started;
                     if self.interaction.tb_drag.is_some() {
+                        self.bind_layout_drag();
                         self.interaction.tb_ctx_menu = None;
                         self.interaction.tb_change_picker = None;
                     }
@@ -1212,7 +1217,7 @@ impl SheetApp {
                                     dx / view.zoom.max(0.05),
                                     dy / view.zoom.max(0.05)
                                 );
-                                self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                             }
                             1..=8 => {
                                 // 旋转坐标系 8 向缩放（Shift 锁纵横比 / Ctrl 中心对称 / Alt 吸附网格 / 越界平滑翻转）
@@ -1240,7 +1245,7 @@ impl SheetApp {
                                         new_r.width() / view.zoom.max(0.05),
                                         new_r.height() / view.zoom.max(0.05)
                                     );
-                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                 }
                             }
                             10 => {
@@ -1255,7 +1260,7 @@ impl SheetApp {
                                     }
                                     tb.rot_deg = deg;
                                     d.hud_text = format!("旋转 {:.0}°", deg);
-                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                 }
                             }
                             11 | 12 => {
@@ -1264,7 +1269,7 @@ impl SheetApp {
                                     let slot = d.mode - 11;
                                     crate::shape_geometry::apply_adj_drag(orig_r, tb, slot, pos);
                                     d.hud_text = "变形调整".into();
-                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                 }
                             }
                             13 | 14 => {
@@ -1303,7 +1308,7 @@ impl SheetApp {
                                         delta.length() / view.zoom.max(0.05),
                                         deg
                                     );
-                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                 }
                             }
                             20 => {
@@ -1324,10 +1329,11 @@ impl SheetApp {
                                     if p0.distance(p1) >= 4.0 {
                                         let new_r = Rect::from_two_pos(p0, p1);
                                         if d.idx == usize::MAX {
-                                            let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                            let next_id =
+                                                sheetcore::canvas_sync::next_stable_textbox_id(&next);
                                             let mut tb = Self::tb_build_default_shape(
                                                 kind,
-                                                max_id + 1,
+                                                next_id,
                                                 next.len() + 1,
                                             );
                                             tb.flip_h = p0.x > p1.x;
@@ -1349,7 +1355,7 @@ impl SheetApp {
                                             delta.length() / view.zoom.max(0.05),
                                             deg
                                         );
-                                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                        self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                     }
                                 } else {
                                     let mut dx = p1.x - p0.x;
@@ -1362,10 +1368,11 @@ impl SheetApp {
                                     let new_r = Rect::from_two_pos(p0, egui::pos2(p0.x + dx, p0.y + dy));
                                     if new_r.width() >= 10.0 && new_r.height() >= 10.0 {
                                         if d.idx == usize::MAX {
-                                            let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                            let next_id =
+                                                sheetcore::canvas_sync::next_stable_textbox_id(&next);
                                             let mut tb = Self::tb_build_default_shape(
                                                 kind,
-                                                max_id + 1,
+                                                next_id,
                                                 next.len() + 1,
                                             );
                                             view.set_textbox_screen_rect(&mut tb, new_r);
@@ -1380,7 +1387,7 @@ impl SheetApp {
                                             new_r.width() / view.zoom.max(0.05),
                                             new_r.height() / view.zoom.max(0.05)
                                         );
-                                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                        self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
                                     }
                                 }
                             }
@@ -1404,13 +1411,15 @@ impl SheetApp {
                             Vec2::new(dw * view.zoom, dh * view.zoom),
                         );
                         let mut next = d.before.clone();
-                        let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
-                        let mut tb = Self::tb_build_default_shape(kind, max_id + 1, next.len() + 1);
+                        let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
+                        let mut tb = Self::tb_build_default_shape(kind, next_id, next.len() + 1);
                         view.set_textbox_screen_rect(&mut tb, new_r);
                         next.push(tb);
                         d.idx = next.len() - 1;
-                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
-                        self.tb_select_single(Some(d.idx));
+                        self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
+                        if self.net.is_none() {
+                            self.tb_select_single(Some(d.idx));
+                        }
                         chart_ui_consumed = true;
                     }
                     let was_textbox_draw = d.mode == 20
@@ -1418,7 +1427,10 @@ impl SheetApp {
                         && !self.interaction.tb_lock_draw_mode;
                     let created_idx = d.idx;
                     self.tb_drag_end(d);
-                    if was_textbox_draw && created_idx < self.wb.sheet(self.sheet_idx).textboxes.len() {
+                    if self.net.is_none()
+                        && was_textbox_draw
+                        && created_idx < self.wb.sheet(self.sheet_idx).textboxes.len()
+                    {
                         self.tb_begin_inline_edit(created_idx);
                     }
                 }
@@ -1440,8 +1452,8 @@ impl SheetApp {
                         let (dw, dh) = kind.default_size_px();
                         let new_r = Rect::from_min_size(p0, Vec2::new(dw * view.zoom, dh * view.zoom));
                         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
-                        let max_id = before.iter().map(|t| t.id).max().unwrap_or(1);
-                        let mut tb = Self::tb_build_default_shape(kind, max_id + 1, before.len() + 1);
+                        let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
+                        let mut tb = Self::tb_build_default_shape(kind, next_id, before.len() + 1);
                         view.set_textbox_screen_rect(&mut tb, new_r);
                         let mut after = before.clone();
                         after.push(tb);
@@ -1452,11 +1464,13 @@ impl SheetApp {
                             after,
                             Some(format!("已插入{}", kind.label())),
                         );
-                        self.tb_select_single(Some(idx));
+                        if self.net.is_none() {
+                            self.tb_select_single(Some(idx));
+                        }
                         if !self.interaction.tb_lock_draw_mode {
                             self.interaction.tb_insert = false;
                             self.interaction.tb_insert_kind = None;
-                            if kind == sheetcore::textbox::ShapeKind::TextBox {
+                            if self.net.is_none() && kind == sheetcore::textbox::ShapeKind::TextBox {
                                 self.tb_begin_inline_edit(idx);
                             }
                         }

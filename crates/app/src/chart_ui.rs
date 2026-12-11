@@ -1049,9 +1049,40 @@ impl SheetApp {
             });
             return false;
         }
-        !self.waiting_for_shared_snapshot()
-            && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action)
-            && !self.block_unsynced_guest_edit(action)
+        if self.waiting_for_shared_snapshot() {
+            return false;
+        }
+        if self.doc.collab.in_snapshot {
+            self.status = "正在接收共享工作簿，完成同步后即可编辑".into();
+            return false;
+        }
+        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action) {
+            return false;
+        }
+        if let Some(net) = &self.net
+            && !net.supports_canvas_object_tx()
+        {
+            let msg = if net.hosting {
+                if is_en() {
+                    format!(
+                        "A legacy peer is in this room; ask all peers to upgrade before {action}"
+                    )
+                } else {
+                    format!(
+                        "房间内有旧版协作成员，暂不支持协同「{action}」，请通知成员升级客户端后再试"
+                    )
+                }
+            } else if is_en() {
+                format!("Host uses an older collaboration protocol; upgrade host before {action}")
+            } else {
+                format!(
+                    "当前协作宿主版本较旧，暂不支持协同「{action}」，请升级宿主客户端后再试"
+                )
+            };
+            self.set_status_warn(msg);
+            return false;
+        }
+        true
     }
 
     pub(super) fn chart_edit_allowed(&mut self, idx: usize, action: &str) -> bool {
@@ -1061,7 +1092,7 @@ impl SheetApp {
             .get(self.sheet_idx)
             .and_then(|sh| sh.charts.get(idx))
             .is_some_and(|ch| !ch.pivot_source.is_empty());
-        if is_pivot_chart {
+        if is_pivot_chart && self.doc.collab.room_lost {
             !self.waiting_for_shared_snapshot()
                 && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action)
         } else {
@@ -1069,13 +1100,31 @@ impl SheetApp {
         }
     }
 
+    pub(super) fn submit_charts_patch_in_room(
+        &mut self,
+        sh_idx: usize,
+        label: &str,
+        after: Vec<Chart>,
+        deleted_after: Vec<(String, String)>,
+    ) -> Result<u64, String> {
+        let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_charts(
+            &self.wb,
+            sh_idx,
+            &after,
+            &deleted_after,
+            label,
+        )
+        .map_err(|e| e.message())?;
+        self.submit_canvas_objects_in_room(patch)
+    }
+
     /// 立即向当前表插入一张纯内存图表（支持未保存工作簿，进入撤销栈，自动选中并打开设计器）。
     pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> Option<usize> {
-        let allowed = if ch.pivot_source.is_empty() {
-            self.object_edit_allowed("插入图表")
-        } else {
+        let allowed = if !ch.pivot_source.is_empty() && self.doc.collab.room_lost {
             !self.waiting_for_shared_snapshot()
                 && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入图表")
+        } else {
+            self.object_edit_allowed("插入图表")
         };
         if !allowed { return None; }
         self.flush_chart_pending_undo();
@@ -1109,6 +1158,27 @@ impl SheetApp {
         let kind_disp = chart_kind_label(ch.kind);
         let series_cnt = ch.series.len();
 
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let mut after = charts_before.to_vec();
+            after.push(ch);
+            let expected_idx = after.len() - 1;
+            return match self.submit_charts_patch_in_room(
+                sh_idx,
+                &format!("插入{kind_label}"),
+                after,
+                deleted_before,
+            ) {
+                Ok(tx_id) => {
+                    self.ai.pending_canvas_room_tx = Some(tx_id);
+                    Some(expected_idx)
+                }
+                Err(err) => {
+                    self.set_status_warn(err);
+                    None
+                }
+            };
+        }
+
         let sh = self.wb.sheet_mut(sh_idx);
         sh.charts.push(ch);
         let new_idx = sh.charts.len() - 1;
@@ -1131,23 +1201,11 @@ impl SheetApp {
         self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
         self.chart_studio.selected_series = 0;
         self.chrome.ribbon_tab = 101;
-        if self.net.is_some() {
-            self.set_status_info(if is_en() {
-                format!(
-                    "Inserted {kind_disp} ({series_cnt} series; structural undo unavailable during collaboration)"
-                )
-            } else {
-                format!(
-                    "已插入{kind_label}（{series_cnt} 个系列，协作期间不支持结构撤销）"
-                )
-            });
+        self.set_status_info(if is_en() {
+            format!("Inserted {kind_disp} ({series_cnt} series, Ctrl+Z to undo)")
         } else {
-            self.set_status_info(if is_en() {
-                format!("Inserted {kind_disp} ({series_cnt} series, Ctrl+Z to undo)")
-            } else {
-                format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）")
-            });
-        }
+            format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）")
+        });
         Some(new_idx)
     }
 
@@ -1187,6 +1245,24 @@ impl SheetApp {
         }
         let charts_before = self.wb.sheets[sh_idx].charts.clone();
         let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let mut after = charts_before.to_vec();
+            if !f(&mut after[idx]) {
+                return false;
+            }
+            after[idx].content_dirty = true;
+            after[idx].sync_axis_compat();
+            return match self.submit_charts_patch_in_room(sh_idx, label, after, deleted_before) {
+                Ok(tx_id) => {
+                    self.ai.pending_canvas_room_tx = Some(tx_id);
+                    true
+                }
+                Err(err) => {
+                    self.set_status_warn(err);
+                    false
+                }
+            };
+        }
         let changed = {
             let sh = self.wb.sheet_mut(sh_idx);
             let ch = &mut sh.charts[idx];
@@ -1263,6 +1339,19 @@ impl SheetApp {
         }
         let charts_after = sh.charts.clone();
         let deleted_after = sh.deleted_charts.clone();
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            // Revert transient preview back to host-confirmed state before CAS submission.
+            self.wb.preview_sheet_charts(sh_idx, charts_before);
+            if let Err(err) = self.submit_charts_patch_in_room(
+                sh_idx,
+                &label,
+                charts_after.to_vec(),
+                deleted_after,
+            ) {
+                self.set_status_warn(err);
+            }
+            return;
+        }
         self.commit_chart_tx(
             label,
             (sh_idx, self.sel.0, self.sel.1),
@@ -1280,6 +1369,24 @@ impl SheetApp {
         if !self.chart_edit_allowed(idx, "调整图表层级") { return; }
         self.flush_chart_pending_undo();
         let si = self.sheet_idx;
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let sh = self.wb.sheet(si);
+            if idx >= sh.charts.len() { return; }
+            let target = if front { sh.charts.len() - 1 } else { 0 };
+            let depth = if front { sh.pictures.len() } else { 0 };
+            if target == idx && sh.charts[idx].picture_depth.min(sh.pictures.len()) == depth {
+                return;
+            }
+            let mut after = sh.charts.to_vec();
+            after[idx].picture_depth = depth;
+            let chart = after.remove(idx);
+            after.insert(target, chart);
+            let deleted = sh.deleted_charts.clone();
+            if let Err(err) = self.submit_charts_patch_in_room(si, "调整图表层级", after, deleted) {
+                self.set_status_warn(err);
+            }
+            return;
+        }
         let sh = self.wb.sheet_mut(si);
         if idx >= sh.charts.len() { return; }
         let target = if front { sh.charts.len() - 1 } else { 0 };
@@ -1308,6 +1415,22 @@ impl SheetApp {
         }
         let charts_before = self.wb.sheets[sh_idx].charts.clone();
         let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
+
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let mut after = charts_before.to_vec();
+            let removed = after.remove(idx);
+            let mut deleted_after = deleted_before;
+            if !removed.part.is_empty() && !removed.drawing.is_empty() {
+                deleted_after.push((removed.drawing.clone(), removed.part.clone()));
+            }
+            match self.submit_charts_patch_in_room(sh_idx, "删除图表", after, deleted_after) {
+                Ok(tx_id) => {
+                    self.ai.pending_canvas_room_tx = Some(tx_id);
+                }
+                Err(err) => self.set_status_warn(err),
+            }
+            return;
+        }
 
         let removed = {
             let sh = self.wb.sheet_mut(sh_idx);
@@ -1343,19 +1466,11 @@ impl SheetApp {
         } else {
             removed.title.as_str()
         };
-        if self.net.is_some() {
-            self.set_status_info(if is_en() {
-                format!("Deleted chart \"{name}\" (structural undo unavailable during collaboration)")
-            } else {
-                format!("已删除图表「{name}」（协作期间不支持结构撤销）")
-            });
+        self.set_status_info(if is_en() {
+            format!("Deleted chart \"{name}\" (Ctrl+Z to restore)")
         } else {
-            self.set_status_info(if is_en() {
-                format!("Deleted chart \"{name}\" (Ctrl+Z to restore)")
-            } else {
-                format!("已删除图表「{name}」（Ctrl+Z 可恢复）")
-            });
-        }
+            format!("已删除图表「{name}」（Ctrl+Z 可恢复）")
+        });
     }
 
     pub(crate) fn delete_selected_chart(&mut self) {
@@ -2269,7 +2384,14 @@ impl SheetApp {
             self.rebuild_wizard_preview(&mut w);
         }
         if commit {
-            self.insert_chart_in_memory(w.preview_chart);
+            if w.source_sheet_idx < self.wb.sheets.len() {
+                self.insert_chart_in_memory(w.preview_chart);
+            } else {
+                self.set_status_warn(pick(
+                    "源工作表已变更，请重新打开图表向导",
+                    "Source sheet changed; please reopen the chart wizard.",
+                ));
+            }
         } else if !cancel && open {
             self.chart_studio.wizard = Some(w);
         }
@@ -2309,6 +2431,9 @@ impl SheetApp {
         let mut trigger_refresh_refs = false;
 
         let chart_snapshot = self.wb.sheet(self.sheet_idx).charts[ci].clone();
+        if self.chart_studio.selected_series >= chart_snapshot.series.len() {
+            self.chart_studio.selected_series = chart_snapshot.series.len().saturating_sub(1);
+        }
         let sheet_id = self.wb.sheet(self.sheet_idx).identity;
         let chart_uid = chart_snapshot.uid.raw();
         let binding = self.chart_studio.source_edit_key.as_ref();
@@ -2701,6 +2826,17 @@ impl SheetApp {
             return;
         }
         self.capture_chart_pending_undo(label);
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            let mut next = self.wb.sheets[self.sheet_idx].charts.to_vec();
+            if let Some(ch) = next.get_mut(ci) {
+                f(ch);
+                ch.content_dirty = true;
+                ch.sync_axis_compat();
+                self.wb
+                    .preview_sheet_charts(self.sheet_idx, SharedList::from(next));
+            }
+            return;
+        }
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {
             f(ch);
@@ -4496,6 +4632,9 @@ impl SheetApp {
         let Some((ci, mut title, mut subtitle)) = self.chart_studio.inline_title_modal.take() else {
             return;
         };
+        if ci >= self.wb.sheet(self.sheet_idx).charts.len() {
+            return;
+        }
         let en = is_en();
         let mut open = true;
         let mut save = false;

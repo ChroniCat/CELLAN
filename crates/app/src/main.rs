@@ -7484,8 +7484,9 @@ impl SheetApp {
             PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => return,
             PreModalAction::CancelActiveDrag => {
                 if let Some(d) = self.interaction.tb_drag.take() {
-                    self.wb.preview_sheet_textboxes(self.sheet_idx, d.before);
+                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, d.before);
                     self.interaction.tb_align_guides.clear();
+                    self.interaction.layout_drag_target = None;
                     self.clear_grid_press();
                     if ctx.input(|i| i.pointer.any_down()) {
                         self.interaction.drag_cancelled_until_release = true;
@@ -7919,7 +7920,12 @@ impl SheetApp {
                     return;
                 }
                 if let Some(pi) = self.interaction.selected_picture() {
-                    if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
+                    if let Some(mut pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
+                        if pic.data.is_none()
+                            && let Some(bytes) = self.wb.read_picture_bytes(&pic)
+                        {
+                            pic.data = Some(std::sync::Arc::new(bytes));
+                        }
                         self.clipboard.pic_clip_obj = Some(pic);
                         self.clipboard.tb_clip_objs.clear();
                         self.clear_internal_clip();
@@ -7947,20 +7953,27 @@ impl SheetApp {
                         return;
                     }
                     if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
-                        if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
-                            && !self.block_unsynced_guest_edit("粘贴图片")
-                        {
+                        if self.object_edit_allowed("粘贴图片") {
                             let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
                             let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
                             let (r, c) = self.sel;
                             pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
                             let before = self.wb.sheet(self.sheet_idx).pictures.clone();
                             pic.name = format!("图片 {}", before.len() + 1);
-                            let new_idx = {
-                                let sh = self.wb.sheet_mut(self.sheet_idx);
-                                sh.pictures.push(pic);
-                                sh.pictures.len() - 1
-                            };
+                            if self.net.is_some() {
+                                let mut after = before;
+                                after.push(pic);
+                                self.submit_pictures_patch_in_room(
+                                    "粘贴图片",
+                                    after,
+                                    Vec::new(),
+                                );
+                                return;
+                            }
+                            let mut after = before.clone();
+                            after.push(pic);
+                            let new_idx = after.len() - 1;
+                            self.wb.preview_sheet_pictures(self.sheet_idx, after);
                             self.set_canvas_focus(app_state::CanvasFocus::Picture(new_idx));
                             self.pic_commit("粘贴图片", before);
                             self.status = "已粘贴图片（可撤销）".into();
@@ -11258,11 +11271,17 @@ impl SheetApp {
             self.tb_commit_inline_edit();
         }
 
+        let keep_chart_title = matches!(
+            (&self.chart_studio.inline_title_modal, next.chart()),
+            (Some((modal_ci, _, _)), Some(next_ci)) if *modal_ci == next_ci
+        );
         if let Some(prev_ci) = self.interaction.selected_chart()
             && next.chart() != Some(prev_ci)
         {
             self.flush_chart_pending_undo();
-            self.chart_studio.inline_title_modal = None;
+            if !keep_chart_title {
+                self.chart_studio.inline_title_modal = None;
+            }
             // 调整层级也会改变下标。图表之间切换时由编辑器按实际对象身份决定是否重载。
             if next.chart().is_none() {
                 self.chart_studio.clear_source_editor();
@@ -11305,15 +11324,50 @@ impl SheetApp {
     pub(crate) fn sanitize_canvas_focus(&mut self) {
         use crate::app_state::CanvasFocus;
         let sh = self.wb.sheet(self.sheet_idx);
+        let tb_len = sh.textboxes.len();
+        let ch_len = sh.charts.len();
+        let pic_len = sh.pictures.len();
+        if self
+            .interaction
+            .tb_inline_edit
+            .as_ref()
+            .is_some_and(|(i, _, _)| *i >= tb_len)
+        {
+            self.interaction.tb_inline_edit = None;
+        }
+        if self
+            .dialogs
+            .collab_chart_app
+            .tb_dlg
+            .as_ref()
+            .is_some_and(|(i, _)| *i >= tb_len)
+        {
+            self.dialogs.collab_chart_app.tb_dlg = None;
+        }
+        if self
+            .dialogs
+            .collab_chart_app
+            .pic_crop_dlg
+            .is_some_and(|i| i >= pic_len)
+        {
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        }
+        if self
+            .chart_studio
+            .inline_title_modal
+            .as_ref()
+            .is_some_and(|(ci, _, _)| *ci >= ch_len)
+        {
+            self.chart_studio.inline_title_modal = None;
+        }
         let stale = match self.interaction.canvas_focus() {
             CanvasFocus::Grid => None,
-            CanvasFocus::Chart(ci) => (*ci >= sh.charts.len()).then_some(CanvasFocus::Grid),
-            CanvasFocus::Picture(pi) => (*pi >= sh.pictures.len()).then_some(CanvasFocus::Grid),
+            CanvasFocus::Chart(ci) => (*ci >= ch_len).then_some(CanvasFocus::Grid),
+            CanvasFocus::Picture(pi) => (*pi >= pic_len).then_some(CanvasFocus::Grid),
             CanvasFocus::Shape { primary, selected } => {
-                let len = sh.textboxes.len();
-                let valid: Vec<usize> = selected.iter().copied().filter(|&i| i < len).collect();
-                if valid.len() != selected.len() || *primary >= len {
-                    let next_primary = (*primary < len).then_some(*primary);
+                let valid: Vec<usize> = selected.iter().copied().filter(|&i| i < tb_len).collect();
+                if valid.len() != selected.len() || *primary >= tb_len {
+                    let next_primary = (*primary < tb_len).then_some(*primary);
                     Some(CanvasFocus::from_shape_selection(next_primary, valid))
                 } else {
                     None
@@ -11321,6 +11375,25 @@ impl SheetApp {
             }
         };
         if let Some(next) = stale {
+            if next.chart().is_none()
+                && self
+                    .chart_studio
+                    .pending_undo
+                    .as_ref()
+                    .is_some_and(|(si, ..)| *si == self.sheet_idx)
+            {
+                self.chart_studio.pending_undo = None;
+            }
+            if next.shape_primary().is_none()
+                && self
+                    .dialogs
+                    .collab_chart_app
+                    .shape_studio_pending_undo
+                    .as_ref()
+                    .is_some_and(|(si, ..)| *si == self.sheet_idx)
+            {
+                self.dialogs.collab_chart_app.shape_studio_pending_undo = None;
+            }
             self.set_canvas_focus(next);
         }
     }
@@ -11333,6 +11406,9 @@ impl SheetApp {
         self.clear_flash_ghost();
         self.editor.flash_pending = None;
         self.editor.flash_job = None;
+        self.dialogs.collab_chart_app.tb_dlg = None;
+        self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        self.chart_studio.inline_title_modal = None;
         self.clear_canvas_focus();
     }
 

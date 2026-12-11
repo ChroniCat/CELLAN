@@ -2155,7 +2155,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
     ("crates/app/src/app_dialogs/data.rs", 10),
     ("crates/app/src/autofit.rs", 2),
-    ("crates/app/src/canvas_objects.rs", 13),
+    ("crates/app/src/canvas_objects.rs", 12),
     ("crates/app/src/cell_edit.rs", 12), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
     ("crates/app/src/cell_edit_ops.rs", 8),
     ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
@@ -2182,7 +2182,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 11), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 10), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
@@ -2198,7 +2198,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/structural_ops.rs", 25),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/workbook_views.rs", 1),
-    ("crates/app/src/wps_menus.rs", 26),
+    ("crates/app/src/wps_menus.rs", 25),
     ("crates/app/src/wps_tools.rs", 19),
 ];
 

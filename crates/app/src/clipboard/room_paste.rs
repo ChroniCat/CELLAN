@@ -220,7 +220,10 @@ impl SheetApp {
     /// start a chain of additional undo requests when its acknowledgement arrives.
     pub(crate) fn bind_queued_ai_undo(&mut self, message: usize, entry: u64) {
         let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else { return };
-        if matches!(&*patch, sheetcore::tx::TxPatch::SheetTab(_)) {
+        if matches!(
+            &*patch,
+            sheetcore::tx::TxPatch::SheetTab(_) | sheetcore::tx::TxPatch::CanvasObjects(_)
+        ) {
             self.doc.collab.shift_intro.sheet_ai_undo = Some((tx, message, entry));
             return;
         }

@@ -140,8 +140,19 @@ impl ObjectPlan {
             self.action,
             Action::NewChart(_) | Action::EditChart { .. } | Action::DeleteChart(_)
         );
-        if !is_pivot && (app.doc.collab.room_lost || app.is_collab_guest()) {
-            return Err("请在本地工作簿或协作主持人端管理分析对象".into());
+        if !is_pivot {
+            if app.doc.collab.room_lost {
+                return Err("协作连接中断，重连后再管理图表".into());
+            }
+            if app
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.supports_canvas_object_tx())
+            {
+                return Err(
+                    "当前协作房间存在旧版成员，暂不支持协同管理图表，请升级客户端后再试".into(),
+                );
+            }
         }
         if is_pivot && app.pivot_ui.bg_rx.is_some() {
             return Err("数据透视表正在后台刷新，请稍后再试".into());
@@ -195,11 +206,13 @@ impl ObjectPlan {
         };
         match self.action {
             Action::NewChart(chart) => {
+                app.ai.pending_canvas_room_tx = None;
                 app.insert_chart_in_memory(chart)
                     .ok_or_else(|| app.status.clone())?;
             }
             Action::EditChart { id, kind, title } => {
                 let ci = idx(app, id)?;
+                app.ai.pending_canvas_room_tx = None;
                 if !app.mutate_chart_at(ci, "AI 修改图表", |chart| {
                     if let Some(k) = kind {
                         chart.kind = k;
@@ -214,8 +227,9 @@ impl ObjectPlan {
             }
             Action::DeleteChart(id) => {
                 let ci = idx(app, id)?;
+                app.ai.pending_canvas_room_tx = None;
                 app.delete_chart_at(ci);
-                if idx(app, id).is_ok() {
+                if app.ai.pending_canvas_room_tx.is_none() && idx(app, id).is_ok() {
                     return Err(app.status.clone());
                 }
             }
@@ -1013,12 +1027,14 @@ mod tests {
             assert_eq!(deleted["ok"], true, "guest manage_pivot delete must succeed: {deleted}");
             assert!(app.wb.pivots.is_empty());
 
-            // Non-pivot manage_chart remains blocked for guest
+            // Under Gen 5, non-pivot manage_chart is allowed once Gen 5 handshake completes,
+            // and rejected cleanly when room_lost is active.
+            app.doc.collab.room_lost = true;
             let (_, chart_res) = app.ai_workbook_command(
                 "manage_chart",
                 &json!({"sheet": "Sheet1", "range": "A1:B3", "operation": "create", "kind": "column", "title": "图"}),
             );
-            assert_eq!(chart_res["ok"], false, "non-pivot manage_chart must still block collab guest");
+            assert_eq!(chart_res["ok"], false, "non-pivot manage_chart must block while room_lost");
             drop(host_net);
         }
 
@@ -1085,5 +1101,104 @@ mod tests {
             assert!(err.is_err(), "ObjectPlan::apply must propagate Err when pivot write fails");
             assert_eq!(app.wb.pivots.len(), 1);
         }
+    }
+
+    #[test]
+    fn ai_manage_chart_collab_guest_create_update_delete_and_undo() {
+        let env = crate::test_env::TestEnv::new("ai-manage-chart-collab-guest");
+        let ctx = eframe::egui::Context::default();
+        let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+            let sh = wb.sheet_mut(0);
+            for (r, label, amount) in [(0, "区域", 0.0), (1, "东", 10.0), (2, "西", 25.0)] {
+                sh.set(r, 0, Cell { value: Value::Text(label.into()), formula: None });
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: if r == 0 { Value::Text("金额".into()) } else { Value::Number(amount) },
+                        formula: None,
+                    },
+                );
+            }
+        });
+
+        // 1) Guest prepares & submits manage_chart create -> pending_room_tx + pending_canvas_objects
+        let create_call = crate::ai_agent::ToolCallSpec {
+            name: "manage_chart".into(),
+            arguments: json!({
+                "sheet": "Sheet1",
+                "range": "A1:B3",
+                "operation": "create",
+                "kind": "column",
+                "title": "访客图表"
+            }),
+        };
+        let prepared = super::super::prepare_ai_object(&guest, &create_call, &ctx)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        let (_, pending_create) = prepared.apply(&mut guest);
+        assert_eq!(pending_create["pending_canvas_objects"], true, "{pending_create}");
+        let create_tx = pending_create["pending_room_tx"].as_u64().unwrap();
+        assert!(guest.wb.sheet(0).charts.is_empty(), "must wait for host commit before mutating");
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).charts.len() == 1 && g.wb.sheet(0).charts.len() == 1
+        });
+        assert!(guest.undo.room_tx_undo_id(create_tx).is_some());
+        assert_eq!(host.wb.sheet(0).charts[0].title, "访客图表");
+        assert_eq!(guest.wb.sheet(0).charts[0].title, "访客图表");
+
+        // 2) Guest updates chart title & kind via ai_workbook_command -> converges on host & guest
+        let (_, pending_update) = guest.ai_workbook_command(
+            "manage_chart",
+            &json!({
+                "sheet": "Sheet1",
+                "range": "A1:B3",
+                "operation": "update",
+                "target": "访客图表",
+                "kind": "line",
+                "title": "修订折线图"
+            }),
+        );
+        assert_eq!(pending_update["pending_canvas_objects"], true, "{pending_update}");
+        let update_tx = pending_update["pending_room_tx"].as_u64().unwrap();
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).charts[0].title == "修订折线图"
+                && g.wb.sheet(0).charts[0].title == "修订折线图"
+        });
+        assert!(guest.undo.room_tx_undo_id(update_tx).is_some());
+        assert_eq!(host.wb.sheet(0).charts[0].kind, sheetcore::charts::ChartKind::Line);
+
+        // 3) Guest deletes chart via ai_workbook_command -> converges, then Undo restores it!
+        let (_, pending_del) = guest.ai_workbook_command(
+            "manage_chart",
+            &json!({
+                "sheet": "Sheet1",
+                "range": "A1:B3",
+                "operation": "delete",
+                "target": "修订折线图"
+            }),
+        );
+        assert_eq!(pending_del["pending_canvas_objects"], true, "{pending_del}");
+        let del_tx = pending_del["pending_room_tx"].as_u64().unwrap();
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).charts.is_empty() && g.wb.sheet(0).charts.is_empty()
+        });
+        assert!(guest.undo.room_tx_undo_id(del_tx).is_some());
+
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).charts.len() == 1 && g.wb.sheet(0).charts.len() == 1
+        });
+        assert_eq!(host.wb.sheet(0).charts[0].title, "修订折线图");
+
+        // 4) Guest room_lost rejects non-pivot manage_chart cleanly
+        guest.doc.collab.room_lost = true;
+        let (_, blocked) = guest.ai_workbook_command(
+            "manage_chart",
+            &json!({"sheet": "Sheet1", "range": "A1:B3", "operation": "create", "kind": "bar", "title": "断线图"}),
+        );
+        assert_eq!(blocked["ok"], false, "{blocked}");
     }
 }

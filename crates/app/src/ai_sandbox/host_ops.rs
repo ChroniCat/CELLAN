@@ -74,6 +74,7 @@ pub struct CommitReceipt {
     /// Shared image and sheet edits are authoritative only after the matching room receipt.
     pub pending_room_tx: Option<u64>,
     pub pending_room_sheet: Option<u64>,
+    pub pending_canvas_objects: bool,
     pub stats: HostBridgeStats,
     pub active_sheet: String,
     pub created_sheets: Vec<String>,
@@ -199,7 +200,12 @@ impl StagedWorkbookPatch {
     }
 
     pub(crate) fn requires_room_receipt(&self) -> bool {
-        !self.sheet_ops.is_empty() || self.cell_edits.values().any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
+        !self.sheet_ops.is_empty()
+            || self.pictures.values().any(|pics| !pics.is_empty())
+            || self
+                .cell_edits
+                .values()
+                .any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
     }
 
     pub(crate) fn discard_sheet_switch(&mut self) {
@@ -342,20 +348,39 @@ impl StagedWorkbookPatch {
         }
 
         // Preflight floating picture and embedded cell image insertions.
-        let mut object_sheets: BTreeSet<usize> = self
+        let floating_pic_sheets: BTreeSet<usize> = self
             .pictures
             .iter()
             .filter(|(_, pics)| !pics.is_empty())
             .map(|(&si, _)| si)
             .collect();
+        let mut embed_image_sheets: BTreeSet<usize> = BTreeSet::new();
         for (&si, edits) in &self.cell_edits {
             if edits.values().any(|e| e.embed_image_id.is_some()) {
-                object_sheets.insert(si);
+                embed_image_sheets.insert(si);
             }
         }
-        if !object_sheets.is_empty() && app.block_unsynced_guest_edit("AI Python 插入图片") {
+        if !embed_image_sheets.is_empty() && app.block_unsynced_guest_edit("AI Python 插入图片") {
             return Err(app.status.clone());
         }
+        if !floating_pic_sheets.is_empty() {
+            if app.doc.collab.room_lost {
+                return Err("协作连接中断，重连后再插入图片".into());
+            }
+            if app
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.supports_canvas_object_tx())
+            {
+                return Err(
+                    "当前协作房间存在旧版成员，暂不支持协同插入浮动图片，请升级客户端后再试".into(),
+                );
+            }
+        }
+        let object_sheets: BTreeSet<usize> = floating_pic_sheets
+            .union(&embed_image_sheets)
+            .copied()
+            .collect();
         for si in object_sheets {
             if si < orig_count
                 && !app.write_preflight_on_op(
@@ -434,6 +459,7 @@ impl StagedWorkbookPatch {
                 undo_ids: Vec::new(),
                 pending_room_tx: None,
                 pending_room_sheet: None,
+                pending_canvas_objects: false,
                 stats: self.stats,
                 active_sheet,
                 created_sheets: Vec::new(),
@@ -493,6 +519,7 @@ impl StagedWorkbookPatch {
                 undo_ids: Vec::new(),
                 pending_room_tx,
                 pending_room_sheet,
+                pending_canvas_objects: false,
                 stats: self.stats,
                 active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
                 created_sheets: Vec::new(),
@@ -565,10 +592,68 @@ impl StagedWorkbookPatch {
                 undo_ids: Vec::new(),
                 pending_room_tx,
                 pending_room_sheet: None,
+                pending_canvas_objects: false,
                 stats: self.stats,
                 active_sheet,
                 created_sheets,
                 renamed_sheets,
+                exported_files: self.exported_files,
+                output_root: self.output_root,
+                mutated_workbook: false,
+            });
+        }
+
+        if app.net.is_some() && self.pictures.values().any(|pics| !pics.is_empty()) {
+            let has_other_writes = !batches.is_empty()
+                || !self.sheet_ops.is_empty()
+                || self.col_widths.values().any(|cols| !cols.is_empty())
+                || self.row_heights.values().any(|rows| !rows.is_empty());
+            if has_other_writes {
+                return Err(
+                    "协作模式下请将浮动图片与单元格、行高列宽或工作表操作分开执行。本次未写入。"
+                        .into(),
+                );
+            }
+            let mut edits = Vec::new();
+            for (si, staged_pics) in self.pictures {
+                if staged_pics.is_empty() || si >= app.wb.sheets.len() {
+                    continue;
+                }
+                let sh = app.wb.sheet(si);
+                let mut after = sh.pictures.clone();
+                for mut sp in staged_pics {
+                    if let Some((img_w, img_h)) = sp.contain_dims {
+                        let r = sp.picture.rect.0;
+                        let c = sp.picture.rect.1;
+                        sp.picture.rect = (r, c, r, c);
+                        sp.picture.off = compute_contain_picture_off(
+                            sh.cols.size(c),
+                            sh.rows.size(r),
+                            img_w,
+                            img_h,
+                        );
+                    }
+                    after.push(sp.picture);
+                }
+                edits.push((si, after, Vec::new()));
+            }
+            let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_multi_sheet_pictures(
+                &app.wb,
+                &edits,
+                "AI Python 插入图片",
+            )
+            .map_err(|e| e.message())?;
+            let tx_id = app.submit_canvas_objects_in_room(patch)?;
+            let pending_room_sheet = self.final_active_sheet.map(|si| app.wb.sheet(si).identity);
+            return Ok(CommitReceipt {
+                undo_ids: Vec::new(),
+                pending_room_tx: Some(tx_id),
+                pending_room_sheet,
+                pending_canvas_objects: true,
+                stats: self.stats,
+                active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                created_sheets: Vec::new(),
+                renamed_sheets: Vec::new(),
                 exported_files: self.exported_files,
                 output_root: self.output_root,
                 mutated_workbook: false,
@@ -785,6 +870,7 @@ impl StagedWorkbookPatch {
             undo_ids,
             pending_room_tx: None,
             pending_room_sheet: None,
+            pending_canvas_objects: false,
             stats: self.stats,
             active_sheet,
             created_sheets,

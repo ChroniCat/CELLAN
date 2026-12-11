@@ -1643,11 +1643,11 @@ impl SheetApp {
     }
 
     pub(crate) fn paste_as_picture(&mut self, _ctx: &egui::Context) {
-        if self.edit_blocked() {
+        let tr = crate::i18n::pick;
+        if self.edit_blocked() || !self.object_edit_allowed(tr("粘贴为图片", "Paste as Picture")) {
             return;
         }
         let en = crate::i18n::is_en();
-        let tr = crate::i18n::pick;
         let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
         if let Some((w, h, png)) = self.clipboard.clip_pic.clone() {
             decoded = Some((w, h, png));
@@ -1711,7 +1711,7 @@ impl SheetApp {
             format!("粘贴图片 {}", before.len() + 1)
         };
         let part = sheetcore::pic_write::memory_part(&png, "png");
-        self.wb.sheet_mut(self.sheet_idx).pictures.push(sheetcore::pic::Picture {
+        let new_pic = sheetcore::pic::Picture {
             rect: (r, c, r + rows, c + cols),
             off: [0; 4],
             part,
@@ -1719,14 +1719,30 @@ impl SheetApp {
             ext: "png".into(),
             name,
             ..Default::default()
-        });
-        self.pic_commit(tr("粘贴为图片", "Paste as Picture"), before);
-        self.editor.last_paste = None;
-        self.status = if en {
+        };
+        let ok_status = if en {
             format!("Pasted as picture ({w}×{h} px; press Delete to remove or Ctrl+Z to undo)")
         } else {
             format!("已粘贴为图片（{w}×{h} px，可用 Delete 删除或 Ctrl+Z 撤销）")
         };
+        if self.net.is_some() {
+            let mut after = before;
+            after.push(new_pic);
+            if self.submit_pictures_patch_in_room(
+                tr("粘贴为图片", "Paste as Picture"),
+                after,
+                Vec::new(),
+            ) {
+                self.editor.last_paste = None;
+            }
+            return;
+        }
+        let mut after = before.clone();
+        after.push(new_pic);
+        self.wb.preview_sheet_pictures(self.sheet_idx, after);
+        self.pic_commit(tr("粘贴为图片", "Paste as Picture"), before);
+        self.editor.last_paste = None;
+        self.status = ok_status;
     }
 
     // ========================================================================
@@ -6347,6 +6363,53 @@ impl SheetApp {
             .collect();
         if removed_pic_indices.is_empty() && removed_tb_indices.is_empty() {
             self.status = "所选区域没有图片或文本框".into();
+            return;
+        }
+        if self.net.is_some() {
+            let mut after_pics = before_pics;
+            let mut after_tbs = before_tbs;
+            let mut after_charts = self.wb.sheet(si).charts.to_vec();
+            if !removed_pic_indices.is_empty() {
+                for chart in &mut after_charts {
+                    let old = chart.picture_depth;
+                    if old != usize::MAX {
+                        let dec = removed_pic_indices.iter().filter(|&&i| i < old).count();
+                        if dec > 0 {
+                            chart.picture_depth = old - dec;
+                        }
+                    }
+                }
+                for &i in removed_pic_indices.iter().rev() {
+                    after_pics.remove(i);
+                }
+            }
+            let depths = sheetcore::canvas_sync::compute_chart_depth_changes(
+                self.wb.sheet(si).charts.as_slice(),
+                &after_charts,
+            );
+            for &i in removed_tb_indices.iter().rev() {
+                after_tbs.remove(i);
+            }
+            match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures_and_textboxes(
+                &self.wb,
+                si,
+                &after_pics,
+                depths,
+                &after_tbs,
+                "删除图片及文本框",
+            ) {
+                Ok(patch) => match self.submit_canvas_objects_in_room(patch) {
+                    Ok(_) => {
+                        self.status = match (removed_pic_indices.len(), removed_tb_indices.len()) {
+                            (p, 0) => format!("已删除 {p} 张图片（可撤销）"),
+                            (0, t) => format!("已删除 {t} 个文本框（可撤销）"),
+                            (p, t) => format!("已删除 {p} 张图片和 {t} 个文本框（可撤销）"),
+                        };
+                    }
+                    Err(err) => self.set_status_warn(err),
+                },
+                Err(err) => self.set_status_warn(err.message()),
+            }
             return;
         }
         let mut chart_depths = Vec::new();

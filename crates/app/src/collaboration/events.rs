@@ -162,7 +162,7 @@ impl SheetApp {
         }
     }
 
-    fn record_post_structural_coverage(&mut self, pre: PreStructCoverage) {
+    pub(crate) fn record_post_structural_coverage(&mut self, pre: PreStructCoverage) {
         self.record_post_structural_coverage_impl(pre, false);
     }
 
@@ -1518,6 +1518,13 @@ impl SheetApp {
                             .iter()
                             .map(|s| (s.tables.clone(), s.arrays.clone(), s.spilled.clone()))
                             .collect();
+                        let all_sheets: Vec<usize> = (0..self.wb.sheets.len()).collect();
+                        let canvas_guard = self.capture_canvas_ui_before_remote_mutation(
+                            &all_sheets,
+                            true,
+                            true,
+                            true,
+                        );
                         let applied = if adopt_host_sheets {
                             overlay.apply_to_adopting_sheets(&mut self.wb)
                         } else {
@@ -1563,7 +1570,7 @@ impl SheetApp {
                             }
                             self.doc.calc.manual_calc = self.wb.calc_manual;
                             if let Some(pre_cov) = pre_overlay_cov {
-                                self.record_post_structural_coverage(pre_cov);
+                                self.record_post_sheet_tab_coverage(pre_cov);
                             }
                             if overlay.has_pivot_models() {
                                 let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
@@ -1678,7 +1685,19 @@ impl SheetApp {
                                 net.set_shift_seq(seq);
                                 net.ack_cell_shift(seq);
                             }
+                            self.reconcile_canvas_ui_after_remote_mutation(
+                                canvas_guard,
+                                None,
+                                true,
+                                false,
+                            );
                         } else {
+                            self.reconcile_canvas_ui_after_remote_mutation(
+                                canvas_guard,
+                                None,
+                                true,
+                                false,
+                            );
                             eprintln!(
                                 "[net] CellShiftOverlay apply failed (adopt_sheets={adopt_host_sheets}, local_sheets={}), requesting resync",
                                 self.wb.sheets.len()
@@ -2349,8 +2368,14 @@ impl SheetApp {
                         }
                     }
                 }
-                net::NetEvent::Saved { clock, watermark_seq, biff8 } => {
-                    doc_io::save::receive_host_save_with_biff8(self, clock, watermark_seq, biff8)
+                net::NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts } => {
+                    doc_io::save::receive_host_save_with_receipts(
+                        self,
+                        clock,
+                        watermark_seq,
+                        biff8,
+                        ooxml_charts,
+                    )
                 }
                 net::NetEvent::PeerAuditIdentity { site, author } => {
                     self.doc.audit.audit_state.peer_identities.insert(site, author);
@@ -2797,7 +2822,8 @@ mod ux_safety_collab_tests {
             guest.status
         );
 
-        // Case 3: Honest collab undo messages (chart insert/delete & blank row delete must not claim Ctrl+Z)
+        // Case 3: Gen 5 collaborative chart insert/undo syncs cleanly via RoomTx, while
+        // non-undoable structural blank row delete still must not claim Ctrl+Z.
         host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
         host.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(20.0), formula: None });
         let ch = sheetcore::chart_write::chart_from_selection(
@@ -2808,22 +2834,47 @@ mod ux_safety_collab_tests {
             sheetcore::charts::ChartKind::Column,
         );
         let idx = host.insert_chart_in_memory(ch).expect("应允许主持人插入图表");
-        assert!(
-            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
-            "协作中插入图表不应误称 Ctrl+Z 可撤销: {}",
-            host.status
-        );
-        // Attempting undo on structural chart entry during collab emits explicit Warn
-        assert!(!host.apply_undo(false));
-        assert_eq!(host.app.status_level, StatusLevel::Warn);
-        assert!(host.status.contains("协作期间不能撤销或重做整表结构"), "{}", host.status);
-
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).charts.len() == 1 && guest.wb.sheet(0).charts.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.wb.sheet(0).charts.len(), 1);
+        assert_eq!(guest.wb.sheet(0).charts.len(), 1);
+        assert!(host.apply_undo(false), "Gen 5 协同图表插入应支持 RoomTx 撤销");
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).charts.is_empty() && guest.wb.sheet(0).charts.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(host.wb.sheet(0).charts.is_empty());
+        assert!(guest.wb.sheet(0).charts.is_empty());
+        assert!(host.apply_undo(true), "Gen 5 协同图表插入应支持 RoomTx 重做");
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).charts.len() == 1 && guest.wb.sheet(0).charts.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         host.delete_chart_at(idx);
-        assert!(
-            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
-            "协作中删除图表不应误称 Ctrl+Z 可恢复: {}",
-            host.status
-        );
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).charts.is_empty() && guest.wb.sheet(0).charts.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(host.wb.sheet(0).charts.is_empty());
+        assert!(guest.wb.sheet(0).charts.is_empty());
 
         // Blank row delete during collab does not claim Ctrl+Z (use fresh rows 10..=12 with row 11 empty)
         host.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(1.0), formula: None });
