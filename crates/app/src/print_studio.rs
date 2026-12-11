@@ -1953,10 +1953,13 @@ impl SheetApp {
                                                         .color(pal.text_weak),
                                                 );
                                                 changed |= ui
-                                                    .add(egui::Slider::new(
-                                                        &mut wm.font_size,
-                                                        20.0..=92.0,
-                                                    ))
+                                                    .add(
+                                                        ui_kit::VectorSlider::new(
+                                                            &mut wm.font_size,
+                                                            20.0..=92.0,
+                                                        )
+                                                        .a11y_label(tr("字号", "Size")),
+                                                    )
                                                     .changed();
                                             });
                                             ui.horizontal(|ui| {
@@ -1967,10 +1970,11 @@ impl SheetApp {
                                                 );
                                                 changed |= ui
                                                     .add(
-                                                        egui::Slider::new(
+                                                        ui_kit::VectorSlider::new(
                                                             &mut wm.angle_deg,
                                                             -60.0..=60.0,
                                                         )
+                                                        .a11y_label(tr("角度", "Angle"))
                                                         .suffix("°"),
                                                     )
                                                     .changed();
@@ -1984,7 +1988,8 @@ impl SheetApp {
                                                 let mut pct = wm.opacity * 100.0;
                                                 if ui
                                                     .add(
-                                                        egui::Slider::new(&mut pct, 5.0..=55.0)
+                                                        ui_kit::VectorSlider::new(&mut pct, 5.0..=55.0)
+                                                            .a11y_label(tr("透明", "Opacity"))
                                                             .suffix("%"),
                                                     )
                                                     .changed()

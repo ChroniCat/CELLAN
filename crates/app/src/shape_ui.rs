@@ -736,7 +736,7 @@ pub(crate) fn draw_shape_studio_panel(
                     0 => {
                         // 1. 预设主题样式
                         ui.label(
-                            egui::RichText::new(pick("WPS 快捷样式", "Quick Styles"))
+                            egui::RichText::new(pick("快捷样式", "Quick Styles"))
                                 .size(11.5)
                                 .strong()
                                 .color(pal.text_weak),
@@ -769,7 +769,8 @@ pub(crate) fn draw_shape_studio_panel(
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(pick("不透明度", "Opacity")).size(11.5).weak());
                                     let sl = ui.add(
-                                        egui::Slider::new(&mut opacity_pct, 5.0..=100.0)
+                                        ui_kit::VectorSlider::new(&mut opacity_pct, 5.0..=100.0)
+                                            .a11y_label(pick("不透明度", "Opacity"))
                                             .suffix("%")
                                             .fixed_decimals(0),
                                     );
@@ -807,7 +808,8 @@ pub(crate) fn draw_shape_studio_panel(
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(pick("粗细", "Width")).size(11.5).weak());
                                 let sl = ui.add(
-                                    egui::Slider::new(&mut tb.line_width_pt, 0.5..=8.0)
+                                    ui_kit::VectorSlider::new(&mut tb.line_width_pt, 0.5..=8.0)
+                                        .a11y_label(pick("粗细", "Width"))
                                         .step_by(0.25)
                                         .suffix(" pt")
                                         .fixed_decimals(2),
@@ -944,7 +946,8 @@ pub(crate) fn draw_shape_studio_panel(
                         );
                         if caps.supports_rotation {
                             let sl = ui.add(
-                                egui::Slider::new(&mut tb.rot_deg, 0.0..=359.0)
+                                ui_kit::VectorSlider::new(&mut tb.rot_deg, 0.0..=359.0)
+                                    .a11y_label(pick("旋转角度", "Rotation"))
                                     .suffix("°")
                                     .fixed_decimals(0),
                             );
@@ -990,7 +993,7 @@ pub(crate) fn draw_shape_studio_panel(
                             );
                             let mut v1 = tb.adj1.unwrap_or_else(|| def1.unwrap_or(min1));
                             let sl1 = ui.add(
-                                egui::Slider::new(&mut v1, min1..=max1)
+                                ui_kit::VectorSlider::new(&mut v1, min1..=max1)
                                     .text(pick("参数 1", "Adj 1"))
                                     .fixed_decimals(2),
                             );
@@ -1006,7 +1009,7 @@ pub(crate) fn draw_shape_studio_panel(
                             {
                                 let mut v2 = tb.adj2.unwrap_or_else(|| def2.unwrap_or(min2));
                                 let sl2 = ui.add(
-                                    egui::Slider::new(&mut v2, min2..=max2)
+                                    ui_kit::VectorSlider::new(&mut v2, min2..=max2)
                                         .text(pick("参数 2", "Adj 2"))
                                         .fixed_decimals(2),
                                 );
@@ -1142,4 +1145,156 @@ pub(crate) fn draw_shape_studio_panel(
             });
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    out.push((ts.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_circle_radii(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Circle(c) => out.push(c.radius),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn shape_studio_panel_hover_tab_label_and_unified_vector_sliders() {
+        let orig_theme = crate::theme::current_theme();
+        let orig_accent = crate::theme::current_accent();
+        let ctx = egui::Context::default();
+        crate::theme::apply_app_theme_and_accent(
+            &ctx,
+            crate::theme::AppTheme::Light,
+            crate::theme::AppAccent::Cobalt,
+        );
+        let pal = crate::theme::palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let mut tb = TextBox::default();
+        tb.kind = ShapeKind::RoundedRect;
+        tb.fill = Some([0x44, 0x72, 0xC4]);
+        tb.fill_alpha = 255;
+        tb.line = Some([0x2F, 0x55, 0x97]);
+        tb.line_width_pt = 2.0;
+        let mut active_tab = 0u8;
+
+        // Frame 1: 布局首帧，检查快捷样式文案与新版小圆滑块
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_shape_studio_panel(ctx, &mut tb, (180.0, 100.0), &mut active_tab, 1);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        let texts = collect_text_rects(&out1.shapes);
+        assert!(
+            texts.iter().any(|(t, _)| t == "快捷样式" || t == "Quick Styles"),
+            "侧边栏应显示「快捷样式」，实际文本: {:?}",
+            texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("WPS")),
+            "「设置对象格式」侧边栏不得露出 WPS 字样: {:?}",
+            texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        );
+
+        let radii = collect_circle_radii(&out1.shapes);
+        let slider_knobs: Vec<f32> = radii
+            .iter()
+            .copied()
+            .filter(|r| {
+                *r >= ui_kit::VECTOR_SLIDER_THUMB_R - 0.1
+                    && *r <= ui_kit::VECTOR_SLIDER_THUMB_R + ui_kit::VECTOR_SLIDER_THUMB_HOVER_GROW + 0.1
+            })
+            .collect();
+        // 不透明度 + 粗细共 2 个滑块，每个绘制填充圆 + 描边圆 = 4 个圆（至少 >= 4）
+        assert!(
+            slider_knobs.len() >= 4,
+            "不透明度与粗细应渲染为统一的新版小圆矢量滑杆 (r≈5.0)，实际圆半径: {radii:?}"
+        );
+        assert!(
+            radii.iter().all(|&r| r < 7.0),
+            "不应出现旧版 egui::Slider 超大圆形滑块 (r>=7.0)，实际圆半径: {radii:?}"
+        );
+
+        let fill_tab_rect = texts
+            .iter()
+            .find(|(t, _)| t == "填充与线条" || t == "Fill & Line")
+            .map(|(_, r)| *r)
+            .expect("should find 填充与线条 tab rect");
+
+        // Frame 2: 跳过入场动画后，将鼠标悬停在「填充与线条」页签上，验证左描边完全位于 clip_rect 内
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![egui::Event::PointerMoved(fill_tab_rect.center())],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_shape_studio_panel(ctx, &mut tb, (180.0, 100.0), &mut active_tab, 1);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        let mut found_tab_hover = false;
+        for clipped in &out2.shapes {
+            if let egui::Shape::Rect(rs) = &clipped.shape
+                && rs.stroke.color == pal.accent
+                && rs.stroke.width >= 0.9
+                && rs.rect.intersects(fill_tab_rect)
+            {
+                found_tab_hover = true;
+                assert!(
+                    clipped.clip_rect.min.x <= rs.rect.min.x + 1e-3,
+                    "鼠标悬停在「填充与线条」上时左侧描边不得被裁切: clip.min.x={} > rect.min.x={}",
+                    clipped.clip_rect.min.x,
+                    rs.rect.min.x
+                );
+            }
+        }
+        assert!(
+            found_tab_hover,
+            "鼠标悬停在「填充与线条」上时应绘制强调色悬停边框"
+        );
+
+        crate::theme::apply_app_theme_and_accent(&ctx, orig_theme, orig_accent);
+    }
 }

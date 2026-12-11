@@ -1257,7 +1257,12 @@ impl SheetApp {
         .show(ctx, |ui| {
             dlg_section(ui, if en { "Rotation" } else { "旋转角度" });
             ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut rot, 0.0..=359.0).suffix("°").fixed_decimals(0));
+                ui.add(
+                    ui_kit::VectorSlider::new(&mut rot, 0.0..=359.0)
+                        .a11y_label(if en { "Rotation" } else { "旋转角度" })
+                        .suffix("°")
+                        .fixed_decimals(0),
+                );
                 if ui_kit::secondary_button(ui, "+90°").clicked() {
                     rot = (rot + 90.0).rem_euclid(360.0);
                 }
@@ -1274,7 +1279,12 @@ impl SheetApp {
                 let mut pct = *val * 100.0;
                 ui_kit::field(ui, label, |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut pct, 0.0..=45.0).suffix("%").fixed_decimals(0))
+                        .add(
+                            ui_kit::VectorSlider::new(&mut pct, 0.0..=45.0)
+                                .a11y_label(label)
+                                .suffix("%")
+                                .fixed_decimals(0),
+                        )
                         .changed()
                     {
                         *val = pct / 100.0;

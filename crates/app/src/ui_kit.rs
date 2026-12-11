@@ -3707,6 +3707,373 @@ pub fn password_input(
     response
 }
 
+/// 统一矢量滑杆轨道与小圆滑块绘制常数（与状态栏缩放滑杆、侧边栏/弹窗所有滑杆保持 100% 一致）。
+pub const VECTOR_SLIDER_RAIL_H: f32 = 3.0;
+pub const VECTOR_SLIDER_THUMB_R: f32 = 5.0;
+pub const VECTOR_SLIDER_THUMB_HOVER_GROW: f32 = 0.8;
+
+fn paint_vector_slider_track_and_thumb(
+    ui: &egui::Ui,
+    rect: Rect,
+    rail_l: f32,
+    rail_r: f32,
+    t: f32,
+    midpoint_tick: Option<f32>,
+    hover_id: egui::Id,
+    resp: &Response,
+    enabled: bool,
+) {
+    let pal = crate::theme::palette();
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let cy = snap(rect.center().y);
+    let rail_w = (rail_r - rail_l).max(1.0);
+    let rail_rect = Rect::from_min_max(
+        egui::pos2(rail_l, cy - VECTOR_SLIDER_RAIL_H * 0.5),
+        egui::pos2(rail_r, cy + VECTOR_SLIDER_RAIL_H * 0.5),
+    );
+    let track_col = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.text_weak
+    } else if pal.theme.is_dark() {
+        Color32::from_rgb(76, 84, 98)
+    } else {
+        Color32::from_rgb(198, 206, 218)
+    };
+    let p = ui.painter();
+    p.rect_filled(rail_rect, VECTOR_SLIDER_RAIL_H * 0.5, track_col);
+    if let Some(mid_t) = midpoint_tick {
+        let mid_x = snap(rail_l + rail_w * mid_t.clamp(0.0, 1.0));
+        p.line_segment(
+            [egui::pos2(mid_x, cy - 4.5), egui::pos2(mid_x, cy + 4.5)],
+            Stroke::new(1.0_f32, track_col),
+        );
+    }
+    let t = t.clamp(0.0, 1.0);
+    let thumb_x = rail_l + rail_w * t;
+    let active_col = if enabled {
+        if resp.dragged() {
+            pal.accent_hover
+        } else {
+            pal.accent
+        }
+    } else {
+        disabled_color(pal)
+    };
+    let active_rect = Rect::from_min_max(rail_rect.min, egui::pos2(thumb_x, rail_rect.max.y));
+    p.rect_filled(
+        active_rect,
+        VECTOR_SLIDER_RAIL_H * 0.5,
+        if enabled { pal.accent } else { disabled_color(pal) },
+    );
+    let hov_t = anim_hover(
+        ui.ctx(),
+        hover_id,
+        enabled && (resp.hovered() || resp.dragged()),
+    );
+    let thumb_r = VECTOR_SLIDER_THUMB_R + hov_t * VECTOR_SLIDER_THUMB_HOVER_GROW;
+    p.circle_filled(egui::pos2(thumb_x, cy), thumb_r, pal.card_bg);
+    p.circle_stroke(
+        egui::pos2(thumb_x, cy),
+        thumb_r,
+        Stroke::new(1.5_f32, active_col),
+    );
+    focus_ring(ui, resp, rect, 4.0);
+}
+
+/// 统一像素对齐矢量数值滑杆（与状态栏缩放滑杆共用小圆滑块与主题色轨道，右侧附带可编辑数值框）。
+pub struct VectorSlider<'a> {
+    value: &'a mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: Option<f32>,
+    suffix: &'a str,
+    fixed_decimals: Option<usize>,
+    integer: bool,
+    text: Option<&'a str>,
+    a11y_label: Option<&'a str>,
+    track_width: Option<f32>,
+    show_value: bool,
+}
+
+impl<'a> VectorSlider<'a> {
+    pub fn new(value: &'a mut f32, range: std::ops::RangeInclusive<f32>) -> Self {
+        Self {
+            value,
+            range,
+            step: None,
+            suffix: "",
+            fixed_decimals: None,
+            integer: false,
+            text: None,
+            a11y_label: None,
+            track_width: None,
+            show_value: true,
+        }
+    }
+
+    pub fn step_by(mut self, step: f32) -> Self {
+        if step.is_finite() && step > 0.0 {
+            self.step = Some(step);
+        }
+        self
+    }
+
+    pub fn suffix(mut self, suffix: &'a str) -> Self {
+        self.suffix = suffix;
+        self
+    }
+
+    pub fn fixed_decimals(mut self, decimals: usize) -> Self {
+        self.fixed_decimals = Some(decimals);
+        self
+    }
+
+    pub fn integer(mut self) -> Self {
+        self.integer = true;
+        self.step = Some(1.0);
+        self.fixed_decimals = Some(0);
+        self
+    }
+
+    pub fn text(mut self, text: &'a str) -> Self {
+        self.text = Some(text);
+        self
+    }
+
+    pub fn a11y_label(mut self, label: &'a str) -> Self {
+        self.a11y_label = Some(label);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn width(mut self, width: f32) -> Self {
+        self.track_width = Some(width);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn show_value(mut self, show: bool) -> Self {
+        self.show_value = show;
+        self
+    }
+
+    fn quantize(&self, raw: f32) -> f32 {
+        let min = *self.range.start();
+        let max = *self.range.end();
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let clamped = raw.clamp(lo, hi);
+        let q = if let Some(step) = self.step {
+            lo + ((clamped - lo) / step).round() * step
+        } else if self.integer || self.fixed_decimals == Some(0) {
+            clamped.round()
+        } else if let Some(dec) = self.fixed_decimals {
+            let scale = 10f32.powi((dec.min(6)) as i32);
+            (clamped * scale).round() / scale
+        } else {
+            (clamped * 100.0).round() / 100.0
+        };
+        q.clamp(lo, hi)
+    }
+
+    fn keyboard_step(&self) -> f32 {
+        let span = (*self.range.end() - *self.range.start()).abs();
+        if let Some(step) = self.step {
+            step
+        } else if self.integer || self.fixed_decimals == Some(0) {
+            1.0
+        } else if let Some(dec) = self.fixed_decimals {
+            10f32.powi(-(dec.min(4) as i32))
+        } else {
+            (span / 100.0).max(0.01)
+        }
+    }
+}
+
+impl egui::Widget for VectorSlider<'_> {
+    fn ui(mut self, ui: &mut egui::Ui) -> Response {
+        use egui::accesskit::{Action, ActionData};
+
+        let inner = ui.horizontal(|ui| {
+            let enabled = ui.is_enabled();
+            let raw_min = *self.range.start();
+            let raw_max = *self.range.end();
+            let (min, max) = if raw_min <= raw_max {
+                (raw_min, raw_max)
+            } else {
+                (raw_max, raw_min)
+            };
+            let span = (max - min).max(0.0);
+
+            let track_w = self
+                .track_width
+                .unwrap_or_else(|| ui.spacing().slider_width)
+                .max(56.0);
+            let track_h = ui.spacing().interact_size.y.max(18.0);
+            let (rect, mut track_resp) = ui.allocate_exact_size(
+                Vec2::new(track_w, track_h),
+                if enabled { Sense::drag() } else { Sense::hover() },
+            );
+
+            let rail_pad = VECTOR_SLIDER_THUMB_R + 1.0;
+            let rail_l = rect.left() + rail_pad;
+            let rail_r = (rect.right() - rail_pad).max(rail_l + 1.0);
+            let rail_w = rail_r - rail_l;
+
+            let old_val = *self.value;
+            let mut changed = false;
+
+            if enabled {
+                // AccessKit 数值设置与增减支持
+                let mut ak_val: Option<f64> = None;
+                let mut ak_delta: i32 = 0;
+                ui.input(|i| {
+                    for req in i.accesskit_action_requests(track_resp.id, Action::SetValue) {
+                        if let Some(ActionData::NumericValue(v)) = req.data {
+                            ak_val = Some(v);
+                        }
+                    }
+                    ak_delta = i.num_accesskit_action_requests(track_resp.id, Action::Increment)
+                        as i32
+                        - i.num_accesskit_action_requests(track_resp.id, Action::Decrement) as i32;
+                });
+                if let Some(v) = ak_val {
+                    let next = (v as f32).clamp(min, max);
+                    if (next - *self.value).abs() > 1e-5 {
+                        *self.value = next;
+                        changed = true;
+                    }
+                } else if ak_delta != 0 {
+                    let next = self.quantize(*self.value + ak_delta as f32 * self.keyboard_step());
+                    if (next - *self.value).abs() > 1e-5 {
+                        *self.value = next;
+                        changed = true;
+                    }
+                }
+
+                if track_resp.hovered() || track_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                if (track_resp.dragged()
+                    || track_resp.drag_started()
+                    || track_resp.is_pointer_button_down_on())
+                    && let Some(pos) = track_resp.interact_pointer_pos()
+                {
+                    let t = ((pos.x - rail_l) / rail_w).clamp(0.0, 1.0);
+                    let next = self.quantize(min + t * span);
+                    if (next - *self.value).abs() > 1e-5 {
+                        *self.value = next;
+                        changed = true;
+                    }
+                }
+
+                if track_resp.has_focus() {
+                    let delta = ui.input_mut(|i| {
+                        i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                            as i32
+                            + i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                                as i32
+                            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                                as i32
+                            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                                as i32
+                    });
+                    if delta != 0 {
+                        let next = self.quantize(*self.value + delta as f32 * self.keyboard_step());
+                        if (next - *self.value).abs() > 1e-5 {
+                            *self.value = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if changed || (*self.value - old_val).abs() > 1e-5 {
+                track_resp.mark_changed();
+            }
+
+            let t = if span > 1e-6 {
+                ((*self.value - min) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            paint_vector_slider_track_and_thumb(
+                ui,
+                rect,
+                rail_l,
+                rail_r,
+                t,
+                None,
+                track_resp.id.with("vsh"),
+                &track_resp,
+                enabled,
+            );
+
+            let a11y_label = self.a11y_label.or(self.text).unwrap_or("");
+            let cur_val = *self.value as f64;
+            track_resp.widget_info(|| egui::WidgetInfo::slider(enabled, cur_val, a11y_label));
+            let _ = ui.ctx().accesskit_node_builder(track_resp.id, |node| {
+                node.set_role(egui::accesskit::Role::Slider);
+                if !a11y_label.is_empty() {
+                    node.set_label(a11y_label.to_string());
+                }
+                node.set_numeric_value(cur_val);
+                node.set_min_numeric_value(min as f64);
+                node.set_max_numeric_value(max as f64);
+                if let Some(step) = self.step {
+                    node.set_numeric_value_step(step as f64);
+                }
+                node.add_action(Action::SetValue);
+                if cur_val < max as f64 {
+                    node.add_action(Action::Increment);
+                }
+                if cur_val > min as f64 {
+                    node.add_action(Action::Decrement);
+                }
+            });
+
+            let mut resp = track_resp;
+            if self.show_value {
+                let speed = self
+                    .step
+                    .map(|s| (s * 0.25).max(0.01))
+                    .unwrap_or_else(|| (span / 160.0).max(0.01));
+                let mut dv = egui::DragValue::new(self.value)
+                    .range(min..=max)
+                    .speed(speed);
+                if !self.suffix.is_empty() {
+                    dv = dv.suffix(self.suffix);
+                }
+                if let Some(dec) = self.fixed_decimals {
+                    dv = dv.fixed_decimals(dec);
+                } else {
+                    dv = dv.max_decimals(2);
+                }
+                let value_resp = ui.add(dv);
+                if value_resp.gained_focus()
+                    || value_resp.has_focus()
+                    || value_resp.lost_focus()
+                {
+                    resp = value_resp.union(resp);
+                } else {
+                    resp = resp.union(value_resp);
+                }
+            }
+
+            if let Some(label) = self.text
+                && !label.is_empty()
+            {
+                let lbl_resp = ui.add(
+                    egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend),
+                );
+                resp = resp.union(lbl_resp);
+            }
+
+            resp
+        });
+        inner.inner | inner.response
+    }
+}
+
 /// 统一像素对齐矢量缩放滑杆（10%..100% 占左半、100%..400% 占右半，中点 100% 刻度+磁吸，全主题轨道清晰可见）。
 pub fn vector_zoom_slider(
     ui: &mut egui::Ui,
@@ -3716,7 +4083,6 @@ pub fn vector_zoom_slider(
     a11y_label: &str,
 ) -> bool {
     use egui::accesskit::{Action, ActionData};
-    let pal = crate::theme::palette();
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width.max(64.0), 18.0), Sense::click_and_drag());
     let to_t = |z: f32| -> f32 {
         let p = (z * 100.0).clamp(10.0, 400.0);
@@ -3738,7 +4104,7 @@ pub fn vector_zoom_slider(
         (snapped / 100.0).clamp(0.1, 4.0)
     };
 
-    let rail_pad = 6.0;
+    let rail_pad = VECTOR_SLIDER_THUMB_R + 1.0;
     let rail_l = rect.left() + rail_pad;
     let rail_r = (rect.right() - rail_pad).max(rail_l + 1.0);
     let rail_w = rail_r - rail_l;
@@ -3811,42 +4177,17 @@ pub fn vector_zoom_slider(
         node.add_action(Action::SetValue);
     });
 
-    let ppp = ui.ctx().pixels_per_point().max(1.0);
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    let cy = snap(rect.center().y);
-    let rail_h = 3.0;
-    let rail_rect = Rect::from_min_max(
-        egui::pos2(rail_l, cy - rail_h * 0.5),
-        egui::pos2(rail_r, cy + rail_h * 0.5),
+    paint_vector_slider_track_and_thumb(
+        ui,
+        rect,
+        rail_l,
+        rail_r,
+        to_t(*zoom),
+        Some(0.5),
+        ui.make_persistent_id(id_salt).with("zh"),
+        &resp,
+        resp.enabled(),
     );
-    let track_col = if pal.theme == crate::theme::AppTheme::HighContrast {
-        pal.text_weak
-    } else if pal.theme.is_dark() {
-        Color32::from_rgb(76, 84, 98)
-    } else {
-        Color32::from_rgb(198, 206, 218)
-    };
-    let p = ui.painter();
-    p.rect_filled(rail_rect, 1.5, track_col);
-    // 100% 中心刻度线
-    let mid_x = snap(rail_l + rail_w * 0.5);
-    p.line_segment(
-        [egui::pos2(mid_x, cy - 4.5), egui::pos2(mid_x, cy + 4.5)],
-        Stroke::new(1.0_f32, track_col),
-    );
-    let t = to_t(*zoom);
-    let thumb_x = rail_l + rail_w * t;
-    let active_rect = Rect::from_min_max(rail_rect.min, egui::pos2(thumb_x, rail_rect.max.y));
-    p.rect_filled(active_rect, 1.5, pal.accent);
-    let hov_t = anim_hover(ui.ctx(), ui.make_persistent_id(id_salt).with("zh"), resp.hovered() || resp.dragged());
-    let thumb_r = 5.0 + hov_t * 0.8;
-    p.circle_filled(egui::pos2(thumb_x, cy), thumb_r, pal.card_bg);
-    p.circle_stroke(
-        egui::pos2(thumb_x, cy),
-        thumb_r,
-        Stroke::new(1.5_f32, if resp.dragged() { pal.accent_hover } else { pal.accent }),
-    );
-    focus_ring(ui, &resp, rect, 4.0);
     let _ = resp.on_hover_text(if crate::i18n::is_en() {
         format!("{a11y_label} {pct:.0}% (midpoint 100%)")
     } else {
@@ -6597,7 +6938,20 @@ impl SidePanelCard {
                                     .max_rect(locked_rect)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                            // 在卡片内边距允许的范围内保留标准 clip_rect_margin，避免贴边控件（如左侧页签/按钮）
+                            // 悬停扩展（visuals.hovered.expansion）时左/右/上/下描边被硬裁切，同时确保 Margin::ZERO 绝不越界。
+                            let clip_margin = ui.visuals().clip_rect_margin.max(0.0);
+                            let padded_clip = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    locked_rect.min.x - (self.inner_margin.left as f32).min(clip_margin),
+                                    locked_rect.min.y - (self.inner_margin.top as f32).min(clip_margin),
+                                ),
+                                egui::pos2(
+                                    locked_rect.max.x + (self.inner_margin.right as f32).min(clip_margin),
+                                    locked_rect.max.y + (self.inner_margin.bottom as f32).min(clip_margin),
+                                ),
+                            );
+                            child.set_clip_rect(padded_clip.intersect(ui.clip_rect()));
                             child.set_min_width(inner_w);
                             child.set_max_width(inner_w);
                             child.spacing_mut().scroll.floating = false;
@@ -6655,7 +7009,18 @@ impl SidePanelCard {
                             .max_rect(child_rect)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
-                    child.set_clip_rect(locked_rect.intersect(panel_clip));
+                    let clip_margin = ui.visuals().clip_rect_margin.max(0.0);
+                    let padded_clip = egui::Rect::from_min_max(
+                        egui::pos2(
+                            locked_rect.min.x - (self.inner_margin.left as f32).min(clip_margin),
+                            locked_rect.min.y - (self.inner_margin.top as f32).min(clip_margin),
+                        ),
+                        egui::pos2(
+                            locked_rect.max.x + (self.inner_margin.right as f32).min(clip_margin),
+                            locked_rect.max.y + (self.inner_margin.bottom as f32).min(clip_margin),
+                        ),
+                    );
+                    child.set_clip_rect(padded_clip.intersect(panel_clip));
                     if panel_alpha < 0.999 {
                         child.multiply_opacity(panel_alpha);
                     }
@@ -8878,5 +9243,244 @@ mod state_tests {
         for w in caret_paths {
             assert!((w - CARET_STROKE_W).abs() < 1e-4, "expected unified caret stroke {CARET_STROKE_W}, got {w}");
         }
+    }
+
+    #[test]
+    fn side_panel_card_preserves_clip_margin_for_edge_hover_stroke() {
+        let orig_theme = crate::theme::current_theme();
+        let orig_accent = crate::theme::current_accent();
+        let ctx = egui::Context::default();
+        crate::theme::apply_app_theme_and_accent(
+            &ctx,
+            crate::theme::AppTheme::Light,
+            crate::theme::AppAccent::Cobalt,
+        );
+        let pal = crate::theme::palette();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. 默认 inner_margin=10 的侧边栏：最左侧 selectable_label 悬停扩展后的左描边不得被 clip_rect 裁切
+        let mut tab_rect = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                side_panel_card("unit_test_edge_hover_clip", 296.0, 260.0..=380.0).show(
+                    ctx,
+                    |ui, _| {
+                        ui.horizontal(|ui| {
+                            tab_rect = ui.selectable_label(true, "填充与线条").rect;
+                        });
+                    },
+                );
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        assert!(tab_rect.is_positive(), "tab_rect should be laid out");
+
+        // 跳过入场动画后将指针悬停到最左侧页签中心
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![egui::Event::PointerMoved(tab_rect.center())],
+                ..Default::default()
+            },
+            |ctx| {
+                side_panel_card("unit_test_edge_hover_clip", 296.0, 260.0..=380.0).show(
+                    ctx,
+                    |ui, _| {
+                        ui.horizontal(|ui| {
+                            tab_rect = ui.selectable_label(true, "填充与线条").rect;
+                        });
+                    },
+                );
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+
+        let mut found_hover_rect = false;
+        for clipped in &out.shapes {
+            if let egui::Shape::Rect(rs) = &clipped.shape
+                && rs.stroke.color == pal.accent
+                && rs.stroke.width >= 0.9
+                && rs.rect.intersects(tab_rect)
+            {
+                found_hover_rect = true;
+                assert!(
+                    clipped.clip_rect.min.x <= rs.rect.min.x + 1e-3,
+                    "悬停左侧边线不得被裁切: clip.min.x={} > rect.min.x={}",
+                    clipped.clip_rect.min.x,
+                    rs.rect.min.x
+                );
+                assert!(
+                    clipped.clip_rect.max.x >= rs.rect.max.x - 1e-3
+                        && clipped.clip_rect.min.y <= rs.rect.min.y + 1e-3
+                        && clipped.clip_rect.max.y >= rs.rect.max.y - 1e-3,
+                    "悬停四边描边均须位于 clip_rect 内: clip={:?}, rect={:?}",
+                    clipped.clip_rect,
+                    rs.rect
+                );
+            }
+        }
+        assert!(found_hover_rect, "expected accent hover border rect on hovered tab");
+
+        // 2. inner_margin=Margin::ZERO 的侧边栏不得向外扩 clip_rect，防止内容越过卡片边框
+        let mut zero_clip = Rect::NOTHING;
+        let mut zero_max = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.0),
+                ..Default::default()
+            },
+            |ctx| {
+                side_panel_card("unit_test_zero_margin_clip", 296.0, 260.0..=380.0)
+                    .inner_margin(egui::Margin::ZERO)
+                    .show(ctx, |ui, _| {
+                        zero_clip = ui.clip_rect();
+                        zero_max = ui.max_rect();
+                    });
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        assert!(
+            (zero_clip.min.x - zero_max.min.x).abs() <= 0.5,
+            "Margin::ZERO 侧边栏不得向左越界扩展 clip_rect: clip={zero_clip:?}, max={zero_max:?}"
+        );
+
+        crate::theme::apply_app_theme_and_accent(&ctx, orig_theme, orig_accent);
+    }
+
+    #[test]
+    fn vector_slider_matches_zoom_slider_thumb_and_drag_commit_semantics() {
+        let orig_theme = crate::theme::current_theme();
+        let orig_accent = crate::theme::current_accent();
+        let ctx = egui::Context::default();
+        crate::theme::apply_app_theme_and_accent(
+            &ctx,
+            crate::theme::AppTheme::Light,
+            crate::theme::AppAccent::Cobalt,
+        );
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 320.0));
+        let mut val = 2.0_f32;
+        let mut slider_rect = Rect::NOTHING;
+
+        // Frame 1: 测量滑杆几何并校验小圆半径与缩放滑杆统一
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.add(
+                        VectorSlider::new(&mut val, 0.5..=8.0)
+                            .step_by(0.25)
+                            .suffix(" pt")
+                            .fixed_decimals(2)
+                            .a11y_label("粗细"),
+                    );
+                    slider_rect = resp.rect;
+                });
+            },
+        );
+
+        let mut circle_radii = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Circle(c) = &clipped.shape {
+                circle_radii.push(c.radius);
+            }
+        }
+        assert!(
+            !circle_radii.is_empty(),
+            "VectorSlider should paint circular thumb matching vector_zoom_slider"
+        );
+        for r in &circle_radii {
+            assert!(
+                *r >= VECTOR_SLIDER_THUMB_R - 0.1
+                    && *r <= VECTOR_SLIDER_THUMB_R + VECTOR_SLIDER_THUMB_HOVER_GROW + 0.1,
+                "VectorSlider thumb radius {r} must match zoom slider small circle ({VECTOR_SLIDER_THUMB_R}..={})",
+                VECTOR_SLIDER_THUMB_R + VECTOR_SLIDER_THUMB_HOVER_GROW
+            );
+        }
+
+        // Frame 2: 在轨道约 50% 位置按下并拖动 -> 数值按 0.25 步进更新且 changed=true
+        let track_mid = egui::pos2(slider_rect.left() + 50.0, slider_rect.center().y);
+        let mut changed_on_drag = false;
+        let mut stopped_on_drag = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.1),
+                events: vec![
+                    egui::Event::PointerMoved(track_mid),
+                    egui::Event::PointerButton {
+                        pos: track_mid,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.add(
+                        VectorSlider::new(&mut val, 0.5..=8.0)
+                            .step_by(0.25)
+                            .suffix(" pt")
+                            .fixed_decimals(2)
+                            .a11y_label("粗细"),
+                    );
+                    changed_on_drag = resp.changed();
+                    stopped_on_drag = resp.drag_stopped();
+                });
+            },
+        );
+        assert!(changed_on_drag, "pressing on VectorSlider track should mark changed");
+        assert!(!stopped_on_drag, "drag should not be stopped while pointer is down");
+        assert!(
+            ((val - 0.5) / 0.25 - ((val - 0.5) / 0.25).round()).abs() < 1e-4,
+            "val={val} should be quantized to 0.25 step"
+        );
+        assert!(val > 2.0 && val < 7.5, "expected midpoint value around ~4.25, got {val}");
+
+        // Frame 3: 释放鼠标 -> drag_stopped=true，触发连续拖动撤销合并落盘
+        let mut stopped_on_release = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.2),
+                events: vec![egui::Event::PointerButton {
+                    pos: track_mid,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.add(
+                        VectorSlider::new(&mut val, 0.5..=8.0)
+                            .step_by(0.25)
+                            .suffix(" pt")
+                            .fixed_decimals(2)
+                            .a11y_label("粗细"),
+                    );
+                    stopped_on_release = resp.drag_stopped();
+                });
+            },
+        );
+        assert!(
+            stopped_on_release,
+            "releasing pointer on VectorSlider must emit drag_stopped() for undo commit"
+        );
+
+        crate::theme::apply_app_theme_and_accent(&ctx, orig_theme, orig_accent);
     }
 }

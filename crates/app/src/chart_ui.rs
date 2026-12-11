@@ -3070,7 +3070,7 @@ impl SheetApp {
         ) {
             let mut gap = snap.style.gap_width as f32;
             let resp = ui.add(
-                egui::Slider::new(&mut gap, 20.0..=300.0)
+                ui_kit::VectorSlider::new(&mut gap, 20.0..=300.0)
                     .text(pick("分类间距 %", "Gap Width %"))
                     .integer(),
             );
@@ -3087,7 +3087,7 @@ impl SheetApp {
         if matches!(snap.kind, ChartKind::Pie | ChartKind::Doughnut) {
             let mut ang = snap.style.first_slice_ang as f32;
             let r1 = ui.add(
-                egui::Slider::new(&mut ang, 0.0..=360.0)
+                ui_kit::VectorSlider::new(&mut ang, 0.0..=360.0)
                     .text(pick("起始角°", "First Slice °"))
                     .integer(),
             );
@@ -3101,7 +3101,7 @@ impl SheetApp {
             }
             let mut exp = snap.style.pie_explosion as f32;
             let r2 = ui.add(
-                egui::Slider::new(&mut exp, 0.0..=35.0)
+                ui_kit::VectorSlider::new(&mut exp, 0.0..=35.0)
                     .text(pick("扇区分离 %", "Explosion %"))
                     .integer(),
             );
@@ -3118,7 +3118,7 @@ impl SheetApp {
         if snap.kind == ChartKind::Doughnut {
             let mut hole = snap.style.hole_size as f32;
             let rh = ui.add(
-                egui::Slider::new(&mut hole, 20.0..=80.0)
+                ui_kit::VectorSlider::new(&mut hole, 20.0..=80.0)
                     .text(pick("圆环内径 %", "Hole Size %"))
                     .integer(),
             );
@@ -3523,7 +3523,10 @@ impl SheetApp {
                 });
 
                 let mut lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
-                let rlw = ui.add(egui::Slider::new(&mut lw, 1.0..=5.0).text(pick("线宽 pt", "Width pt")));
+                let rlw = ui.add(
+                    ui_kit::VectorSlider::new(&mut lw, 1.0..=5.0)
+                        .text(pick("线宽 pt", "Width pt")),
+                );
                 if rlw.changed() {
                     self.live_edit_chart(ci, "调整系列线宽", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
