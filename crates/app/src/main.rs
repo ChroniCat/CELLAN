@@ -601,10 +601,10 @@ pub(crate) struct EditState {
             Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
         >,
     >,
-    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, Arc<Galley>)`。
+    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, fx_expanded, Arc<Galley>)`。
     cached_fx_preview_galley: std::rc::Rc<
         std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
+            Option<(String, Option<usize>, [u8; 4], u32, u32, bool, std::sync::Arc<egui::Galley>)>,
         >,
     >,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
@@ -2585,6 +2585,7 @@ impl SheetApp {
                 cse_pending: false,
                 fx_expanded: false,
                 fx_bar_height: 82.0,
+                fx_bar_height_manual: false,
                 name_box_w: 108.0,
                 name_buf: String::new(),
                 name_edit: false,

@@ -640,9 +640,10 @@ pub(crate) struct EditorSessionState {
     pub(crate) wiz_pick_armed: bool,
     /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
     pub(crate) cse_pending: bool,
-    /// 编辑栏展开与自定义高度（底边拖拽调节 34..=220）
+    /// 编辑栏展开与自定义高度（点击展开默认自动适配公式全部内容，底边拖拽则锁定手动高度）
     pub(crate) fx_expanded: bool,
     pub(crate) fx_bar_height: f32,
+    pub(crate) fx_bar_height_manual: bool,
     /// 名称框宽度（分隔条拖拽调节 72..=260，默认 108px）
     pub(crate) name_box_w: f32,
     /// 名称框

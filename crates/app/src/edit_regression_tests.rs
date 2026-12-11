@@ -21988,3 +21988,486 @@ fn frozen_pane_selection_tint_and_border_render_above_frozen_bg_including_with_m
         "跨冻结线滚动后冻结区内的选区绿色外框不得消失"
     );
 }
+
+#[test]
+fn formula_bar_expand_shows_entire_long_formula_immediately_without_clicking_edit() {
+    let _env = crate::test_env::TestEnv::new("fx-bar-expand-full");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 构造一条不含空格的超长财务公式（在 1024px 宽窗口下折行 6+ 行，末尾带可验证标识）
+    let long_terms: Vec<String> = (1..=36)
+        .map(|i| format!("SUMIFS(Sheet1!C{0}:C{1},Sheet1!A{0}:A{1},A1)", i * 10, i * 10 + 9))
+        .collect();
+    let long_formula = format!("=IF(A1>0,{}+SUM(Z1:Z99),0)", long_terms.join("+"));
+    let short_formula = "=A1+1".to_string();
+    let mega_terms: Vec<String> = (1..=180)
+        .map(|i| format!("SUMIFS(Sheet2!D{0}:D{1},Sheet2!B{0}:B{1},B1)", i * 10, i * 10 + 9))
+        .collect();
+    let mega_formula = format!("=IF(B1>0,{}+99999,0)", mega_terms.join("+"));
+
+    app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell { value: Value::Number(0.0), formula: Some(long_formula.clone().into()) },
+    );
+    app.wb.sheet_mut(0).set(
+        0,
+        1,
+        Cell { value: Value::Number(1.0), formula: Some(short_formula.clone().into()) },
+    );
+    app.wb.sheet_mut(0).set(
+        0,
+        2,
+        Cell { value: Value::Number(0.0), formula: Some(mega_formula.clone().into()) },
+    );
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+
+    let run_out = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(input, |c| eframe::App::update(app, c, &mut frame))
+    };
+
+    fn collect_text_shapes(
+        out: &egui::FullOutput,
+    ) -> Vec<(egui::Rect, egui::Pos2, std::sync::Arc<egui::Galley>)> {
+        fn walk(
+            clip: egui::Rect,
+            shape: &egui::Shape,
+            out: &mut Vec<(egui::Rect, egui::Pos2, std::sync::Arc<egui::Galley>)>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push((clip, ts.pos, ts.galley.clone())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(clip, s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut res = Vec::new();
+        for clipped in &out.shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut res);
+        }
+        res
+    }
+
+    // 1) 折叠态：高度为 FX_H，超长公式被单行截断
+    let out_collapsed = run_out(&mut app, vec![]);
+    let pane_y_collapsed = app.interaction.last_pane.y;
+    let fx_top = pane_y_collapsed - ui_kit::FX_H;
+    let collapsed_shapes = collect_text_shapes(&out_collapsed);
+    let collapsed_fx = collapsed_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == long_formula)
+        .expect("折叠态编辑栏应绘制当前格公式");
+    assert_eq!(collapsed_fx.2.rows.len(), 1, "折叠态应保持单行显示");
+    assert!(collapsed_fx.2.elided, "折叠态超长公式应单行省略");
+
+    // 2) 点击右上角展开箭头（不点编辑栏文本、不进入编辑态）
+    let expand_btn = egui::pos2(1024.0 - 15.0, fx_top + 17.0);
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let out_expanded = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+
+    assert!(app.editor.fx_expanded, "点击展开箭头应立即展开编辑栏");
+    assert!(app.editing.is_none(), "仅点击展开箭头不应强制进入编辑态");
+    let pane_y_expanded = app.interaction.last_pane.y;
+    let expanded_fx_h = pane_y_expanded - fx_top;
+    assert!(
+        expanded_fx_h > 82.0,
+        "超长公式展开后高度必须自动撑开以容纳全部折行，实际高度 {expanded_fx_h}"
+    );
+    let expanded_shapes = collect_text_shapes(&out_expanded);
+    let (exp_clip, exp_pos, exp_galley) = expanded_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == long_formula)
+        .expect("展开后编辑栏必须立即渲染完整超长公式");
+    assert!(!exp_galley.elided, "展开后不得再出现单行截断/省略号");
+    assert!(
+        exp_galley.rows.len() >= 5,
+        "超长公式展开后应自动折为多行，实际行数 {}",
+        exp_galley.rows.len()
+    );
+    let first_row_top = exp_pos.y + exp_galley.rows.first().unwrap().rect.min.y;
+    let last_row_bottom = exp_pos.y + exp_galley.rows.last().unwrap().rect.max.y;
+    assert!(
+        first_row_top >= exp_clip.top() - 0.5 && last_row_bottom <= exp_clip.bottom() + 0.5,
+        "展开后首行到末行全部内容必须立即可见：rows=({first_row_top:.1}..={last_row_bottom:.1}), clip=({:.1}..={:.1})",
+        exp_clip.top(),
+        exp_clip.bottom()
+    );
+
+    // 3) 展开态切到短公式格 B1：高度自动回落到基础展开高度，避免留大块空白
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    let out_short = run_out(&mut app, vec![]);
+    let short_fx_h = app.interaction.last_pane.y - fx_top;
+    assert!(
+        (short_fx_h - 82.0).abs() <= 1.0,
+        "展开态切到短公式格应回落至基础展开高度 82px，实际 {short_fx_h}"
+    );
+    let short_shapes = collect_text_shapes(&out_short);
+    let short_fx = short_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == short_formula)
+        .expect("展开态切到 B1 应显示短公式");
+    assert!(!short_fx.2.elided);
+
+    // 4) 展开态切到极端巨型公式 C1：高度受视口上限约束不压死网格，且滚轮可直接滚动看尾部
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    let out_mega = run_out(&mut app, vec![]);
+    let mega_fx_h = app.interaction.last_pane.y - fx_top;
+    assert!(
+        mega_fx_h > 200.0 && 768.0 - app.interaction.last_pane.y >= 140.0,
+        "巨型公式展开应放大至合理上限并保留下方网格空间，实际高度 {mega_fx_h}, pane_y={}",
+        app.interaction.last_pane.y
+    );
+    let mega_shapes = collect_text_shapes(&out_mega);
+    let (_, mega_pos0, mega_galley0) = mega_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == mega_formula)
+        .expect("巨型公式展开态应完整排版不截断");
+    assert!(!mega_galley0.elided, "巨型公式应依赖滚动查看，不得被截断省略");
+    let fx_center = egui::pos2(500.0, fx_top + mega_fx_h * 0.5);
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(fx_center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -180.0),
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    // ScrollArea::end 在本帧末尾写入新的 offset，下一帧立即以偏移后位置重绘
+    let out_mega_scrolled = run_out(&mut app, vec![egui::Event::PointerMoved(fx_center)]);
+    let mega_scrolled_shapes = collect_text_shapes(&out_mega_scrolled);
+    let (_, mega_pos1, _) = mega_scrolled_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == mega_formula)
+        .expect("滚动后巨型公式仍应渲染");
+    assert!(
+        mega_pos1.y < mega_pos0.y - 20.0,
+        "巨型公式在非编辑展开态下应支持滚轮纵向滚动，before={} after={}",
+        mega_pos0.y,
+        mega_pos1.y
+    );
+
+    // 5) 切回 A1 后点击展开态公式的第 3 行：顺滑进入编辑栏编辑并按点击位置落光标
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let out_back = run_out(&mut app, vec![]);
+    let back_shapes = collect_text_shapes(&out_back);
+    let (_, back_pos, back_galley) = back_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == long_formula)
+        .expect("切回 A1 应显示超长公式");
+    let row3_rect = back_galley.rows[2].rect;
+    let click_row3 = egui::pos2(
+        back_pos.x + row3_rect.center().x.min(180.0),
+        back_pos.y + row3_rect.center().y,
+    );
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(click_row3),
+            egui::Event::PointerButton {
+                pos: click_row3,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let out_editing = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(click_row3),
+            egui::Event::PointerButton {
+                pos: click_row3,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let ed = app.editing.as_ref().expect("点击展开态编辑栏应进入编辑态");
+    assert_eq!(ed.spot, EditSpot::FormulaBar);
+    assert!(
+        ed.caret > 0 && ed.caret < long_formula.chars().count(),
+        "点击展开态中间行应按点击位置落光标，实际 caret={}",
+        ed.caret
+    );
+    let edit_shapes = collect_text_shapes(&out_editing);
+    let (edit_clip, edit_pos, edit_galley) = edit_shapes
+        .iter()
+        .find(|(_, _, g)| g.text() == long_formula)
+        .expect("编辑态多行编辑栏应渲染完整公式");
+    assert!(!edit_galley.elided);
+    assert!(
+        edit_pos.y + edit_galley.rows.first().unwrap().rect.min.y >= edit_clip.top() - 1.0,
+        "多行编辑框不得因居中溢出而裁切首行"
+    );
+
+    // 6) 编辑态下再次点击折叠箭头：折叠回 FX_H 且不丢编辑栏焦点
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    assert!(!app.editor.fx_expanded, "再次点击箭头应折叠编辑栏");
+    assert!(
+        (app.interaction.last_pane.y - fx_top - ui_kit::FX_H).abs() <= 1.0,
+        "折叠后编辑栏应恢复为 FX_H"
+    );
+    assert!(
+        app.editing.as_ref().is_some_and(|e| e.spot == EditSpot::FormulaBar),
+        "折叠编辑栏不应意外退出编辑态"
+    );
+}
+
+#[test]
+fn formula_bar_expand_wraps_grid_edit_preview_and_respects_manual_drag_resize() {
+    let _env = crate::test_env::TestEnv::new("fx-bar-expand-grid-and-drag");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    let long_terms: Vec<String> = (1..=32)
+        .map(|i| format!("SUM(A{0}:B{0})+AVERAGE(C{0}:D{0})", i))
+        .collect();
+    let long_formula = format!("=IF(A1>=0,{},0)", long_terms.join("+"));
+    app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell { value: Value::Number(0.0), formula: Some(long_formula.clone().into()) },
+    );
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+
+    let run_out = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(input, |c| eframe::App::update(app, c, &mut frame))
+    };
+
+    fn collect_text_shapes(
+        out: &egui::FullOutput,
+    ) -> Vec<(egui::Rect, egui::Pos2, std::sync::Arc<egui::Galley>)> {
+        fn walk(
+            clip: egui::Rect,
+            shape: &egui::Shape,
+            out: &mut Vec<(egui::Rect, egui::Pos2, std::sync::Arc<egui::Galley>)>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push((clip, ts.pos, ts.galley.clone())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(clip, s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut res = Vec::new();
+        for clipped in &out.shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut res);
+        }
+        res
+    }
+
+    let _ = run_out(&mut app, vec![]);
+    let fx_top = app.interaction.last_pane.y - ui_kit::FX_H;
+
+    // 1) 按 F2 进入格内编辑（EditSpot::Grid），再点击编辑栏展开箭头
+    let _ = run_out(&mut app, vec![key_event(egui::Key::F2, false)]);
+    assert!(app.editing.as_ref().is_some_and(|e| e.spot == EditSpot::Grid));
+    let expand_btn = egui::pos2(1024.0 - 15.0, fx_top + 17.0);
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let out_grid_exp = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(expand_btn),
+            egui::Event::PointerButton {
+                pos: expand_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    assert!(app.editor.fx_expanded);
+    assert!(
+        app.editing.as_ref().is_some_and(|e| e.spot == EditSpot::Grid),
+        "格内编辑时点击展开编辑栏应保持格内编辑状态"
+    );
+    let grid_exp_h = app.interaction.last_pane.y - fx_top;
+    assert!(
+        grid_exp_h > 82.0,
+        "格内编辑展开编辑栏也应自动撑开容纳超长公式，实际高度 {grid_exp_h}"
+    );
+    let grid_shapes = collect_text_shapes(&out_grid_exp);
+    // 顶部编辑栏区域内的预览文本必须完整折行、不省略
+    let fx_preview = grid_shapes
+        .iter()
+        .find(|(clip, _, g)| g.text() == long_formula && clip.top() < fx_top + 20.0)
+        .expect("格内编辑展开态顶部预览应完整渲染公式");
+    assert!(!fx_preview.2.elided, "格内编辑展开态顶部预览不得截断");
+    assert!(
+        fx_preview.2.rows.len() >= 4,
+        "格内编辑展开态顶部预览应折为多行，实际行数 {}",
+        fx_preview.2.rows.len()
+    );
+    let last_bottom = fx_preview.1.y + fx_preview.2.rows.last().unwrap().rect.max.y;
+    assert!(
+        last_bottom <= fx_preview.0.bottom() + 0.5,
+        "格内编辑展开态顶部预览末行必须完整可见"
+    );
+
+    // 2) Esc 取消编辑，拖拽底部边栏手动锁小高度，再折叠重展开应恢复自动适配全部公式
+    let _ = run_out(&mut app, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none());
+    let _ = run_out(&mut app, vec![]);
+    let auto_h = app.interaction.last_pane.y - fx_top;
+    assert!(auto_h > 100.0, "长公式自动展开高度应大于 100px，实际 {auto_h}");
+
+    let split_y = app.interaction.last_pane.y - 1.0;
+    let split_start = egui::pos2(500.0, split_y);
+    let split_end = egui::pos2(500.0, fx_top + 74.0);
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(split_start),
+            egui::Event::PointerButton {
+                pos: split_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    let _ = run_out(&mut app, vec![egui::Event::PointerMoved(split_end)]);
+    let _ = run_out(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(split_end),
+            egui::Event::PointerButton {
+                pos: split_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ],
+    );
+    assert!(app.editor.fx_bar_height_manual, "手动拖拽编辑栏底边后应锁定手动高度");
+    let manual_h = app.interaction.last_pane.y - fx_top;
+    assert!(
+        manual_h < auto_h - 15.0 && manual_h >= 60.0,
+        "手动拖矮后高度应遵循拖拽值（manual={manual_h}, auto={auto_h}）"
+    );
+
+    // 折叠再重新点展开：恢复自动适配全部内容
+    for _ in 0..2 {
+        let _ = run_out(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(expand_btn),
+                egui::Event::PointerButton {
+                    pos: expand_btn,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        let _ = run_out(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(expand_btn),
+                egui::Event::PointerButton {
+                    pos: expand_btn,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+    }
+    assert!(app.editor.fx_expanded);
+    assert!(!app.editor.fx_bar_height_manual);
+    let reexpanded_h = app.interaction.last_pane.y - fx_top;
+    assert!(
+        (reexpanded_h - auto_h).abs() <= 2.0,
+        "重新点击展开应再次自动适配完整公式高度（reexpanded={reexpanded_h}, auto={auto_h}）"
+    );
+}

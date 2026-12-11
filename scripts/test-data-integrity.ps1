@@ -713,7 +713,9 @@ try {
         "aesthetics_settings_tests::live_style_preview_grid_zero_mutation_hover_and_stale_restore",
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
         "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
-        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll")
+        "chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll",
+        "edit_regression_tests::formula_bar_expand_shows_entire_long_formula_immediately_without_clicking_edit",
+        "edit_regression_tests::formula_bar_expand_wraps_grid_edit_preview_and_respects_manual_drag_resize")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
