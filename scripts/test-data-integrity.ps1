@@ -154,7 +154,12 @@ try {
         "peer_meta::tests::gen6_peer_eq_protection_security_and_protop_admission",
         "peer_meta::tests::gen6_peer_eq_local_apply_remote_sync_undo_redo_and_zoom_local",
         "peer_meta::tests::gen6_overlay_captures_outline_pr_wb_protection_file_sharing_and_gen5_compat",
-        "peer_meta::tests::gen6_peer_eq_undo_redo_respects_sheet_and_workbook_protection")
+        "peer_meta::tests::gen6_peer_eq_undo_redo_respects_sheet_and_workbook_protection",
+        "table_sync::tests::table_make_concurrent_canonicalization_and_blank_header_autofill",
+        "table_sync::tests::table_theme_totals_rename_convert_undo_redo_and_xlsx_roundtrip",
+        "table_sync::tests::table_patch_wire_roundtrip_protection_header_guard_and_conflict_checks",
+        "room_tx::sheet_tab_tests::delete_row_intervals_patch_validation_wire_roundtrip_and_offline_undo_redo",
+        "room_tx::sheet_tab_tests::sync_delete_row_intervals_matches_reverse_structural_across_peer_baseline_and_locks")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -720,7 +725,13 @@ try {
         "collaboration::peer_equality_b1_tests::b1_guest_audit_opt_in_and_strict_upgrade_over_tcp",
         "collaboration::peer_equality_b1_tests::b1_invite_code_guest_request_host_save_saved_and_untitled",
         "collaboration::peer_equality_b1_tests::b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade",
-        "collaboration::peer_equality_b1_tests::b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta")
+        "collaboration::peer_equality_b1_tests::b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta",
+        "collaboration::peer_equality_b2_tests::b2_guest_and_host_table_create_concurrent_canonicalize_theme_and_undo_redo",
+        "collaboration::peer_equality_b2_tests::b2_table_totals_row_totals_fn_rename_column_convert_to_range_cross_sheet_and_undo",
+        "collaboration::peer_equality_b2_tests::b2_table_protection_leases_conflict_rejection_and_lww_undo_guard",
+        "collaboration::peer_equality_b2_tests::b2_guest_and_host_multi_interval_row_delete_filter_blank_outbox_and_leases",
+        "collaboration::peer_equality_b2_tests::b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join",
+        "collaboration::peer_equality_b2_tests::b2_zero_host_only_functional_edit_restrictions_sweep")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",

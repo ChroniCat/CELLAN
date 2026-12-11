@@ -174,6 +174,10 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_sheet_tab: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::CanvasObjects` through `execute_local_tx`.
     pub(crate) applying_room_canvas_objects: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::Table` through `execute_local_tx`.
+    pub(crate) applying_room_table: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::DeleteRowIntervals` through `execute_local_tx`.
+    pub(crate) applying_room_delete_row_intervals: bool,
 }
 
 impl ShiftIntro {
@@ -1579,6 +1583,160 @@ impl SheetApp {
         Ok(transaction)
     }
 
+    /// Execute an Excel Table (`ListObject`) lifecycle or design intent.
+    ///
+    /// Offline: commits atomically through `WorkbookTx` with 1-step Undo/Redo.
+    /// In collaboration (host & guest equal): submits `RoomTxPatch::Table` for
+    /// host CAS arbitration, LWW cell-op accounting, broadcast, and room Undo/Redo.
+    ///
+    /// Returns `Ok(true)` when applied immediately offline, `Ok(false)` when
+    /// submitted asynchronously to the collaboration room (or no-op), and `Err`
+    /// when blocked or rejected.
+    pub(crate) fn execute_table_intent(
+        &mut self,
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<bool, String> {
+        if self.waiting_for_shared_snapshot() {
+            return Err(self.status.clone());
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            let msg = "正在等待宿主确认插删操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.doc.calc.deps_pending {
+            let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.net.is_some() {
+            if self.doc.collab.room_lost {
+                let msg = "协作连接已断开，请重连后再修改表格".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            let patch = match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+                Ok(p) => p,
+                Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok(false),
+                Err(err) => {
+                    let msg = err.message();
+                    self.status = msg.clone();
+                    return Err(msg);
+                }
+            };
+            let wait_label = patch.label().to_owned();
+            if let Err(reason) = self.request_room_tx(RoomTxPatch::Table(patch)) {
+                self.status = reason.clone();
+                return Err(reason);
+            }
+            self.status = format!("正在等待主持人确认{wait_label}");
+            return Ok(false);
+        }
+        if let Err(err) = sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+            if matches!(err, sheetcore::table_sync::TablePatchError::NoChange) {
+                return Ok(false);
+            }
+            let msg = err.message();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        match self.execute_local_tx(TxIntent::from_table(intent), None, focus) {
+            Ok(_) => Ok(true),
+            Err(TxError::NoOp) => Ok(false),
+            Err(err) => {
+                let msg = err.message().to_string();
+                self.status = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
+    /// Execute a multi-interval discontiguous row deletion (filtered visible rows or
+    /// blank rows). Offline uses `WorkbookTx` with 1-step Undo/Redo; in collaboration
+    /// (host & guest equal) submits an atomic Gen-6 `RoomTxPatch::DeleteRowIntervals`.
+    ///
+    /// Returns `Ok(true)` when applied immediately offline, `Ok(false)` when submitted
+    /// asynchronously to the room, and `Err` on validation/protection/lease rejection.
+    pub(crate) fn execute_delete_row_intervals(
+        &mut self,
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+        label: String,
+    ) -> Result<bool, String> {
+        if self.waiting_for_shared_snapshot() {
+            return Err(self.status.clone());
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            let msg = "正在等待宿主确认插删操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.doc.calc.deps_pending {
+            let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        let patch = sheetcore::room_tx::DeleteRowIntervalsPatch::prepare(
+            &self.wb,
+            sheet,
+            intervals.clone(),
+            Some(label.clone()),
+        )?;
+        if self.net.is_some() {
+            if self.doc.collab.room_lost {
+                let msg = "协作连接已断开，请重连后再删除行".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            let wait_label = patch.label().to_owned();
+            self.request_room_tx(RoomTxPatch::DeleteRowIntervals(patch))?;
+            self.status = format!("正在等待主持人确认{wait_label}");
+            return Ok(false);
+        }
+        let focus = (sheet, self.sel.0, self.sel.1);
+        self.execute_local_tx(
+            TxIntent::from_delete_row_intervals(sheet, intervals),
+            Some(label),
+            focus,
+        )
+        .map_err(|e| e.message().to_string())?;
+        Ok(true)
+    }
+
+    fn apply_room_table_locally(
+        &mut self,
+        patch: &sheetcore::table_sync::TablePatch,
+        forward: bool,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_table = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_table_patch(Arc::new(patch.clone()), forward),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_table = false;
+        res.is_ok()
+    }
+
+    fn apply_room_delete_row_intervals_locally(
+        &mut self,
+        patch: &sheetcore::room_tx::DeleteRowIntervalsPatch,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_delete_row_intervals = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_delete_row_intervals_patch(Arc::new(patch.clone())),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_delete_row_intervals = false;
+        res.is_ok()
+    }
+
     fn apply_room_canvas_objects_locally(
         &mut self,
         patch: &sheetcore::tx::CanvasObjectsPatch,
@@ -1636,6 +1794,12 @@ impl SheetApp {
         if matches!(patch, RoomTxPatch::CanvasObjects(_)) && !net.supports_canvas_object_tx() {
             return Err(
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
+            );
+        }
+        if patch.needs_peer_eq_gen6() && !net.supports_peer_eq_meta() {
+            return Err(
+                "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行表格或批量删行操作"
+                    .into(),
             );
         }
         self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
@@ -1708,6 +1872,25 @@ impl SheetApp {
                 };
                 return true;
             }
+            if let RoomTxPatch::Table(tp) = &*patch {
+                if !tp.matches_replica(&self.wb, redo)
+                    || !self.apply_room_table_locally(tp, redo, label)
+                {
+                    self.status = "关联表格或单元格已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
+            if matches!(*patch, RoomTxPatch::DeleteRowIntervals(_)) {
+                self.status = "批量删行不支持历史回放".into();
+                return false;
+            }
             let is_coord = matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_));
             if !patch.matches_replica(&self.wb, redo) || !patch.apply_committed(&mut self.wb, redo)
             {
@@ -1757,11 +1940,29 @@ impl SheetApp {
         patch: Arc<RoomTxPatch>,
     ) -> Result<Arc<RoomTxPatch>, String> {
         let canonical = if matches!(phase, CellShiftPhase::Forward) {
-            Arc::new(
-                patch
-                    .canonical_forward(&self.wb)
-                    .ok_or("工作簿状态已变更，请重新执行操作")?,
-            )
+            match &*patch {
+                RoomTxPatch::Table(tp) => {
+                    if let Some(next) = tp.canonical_forward(&self.wb) {
+                        Arc::new(RoomTxPatch::Table(next))
+                    } else {
+                        tp.check_protection_and_conflicts(&self.wb, true)?;
+                        return Err("表格或关联单元格已由其他成员修改，请重新操作".into());
+                    }
+                }
+                RoomTxPatch::DeleteRowIntervals(dr) => {
+                    dr.validate(&self.wb)?;
+                    Arc::new(
+                        patch
+                            .canonical_forward(&self.wb)
+                            .ok_or("工作表结构已变更，请重新删除行")?,
+                    )
+                }
+                _ => Arc::new(
+                    patch
+                        .canonical_forward(&self.wb)
+                        .ok_or("工作簿状态已变更，请重新执行操作")?,
+                ),
+            }
         } else {
             patch
         };
@@ -1973,6 +2174,69 @@ impl SheetApp {
                 }
                 if !co.matches(&self.wb, forward) {
                     return Err("画布对象已由其他成员修改，请重新操作".into());
+                }
+                Ok(())
+            }
+            RoomTxPatch::Table(tp) => {
+                tp.check_protection_and_conflicts(&self.wb, forward)?;
+                if !tp.matches(&self.wb, forward) {
+                    return Err("表格或关联内容已由其他成员修改，请重新操作".into());
+                }
+                let now = self.lock_now();
+                for c in tp.cells() {
+                    if self
+                        .doc
+                        .collab
+                        .locks
+                        .holder_other(c.sheet, c.row, c.col, site, now)
+                        .is_some()
+                    {
+                        return Err("关联单元格正由其他成员编辑，请稍后再操作表格".into());
+                    }
+                    if !matches!(phase, CellShiftPhase::Forward)
+                        && self
+                            .doc
+                            .collab
+                            .peer
+                            .as_ref()
+                            .and_then(|peer| peer.cells.get(&(c.sheet, c.row, c.col)))
+                            .is_some_and(|op| op.site != site)
+                    {
+                        return Err("表格关联单元格已由其他成员修改，已保留历史记录".into());
+                    }
+                }
+                for ((si, r, c), _) in self.doc.collab.locks.iter() {
+                    if self
+                        .doc
+                        .collab
+                        .locks
+                        .holder_other(si, r, c, site, now)
+                        .is_some()
+                        && tp.conflicts_cell_lock(si, r, c, forward)
+                    {
+                        return Err("表格区域正由其他成员编辑，请稍后再操作表格".into());
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::DeleteRowIntervals(dr) => {
+                if !forward {
+                    return Err("批量删行协作期间不支持撤销".into());
+                }
+                dr.validate(&self.wb)?;
+                if let Some(((r, c), holder)) =
+                    self.doc.collab.locks.conflicts_delete_row_intervals(
+                        dr.sheet(),
+                        dr.intervals(),
+                        site,
+                        self.lock_now(),
+                    )
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再删除行",
+                        holder.name,
+                        sheetcore::cell_name(r, c)
+                    ));
                 }
                 Ok(())
             }
@@ -2303,6 +2567,102 @@ impl SheetApp {
                     self.record_remote_note_revision(site, "远端画布对象变更", target, label.into());
                     let who = self.peer_display_name(site);
                     self.set_status_info(format!("{who}：{label}"));
+                }
+                true
+            }
+            RoomTxPatch::Table(tp) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let op_count = tp.cell_op_count_for_phase(forward);
+                if local && op_count > 0 && first_ts > 0 {
+                    self.doc
+                        .collab
+                        .shift_intro
+                        .committed_shift_ts_ranges
+                        .push((first_ts, first_ts + op_count as u64 - 1));
+                }
+                if !self.apply_room_table_locally(tp, forward, label) {
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                if op_count > 0
+                    && first_ts > 0
+                    && let Some(peer) = self.doc.collab.peer.as_mut()
+                {
+                    for op in crate::net::paste_cell_ops(site, first_ts, tp.cells(), phase) {
+                        let _ = peer.apply(op);
+                    }
+                }
+                self.record_post_structural_coverage(pre_cov);
+                if local
+                    && matches!(phase, CellShiftPhase::Forward)
+                    && tp.table_op == sheetcore::table_sync::TablePatchOp::ConvertToRange
+                {
+                    self.chrome.ribbon_tab = 1;
+                }
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.finish_room_tx_history(
+                        id,
+                        phase,
+                        Arc::new(TxPatch::Table(tp.clone())),
+                    );
+                    self.status = match phase {
+                        CellShiftPhase::Forward => format!("已{label}"),
+                        CellShiftPhase::Undo => format!("已撤销{label}"),
+                        CellShiftPhase::Redo => format!("已重做{label}"),
+                    };
+                } else {
+                    let target = tp
+                        .target_sheet()
+                        .min(self.wb.sheets.len().saturating_sub(1));
+                    self.record_remote_note_revision(site, "远端表格变更", target, label.into());
+                    let who = self.peer_display_name(site);
+                    self.set_status_info(format!("{who}：{label}"));
+                }
+                true
+            }
+            RoomTxPatch::DeleteRowIntervals(dr) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let names_before: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let biff8 = self.wb.biff8_source.is_some();
+                if !self.apply_room_delete_row_intervals_locally(dr, label) {
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                let cancelled_edit = self.on_live_delete_row_intervals_committed(
+                    dr,
+                    &names_before,
+                    biff8,
+                    seq,
+                    old_seq,
+                    pre_clock,
+                );
+                self.record_post_structural_coverage(pre_cov);
+                let (u_depth, r_depth) = self.undo.depth();
+                let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                self.undo.clear();
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.set_status_info(format!("已{label}（协作期间不支持结构撤销）"));
+                } else {
+                    let target = dr
+                        .target_sheet()
+                        .min(self.wb.sheets.len().saturating_sub(1));
+                    self.record_remote_note_revision(site, "远端批量删行", target, label.into());
+                    let who = self.peer_display_name(site);
+                    if cleared_local_undo {
+                        self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                    } else {
+                        self.set_status_info(format!("{who}：{label}"));
+                    }
+                }
+                if cancelled_edit {
+                    self.status.push_str("；当前编辑行已被删除，已取消编辑");
                 }
                 true
             }
@@ -2729,6 +3089,134 @@ impl SheetApp {
                 .saturating_add(discarded);
             self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
         }
+    }
+
+    fn on_live_delete_row_intervals_committed(
+        &mut self,
+        patch: &sheetcore::room_tx::DeleteRowIntervalsPatch,
+        names_before: &[String],
+        biff8: bool,
+        seq: u64,
+        old_seq: u64,
+        pre_clock: u64,
+    ) -> bool {
+        let sheet = patch.sheet();
+        let intervals = patch.intervals();
+
+        self.doc
+            .collab
+            .shift_intro
+            .record_live_shift(false, 0, 0, seq, old_seq, pre_clock);
+        if let Some(net) = self.net.as_ref() {
+            net.set_shift_seq(seq);
+        }
+
+        self.doc
+            .collab
+            .locks
+            .shift_delete_row_intervals(sheet, intervals);
+        if let Some(peer) = self.doc.collab.peer.as_mut() {
+            peer.delete_row_intervals_for_source(names_before, sheet, intervals, biff8);
+        }
+        if !self.doc.collab.outbox.is_empty()
+            && let Some(net) = &self.net
+        {
+            self.doc.collab.outbox.shift_delete_row_intervals(
+                self.doc_uid,
+                &net.outbox_session_id(),
+                names_before,
+                sheet,
+                intervals,
+                biff8,
+            );
+        }
+
+        let mut cancelled_edit = false;
+        if let Some((ls, lr, lc)) = self.doc.collab.my_lock
+            && ls == sheet
+        {
+            match patch.map_row(lr) {
+                Some(nr) => self.doc.collab.my_lock = Some((ls, nr, lc)),
+                None => {
+                    self.doc.collab.my_lock = None;
+                    self.doc.collab.pending_edit = None;
+                    if self.is_on_edit_origin_doc()
+                        && self.editor.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                        && self.editor.edit_sel == Some((lr, lc))
+                    {
+                        if self.editing.take().is_some() {
+                            cancelled_edit = true;
+                        }
+                        self.editor.edit_doc_uid = None;
+                        self.editor.edit_sel = None;
+                        self.editor.edit_sheet = None;
+                    }
+                }
+            }
+        }
+        if let Some((ls, lr, lc)) = self.doc.collab.requested_lock
+            && ls == sheet
+        {
+            self.doc.collab.requested_lock = patch.map_row(lr).map(|nr| (ls, nr, lc));
+            if self.doc.collab.requested_lock.is_none() {
+                self.doc.collab.pending_edit = None;
+            }
+        }
+        if self.is_on_edit_origin_doc() && self.editor.edit_sheet == Some(sheet) {
+            if let Some((er, ec)) = self.editor.edit_sel {
+                match patch.map_row(er) {
+                    Some(nr) => self.editor.edit_sel = Some((nr, ec)),
+                    None => {
+                        if self.editing.take().is_some() {
+                            cancelled_edit = true;
+                        }
+                        self.doc.collab.pending_edit = None;
+                        self.editor.edit_doc_uid = None;
+                        self.editor.edit_sel = None;
+                        self.editor.edit_sheet = None;
+                    }
+                }
+            }
+        }
+
+        let old_remote = std::mem::take(&mut self.doc.collab.remote);
+        for (rsite, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
+            if rsh == sheet {
+                if let Some(nr) = patch.map_row(rr) {
+                    let ner = patch.map_row(er).unwrap_or(nr);
+                    self.doc
+                        .collab
+                        .remote
+                        .insert(rsite, (rsh, rname, rcol, nr, rc, ner, ec));
+                }
+            } else {
+                self.doc
+                    .collab
+                    .remote
+                    .insert(rsite, (rsh, rname, rcol, rr, rc, er, ec));
+            }
+        }
+
+        if self.sheet_idx == sheet {
+            self.sel.0 = patch.map_freeze_or_clamp(self.sel.0);
+            self.sel_end.0 = patch.map_freeze_or_clamp(self.sel_end.0);
+            for (r1, _, r2, _) in &mut self.doc.view.extra_sel {
+                *r1 = patch.map_freeze_or_clamp(*r1);
+                *r2 = patch.map_freeze_or_clamp(*r2);
+            }
+        }
+
+        let discarded = self.discard_stale_rejoin_outboxes();
+        if discarded > 0 {
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc
+                .collab
+                .shift_intro
+                .pending_cancelled_edits
+                .saturating_add(discarded);
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
+        }
+        cancelled_edit
     }
 
     pub(super) fn finish_room_tx_history(

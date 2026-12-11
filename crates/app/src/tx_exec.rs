@@ -524,6 +524,8 @@ impl SheetApp {
     fn local_tx_delivery_state(&self) -> TxDeliveryState {
         if self.doc.collab.shift_intro.applying_room_sheet_tab
             || self.doc.collab.shift_intro.applying_room_canvas_objects
+            || self.doc.collab.shift_intro.applying_room_table
+            || self.doc.collab.shift_intro.applying_room_delete_row_intervals
         {
             TxDeliveryState::RemoteApplied
         } else if self.net.as_ref().is_some_and(|n| n.hosting) {

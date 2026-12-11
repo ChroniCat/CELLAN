@@ -9,3 +9,5 @@ mod canvas_object_room_tests;
 mod sheet_filter_room_tests;
 #[cfg(test)]
 mod peer_equality_b1_tests;
+#[cfg(test)]
+mod peer_equality_b2_tests;

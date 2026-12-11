@@ -2133,11 +2133,10 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
-    ("crates/app/src/ribbon/actions.rs", 1),
     ("crates/app/src/small_dialogs/cell_sheet.rs", 2),
     ("crates/app/src/small_dialogs/review_security.rs", 6),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 4),
-    ("crates/app/src/structural_ops.rs", 9),
+    ("crates/app/src/structural_ops.rs", 8),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
     ("crates/app/src/wps_tools.rs", 4),
@@ -2187,9 +2186,9 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/small_dialogs/review_security.rs", 8),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 6), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
-    ("crates/app/src/structural_ops.rs", 14),
+    ("crates/app/src/structural_ops.rs", 10),
     ("crates/app/src/validation.rs", 2),
-    ("crates/app/src/wps_menus.rs", 25),
+    ("crates/app/src/wps_menus.rs", 22),
     ("crates/app/src/wps_tools.rs", 17),
 ];
 

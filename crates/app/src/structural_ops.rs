@@ -211,15 +211,6 @@ pub(crate) fn visible_row_intervals_in_range(
     out
 }
 
-/// 按升序互不重叠的可见行闭区间 `intervals` 执行单遍 `O(affected_pages + K)` 删除。
-pub(crate) fn apply_delete_row_intervals_wb(
-    wb: &mut Workbook,
-    sheet_idx: usize,
-    intervals: &[(u32, u32)],
-) {
-    sheetcore::structural::delete_row_intervals_wb(wb, sheet_idx, intervals);
-}
-
 // ============================================================================
 // 2. Narrow State View & Host Trait
 // ============================================================================
@@ -285,8 +276,6 @@ pub(crate) trait StructuralOpsHost {
     fn extend_selection_to(&mut self, target: (u32, u32)) -> bool;
     fn block_selection(&mut self);
     fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool;
-    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
-    fn block_unsynced_guest_edit(&mut self, what: &str) -> bool;
     fn finish_pending_edit(&mut self) -> bool;
     fn flush_before_ordered_change(&mut self) -> bool;
     fn commit_edit(&mut self);
@@ -359,15 +348,16 @@ pub(crate) trait StructuralOpsHost {
         clear_transient_pivot_ui: bool,
         structural_recalc: Option<recalc_sched::StructuralRecalc>,
     );
-    fn record_table_edit(
+    fn execute_table_intent(
         &mut self,
-        label: &str,
-        deltas: Vec<CellDelta>,
-        rich: Vec<sheetcore::tx::CellRichDelta>,
-        before: Table,
-        after: Table,
-        filter: bool,
-    );
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<bool, String>;
+    fn execute_delete_row_intervals(
+        &mut self,
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+        label: String,
+    ) -> Result<bool, String>;
 
     // 房间回放、审计、广播与跨工作簿辅助
     fn replay_local_image_in_room(&mut self) -> Option<bool>;
@@ -1447,63 +1437,29 @@ pub(crate) fn delete_rows_range(host: &mut impl StructuralOpsHost, r1: u32, r2: 
     if host.confirm_native_edit(native_edit_ui::AxisEdit::DeleteVisibleRows(r1, r2)) {
         return;
     }
-    let net_mode = {
-        let ctx = host.ctx_mut();
-        ctx.net.map(|n| n.hosting)
-    };
-    if let Some(hosting) = net_mode {
-        if !hosting && intervals.len() > 1 {
-            *host.ctx_mut().status =
-                "协作访客暂不支持在筛选状态下一次删除多段不连续行，请逐段删除或取消筛选后操作"
-                    .into();
-            return;
-        }
-        for &(lo, hi) in intervals.iter().rev() {
-            structural(
-                host,
-                Structural::DeleteRows {
-                    at: lo,
-                    n: hi - lo + 1,
-                },
-            );
-        }
-        return;
-    }
     let first_lo = intervals[0].0;
     let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-    let summary_op = Structural::DeleteRows {
+    let label = Structural::DeleteRows {
         at: first_lo,
         n: total_deleted,
-    };
-    let label = summary_op.label();
-    let (sel, before, after, removed_pivots) = {
-        let ctx = host.ctx_mut();
-        let before = sheetcore::undo::snapshot_structure(ctx.wb, idx, &summary_op);
-        let pivots_before = ctx.wb.pivots.len();
-        apply_delete_row_intervals_wb(ctx.wb, idx, &intervals);
-        let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
-        let after = before.capture_after(ctx.wb);
-        (*ctx.sel, before, after, removed_pivots)
-    };
-    let effects = TxEffects {
-        recalc: RecalcScope::Full,
-        invalidate_deps: true,
-        invalidate_render_caches: true,
-        coord_changed: true,
-        structural: true,
-        detached_sources: false,
-        revision_deltas: Default::default(),
-        touched_sheets: vec![idx],
-        new_focus: None,
-    };
-    host.commit_structure_tx(label.clone(), (idx, sel.0, sel.1), before, after, effects);
-    host.shift_collab_coordinates(idx, &summary_op);
-    let ctx = host.ctx_mut();
-    *ctx.status = format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）");
-    if removed_pivots > 0 {
-        ctx.status.push_str(&format!(
-            "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
-        ));
+    }
+    .label();
+    let pivots_before = host.ctx_mut().wb.pivots.len();
+    match host.execute_delete_row_intervals(idx, intervals, label.clone()) {
+        Ok(true) => {
+            let ctx = host.ctx_mut();
+            let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
+            *ctx.status = format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）");
+            if removed_pivots > 0 {
+                ctx.status.push_str(&format!(
+                    "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
+                ));
+            }
+        }
+        Ok(false) => {}
+        Err(msg) => {
+            *host.ctx_mut().status = msg;
+        }
     }
 }
 
@@ -2881,128 +2837,34 @@ pub(crate) fn unhide_sheet(host: &mut impl StructuralOpsHost, idx: usize) -> boo
 
 /// 把选区转成 Excel 表格对象（ListObject），首行当列名
 pub(crate) fn make_table(host: &mut impl StructuralOpsHost) {
-    if host.prot_denied(ProtOp::FormatCells, "创建表格")
-        || host.block_unsynced_guest_edit("创建表格")
-    {
+    if host.waiting_for_shared_snapshot() || host.prot_denied(ProtOp::FormatCells, "创建表格") {
         return;
     }
     let raw = host.sel_rect();
     let (r1, c1, r2, c2) = host
         .clamp_rect_to_used(raw)
         .unwrap_or((raw.0, raw.1, raw.2.min(raw.0 + 1), raw.3.min(raw.1 + 1)));
-    let (si, sel, name, before_tables, after_tables, before_filter, after_filter, before_hidden, after_hidden) = {
+    let si = *host.ctx_mut().sheet_idx;
+    if let Ok(true) = host.execute_table_intent(sheetcore::table_sync::TableIntent::MakeTable {
+        sheet: si,
+        range: (r1, c1, r2, c2),
+        style_name: None,
+        paint_cells: false,
+    }) {
         let ctx = host.ctx_mut();
-        if r2 - r1 < 1 || c2 == c1 {
-            *ctx.status = "表格至少要两行两列（首行是列名）".into();
-            return;
-        }
-        if c2 - c1 + 1 > 512 {
-            *ctx.status = "表格列数过多（最多支持 512 列），请缩小选区".into();
-            return;
-        }
-        let si = *ctx.sheet_idx;
-        let mut names: Vec<String> = Vec::new();
-        for c in c1..=c2 {
-            let v = ctx.wb.display_cell(si, r1, c);
-            names.push(if v.trim().is_empty() {
-                format!("列{}", c - c1 + 1)
-            } else {
-                v
-            });
-        }
-        // 名字不能重复，Excel 也不允许
-        let mut seen: HashSet<String> = HashSet::new();
-        for item in &mut names {
-            let orig = item.clone();
-            let mut base = orig.clone();
-            let mut k = 2;
-            while seen.contains(&base.to_lowercase()) {
-                base = format!("{orig}_{k}");
-                k += 1;
-            }
-            seen.insert(base.to_lowercase());
-            *item = base;
-        }
-        let sh = ctx.wb.sheet(si);
-        let overlaps = |(a, b, d, e)| a <= r2 && b <= c2 && d >= r1 && e >= c1;
-        if sh.tables.iter().any(|t| overlaps(t.range))
-            || sh
-                .filter
-                .as_ref()
-                .is_some_and(|f| overlaps(f.range) && f.range != (r1, c1, r2, c2))
-        {
-            *ctx.status = "新表格不能与现有表格或其他筛选区域重叠".into();
-            return;
-        }
-        let existing: HashSet<String> = ctx
+        let name = ctx
             .wb
-            .sheets
-            .iter()
-            .flat_map(|sh| sh.tables.iter())
-            .flat_map(|t| [t.name.to_lowercase(), t.display.to_lowercase()])
-            .collect();
-        let mut n = 1usize;
-        while existing.contains(&format!("table{n}")) {
-            n += 1;
-        }
-        let name = format!("Table{n}");
-        let t = Table {
-            column_ids: (1..=names.len() as u32).collect(),
-            name: name.clone(),
-            display: name.clone(),
-            range: (r1, c1, r2, c2),
-            columns: names,
-            header_row: true,
-            totals_row: false,
-            style_name: "TableStyleMedium2".into(),
-            totals_fns: Vec::new(),
-            calculated_columns: Default::default(),
-            filter: None,
-        };
-        let before_tables = ctx.wb.sheet(si).tables.clone();
-        let before_filter = ctx.wb.sheet(si).filter.clone();
-        let before_hidden = ctx.wb.sheet(si).hidden_rows.clone();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            sh.separate_table_filter();
-            sh.tables.push(t);
-            sh.tables_dirty = true;
-            let range = (r1, c1, r2, c2);
-            if sh.filter_for_range(range).is_none() {
-                sh.set_table_filter(&name, range, Some(Filter::new(r1, c1, r2, c2)));
-            }
-            sh.filter_dirty = true;
-            sh.bump_display_style_revision();
-        }
-        let after_tables = ctx.wb.sheet(si).tables.clone();
-        let after_filter = ctx.wb.sheet(si).filter.clone();
-        let after_hidden = ctx.wb.sheet(si).hidden_rows.clone();
-        (
-            si,
-            *ctx.sel,
+            .sheet(si)
+            .tables
+            .last()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        *ctx.status = format!(
+            "已创建表格 {}（{}）",
             name,
-            before_tables,
-            after_tables,
-            before_filter,
-            after_filter,
-            before_hidden,
-            after_hidden,
-        )
-    };
-    host.commit_meta_tx(
-        "创建表格",
-        (si, sel.0, sel.1),
-        MetaEdit {
-            sheet: si,
-            tables: Some((before_tables, after_tables)),
-            filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-            ..Default::default()
-        },
-        RecalcScope::None,
-        false,
-        Vec::new(),
-    );
-    *host.ctx_mut().status = format!("已创建表格 {}（{}）", name, sheetcore::table::a1((r1, c1, r2, c2)));
+            sheetcore::table::a1((r1, c1, r2, c2))
+        );
+    }
 }
 
 /// 当前选区所在的表格（用于上下文“表设计”页签）
@@ -3017,10 +2879,10 @@ pub(crate) fn table_at_sel(wb: &Workbook, sheet_idx: usize, sel: (u32, u32)) -> 
 
 /// 表格汇总行：加一行 SUBTOTAL(109,…)，再点一次去掉
 pub(crate) fn toggle_totals_row(host: &mut impl StructuralOpsHost, table_name: &str) {
-    if host.edit_blocked() {
+    if host.waiting_for_shared_snapshot() {
         return;
     }
-    let (si, t) = {
+    let (si, had_totals) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let Some(t) = ctx
@@ -3029,209 +2891,58 @@ pub(crate) fn toggle_totals_row(host: &mut impl StructuralOpsHost, table_name: &
             .tables
             .iter()
             .find(|t| t.name == table_name)
-            .cloned()
         else {
             return;
         };
-        (si, t)
+        (si, t.totals_row)
     };
-    let (r1, c1, r2, c2) = t.range;
-    if !t.totals_row && r2 >= 1_048_575 {
-        *host.ctx_mut().status = "表格已触及工作表最后一行，无法追加汇总行".into();
-        return;
-    }
-    let target_row = if t.totals_row { r2 } else { r2 + 1 };
-    let keys = sheetcore::undo::rect_keys(target_row, c1, target_row, c2);
-    if !host.write_preflight_on(si, &keys, "表格汇总行") {
-        return;
-    }
-    let txn = host.txn_begin(&keys);
-    let before = t.clone();
+    if let Ok(true) =
+        host.execute_table_intent(sheetcore::table_sync::TableIntent::ToggleTotalsRow {
+            sheet: si,
+            table_name: table_name.to_string(),
+        })
     {
-        let ctx = host.ctx_mut();
-        if t.totals_row {
-            // 去掉：清掉汇总行，范围收回
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                for c in c1..=c2 {
-                    sh.remove(r2, c);
-                }
-                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
-                    tb.totals_row = false;
-                    tb.range.2 = r2.saturating_sub(1);
-                }
-                sh.tables_dirty = true;
-                sh.bump_display_style_revision();
-                if let Some(f) = sh.filter.as_mut() {
-                    if f.range.0 == r1 && f.range.1 == c1 {
-                        f.range.2 = r2.saturating_sub(1);
-                    }
-                }
-            }
-            *ctx.status = "已去掉汇总行".into();
+        *host.ctx_mut().status = if had_totals {
+            "已去掉汇总行".into()
         } else {
-            let row = r2 + 1;
-            let data_r1 = if t.header_row { r1 + 1 } else { r1 };
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.set(
-                    row,
-                    c1,
-                    Cell {
-                        value: Value::Text("总计".into()),
-                        formula: None,
-                    },
-                );
-                let width = (c2 - c1 + 1) as usize;
-                let mut fns = vec!["none".to_string(); width];
-                for c in (c1 + 1)..=c2 {
-                    let col_i = (c - c1) as usize;
-                    let fn_name = t
-                        .totals_fns
-                        .get(col_i)
-                        .filter(|s| !s.is_empty() && s.as_str() != "none")
-                        .map(|s| s.as_str())
-                        .unwrap_or("sum");
-                    fns[col_i] = fn_name.to_string();
-                    if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
-                        let a = cell_name(data_r1, c);
-                        let b = cell_name(r2, c);
-                        sh.set(
-                            row,
-                            c,
-                            Cell {
-                                value: Value::Empty,
-                                formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
-                            },
-                        );
-                    }
-                }
-                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
-                    tb.totals_row = true;
-                    tb.range.2 = row;
-                    tb.totals_fns = fns;
-                }
-                sh.tables_dirty = true;
-                sh.bump_display_style_revision();
-                if let Some(f) = sh.filter.as_mut() {
-                    if f.range.0 == r1 && f.range.1 == c1 {
-                        f.range.2 = r2;
-                    }
-                }
-            }
-            *ctx.status = "已加汇总行（SUBTOTAL 109，忽略筛选掉的行）".into();
-        }
-    }
-    host.recalc_all_and_deps_adaptive();
-    let (deltas, after) = {
-        let ctx = host.ctx_mut();
-        let deltas = sheetcore::undo::finish(txn, ctx.wb.sheet(si));
-        let after = ctx
-            .wb
-            .sheet(si)
-            .tables
-            .iter()
-            .find(|tb| tb.name == table_name)
-            .cloned();
-        (deltas, after)
-    };
-    if let Some(after) = after {
-        host.record_table_edit("表格汇总行", deltas, Vec::new(), before, after, false);
-    } else {
-        let ctx = host.ctx_mut();
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        ctx.wb.dirty = true;
+            "已加汇总行（SUBTOTAL 109，忽略筛选掉的行）".into()
+        };
     }
 }
 
 /// 切换表格汇总行当前列的 SUBTOTAL 聚合函数（sum / average / count / countNums / max / min / stdDev / var / none）
 pub(crate) fn set_table_totals_fn(host: &mut impl StructuralOpsHost, fn_name: &str) {
-    if host.edit_blocked() {
+    if host.waiting_for_shared_snapshot() {
         return;
-    }
-    let first_table = {
-        let ctx = host.ctx_mut();
-        table_at_sel(ctx.wb, *ctx.sheet_idx, *ctx.sel)
-    };
-    let Some(t) = first_table else {
-        *host.ctx_mut().status = "请先将光标放在表格内".into();
-        return;
-    };
-    if !t.totals_row {
-        toggle_totals_row(host, &t.name);
     }
     let (si, sel, t) = {
         let ctx = host.ctx_mut();
         let Some(t) = table_at_sel(ctx.wb, *ctx.sheet_idx, *ctx.sel) else {
+            *ctx.status = "请先将光标放在表格内".into();
             return;
         };
         (*ctx.sheet_idx, *ctx.sel, t)
     };
-    let (r1, c1, r2, c2) = t.range;
-    let col = sel.1.clamp(c1, c2);
-    let col_i = (col - c1) as usize;
-    let data_r1 = if t.header_row { r1 + 1 } else { r1 };
-    let data_r2 = r2.saturating_sub(1);
-    if data_r2 < data_r1 {
-        return;
-    }
-    if !host.write_preflight_on(si, &[(r2, col)], "更改表格汇总函数") {
-        return;
-    }
+    let col = sel.1.clamp(t.range.1, t.range.3);
     if !sheetcore::table::TOTALS_FN_OPTIONS
         .iter()
         .any(|(id, _)| *id == fn_name)
     {
         return;
     }
-    let before = t.clone();
-    let txn = host.txn_begin(&[(r2, col)]);
-    let (after, deltas) = {
-        let ctx = host.ctx_mut();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            if fn_name == "none" {
-                sh.remove(r2, col);
-            } else if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
-                let a = cell_name(data_r1, col);
-                let b = cell_name(data_r2, col);
-                sh.set(
-                    r2,
-                    col,
-                    Cell {
-                        value: Value::Empty,
-                        formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
-                    },
-                );
-            }
-            if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == t.name) {
-                let width = (c2 - c1 + 1) as usize;
-                if tb.totals_fns.len() < width {
-                    tb.totals_fns.resize(width, "none".into());
-                }
-                tb.totals_fns[col_i] = fn_name.to_string();
-            }
-            sh.tables_dirty = true;
-        }
-        let after = ctx
-            .wb
-            .sheet(si)
-            .tables
+    if let Ok(true) = host.execute_table_intent(sheetcore::table_sync::TableIntent::SetTotalsFn {
+        sheet: si,
+        table_name: t.name,
+        col,
+        fn_name: fn_name.to_string(),
+    }) {
+        let lbl = sheetcore::table::TOTALS_FN_OPTIONS
             .iter()
-            .find(|tb| tb.name == before.name)
-            .cloned()
-            .unwrap();
-        let deltas = sheetcore::undo::finish(txn, ctx.wb.sheet(si));
-        (after, deltas)
-    };
-    host.record_table_edit("更改表格汇总函数", deltas, Vec::new(), before, after, false);
-    host.recalc_all_and_deps_adaptive();
-    let lbl = sheetcore::table::TOTALS_FN_OPTIONS
-        .iter()
-        .find(|(k, _)| *k == fn_name)
-        .map(|(_, l)| *l)
-        .unwrap_or(fn_name);
-    *host.ctx_mut().status = format!("{} 列汇总行已切换为「{lbl}」", col_label(col));
+            .find(|(k, _)| *k == fn_name)
+            .map(|(_, l)| *l)
+            .unwrap_or(fn_name);
+        *host.ctx_mut().status = format!("{} 列汇总行已切换为「{lbl}」", col_label(col));
+    }
 }
 
 /// 表设计页的“填充计算列”：把当前选区所在列已有的计算列公式
@@ -6178,14 +5889,6 @@ mod tests {
             true
         }
 
-        fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _what: &str) -> bool {
-            true
-        }
-
-        fn block_unsynced_guest_edit(&mut self, _what: &str) -> bool {
-            false
-        }
-
         fn finish_pending_edit(&mut self) -> bool {
             true
         }
@@ -6306,6 +6009,9 @@ mod tests {
                 self.sel = (r, c);
                 self.sel_end = (r, c);
             }
+            if effects.recalc != RecalcScope::None {
+                self.recalc_all_and_deps_adaptive();
+            }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             Ok((entry_id, effects))
@@ -6359,18 +6065,50 @@ mod tests {
             self.doc_gen = self.doc_gen.wrapping_add(1);
         }
 
-        fn record_table_edit(
+        fn execute_table_intent(
             &mut self,
-            label: &str,
-            _deltas: Vec<CellDelta>,
-            _rich: Vec<sheetcore::tx::CellRichDelta>,
-            _before: Table,
-            _after: Table,
-            _filter: bool,
-        ) {
-            self.meta_commits.push(label.to_string());
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
+            intent: sheetcore::table_sync::TableIntent,
+        ) -> Result<bool, String> {
+            if let Err(err) = sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+                if matches!(err, sheetcore::table_sync::TablePatchError::NoChange) {
+                    return Ok(false);
+                }
+                let msg = err.message();
+                self.status = msg.clone();
+                return Err(msg);
+            }
+            let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+            match self.execute_local_tx(TxIntent::from_table(intent), None, focus) {
+                Ok(_) => Ok(true),
+                Err(TxError::NoOp) => Ok(false),
+                Err(err) => {
+                    let msg = err.message().to_string();
+                    self.status = msg.clone();
+                    Err(msg)
+                }
+            }
+        }
+
+        fn execute_delete_row_intervals(
+            &mut self,
+            sheet: usize,
+            intervals: Vec<(u32, u32)>,
+            label: String,
+        ) -> Result<bool, String> {
+            sheetcore::room_tx::DeleteRowIntervalsPatch::prepare(
+                &self.wb,
+                sheet,
+                intervals.clone(),
+                Some(label.clone()),
+            )?;
+            let focus = (sheet, self.sel.0, self.sel.1);
+            self.execute_local_tx(
+                TxIntent::from_delete_row_intervals(sheet, intervals),
+                Some(label),
+                focus,
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(true)
         }
 
         fn replay_local_image_in_room(&mut self) -> Option<bool> {

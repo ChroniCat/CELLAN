@@ -694,6 +694,7 @@ impl SheetApp {
                             *patch,
                             sheetcore::tx::RoomTxPatch::AxisPermute(_)
                                 | sheetcore::tx::RoomTxPatch::CellShift(_)
+                                | sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)
                         ) || matches!(
                             &*patch,
                             sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
@@ -1857,11 +1858,15 @@ impl SheetApp {
                         if let Some(net) = &self.net {
                             net.finish_structure();
                         }
-                        self.finish_room_tx_history(
-                            id,
-                            phase,
-                            std::sync::Arc::new(patch.to_tx_patch()),
-                        );
+                        if matches!(*patch, sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)) {
+                            self.undo.clear();
+                        } else {
+                            self.finish_room_tx_history(
+                                id,
+                                phase,
+                                std::sync::Arc::new(patch.to_tx_patch()),
+                            );
+                        }
                     }
                     if self.doc.collab.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
                         // Offline pivot edits (including potential sheet insertions) must replay

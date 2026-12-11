@@ -111,11 +111,16 @@ fn dirty_local_tab_uses_its_own_file_credentials_without_exporting_open_password
         guest.join_shared();
         assert_ne!(source_uid, guest.doc_uid);
         assert!(guest.net.is_some());
-        // Before Welcome, even an ordinary A1 edit must not enter the editor.
+        // Before Welcome, even an ordinary A1 edit or table creation must not mutate locally.
         guest.begin_edit(Some("77".into()));
         assert!(guest.editing.is_none());
         assert!(!guest.write_preflight(&[(0, 0)], "粘贴"));
-        assert!(guest.block_unsynced_guest_edit("创建表格"));
+        guest.sel = (0, 0);
+        guest.sel_end = (1, 1);
+        guest.make_table();
+        assert!(guest.wb.sheet(0).tables.is_empty());
+        guest.sel = (0, 0);
+        guest.sel_end = (0, 0);
         review_183_poll_until(
             &mut [&mut host, &mut guest],
             8000,

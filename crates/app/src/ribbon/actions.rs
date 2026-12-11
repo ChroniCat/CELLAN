@@ -2129,19 +2129,18 @@ impl SheetApp {
             }
             "TableToRange" => {
                 if let Some(t) = self.table_at_sel() {
-                    let changed =
-                        sheetcore::table::convert_table_to_range(&mut self.wb, &t.name);
-                    if changed {
-                        self.wb.dirty = true;
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    let si = self.sheet_idx;
+                    if let Ok(true) = self.execute_table_intent(
+                        sheetcore::table_sync::TableIntent::ConvertToRange {
+                            sheet: si,
+                            table_name: t.name,
+                        },
+                    ) {
                         self.chrome.ribbon_tab = 1;
-                        // 公式文本已从结构化引用改成 A1，必须让依赖图与缓存值跟上；
-                        // 否则转换后的单元格仍显示旧缓存。
-                        self.recalc_all_async();
                         self.status = "已转换为普通区域".into();
-                    } else {
-                        self.status = "没有可转换的表格".into();
                     }
+                } else {
+                    self.status = "没有可转换的表格".into();
                 }
             }
             "TableFillCalculated" => self.fill_table_calculated_column(),

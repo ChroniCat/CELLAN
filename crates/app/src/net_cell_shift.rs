@@ -94,6 +94,8 @@ pub(super) struct ShiftJournal {
     used_canvas_object_tx: bool,
     used_sheet_filter_sync: bool,
     used_peer_eq_meta_sync: bool,
+    used_table_tx: bool,
+    used_delete_row_intervals_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
 }
@@ -248,6 +250,7 @@ impl CellShiftHost {
         validation_sync: bool,
         sheet_tab_tx: bool,
         canvas_object_tx: bool,
+        peer_eq_gen6: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -255,6 +258,11 @@ impl CellShiftHost {
         }
         if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
+        }
+        if peer_eq_gen6 && !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
+            return Err(
+                "房间中有旧版本客户端，请所有成员升级后再执行表格或批量删行协作操作".into(),
+            );
         }
         if sheet_tab_tx && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
@@ -384,6 +392,52 @@ impl CellShiftHost {
                             return Err("嵌入目标单元格已由其他成员更改，已保留历史记录".into());
                         }
                     }
+                }
+                Ok(())
+            }
+            RoomTxPatch::Table(tp) => {
+                let forward = phase != CellShiftPhase::Undo;
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                let state = lock_unpoison(&self.state);
+                for c in tp.cells() {
+                    if locks
+                        .holder_other(c.sheet, c.row, c.col, site, now)
+                        .is_some()
+                    {
+                        return Err("关联单元格正由其他成员编辑".into());
+                    }
+                    if phase != CellShiftPhase::Forward
+                        && state
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_none_or(|op| op.site != site)
+                    {
+                        return Err("表格关联单元格已由其他成员更改，已保留历史记录".into());
+                    }
+                }
+                for ((si, r, c), _) in locks.iter() {
+                    if locks.holder_other(si, r, c, site, now).is_some()
+                        && tp.conflicts_cell_lock(si, r, c, forward)
+                    {
+                        return Err("表格区域正由其他成员编辑".into());
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::DeleteRowIntervals(dr) => {
+                if phase != CellShiftPhase::Forward {
+                    return Err("批量删行协作期间不支持撤销".into());
+                }
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                if let Some(((r, c), holder)) =
+                    locks.conflicts_delete_row_intervals(dr.sheet(), dr.intervals(), site, now)
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再删除行",
+                        holder.name,
+                        sheetcore::cell_name(r, c)
+                    ));
                 }
                 Ok(())
             }
@@ -685,8 +739,13 @@ impl CellShiftHost {
         if matches!(*patch, RoomTxPatch::CellShift(_)) {
             return Err("局部单元格插删请使用标准位移通道".into());
         }
-        let requires_full_overlay =
-            matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::SheetTab(_));
+        let requires_full_overlay = matches!(
+            *patch,
+            RoomTxPatch::AxisPermute(_)
+                | RoomTxPatch::SheetTab(_)
+                | RoomTxPatch::Table(_)
+                | RoomTxPatch::DeleteRowIntervals(_)
+        );
         let digest = fingerprint_room_tx(&patch)?;
         let (tx, rx) = channel();
         let observed = {
@@ -714,6 +773,7 @@ impl CellShiftHost {
                 patch.needs_validation_sync(),
                 patch.needs_sheet_tab_sync(),
                 patch.needs_canvas_object_sync(),
+                patch.needs_peer_eq_gen6(),
             )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
@@ -747,7 +807,10 @@ impl CellShiftHost {
         }
         let canonical_requires_full_overlay = matches!(
             *canonical,
-            RoomTxPatch::AxisPermute(_) | RoomTxPatch::SheetTab(_)
+            RoomTxPatch::AxisPermute(_)
+                | RoomTxPatch::SheetTab(_)
+                | RoomTxPatch::Table(_)
+                | RoomTxPatch::DeleteRowIntervals(_)
         );
         let _order = lock_unpoison(&self.order);
         self.check_room_tx(
@@ -761,6 +824,7 @@ impl CellShiftHost {
             canonical.needs_validation_sync(),
             canonical.needs_sheet_tab_sync(),
             canonical.needs_canvas_object_sync(),
+            canonical.needs_peer_eq_gen6(),
         )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -893,6 +957,41 @@ impl CellShiftHost {
                 }
                 (wm.bump(), false)
             }
+            RoomTxPatch::Table(tp) => {
+                let op_count = tp.cell_op_count_for_phase(forward);
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                    self.record_paste_cells(&mut wm, site, first_ts, tp.cells(), phase);
+                }
+                (wm.bump(), false)
+            }
+            RoomTxPatch::DeleteRowIntervals(dr) => {
+                let names = lock_unpoison(&self.sheet_names).clone();
+                let steps_rev = dr.structural_steps_rev();
+                for op in &steps_rev {
+                    shift_state(
+                        &self.baseline,
+                        &self.formula_keys,
+                        &self.state,
+                        &self.delta,
+                        &self.base_hash,
+                        &self.styles,
+                        &self.delta_styles,
+                        &self.locks,
+                        &self.cursors,
+                        &names,
+                        dr.sheet(),
+                        op,
+                    );
+                    shift_delta_merges(&self.merges, dr.sheet(), op);
+                    shift_host_threads(&self.threads, dr.sheet(), op);
+                }
+                let seq = wm.shift_delete_row_intervals(dr.sheet(), &steps_rev);
+                (seq, true)
+            }
         };
         let accepted_ts = canonical
             .cell_op_count_for_phase(forward)
@@ -915,6 +1014,9 @@ impl CellShiftHost {
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
+        journal.used_table_tx |= matches!(*canonical, RoomTxPatch::Table(_));
+        journal.used_delete_row_intervals_tx |=
+            matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -1873,6 +1975,12 @@ impl CellShiftHost {
                 if j.used_peer_eq_meta_sync && !caps.supports_peer_eq_meta() {
                     return Err("该房间已使用新版工作表元数据或保护同步，请升级客户端后加入".into());
                 }
+                if j.used_table_tx && !caps.supports_peer_eq_meta() {
+                    return Err("该房间已使用新版协作表格同步，请升级客户端后加入".into());
+                }
+                if j.used_delete_row_intervals_tx && !caps.supports_peer_eq_meta() {
+                    return Err("该房间已使用协作批量删行同步，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;
                     match &receipt.payload {
@@ -2162,6 +2270,11 @@ impl Net {
         if matches!(*patch, RoomTxPatch::CanvasObjects(_)) && !self.supports_canvas_object_tx() {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
+            );
+        }
+        if patch.needs_peer_eq_gen6() && !self.supports_peer_eq_meta() {
+            return Err(
+                "协作宿主或房间成员版本较旧，请所有成员升级客户端后再执行表格或批量删行操作".into(),
             );
         }
         fingerprint_room_tx(&patch)?;

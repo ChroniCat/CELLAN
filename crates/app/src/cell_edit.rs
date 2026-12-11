@@ -676,6 +676,67 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
+            // 改表格标题行的文字 = 原子重命名该列（含跨表结构化引用改写、1步撤销与全对等协作同步）
+            if !is_cse
+                && extra_sheets.is_empty()
+                && growth.is_none()
+                && cell.formula.is_none()
+                && let Value::Text(ref new_hdr) = cell.value
+            {
+                let rename_target = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .tables
+                    .iter()
+                    .find(|t| t.header_row && r == t.range.0 && c >= t.range.1 && c <= t.range.3)
+                    .and_then(|tb| {
+                        let col_index = (c - tb.range.1) as usize;
+                        let old_col = tb.columns.get(col_index)?.clone();
+                        (old_col != new_hdr.as_ref() && !new_hdr.trim().is_empty())
+                            .then_some((tb.name.clone(), col_index, old_col))
+                    });
+                if let Some((table_name, col_index, old_col)) = rename_target {
+                    let intent = sheetcore::table_sync::TableIntent::RenameColumn {
+                        sheet: self.sheet_idx,
+                        table_name,
+                        col_index,
+                        new_name: new_hdr.to_string(),
+                        header_style: style_update.as_ref().map(|(_, st)| st.clone()),
+                    };
+                    match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+                        Ok(_) => match self.execute_table_intent(intent) {
+                            Ok(applied_offline) => {
+                                if applied_offline {
+                                    self.status =
+                                        format!("已重命名表格列：{old_col} → {new_hdr}");
+                                }
+                                self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+                                self.editor.edit_picked_books.clear();
+                                self.release_lock();
+                                if let Some((dr, dc)) = advance {
+                                    self.advance_active(dr, dc);
+                                }
+                                return true;
+                            }
+                            Err(_) => {
+                                self.editing = Some(ed);
+                                self.restore_edit_origin_markers();
+                                return false;
+                            }
+                        },
+                        Err(
+                            err @ (sheetcore::table_sync::TablePatchError::ProtectedSheet(_)
+                            | sheetcore::table_sync::TablePatchError::LockedCell),
+                        ) => {
+                            self.status = err.message();
+                            self.editing = Some(ed);
+                            self.restore_edit_origin_markers();
+                            return false;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             let mut main_keys: Vec<(u32, u32)> = if is_cse {
                 // Only the anchor, the active cell (possible quote-style change)
                 // and existing inputs can change. Capture all of them without
@@ -818,35 +879,6 @@ impl SheetApp {
                 for &si in &extra_sheets {
                     let _ = self.enqueue_collab_styles(si, vec![(r, c, st.clone())]);
                 }
-            }
-            // 改表格标题行的文字 = 重命名该列（Excel 的行为），公式里的结构化引用跟着改
-            let mut renamed: Option<(String, String)> = None;
-            if let Some(Value::Text(v)) = self.wb.sheet(self.sheet_idx).get(r, c).map(|x| x.value.clone()) {
-                let tb = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .tables
-                    .iter()
-                    .find(|t| r == t.range.0 && c >= t.range.1 && c <= t.range.3)
-                    .cloned();
-                if let Some(tb) = tb {
-                    if let Some(old_col) = tb.columns.get((c - tb.range.1) as usize).cloned() {
-                        if old_col != v.as_ref()
-                            && sheetcore::table::rename_table_column(
-                                &mut self.wb,
-                                &tb.name,
-                                &old_col,
-                                v.as_ref(),
-                            )
-                        {
-                            renamed = Some((old_col, v.to_string()));
-                        }
-                    }
-                }
-            }
-            if let Some((old_col, new_col)) = renamed {
-                self.status = format!("已重命名表格列：{old_col} → {new_col}");
-                self.recalc_all_async();
             }
             self.wb.dirty = true;
             let key = (self.sheet_idx, r, c);

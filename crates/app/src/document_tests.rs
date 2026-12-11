@@ -3460,15 +3460,28 @@ fn single_file_guest_blocks_unsynced_table_creation() {
     }
     assert!(guest.doc.collab.joined_doc && guest.wb.path.is_none());
 
-    // 单文件邀请访客执行「创建表格」必须被拦截，避免产生房主收不到的孤立对象
+    // Gen 6 全对等协作：单文件邀请访客执行「创建表格」不再产生本地孤立对象，
+    // 而是经主持人仲裁后双端同步创建一致的 Table 对象。
     guest.sel = (0, 0);
     guest.sel_end = (1, 1);
     guest.make_table();
-    assert!(guest.wb.sheet(0).tables.is_empty(), "single-file guest must not create unsynced Table");
     assert!(
-        guest.status.contains("暂不支持同步"),
-        "expected unsynced-guest block message, got: {}",
-        guest.status
+        guest.wb.sheet(0).tables.is_empty(),
+        "single-file guest must not mutate tables locally before host confirmation"
+    );
+    let sync_deadline = Instant::now() + Duration::from_secs(6);
+    while (host.wb.sheet(0).tables.is_empty() || guest.wb.sheet(0).tables.is_empty())
+        && Instant::now() < sync_deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.wb.sheet(0).tables.len(), 1, "host must confirm guest table");
+    assert_eq!(
+        guest.wb.sheet(0).tables,
+        host.wb.sheet(0).tables,
+        "guest and host tables must match after RoomTxPatch::Table commit"
     );
 
     guest.leave_session();

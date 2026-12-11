@@ -50,8 +50,7 @@ pub(crate) use recalc_sched::{
 #[cfg(test)]
 pub(crate) use recalc_sched::bulk_edit_touches_spill_or_array_footprint;
 pub(crate) use structural_ops::{
-    OutlineGroups, apply_delete_row_intervals_wb, axis_has_zero_in_range,
-    visible_row_intervals_in_range,
+    OutlineGroups, axis_has_zero_in_range, visible_row_intervals_in_range,
 };
 mod validation;
 mod find_navigation;
@@ -1442,14 +1441,6 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::write_preflight(self, keys, what)
     }
 
-    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, what)
-    }
-
-    fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
-        SheetApp::block_unsynced_guest_edit(self, what)
-    }
-
     fn finish_pending_edit(&mut self) -> bool {
         SheetApp::finish_pending_edit(self)
     }
@@ -1630,16 +1621,20 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         );
     }
 
-    fn record_table_edit(
+    fn execute_table_intent(
         &mut self,
-        label: &str,
-        deltas: Vec<sheetcore::undo::CellDelta>,
-        rich: Vec<sheetcore::tx::CellRichDelta>,
-        before: sheetcore::table::Table,
-        after: sheetcore::table::Table,
-        filter: bool,
-    ) {
-        SheetApp::record_table_edit(self, label, deltas, rich, before, after, filter);
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<bool, String> {
+        SheetApp::execute_table_intent(self, intent)
+    }
+
+    fn execute_delete_row_intervals(
+        &mut self,
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+        label: String,
+    ) -> Result<bool, String> {
+        SheetApp::execute_delete_row_intervals(self, sheet, intervals, label)
     }
 
     fn replay_local_image_in_room(&mut self) -> Option<bool> {
