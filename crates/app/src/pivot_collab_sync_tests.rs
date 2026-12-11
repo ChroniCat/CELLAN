@@ -1170,12 +1170,14 @@ fn pivot_collab_removed_pivot_sheet_structural_tombstones_allow_late_join() {
         .unwrap()
         .target_sheet;
 
-    // 2) Execute a structural `InsertRows` on the newly created pivot sheet so host's
-    //    `structs` log contains an entry referencing `pivot_sheet`.
+    // 2) Execute a legacy `Msg::Structural` `InsertRows` on the newly created pivot sheet so host's
+    //    `structs` log contains an entry referencing `pivot_sheet` (verifies Gen 5 / legacy tombstone path).
     host.sheet_idx = pivot_sheet;
     host.sel = (0, 0);
     host.sel_end = (0, 0);
-    host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    let ins_op = sheetcore::structural::Structural::InsertRows { at: 0, n: 1 };
+    sheetcore::structural::apply_structural_wb(&mut host.wb, pivot_sheet, &ins_op);
+    assert!(host.net.as_ref().unwrap().broadcast_structural(pivot_sheet, &ins_op).is_ok());
     assert_eq!(host.net.as_ref().unwrap().structure_seen(), 1);
 
     // 3) Undo the structural op on local workbook? No — undo the NEW-SHEET pivot creation

@@ -636,6 +636,7 @@ impl SheetApp {
         let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
+        let mut remove_all = false;
         ui_kit::window(
             ctx,
             tr("分类汇总", "Subtotal"),
@@ -711,20 +712,38 @@ impl SheetApp {
                 if !d.msg.is_empty() {
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.msg, "");
                 }
-                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                ui_kit::footer_split(
                     ui,
-                    tr("确定", "OK"),
-                    true,
-                    tr("取消", "Cancel"),
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("全部删除", "Remove All"))
+                            .on_hover_text(tr(
+                                "移除区域内所有分类汇总行及分级大纲",
+                                "Remove all subtotal rows and outline levels in this range",
+                            ))
+                            .clicked()
+                        {
+                            remove_all = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
+                            open = false;
+                        }
+                        if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
+                            ok = true;
+                        }
+                    },
                 );
-                if ok_clicked {
-                    ok = true;
-                }
-                if cancel_clicked {
-                    open = false;
-                }
             });
-        if ok {
+        if remove_all {
+            match self.subtotal_remove(&d.range) {
+                Ok(_) => self.dialogs.data.st_dlg = None,
+                Err(e) => {
+                    d.msg = e;
+                    self.dialogs.data.st_dlg = Some(d);
+                }
+            }
+        } else if ok {
             let opts = sheetcore::subtotal::SubtotalOpts {
                 replace_existing: d.replace_existing,
                 page_break_between_groups: d.page_break_between_groups,

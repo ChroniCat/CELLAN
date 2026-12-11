@@ -236,13 +236,24 @@ pub(crate) fn doc_host_receipt_covers_workbook(
     let encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
         == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
         || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
+    let links_covered = match collab.synced_external_links.as_ref() {
+        Some((uid, links, removed)) => {
+            *uid == doc_uid && *links == wb.links && *removed == wb.links_removed
+        }
+        None => !wb.links.iter().any(|l| l.refreshed) && !wb.links_removed,
+    };
+    let sources_covered = match collab.synced_external_sources.as_ref() {
+        Some((uid, sources)) => *uid == doc_uid && *sources == wb.sources,
+        None => true,
+    };
     !wb.dirty
         || (doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
             && names_covered
             && pivots_covered
             && wb_protection_covered
             && wb.chart_edits.is_empty()
-            && !wb.links.iter().any(|l| l.refreshed)
+            && links_covered
+            && sources_covered
             && encryption_covered
             && !wb.sheets.iter().any(|sh| {
                 let layout_synced = collab
@@ -303,6 +314,7 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || struct_meta.is_some_and(|m| m.covers_sheet_view(sh));
                 let outline_pr_synced = !sh.outline_pr_dirty
                     || struct_meta.is_some_and(|m| m.covers_outline_pr(sh));
+                let arrays_synced = struct_meta.is_none_or(|m| m.covers_arrays(sh));
                 !page_synced
                     || !pictures_synced
                     || !col_styles_synced
@@ -314,6 +326,7 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || !scenarios_synced
                     || !ignored_errors_synced
                     || !outline_pr_synced
+                    || !arrays_synced
                     || !tables_synced
                     || !charts_synced
                     || !tab_color_synced

@@ -1780,6 +1780,23 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         self.load_sheet_view(0);
         self.recalc_all_and_deps_adaptive();
     }
+
+    fn try_request_room_axis_structural(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> Result<bool, String> {
+        SheetApp::try_request_room_axis_structural(self, sheet, op)
+    }
+
+    fn submit_parked_tab_sheet_transfer(
+        &mut self,
+        target_doc: usize,
+        patch: sheetcore::tx::SheetTabPatch,
+        pending: crate::doc_session::PendingCrossTabSheetMove,
+    ) -> Result<(), String> {
+        SheetApp::submit_parked_tab_sheet_transfer(self, target_doc, patch, pending)
+    }
 }
 
 impl recalc_sched::RecalcSchedHost for SheetApp {
@@ -11025,54 +11042,41 @@ impl SheetApp {
         if cols.is_empty() {
             return Err("至少填一个汇总列".into());
         }
-        if self.net.is_some() {
-            return Err("分类汇总会插入多行并更新全簿引用。请先断开协作再执行。".into());
-        }
         if self.rect_overlaps_any_pivot(self.sheet_idx, rect) {
             return Err("不能在数据透视表区域内执行分类汇总".into());
         }
         if !self.write_preflight_op(&[], "分类汇总", sheetcore::protection::ProtOp::InsertRows) {
             return Err(self.status.clone());
         }
-        let idx = self.sheet_idx;
-        let earliest = sheetcore::structural::Structural::InsertRows { at: rect.0 + 1, n: 1 };
-        let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &earliest);
-        let rep = sheetcore::subtotal::try_subtotal_workbook_opts(
-            &mut self.wb,
-            idx,
-            rect,
+        let intent = sheetcore::room_tx::SubtotalIntent::Apply {
+            sheet: self.sheet_idx,
+            region: rect,
             key_col,
-            &cols,
-            f,
+            value_cols: cols,
+            func: f,
             opts,
-        )
-        .map_err(|e| {
-            self.status = e.into();
-            e.to_string()
-        })?;
-        if rep.groups == 0 {
-            return Err("选区内没有可分组的行".into());
-        }
-        sheetcore::formula::recalc_all(&mut self.wb);
-        self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
-        self.doc.calc.deps_built = true;
-        let after = before.capture_after(&self.wb);
-        let effects = sheetcore::tx::TxEffects {
-            invalidate_render_caches: true,
-            coord_changed: true,
-            structural: true,
-            touched_sheets: vec![idx],
-            ..Default::default()
         };
-        self.commit_structure_tx(
-            "分类汇总",
-            (idx, self.sel.0, self.sel.1),
-            before,
-            after,
-            effects,
-        );
-        self.status = format!("分类汇总：{} 组，插了 {} 行（{}）", rep.groups, rep.rows, f.label());
-        Ok(self.status.clone())
+        self.execute_subtotal_intent(intent)
+    }
+
+    pub(crate) fn subtotal_remove(&mut self, range: &str) -> Result<String, String> {
+        let Some(raw_rect) = Self::parse_rect(range) else {
+            return Err(format!("区域「{range}」看不懂"));
+        };
+        let Some(rect) = self.clamp_rect_to_used(raw_rect) else {
+            return Err("选区内没有可移除的分类汇总行".into());
+        };
+        if self.rect_overlaps_any_pivot(self.sheet_idx, rect) {
+            return Err("不能在数据透视表区域内移除分类汇总".into());
+        }
+        if !self.write_preflight_op(&[], "移除分类汇总", sheetcore::protection::ProtOp::DeleteRows) {
+            return Err(self.status.clone());
+        }
+        let intent = sheetcore::room_tx::SubtotalIntent::Remove {
+            sheet: self.sheet_idx,
+            region: rect,
+        };
+        self.execute_subtotal_intent(intent)
     }
 
     fn flash_local_owner(&self, r: u32, c: u32) -> bool {
@@ -16073,6 +16077,17 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     ) -> Result<bool, String> {
         SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+    fn sync_legacy_arrays_meta(
+        &mut self,
+        sheet: usize,
+        before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        was_shared_only: bool,
+    ) {
+        let _ = SheetApp::sync_legacy_arrays_meta(self, sheet, before, was_shared_only);
+    }
 }
 
 impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
@@ -17573,6 +17588,16 @@ impl doc_io::DocIoHost for SheetApp {
     fn invalidate_cf_stats(&mut self) { self.caches.cf_stats_gen = u64::MAX; }
     fn commit_link_cache_change(&mut self) {
         self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
+    }
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+    fn sync_external_links_meta(
+        &mut self,
+        before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        was_shared_only: bool,
+    ) {
+        let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
     fn forget_image_links(&mut self, doc_uid: u64) { self.caches.image_links.forget(doc_uid); }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }

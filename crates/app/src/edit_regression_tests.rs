@@ -7498,6 +7498,14 @@ fn subtotal_command_accepts_more_than_twenty_thousand_details() {
         sheet.set(row, 1, number(1.0));
     }
     app.subtotal_run("A1:B20002", "A", "B", sheetcore::subtotal::SubFn::Sum).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while (app.tasks.needs_full || app.doc.calc.bg_recalc_rx.is_some())
+        && std::time::Instant::now() < deadline
+    {
+        app.start_silent_recalc(&ctx);
+        app.poll_silent_recalc();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(app.wb.sheet(0).value(20_003, 1), Value::Number(20_001.0));
 }
 

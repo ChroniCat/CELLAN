@@ -73,6 +73,16 @@ pub(crate) trait WhatIfFormulaHost {
         label: &str,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String>;
+    fn only_shared_cell_edits(&self) -> bool {
+        false
+    }
+    fn sync_legacy_arrays_meta(
+        &mut self,
+        _sheet: usize,
+        _before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        _was_shared_only: bool,
+    ) {
+    }
 }
 
 /// 解析 `"A1"` / `"$B$2"` 形式的单元格地址。
@@ -1267,11 +1277,13 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
     if !host.write_preflight(&out_keys, tr("创建模拟运算表", "Create Data Table")) {
         return Err(host.ctx_mut().status.clone());
     }
-    let (done, new_deps, should_broadcast) = {
+    let was_shared_only = host.only_shared_cell_edits();
+    let (done, new_deps, should_broadcast, before_arrays_canonical) = {
         let ctx = host.ctx_mut();
         let (or1, oc1, or2, oc2) = out_rect;
         let before_cells = sheetcore::undo::capture(ctx.wb.sheet(si), si, &out_keys);
         let before_arrays = ctx.wb.sheet(si).arrays.clone();
+        let before_arrays_canonical = ctx.wb.capture_legacy_arrays_canonical(si);
         let mut done = 0usize;
         let f_arc: Arc<str> = table_formula.into();
         {
@@ -1321,13 +1333,16 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         let should_broadcast = ctx.has_net || ctx.room_lost;
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        (done, new_deps, should_broadcast)
+        (done, new_deps, should_broadcast, before_arrays_canonical)
     };
     host.set_deps(new_deps);
     if should_broadcast {
         let broadcast_keys: Vec<(usize, u32, u32)> =
             out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
         host.broadcast_cells(&broadcast_keys);
+        if let Some(before_arr) = before_arrays_canonical {
+            host.sync_legacy_arrays_meta(si, before_arr, was_shared_only);
+        }
     }
     let label = match mode {
         "two" => tr("双变量动态模拟运算表", "Two-variable dynamic data table"),

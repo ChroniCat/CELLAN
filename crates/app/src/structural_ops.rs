@@ -418,6 +418,17 @@ pub(crate) trait StructuralOpsHost {
         layout_ok_before: bool,
     );
     fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook);
+    fn try_request_room_axis_structural(
+        &mut self,
+        sheet: usize,
+        op: &Structural,
+    ) -> Result<bool, String>;
+    fn submit_parked_tab_sheet_transfer(
+        &mut self,
+        target_doc: usize,
+        patch: sheetcore::tx::SheetTabPatch,
+        pending: crate::doc_session::PendingCrossTabSheetMove,
+    ) -> Result<(), String>;
 }
 
 // ============================================================================
@@ -1285,6 +1296,14 @@ pub(crate) fn structural(host: &mut impl StructuralOpsHost, op: Structural) {
     }
     if !host.flush_before_ordered_change() {
         return;
+    }
+    match host.try_request_room_axis_structural(idx, &op) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(message) => {
+            *host.ctx_mut().status = message;
+            return;
+        }
     }
     let proceed_local = {
         let ctx = host.ctx_mut();
@@ -2572,11 +2591,21 @@ pub(crate) fn transfer_sheet_to_workbook(
             return false;
         }
     }
-    let (src_sheet, src_styles) = {
+    let (src_sheet, src_styles, src_doc_uid, src_wb_for_collab) = {
         let ctx = host.ctx_mut();
-        (ctx.wb.sheets[from].clone(), ctx.wb.styles.clone())
+        let target_is_collab = target_doc != usize::MAX
+            && target_doc < ctx.tabs.len()
+            && target_doc != ctx.active_tab
+            && matches!(&ctx.tabs[target_doc], TabSlot::Parked(doc) if doc.core.net.is_some());
+        (
+            ctx.wb.sheets[from].clone(),
+            ctx.wb.styles.clone(),
+            ctx.doc_uid,
+            target_is_collab.then(|| ctx.wb.clone()),
+        )
     };
     let orig_name = src_sheet.name.clone();
+    let src_sheet_identity = src_sheet.identity;
     let build_remapped_sheet = |dst_wb: &mut Workbook| -> (Sheet, String) {
         let mut sh = src_sheet.clone();
         let mut style_map: HashMap<u16, u16> = HashMap::new();
@@ -2658,6 +2687,148 @@ pub(crate) fn transfer_sheet_to_workbook(
             if copy { "复制" } else { "移动" }
         );
         return true;
+    }
+
+    let collab_transfer = {
+        let ctx = host.ctx_mut();
+        if target_doc >= ctx.tabs.len() || target_doc == ctx.active_tab {
+            return false;
+        }
+        match &ctx.tabs[target_doc] {
+            TabSlot::Parked(doc) if doc.core.net.is_some() => {
+                if doc.core.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    *ctx.status = format!("目标工作簿「{}」结构已受保护，无法写入工作表", doc.title);
+                    return false;
+                }
+                let net = doc.core.net.as_ref().unwrap();
+                if doc.state.collab.room_lost
+                    || !net.is_live()
+                    || (!net.hosting && !doc.state.collab.joined_doc)
+                    || doc.state.collab.in_snapshot
+                {
+                    *ctx.status = format!(
+                        "目标工作簿「{}」协作连接尚未就绪或已断开，请稍后重试",
+                        doc.title
+                    );
+                    return false;
+                }
+                if doc.state.calc.deps_pending || net.pending_structure() {
+                    *ctx.status = format!(
+                        "目标工作簿「{}」正在处理其他协作结构操作，请稍后重试",
+                        doc.title
+                    );
+                    return false;
+                }
+                if doc.state.collab.pending_transfer_move.is_some() {
+                    *ctx.status = format!(
+                        "目标工作簿「{}」已有待确认的工作表转入操作，请稍候",
+                        doc.title
+                    );
+                    return false;
+                }
+                if !net.supports_sheet_tab_tx() {
+                    *ctx.status = format!(
+                        "目标工作簿「{}」的协作房间存在旧版本客户端，请所有成员升级后再移入工作表",
+                        doc.title
+                    );
+                    return false;
+                }
+                if !copy && let Some(src_net) = ctx.net {
+                    if ctx.collab.room_lost
+                        || !src_net.is_live()
+                        || (!src_net.hosting && !ctx.collab.joined_doc)
+                        || ctx.collab.in_snapshot
+                        || src_net.pending_structure()
+                    {
+                        *ctx.status = "当前工作簿协作连接尚未就绪或有待确认结构操作，无法移出工作表".into();
+                        return false;
+                    }
+                    if !src_net.supports_sheet_tab_tx() {
+                        *ctx.status = "当前协作房间存在旧版本客户端，无法移出工作表".into();
+                        return false;
+                    }
+                    let my_site = src_net.site;
+                    let now = ctx
+                        .collab
+                        .locks
+                        .conflicts_sheet(from, my_site, 0)
+                        .map(|((r, c), h)| (h.name.clone(), r, c));
+                    if let Some((holder, r, c)) = now {
+                        *ctx.status = format!(
+                            "{holder} 正在编辑「{orig_name}」的 {}，请待其完成后再移出",
+                            cell_name(r, c)
+                        );
+                        return false;
+                    }
+                }
+                let mut placed = orig_name.clone();
+                let mut n = 2usize;
+                while doc
+                    .core
+                    .wb
+                    .sheets
+                    .iter()
+                    .any(|s| s.name.eq_ignore_ascii_case(&placed))
+                {
+                    let suffix = format!(" ({n})");
+                    placed = format!(
+                        "{}{suffix}",
+                        orig_name
+                            .chars()
+                            .take(31usize.saturating_sub(suffix.chars().count()))
+                            .collect::<String>()
+                    );
+                    n += 1;
+                }
+                Some((
+                    placed,
+                    doc.title.clone(),
+                    doc.core.wb.clone(),
+                    doc.core.wb.sheets.len(),
+                ))
+            }
+            _ => None,
+        }
+    };
+    if let Some((placed, dst_title, dst_snapshot, insert_idx)) = collab_transfer {
+        let Some(src_wb) = src_wb_for_collab else {
+            return false;
+        };
+        let mut sh = src_sheet;
+        sh.name = placed.clone();
+        sh.hidden = false;
+        sh.very_hidden = false;
+        host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
+        let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_insert_sheet(
+            &dst_snapshot,
+            &src_wb,
+            &sh,
+            insert_idx,
+        ) else {
+            *host.ctx_mut().status = format!("无法为目标工作簿「{dst_title}」构造工作表写入事务");
+            return false;
+        };
+        let pending = crate::doc_session::PendingCrossTabSheetMove {
+            tx_id: 0,
+            src_doc_uid,
+            src_sheet_identity,
+            placed_name: placed.clone(),
+            dst_title: dst_title.clone(),
+            copy,
+        };
+        return match host.submit_parked_tab_sheet_transfer(target_doc, patch, pending) {
+            Ok(()) => {
+                *host.ctx_mut().status = format!(
+                    "正在等待目标工作簿「{dst_title}」主持人确认{}「{placed}」…",
+                    if copy { "复制" } else { "移动" }
+                );
+                true
+            }
+            Err(reason) => {
+                *host.ctx_mut().status = format!("无法写入目标工作簿「{dst_title}」：{reason}");
+                false
+            }
+        };
     }
 
     let prepared = {
@@ -6215,6 +6386,23 @@ mod tests {
 
         fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook) {
             self.transferred_wbs.push(new_wb);
+        }
+
+        fn try_request_room_axis_structural(
+            &mut self,
+            _sheet: usize,
+            _op: &Structural,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn submit_parked_tab_sheet_transfer(
+            &mut self,
+            _target_doc: usize,
+            _patch: sheetcore::tx::SheetTabPatch,
+            _pending: crate::doc_session::PendingCrossTabSheetMove,
+        ) -> Result<(), String> {
+            Err("mock host does not support parked collab transfer".into())
         }
     }
 

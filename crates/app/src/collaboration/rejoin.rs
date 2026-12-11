@@ -1093,7 +1093,10 @@ impl SheetApp {
             | SheetMetaKind::SheetProtection { .. }
             | SheetMetaKind::WorkbookProtection { .. }
             | SheetMetaKind::ClearOpenPassword { .. }
-            | SheetMetaKind::CalcSettings { .. }) => {
+            | SheetMetaKind::CalcSettings { .. }
+            | SheetMetaKind::ExternalLinks { .. }
+            | SheetMetaKind::ExternalSources { .. }
+            | SheetMetaKind::LegacyArrays { .. }) => {
                 let (meta_changed, needs_recalc) = self.wb.apply_remote_peer_eq_meta(sheet, &kind);
                 if matches!(kind, SheetMetaKind::SheetProtection { .. }) {
                     if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {

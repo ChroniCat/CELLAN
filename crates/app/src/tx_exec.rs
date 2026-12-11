@@ -526,6 +526,8 @@ impl SheetApp {
             || self.doc.collab.shift_intro.applying_room_canvas_objects
             || self.doc.collab.shift_intro.applying_room_table
             || self.doc.collab.shift_intro.applying_room_delete_row_intervals
+            || self.doc.collab.shift_intro.applying_room_axis_structural
+            || self.doc.collab.shift_intro.applying_room_subtotal
         {
             TxDeliveryState::RemoteApplied
         } else if self.net.as_ref().is_some_and(|n| n.hosting) {
@@ -856,6 +858,102 @@ impl SheetApp {
             }
         }
         Ok(true)
+    }
+
+    /// Broadcast and record delegated-save coverage for a Gen 6 peer-equality metadata delta
+    /// already applied locally to `self.wb` (external links, CSV sources, legacy CSE arrays).
+    pub(crate) fn sync_gen6_meta_after_local_change(
+        &mut self,
+        sheet: usize,
+        kind: SheetMetaKind,
+        was_shared_only: bool,
+    ) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            return false;
+        };
+        if self.doc.collab.room_lost
+            || !net.is_live()
+            || (!net.hosting && !self.doc.collab.joined_doc)
+            || !net.supports_peer_eq_meta()
+            || !net.can_send_peer_eq_meta(sheet, &kind)
+        {
+            return false;
+        }
+        let sent = self.send_ordered_sheet_meta(sheet, kind.clone());
+        if sent {
+            self.mark_peer_eq_meta_synced(sheet, &kind, true);
+            if was_shared_only {
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+        sent
+    }
+
+    pub(crate) fn sync_external_links_meta(
+        &mut self,
+        before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        was_shared_only: bool,
+    ) -> bool {
+        let (after, removed_after) = self.wb.capture_external_links();
+        if before.0 == after && before.1 == removed_after {
+            return false;
+        }
+        self.sync_gen6_meta_after_local_change(
+            0,
+            SheetMetaKind::ExternalLinks {
+                before: before.0,
+                after,
+                removed_before: before.1,
+                removed_after,
+            },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn sync_external_sources_meta(
+        &mut self,
+        before: Vec<sheetcore::external::Source>,
+        was_shared_only: bool,
+    ) -> bool {
+        let after = self.wb.capture_external_sources();
+        if before == after {
+            return false;
+        }
+        self.sync_gen6_meta_after_local_change(
+            0,
+            SheetMetaKind::ExternalSources { before, after },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn sync_legacy_arrays_meta(
+        &mut self,
+        sheet: usize,
+        before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        was_shared_only: bool,
+    ) -> bool {
+        let Some(after) = self.wb.capture_legacy_arrays_canonical(sheet) else {
+            return false;
+        };
+        if before == after {
+            return false;
+        }
+        self.sync_gen6_meta_after_local_change(
+            sheet,
+            SheetMetaKind::LegacyArrays { before, after },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn external_links_covered_for_collab(&self) -> bool {
+        match self.doc.collab.synced_external_links.as_ref() {
+            Some((uid, links, removed)) => {
+                *uid == self.doc_uid
+                    && *links == self.wb.links
+                    && *removed == self.wb.links_removed
+            }
+            None => !self.wb.links.iter().any(|l| l.refreshed) && !self.wb.links_removed,
+        }
     }
 
     /// Commit a pre-applied rich-text cell batch as a unified `Entry::Tx(TxDelta::CellBatch)`

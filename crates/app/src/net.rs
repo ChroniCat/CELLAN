@@ -1993,6 +1993,97 @@ impl HostWatermark {
         seq
     }
 
+    fn shift_structural_steps(
+        &mut self,
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+    ) {
+        use sheetcore::structural::Structural as S;
+        self.cached_axis = None;
+        for op in steps {
+            shift_seq_map(&mut self.op_seqs, sheet, op);
+            shift_seq_map(&mut self.style_seqs, sheet, op);
+            match *op {
+                S::InsertRows { at, n } => {
+                    if self.axis_rows.contains_key(&sheet)
+                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = rm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(r, v)| {
+                                let nr = r.checked_add(n)?;
+                                (nr < sheetcore::sync::MAX_ROWS).then_some((nr, v))
+                            })
+                            .collect();
+                        rm.extend(moved);
+                    }
+                }
+                S::DeleteRows { at, n } => {
+                    if self.axis_rows.contains_key(&sheet)
+                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = rm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(r, v)| (r >= at.saturating_add(n)).then_some((r - n, v)))
+                            .collect();
+                        rm.extend(moved);
+                    }
+                }
+                S::InsertCols { at, n } => {
+                    if self.axis_cols.contains_key(&sheet)
+                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = cm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(c, v)| {
+                                let nc = c.checked_add(n)?;
+                                (nc < sheetcore::sync::MAX_COLS).then_some((nc, v))
+                            })
+                            .collect();
+                        cm.extend(moved);
+                    }
+                }
+                S::DeleteCols { at, n } => {
+                    if self.axis_cols.contains_key(&sheet)
+                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = cm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(c, v)| (c >= at.saturating_add(n)).then_some((c - n, v)))
+                            .collect();
+                        cm.extend(moved);
+                    }
+                }
+            }
+            if !self.merges.is_empty() {
+                let merges = Arc::make_mut(&mut self.merges);
+                let mut next = Vec::with_capacity(merges.len());
+                for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
+                    if msh == sheet {
+                        if let Some((nr1, nc1, nr2, nc2)) =
+                            shift_structural_merge_rect((r1, c1, r2, c2), op)
+                        {
+                            next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                        }
+                    } else {
+                        next.push((seq, msh, r1, c1, r2, c2, on));
+                    }
+                }
+                *merges = next;
+            }
+        }
+    }
+
+    fn finalize_structural_barrier(&mut self) -> u64 {
+        let seq = self.bump();
+        self.log_floor_seq = seq;
+        self.meta_floor_seq = self.meta_floor_seq.max(seq);
+        self.op_log.clear();
+        self.style_log.clear();
+        Arc::make_mut(&mut self.checkpoints).clear();
+        seq
+    }
+
     fn permute_axis(
         &mut self,
         sheet: usize,
@@ -12002,8 +12093,14 @@ fn join_session(
                                 room_tx_seq = seq;
                                 last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                                 min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
-                                if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_))
-                                    || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
+                                if matches!(
+                                    *patch,
+                                    RoomTxPatch::AxisPermute(_)
+                                        | RoomTxPatch::CellShift(_)
+                                        | RoomTxPatch::DeleteRowIntervals(_)
+                                        | RoomTxPatch::AxisStructural(_)
+                                        | RoomTxPatch::Subtotal(_)
+                                ) || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
                                 {
                                     shift_seq = shift_seq.max(seq);
                                 }

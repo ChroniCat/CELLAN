@@ -706,6 +706,16 @@ impl SheetApp {
         timeout: Duration,
     ) -> SessionExitReport {
         self.doc.collab.pending_exit_reason = None;
+        if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+            let verb = if pending.copy { "复制" } else { "移动" };
+            self.doc.collab.transfer_move_rejected = Some((
+                format!(
+                    "{verb}工作表「{}」到「{}」",
+                    pending.placed_name, pending.dst_title
+                ),
+                "目标协作会话已退出".into(),
+            ));
+        }
         self.cancel_pending_host_start();
         if self.net.is_none() && self.doc.collab.host_heartbeat.is_none() {
             let _ = self.doc.collab.outbox.clear();
@@ -2868,6 +2878,10 @@ mod collab_outbox_session_tests {
         let rows = COLLAB_OUTBOX_FRAME_BUDGET as u32 + 1;
         run_large_replace_leaving_outbox_pending(&mut host, &mut guest, rows, "moved");
         host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        until(&mut host, &mut guest, |h, _| {
+            !h.net.as_ref().unwrap().pending_structure()
+                && h.wb.sheet(0).value(rows, 2) == Value::Text("moved".into())
+        });
         assert_eq!(host.wb.sheet(0).value(rows, 2), Value::Text("moved".into()), "{}", host.status);
         host.drain_collab_outbox_all();
         until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(1, 0) == Value::Number(2.));

@@ -2714,6 +2714,14 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
     // --- Part 2: Real TCP host + unsaved InsertRows + late join under real UI frame ticks ---
     let (mut host, guest_seed) = sort_apps_with_baseline(&env, seed_phase7_r1_baseline);
     host.structural(Structural::InsertRows { at: 0, n: 1 });
+    let wait_commit = std::time::Instant::now();
+    while host.net.as_ref().unwrap().pending_structure()
+        || host.wb.sheet(0).tables[0].range != (1, 0, 2, 1)
+    {
+        tick_ui_frame(&mut host);
+        assert!(wait_commit.elapsed().as_secs() < 5, "host InsertRows commit timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(host.wb.sheet(0).tables[0].range, (1, 0, 2, 1));
     assert!((host.wb.sheet(0).rows.size(1) - 60.0).abs() < 1e-4);
 
@@ -3008,6 +3016,10 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
     until_ui_frame(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
     host.structural(Structural::InsertRows { at: 0, n: 1 });
+    until_ui_frame(&mut host, &mut guest, |h, _| {
+        h.wb.sheet(0).tables[0].range == (2, 0, 3, 1)
+            && !h.net.as_ref().unwrap().pending_structure()
+    });
     assert_eq!(host.wb.sheet(0).tables[0].range, (2, 0, 3, 1));
     assert!((host.wb.sheet(0).rows.size(2) - 60.0).abs() < 1e-4);
 
@@ -3036,8 +3048,8 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
     assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
     assert_phase6_a1_metadata_matches_host(&host, &guest, "after-full-rejoin-structural-and-permute");
 
-    // 3) Live Structural op AFTER SnapshotDone must shift ONCE and advance history_planted.
-    let planted_before = guest.doc.collab.history_planted;
+    // 3) Live Structural op AFTER SnapshotDone must shift ONCE and advance applied_seq.
+    let seq_before = guest.doc.collab.shift_intro.applied_seq;
     host.structural(Structural::InsertRows { at: 0, n: 1 });
     until_ui_frame(&mut host, &mut guest, |h, g| {
         h.wb.sheet(0).tables[0].range == (5, 0, 6, 1)
@@ -3048,7 +3060,7 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
     }
     assert_eq!(guest.wb.sheet(0).tables[0].range, (5, 0, 6, 1));
     assert!((guest.wb.sheet(0).rows.size(5) - 60.0).abs() < 1e-4);
-    assert_eq!(guest.doc.collab.history_planted, planted_before + 1);
+    assert!(guest.doc.collab.shift_intro.applied_seq > seq_before);
     assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
     assert_phase6_a1_metadata_matches_host(&host, &guest, "after-post-rejoin-live-insert");
 }

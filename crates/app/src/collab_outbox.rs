@@ -194,7 +194,10 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
         | SheetProtection { .. }
         | WorkbookProtection { .. }
         | ClearOpenPassword { .. }
-        | CalcSettings { .. } => true,
+        | CalcSettings { .. }
+        | ExternalLinks { .. }
+        | ExternalSources { .. }
+        | LegacyArrays { .. } => true,
     }
 }
 
@@ -588,6 +591,25 @@ impl CollabOutbox {
                 n: hi - lo + 1,
             };
             self.shift_structural(doc_uid, session, names, sheet, &op, biff8);
+        }
+    }
+
+    /// Rebase queued unsubmitted cell/style/merge/meta chunks across an ordered
+    /// sequence of structural steps (used by reversible Gen 6 `AxisStructural` and `Subtotal`).
+    pub(crate) fn shift_structural_steps(
+        &mut self,
+        doc_uid: u64,
+        session: &str,
+        names: &[String],
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+        biff8: bool,
+    ) {
+        if self.chunks.is_empty() || steps.is_empty() {
+            return;
+        }
+        for op in steps {
+            self.shift_structural(doc_uid, session, names, sheet, op, biff8);
         }
     }
 

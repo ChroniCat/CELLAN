@@ -485,8 +485,8 @@ impl SheetApp {
         // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，
         // 再读取所属文档的协作模式、网络句柄与外部链接计数。
         self.return_to_edit_origin();
-        let shared_cells_only = self.only_shared_cell_edits() && self.net.as_ref().is_some_and(|n| !n.hosting)
-            && !self.editor.cse_pending;
+        let shared_cells_only = self.only_shared_cell_edits()
+            && self.net.as_ref().is_some_and(|n| !n.hosting);
         let link_count = self.wb.links.len();
         // 编辑结束（或退回重试）都清掉点选引用的细框与拖拽状态
         self.clear_formula_pick_state();
@@ -762,6 +762,9 @@ impl SheetApp {
                 .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
                 .collect();
             let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
+            let before_arrays_canonical = is_cse
+                .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
+                .flatten();
 
             let next_runs = if cell.formula.is_none() && let Value::Text(text) = &cell.value {
                 ed.resolved_runs(text)
@@ -996,7 +999,21 @@ impl SheetApp {
                     &touched_keys, self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2),
                 ));
                 let _ = self.enqueue_collab_cell_ops(array_keys.as_deref().unwrap_or(&touched_keys));
-                if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
+                let arrays_synced = match before_arrays_canonical {
+                    Some(before_arr) => {
+                        self.sync_legacy_arrays_meta(
+                            self.sheet_idx,
+                            before_arr,
+                            shared_cells_only && extra_sheets.is_empty(),
+                        )
+                    }
+                    None => true,
+                };
+                if shared_cells_only
+                    && extra_sheets.is_empty()
+                    && arrays_synced
+                    && (self.wb.links.len() == link_count || self.external_links_covered_for_collab())
+                {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
             }

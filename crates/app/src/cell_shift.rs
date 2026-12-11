@@ -178,6 +178,10 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_table: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::DeleteRowIntervals` through `execute_local_tx`.
     pub(crate) applying_room_delete_row_intervals: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::AxisStructural` through `execute_local_tx`.
+    pub(crate) applying_room_axis_structural: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::Subtotal` through `execute_local_tx`.
+    pub(crate) applying_room_subtotal: bool,
 }
 
 impl ShiftIntro {
@@ -200,6 +204,10 @@ impl ShiftIntro {
         self.replay_pivot_queue.clear();
         self.applying_room_sheet_tab = false;
         self.applying_room_canvas_objects = false;
+        self.applying_room_table = false;
+        self.applying_room_delete_row_intervals = false;
+        self.applying_room_axis_structural = false;
+        self.applying_room_subtotal = false;
         self.clear_peer_shift_tracking();
     }
 
@@ -1721,6 +1729,162 @@ impl SheetApp {
         res.is_ok()
     }
 
+    /// Submit a reversible Gen 6 whole-row / whole-column insert or delete via
+    /// `RoomTxPatch::AxisStructural` when all room members support Gen 6.
+    ///
+    /// Returns:
+    /// - `Ok(true)` when submitted via Gen 6 `RoomTxPatch::AxisStructural`;
+    /// - `Ok(false)` when caller should fall back to legacy `Msg::Structural`
+    ///   (Gen 5 mixed-version room OR payload exceeds the single-frame wire cap);
+    /// - `Err(msg)` when rejected by protection, lease, conflict, or connection state.
+    pub(crate) fn try_request_room_axis_structural(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> Result<bool, String> {
+        let Some(net) = self.net.as_ref() else {
+            return Ok(false);
+        };
+        if !net.supports_peer_eq_meta() {
+            return Ok(false);
+        }
+        if self.doc.collab.room_lost {
+            return Err("协作连接已断开，请重连后再执行行列增删".into());
+        }
+        let patch = match sheetcore::room_tx::AxisStructuralPatch::prepare(&self.wb, sheet, op.clone()) {
+            Ok(p) => p,
+            Err(err) if sheetcore::room_tx::AxisStructuralPatch::is_payload_too_large_error(&err) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let wait_label = patch.label().to_owned();
+        match self.request_room_tx(RoomTxPatch::AxisStructural(patch)) {
+            Ok(_) => {
+                self.status = format!("正在等待主持人确认{wait_label}");
+                Ok(true)
+            }
+            Err(err)
+                if err.contains("超过单条消息上限")
+                    || sheetcore::room_tx::AxisStructuralPatch::is_payload_too_large_error(&err) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Execute Data Subtotal (create / replace / nested / remove).
+    /// Offline: commits atomically via `WorkbookTx` with 1-step Undo/Redo.
+    /// In collaboration (host & guest equal): submits reversible Gen 6 `RoomTxPatch::Subtotal`.
+    pub(crate) fn execute_subtotal_intent(
+        &mut self,
+        intent: sheetcore::room_tx::SubtotalIntent,
+    ) -> Result<String, String> {
+        if self.waiting_for_shared_snapshot() {
+            return Err(self.status.clone());
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            let msg = "正在等待宿主确认插删操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.doc.calc.deps_pending {
+            let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.net.is_some() {
+            if self.doc.collab.room_lost {
+                let msg = "协作连接已断开，请重连后再执行分类汇总".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            let patch = sheetcore::room_tx::SubtotalPatch::prepare(&self.wb, &intent)?;
+            let wait_label = patch.label().to_owned();
+            if let Err(reason) = self.request_room_tx(RoomTxPatch::Subtotal(patch)) {
+                self.status = reason.clone();
+                return Err(reason);
+            }
+            self.status = format!("正在等待主持人确认{wait_label}");
+            return Ok(self.status.clone());
+        }
+        let sheet = intent.sheet();
+        let preview = self
+            .wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|s| s.len() <= 5_000)
+            .then(|| {
+                sheetcore::room_tx::SubtotalPatch::prepare(&self.wb, &intent)
+                    .ok()
+                    .map(|p| (p.report(), p.removed_rows()))
+            })
+            .flatten();
+        let focus = (sheet, self.sel.0, self.sel.1);
+        let status_text = match &intent {
+            sheetcore::room_tx::SubtotalIntent::Apply { func, .. } => match preview {
+                Some((rep, _)) => {
+                    format!("分类汇总：{} 组，插了 {} 行（{}）", rep.groups, rep.rows, func.label())
+                }
+                None => format!("分类汇总已完成（{}）", func.label()),
+            },
+            sheetcore::room_tx::SubtotalIntent::Remove { .. } => match preview {
+                Some((_, removed)) if removed > 0 => format!("已移除 {removed} 行分类汇总"),
+                _ => "已移除分类汇总".to_string(),
+            },
+        };
+        self.execute_local_tx(TxIntent::from_subtotal(intent), None, focus)
+            .map_err(|e| {
+                let msg = if matches!(
+                    e,
+                    TxError::Conflict(sheetcore::structural::CellShiftConflict::Overflow)
+                ) {
+                    "插入后将超出工作表最后一行，分类汇总已取消".to_string()
+                } else {
+                    e.message().to_string()
+                };
+                self.status = msg.clone();
+                msg
+            })?;
+        self.status = status_text.clone();
+        Ok(status_text)
+    }
+
+    fn apply_room_axis_structural_locally(
+        &mut self,
+        patch: &sheetcore::room_tx::AxisStructuralPatch,
+        forward: bool,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_axis_structural = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_axis_structural_patch(Arc::new(patch.clone()), forward),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_axis_structural = false;
+        res.is_ok()
+    }
+
+    fn apply_room_subtotal_locally(
+        &mut self,
+        patch: &sheetcore::room_tx::SubtotalPatch,
+        forward: bool,
+        label: &str,
+    ) -> bool {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_subtotal = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_subtotal_patch(Arc::new(patch.clone()), forward),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_subtotal = false;
+        res.is_ok()
+    }
+
     fn apply_room_delete_row_intervals_locally(
         &mut self,
         patch: &sheetcore::room_tx::DeleteRowIntervalsPatch,
@@ -1895,6 +2059,44 @@ impl SheetApp {
                 self.status = "批量删行不支持历史回放".into();
                 return false;
             }
+            if let RoomTxPatch::AxisStructural(ap) = &*patch {
+                if let Err(reason) = ap.check_protection_and_conflicts(&self.wb, redo) {
+                    self.status = reason;
+                    return false;
+                }
+                if !ap.matches_replica(&self.wb, redo)
+                    || !self.apply_room_axis_structural_locally(ap, redo, label)
+                {
+                    self.status = "关联行列或公式已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
+            if let RoomTxPatch::Subtotal(sp) = &*patch {
+                if let Err(reason) = sp.check_protection_and_conflicts(&self.wb, redo) {
+                    self.status = reason;
+                    return false;
+                }
+                if !sp.matches_replica(&self.wb, redo)
+                    || !self.apply_room_subtotal_locally(sp, redo, label)
+                {
+                    self.status = "分类汇总区域或关联内容已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
             let is_coord = matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_));
             if !patch.matches_replica(&self.wb, redo) || !patch.apply_committed(&mut self.wb, redo)
             {
@@ -1960,6 +2162,22 @@ impl SheetApp {
                             .canonical_forward(&self.wb)
                             .ok_or("工作表结构已变更，请重新删除行")?,
                     )
+                }
+                RoomTxPatch::AxisStructural(ap) => {
+                    if let Some(next) = ap.canonical_forward(&self.wb) {
+                        Arc::new(RoomTxPatch::AxisStructural(next))
+                    } else {
+                        ap.check_protection_and_conflicts(&self.wb, true)?;
+                        return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
+                    }
+                }
+                RoomTxPatch::Subtotal(sp) => {
+                    if let Some(next) = sp.canonical_forward(&self.wb) {
+                        Arc::new(RoomTxPatch::Subtotal(next))
+                    } else {
+                        sp.check_protection_and_conflicts(&self.wb, true)?;
+                        return Err("分类汇总区域或关联内容已由其他成员修改，请重新操作".into());
+                    }
                 }
                 _ => Arc::new(
                     patch
@@ -2244,6 +2462,114 @@ impl SheetApp {
                 }
                 Ok(())
             }
+            RoomTxPatch::AxisStructural(ap) => {
+                ap.check_protection_and_conflicts(&self.wb, forward)?;
+                if !ap.matches(&self.wb, forward) {
+                    return Err(if forward {
+                        "目标行列或关联内容已由其他成员修改，请重新操作".into()
+                    } else {
+                        "关联行列或插入区域已由其他成员修改，无法撤销，已保留历史记录".into()
+                    });
+                }
+                let eff = ap.effective_structural(forward);
+                let now = self.lock_now();
+                if let Some(((r, c), holder)) =
+                    self.doc
+                        .collab
+                        .locks
+                        .conflicts_structural(ap.sheet(), &eff, site, now)
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        ap.label()
+                    ));
+                }
+                for (si, r, c) in ap.formula_guard_coords(forward) {
+                    if let Some(holder) =
+                        self.doc.collab.locks.holder_other(si, r, c, site, now)
+                    {
+                        return Err(format!(
+                            "{} 正在编辑 {}，请待其完成后再{}",
+                            holder.name,
+                            sheetcore::cell_name(r, c),
+                            ap.label()
+                        ));
+                    }
+                }
+                if matches!(phase, CellShiftPhase::Undo)
+                    && let Some(peer) = self.doc.collab.peer.as_ref()
+                {
+                    if peer
+                        .cells
+                        .iter()
+                        .any(|(&(si, r, c), op)| ap.in_inserted_slice(si, r, c) && op.site != site)
+                    {
+                        return Err(
+                            "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
+                        );
+                    }
+                    for coord in ap.affected_band_cells_for_undo_lww() {
+                        if peer.cells.get(&coord).is_some_and(|op| op.site != site) {
+                            return Err(
+                                "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::Subtotal(sp) => {
+                sp.check_protection_and_conflicts(&self.wb, forward)?;
+                if !sp.matches(&self.wb, forward) {
+                    return Err(if forward {
+                        "分类汇总区域或关联内容已由其他成员修改，请重新操作".into()
+                    } else {
+                        "分类汇总行或关联内容已由其他成员修改，无法撤销，已保留历史记录".into()
+                    });
+                }
+                let now = self.lock_now();
+                let row_probe = sheetcore::structural::Structural::DeleteRows {
+                    at: sp.affected_row_start(forward),
+                    n: 1,
+                };
+                if let Some(((r, c), holder)) =
+                    self.doc
+                        .collab
+                        .locks
+                        .conflicts_structural(sp.sheet(), &row_probe, site, now)
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        sp.label()
+                    ));
+                }
+                for (si, r, c) in sp.formula_guard_coords(forward) {
+                    if let Some(holder) =
+                        self.doc.collab.locks.holder_other(si, r, c, site, now)
+                    {
+                        return Err(format!(
+                            "{} 正在编辑 {}，请待其完成后再{}",
+                            holder.name,
+                            sheetcore::cell_name(r, c),
+                            sp.label()
+                        ));
+                    }
+                }
+                if matches!(phase, CellShiftPhase::Undo)
+                    && let Some(peer) = self.doc.collab.peer.as_ref()
+                    && peer
+                        .cells
+                        .iter()
+                        .any(|(&(si, r, _), op)| sp.in_inserted_rows(si, r) && op.site != site)
+                {
+                    return Err("分类汇总行已有其他成员修改，无法撤销，已保留历史记录".into());
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2484,6 +2810,17 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         net.finish_structure();
                     }
+                    if matches!(phase, CellShiftPhase::Forward)
+                        && self
+                            .doc
+                            .collab
+                            .pending_transfer_move
+                            .as_ref()
+                            .is_some_and(|p| p.tx_id == id)
+                    {
+                        self.doc.collab.completed_transfer_move =
+                            self.doc.collab.pending_transfer_move.take();
+                    }
                     if st.is_reversible() {
                         self.finish_room_tx_history(
                             id,
@@ -2667,6 +3004,144 @@ impl SheetApp {
                 }
                 if cancelled_edit {
                     self.status.push_str("；当前编辑行已被删除，已取消编辑");
+                }
+                true
+            }
+            RoomTxPatch::AxisStructural(ap) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let names_before: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let biff8 = self.wb.biff8_source.is_some();
+                let op_count = ap.cell_op_count_for_phase(forward);
+                let eff = ap.effective_structural(forward);
+                let ops = if op_count > 0 && first_ts > 0 {
+                    ap.cell_ops(site, first_ts, phase)
+                } else {
+                    Vec::new()
+                };
+                if !self.apply_room_axis_structural_locally(ap, forward, label) {
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                let cancelled_edit = self.on_live_reversible_structural_committed(
+                    site,
+                    ap.sheet(),
+                    &[eff.clone()],
+                    ops,
+                    &names_before,
+                    biff8,
+                    first_ts,
+                    seq,
+                    old_seq,
+                    pre_clock,
+                );
+                self.record_post_structural_coverage(pre_cov);
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.finish_room_tx_history(
+                        id,
+                        phase,
+                        Arc::new(TxPatch::AxisStructural(ap.clone())),
+                    );
+                    let undo_id = self.undo.top_undo_id();
+                    if matches!(phase, CellShiftPhase::Forward) {
+                        self.audit_note_structural(None, ap.sheet(), &eff, undo_id);
+                    }
+                    self.status = match phase {
+                        CellShiftPhase::Forward => format!("已{label}（可 Ctrl+Z 撤销）"),
+                        CellShiftPhase::Undo => format!("已撤销{label}"),
+                        CellShiftPhase::Redo => format!("已重做{label}"),
+                    };
+                } else {
+                    let (u_depth, r_depth) = self.undo.depth();
+                    let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                    self.undo.clear();
+                    self.audit_note_structural(Some(site), ap.sheet(), &eff, None);
+                    self.record_remote_note_revision(site, "远端结构改动", ap.sheet(), label.into());
+                    let who = self.peer_display_name(site);
+                    if cleared_local_undo {
+                        self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                    } else {
+                        self.set_status_info(format!("{who}：{label}"));
+                    }
+                }
+                if cancelled_edit {
+                    self.status.push_str("；当前编辑单元格所在行列已被删除，已取消编辑");
+                }
+                true
+            }
+            RoomTxPatch::Subtotal(sp) => {
+                let pre_cov = self.capture_pre_structural_coverage();
+                let names_before: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let biff8 = self.wb.biff8_source.is_some();
+                let op_count = sp.cell_op_count_for_phase(forward);
+                let steps = sp.structural_steps_for_phase(forward);
+                let ops = if op_count > 0 && first_ts > 0 {
+                    sp.cell_ops(site, first_ts, phase)
+                } else {
+                    Vec::new()
+                };
+                if !self.apply_room_subtotal_locally(sp, forward, label) {
+                    self.resync_room_cell_shift();
+                    return false;
+                }
+                let cancelled_edit = self.on_live_reversible_structural_committed(
+                    site,
+                    sp.sheet(),
+                    &steps,
+                    ops,
+                    &names_before,
+                    biff8,
+                    first_ts,
+                    seq,
+                    old_seq,
+                    pre_clock,
+                );
+                self.record_post_structural_coverage(pre_cov);
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.finish_room_tx_history(
+                        id,
+                        phase,
+                        Arc::new(TxPatch::Subtotal(sp.clone())),
+                    );
+                    self.status = match phase {
+                        CellShiftPhase::Forward => match &sp.intent {
+                            sheetcore::room_tx::SubtotalIntent::Apply { func, .. } => {
+                                let rep = sp.report();
+                                format!(
+                                    "分类汇总：{} 组，插了 {} 行（{}）",
+                                    rep.groups,
+                                    rep.rows,
+                                    func.label()
+                                )
+                            }
+                            sheetcore::room_tx::SubtotalIntent::Remove { .. } => {
+                                format!("已移除 {} 行分类汇总", sp.removed_rows())
+                            }
+                        },
+                        CellShiftPhase::Undo => format!("已撤销{label}"),
+                        CellShiftPhase::Redo => format!("已重做{label}"),
+                    };
+                } else {
+                    let (u_depth, r_depth) = self.undo.depth();
+                    let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                    self.undo.clear();
+                    self.record_remote_note_revision(site, "远端分类汇总", sp.sheet(), label.into());
+                    let who = self.peer_display_name(site);
+                    if cleared_local_undo {
+                        self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                    } else {
+                        self.set_status_info(format!("{who}：{label}"));
+                    }
+                }
+                if cancelled_edit {
+                    self.status.push_str("；当前编辑行已被移除，已取消编辑");
                 }
                 true
             }
@@ -3093,6 +3568,186 @@ impl SheetApp {
                 .saturating_add(discarded);
             self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_live_reversible_structural_committed(
+        &mut self,
+        site: u32,
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+        ops: Vec<sheetcore::sync::Op>,
+        names_before: &[String],
+        biff8: bool,
+        first_ts: u64,
+        seq: u64,
+        old_seq: u64,
+        pre_clock: u64,
+    ) -> bool {
+        let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+
+        self.doc.collab.shift_intro.record_live_shift(
+            !hosting && site == my_site,
+            first_ts,
+            ops.len(),
+            seq,
+            old_seq,
+            pre_clock,
+        );
+        if let Some(net) = self.net.as_ref() {
+            net.set_shift_seq(seq);
+        }
+
+        let mut cancelled_edit = false;
+        let map_opt = |mut r: u32, mut c: u32| -> Option<(u32, u32)> {
+            for op in steps {
+                let next = sheetcore::sync::shift_structural_coord(r, c, op)?;
+                r = next.0;
+                c = next.1;
+            }
+            Some((r, c))
+        };
+        let clamp_coord = |mut r: u32, mut c: u32| -> (u32, u32) {
+            for op in steps {
+                if let Some(next) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                    r = next.0;
+                    c = next.1;
+                } else {
+                    match *op {
+                        sheetcore::structural::Structural::DeleteRows { at, .. } => {
+                            r = at.min(sheetcore::sync::MAX_ROWS - 1);
+                        }
+                        sheetcore::structural::Structural::DeleteCols { at, .. } => {
+                            c = at.min(sheetcore::sync::MAX_COLS - 1);
+                        }
+                        sheetcore::structural::Structural::InsertRows { .. } => {
+                            r = sheetcore::sync::MAX_ROWS - 1;
+                        }
+                        sheetcore::structural::Structural::InsertCols { .. } => {
+                            c = sheetcore::sync::MAX_COLS - 1;
+                        }
+                    }
+                }
+            }
+            (r, c)
+        };
+
+        for op in steps {
+            self.doc.collab.locks.shift_structural(sheet, op);
+            if let Some(peer) = self.doc.collab.peer.as_mut() {
+                peer.shift_structural_for_source(names_before, sheet, op, biff8);
+            }
+        }
+        if !self.doc.collab.outbox.is_empty()
+            && let Some(net) = &self.net
+        {
+            self.doc.collab.outbox.shift_structural_steps(
+                self.doc_uid,
+                &net.outbox_session_id(),
+                names_before,
+                sheet,
+                steps,
+                biff8,
+            );
+        }
+        if !ops.is_empty()
+            && let Some(peer) = self.doc.collab.peer.as_mut()
+        {
+            for op in ops {
+                let _ = peer.apply(op);
+            }
+        }
+
+        if let Some((ls, lr, lc)) = self.doc.collab.my_lock
+            && ls == sheet
+        {
+            match map_opt(lr, lc) {
+                Some((nr, nc)) => self.doc.collab.my_lock = Some((ls, nr, nc)),
+                None => {
+                    self.doc.collab.my_lock = None;
+                    self.doc.collab.pending_edit = None;
+                    if self.is_on_edit_origin_doc()
+                        && self.editor.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                        && self.editor.edit_sel == Some((lr, lc))
+                    {
+                        if self.editing.take().is_some() {
+                            cancelled_edit = true;
+                        }
+                        self.editor.edit_doc_uid = None;
+                        self.editor.edit_sel = None;
+                        self.editor.edit_sheet = None;
+                    }
+                }
+            }
+        }
+        if let Some((ls, lr, lc)) = self.doc.collab.requested_lock
+            && ls == sheet
+        {
+            self.doc.collab.requested_lock = map_opt(lr, lc).map(|(nr, nc)| (ls, nr, nc));
+            if self.doc.collab.requested_lock.is_none() {
+                self.doc.collab.pending_edit = None;
+            }
+        }
+        if self.is_on_edit_origin_doc() && self.editor.edit_sheet == Some(sheet) {
+            if let Some((er, ec)) = self.editor.edit_sel {
+                match map_opt(er, ec) {
+                    Some((nr, nc)) => self.editor.edit_sel = Some((nr, nc)),
+                    None => {
+                        if self.editing.take().is_some() {
+                            cancelled_edit = true;
+                        }
+                        self.doc.collab.pending_edit = None;
+                        self.editor.edit_doc_uid = None;
+                        self.editor.edit_sel = None;
+                        self.editor.edit_sheet = None;
+                    }
+                }
+            }
+        }
+
+        let old_remote = std::mem::take(&mut self.doc.collab.remote);
+        for (rsite, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
+            if rsh == sheet {
+                if let Some((nr, nc)) = map_opt(rr, rc) {
+                    let (ner, nec) = map_opt(er, ec).unwrap_or((nr, nc));
+                    self.doc
+                        .collab
+                        .remote
+                        .insert(rsite, (rsh, rname, rcol, nr, nc, ner, nec));
+                }
+            } else {
+                self.doc
+                    .collab
+                    .remote
+                    .insert(rsite, (rsh, rname, rcol, rr, rc, er, ec));
+            }
+        }
+
+        if self.sheet_idx == sheet {
+            self.sel = clamp_coord(self.sel.0, self.sel.1);
+            self.sel_end = clamp_coord(self.sel_end.0, self.sel_end.1);
+            for (r1, c1, r2, c2) in &mut self.doc.view.extra_sel {
+                let (nr1, nc1) = clamp_coord(*r1, *c1);
+                let (nr2, nc2) = clamp_coord(*r2, *c2);
+                *r1 = nr1.min(nr2);
+                *c1 = nc1.min(nc2);
+                *r2 = nr1.max(nr2);
+                *c2 = nc1.max(nc2);
+            }
+        }
+
+        let discarded = self.discard_stale_rejoin_outboxes();
+        if discarded > 0 {
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc
+                .collab
+                .shift_intro
+                .pending_cancelled_edits
+                .saturating_add(discarded);
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
+        }
+        cancelled_edit
     }
 
     fn on_live_delete_row_intervals_committed(

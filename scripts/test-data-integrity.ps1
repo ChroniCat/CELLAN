@@ -160,7 +160,13 @@ try {
         "table_sync::tests::table_patch_wire_roundtrip_protection_header_guard_and_conflict_checks",
         "table_sync::tests::table_replay_preserves_sibling_table_live_filter_criteria_across_undo_and_redo",
         "room_tx::sheet_tab_tests::delete_row_intervals_patch_validation_wire_roundtrip_and_offline_undo_redo",
-        "room_tx::sheet_tab_tests::sync_delete_row_intervals_matches_reverse_structural_across_peer_baseline_and_locks")
+        "room_tx::sheet_tab_tests::sync_delete_row_intervals_matches_reverse_structural_across_peer_baseline_and_locks",
+        "axis_structural_sync::tests::b3_axis_structural_insert_delete_row_col_roundtrip_undo_redo_and_cas",
+        "axis_structural_sync::tests::b3_axis_structural_protection_conflicts_and_wire_limit",
+        "axis_structural_sync::tests::b3_subtotal_apply_replace_nested_remove_roundtrip_and_undo_redo",
+        "axis_structural_sync::tests::b3_subtotal_protection_and_region_conflict_guards",
+        "peer_meta::tests::b3_gen6_external_links_sources_and_legacy_arrays_meta_overlay_and_undo",
+        "room_tx::sheet_tab_tests::b3_sheet_tab_prepare_insert_sheet_cross_workbook_styles_and_images")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -732,7 +738,14 @@ try {
         "collaboration::peer_equality_b2_tests::b2_table_protection_leases_conflict_rejection_and_lww_undo_guard",
         "collaboration::peer_equality_b2_tests::b2_guest_and_host_multi_interval_row_delete_filter_blank_outbox_and_leases",
         "collaboration::peer_equality_b2_tests::b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join",
-        "collaboration::peer_equality_b2_tests::b2_zero_host_only_functional_edit_restrictions_sweep")
+        "collaboration::peer_equality_b2_tests::b2_zero_host_only_functional_edit_restrictions_sweep",
+        "collaboration::peer_equality_b3_tests::b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save",
+        "collaboration::peer_equality_b3_tests::b3_axis_structural_lease_protection_cas_and_gen5_fallback",
+        "collaboration::peer_equality_b3_tests::b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx",
+        "collaboration::peer_equality_b3_tests::b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject",
+        "collaboration::peer_equality_b3_tests::b3_external_links_live_sync_change_break_overlay_and_delegated_save",
+        "collaboration::peer_equality_b3_tests::b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo",
+        "collaboration::peer_equality_b3_tests::b3_subtotal_protection_leases_and_outbox_rebasing")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",

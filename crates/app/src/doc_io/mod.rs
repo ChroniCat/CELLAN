@@ -174,6 +174,12 @@ pub(crate) trait DocIoHost {
     fn csv_dlg_is_valid(&self, dlg: &CsvDlg) -> bool;
     fn invalidate_cf_stats(&mut self);
     fn commit_link_cache_change(&mut self);
+    fn only_shared_cell_edits(&self) -> bool { false }
+    fn sync_external_links_meta(
+        &mut self,
+        _before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        _was_shared_only: bool,
+    ) {}
     fn forget_image_links(&mut self, doc_uid: u64);
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 

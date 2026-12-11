@@ -96,6 +96,8 @@ pub(super) struct ShiftJournal {
     used_peer_eq_meta_sync: bool,
     used_table_tx: bool,
     used_delete_row_intervals_tx: bool,
+    used_axis_structural_tx: bool,
+    used_subtotal_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
 }
@@ -441,6 +443,98 @@ impl CellShiftHost {
                 }
                 Ok(())
             }
+            RoomTxPatch::AxisStructural(ap) => {
+                let forward = phase != CellShiftPhase::Undo;
+                let eff = ap.effective_structural(forward);
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                if let Some(((r, c), holder)) =
+                    locks.conflicts_structural(ap.sheet(), &eff, site, now)
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        ap.label()
+                    ));
+                }
+                for (si, r, c) in ap.formula_guard_coords(forward) {
+                    if let Some(holder) = locks.holder_other(si, r, c, site, now) {
+                        return Err(format!(
+                            "{} 正在编辑 {}，请待其完成后再{}",
+                            holder.name,
+                            sheetcore::cell_name(r, c),
+                            ap.label()
+                        ));
+                    }
+                }
+                drop(locks);
+                if phase == CellShiftPhase::Undo {
+                    let state = lock_unpoison(&self.state);
+                    let sheet = ap.sheet();
+                    for (&(si, r, c), op) in
+                        state.range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+                    {
+                        if ap.in_inserted_slice(si, r, c) && op.site != site {
+                            return Err(
+                                "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
+                            );
+                        }
+                    }
+                    for coord in ap.affected_band_cells_for_undo_lww() {
+                        if state.get(&coord).is_some_and(|op| op.site != site) {
+                            return Err(
+                                "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::Subtotal(sp) => {
+                let forward = phase != CellShiftPhase::Undo;
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                let row_probe = sheetcore::structural::Structural::DeleteRows {
+                    at: sp.affected_row_start(forward),
+                    n: 1,
+                };
+                if let Some(((r, c), holder)) =
+                    locks.conflicts_structural(sp.sheet(), &row_probe, site, now)
+                {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        sp.label()
+                    ));
+                }
+                for (si, r, c) in sp.formula_guard_coords(forward) {
+                    if let Some(holder) = locks.holder_other(si, r, c, site, now) {
+                        return Err(format!(
+                            "{} 正在编辑 {}，请待其完成后再{}",
+                            holder.name,
+                            sheetcore::cell_name(r, c),
+                            sp.label()
+                        ));
+                    }
+                }
+                drop(locks);
+                if phase == CellShiftPhase::Undo {
+                    let state = lock_unpoison(&self.state);
+                    let sheet = sp.sheet();
+                    for (&(si, r, _), op) in
+                        state.range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+                    {
+                        if sp.in_inserted_rows(si, r) && op.site != site {
+                            return Err(
+                                "分类汇总行已有其他成员修改，无法撤销，已保留历史记录".into(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -745,6 +839,8 @@ impl CellShiftHost {
                 | RoomTxPatch::SheetTab(_)
                 | RoomTxPatch::Table(_)
                 | RoomTxPatch::DeleteRowIntervals(_)
+                | RoomTxPatch::AxisStructural(_)
+                | RoomTxPatch::Subtotal(_)
         );
         let digest = fingerprint_room_tx(&patch)?;
         let (tx, rx) = channel();
@@ -811,6 +907,8 @@ impl CellShiftHost {
                 | RoomTxPatch::SheetTab(_)
                 | RoomTxPatch::Table(_)
                 | RoomTxPatch::DeleteRowIntervals(_)
+                | RoomTxPatch::AxisStructural(_)
+                | RoomTxPatch::Subtotal(_)
         );
         let _order = lock_unpoison(&self.order);
         self.check_room_tx(
@@ -992,6 +1090,66 @@ impl CellShiftHost {
                 let seq = wm.shift_delete_row_intervals(dr.sheet(), &steps_rev);
                 (seq, true)
             }
+            RoomTxPatch::AxisStructural(ap) => {
+                let op_count = ap.cell_op_count_for_phase(forward);
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                }
+                let steps = [ap.effective_structural(forward)];
+                let ops = if op_count > 0 {
+                    ap.cell_ops(site, first_ts, phase)
+                } else {
+                    Vec::new()
+                };
+                let styles = ap.style_changes(forward);
+                let axis_styles = ap.axis_style_changes(forward);
+                let merges = ap.merge_changes(forward);
+                let comments = ap.comment_changes(forward);
+                let seq = self.record_reversible_structural_state(
+                    &mut wm,
+                    ap.sheet(),
+                    &steps,
+                    ops,
+                    styles,
+                    axis_styles,
+                    merges,
+                    comments,
+                );
+                (seq, true)
+            }
+            RoomTxPatch::Subtotal(sp) => {
+                let op_count = sp.cell_op_count_for_phase(forward);
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                }
+                let steps = sp.structural_steps_for_phase(forward);
+                let ops = if op_count > 0 {
+                    sp.cell_ops(site, first_ts, phase)
+                } else {
+                    Vec::new()
+                };
+                let styles = sp.style_changes(forward);
+                let axis_styles = sp.axis_style_changes(forward);
+                let merges = sp.merge_changes(forward);
+                let comments = sp.comment_changes(forward);
+                let seq = self.record_reversible_structural_state(
+                    &mut wm,
+                    sp.sheet(),
+                    &steps,
+                    ops,
+                    styles,
+                    axis_styles,
+                    merges,
+                    comments,
+                );
+                (seq, true)
+            }
         };
         let accepted_ts = canonical
             .cell_op_count_for_phase(forward)
@@ -1017,6 +1175,8 @@ impl CellShiftHost {
         journal.used_table_tx |= matches!(*canonical, RoomTxPatch::Table(_));
         journal.used_delete_row_intervals_tx |=
             matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
+        journal.used_axis_structural_tx |= matches!(*canonical, RoomTxPatch::AxisStructural(_));
+        journal.used_subtotal_tx |= matches!(*canonical, RoomTxPatch::Subtotal(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -1058,6 +1218,122 @@ impl CellShiftHost {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_reversible_structural_state(
+        &self,
+        wm: &mut HostWatermark,
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+        ops: Vec<Op>,
+        style_changes: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
+        axis_styles: Option<AxisStylePatch>,
+        merge_changes: Vec<(usize, u32, u32, u32, u32, bool)>,
+        comment_changes: (
+            Vec<(usize, u32, u32, Option<sheetcore::notes::Note>)>,
+            Vec<(usize, u32, u32, Option<sheetcore::notes::ThreadedComment>)>,
+        ),
+    ) -> u64 {
+        let names = lock_unpoison(&self.sheet_names).clone();
+        for op in steps {
+            shift_state(
+                &self.baseline,
+                &self.formula_keys,
+                &self.state,
+                &self.delta,
+                &self.base_hash,
+                &self.styles,
+                &self.delta_styles,
+                &self.locks,
+                &self.cursors,
+                &names,
+                sheet,
+                op,
+            );
+            shift_delta_merges(&self.merges, sheet, op);
+            shift_host_threads(&self.threads, sheet, op);
+        }
+        wm.shift_structural_steps(sheet, steps);
+
+        if !ops.is_empty() {
+            wm.record_ops(ops.iter());
+            if let Some(last_ts) = ops.iter().map(|o| o.ts).max() {
+                self.clock.fetch_max(last_ts, Ordering::AcqRel);
+            }
+            update_host_shared_ops(
+                &self.state,
+                &self.delta,
+                &self.formula_keys,
+                &self.clock,
+                ops.into_iter().map(Arc::new),
+            );
+        }
+
+        if !style_changes.is_empty() {
+            let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+                BTreeMap::new();
+            let mut cleared: Vec<(usize, u32, u32)> = Vec::new();
+            for (sh, r, c, st) in style_changes {
+                if let Some(style) = st {
+                    by_sheet.entry(sh).or_default().push((r, c, style));
+                } else {
+                    cleared.push((sh, r, c));
+                    by_sheet.entry(sh).or_default().push((
+                        r,
+                        c,
+                        sheetcore::style::CellStyle::default_dark(),
+                    ));
+                }
+            }
+            for (sh, items) in by_sheet {
+                update_host_styles(&self.styles, &self.delta_styles, sh, &items);
+                wm.record_styles(sh, &items);
+            }
+            if !cleared.is_empty() {
+                let mut styles = lock_unpoison(&self.styles);
+                let values = Arc::make_mut(&mut styles);
+                for key in cleared {
+                    values.remove_cow(&key);
+                }
+            }
+        }
+
+        if let Some(ax) = axis_styles {
+            wm.record_axis(sheet, &ax);
+        }
+
+        if !merge_changes.is_empty() {
+            let mut merges = lock_unpoison(&self.merges);
+            for (sh, r1, c1, r2, c2, on) in merge_changes {
+                merges.push((sh, r1, c1, r2, c2, on));
+                wm.record_merge(sh, (r1, c1, r2, c2), on);
+            }
+        }
+
+        let (notes, threads) = comment_changes;
+        if !notes.is_empty() || !threads.is_empty() {
+            let mut comments = lock_unpoison(&self.threads);
+            for (sh, r, c, tc) in threads {
+                let key = (sh, r, c);
+                comments.remove(&key);
+                if let Some(thread) = tc {
+                    comments.insert(key, HostComment::Thread(thread));
+                }
+            }
+            for (sh, r, c, note) in notes {
+                let key = (sh, r, c);
+                if !matches!(comments.get(&key), Some(HostComment::Thread(_))) {
+                    if let Some(n) = note {
+                        comments.insert(key, HostComment::Note(n));
+                    } else {
+                        comments.remove(&key);
+                    }
+                }
+            }
+        }
+
+        wm.finalize_structural_barrier()
     }
 
     fn record_sheet_tab_patch_state(
@@ -1980,6 +2256,12 @@ impl CellShiftHost {
                 }
                 if j.used_delete_row_intervals_tx && !caps.supports_peer_eq_meta() {
                     return Err("该房间已使用协作批量删行同步，请升级客户端后加入".into());
+                }
+                if j.used_axis_structural_tx && !caps.supports_peer_eq_meta() {
+                    return Err("该房间已使用新版可撤销行列增删同步，请升级客户端后加入".into());
+                }
+                if j.used_subtotal_tx && !caps.supports_peer_eq_meta() {
+                    return Err("该房间已使用协作分类汇总同步，请升级客户端后加入".into());
                 }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;

@@ -295,6 +295,24 @@ impl SheetApp {
                 self.doc.collab.synced_calc_settings =
                     Some((doc_uid, self.wb.capture_calc_settings()));
             }
+            SheetMetaKind::ExternalLinks { .. } => {
+                let (links, removed) = self.wb.capture_external_links();
+                self.doc.collab.synced_external_links = Some((doc_uid, links, removed));
+            }
+            SheetMetaKind::ExternalSources { .. } => {
+                self.doc.collab.synced_external_sources =
+                    Some((doc_uid, self.wb.capture_external_sources()));
+            }
+            SheetMetaKind::LegacyArrays { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .arrays = Some(sh.arrays.clone());
+                }
+            }
             _ => {}
         }
     }

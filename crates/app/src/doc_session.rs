@@ -393,6 +393,7 @@ pub(crate) struct SharedStructuralMetadata {
     pub(crate) scenarios: Option<sheetcore::sync::ScenarioState>,
     pub(crate) sheet_view: Option<(bool, bool)>,
     pub(crate) outline_pr: Option<(bool, bool, bool)>,
+    pub(crate) arrays: Option<Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>>,
 }
 
 impl SharedStructuralMetadata {
@@ -493,6 +494,22 @@ impl SharedStructuralMetadata {
                 )
             })
     }
+
+    pub(crate) fn covers_arrays(&self, sh: &sheetcore::Sheet) -> bool {
+        self.arrays.as_ref().is_none_or(|a| *a == sh.arrays)
+    }
+}
+
+/// 待确认的跨工作簿（后台协作标签页）移动/复制工作表事务状态，挂在目标标签页的 `DocCollabState` 下，
+/// 确保目标房间确认前绝不删除来源表（零丢数、零新增 `SheetApp` 顶层字段）。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCrossTabSheetMove {
+    pub(crate) tx_id: u64,
+    pub(crate) src_doc_uid: u64,
+    pub(crate) src_sheet_identity: u64,
+    pub(crate) placed_name: String,
+    pub(crate) dst_title: String,
+    pub(crate) copy: bool,
 }
 
 /// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（51 字段）。
@@ -581,6 +598,14 @@ pub(crate) struct DocCollabState {
     pub(crate) synced_wb_protection: Option<(u64, Option<sheetcore::protection::WorkbookProtection>)>,
     pub(crate) synced_calc_settings: Option<(u64, sheetcore::sync::CalcSettings)>,
     pub(crate) synced_open_password_cleared: Option<u64>,
+    pub(crate) synced_external_links: Option<(u64, Vec<sheetcore::xlinks::ExternalBook>, bool)>,
+    pub(crate) synced_external_sources: Option<(u64, Vec<sheetcore::external::Source>)>,
+    /// 跨工作簿移入/复制到本协作标签页的在途请求（目标确认后才消费并删除源表）
+    pub(crate) pending_transfer_move: Option<PendingCrossTabSheetMove>,
+    /// 已获目标房间确认、待工作区收口（如删除来源表与提示状态）的跨标签转移记录
+    pub(crate) completed_transfer_move: Option<PendingCrossTabSheetMove>,
+    /// 目标协作房间拒绝或断线取消跨标签转移时的告警信息 `(动作描述, 拒绝原因)`
+    pub(crate) transfer_move_rejected: Option<(String, String)>,
     /// 宿主为在线访客登记的每成员受保护区域密码解锁授权：`(site, sheet_identity) -> Vec<ProtectedRange>`。
     pub(crate) peer_range_grants: HashMap<(u32, u64), Vec<sheetcore::protection::ProtectedRange>>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
@@ -671,6 +696,11 @@ impl DocCollabState {
             synced_wb_protection: None,
             synced_calc_settings: None,
             synced_open_password_cleared: None,
+            synced_external_links: None,
+            synced_external_sources: None,
+            pending_transfer_move: None,
+            completed_transfer_move: None,
+            transfer_move_rejected: None,
             peer_range_grants: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
