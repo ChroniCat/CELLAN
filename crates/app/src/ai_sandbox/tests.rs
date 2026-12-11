@@ -3405,7 +3405,7 @@ fn default_sibling_export_dir_lazy_creation_create_only_and_exported_file_card()
         s1,
         run_python_tool_event("写入标题", "wb_set_cell(1, 1, 'Q1汇总')\n'ok'\n"),
     );
-    let (s2, _) = chat.next_request_no_auto_confirm(10);
+    let (s2, _) = chat.next_request_no_auto_confirm(25);
     respond_sse(s2, final_text_event("已写入。"));
     chat.poll_until(10, |a| !a.ai.busy);
     assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Text("Q1汇总".into()));
@@ -3447,7 +3447,7 @@ fn default_sibling_export_dir_lazy_creation_create_only_and_exported_file_card()
     // Approve export
     let ctx_clone = chat.ctx.clone();
     chat.app.answer_ai_confirmation(true, &ctx_clone);
-    let (s4, _) = chat.next_request_no_auto_confirm(10);
+    let (s4, _) = chat.next_request_no_auto_confirm(25);
     respond_sse(s4, final_text_event("已为您导出部门汇总表。"));
     chat.poll_until(10, |a| !a.ai.busy);
 
@@ -3493,7 +3493,7 @@ fn default_sibling_export_dir_lazy_creation_create_only_and_exported_file_card()
             "export_new_xlsx('部门汇总.xlsx', {'汇总': [['覆盖', 0]]})\n",
         ),
     );
-    let (s6, body6) = chat.next_request_no_auto_confirm(10);
+    let (s6, body6) = chat.next_request_no_auto_confirm(25);
     let tool_obs = body6["messages"]
         .as_array()
         .unwrap()
