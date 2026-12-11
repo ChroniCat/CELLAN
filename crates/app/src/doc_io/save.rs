@@ -87,7 +87,12 @@ pub(crate) fn receive_host_save_with_receipts(
     // Phase B: After host receipt coverage has been checked and dirty flags cleared,
     // stamp persisted OOXML chart `(part, drawing)` and purge `deleted_charts` on guests
     // so subsequent guest edits/deletes/undos and failover takeovers match the saved `.xlsx`.
+    // Only clear `content_dirty` when the save watermark actually covered this guest's current
+    // state so concurrent post-save edits are never dropped on guest failover.
     if let Some(ooxml) = ooxml_charts.as_ref() {
+        let save_covered = host.is_delegated_collab_client()
+            && !host.io_ref().0.wb.dirty
+            && host.io_ref().0.tasks.saving.is_none();
         let (c, _) = host.io_mut();
         if c.tasks.saving.is_none() && c.net.as_ref().is_some_and(|n| !n.hosting) {
             let doc_uid = *c.doc_uid;
@@ -105,7 +110,7 @@ pub(crate) fn receive_host_save_with_receipts(
                     (sh.identity, ok)
                 })
                 .collect();
-            if c.wb.apply_ooxml_chart_save_receipt(ooxml) {
+            if c.wb.apply_ooxml_chart_save_receipt(ooxml, save_covered) {
                 for sh in &c.wb.sheets {
                     if sh.charts_dirty
                         && pre_covered

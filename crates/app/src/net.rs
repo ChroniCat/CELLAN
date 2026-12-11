@@ -11438,6 +11438,8 @@ fn join_session(
                             if in_initial_snapshot || !shift_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > shift_seq {
                                 shift_seq = seq;
+                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                                 let _ = evt_tx.send(NetEvent::CellShiftCommitted {site,id,phase,first_ts,seq,patch,snapshot:false});
                             }
                         }
@@ -11493,6 +11495,8 @@ fn join_session(
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
+                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_))
                                     || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
                                 {
@@ -11516,6 +11520,8 @@ fn join_session(
                             if in_initial_snapshot || !pivot_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
+                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                                 if patch.changes_sheets() {
                                     shift_seq = shift_seq.max(seq);
                                 }

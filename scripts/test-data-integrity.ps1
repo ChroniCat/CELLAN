@@ -131,7 +131,10 @@ try {
         "canvas_sync::tests::canvas_chart_lifecycle_uid_preservation_post_save_canonicalization_and_undo_redo_delete",
         "canvas_sync::tests::canvas_picture_zero_byte_geometry_zorder_depth_coupling_and_size_caps",
         "canvas_sync::tests::canvas_cell_embed_atomic_forward_undo_redo_protection_and_shared_image_refcount",
-        "canvas_sync::tests::ooxml_chart_save_receipt_and_xlsx_roundtrip_of_guest_created_canvas_objects")
+        "canvas_sync::tests::ooxml_chart_save_receipt_and_xlsx_roundtrip_of_guest_created_canvas_objects",
+        "canvas_sync::tests::ooxml_chart_save_receipt_stale_watermark_preserves_content_dirty_for_failover_save",
+        "canvas_sync::tests::chart_edit_delete_undo_before_save_preserves_edited_title_on_xlsx_save",
+        "cell_shift_patch::overlay::tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -676,6 +679,7 @@ try {
         "collaboration::canvas_object_room_tests::collab_canvas_charts_delegated_save_ooxml_receipt_post_save_delete_undo_and_failover",
         "collaboration::canvas_object_room_tests::collab_canvas_pictures_zero_byte_metadata_combined_delete_embed_dispimg_and_limits",
         "collaboration::canvas_object_room_tests::collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety",
+        "collaboration::canvas_object_room_tests::collab_canvas_stale_watermark_ooxml_chart_receipt_preserves_content_dirty_for_failover",
         "canvas_objects::collab_canvas_ui_tests::remote_mutation_guard_remaps_and_preempts_canvas_focus_and_dialogs",
         "canvas_objects::collab_canvas_ui_tests::collab_canvas_ui_entrypoints_and_protection_guards",
         "ai_agent::turn::room_receipt::tests::canvas_object_receipt_requires_exact_transaction_document_and_connection",

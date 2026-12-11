@@ -1090,3 +1090,167 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
     xls_guest.leave_session();
     xls_host.leave_session();
 }
+
+#[test]
+fn collab_canvas_stale_watermark_ooxml_chart_receipt_preserves_content_dirty_for_failover() {
+    let env = crate::test_env::TestEnv::new("collab-canvas-stale-wm-ooxml");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("stale_chart_room.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_path, &make_chart_workbook()).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+
+    let mut guest_a = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestA");
+    guest_a.join_lock(&info);
+    let mut guest_b =
+        join_invite_guest(3, "GuestB", &info.host, &info.secret, "stale_chart_room.xlsx");
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "initial join for stale-watermark chart receipt test",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+
+    // 1. GuestA creates a new regular chart (`part == ""`, `drawing == ""`).
+    let mut new_chart = sheetcore::chart_write::chart_from_selection(
+        guest_a.wb.sheet(0),
+        &guest_a.wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "初版折线图",
+        ChartKind::Line,
+    );
+    new_chart.anchor = (2, 4, 14, 10);
+    let ins_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &[new_chart],
+        &[],
+        "插入折线图",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(ins_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "new chart converges before host starts save",
+        |p| p.iter().all(|a| a.wb.sheet(0).charts.len() == 1),
+    );
+    assert!(guest_a.wb.sheet(0).charts[0].part.is_empty());
+
+    // 2. Host snapshots save watermark `w1` & produces a real `OoxmlChartSaveReceipt` from disk save
+    //    WITHOUT broadcasting `Msg::Saved` yet (simulating in-flight background host save).
+    let stale_clock = host.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+    let stale_cursor = host.net.as_ref().unwrap().current_watermark_cursor();
+    let save_receipt = sheetcore::xlsx::save_atomic_with_receipt(&shared_path, &host.wb).unwrap();
+    let mut host_snapshot_after_save = host.wb.clone();
+    save_receipt.adopt_document(&mut host_snapshot_after_save, &shared_path, true);
+    let ooxml_receipt = save_receipt
+        .ooxml_chart_save_receipt(&host_snapshot_after_save)
+        .expect("persisted new chart must emit OoxmlChartSaveReceipt");
+    let assigned_part = ooxml_receipt.assigned_parts[0].2.clone();
+    let assigned_drawing = ooxml_receipt.assigned_parts[0].3.clone();
+    assert!(!assigned_part.is_empty() && !assigned_drawing.is_empty());
+
+    // 3. Concurrent post-save edit arrives BEFORE the stale `Msg::Saved` reaches GuestA!
+    let mut edited = guest_a.wb.sheet(0).charts.to_vec();
+    edited[0].title = "并发新标题".into();
+    edited[0].content_dirty = true;
+    let edit_patch = CanvasObjectsPatch::prepare_charts(
+        &guest_a.wb,
+        0,
+        &edited,
+        &guest_a.wb.sheet(0).deleted_charts,
+        "并发修改图表标题",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(edit_patch).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "concurrent post-save chart edit advances watermark beyond w1",
+        |p| p.iter().all(|a| a.wb.sheet(0).charts[0].title == "并发新标题"),
+    );
+    assert!(guest_a.wb.sheet(0).charts[0].content_dirty);
+
+    // 4. Now the stale-watermark `Msg::Saved` (`w1 < w2`) arrives on GuestA!
+    //    It MUST backfill `(part, drawing)` AND keep `wb.dirty`, `charts_dirty`, AND `content_dirty == true`!
+    host.net
+        .as_ref()
+        .unwrap()
+        .notify_saved_receipt_with_receipts(stale_clock, stale_cursor, None, Some(ooxml_receipt));
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "stale Msg::Saved backfills (part, drawing) onto GuestA",
+        |p| {
+            p[1].wb.sheet(0).charts[0].part == assigned_part
+                && p[1].wb.sheet(0).charts[0].drawing == assigned_drawing
+        },
+    );
+    assert!(
+        guest_a.wb.dirty,
+        "stale watermark Msg::Saved must NOT clear guest wb.dirty"
+    );
+    assert!(
+        guest_a.wb.sheet(0).charts_dirty,
+        "stale watermark Msg::Saved must NOT clear guest charts_dirty"
+    );
+    assert!(
+        guest_a.wb.sheet(0).charts[0].content_dirty,
+        "stale watermark Msg::Saved must preserve content_dirty=true for concurrent post-save chart edit"
+    );
+    assert!(
+        guest_a.host_receipt_covers_workbook(),
+        "lockstep synced_structural_meta.charts must keep delegated save coverage intact"
+    );
+
+    // 5. Verify both failover Save As from GuestA AND invite-code GuestB Save As persist `"并发新标题"`
+    //    with zero duplicate charts!
+    let guest_a_copy = env.path("guest_a_failover_copy.xlsx");
+    sheetcore::xlsx::save_atomic(&guest_a_copy, &guest_a.wb).unwrap();
+    let reloaded_a = sheetcore::xlsx::load(&guest_a_copy).unwrap();
+    assert_eq!(reloaded_a.sheet(0).charts.len(), 1);
+    assert_eq!(
+        reloaded_a.sheet(0).charts[0].title,
+        "并发新标题",
+        "guest failover save must write concurrent post-save chart edit instead of dropping it"
+    );
+
+    let invite_copy = env.path("guest_b_invite_save_as.xlsx");
+    sheetcore::xlsx::save_atomic(&invite_copy, &guest_b.wb).unwrap();
+    let reloaded_b = sheetcore::xlsx::load(&invite_copy).unwrap();
+    assert_eq!(reloaded_b.sheet(0).charts.len(), 1);
+    assert_eq!(
+        reloaded_b.sheet(0).charts[0].title,
+        "并发新标题",
+        "invite guest fresh_base Save As must preserve remote-persisted charts"
+    );
+
+    // 6. Fresh delegated save at current watermark clears dirty & charts_dirty cleanly on GuestA!
+    save_receipt.adopt_document(&mut host.wb, &shared_path, true);
+    host.wb.dirty = true;
+    host.wb.sheet_mut(0).charts_dirty = true;
+    host.wb.sheet_mut(0).charts[0].content_dirty = true;
+    guest_a.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest_a, &mut guest_b],
+        "fresh delegated save clears dirty and charts_dirty on GuestA",
+        |p| {
+            p[0].tasks.saving.is_none()
+                && !p[0].wb.dirty
+                && !p[1].wb.dirty
+                && !p[1].wb.sheet(0).charts_dirty
+        },
+    );
+    let reloaded_shared = sheetcore::xlsx::load(&shared_path).unwrap();
+    assert_eq!(reloaded_shared.sheet(0).charts.len(), 1);
+    assert_eq!(reloaded_shared.sheet(0).charts[0].title, "并发新标题");
+
+    guest_b.leave_session();
+    guest_a.leave_session();
+    host.leave_session();
+}
