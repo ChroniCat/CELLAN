@@ -1,0 +1,119 @@
+﻿# Offline synthetic decision tests. No GitHub calls, signing or product data.
+#requires -Version 5.1
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+
+function Assert-ReportTest($Condition, [string]$Message) {
+    if (!$Condition) { throw "Performance test failed: $Message" }
+}
+function Assert-ReportFailure([scriptblock]$Action, [string]$Expected) {
+    try { & $Action | Out-Null } catch {
+        if ($_.Exception.Message -notlike "*$Expected*") { throw }
+        return
+    }
+    throw "Expected failure: $Expected"
+}
+foreach ($path in 'Cargo.toml','crates/app/src/main.rs','crates/core/src/model.rs','vendor/x','scripts/verify-main.ps1',
+    'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
+    Assert-ReportTest (Test-CellanPerformanceImpact @('README.md',$path)) $path
+}
+Assert-ReportTest (!(Test-CellanPerformanceImpact @('AGENTS.md','docs/performance-governance.md'))) 'documentation only'
+$legacy = Read-CellanPerformanceReference (Join-Path $PSScriptRoot '..\docs\architecture-baseline-m0.json')
+Assert-ReportTest ($legacy.commit -eq '0ff7ad5ee6ed82fcf544fd2df945c4bcbdaf9fab') 'actual performance baseline'
+Assert-ReportTest (@($legacy.metrics.PSObject.Properties).Count -eq 51) 'wave metric count'
+
+Assert-CellanReferenceCoverage $legacy -WaveOnly
+Assert-ReportFailure { Assert-CellanReferenceCoverage $legacy } 'Missing required reference metric shared.'
+Assert-ReportTest (@(Get-CellanRequiredMetricNames).Count -eq 65) 'required metrics'
+
+$machine = [pscustomobject]@{ id=('f' * 64); cpu='Test'; ram_gib=16; os='Test'; rustc='compiler'; build='test' }
+$other = [pscustomobject]@{ id=('e' * 64) }
+$commit = 'a' * 40
+$base = [pscustomobject]@{ commit=('b' * 40); environment=$machine; metrics=[pscustomobject]@{
+    'example.ms'=100; 'example.small_ms'=0.5; 'example.zero_ms'=0; 'shared.rss_peak_mb'=100; 'example.rss_delta_mb'=-5
+}}
+$rule = [pscustomobject]@{ environment=$machine.id; commit=$base.commit; metrics=@('example.ms') }
+function New-Sample([double]$Time, [double]$Memory = 100) {
+    [pscustomobject]@{
+        index=1; metrics=[pscustomobject]@{
+            'example.ms'=$Time; 'example.small_ms'=4; 'example.zero_ms'=2; 'shared.rss_peak_mb'=$Memory; 'example.rss_delta_mb'=4
+        }
+        shared=[pscustomobject]@{join_peak_ms=2; pairs=12; frames=24; gt50=0; frame_peak_ms=5; frame_p95_ms=3; converge_p95_ms=5; rss_peak_mb=$Memory}
+    }
+}
+$normal = New-Sample 110 115
+$slow = New-Sample 111
+$fast = New-Sample 90
+$ok = New-CellanPerformanceReport $commit $false $machine @($normal) $base $base
+Assert-ReportTest ($ok.verdict -ceq 'GO' -and $ok.comparisons.fixed.compared -eq 2) 'exact thresholds'
+Assert-ReportTest ($ok.comparisons.fixed.rows.state -contains 'SMALL' -and $ok.comparisons.fixed.rows.state -contains 'NONPOSITIVE') 'invalid divisors'
+$warn = New-CellanPerformanceReport $commit $false $machine @((New-Sample 111 116)) $base $null
+Assert-ReportTest ($warn.verdict -ceq 'GO_WITH_WARNINGS' -and !$warn.needs_confirmation -and $warn.comparisons.fixed.warnings -eq 2) 'uncalibrated warnings'
+Assert-ReportTest ($warn.comparisons.stable.unverified -eq 5) 'missing previous release'
+$diff = New-CellanPerformanceReport $commit $false $other @($slow) $base $base @($rule)
+Assert-ReportTest ($diff.comparisons.fixed.compared -eq 0 -and $diff.comparisons.fixed.unverified -eq 5 -and !$diff.needs_confirmation) 'different hardware'
+$first = New-CellanPerformanceReport $commit $false $machine @($slow) $base $base @($rule)
+Assert-ReportTest ($first.needs_confirmation) 'repeat first calibrated outlier'
+$noise = New-CellanPerformanceReport $commit $false $machine @($slow,$fast,$slow) $base $base @($rule)
+Assert-ReportTest ($noise.verdict -ceq 'GO_WITH_WARNINGS' -and !$noise.needs_confirmation) 'non-reproducible outlier'
+$failed = New-CellanPerformanceReport $commit $false $machine @($slow,(New-Sample 116),(New-Sample 119)) $base $base @($rule)
+Assert-ReportTest ($failed.verdict -ceq 'NO-GO' -and $failed.metrics.'example.ms' -eq 116) 'three confirmed samples'
+$transient = New-CellanPerformanceReport $commit $false $machine @($slow,$fast,$fast) $base $null @($rule)
+Assert-ReportTest ($transient.comparisons.fixed.transient -eq 1 -and $transient.comparisons.fixed.rows[0].state -eq 'TRANSIENT') 'preserve initial outlier'
+$base.metrics.'example.ms' = 1.20
+$edge = New-Sample 1.32
+$above = New-Sample 1.321
+$exact = New-CellanPerformanceReport $commit $false $machine @($edge,$edge,$edge) $base $base @($rule)
+Assert-ReportTest ($exact.verdict -eq 'GO' -and $exact.comparisons.fixed.rows[0].change_pct -eq 10) 'fractional threshold equality'
+$justAbove = New-CellanPerformanceReport $commit $false $machine @($above,$above,$above) $base $base @($rule)
+Assert-ReportTest ($justAbove.verdict -eq 'NO-GO') 'fractional threshold exceeded'
+$base.metrics.'example.ms' = 100
+$missing = New-Sample 100
+$missing.metrics.PSObject.Properties.Remove('example.ms')
+Assert-ReportFailure { New-CellanPerformanceReport $commit $false $machine @($missing) $base $base @($rule) } 'Missing calibrated'
+Assert-ReportFailure { Get-CellanMedianMetrics @($normal,$normal,$missing) } 'inventory changed'
+
+$root = Join-Path $PSScriptRoot ('..\target\perf-report-test-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($root)
+function Get-CellanPerformanceRoot([string]$Repo) { return $Repo }
+$calibration = Join-Path $root 'calibration.json'
+function Write-TestRules($Rules) {
+    [IO.File]::WriteAllText($calibration, (@{schema_version=1;rules=$Rules} | ConvertTo-Json -Depth 5))
+}
+Write-TestRules @()
+Assert-ReportTest (@(Read-CellanCalibrations $calibration).Count -eq 0) 'no calibration'
+Write-TestRules @($rule)
+Assert-ReportFailure { Read-CellanCalibrations $calibration } 'Unknown calibration metric'
+$rule.metrics = @('shared.frame_p95_ms')
+Write-TestRules @($rule)
+Assert-ReportTest (@(Read-CellanCalibrations $calibration).Count -eq 1) 'valid calibration'
+Write-TestRules @($rule,$rule)
+Assert-ReportFailure { Read-CellanCalibrations $calibration } 'Duplicate calibration'
+$rule.environment = 'any'
+Write-TestRules @($rule)
+Assert-ReportFailure { Read-CellanCalibrations $calibration } 'Invalid performance calibration rule'
+
+$summary = Join-Path $root 'report.json'
+Write-CellanPerformanceReport $failed $root
+Assert-ReportFailure { Read-CellanPerformanceReference $summary } 'Unsuccessful'
+Write-CellanPerformanceReport $ok $root
+$roundtrip = Read-CellanPerformanceReference $summary
+Assert-ReportTest ($roundtrip.commit -ceq $commit -and $roundtrip.metrics.'example.ms' -eq 110) 'JSON roundtrip'
+Assert-ReportTest ((Get-Content -LiteralPath (Join-Path $root 'report.md') -Raw -Encoding UTF8) -match 'example.ms') 'Markdown report'
+Assert-ReportFailure { Save-CellanReleasePerformance $root $commit $summary } 'Missing required reference metric'
+$complete = $legacy.metrics
+foreach ($key in (Get-CellanSharedMetricNames)) { $complete | Add-Member -NotePropertyName "shared.$key" -NotePropertyValue 5 }
+$roundtrip.metrics = $complete
+$roundtrip.runs[0].metrics = $complete
+[IO.File]::WriteAllText($summary, ($roundtrip | ConvertTo-Json -Depth 10))
+Assert-ReportFailure { Save-CellanReleasePerformance $root $base.commit $summary } 'Publication and performance report differ'
+Save-CellanReleasePerformance $root $commit $summary
+Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'unpublished measurement not selected'
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'dist\CELLAN'))
+$archive = Join-Path $root 'dist\CELLAN\版本.txt'
+[IO.File]::WriteAllText($archive, "Git: $commit`n")
+Assert-ReportTest ((Get-CellanPreviousRelease $root).commit -ceq $commit) 'select by archived commit'
+[IO.File]::WriteAllText($archive, "Git: $($base.commit)`n")
+Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'do not select another version'
+Write-Host "Performance report checks passed ($($PSVersionTable.PSVersion))"

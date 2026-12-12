@@ -1,10 +1,20 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 
-use sheetcore::formula::{
-    self,
-    deps::{Deps, OpenRecalc},
-};
+fn wait_for_open<T>(rx: &Receiver<T>, cancel: &AtomicBool) -> Option<T> {
+    while !cancel.load(Ordering::Relaxed) {
+        match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(value) => return Some(value),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
+}
+
+use sheetcore::formula::deps::{Deps, OpenRecalc};
 use sheetcore::{Workbook, xlsx::LoadDiag};
 
 use super::{OpenAuxData, OpenMsg};
@@ -13,28 +23,26 @@ use super::{OpenAuxData, OpenMsg};
 /// Large nested formulas can exhaust the default Windows worker stack in debug
 /// builds. Use the same headroom as the native workbook acceptance probe.
 pub(super) fn spawn_calculation(
+    book: crate::recalc_sched::BookJob,
     on_error: Sender<OpenMsg>,
     job: impl FnOnce() + Send + 'static,
 ) {
-    if let Err(err) = crate::recalc_sched::calc_worker_pool().submit(job) {
+    if let Err(err) = crate::recalc_sched::calc_worker_pool().submit_for_book(book, job) {
         let _ = on_error.send(OpenMsg::Failed(format!("无法启动工作簿计算线程：{err}")));
     }
 }
 
-fn calculate_with_open_inputs(
-    wb: &mut Workbook,
-    inputs: Vec<sheetcore::xlinks::ExternalBook>,
-    calculate: impl FnOnce(&mut Workbook),
-) {
-    if inputs.is_empty() {
-        calculate(wb);
-        return;
-    }
-    // These are cache entries from the original BIFF8 records, not live links to publish
-    // to the grid, refresh from disk, or include in a later save.
-    let original = std::mem::replace(&mut wb.links, inputs);
-    calculate(wb);
-    wb.links = original;
+/// Resolve link policy on the private loading snapshot, never on a displayed document.
+fn prepare_open_links(mut snapshot: Workbook, preserved: bool) -> (Workbook, bool, bool) {
+    let (current, untrusted) = if snapshot.links.is_empty() {
+        (true, false)
+    } else if preserved {
+        (true, sheetcore::xlinks::has_untrusted_auto_links(&snapshot))
+    } else {
+        let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut snapshot);
+        (report.failed.is_empty() && changed.is_empty() && skipped == 0, skipped > 0)
+    };
+    (snapshot, current, untrusted)
 }
 
 /// The file hash runs alongside parsing. Once ready, reuse that same thread
@@ -67,12 +75,17 @@ impl OpenIoWorker {
         wait: bool,
         path: &Path,
         late: Sender<(PathBuf, String)>,
+        cancel: &AtomicBool,
     ) -> (String, Option<Self>) {
         if !needed {
             return (String::new(), None);
         }
         let hash = if wait {
-            self.ready.recv().ok()
+            let hash = wait_for_open(&self.ready, cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return (String::new(), None);
+            }
+            hash
         } else {
             self.ready.try_recv().ok()
         };
@@ -89,9 +102,9 @@ impl OpenIoWorker {
         (String::new(), None)
     }
 
-    fn submit(self, cfg: OpenAuxConfig, wb: Option<Workbook>) -> std::thread::JoinHandle<()> {
+    fn submit(self, cfg: OpenAuxConfig, wb: Option<Workbook>, cancel: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         // Only called after receiving a hash, while the worker waits for this job.
-        if let Err(unsent) = self.next.send(Box::new(move |_| run_open_aux(cfg, wb))) {
+        if let Err(unsent) = self.next.send(Box::new(move |_| run_open_aux(cfg, wb, &cancel))) {
             (unsent.0)(String::new());
         }
         self.handle
@@ -113,7 +126,7 @@ mod tests {
             id_tx.send(std::thread::current().id()).unwrap();
             "ready".into()
         });
-        let (hash, worker) = worker.resolve(true, true, &env.path("a.xlsx"), late);
+        let (hash, worker) = worker.resolve(true, true, &env.path("a.xlsx"), late, &false.into());
         assert_eq!(hash, "ready");
         let worker = worker.unwrap();
         assert_eq!(worker.handle.thread().id(), id_rx.recv().unwrap());
@@ -128,9 +141,33 @@ mod tests {
             views_key: String::new(),
             legacy_rev: false,
         };
-        worker.submit(cfg, None).join().unwrap();
+        worker.submit(cfg, None, Arc::default()).join().unwrap();
         assert!(results.try_recv().is_ok());
         assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_book_releases_shared_open_slot_before_hash_finishes() {
+        let env = crate::test_env::TestEnv::new("cancel-shared-open-hash");
+        let (release, wait) = channel::<()>();
+        let (late, updates) = channel();
+        let (done, result) = channel();
+        let book = crate::recalc_sched::BookSchedule::default();
+        let cancel = book.open_cancel.clone();
+        let path = env.path("shared.xlsx");
+        let io = OpenIoWorker::start(move || {
+            let _ = wait.recv();
+            "old".into()
+        });
+        let worker = std::thread::spawn(move || {
+            let (hash, io) = io.resolve(true, true, &path, late, &cancel);
+            done.send((hash, io.is_none())).unwrap();
+        });
+        drop(book);
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), (String::new(), true));
+        drop(release);
+        worker.join().unwrap();
+        assert!(matches!(updates.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected)));
     }
 
     #[test]
@@ -167,6 +204,45 @@ mod tests {
     }
 
     #[test]
+    fn closing_after_first_paint_suppresses_late_open_results() {
+        let env = crate::test_env::TestEnv::new("close-after-first-paint");
+        for formula in [false, true] {
+            let (release, wait) = channel();
+            let (aux_tx, _aux_rx) = channel();
+            let (tx, rx) = channel();
+            let cfg = OpenAuxConfig {
+                aux_tx,
+                revision_barrier: crate::RevisionBarrier(Some(wait)),
+                worker: None,
+                path: Some(env.path("book.xlsx")),
+                my_pubkey: None,
+                protected: false,
+                views_key: String::new(),
+                legacy_rev: false,
+            };
+            let book = crate::recalc_sched::BookSchedule::default();
+            let cancel = book.open_cancel.clone();
+            let worker = std::thread::spawn(move || {
+                let mut wb = Workbook::new_blank();
+                if formula {
+                    wb.sheets[0].set(0, 1, sheetcore::Cell {
+                        value: sheetcore::Value::Empty, formula: Some("=A1+1".into()),
+                    });
+                }
+                finish_open_with_aux_xlinks(
+                    &tx, wb, LoadDiag::default(), String::new(), Some(cfg), None, &cancel,
+                );
+            });
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(OpenMsg::Loaded(..))));
+            drop(book);
+            // Do not release the revision writer until the calculation slot is free.
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected)));
+            worker.join().unwrap();
+            drop(release);
+        }
+    }
+
+    #[test]
     fn early_hash_waits_for_loaded_even_when_reopening_the_same_path() {
         let env = crate::test_env::TestEnv::new("open-hash-order");
         let mut wb = Workbook::new_blank();
@@ -199,7 +275,7 @@ mod tests {
                 release.recv_timeout(Duration::from_secs(5)).unwrap();
                 "late".into()
             });
-            let (hash, worker) = worker.resolve(needed, false, &path, late);
+            let (hash, worker) = worker.resolve(needed, false, &path, late, &false.into());
             assert!(hash.is_empty() && worker.is_none());
             send.send(()).unwrap();
             let result = updates.recv_timeout(Duration::from_secs(5));
@@ -250,7 +326,8 @@ pub(super) fn diag_allows_cached_open(diag: &LoadDiag) -> bool {
         })
 }
 
-fn run_open_aux(cfg: OpenAuxConfig, wb_aux: Option<Workbook>) {
+fn run_open_aux(cfg: OpenAuxConfig, wb_aux: Option<Workbook>, cancel: &AtomicBool) {
+    if cancel.load(Ordering::Relaxed) { return; }
     let (my_pk, audit_verification) = if let Some(wb_aux) = wb_aux {
         let my_pk = cfg.my_pubkey.or_else(|| {
             crate::audit_store::load_or_create_device_keypair()
@@ -267,13 +344,17 @@ fn run_open_aux(cfg: OpenAuxConfig, wb_aux: Option<Workbook>) {
     } else {
         (cfg.my_pubkey, None)
     };
+    if cancel.load(Ordering::Relaxed) { return; }
     let recent_paths = cfg.path.as_deref().map(|p| {
         crate::recent::touch(p);
         crate::recent::load()
     });
     let revisions = if !cfg.protected {
         // Parsing, first paint and audit verification may overlap the log writer.
-        cfg.revision_barrier.wait();
+        if let Some(ack) = cfg.revision_barrier.0 {
+            let _ = wait_for_open(&ack, cancel);
+            if cancel.load(Ordering::Relaxed) { return; }
+        }
         cfg.path
             .as_deref()
             .map(|p| {
@@ -287,6 +368,7 @@ fn run_open_aux(cfg: OpenAuxConfig, wb_aux: Option<Workbook>) {
     } else {
         Vec::new()
     };
+    if cancel.load(Ordering::Relaxed) { return; }
     let views = crate::ui_prefs::load_views(&cfg.views_key);
     let _ = cfg.aux_tx.send(OpenAuxData {
         audit_verification,
@@ -332,7 +414,7 @@ pub(super) fn finish_open_with_aux(
     hash: String,
     aux: Option<OpenAuxConfig>,
 ) {
-    finish_open_with_aux_xlinks(tx, wb, diag, hash, aux, None);
+    finish_open_with_aux_xlinks(tx, wb, diag, hash, aux, None, &Arc::default());
 }
 
 pub(super) fn finish_open_with_aux_xlinks(
@@ -342,7 +424,11 @@ pub(super) fn finish_open_with_aux_xlinks(
     hash: String,
     aux: Option<OpenAuxConfig>,
     untrusted_xlinks: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    cancel: &Arc<AtomicBool>,
 ) {
+    // LoadControl is disarmed at first paint. The document still owns the remaining work.
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    if cancelled() { return; }
     let has_formulas = wb.sheets.iter().any(|s| s.has_formulas());
     let preserved_references = sheetcore::xlsx::is_preserved_biff_reference_warning(&wb, &diag);
     let cache = &diag.open_formula_cache;
@@ -391,8 +477,9 @@ pub(super) fn finish_open_with_aux_xlinks(
             return;
         }
         if let Some(cfg) = aux {
-            run_open_aux(cfg, None);
+            run_open_aux(cfg, None, cancel);
         }
+        if cancelled() { return; }
         let _ = tx.send(OpenMsg::DepsReady(deps, Vec::new()));
         return;
     }
@@ -416,49 +503,46 @@ pub(super) fn finish_open_with_aux_xlinks(
     // watermark, skip cloning `wb` and loading DPAPI keypairs.
     let mut aux_guard = JoinOnDrop(aux.map(|mut cfg| {
         let wb_aux = (!skip_audit_verify).then(|| wb.clone());
+        let cancel = cancel.clone();
         match cfg.worker.take() {
-            Some(worker) => worker.submit(cfg, wb_aux),
-            None => std::thread::spawn(move || run_open_aux(cfg, wb_aux)),
+            Some(worker) => worker.submit(cfg, wb_aux, cancel),
+            None => std::thread::spawn(move || run_open_aux(cfg, wb_aux, &cancel)),
         }
     }));
 
+    if cancelled() { return; }
     // The external references in a retained BIFF8 file are opened offline.
-    let mut has_untrusted_xlinks = false;
-    let links_current = if wb.links.is_empty() {
-        true
-    } else if preserved_references {
-        has_untrusted_xlinks = sheetcore::xlinks::has_untrusted_auto_links(&wb);
-        true
-    } else {
-        let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut wb);
-        has_untrusted_xlinks = skipped > 0;
-        report.failed.is_empty() && changed.is_empty() && skipped == 0
-    };
+    let (wb, links_current, has_untrusted_xlinks) = prepare_open_links(wb, preserved_references);
     if let Some(flag) = untrusted_xlinks.as_ref() {
         flag.store(
             if has_untrusted_xlinks { 2 } else { 1 },
             std::sync::atomic::Ordering::Release,
         );
     }
+    if cancelled() { return; }
     if !automatic {
-        let deps = Box::new(Deps::build(&wb));
+        let Some(graph) = Deps::build_cancellable(&wb, cancel) else { return };
+        let deps = Box::new(graph);
         aux_guard.join_now();
+        if cancelled() { return; }
         let _ = tx.send(OpenMsg::DepsReady(deps, wb.links));
         return;
     }
 
     if can_check_cache && links_current {
         let (mut deps, plan) = Deps::plan_loaded_formula_cache(&wb, dirty);
+        if cancelled() { return; }
         match plan {
             OpenRecalc::Reuse => {
                 aux_guard.join_now();
+                if cancelled() { return; }
                 let _ = tx.send(OpenMsg::DepsReady(Box::new(deps), wb.links));
                 return;
             }
             OpenRecalc::Dirty(seeds) => {
-                calculate_with_open_inputs(&mut wb, offline_inputs, |wb| {
-                    formula::recalc_dirty(wb, &deps, &seeds);
-                });
+                let Some(wb) = crate::recalc_sched::calculate_open_snapshot(
+                    wb, offline_inputs, Some((&deps, &seeds)), cancel,
+                ) else { return };
                 // A scalar cached on disk can spill once its input is updated.
                 for (si, sheet) in wb.sheets.iter().enumerate() {
                     for anchor in sheet.spill_shapes.keys() {
@@ -467,14 +551,18 @@ pub(super) fn finish_open_with_aux_xlinks(
                 }
                 deps.mark_computed_baseline(&wb);
                 aux_guard.join_now();
+                if cancelled() { return; }
                 let _ = tx.send(OpenMsg::Recalced(Box::new(wb), Box::new(deps)));
                 return;
             }
             OpenRecalc::Full => {}
         }
     }
-    calculate_with_open_inputs(&mut wb, offline_inputs, formula::recalc_all);
-    let deps = Deps::build_after_recalc(&wb);
+    let Some(wb) = crate::recalc_sched::calculate_open_snapshot(
+        wb, offline_inputs, None, cancel,
+    ) else { return };
+    let Some(deps) = Deps::build_after_recalc_cancellable(&wb, cancel) else { return };
     aux_guard.join_now();
+    if cancelled() { return; }
     let _ = tx.send(OpenMsg::Recalced(Box::new(wb), Box::new(deps)));
 }

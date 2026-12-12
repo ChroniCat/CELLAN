@@ -315,7 +315,7 @@ fn drain_doc_collab_outbox(
     outbox: &mut collab_outbox::CollabOutbox,
     net: Option<&net::Net>,
     room_lost: bool,
-    budget: Option<usize>,
+    frame: Option<(usize, usize)>,
     deadline: Option<std::time::Instant>,
 ) -> DrainStepReport {
     if outbox.is_empty() {
@@ -343,6 +343,11 @@ fn drain_doc_collab_outbox(
             ..DrainStepReport::default()
         };
     }
+    // drain_matching may send one whole style head over the room's share,
+    // but only if it still fits the window. Preserve its rejoin baseline.
+    let budget = frame.map(|(share, remaining)| {
+        if outbox.first_frame_cost(doc_uid, &session_id) > remaining { 0 } else { share }
+    });
     outbox.drain_matching(doc_uid, &session_id, budget, |payload| {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err(payload);
@@ -487,30 +492,67 @@ impl SheetApp {
         }
     }
 
-    /// 按每帧预算（`COLLAB_OUTBOX_FRAME_BUDGET = 8_192` 条 op）排空当前及后台挂起文档的 `CollabOutbox`。
-    /// 仅发送提交点已签发单调 Lamport `ts` 的不可变分片，绝不重新读取工作簿或补签时间戳。
-    pub(crate) fn drain_collab_outbox_frame(&mut self) -> DrainStepReport {
-        let active_report = drain_doc_collab_outbox(
+    // Immediate delivery belongs only to the committing document. Do not give
+    // unrelated parked tabs another full pass on every foreground keystroke.
+    pub(crate) fn drain_committed_outbox(&mut self) {
+        self.drain_current_outbox(COLLAB_OUTBOX_FRAME_BUDGET);
+    }
+
+    fn drain_current_outbox(&mut self, share: usize) -> DrainStepReport {
+        drain_doc_collab_outbox(
             self.doc_uid,
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
-            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            Some((share, COLLAB_OUTBOX_FRAME_BUDGET)),
             None,
-        );
-        for tab in &mut self.workspace.tabs {
-            if let TabSlot::Parked(doc) = tab {
-                if !doc.state.collab.outbox.is_empty() {
-                    let _ = drain_doc_collab_outbox(
-                        doc.core.doc_uid,
-                        &mut doc.state.collab.outbox,
-                        doc.core.net.as_ref(),
-                        doc.state.collab.room_lost,
-                        Some(COLLAB_OUTBOX_FRAME_BUDGET),
-                        None,
-                    );
-                }
+        )
+    }
+
+    /// One outbound allowance per window pass. Reserve half for the foreground
+    /// under contention and give any unused operations back to the parked rooms.
+    /// 仅发送提交点已签发单调 Lamport `ts` 的不可变分片，绝不重新读取工作簿或补签时间戳。
+    pub(crate) fn drain_collab_outbox_frame(&mut self) -> DrainStepReport {
+        let mut parked = Vec::new();
+        for (idx, tab) in self.workspace.tabs.iter_mut().enumerate() {
+            let TabSlot::Parked(doc) = tab else { continue };
+            let state = &mut doc.state.collab;
+            if state.outbox.is_empty() { continue; }
+            let Some(net) = doc.core.net.as_ref() else {
+                // Same stale-session cleanup as drain_doc_collab_outbox.
+                state.outbox.clear();
+                continue;
+            };
+            if !state.room_lost && net.is_live() && net.alive_flag().load(Ordering::Acquire)
+                && (net.hosting || !state.outbox.waiting_for_welcome(&net.outbox_session_id()))
+            {
+                parked.push(idx);
             }
+        }
+        let mut remaining = COLLAB_OUTBOX_FRAME_BUDGET;
+        let active_budget = if parked.is_empty() { remaining } else { remaining / 2 };
+        let active_report = self.drain_current_outbox(active_budget);
+        remaining -= active_report.dispatched_ops;
+        let count = parked.len();
+        if count > 1 {
+            // The first room can always send a maximum-sized style chunk.
+            let start = self.doc.collab.parked_outbox_turn % count;
+            parked.rotate_left(start);
+            self.doc.collab.parked_outbox_turn = (start + 1) % count;
+        }
+        for (i, idx) in parked.into_iter().enumerate() {
+            if remaining == 0 { break; }
+            let TabSlot::Parked(doc) = &mut self.workspace.tabs[idx] else { continue };
+            let share = remaining.div_ceil(count - i);
+            let sent = drain_doc_collab_outbox(
+                doc.core.doc_uid,
+                &mut doc.state.collab.outbox,
+                doc.core.net.as_ref(),
+                doc.state.collab.room_lost,
+                Some((share, remaining)),
+                None,
+            );
+            remaining -= sent.dispatched_ops;
         }
         active_report
     }
@@ -2728,6 +2770,104 @@ mod collab_outbox_session_tests {
         Cell {
             value: Value::Text(s.into()),
             formula: None,
+        }
+    }
+
+    fn three_outboxes(ctx: &egui::Context) -> SheetApp {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        for site in 1..=3 {
+            if site != 1 { app.new_document(); }
+            app.net = Some(net::host_for_test(site, "host", "outbox", "pw").0);
+            app.doc.collab.peer = Some(sheetcore::sync::Peer::new(site));
+        }
+        app
+    }
+
+    fn queue_cells(state: &mut doc_session::DocCollabState, uid: u64, net: &net::Net, count: usize) {
+        let peer = state.peer.as_mut().unwrap();
+        let cell = Cell { value: Value::Number(1.0), formula: None };
+        let ops = (0..count as u32).map(|r| peer.local_set_shared(0, r, 0, &cell)).collect();
+        state.outbox.enqueue_cells(uid, &net.outbox_session_id(), ops);
+    }
+
+    #[test]
+    fn outbox_frame_shares_one_budget_and_skips_disconnected_rooms() {
+        let _env = TestEnv::new("outbox-multi-budget");
+        let ctx = egui::Context::default();
+        let mut app = three_outboxes(&ctx);
+        let limit = COLLAB_OUTBOX_FRAME_BUDGET;
+        for tab in &mut app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            queue_cells(&mut doc.state.collab, doc.core.doc_uid, doc.core.net.as_ref().unwrap(), limit / 2);
+        }
+        app.enqueue_collab_cell_ops(&[(0, 0, 0)]);
+        assert_eq!(app.doc.collab.outbox.dispatched_cell_log().len(), 1);
+        for tab in &app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            assert_eq!(doc.state.collab.outbox.pending_ops(), limit / 2);
+        }
+        queue_cells(&mut app.doc.collab, app.doc_uid, app.net.as_ref().unwrap(), limit + limit / 2);
+        // Drive the real phase. A duplicate drain after poll_find_scan would
+        // incorrectly use a second allowance even with no find job.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            crate::frame_pipeline::FramePipelineHost::run_phase2_chart_and_find_scan(&mut app, ctx);
+        });
+        app.find.find = "no matching cell".into();
+        app.start_replace_scan();
+        assert!(app.find_jobs.find_scan.is_none());
+        assert_eq!(app.doc.collab.outbox.pending_ops(), limit);
+        for tab in &mut app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            assert_eq!(doc.state.collab.outbox.pending_ops(), limit / 4);
+            doc.state.collab.room_lost = true;
+        }
+        assert_eq!(app.drain_collab_outbox_frame().dispatched_ops, limit);
+        for tab in &mut app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            assert_eq!(doc.state.collab.outbox.pending_ops(), limit / 4);
+            doc.state.collab.room_lost = false;
+        }
+        app.drain_collab_outbox_frame();
+        for tab in &app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            let log = doc.state.collab.outbox.dispatched_cell_log();
+            assert_eq!(log.len(), limit / 2);
+            assert!(log.windows(2).all(|ops| ops[0].4 < ops[1].4));
+        }
+    }
+
+    #[test]
+    fn outbox_rotates_whole_style_chunks_without_overtaking() {
+        let _env = TestEnv::new("outbox-style-share");
+        let mut app = three_outboxes(&egui::Context::default());
+        let chunk = sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS;
+        assert_eq!(chunk * 2, COLLAB_OUTBOX_FRAME_BUDGET);
+        queue_cells(&mut app.doc.collab, app.doc_uid, app.net.as_ref().unwrap(), 4 * chunk);
+        for (idx, tab) in app.workspace.tabs[..2].iter_mut().enumerate() {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            let uid = doc.core.doc_uid;
+            let net = doc.core.net.as_ref().unwrap();
+            let state = &mut doc.state.collab;
+            if idx == 0 {
+                queue_cells(state, uid, net, chunk / 2);
+            } else {
+                // This stale chunk must not hide the true cost of the first valid payload.
+                queue_cells(state, uid + 100, net, 1);
+            }
+            let styles = (0..chunk as u32).map(|row| (row, 1, Default::default())).collect();
+            state.outbox.enqueue_styles(uid, &net.outbox_session_id(), 0, styles);
+            if idx == 1 { queue_cells(state, uid, net, 1); }
+        }
+        // First pass has only half a chunk left. Next the second room goes
+        // first, then the first room. The cell after the style remains last.
+        for expected in [[chunk, chunk + 1], [chunk, 1], [0, 1], [0, 0]] {
+            assert_eq!(app.drain_collab_outbox_frame().dispatched_ops, chunk);
+            for (idx, tab) in app.workspace.tabs[..2].iter().enumerate() {
+                let TabSlot::Parked(doc) = tab else { panic!() };
+                assert_eq!(doc.state.collab.outbox.pending_ops(), expected[idx]);
+            }
         }
     }
 

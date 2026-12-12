@@ -42,7 +42,7 @@ accesskit_consumer = "0.26.0"
 cfb = "0.14.0"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_StationsAndDesktops"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Diagnostics_ToolHelp"] }
 
 [features]
 default = ["wgpu"]

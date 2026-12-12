@@ -2,6 +2,7 @@ pub(crate) mod biff_text;
 mod cell_text;
 pub mod font_subset;
 pub mod formula;
+pub mod parallel_budget;
 mod formula_callable;
 mod lambda_optional;
 pub mod dbnum;

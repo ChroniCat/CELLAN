@@ -863,6 +863,7 @@ function Run-PerfBaseline {
 
     return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
         $swAll = [System.Diagnostics.Stopwatch]::StartNew()
+        . (Join-Path $PSScriptRoot "performance-inventory.ps1")
         $coreBenches = [ordered]@{}
         $appBenches = [ordered]@{}
         $perfRegressionSuites = New-Object System.Collections.Generic.List[object]
@@ -886,7 +887,7 @@ function Run-PerfBaseline {
         foreach ($line in @($coreOut | ForEach-Object { $_.ToString() })) {
             if ($line -match 'PERF_WAVE_JSON:\s*(\{.*\})$') {
                 $obj = $Matches[1] | ConvertFrom-Json
-                $coreBenches[$obj.bench] = $obj.metrics
+                Add-CellanBenchmark -Table $coreBenches -Record $obj -Section core_wave_benches
                 Write-Host ("    [core] {0}: {1}" -f $obj.bench, ($obj.metrics | ConvertTo-Json -Compress)) -ForegroundColor Green
             }
         }
@@ -928,7 +929,7 @@ function Run-PerfBaseline {
             foreach ($line in @($appOut | ForEach-Object { $_.ToString() })) {
                 if ($line -match 'PERF_WAVE_APP_JSON:\s*(\{.*\})$') {
                     $obj = $Matches[1] | ConvertFrom-Json
-                    $appBenches[$obj.bench] = $obj.metrics
+                    Add-CellanBenchmark -Table $appBenches -Record $obj -Section app_wave_benches
                     Write-Host ("    [app]  {0}: {1}" -f $obj.bench, ($obj.metrics | ConvertTo-Json -Compress)) -ForegroundColor Green
                 }
             }
@@ -939,12 +940,14 @@ function Run-PerfBaseline {
 
         $swAll.Stop()
         $perfRegArray = $perfRegressionSuites.ToArray()
-        return [ordered]@{
+        $result = [ordered]@{
             total_seconds          = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
             core_wave_benches      = $coreBenches
             core_perf_regressions  = $perfRegArray
             app_wave_benches       = $appBenches
         }
+        Assert-CellanPerformanceInventory -Performance $result -SkipApp:$SkipApp
+        return $result
     }
 }
 
@@ -999,9 +1002,10 @@ function Compare-AgainstBaseline {
         }
     }
 
-    $basePerfProp = $base.PSObject.Properties["perf"]
-    if ($Current.Contains("perf") -and $null -ne $basePerfProp -and $null -ne $basePerfProp.Value) {
-        $basePerfObj = $basePerfProp.Value
+    if ($Current.Contains("perf")) {
+        . (Join-Path $PSScriptRoot "performance-inventory.ps1")
+        $basePerfObj = $base.perf
+        Assert-CellanPerformanceInventory -Performance $basePerfObj -SkipApp:$SkipAppPerf
         foreach ($section in @("core_wave_benches", "app_wave_benches")) {
             $curSec = $Current["perf"][$section]
             $baseSecProp = $basePerfObj.PSObject.Properties[$section]
@@ -1014,8 +1018,7 @@ function Compare-AgainstBaseline {
                 $baseObj = $bBench.Value
                 foreach ($prop in $curObj.PSObject.Properties) {
                     $k = $prop.Name
-                    if ($k -eq "idle_repaint_delay_ms" -or $k -eq "file_mb" -or $k -eq "xml_mb") { continue }
-                    if ($k -notlike "*_ms" -and $k -ne "ms" -and $k -notlike "*_mb") { continue }
+                    if (!(Get-CellanMetricUnit -Name $k)) { continue }
                     $bProp = $baseObj.PSObject.Properties[$k]
                     if ($null -eq $bProp) { continue }
                     $curVal = [double]$prop.Value
@@ -1024,7 +1027,7 @@ function Compare-AgainstBaseline {
                     if (($k -like "*_ms" -or $k -eq "ms") -and $baseVal -lt $MinMs) { continue }
                     $pct = (($curVal - $baseVal) / $baseVal) * 100.0
                     $limit = if ($k -like "*_mb") { $MemWarnPct } else { $TimeWarnPct }
-                    if ($pct -gt $limit) {
+                    if (Test-CellanPerformanceLimit $curVal $baseVal $limit) {
                         $msg = ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (+{4:F1}%, threshold >{5:F0}%)" -f $benchName, $k, $baseVal, $curVal, $pct, $limit)
                         Write-Host ("  [WARN]   " + $msg) -ForegroundColor Yellow
                         $perfWarnings.Add($msg)

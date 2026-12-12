@@ -2,6 +2,8 @@
 
 先写一句可验收的操作定义。比如“对多选区中未被筛除的数值常量乘以同一个因子，重复坐标只处理一次，任何结果溢出则整批拒绝”。再确定操作修改内容、格式还是两者，以及撤销需要恢复哪些状态。
 
+选入口前按[性能与可靠性准入](performance-governance.md#开发准入)标记受影响的场景。比如给多选区批量写入公式，要同时考虑前台输入、依赖更新、取消后释放和协作者接收顺序。把具体风险写进行为契约，复用下表的提交入口。
+
 ## 从需求选入口
 
 | 场景 | 入口 | 调用方负责 |
@@ -205,6 +207,8 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 ## 各阶段怎么验证
 
+按[验证记录](performance-governance.md#验证记录)交付功能与性能证据。涉及共享时，分别报告[双人三表回归](shared-performance.md)实际使用的规模和构建配置。缩量测试检查正确性，优化构建专项单独报告耗时。
+
 在任务 worktree 根目录使用 Windows MSVC 工具链。首次使用先执行 `cargo fetch --locked --target x86_64-pc-windows-msvc`。本地开发可指定一组关联测试，每个过滤名都必须匹配并通过。
 
 ```powershell
@@ -229,6 +233,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Admission failed' }
 git push origin HEAD:refs/heads/main
 ```
 
-[验证脚本](../scripts/verify-main.ps1) 每次创建独立报告，重跑 Metrics 和 Gate，检查提交、基线、测试组和忽略数。省略 `-Publish` 仅本地验证。启用后使用已有 GitHub HTTPS 凭据向当前提交登记状态，需有写入提交状态的权限。主线变化、合并或变基生成新提交后要重新验证。此检查信任有权发布状态的维护者。仓库规则拒绝缺少成功状态的提交。
+[验证脚本](../scripts/verify-main.ps1) 每次创建独立报告，重跑 Metrics 和 Gate，检查提交、基线、测试组和忽略数。修改 Rust 仓库代码、依赖、构建配置、性能脚本或基准时还会运行[性能成绩单](performance-governance.md#性能成绩单)。记录报告路径，并核对基准和本次变更相关的告警。省略 `-Publish` 仅本地验证。启用后使用已有 GitHub HTTPS 凭据向当前提交登记状态，需有写入提交状态的权限。主线变化、合并或变基生成新提交后要重新验证。此检查信任有权发布状态的维护者。仓库规则拒绝缺少成功状态的提交。
 
 [托管工作流](../.github/workflows/admission.yml) 可手动发起独立复核，使用只读仓库权限。个人样本、发布凭据及本机数据不进入托管环境。

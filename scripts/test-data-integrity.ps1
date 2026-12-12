@@ -12,6 +12,14 @@ try {
         [void][IO.Directory]::CreateDirectory($dir)
         [Environment]::SetEnvironmentVariable($key, $dir, "Process")
     }
+    # Always exercise the small correctness fixture here. Timed workloads run separately.
+    foreach ($key in @('CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
+                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES',
+                       'CELLAN_CYCLE_ROWS','CELLAN_CYCLE_COUNT')) {
+        $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+        # PowerShell 7 can bind $null to an empty string, which is not a valid integer setting.
+        Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+    }
     $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
     if (-not (Test-Path -LiteralPath $cargo)) { $cargo = "cargo" }
 
@@ -55,6 +63,11 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations",
+        "parallel_budget::tests::nested_formula_and_data_pools_process_each_chunk_once",
+        "parallel_budget::tests::reserves_ui_and_caller_without_penalizing_a_single_job",
+        "parallel_budget::tests::simultaneous_pools_share_remaining_capacity_and_release_it",
+        "parallel_budget::tests::unwinding_releases_job_and_helper_reservations",
         "search::wave5_search_tests::visible_only_skips_hidden_columns_for_values_formulas_formats_and_comments",
         "sparse::tests::linked_values_filter_preserves_cached_results_and_validates_the_whole_sheet",
         "sync::delta::tests::delta_page_swap_preserves_lww_deletions_and_overlay",
@@ -309,6 +322,26 @@ try {
         "collaboration::events::frame_budget_tests::expired_frame_separates_insert_from_writes_and_coalesces_cursors",
         "collaboration::events::frame_budget_tests::quiet_parked_rooms_recalculate_without_stealing_focus",
         "collaboration::events::frame_budget_tests::reconnect_gates_edits_and_drops_pre_snapshot_calculations",
+        "collaboration::events::frame_budget_tests::foreground_uses_idle_capacity_and_shares_busy_rooms",
+        "collaboration::events::frame_budget_tests::parked_probe_keeps_fifo_and_expires_with_connection",
+        "collaboration::session::collab_outbox_session_tests::outbox_frame_shares_one_budget_and_skips_disconnected_rooms",
+        "collaboration::session::collab_outbox_session_tests::outbox_rotates_whole_style_chunks_without_overtaking",
+        "document_tests::closing_and_replacing_workbooks_retire_only_discarded_dependencies",
+        "document_tests::parking_reclaims_empty_buffers_and_preserves_live_document_state",
+        "grid_render_cache::tests::cf_worker_forget_respects_queue_order_and_rejects_late_results",
+        "grid_render_cache::tests::closed_workbook_releases_cached_sheets_without_evicting_other_tabs",
+        "grid_render_cache::tests::oversized_grid_drops_capacity_when_parked_and_rebuilds_on_return",
+        "recalc_sched::tests::cancel_manual_recalc_rejects_already_delivered_result_and_leaves_open_alone",
+        "recalc_sched::tests::invalidating_dependency_receiver_cancels_build_and_rejects_late_graph",
+        "recalc_sched::workers::tests::blocked_open_leaves_interactive_worker_and_drains_queue",
+        "recalc_sched::workers::tests::queued_priority_follows_visibility_and_preserves_order",
+        "recalc_sched::workers::tests::reserved_worker_polling_cannot_reset_parked_fairness",
+        "recalc_sched::workers::tests::retiring_document_cancels_only_its_own_work_and_withdraws_snapshots",
+        "recalc_sched::workers::tests::snapshot_pressure_reserves_visible_capacity_and_releases_on_drop",
+        "open_formulas::tests::closing_after_first_paint_suppresses_late_open_results",
+        "document_tests::parked_calculation_survives_unrelated_switch_but_not_replacement",
+        "recalc_sched::tests::late_graph_cannot_overwrite_edited_formula_after_switch",
+        "open_formulas::tests::closed_book_releases_shared_open_slot_before_hash_finishes",
         "recalc_sched::tests::foreground_work_yields_to_parked_books_without_reordering",
         "document_tasks::partial_calc_tests::concurrent_recalc_checks_only_forked_formula_slabs",
         "document_tasks::partial_calc_tests::concurrent_recalc_budget_defers_atomically_and_preserves_inputs",
@@ -323,6 +356,7 @@ try {
         "doc_io::tests::shared_path_csv_worker_guards_alias_before_export",
         "single_instance::tests::shared_path_handoff_and_candidate_scan_bound_filesystem_lookups",
         "pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report",
+        "grid_render_cache::workbook_cycle_tests::reopen_three_xlsx_releases_documents_after_each_cycle",
         "shared_perf_tests::three_shared_books_join_and_check_every_cell",
         "shared_perf_tests::two_editors_three_tabs_converge_and_reopen",
         "net::integrity_tests::host_save_cursor_waits_for_coalesced_writes_across_ui_frames",
@@ -1031,7 +1065,11 @@ try {
     Write-Host "[gate] All required data integrity regressions passed ($($verifiedNames.Count) unique names)."
 } finally {
     foreach ($key in $prior.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $prior[$key], "Process")
+        if ($null -eq $prior[$key]) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $prior[$key], 'Process')
+        }
     }
     if ((Split-Path -Parent ([IO.Path]::GetFullPath($runDir))) -eq $targetRoot -and (Test-Path -LiteralPath $runDir)) {
         Remove-Item -LiteralPath $runDir -Recurse -Force

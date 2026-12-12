@@ -185,7 +185,7 @@ pub(crate) trait DocIoHost {
         _before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
         _was_shared_only: bool,
     ) {}
-    fn forget_image_links(&mut self, doc_uid: u64);
+    fn forget_closed_doc_caches(&mut self, doc_uid: u64);
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 
     // AppRuntime non-plain helper hooks
@@ -550,7 +550,7 @@ mod tests {
         fn csv_dlg_is_valid(&self, _: &CsvDlg) -> bool { true }
         fn invalidate_cf_stats(&mut self) {}
         fn commit_link_cache_change(&mut self) { self.doc_gen = self.doc_gen.wrapping_add(1); }
-        fn forget_image_links(&mut self, _: u64) {}
+        fn forget_closed_doc_caches(&mut self, _: u64) {}
         fn set_reveal_probe_selection(&mut self, _: bool) {}
         fn revision_barrier(&self) -> crate::RevisionBarrier { crate::RevisionBarrier::default() }
         fn tree_set_recent(&mut self, _: Vec<PathBuf>) {}

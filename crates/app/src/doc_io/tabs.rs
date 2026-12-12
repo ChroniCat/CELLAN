@@ -816,6 +816,21 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     }
 }
 
+fn retire_discarded_workbook(
+    wb: Workbook,
+    undo: sheetcore::undo::UndoStack,
+    deps: std::sync::Arc<sheetcore::formula::deps::Deps>,
+) {
+    // Only the three owned payloads are retired. Session teardown and any save or
+    // collaboration bookkeeping stay on the UI thread. Parking never comes here.
+    crate::recalc_sched::drop_large_deps_and_collect(deps);
+    // Even an empty sheet can retain a large paste or deletion in either history stack.
+    if undo.depth() != (0, 0) {
+        crate::recalc_sched::dispose_large_value(undo);
+    }
+    drop_large_workbook_and_collect(wb);
+}
+
 /// 用全新空白文档状态替换活动工作簿，保留跨标签全局通知（`target_doc_uid == None`）。
 pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
     let (c, _) = host.io_mut();
@@ -825,9 +840,14 @@ pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
         .notice
         .take()
         .filter(|n| n.target_doc_uid.is_none());
+    c.tasks.discard_open_results();
+    crate::recalc_sched::cancel_document_recalc(&mut c.doc.calc);
     let old_wb = std::mem::replace(c.wb, wb);
-    drop_large_workbook_and_collect(old_wb);
-    *c.undo = sheetcore::undo::UndoStack::new();
+    retire_discarded_workbook(
+        old_wb,
+        std::mem::take(c.undo),
+        std::mem::take(&mut c.doc.calc.deps),
+    );
     *c.tasks = DocumentTasks::default();
     *c.net = None;
     *c.doc = DocState::new_for_blank(c.wb);
@@ -963,6 +983,7 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
         false,
     );
     c.doc.calc.deps_built = parked_deps_built;
+    c.tasks.schedule.park(c.workspace.wb_epoch);
     if c.tasks.open_rx.is_some()
         && (!c.doc.calc.open_edited_keys.is_empty() || c.doc.calc.open_edited_keys_overflow)
     {
@@ -971,7 +992,8 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
     }
     c.doc.calc.open_edited_keys.clear();
     c.doc.calc.open_edited_keys_overflow = false;
-    c.doc.collab.clear_transient_on_park();
+    c.doc.compact_transient_on_park();
+    c.tasks.compact_transient_buffers();
     if c.workspace
         .pending_home_join_doc
         .is_some_and(|(uid, _, _)| uid == *c.doc_uid)
@@ -1069,6 +1091,7 @@ pub(crate) fn activate_parked_inner(
         *c.net = net;
         *c.doc = state;
         c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+        c.tasks.schedule.activate(c.workspace.wb_epoch);
         if let Some(pending) = c.doc.collab.pending_host_start.as_mut() {
             if pending.doc_uid == *c.doc_uid && pending.path == c.wb.path {
                 pending.wb_epoch = c.workspace.wb_epoch;
@@ -1514,14 +1537,14 @@ pub(crate) fn close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
 }
 
 pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
-    if idx >= host.io_ref().0.workspace.tabs.len() {
+    let Some(closing_uid) = tab_uid(host, idx) else {
         return;
-    }
-    if host.workbook_draft_window(tab_uid(host, idx)).is_some() {
+    };
+    if host.workbook_draft_window(Some(closing_uid)).is_some() {
         *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
         return;
     }
-    if let Some(closing_uid) = tab_uid(host, idx) {
+    {
         if host.edit_doc_uid() == Some(closing_uid) {
             host.cancel_edit();
         } else if idx == host.io_ref().0.workspace.active_tab
@@ -1549,7 +1572,6 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             return;
         };
         idx = new_idx;
-        host.forget_image_links(closing_uid);
         let (c, a) = host.io_mut();
         c.workspace
             .split_grids
@@ -1608,6 +1630,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
         host.cancel_bg_recalc_on_switch();
         install_blank_doc_state(host, Workbook::new_blank());
         host.reset_editor_state();
+        host.forget_closed_doc_caches(closing_uid);
         let uid = {
             let (c, _) = host.io_mut();
             c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
@@ -1626,8 +1649,14 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     if is_active {
         let target = {
             let (c, _) = host.io_mut();
+            c.tasks.discard_open_results();
+            crate::recalc_sched::cancel_document_recalc(&mut c.doc.calc);
             let old_wb = std::mem::replace(c.wb, Workbook::new_blank());
-            drop_large_workbook_and_collect(old_wb);
+            retire_discarded_workbook(
+                old_wb,
+                std::mem::take(c.undo),
+                std::mem::take(&mut c.doc.calc.deps),
+            );
             c.workspace.tabs.remove(idx);
             if c.workspace.active_tab > idx || c.workspace.active_tab >= c.workspace.tabs.len() {
                 c.workspace.active_tab = c.workspace.active_tab.saturating_sub(1);
@@ -1648,12 +1677,16 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             if let Some(report) = doc.state.collab.last_exit_report.take() {
                 c.doc.collab.last_exit_report = Some(report);
             }
-            drop_large_workbook_and_collect(doc.core.wb);
+            doc.core.tasks.discard_open_results();
+            crate::recalc_sched::cancel_document_recalc(&mut doc.state.calc);
+            retire_discarded_workbook(doc.core.wb, doc.core.undo, doc.state.calc.deps);
         }
         if c.workspace.active_tab > idx {
             c.workspace.active_tab -= 1;
         }
     }
+    // Activating the next tab first stashes the outgoing sheet. Evict only after that handoff.
+    host.forget_closed_doc_caches(closing_uid);
     host.io_mut().0.workspace.confirm_close_target = None;
 }
 

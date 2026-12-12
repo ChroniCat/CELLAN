@@ -305,7 +305,7 @@ pub(crate) struct DocCalcState {
     /// 已同步到 UI 缓存的 `wb.coord_epoch()` 值（任一本地/远端/撤销坐标变更自动失效缓存）
     pub(crate) last_seen_coord_epoch: u64,
     /// 后台异步依赖图构建通道：(doc_uid, wb_epoch, doc_gen, Deps)，不阻塞前台编辑
-    pub(crate) bg_deps_rx: Option<Receiver<(u64, u64, u64, Box<sheetcore::formula::deps::Deps>)>>,
+    pub(crate) bg_deps_rx: Option<crate::recalc_sched::DependencyBuild>,
     /// 静默无遮罩后台公式补算通道：(doc_uid, wb_epoch, doc_gen, snapshot, deps)
     pub(crate) bg_recalc_rx: Option<
         Receiver<(
@@ -537,11 +537,13 @@ pub(crate) struct PendingCrossTabSheetMove {
     pub(crate) copy: bool,
 }
 
-/// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（51 字段）。
+/// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态。
 pub(crate) struct DocCollabState {
     pub(crate) peer: Option<Peer>,
     /// 文档/会话级协作发件箱：提交点立即定序并按 `(doc_uid, session_id)` 严格 FIFO 排空
     pub(crate) outbox: CollabOutbox,
+    /// First ready parked room on the next outbound pass. Holds no connection or payload.
+    pub(crate) parked_outbox_turn: usize,
     /// 主动退出协作路径传递给统一退出状态机的原因上下文（单次消费）
     pub(crate) pending_exit_reason: Option<SessionExitReason>,
     /// 后台停放文档退出协作会话后回传给工作区的结构化退出报告（单次消费）
@@ -677,6 +679,7 @@ impl DocCollabState {
         Self {
             peer: None,
             outbox: CollabOutbox::new(),
+            parked_outbox_turn: 0,
             pending_exit_reason: None,
             last_exit_report: None,
             remote: HashMap::new(),
@@ -974,7 +977,6 @@ impl DocState {
     }
 
     /// 停放文档时无损回收已清空的瞬态缓冲容量（保留 `deps`、撤销栈、协同发件箱与视图状态）。
-    #[allow(dead_code)]
     pub(crate) fn compact_transient_on_park(&mut self) {
         self.collab.clear_transient_on_park();
         self.calc.compact_transient_buffers();

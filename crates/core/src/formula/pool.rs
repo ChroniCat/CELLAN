@@ -106,11 +106,7 @@ fn set_worker_below_normal_priority() {
 
 fn shared_pool() -> &'static Arc<PoolShared> {
     POOL_SHARED.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .map_or(1, |n| n.get());
-        // Reserve one logical core for the interactive UI thread on multi-core machines
-        // so parallel background recalc / dependency builds do not preempt frame rendering.
-        let total = cores.saturating_sub(1).max(1).min(32);
+        let total = crate::parallel_budget::worker_limit().min(32);
         let bg_workers = total.saturating_sub(1);
         let shared = Arc::new(PoolShared {
             max_threads: total,
@@ -233,6 +229,13 @@ where
     let shared = shared_pool();
     let threads = requested_threads.min(shared.max_threads);
     if threads <= 1 || IN_POOL_WORKER.with(Cell::get) {
+        f(0);
+        return;
+    }
+    // Keep the reservation until CloseGuard has joined every helper, even on unwind.
+    let helpers = crate::parallel_budget::reserve_helpers(threads - 1);
+    let threads = 1 + helpers.count;
+    if threads == 1 {
         f(0);
         return;
     }

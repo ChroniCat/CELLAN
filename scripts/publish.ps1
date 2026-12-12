@@ -260,7 +260,14 @@ if ($unsyncedFiles.Count -gt 0) {
     throw ("Release version/public key files are not synchronized in HEAD (" + ($unsyncedFiles -join ", ") + "). Run with -PrepareOnly, review, and commit before building.")
 }
 
+$env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
 & (Join-Path $PSScriptRoot "test-data-integrity.ps1")
+
+# Measure the clean release candidate before building or distributing the signed package.
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+$perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
+$perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
+Write-Host "[performance] $perfVerdict $perfDirectory"
 
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
 function Test-ValidLlvmProfdata([string]$Candidate) {
@@ -300,7 +307,6 @@ function Invoke-ReleaseCargoBuild([switch]$AllowOnlineFallback) {
 }
 
 $env:CELLAN_RELEASE_COMMIT = $releaseCommit
-$env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
 $baseRustFlags = "-C target-feature=+crt-static -C target-cpu=x86-64-v3"
 $rustFlags = $baseRustFlags
 $autoDetectedPgo = $false
@@ -425,6 +431,8 @@ Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$(
 
 # 6. Publish to local silent HTTP server & auto-start on login
 if (-not $NoServe) {
+    # Future comparisons use only the SHA accepted and archived in dist/CELLAN.
+    Save-CellanReleasePerformance $repoRoot $releaseCommit (Join-Path $perfDirectory 'report.json')
     $appDataRoot = Join-Path $env:LOCALAPPDATA "CELLAN"
     $serveDir = Join-Path $appDataRoot "publish-server"
     $hostDir = Join-Path $appDataRoot "publish-host"

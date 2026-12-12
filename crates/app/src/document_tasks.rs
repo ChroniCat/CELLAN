@@ -269,6 +269,7 @@ pub(crate) struct PendingCsvExport {
 
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
+    pub(crate) schedule: crate::recalc_sched::BookSchedule,
     pub open_rx: Option<Receiver<OpenMsg>>,
     /// Park with the destination tab. Closing it drops the receiver and any late import.
     pub import_wb_rx: Option<(u64, Receiver<Result<Workbook, String>>)>,
@@ -873,6 +874,37 @@ impl CalculatedSnapshot {
 }
 
 impl DocumentTasks {
+    /// Disconnect producers immediately, but release already delivered large objects off-frame.
+    pub(crate) fn discard_open_results(&mut self) {
+        self.schedule.cancel_open();
+        if let Some(rx) = self.open_rx.take() {
+            for msg in rx.try_iter() {
+                crate::recalc_sched::dispose_large_value(msg);
+            }
+        }
+        if let Some(rx) = self.open_aux_rx.take() {
+            for msg in rx.try_iter() {
+                crate::recalc_sched::dispose_large_value(msg);
+            }
+        }
+    }
+
+    /// Retire the original channel before the UI can accidentally adopt a result
+    /// already sent by F9. The usual cancellation receipt clears the busy state on
+    /// the active or parked tab, even if the job never reached a worker.
+    pub(crate) fn cancel_manual_recalc(&mut self) -> bool {
+        let Some(flag) = self.recalc_cancel.as_ref() else { return false };
+        if flag.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+        crate::recalc_sched::cancel_queued(flag);
+        if let Some(rx) = self.open_rx.take() {
+            let (tx, cancelled) = mpsc::channel();
+            let _ = tx.send(OpenMsg::RecalcCancelled);
+            self.open_rx = Some(cancelled);
+            crate::recalc_sched::dispose_large_value(rx);
+        }
+        true
+    }
+
     pub fn start_pdf_export_pack(
         &mut self,
         wb: Workbook,
@@ -1227,7 +1259,6 @@ impl DocumentTasks {
     }
 
     /// 无损回收已清空但仍保留大容量槽位的瞬态缓冲，供停放或长会话释放冗余内存。
-    #[allow(dead_code)]
     pub(crate) fn compact_transient_buffers(&mut self) {
         if self.save_tracked_revs.is_empty() && self.save_tracked_revs.capacity() > 64 {
             self.save_tracked_revs.shrink_to_fit();

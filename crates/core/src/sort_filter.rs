@@ -166,9 +166,7 @@ pub(crate) mod data_pool {
 
     fn shared_pool() -> &'static Arc<PoolShared> {
         POOL_SHARED.get_or_init(|| {
-            let total = std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(16);
+            let total = crate::parallel_budget::worker_limit().min(16);
             let bg_workers = total.saturating_sub(1);
             let shared = Arc::new(PoolShared {
                 max_threads: total,
@@ -285,6 +283,13 @@ pub(crate) mod data_pool {
         let shared = shared_pool();
         let threads = requested_threads.min(shared.max_threads);
         if threads <= 1 || IN_DATA_WORKER.with(Cell::get) {
+            f(0);
+            return;
+        }
+        // Keep the reservation until CloseGuard has joined every helper, even on unwind.
+        let helpers = crate::parallel_budget::reserve_helpers(threads - 1);
+        let threads = 1 + helpers.count;
+        if threads == 1 {
             f(0);
             return;
         }

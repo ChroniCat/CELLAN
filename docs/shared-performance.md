@@ -2,6 +2,8 @@
 
 本页覆盖一个窗口同时打开三份独立工作簿、两人都加入全部三个共享会话的情况。应用仍可按原方式交付单个 EXE。脚本仅生成测试数据，使用本机回环 TCP 和隔离的临时目录。
 
+本页给出复现实验和实测结果。开发准入、普通办公电脑目标、已有门禁与长期测试计划见[性能与可靠性准入](performance-governance.md)。
+
 ## 慢帧定位
 
 耗时达到 50 毫秒的界面帧会尝试向本地后台写入器提交一条数字记录。文件位于 `%LOCALAPPDATA%\CELLAN\slow-frames.log`，上一份是 `slow-frames.previous.log`。每份上限 1 MiB。队列容量为 32 条，写入慢或失败时可以丢弃采样。无需额外服务，应用不会上传这些记录。
@@ -17,6 +19,8 @@
 | `sync_us`、`calc_us`、`links_us` | 接收与应用协作事件、前台静默重算的轮询与启动、外部链接轮询。后台标签的计算调度计入协作轮询 |
 | `open_us`、`save_us` | 打开结果处理、保存与审计轮询和自动保存调度 |
 | `dialogs_us`、`grid_us`、`other_us` | 对话框及透视刷新、中央网格与交互、其余阶段。系统模态对话框的等待也可能记入总时长 |
+| `calc_queued`、`calc_running`、`silent_snapshots` | 整个进程的开表与计算队列长度、运行数、已占用的静默重算快照名额。独立保存队列不计入前两项 |
+| `calc_finished`、`calc_withdrawn`、`disposed_batches` | 启动以来累计结束的计算队列任务（含启动后取消）、启动前撤回的任务、已在后台释放的对象批次。相邻慢帧的差值可辅助观察后台进度，独立采样值可能跨越一次调度 |
 
 可在一次卡顿后，按时间查看附近几条记录中最大的阶段。只有帧返回时才能记录，无法用缺少记录排除永久挂起。工作集按整个进程采样，长期趋势应在相同工作簿、相同操作序列下比较。
 
@@ -34,7 +38,42 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1 -Rows 250000 -Rounds 5 -Seconds 14400
 ```
 
-脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。每次运行都核对测试数量、四组加入样本和持续编辑输出。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
+脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对两个测试的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
+
+### 第四阶段资源采样
+
+后续需要观察持续编辑时的资源变化，可在原命令后加 `-CollectResources`。默认不开启。下面的短验证只跑一轮加入场景，双端完成六轮编辑和最后的保存重开检查，不等待指定时长。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1 -Rows 4096 -Rounds 1 -Seconds 0 -CollectResources
+```
+
+同一测试进程运行两个客户端。三份工作簿准备好后先记录 `pairs=0` 的基准值，随后每约 30 秒及结束时，在当轮双方数值和公式一致后记录一条 `SHARED_RESOURCE`。末次采样在断开连接、保存重开之前。时间和轮次与 `windows` 中对应区间对齐，用于联合查看区间 CPU 毫秒数、界面帧耗时和同步延迟。采样在编辑与绘制计时之外执行，会产生少量额外进程开销。
+
+报告新增 `resources.samples` 和 `resources.summary`。前者按时间保留原值，后者给出各字段的首值、末值、采样峰值和末值减首值（`initial`、`last`、`peak`、`delta`）。原性能比较指标不变。采样开启时，读取失败、缺失或重复采样、轮次错位和累计数回退都会使验证失败。
+
+| 字段 | 含义 |
+| --- | --- |
+| `rss_bytes`、`private_bytes` | 进程工作集和私有提交量，单位为字节。后者包括未驻留的私有提交内存 |
+| `threads`、`handles` | 当前测试进程的线程数与句柄数 |
+| `calc_queued`、`calc_running`、`silent_snapshots` | 当前开表及计算队列长度、运行数和已占用的静默重算快照名额 |
+| `calc_finished`、`calc_withdrawn`、`disposed_batches` | 进程启动以来开表与计算队列累计结束的任务（含执行后取消）、启动前撤回的任务和后台释放批次。独立保存队列不计入前两项 |
+
+短验证只检查采样链路。读数包含测试框架和缓存预热开销，瞬时峰值可能落在采样点之间。仅凭首末差值无法判断内存泄漏。采样依赖编辑轮次完成，无法独立判定界面挂起。
+
+### 第四阶段 4.2 多工作簿反复开关
+
+在 Windows PowerShell 下运行以下短测。测试使用隔离目录和同一个无窗口客户端，自动共享、自动保存均关闭。无需业务文件或第二台电脑。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-workbook-cycles.ps1 -Rows 16384 -Cycles 3
+```
+
+- 每份 XLSX 两列，首尾有公式。默认每份 16,384 行，共 32,768 个实填格，达到后台释放大工作簿的门槛。三份文件反复从原路径打开，预热一次，再执行指定轮数。数据完整性门禁使用每份 4,096 行和两轮，另有一次预热。
+- 每轮等待三个文件的打开结果、辅助任务和文件哈希，依次切换标签并绘制网格，核对路径、输入、公式及计算值。通过标签关闭请求依次关闭后台页、当前页和最后一页，检查未关闭标签和返回开始页后的空白状态。
+- 关表后按文档标识检查网格、坐标轴和诊断缓存，限时等待工作簿共享的透视缓存基底、依赖图与表尾公式不再有强引用，并在至少 25 毫秒内连续检查开表与计算队列、运行数和静默快照名额归零。任一断言失败会中止测试。弱引用只覆盖选定对象，无法证明所有堆内存已归还操作系统。
+- 结果在 Cargo 目标目录的 `workbook-cycles-*/results.json`，原始记录为 `cycles.log` 和 `diagnostics.log`。`cycle=0` 是预热关表后的基准点。每轮在同样的关表后位置采样工作集、私有提交量、线程数和句柄数，`summary` 给出首值、末值、采样最大值与末值减首值。`open_ms` 为三文件打开等待总耗时，`close_ms` 包含关闭和剩余页重绘，`drain_ms` 为关表后额外等待时间，包含空闲确认。`large_disposals_queued` 为关闭阶段检测到的大工作簿释放入队次数。
+- 采用 Cargo 测试构建，耗时仅供诊断。短测不按内存变化幅度判定泄漏，也不覆盖编辑保存、网络断连、永久挂起或长时间稳定性。
 
 ### 如何判读结果
 

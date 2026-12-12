@@ -13917,15 +13917,10 @@ fn elide(s: &str, max_chars: usize) -> String {
     /// 切标签/开新标签前把还在跑的「重算全部」取消：结果属于旧文档，
     /// 不能等它回来再靠 epoch 撞运气（epoch 是每个文档各自计数，可能撞上）。
     fn cancel_bg_recalc_on_switch(&mut self) {
-        use std::sync::atomic::Ordering;
-        if let Some(c) = self.tasks.recalc_cancel.as_ref() {
-            c.store(true, Ordering::Relaxed);
+        if self.tasks.cancel_manual_recalc() {
             self.status = "切换文档，已取消未完成的重算".into();
         }
-        if let Some(c) = self.doc.calc.bg_recalc_cancel.take() {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.doc.calc.bg_recalc_rx = None;
+        crate::recalc_sched::cancel_document_recalc(&mut self.doc.calc);
         self.doc.calc.bg_recalc_concurrent_edits.clear();
         self.doc.calc.bg_recalc_first_dirty = None;
         if !self.doc.calc.pending_dep_updates.is_empty() && !self.flush_pending_dep_updates() {
@@ -15317,8 +15312,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.show_workbook_windows(ctx);
         self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
-        self.poll_find_scan();
+        // A synchronous find can run again from a dialog. Drain only at the window boundary.
         let _ = self.drain_collab_outbox_frame();
+        self.poll_find_scan();
     }
     fn run_phase2_find_and_data_dialogs(&mut self, ctx: &egui::Context) {
         self.poll_navigation(ctx);
@@ -17712,7 +17708,12 @@ impl doc_io::DocIoHost for SheetApp {
     ) {
         let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
-    fn forget_image_links(&mut self, doc_uid: u64) { self.caches.image_links.forget(doc_uid); }
+    fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
+        self.caches.image_links.forget(doc_uid);
+        self.caches.cf_inputs.forget_document(doc_uid);
+        self.caches.normal_page_breaks.forget_document(doc_uid);
+        self.caches.diagnostics.forget_document(doc_uid);
+    }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
 
     fn revision_barrier(&self) -> RevisionBarrier { self.app.revision_writer.barrier() }

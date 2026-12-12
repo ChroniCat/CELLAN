@@ -17,6 +17,21 @@ struct NetFrameBudget<'a> {
     deadline: std::time::Instant,
 }
 
+impl NetFrameBudget<'_> {
+    fn share(self, parts: usize) -> Self {
+        Self {
+            items: self.items.div_ceil(parts).max(1),
+            messages: self.messages.div_ceil(parts).max(1),
+            ..self
+        }
+    }
+
+    fn spend(&mut self, items: usize, messages: usize) {
+        self.items = self.items.saturating_sub(items);
+        self.messages = self.messages.saturating_sub(messages);
+    }
+}
+
 impl net::Net {
     fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
         *self.takeover.local_metadata.get_mut() = false;
@@ -36,11 +51,23 @@ impl net::Net {
         }
     }
 
+    // std::sync::mpsc has no peek. Keep the head on its original connection:
+    // replacing the session invalidates it just like any other deferred event.
+    fn parked_frame_ready(&mut self) -> bool {
+        if self.hosting {
+            self.enable_cell_shift_authority();
+        }
+        if self.frame_tail.is_empty() && let Ok(event) = self.events.try_recv() {
+            self.frame_tail.push_back(event);
+        }
+        !self.frame_tail.is_empty()
+    }
+
     fn receive_net_batch(
         &mut self,
         batch: &mut Vec<net::NetEvent>,
         budget: Option<NetFrameBudget<'_>>,
-    ) {
+    ) -> usize {
         if self.hosting {
             self.enable_cell_shift_authority();
         }
@@ -49,17 +76,22 @@ impl net::Net {
         // the frame. Do not merge another large group into that last allowance.
         let one_only = budget.is_some_and(|b| std::time::Instant::now() >= b.deadline);
         while let Some(event) = self.frame_tail.pop_front().or_else(|| self.events.try_recv().ok()) {
-            items += match &event {
+            let cost = match &event {
                 net::NetEvent::Ops(ops) => ops.len(),
                 net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
                 _ => 1,
             };
             let cursor = matches!(&event, net::NetEvent::Cursor(_));
-            if one_only && !cursor && !batch.is_empty() {
+            // Allow one indivisible event even if it exceeds this room's share.
+            // Subsequent events have to fit and cannot overtake a large head.
+            if !batch.is_empty() && let Some(limit) = budget
+                && ((one_only && !cursor) || items.saturating_add(cost) > limit.items)
+            {
                 self.frame_tail.push_front(event);
-                if let Some(b) = budget { b.ctx.request_repaint(); }
+                limit.ctx.request_repaint();
                 break;
             }
+            items += cost;
             batch.push(event);
             if let Some(limit) = budget
                 && ((one_only && !cursor) || items >= limit.items || batch.len() >= limit.messages)
@@ -70,6 +102,7 @@ impl net::Net {
                 break;
             }
         }
+        items
     }
 }
 
@@ -555,43 +588,63 @@ impl SheetApp {
         Some(result)
     }
 
-    /// Split the frame allowance across live documents. Every connected tab
-    /// gets at least one whole event, even if another room is continuously busy.
+    /// The foreground gets half under contention, all when parked rooms are idle.
+    /// Every backlogged room still gets at least one whole event per pass.
     pub(crate) fn poll_net_frame(&mut self, ctx: &egui::Context) {
         self.poll_net_frame_until(ctx, std::time::Instant::now() + NET_FRAME_TIME);
     }
 
     fn poll_net_frame_until(&mut self, ctx: &egui::Context, deadline: std::time::Instant) {
-        let rooms = usize::from(self.net.is_some()) + self.workspace.tabs.iter()
-            .filter(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.net.is_some()))
-            .count();
-        let budget = NetFrameBudget {
-            ctx,
-            deadline,
-            items: NET_FRAME_ITEMS.div_ceil(rooms.max(1)),
-            messages: NET_FRAME_MESSAGES.div_ceil(rooms.max(1)),
+        let mut parked = 0;
+        for tab in &mut self.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab
+                && doc.core.net.as_mut().is_some_and(net::Net::parked_frame_ready)
+            {
+                parked += 1;
+            }
+        }
+        let mut remaining = NetFrameBudget {
+            ctx, deadline, items: NET_FRAME_ITEMS, messages: NET_FRAME_MESSAGES,
         };
+        let budget = remaining.share(if parked == 0 { 1 } else { 2 });
         if let Some(net) = self.net.as_mut() {
-            net.receive_net_batch(&mut self.doc.collab.pending_bg_net_events, Some(budget));
+            let batch = &mut self.doc.collab.pending_bg_net_events;
+            let items = net.receive_net_batch(batch, Some(budget));
+            remaining.spend(items, batch.len());
         }
         if self.doc.collab.pending_bg_net_events.is_empty() {
             self.poll_queued_paste();
         } else {
             self.dispatch_prefetched(Some(budget));
         }
-        self.poll_parked_collab_tabs(Some(budget));
+        self.poll_parked_collab_tabs(Some((remaining, parked)));
     }
 
-    fn poll_parked_collab_tabs(&mut self, budget: Option<NetFrameBudget<'_>>) {
+    fn poll_parked_collab_tabs(&mut self, mut frame: Option<(NetFrameBudget<'_>, usize)>) {
         let tab_count = self.workspace.tabs.len();
-        for idx in 0..tab_count {
-            if idx == self.workspace.active_tab {
-                continue;
-            }
+        let parked = tab_count.saturating_sub(1);
+        // Rotate the first chance at spare time. Explicit drains retain tab order.
+        let start = match frame {
+            Some((b, count)) if count > 1 && parked > 1 => b.ctx.cumulative_pass_nr() as usize % parked,
+            _ => 0,
+        };
+        for offset in 0..parked {
+            let pos = (start + offset) % parked;
+            let idx = pos + usize::from(pos >= self.workspace.active_tab);
+            let budget = frame.map(|(left, count)| left.share(count.max(1)));
             let (has_events, has_calc) = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
-                    if let Some(n) = doc.core.net.as_mut() {
-                        n.receive_net_batch(&mut doc.state.collab.pending_bg_net_events, budget);
+                    // Each idle connection was already checked once above. New
+                    // arrivals use the regular network wakeup for the next pass.
+                    if let Some(n) = doc.core.net.as_mut()
+                        && (frame.is_none() || !n.frame_tail.is_empty())
+                    {
+                        let batch = &mut doc.state.collab.pending_bg_net_events;
+                        let items = n.receive_net_batch(batch, budget);
+                        if let Some((left, waiting)) = &mut frame {
+                            left.spend(items, batch.len());
+                            *waiting = waiting.saturating_sub(1);
+                        }
                     }
                     let calc = &doc.state.calc;
                     let pending = doc.core.net.is_some() && budget.is_some()
@@ -1686,6 +1739,9 @@ impl SheetApp {
                     self.doc.collab.pending_edit = None;
                     self.doc.collab.room_lost = false;
                     self.doc.collab.joined_doc = false;
+                    // SnapshotEnd advances the generation later. A queued F9 receipt
+                    // must not be applied in the intervening frames.
+                    self.tasks.cancel_manual_recalc();
                     self.doc.collab.in_snapshot = true;
                     self.doc.collab.snapshot_is_delta = delta_sync;
                     self.doc.collab.collab_ui_cache = None;
@@ -3155,6 +3211,85 @@ mod frame_budget_tests {
     }
 
     #[test]
+    fn foreground_uses_idle_capacity_and_shares_busy_rooms() {
+        let _env = crate::test_env::TestEnv::new("net-frame-share");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        for site in [3, 5] {
+            app.new_document();
+            app.net = Some(net::host_for_test(site, "other", "shared", "pw").0);
+            app.doc.collab.peer = Some(Peer::new(site));
+            app.doc.calc.manual_calc = true;
+        }
+        // Isolate throughput from the test machine's speed.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        inject_rows(&app, NET_FRAME_ITEMS);
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(app.doc.collab.peer.as_ref().unwrap().clock, NET_FRAME_ITEMS as u64);
+
+        let burst = |net: &net::Net| {
+            for row in 1..=NET_FRAME_MESSAGES as u32 + 1 {
+                net.inject_event_for_test(NetEvent::Cursor(sheetcore::sync::Cursor {
+                    site: 2, name: String::new(), color: 1, sheet: 0,
+                    row, col: 0, end_row: None, end_col: None,
+                }));
+            }
+        };
+        burst(app.net.as_ref().unwrap());
+        for tab in &app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            burst(doc.core.net.as_ref().unwrap());
+        }
+        let counts = |app: &SheetApp| {
+            let mut parked = [0; 2];
+            for (pos, tab) in app.workspace.tabs[..2].iter().enumerate() {
+                let TabSlot::Parked(doc) = tab else { panic!() };
+                parked[pos] = doc.state.collab.remote[&2].3;
+            }
+            parked.sort();
+            (app.doc.collab.remote[&2].3, parked)
+        };
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(counts(&app), (64, [32, 32]));
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(counts(&app), (128, [64, 64]));
+        // Only one foreground message left. Both hidden tabs can use the spare capacity.
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(counts(&app), (129, [127, 128]));
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(counts(&app), (129, [129, 129]));
+    }
+
+    #[test]
+    fn parked_probe_keeps_fifo_and_expires_with_connection() {
+        let _env = crate::test_env::TestEnv::new("net-parked-probe");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        app.new_document();
+        let TabSlot::Parked(doc) = &mut app.workspace.tabs[0] else { panic!() };
+        let room = doc.core.net.as_mut().unwrap();
+        assert!(!room.parked_frame_ready());
+        room.inject_event_for_test(NetEvent::PeerRenamed(2, "first".into()));
+        room.inject_event_for_test(NetEvent::PeerRenamed(2, "stale".into()));
+        assert!(room.parked_frame_ready());
+        assert!(room.parked_frame_ready());
+        assert_eq!(room.frame_tail.len(), 1);
+        let expired = std::time::Instant::now();
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.poll_net_frame_until(ctx, expired));
+        assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+        let TabSlot::Parked(doc) = &mut app.workspace.tabs[0] else { panic!() };
+        assert!(doc.state.collab.peers_list.iter().any(|p| p.1 == "first"));
+        assert!(doc.core.net.as_mut().unwrap().parked_frame_ready());
+        let fresh = net::host_for_test(1, "new", "replacement", "pw").0;
+        fresh.inject_event_for_test(NetEvent::PeerRenamed(3, "fresh".into()));
+        doc.core.net = Some(fresh);
+        app.poll_net_frame_until(&ctx, expired);
+        let TabSlot::Parked(doc) = &app.workspace.tabs[0] else { panic!() };
+        assert!(doc.state.collab.peers_list.iter().any(|p| p.1 == "fresh"));
+        assert!(!doc.state.collab.peers_list.iter().any(|p| p.1 == "stale"));
+    }
+
+    #[test]
     fn live_frame_budget_keeps_structural_barrier_fifo_and_schedules_tail() {
         let _env = crate::test_env::TestEnv::new("net-frame-fifo");
         for rows in [NET_FRAME_ITEMS - 1, NET_FRAME_ITEMS, NET_FRAME_ITEMS + 1] {
@@ -3318,7 +3453,7 @@ mod frame_budget_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         app.doc.calc.bg_recalc_rx = Some(rx);
         let (dep_tx, dep_rx) = std::sync::mpsc::channel();
-        app.doc.calc.bg_deps_rx = Some(dep_rx);
+        app.doc.calc.bg_deps_rx = Some(crate::recalc_sched::DependencyBuild::new(dep_rx, Default::default()));
         let net = app.net.as_ref().unwrap();
         net.inject_event_for_test(NetEvent::Connected);
         net.inject_event_for_test(NetEvent::Welcome { room_id: net.connected_room_id(), peers: vec![], delta_sync: false, clock: 2 });
@@ -3340,8 +3475,20 @@ mod frame_budget_tests {
                 revisions: vec![app.wb.sheet(0).cell_revision()], workbook: Box::new(app.wb.clone()),
             }, Some(deps()))).unwrap();
         dep_tx.send((app.doc_uid, app.workspace.wb_epoch, app.doc_gen, deps())).unwrap();
+        let (manual, receipt) = std::sync::mpsc::channel();
+        app.tasks.open_rx = Some(receipt);
+        app.tasks.recalc_cancel = Some(Default::default());
+        app.tasks.busy = true;
+        manual.send(crate::OpenMsg::RecalcedWb(
+            Box::new(app.wb.clone()), deps(), app.workspace.wb_epoch, app.doc_gen, true,
+        )).unwrap();
         app.poll_net_frame_until(&ctx, expired);
         assert!(app.doc.collab.in_snapshot);
+        app.poll_open();
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert!(!app.tasks.busy && app.tasks.open_rx.is_none());
+        app.recalc_all_async();
+        assert!(!app.tasks.busy && app.tasks.open_rx.is_none());
         assert!(app.doc.calc.bg_deps_rx.is_none() && app.doc.calc.bg_recalc_rx.is_none());
         app.poll_net_frame_until(&ctx, expired);
         app.poll_silent_recalc();

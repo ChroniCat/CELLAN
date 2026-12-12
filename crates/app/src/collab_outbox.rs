@@ -257,6 +257,16 @@ impl CollabOutbox {
         self.chunks.is_empty()
     }
 
+    /// The first matching style chunk must fit whole, including after stale chunks
+    /// are discarded. Cell chunks can be split by drain_matching.
+    pub(crate) fn first_frame_cost(&self, doc_uid: u64, session_id: &str) -> usize {
+        let first = self.chunks.iter().find(|c| c.doc_uid == doc_uid && c.session_id == session_id);
+        match first.map(|c| &c.payload) {
+            Some(OutboxPayload::Styles { items, .. }) => items.len().max(1),
+            _ => 1,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn pending_chunks(&self) -> usize {
         self.chunks.len()

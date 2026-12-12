@@ -567,6 +567,13 @@ struct Results {
     cycle_key: Option<Cycles>,
 }
 
+impl Results {
+    fn belongs_to(&self, doc_uid: u64) -> bool {
+        self.mark_key.as_ref().is_some_and(|key| key.source.gate.doc_uid == doc_uid)
+            || self.cycle_key.as_ref().is_some_and(|key| key.source.gate.doc_uid == doc_uid)
+    }
+}
+
 struct Scan {
     book: Workbook,
     sheet: usize,
@@ -704,6 +711,26 @@ impl Diagnostics {
                 let _ = w.input.send(Task::Dispose(old));
             }
         }
+    }
+
+    pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        let retired = self.lru.extract_if(.., |(_, result)| result.belongs_to(doc_uid));
+        for (_, result) in retired {
+            Self::dispose_large_results(self.worker.as_ref(), result);
+        }
+        // A closed tab may be the last one. Do not depend on a future UI poll to
+        // drain a cancelled scan's result. Leave a different tab's worker alone.
+        if let Some((source, stop)) = self.worker.as_ref().and_then(|w| w.active.as_ref())
+            && source.gate.doc_uid == doc_uid
+        {
+            stop.store(true, Ordering::Relaxed);
+            crate::recalc_sched::dispose_large_value(self.worker.take());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_document(&self, doc_uid: u64) -> bool {
+        self.lru.iter().any(|(_, result)| result.belongs_to(doc_uid))
     }
 
     fn alloc_marks_rev(&mut self, current_rev: u64) -> u64 {
