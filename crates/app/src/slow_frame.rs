@@ -25,6 +25,7 @@ struct Sample {
     active_users: usize,
     working_set: u64,
     cpu_ms: u64,
+    jobs: crate::recalc_sched::Workload,
 }
 
 #[cfg(windows)]
@@ -106,6 +107,7 @@ impl Frame {
             rooms,
             active_users,
             working_set: working_set(),
+            jobs: crate::recalc_sched::workload(),
             cpu_ms: cpu_ms().saturating_sub(self.cpu_start),
         };
         // Tests never leave a detached logger pointing at a later test's profile.
@@ -152,7 +154,7 @@ fn append(dir: &Path, sample: Sample) -> std::io::Result<()> {
         .total
         .saturating_sub(t.sync + t.calc + t.save + t.open + t.links + t.grid + t.dialogs);
     let line = format!(
-        "unix_ms={} version={} books={} rooms={} active_users={} rss_mib={} process_cpu_ms={} total_us={} sync_us={} calc_us={} save_us={} open_us={} links_us={} grid_us={} dialogs_us={} other_us={}\n",
+        "unix_ms={} version={} books={} rooms={} active_users={} rss_mib={} process_cpu_ms={} total_us={} sync_us={} calc_us={} save_us={} open_us={} links_us={} grid_us={} dialogs_us={} other_us={} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}\n",
         sample.at,
         crate::update::VERSION,
         sample.books,
@@ -168,7 +170,13 @@ fn append(dir: &Path, sample: Sample) -> std::io::Result<()> {
         t.links.as_micros(),
         t.grid.as_micros(),
         t.dialogs.as_micros(),
-        rest.as_micros()
+        rest.as_micros(),
+        sample.jobs.queued,
+        sample.jobs.running,
+        sample.jobs.finished,
+        sample.jobs.withdrawn,
+        sample.jobs.snapshots,
+        sample.jobs.disposed,
     );
     if fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > LOG_LIMIT) {
         fs::rename(&path, dir.join("slow-frames.previous.log"))?;
@@ -207,12 +215,16 @@ mod tests {
                     active_users: 2,
                     working_set: 0,
                     cpu_ms: 10,
+                    jobs: crate::recalc_sched::Workload {
+                        queued: 2, running: 1, finished: 30, withdrawn: 4, snapshots: 3, disposed: 7,
+                    },
                 },
             )
             .unwrap();
             let line = std::fs::read_to_string(&path).unwrap();
             assert!(line.contains("rooms=3 active_users=2"));
             assert!(line.contains("sync_us=28000") && line.contains("other_us=22000"));
+            assert!(line.contains("calc_queued=2 calc_running=1 calc_finished=30 calc_withdrawn=4 silent_snapshots=3 disposed_batches=7"));
             assert!(line.split_whitespace().all(|v| {
                 v.split_once('=')
                     .unwrap()

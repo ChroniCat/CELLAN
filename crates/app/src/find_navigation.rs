@@ -498,7 +498,6 @@ impl SheetApp {
     }
 
     pub(super) fn poll_find_scan(&mut self) {
-        let _ = self.drain_collab_outbox_frame();
         let Some(scan) = &self.find_jobs.find_scan else { return };
         let current = self.navigation_query();
         if self.verify_replacement_guard(&scan.commit_guard).is_err()

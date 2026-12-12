@@ -731,6 +731,7 @@ impl SheetApp {
             };
             *self.caches.normal_page_breaks.base_axes.borrow_mut() =
                 Some(grid_render_cache::BaseAxesCache {
+                    doc_uid: self.doc_uid,
                     sheet_id: s.identity,
                     cols_rev,
                     rows_rev,

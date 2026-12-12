@@ -35,6 +35,7 @@ pub(crate) type CfViewportCache = (
 /// - 连续滚轮缩放仅对已有 `Axis` 段表做 `O(spans)` 线性缩放；
 /// - 拖拽单行行高（`hidden_rows` 版本未变）且该行非隐藏时，直接在缓存轴上增量更新该行。
 pub(crate) struct BaseAxesCache {
+    pub doc_uid: u64,
     pub sheet_id: u64,
     pub cols_rev: u64,
     pub rows_rev: u64,
@@ -193,6 +194,11 @@ impl PageBreaks {
         lru.iter()
             .position(|b| b.sheet_id == sheet_id)
             .map(|pos| lru.remove(pos))
+    }
+
+    pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        self.font_scan_lru.retain(|(uid, _)| *uid != doc_uid);
+        self.base_axes_lru.get_mut().retain(|entry| entry.doc_uid != doc_uid);
     }
 
     pub(crate) fn reset_compare_cache(&mut self) {
@@ -1316,11 +1322,18 @@ impl RetainedGridCache {
 // ===== 大范围条件格式统计后台异步 Worker（防止百万行色阶/数据条单格编辑卡死渲染帧） =====
 
 struct CfStatsJob {
+    doc_uid: u64,
     sheet_id: u64,
     cells: CellVersion,
     cf: cf::CfSheet,
     snapshot: Sheet,
     wake: egui::Context,
+    reply: mpsc::Sender<CfStatsDone>,
+}
+
+enum CfStatsRequest {
+    Refresh(Box<CfStatsJob>),
+    Forget(u64),
 }
 
 struct CfStatsDone {
@@ -1330,64 +1343,116 @@ struct CfStatsDone {
     stats: cf::CfStats,
 }
 
+#[derive(Default)]
+struct CfStatsCache {
+    // Most recent sheet last. Keep large aggregates on the worker, including their destruction.
+    sheets: VecDeque<(u64, u64, Box<cf::CfStats>)>,
+}
+
+impl CfStatsCache {
+    fn coalesce(&mut self, batch: impl Iterator<Item = CfStatsRequest>) -> Option<Box<CfStatsJob>> {
+        let mut next = None;
+        for request in batch {
+            match request {
+                // As before, only the most recent viewport still needs a result.
+                CfStatsRequest::Refresh(job) => next = Some(job),
+                CfStatsRequest::Forget(uid) => {
+                    self.sheets.retain(|(doc, _, _)| *doc != uid);
+                    if next.as_ref().is_some_and(|job| job.doc_uid == uid) {
+                        next = None;
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    fn for_sheet(&mut self, doc_uid: u64, sheet_id: u64) -> &mut cf::CfStats {
+        const MAX_SHEETS: usize = 16;
+        let entry = if let Some(pos) = self.sheets.iter().position(|&(doc, id, _)| {
+            doc == doc_uid && id == sheet_id
+        }) {
+            self.sheets.remove(pos).unwrap()
+        } else {
+            if self.sheets.len() == MAX_SHEETS {
+                self.sheets.pop_front();
+            }
+            (doc_uid, sheet_id, Box::default())
+        };
+        self.sheets.push_back(entry);
+        &mut self.sheets.back_mut().unwrap().2
+    }
+}
+
 struct CfStatsWorker {
-    tx: mpsc::Sender<CfStatsJob>,
-    rx: mpsc::Receiver<CfStatsDone>,
+    tx: mpsc::Sender<CfStatsRequest>,
+    // Dropping this job's receiver also rejects results arriving after its document closed.
+    reply: Option<(u64, mpsc::Receiver<CfStatsDone>)>,
     in_flight: Option<(u64, CellVersion)>,
 }
 
 impl CfStatsWorker {
     fn new() -> Self {
-        let (tx, jobs) = mpsc::channel::<CfStatsJob>();
-        let (done_tx, rx) = mpsc::channel::<CfStatsDone>();
+        let (tx, jobs) = mpsc::channel();
         std::thread::spawn(move || {
-            // 持久保留最近 16 张表的 CfStats，避免每次新建 default() 导致 cf.rs 的 slice_cache 100% 失效。
-            const MAX_SHEETS: usize = 16;
-            let mut per_sheet: HashMap<u64, cf::CfStats> = HashMap::new();
-            let mut lru: VecDeque<u64> = VecDeque::new();
-            while let Ok(mut job) = jobs.recv() {
-                // 若主线程连续编辑，跳过已被取代的排队快照，只算最新一版
-                while let Ok(newer) = jobs.try_recv() {
-                    job = newer;
-                }
+            let mut cache = CfStatsCache::default();
+            while let Ok(first) = jobs.recv() {
+                let batch = std::iter::once(first).chain(jobs.try_iter());
+                let Some(mut job) = cache.coalesce(batch) else { continue };
                 job.snapshot.cf = job.cf.clone();
-                let sheet_id = job.sheet_id;
-                if !per_sheet.contains_key(&sheet_id) {
-                    if lru.len() >= MAX_SHEETS {
-                        if let Some(evict) = lru.pop_front() {
-                            per_sheet.remove(&evict);
-                        }
-                    }
-                    lru.push_back(sheet_id);
-                } else if lru.back().copied() != Some(sheet_id) {
-                    if let Some(pos) = lru.iter().position(|&id| id == sheet_id) {
-                        lru.remove(pos);
-                    }
-                    lru.push_back(sheet_id);
-                }
-                let stats = per_sheet.entry(sheet_id).or_default();
+                let stats = cache.for_sheet(job.doc_uid, job.sheet_id);
                 cf::refresh_stats(&job.snapshot, stats);
-                let out_stats = stats.clone();
-                let wake = job.wake.clone();
-                if done_tx
-                    .send(CfStatsDone {
-                        sheet_id,
-                        cells: job.cells,
-                        cf: job.cf,
-                        stats: out_stats,
-                    })
-                    .is_err()
-                {
-                    break;
+                let done = CfStatsDone {
+                    sheet_id: job.sheet_id,
+                    cells: job.cells,
+                    cf: job.cf,
+                    stats: stats.clone(),
+                };
+                if job.reply.send(done).is_ok() {
+                    job.wake.request_repaint();
                 }
-                wake.request_repaint();
             }
         });
-        Self {
-            tx,
-            rx,
-            in_flight: None,
+        Self { tx, reply: None, in_flight: None }
+    }
+
+    fn submit(&mut self, doc_uid: u64, sh: &Sheet, ctx: &egui::Context) -> bool {
+        let (reply, rx) = mpsc::channel();
+        let job = Box::new(CfStatsJob {
+            doc_uid,
+            sheet_id: sh.identity,
+            cells: sh.cell_version().clone(),
+            cf: sh.cf.clone(),
+            snapshot: sh.search_snapshot(),
+            wake: ctx.clone(),
+            reply,
+        });
+        if self.tx.send(CfStatsRequest::Refresh(job)).is_err() {
+            return false;
         }
+        self.reply = Some((doc_uid, rx));
+        self.in_flight = Some((sh.identity, sh.cell_version().clone()));
+        true
+    }
+
+    fn take_ready(&mut self) -> Option<(u64, CfStatsDone)> {
+        let (owner, rx) = self.reply.as_ref()?;
+        let ready = (*owner, rx.try_recv().ok()?);
+        self.reply = None;
+        self.in_flight = None;
+        Some(ready)
+    }
+
+    fn forget_document(&mut self, doc_uid: u64) {
+        if self.reply.as_ref().is_some_and(|(uid, _)| *uid == doc_uid) {
+            self.in_flight = None;
+            if let Some((_, rx)) = self.reply.take()
+                && let Ok(done) = rx.try_recv()
+            {
+                crate::recalc_sched::dispose_large_value(done);
+            }
+        }
+        let _ = self.tx.send(CfStatsRequest::Forget(doc_uid));
     }
 }
 
@@ -1665,6 +1730,16 @@ pub(crate) enum CfRefreshOutcome {
 }
 
 impl Rules {
+    pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        if let Some(worker) = self.cf_worker.as_mut() {
+            worker.forget_document(doc_uid);
+        }
+        let retired: Vec<_> = self.sheet_lru.extract_if(.., |stash| stash.doc_uid == doc_uid).collect();
+        if !retired.is_empty() {
+            crate::recalc_sched::dispose_large_value(retired);
+        }
+    }
+
     #[inline]
     pub fn clear_sheet_lru(&mut self) {
         self.sheet_lru.clear();
@@ -1688,13 +1763,12 @@ impl Rules {
             return;
         };
         let mut old_grid = std::mem::take(&mut self.grid);
-        if old_grid.cells.len() > SHEET_STASH_MAX_CELLS {
-            old_grid.cells.clear();
-            old_grid.rich_fps.clear();
-            old_grid.row_occupied_cols.clear();
-            old_grid.row_dirty_rev.clear();
-            old_grid.last_observed_sheet = None;
-            old_grid.invalidate_viewport();
+        // clear() retains the entire hash table, even after pruning a long scroll back
+        // to a small viewport. Release oversized grids once, when switching sheets.
+        if old_grid.cells.len() > SHEET_STASH_MAX_CELLS
+            || old_grid.cells.capacity() > SHEET_STASH_MAX_CELLS * 2
+        {
+            crate::recalc_sched::dispose_large_value(std::mem::take(&mut old_grid));
         }
         let cf_in_flight = self
             .cf_worker
@@ -2140,26 +2214,16 @@ impl Rules {
         stats: &mut cf::CfStats,
     ) -> CfRefreshOutcome {
         let mut async_applied = false;
-        if let Some(w) = self.cf_worker.as_mut() {
-            while let Ok(done) = w.rx.try_recv() {
-                if w.in_flight
-                    .as_ref()
-                    .is_some_and(|(id, cv)| *id == done.sheet_id && *cv == done.cells)
-                {
-                    w.in_flight = None;
-                }
-                if done.sheet_id == sh.identity
-                    && done.cells == *sh.cell_version()
-                    && done.cf == sh.cf
-                {
-                    if !stats.visual_eq(&done.stats) {
-                        *stats = done.stats;
-                        self.generation = self.generation.wrapping_add(1);
-                        async_applied = true;
-                    }
-                    w.in_flight = None;
-                }
-            }
+        if let Some((doc_uid, done)) = self.cf_worker.as_mut().and_then(CfStatsWorker::take_ready)
+            && doc_uid == self.active_doc_uid
+            && done.sheet_id == sh.identity
+            && done.cells == *sh.cell_version()
+            && done.cf == sh.cf
+            && !stats.visual_eq(&done.stats)
+        {
+            *stats = done.stats;
+            self.generation = self.generation.wrapping_add(1);
+            async_applied = true;
         }
         let local_changed = self.sheet.as_ref().is_none_or(|(id, cells, sys)| {
             *id != sh.identity || cells != sh.cell_version() || *sys != dates
@@ -2196,20 +2260,11 @@ impl Rules {
             if offload {
                 let target = (sh.identity, sh.cell_version().clone());
                 let worker = self.cf_worker.get_or_insert_with(CfStatsWorker::new);
-                if worker.in_flight.as_ref() != Some(&target) {
-                    let job = CfStatsJob {
-                        sheet_id: sh.identity,
-                        cells: sh.cell_version().clone(),
-                        cf: sh.cf.clone(),
-                        snapshot: sh.search_snapshot(),
-                        wake: ctx.clone(),
-                    };
-                    if worker.tx.send(job).is_ok() {
-                        worker.in_flight = Some(target);
-                    } else {
-                        self.cf_worker = None;
-                        stats_changed = cf::refresh_stats(sh, stats);
-                    }
+                if worker.in_flight.as_ref() != Some(&target)
+                    && !worker.submit(self.active_doc_uid, sh, ctx)
+                {
+                    self.cf_worker = None;
+                    stats_changed = cf::refresh_stats(sh, stats);
                 }
             } else {
                 stats_changed = cf::refresh_stats(sh, stats);
@@ -3712,6 +3767,50 @@ mod tests {
     }
 
     #[test]
+    fn cf_worker_forget_respects_queue_order_and_rejects_late_results() {
+        let _env = crate::test_env::TestEnv::new("cf-stats-retire");
+        let ctx = egui::Context::default();
+        let sh = Sheet::new("Stats");
+        let (tx, queue) = mpsc::channel();
+        let mut worker = CfStatsWorker { tx, reply: None, in_flight: None };
+        let mut cache = CfStatsCache::default();
+        cache.for_sheet(10, sh.identity).counts.insert(0, 1);
+        cache.for_sheet(10, sh.identity + 1).counts.insert(0, 2);
+        cache.for_sheet(20, sh.identity).counts.insert(0, 3);
+
+        // Closing another tab must not consume the pending result or its cached slices.
+        assert!(worker.submit(20, &sh, &ctx));
+        worker.forget_document(10);
+        let job = cache.coalesce(queue.try_iter()).unwrap();
+        assert_eq!(job.doc_uid, 20);
+        assert_eq!(cache.sheets.len(), 1);
+        assert_eq!(cache.for_sheet(20, sh.identity).counts[&0], 3);
+        assert!(worker.in_flight.is_some());
+
+        // The worker has already taken the job. Its reply channel must close immediately,
+        // without relying on the next UI frame to poll and dispose of a late result.
+        worker.forget_document(20);
+        let late = CfStatsDone {
+            sheet_id: job.sheet_id,
+            cells: job.cells,
+            cf: job.cf,
+            stats: cf::CfStats::default(),
+        };
+        assert!(job.reply.send(late).is_err());
+        assert!(worker.reply.is_none() && worker.in_flight.is_none());
+        assert!(cache.coalesce(queue.try_iter()).is_none());
+        assert!(cache.sheets.is_empty());
+
+        assert!(worker.submit(30, &sh, &ctx));
+        worker.forget_document(30);
+        assert!(cache.coalesce(queue.try_iter()).is_none(), "queued job must be retired");
+        assert!(worker.submit(40, &sh, &ctx));
+        worker.forget_document(40);
+        assert!(worker.submit(50, &sh, &ctx));
+        assert_eq!(cache.coalesce(queue.try_iter()).unwrap().doc_uid, 50);
+    }
+
+    #[test]
     fn cf_stats_worker_reuses_slice_cache_across_refreshes() {
         let mut sh = Sheet::new("CfWorkerReuse");
         for r in 0..20u32 {
@@ -3730,38 +3829,18 @@ mod tests {
             }],
             pivot: false,
         });
-        let worker = CfStatsWorker::new();
+        let mut worker = CfStatsWorker::new();
         let ctx = egui::Context::default();
-        worker
-            .tx
-            .send(CfStatsJob {
-                sheet_id: sh.identity,
-                cells: sh.cell_version().clone(),
-                cf: sh.cf.clone(),
-                snapshot: sh.clone(),
-                wake: ctx.clone(),
-            })
-            .unwrap();
-        let done1 = worker
-            .rx
+        assert!(worker.submit(1, &sh, &ctx));
+        let done1 = worker.reply.as_ref().unwrap().1
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("first cf stats job must finish");
         assert_eq!(done1.stats.ranges.get(&0), Some(&(1.0, 20.0)));
 
         // Second refresh on same sheet_id updates range incrementally while worker keeps per-sheet CfStats.
         sh.set(19, 0, Cell { value: Value::Number(40.0), formula: None });
-        worker
-            .tx
-            .send(CfStatsJob {
-                sheet_id: sh.identity,
-                cells: sh.cell_version().clone(),
-                cf: sh.cf.clone(),
-                snapshot: sh.clone(),
-                wake: ctx,
-            })
-            .unwrap();
-        let done2 = worker
-            .rx
+        assert!(worker.submit(1, &sh, &ctx));
+        let done2 = worker.reply.as_ref().unwrap().1
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("second cf stats job must finish");
         assert_eq!(done2.stats.ranges.get(&0), Some(&(1.0, 40.0)));
@@ -4127,6 +4206,97 @@ mod tests {
         );
     }
 
+    fn render_tab_frame(app: &mut SheetApp, ctx: &egui::Context) {
+        app.refresh_diagnostics(ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.grid_scrollbars(ui);
+                app.draw_grid_pane(ui, ctx, false);
+            });
+        });
+    }
+
+    #[test]
+    fn closed_workbook_releases_cached_sheets_without_evicting_other_tabs() {
+        let _env = crate::test_env::TestEnv::new("close-render-caches");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let mut uids = Vec::new();
+        for i in 0..3 {
+            if i != 0 {
+                app.open_in_new_tab(std::path::PathBuf::new());
+            }
+            app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(i as f64), formula: None });
+            uids.push(app.doc_uid);
+            render_tab_frame(&mut app, &ctx);
+        }
+        let assert_cached = |app: &SheetApp, uid, expected| {
+            assert_eq!(app.caches.cf_inputs.sheet_lru.iter().any(|s| s.doc_uid == uid), expected);
+            assert_eq!(app.caches.diagnostics.has_cached_document(uid), expected);
+            let axes = app.caches.normal_page_breaks.base_axes_lru.borrow();
+            assert_eq!(axes.iter().any(|entry| entry.doc_uid == uid), expected);
+        };
+        assert_cached(&app, uids[0], true);
+        assert_cached(&app, uids[1], true);
+        app.force_close_tab(1);
+        assert_eq!(app.doc_uid, uids[2]);
+        assert_cached(&app, uids[1], false);
+        assert_cached(&app, uids[0], true);
+        assert!(!app.caches.cf_inputs.grid.cells.is_empty());
+
+        app.force_close_tab(1);
+        assert_eq!(app.doc_uid, uids[0]);
+        assert_cached(&app, uids[2], false);
+        render_tab_frame(&mut app, &ctx);
+        assert!(!app.caches.cf_inputs.grid.cells.is_empty());
+        app.force_close_tab(0);
+        assert_cached(&app, uids[0], false);
+        assert!(app.caches.cf_inputs.sheet_lru.is_empty());
+        assert!(app.caches.normal_page_breaks.base_axes_lru.borrow().is_empty());
+    }
+
+    #[test]
+    fn oversized_grid_drops_capacity_when_parked_and_rebuilds_on_return() {
+        let _env = crate::test_env::TestEnv::new("park-grid-capacity");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(17.0), formula: None });
+        let uid = app.doc_uid;
+        render_tab_frame(&mut app, &ctx);
+        for pruned in [false, true] {
+            let cells = &mut app.caches.cf_inputs.grid.cells;
+            if pruned {
+                // A long scroll can leave the table oversized even after row pruning.
+                cells.reserve(24_576);
+            } else {
+                let cell = cells[&(0, 0)].clone();
+                for r in 1..=SHEET_STASH_MAX_CELLS as u32 {
+                    cells.insert((r, 0), cell.clone());
+                }
+            }
+            if pruned {
+                app.switch_tab(1);
+            } else {
+                app.open_in_new_tab(std::path::PathBuf::new());
+            }
+            let stash = app.caches.cf_inputs.sheet_lru.iter().find(|s| s.doc_uid == uid).unwrap();
+            assert_eq!(stash.grid.cells.capacity(), 0);
+            assert!(stash.grid.viewport.key.is_none());
+            app.switch_tab(0);
+            render_tab_frame(&mut app, &ctx);
+            assert!(app.caches.cf_inputs.grid.cells.contains_key(&(0, 0)));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        }
+    }
+
     #[test]
     fn doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations() {
         use sheetcore::cf::{CfBlock, CfKind, CfRule, Cfvo};
@@ -4459,7 +4629,7 @@ mod tests {
         app.workspace.has_open_workbook = true;
         app.wb.sheets.push(Sheet::new("Sheet2"));
         // Give Sheet2 a small synchronous CF rule (stat_area <= 8_192) so rendering Sheet2
-        // runs `refresh_responsive` and drains `cf_worker.rx` without submitting a worker job.
+        // runs `refresh_responsive` and drains the pending CF reply without submitting a worker job.
         app.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
         app.wb.sheet_mut(1).cf.blocks.push(CfBlock {
             ranges: vec![(0, 0, 2, 0)],

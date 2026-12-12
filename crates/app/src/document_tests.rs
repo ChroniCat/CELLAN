@@ -420,6 +420,100 @@ fn parked(app: &SheetApp, index: usize) -> &DocSession {
 }
 
 #[test]
+fn parking_reclaims_empty_buffers_and_preserves_live_document_state() {
+    let _env = crate::test_env::TestEnv::new("park-reclaim-buffers");
+    let mut app = app();
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.editing = Some(EditState::new("17".into()));
+    assert!(app.commit_edit(None));
+    app.doc.calc.pending_dep_updates.clear();
+    let deps = app.doc.calc.deps.clone();
+    app.doc.calc.pending_dep_updates.reserve(4_096);
+    app.doc.calc.open_edited_keys.reserve(4_096);
+    app.doc.calc.bg_recalc_concurrent_edits.reserve(4_096);
+    app.doc.view.extra_sel.reserve(4_096);
+    app.tasks.save_concurrent_edits.reserve(4_096);
+    app.tasks.save_tracked_revs.reserve(4_096);
+    app.doc.analysis.trace_arrows.push(((0, 0, 0, 0), (2, 3)));
+
+    app.open_in_new_tab(PathBuf::new());
+    let first = parked(&app, 0);
+    assert!(first.state.calc.pending_dep_updates.capacity() <= 64);
+    assert!(first.state.calc.open_edited_keys.capacity() <= 64);
+    assert!(first.state.calc.bg_recalc_concurrent_edits.capacity() <= 64);
+    assert!(first.state.view.extra_sel.capacity() <= 64);
+    assert!(first.core.tasks.save_concurrent_edits.capacity() <= 64);
+    assert!(first.core.tasks.save_tracked_revs.capacity() <= 64);
+    assert!(std::sync::Arc::ptr_eq(&first.state.calc.deps, &deps));
+    assert_eq!(first.core.undo.depth(), (1, 0));
+    assert!(first.core.wb.dirty);
+
+    app.tasks.save_tracked_revs.push(42);
+    app.tasks.save_concurrent_edits.push((0, 3, 4));
+    app.switch_tab(0);
+    let second = parked(&app, 1);
+    assert_eq!(second.core.tasks.save_tracked_revs, [42]);
+    assert_eq!(second.core.tasks.save_concurrent_edits, [(0, 3, 4)]);
+    assert!(std::sync::Arc::ptr_eq(&app.doc.calc.deps, &deps));
+    assert_eq!(app.doc.analysis.trace_arrows, [((0, 0, 0, 0), (2, 3))]);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(app.undo.depth(), (1, 0));
+}
+
+#[test]
+fn closing_and_replacing_workbooks_retire_only_discarded_dependencies() {
+    use crate::recalc_sched::{DISPOSED_LARGE_DEPS, LARGE_WORKBOOK_DISPOSAL_CELLS};
+    use sheetcore::formula::deps::Deps;
+    use std::sync::{Arc, Weak, atomic::Ordering};
+
+    fn fill(app: &mut SheetApp, value: &str) -> Weak<Deps> {
+        app.editing = Some(EditState::new(value.into()));
+        assert!(app.commit_edit(None));
+        for row in 1..LARGE_WORKBOOK_DISPOSAL_CELLS as u32 {
+            app.wb.sheets[0].set(row, 0, Cell { value: Value::Number(row as f64), formula: None });
+        }
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1+1".into()) });
+        app.doc.calc.pending_dep_updates.clear();
+        app.doc.calc.deps = Deps::build(&app.wb).into();
+        assert!(!app.doc.calc.deps.is_empty());
+        Arc::downgrade(&app.doc.calc.deps)
+    }
+
+    let _env = crate::test_env::TestEnv::new("close-discarded-workbooks");
+    let mut app = app();
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    let first = fill(&mut app, "11");
+    app.open_in_new_tab(PathBuf::new());
+    let second = fill(&mut app, "22");
+    app.open_in_new_tab(PathBuf::new());
+    let third = fill(&mut app, "33");
+    let before = DISPOSED_LARGE_DEPS.load(Ordering::Relaxed);
+
+    app.force_close_tab(1); // parked
+    assert!(Arc::ptr_eq(&third.upgrade().unwrap(), &app.doc.calc.deps));
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.force_close_tab(1); // active, returns to first
+    assert!(Arc::ptr_eq(&first.upgrade().unwrap(), &app.doc.calc.deps));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.install_blank_doc_state(Workbook::new_blank());
+    assert_eq!(app.undo.depth(), (0, 0));
+    let last = fill(&mut app, "44");
+    app.force_close_tab(0);
+    assert!(!app.workspace.has_open_workbook);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(DISPOSED_LARGE_DEPS.load(Ordering::Relaxed) >= before + 4);
+    let discarded = [first, second, third, last];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while discarded.iter().any(|deps| deps.strong_count() != 0) {
+        assert!(Instant::now() < deadline, "closed document still owns its dependency graph");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn save_completion_updates_its_parked_document_only() {
     let mut app = app();
     put(&mut app.wb, 11.0);
@@ -7044,4 +7138,48 @@ fn closing_tab_with_studio_pending_undo_does_not_contaminate_new_blank_workbook(
     assert_eq!(app_shape.canvas_focus(), &CanvasFocus::Grid);
     assert!(app_shape.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
     assert!(app_shape.wb.sheet(0).textboxes.is_empty());
+}
+
+#[test]
+fn parked_calculation_survives_unrelated_switch_but_not_replacement() {
+    let _env = crate::test_env::TestEnv::new("parked-calculation-epoch");
+    let mut app = app();
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    put(&mut app.wb, 41.0);
+    app.wb.sheets[0].set(0, 1, Cell {
+        value: Value::Empty, formula: Some("=A1+1".into()),
+    });
+    let uid = app.doc_uid;
+    app.open_in_new_tab(PathBuf::new());
+    let ctx = egui::Context::default();
+    let _ = app.with_parked_doc_shielded(0, |owner| {
+        owner.tasks.needs_full = true;
+        owner.start_silent_recalc(&ctx);
+        assert!(owner.doc.calc.bg_recalc_rx.is_some());
+    });
+    put(&mut app.wb, 7.0);
+    app.open_in_new_tab(PathBuf::new());
+    app.switch_tab(0);
+    assert_eq!(app.doc_uid, uid);
+    let drain = |app: &mut SheetApp| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.doc.calc.bg_recalc_rx.is_some() && Instant::now() < deadline {
+            app.poll_silent_recalc();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.doc.calc.bg_recalc_rx.is_none());
+    };
+    drain(&mut app);
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(42.0));
+    assert!(!app.tasks.recalc_pending());
+
+    // The same tab's actual reload still changes its calculation epoch.
+    put(&mut app.wb, 99.0);
+    app.tasks.needs_full = true;
+    crate::recalc_sched::spawn_silent_recalc_worker(&mut app, Some(ctx));
+    assert!(app.doc.calc.bg_recalc_rx.is_some());
+    app.workspace.wb_epoch += 1;
+    drain(&mut app);
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(42.0));
 }

@@ -483,9 +483,10 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
     let (hash_tx, hash_rx) = std::sync::mpsc::channel();
     let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
     let ctrl_bg = ctrl.clone();
-    let (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg) = {
+    let (job, open_cancel, wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg) = {
         let (c, a) = host.io_mut();
-        let (tasks, wait_hash_for_share) = if slot == c.workspace.active_tab {
+        let parked = slot != c.workspace.active_tab;
+        let (tasks, wait_hash_for_share) = if !parked {
             *c.status = format!("正在打开 {}…", path.display());
             (c.tasks, c.doc.collab.auto_share)
         } else {
@@ -514,9 +515,14 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
         tasks.open_started = Some(std::time::Instant::now());
         tasks.open_path = Some(path.clone());
         tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
-        (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg)
+        if parked { tasks.schedule.park(c.workspace.wb_epoch); }
+        (tasks.schedule.open(), tasks.schedule.open_cancel.clone(), wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg)
     };
-    open_formulas::spawn_calculation(tx.clone(), move || {
+    open_formulas::spawn_calculation(job, tx.clone(), move || {
+        if ctrl_bg.is_cancelled() {
+            let _ = tx.send(OpenMsg::Failed("已取消打开".into()));
+            return;
+        }
         // 所有可预见的损坏文件 / IO / ZIP / XML 错误均通过 `load_diag` 的 `Result::Err`
         // 传播为 `OpenMsg::Failed`；在 `panic = "unwind"` 下额外用 `catch_unwind` 收敛非预期 panic。
         #[cfg(panic = "unwind")]
@@ -573,6 +579,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                                 base_hash,
                                 aux,
                                 Some(xlink_flag_bg),
+                                &open_cancel,
                             );
                         }
                         Err(e) => {
@@ -597,11 +604,11 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                     let (base_hash, aux_worker) = if seamless_biff8
                         && let Some(digest) = wb.biff8_source
                     {
-                        let _ = hash_job.resolve(false, false, &path, hash_tx);
+                        let _ = hash_job.resolve(false, false, &path, hash_tx, &open_cancel);
                         (hex::encode(digest), None)
                     } else {
                         let need_hash = diag.is_complete() && !wb.load_incomplete;
-                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx)
+                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx, &open_cancel)
                     };
                     let aux = aux_tx.map(|aux_tx| {
                         let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
@@ -627,6 +634,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
                         base_hash,
                         aux,
                         Some(xlink_flag_bg),
+                        &open_cancel,
                     );
                 }
                 Err(e) => {
@@ -661,7 +669,7 @@ pub(crate) fn open_path_with_password_inner(
     let (tx, rx) = std::sync::mpsc::channel();
     let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
     let ctrl_bg = ctrl.clone();
-    let (cached_pubkey, aux_tx, xlink_flag_bg) = {
+    let (job, open_cancel, cached_pubkey, aux_tx, xlink_flag_bg) = {
         let (c, a) = host.io_mut();
         *c.tasks = DocumentTasks::default();
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
@@ -685,9 +693,13 @@ pub(crate) fn open_path_with_password_inner(
         c.tasks.open_path = Some(path.clone());
         c.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         *c.status = format!("正在解密 {}…", path.display());
-        (cached_pubkey, aux_tx, xlink_flag_bg)
+        (c.tasks.schedule.open(), c.tasks.schedule.open_cancel.clone(), cached_pubkey, aux_tx, xlink_flag_bg)
     };
-    open_formulas::spawn_calculation(tx.clone(), move || {
+    open_formulas::spawn_calculation(job, tx.clone(), move || {
+        if ctrl_bg.is_cancelled() {
+            let _ = tx.send(OpenMsg::Failed("已取消打开".into()));
+            return;
+        }
         #[cfg(panic = "unwind")]
         let tx2 = tx.clone();
         let run_open = move || {
@@ -727,6 +739,7 @@ pub(crate) fn open_path_with_password_inner(
                         base_hash,
                         aux,
                         Some(xlink_flag_bg),
+                        &open_cancel,
                     );
                 }
                 Err(e) => {

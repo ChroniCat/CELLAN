@@ -1386,7 +1386,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             ) {
                 let cancelled = cancel.load(Ordering::Relaxed);
                 if !cancelled && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                    cancel.store(true, Ordering::Relaxed);
+                    st.tasks.cancel_manual_recalc();
                     *st.status = "正在取消重算…".into();
                 } else if !cancelled {
                     let d = done.load(Ordering::Relaxed);
@@ -1404,7 +1404,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                                 && !cancel.load(Ordering::Relaxed)
                             {
                                 eprintln!("[recalc] 探针在 {ms}ms 触发取消");
-                                cancel.store(true, Ordering::Relaxed);
+                                st.tasks.cancel_manual_recalc();
                             }
                         }
                     }
@@ -6013,9 +6013,8 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     if let Some(ctrl) = st.tasks.open_ctrl.take() {
                         ctrl.cancel();
                     }
+                    st.tasks.discard_open_results();
                     st.tasks.busy = false;
-                    st.tasks.open_rx = None;
-                    st.tasks.open_aux_rx = None;
                     st.tasks.open_aux_pending = false;
                     st.tasks.base_hash_rx = None;
                     st.tasks.open_baseline_fp = None;
@@ -6052,9 +6051,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     p,
                     true,
                 ) {
-                    if let Some(cancel) = &st.tasks.recalc_cancel {
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    st.tasks.cancel_manual_recalc();
                 }
             }
         }

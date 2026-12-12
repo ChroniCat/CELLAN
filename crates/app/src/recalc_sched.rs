@@ -21,6 +21,28 @@ use crate::doc_session::{DocAnalysisState, DocCalcState};
 use crate::document_tasks::{ApplyOutcome, CalculatedSnapshot, DocumentTasks, StructuralCalculation};
 use crate::{filter_choices, open_formulas, OpenMsg};
 
+/// Evaluate an owned open snapshot. Offline BIFF8 inputs are temporary and
+/// must not become live links in the workbook returned to the document.
+pub(crate) fn calculate_open_snapshot(
+    mut snapshot: Workbook,
+    inputs: Vec<sheetcore::xlinks::ExternalBook>,
+    dirty: Option<(&Deps, &[CellKey])>,
+    cancel: &AtomicBool,
+) -> Option<Workbook> {
+    let live_links = (!inputs.is_empty()).then(|| std::mem::replace(&mut snapshot.links, inputs));
+    let completed = match dirty {
+        Some((deps, seeds)) => sheetcore::formula::recalc_dirty_cancelable(
+            &mut snapshot, deps, seeds, cancel,
+        ),
+        None => sheetcore::formula::recalc_all_force_impl(&mut snapshot, Some(cancel), None),
+    };
+    if !completed || cancel.load(Ordering::Relaxed) { return None; }
+    if let Some(links) = live_links {
+        snapshot.links = links;
+    }
+    Some(snapshot)
+}
+
 /// 结构变更后的公式重算规划。
 pub(crate) enum StructuralRecalc {
     Full,
@@ -95,8 +117,11 @@ pub(crate) fn collect_current_thread_heap_light() {
     }
 }
 
+static DISPOSED: AtomicUsize = AtomicUsize::new(0);
+
 fn dispose_and_collect(value: Box<dyn Send>) {
     drop(value);
+    DISPOSED.fetch_add(1, Ordering::Relaxed);
     collect_current_thread_heap();
     sheetcore::formula::request_worker_heap_collect();
 }
@@ -110,143 +135,35 @@ impl Drop for CollectHeapOnDrop {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+mod workers;
+pub(crate) use workers::{BookJob, BookSchedule, bg_calc_worker_pool, calc_worker_pool, save_worker_pool};
+pub(crate) use workers::{Workload, cancel_queued, workload};
+#[cfg(test)]
+use workers::WorkerPool;
 
-#[derive(Default)]
-struct WorkerPoolState {
-    queue: VecDeque<Job>,
-    parked: VecDeque<Job>,
-    foreground_streak: u8,
-    spawned: usize,
-    idle: usize,
+type BuiltGraph = (u64, u64, u64, Box<Deps>);
+
+/// Replacing a receiver invalidates its computation, including on structure changes and rejoin.
+pub(crate) struct DependencyBuild {
+    rx: std::sync::mpsc::Receiver<BuiltGraph>,
+    cancel: Arc<AtomicBool>,
 }
 
-impl WorkerPoolState {
-    // Prioritize the visible workbook without starving queued hidden tabs.
-    // Save and housekeeping jobs still use their own FIFO pools.
-    fn next_job(&mut self) -> Option<Job> {
-        if !self.parked.is_empty() && (self.queue.is_empty() || self.foreground_streak >= 3) {
-            self.foreground_streak = 0;
-            self.parked.pop_front()
-        } else {
-            self.foreground_streak = if self.parked.is_empty() { 0 } else { self.foreground_streak + 1 };
-            self.queue.pop_front()
+impl DependencyBuild {
+    pub(crate) fn new(rx: std::sync::mpsc::Receiver<BuiltGraph>, cancel: Arc<AtomicBool>) -> Self {
+        Self { rx, cancel }
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<BuiltGraph, TryRecvError> { self.rx.try_recv() }
+}
+
+impl Drop for DependencyBuild {
+    fn drop(&mut self) {
+        workers::cancel_queued(&self.cancel);
+        if let Ok((_, _, _, deps)) = self.rx.try_recv() {
+            drop_large_deps_and_collect(deps.into());
         }
     }
-}
-
-/// Reusable persistent OS worker pool for heavy workbook I/O, saving, recalculation,
-/// and pivot jobs. Keeping workers alive avoids per-op thread exit under `mimalloc`
-/// (which otherwise leaves surviving `Arc<ColSlab>` / `Deps` / `SourceCells` pages in
-/// `abandoned` state) and reclaims temporary scratch pages via `mi_collect(true)` after
-/// every completed job.
-pub(crate) struct WorkerPool {
-    name_prefix: &'static str,
-    max_workers: usize,
-    stack_size: usize,
-    below_normal: bool,
-    shared: Arc<(std::sync::Mutex<WorkerPoolState>, std::sync::Condvar)>,
-}
-
-impl WorkerPool {
-    fn new(
-        name_prefix: &'static str,
-        max_workers: usize,
-        stack_size: usize,
-        below_normal: bool,
-    ) -> Self {
-        Self {
-            name_prefix,
-            max_workers: max_workers.max(1),
-            stack_size,
-            below_normal,
-            shared: Arc::new((
-                std::sync::Mutex::new(WorkerPoolState::default()),
-                std::sync::Condvar::new(),
-            )),
-        }
-    }
-
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-        self.submit_for_book(false, job)
-    }
-
-    fn submit_for_book(&self, parked: bool, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-        let (lock, cvar) = &*self.shared;
-        let spawn_idx = {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let queue = if parked { &mut state.parked } else { &mut state.queue };
-            queue.push_back(Box::new(job));
-            if state.idle == 0 && state.spawned < self.max_workers {
-                let idx = state.spawned;
-                state.spawned += 1;
-                Some(idx)
-            } else {
-                cvar.notify_one();
-                None
-            }
-        };
-        if let Some(idx) = spawn_idx {
-            let shared = Arc::clone(&self.shared);
-            let below_normal = self.below_normal;
-            let mut builder = std::thread::Builder::new().name(format!("{}-{idx}", self.name_prefix));
-            if self.stack_size > 0 {
-                builder = builder.stack_size(self.stack_size);
-            }
-            if let Err(err) = builder.spawn(move || {
-                if below_normal {
-                    set_background_thread_priority();
-                }
-                let (lock, cvar) = &*shared;
-                loop {
-                    let next_job = {
-                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(job) = state.next_job() {
-                                break job;
-                            }
-                            state.idle += 1;
-                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-                            state.idle = state.idle.saturating_sub(1);
-                        }
-                    };
-                    let _collect = CollectHeapOnDrop;
-                    #[cfg(panic = "unwind")]
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next_job));
-                    #[cfg(not(panic = "unwind"))]
-                    next_job();
-                }
-            }) {
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                state.spawned = state.spawned.saturating_sub(1);
-                if state.spawned == 0 {
-                    let queue = if parked { &mut state.parked } else { &mut state.queue };
-                    let _ = queue.pop_back();
-                    return Err(err);
-                }
-                cvar.notify_one();
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn calc_worker_pool() -> &'static WorkerPool {
-    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let cpu = std::thread::available_parallelism().map_or(4, usize::from);
-        WorkerPool::new("workbook-calculation", cpu.saturating_sub(1).clamp(1, 4), 16 * 1024 * 1024, false)
-    })
-}
-
-pub(crate) fn save_worker_pool() -> &'static WorkerPool {
-    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| WorkerPool::new("cellan-save", 4, 8 * 1024 * 1024, false))
-}
-
-pub(crate) fn bg_calc_worker_pool() -> &'static WorkerPool {
-    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| WorkerPool::new("cellan-bg-calc", 4, 16 * 1024 * 1024, true))
 }
 
 fn set_background_thread_priority() {
@@ -466,6 +383,10 @@ pub(crate) fn recalc_sheet_async(host: &mut impl RecalcSchedHost, sheet: usize) 
 
 pub(crate) fn recalc_async(host: &mut impl RecalcSchedHost, sheet: Option<usize>) {
     let ctx = host.ctx_mut();
+    if ctx.in_snapshot {
+        *ctx.status = "正在同步工作簿，请在同步完成后重算".into();
+        return;
+    }
     if ctx.tasks.open_rx.is_some() || ctx.tasks.busy {
         *ctx.status = "正在加载或重算，稍后再试".into();
         return;
@@ -487,7 +408,12 @@ pub(crate) fn recalc_async(host: &mut impl RecalcSchedHost, sheet: Option<usize>
     ctx.tasks.recalc_cancel = Some(cancel.clone());
     ctx.tasks.recalc_done = Some(done.clone());
     ctx.tasks.recalc_total = Some(total.clone());
-    open_formulas::spawn_calculation(tx.clone(), move || {
+    let job = ctx.tasks.schedule.manual(&cancel);
+    open_formulas::spawn_calculation(job, tx.clone(), move || {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(OpenMsg::RecalcCancelled);
+            return;
+        }
         #[cfg(panic = "unwind")]
         let tx2 = tx.clone();
         let run_recalc = move || {
@@ -584,13 +510,15 @@ pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
     if ctx.calc.bg_deps_rx.is_none() {
         let sk = ctx.wb.clone();
         let uid = ctx.doc_uid;
-        let epoch = ctx.wb_epoch;
+        let epoch = ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch);
         let generation = *ctx.doc_gen;
         let (tx, rx) = std::sync::mpsc::channel();
-        ctx.calc.bg_deps_rx = Some(rx);
-        // Interactive edits wait for this graph; never starve it at below-normal priority.
-        let _ = calc_worker_pool().submit_for_book(parked, move || {
-            let deps = Deps::build(&sk);
+        let cancel = Arc::new(AtomicBool::new(false));
+        ctx.calc.bg_deps_rx = Some(DependencyBuild::new(rx, cancel.clone()));
+        ctx.tasks.schedule.set_parked(parked);
+        let job = ctx.tasks.schedule.graph(&cancel);
+        let _ = calc_worker_pool().submit_for_book(job, move || {
+            let Some(deps) = Deps::build_cancellable(&sk, &cancel) else { return };
             let _ = tx.send((uid, epoch, generation, Box::new(deps)));
         });
     }
@@ -789,7 +717,7 @@ pub(crate) fn cancel_silent_recalc(host: &mut impl RecalcSchedHost) {
 
 pub(crate) fn cancel_document_recalc(calc: &mut DocCalcState) {
     if let Some(c) = calc.bg_recalc_cancel.take() {
-        c.store(true, Ordering::Relaxed);
+        workers::cancel_queued(&c);
     }
     if let Some(rx) = calc.bg_recalc_rx.take()
         && let Ok((_, _, _, calculated, deps)) = rx.try_recv()
@@ -828,9 +756,12 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
         let ctx = host.ctx_mut();
         if let Some(rx) = &ctx.calc.bg_deps_rx {
             match rx.try_recv() {
-                Ok((uid, epoch, _generation, mut deps)) => {
-                    if uid == ctx.doc_uid && epoch == ctx.wb_epoch {
-                        // 即使期间有小批量编辑或改格式，只增量更新并发改动过的单元，绝不丢弃整份依赖图
+                Ok((uid, epoch, generation, mut deps)) => {
+                    // A standalone build has no complete concurrent-edit log. Never let an
+                    // old graph overwrite newer dependencies, even after returning to its tab.
+                    if uid == ctx.doc_uid && generation == *ctx.doc_gen && !ctx.calc.deps_built
+                        && epoch == ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch)
+                    {
                         let pending = std::mem::take(&mut ctx.calc.pending_dep_updates);
                         catch_up_graph(
                             &mut deps,
@@ -893,7 +824,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let was_incremental = d.is_none();
     let (outcome, matches_doc) = {
         let ctx = host.ctx_mut();
-        if uid == ctx.doc_uid && epoch == ctx.wb_epoch {
+        if uid == ctx.doc_uid && epoch == ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch) {
             let graph_ref = d
                 .as_deref()
                 .or_else(|| ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()));
@@ -1105,6 +1036,11 @@ pub(crate) fn spawn_silent_recalc_worker(
     wake: Option<egui::Context>,
 ) {
     let parked = host.processing_parked_book();
+    let Some(permit) = workers::SnapshotPermit::acquire(parked) else {
+        // No state has been consumed. The next poll retries the same dirty inputs.
+        if let Some(ctx) = wake { ctx.request_repaint_after(Duration::from_millis(50)); }
+        return;
+    };
     let ctx = host.ctx_mut();
     ctx.calc.bg_recalc_concurrent_edits.clear();
     ctx.calc.bg_recalc_first_dirty = None;
@@ -1129,7 +1065,7 @@ pub(crate) fn spawn_silent_recalc_worker(
         .filter(|s| s.generation == *ctx.doc_gen)
         .cloned();
     let uid = ctx.doc_uid;
-    let epoch = ctx.wb_epoch;
+    let epoch = ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch);
     let doc_gen = *ctx.doc_gen;
     let cancel = Arc::new(AtomicBool::new(false));
     ctx.calc.bg_recalc_cancel = Some(cancel.clone());
@@ -1139,7 +1075,11 @@ pub(crate) fn spawn_silent_recalc_worker(
     ctx.calc.bg_recalc_rx = Some(rx);
     // User edits are waiting for this result (and a close/save may wait for it too), so run
     // it on the normal-priority calculation pool rather than the below-normal housekeeping pool.
-    let _ = calc_worker_pool().submit_for_book(parked, move || {
+    ctx.tasks.schedule.set_parked(parked);
+    let job = ctx.tasks.schedule.silent(&cancel);
+    let _ = calc_worker_pool().submit_for_book(job, move || {
+        let _permit = permit;
+        if cancel.load(Ordering::Relaxed) { return; }
         let mut wb2 = wb_now;
         let rebuilt = if let Some((deps, seeds)) = incremental {
             if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
@@ -3255,16 +3195,76 @@ mod tests {
     }
 
     #[test]
+    fn cancel_manual_recalc_rejects_already_delivered_result_and_leaves_open_alone() {
+        let _env = crate::test_env::TestEnv::new("manual-recalc-cancel");
+        let mut tasks = DocumentTasks::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tasks.open_rx = Some(rx);
+        tasks.busy = true;
+        assert!(!tasks.cancel_manual_recalc());
+        assert!(tasks.open_rx.is_some() && tasks.busy);
+        let flag = Arc::new(AtomicBool::new(false));
+        tasks.recalc_cancel = Some(flag.clone());
+        tx.send(OpenMsg::RecalcedWb(
+            Box::new(Workbook::new_blank()), Box::new(Deps::empty()), 7, 9, true,
+        )).unwrap();
+        assert!(tasks.cancel_manual_recalc());
+        assert!(tasks.cancel_manual_recalc());
+        assert!(flag.load(Ordering::Relaxed));
+        let rx = tasks.open_rx.take().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(OpenMsg::RecalcCancelled)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn invalidating_dependency_receiver_cancels_build_and_rejects_late_graph() {
+        let _env = crate::test_env::TestEnv::new("graph-invalidated");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let build = DependencyBuild::new(rx, flag.clone());
+        assert!(!flag.load(Ordering::Relaxed));
+        drop(build);
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(tx.send((1, 2, 3, Box::new(Deps::empty()))).is_err());
+    }
+
+    #[test]
+    fn late_graph_cannot_overwrite_edited_formula_after_switch() {
+        let _env = crate::test_env::TestEnv::new("late-graph-after-switch");
+        for rebuilt in [false, true] {
+            let mut host = MockRecalcHost::new();
+            let formula = |s: &str| sheetcore::Cell {
+                value: sheetcore::Value::Empty, formula: Some(s.into()),
+            };
+            host.wb.sheets[0].set(0, 2, formula("=A1+1"));
+            let old = Box::new(Deps::build(&host.wb));
+            let generation = host.doc_gen;
+            let epoch = host.wb_epoch;
+            let (tx, rx) = std::sync::mpsc::channel();
+            host.calc.bg_deps_rx = Some(DependencyBuild::new(rx, Arc::default()));
+            host.wb.sheets[0].set(0, 2, formula("=B1+1"));
+            host.doc_gen += 1;
+            host.tasks.schedule.park(epoch);
+            host.wb_epoch += 2;
+            host.tasks.schedule.activate(host.wb_epoch);
+            if rebuilt {
+                host.calc.deps = Deps::build(&host.wb).into();
+            }
+            host.calc.deps_built = rebuilt;
+            let current = host.calc.deps.clone();
+            tx.send((host.doc_uid, epoch, generation, old)).unwrap();
+            poll_silent_recalc(&mut host);
+            assert!(host.calc.bg_deps_rx.is_none());
+            assert_eq!(host.calc.deps_built, rebuilt);
+            assert!(Arc::ptr_eq(&current, &host.calc.deps));
+        }
+    }
+
+    #[test]
     fn foreground_work_yields_to_parked_books_without_reordering() {
         let _env = crate::test_env::TestEnv::new("worker-queue");
-        let mut state = WorkerPoolState::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        for n in [10, 11, 1, 2, 3, 4, 5, 6, 7] {
-            let channel = tx.clone();
-            let queue = if n >= 10 { &mut state.parked } else { &mut state.queue };
-            queue.push_back(Box::new(move || channel.send(n).unwrap()));
-        }
-        while let Some(job) = state.next_job() { job(); }
+        workers::test_priority_order(&[10, 11, 1, 2, 3, 4, 5, 6, 7], tx);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2, 3, 10, 4, 5, 6, 11, 7]);
     }
 
