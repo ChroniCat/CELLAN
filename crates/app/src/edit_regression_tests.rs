@@ -1173,10 +1173,11 @@ fn large_target_insert_keeps_undo_history() {
 #[test]
 fn structural_undo_after_disconnect_preserves_received_edit() {
     let _env = crate::test_env::TestEnv::new("structural-disconnect-undo");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // 混合版本房间保留本地结构历史。全新版房间改为异步确认的可逆协作事务。
+    let (host, _legacy_peer) = net::host_with_legacy_peer_for_test();
     let mut app = app();
     app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
-    app.net = Some(net::host_on(listener, 1, "host".into(), "doc".into(), "pw".into()).unwrap());
+    app.net = Some(host);
     app.undo.set_site(1);
     app.wb.sheets[0].set(0, 0, number(3.0));
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
@@ -7511,6 +7512,7 @@ fn subtotal_command_accepts_more_than_twenty_thousand_details() {
 
 #[test]
 fn filter_clear_keeps_filter_and_manual_hidden_rows() {
+    let _env = crate::test_env::TestEnv::new("filter-clear-manual-hidden");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     let sh = app.wb.sheet_mut(0);
@@ -7530,6 +7532,9 @@ fn filter_clear_keeps_filter_and_manual_hidden_rows() {
     sh.hidden_rows_user.insert(5);
     sh.set(0, 3, sheetcore::Cell { value: Value::Number(50.0), formula: Some("=SUBTOTAL(9,B2:B4)".into()) });
     assert!(sh.hidden_rows.contains(&1), "10 应被条件隐藏");
+    // 直接填充测试工作表后，先构建依赖图，让后续可见性变更能找到 SUBTOTAL。
+    app.recalc_all_and_deps_adaptive();
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(50.0));
 
     app.ribbon_action("FilterClear", &ctx);
     let sh = app.wb.sheet(0);
