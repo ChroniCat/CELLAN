@@ -438,6 +438,8 @@ try {
         "arch_guard_tests::ui_components::guard_engine_distinguishes_ui_controls_shortcuts_and_builder_chains",
         "ui_kit::actions::tests::compact_and_danger_actions_do_not_inherit_modal_enter",
         "ui_kit::slider::tests::vector_slider_matches_zoom_slider_thumb_and_drag_commit_semantics",
+        "ui_kit::state_tests::side_panel_card_preserves_clip_margin_for_edge_hover_stroke",
+        "shape_ui::tests::shape_studio_quick_styles_and_vector_sliders",
         "ui_kit::checkmark::tests::tristate_marks_use_the_active_theme_ink",
         "ui_kit::state_tests::widget_surfaces_match_on_startup_and_theme_switch",
         "ui_kit::state_tests::search_enter_is_consumed_once_and_respects_shift_and_ime",
