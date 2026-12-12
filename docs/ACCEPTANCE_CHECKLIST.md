@@ -40,6 +40,14 @@ python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --wor
 ```
 验收报告自动输出至 `D:\CELLAN-build\acceptance-run\report.md`。
 
+### 4. 性能与可靠性复核
+
+按 [M7–M10 准入规范](performance-governance.md)复核本次改动。以下是人工核对项，专项测试的适用范围和未验证项写入[验证记录](performance-governance.md#验证记录)。
+
+- [ ] 核对候选提交号、变更范围和适用的回归。正式发版前单独运行 [Release](../AGENTS.md)，核对性能报告中的缺测和告警。发布脚本会复跑数据完整性检查。
+- [ ] 涉及多工作簿或协作时，区分小样本行为测试与[共享性能专项](shared-performance.md)的结论。核对前台响应、后台进度、保存重开和重连后的数据。
+- [ ] 涉及计算或资源生命周期时，核对局部和全量路径、实际工作量、切页或关闭后的任务归属与释放。明确长测时长和真实设备覆盖范围。
+
 ---
 
 ## 二、四份固定样本的“打开 → 交互操作 → 保存 → Excel 重开”验收矩阵

@@ -52,6 +52,12 @@
 4. 给每个新入口登记行为契约，覆盖拒写、无变化、历史、文件往返、协作和适用的算法阈值。将必要的测试全名加入 `scripts/test-data-integrity.ps1`。开发时运行 `./scripts/arch-baseline.ps1 -Mode Fast`，合入时再跑下述 Metrics 和 Gate。交付时报告复用入口、测试名、门禁结果及未覆盖的范围。
 5. 先推任务分支，在可信 Windows 干净工作树执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish`。等候候选提交的 GitHub 必过检查 `CELLAN / Windows Gate` 成功，再将同一提交快进到 main。若主线前进，集成最新主线后重新验证。不得跳过、伪造或临时关闭检查。
 
+### M7–M10 性能与可靠性准入（必守）
+
+1. 涉及运行行为的改动，动工前按[性能与可靠性准入](docs/performance-governance.md)识别影响。M7 关注多工作簿响应，M8 关注大数据量计算，M9 关注长期运行与资源释放，M10 关注协作与保存一致性。一项改动可涉及多项，新增编辑入口同时遵守 M6。
+2. 按受影响场景选回归，记录操作、规模、预期和验证方式。对引入的性能风险补可复现的工作量或生命周期检查。对写入、重连和保存路径检查拒绝、过期结果、重放与落盘边界。复用现有门禁，不能为提速放松权限或数据完整性约束。
+3. 交付时报告适用项、测试名与结果、未覆盖范围。区分自动门禁、单独实测和待校准目标。未执行的专项不得记为通过。纯文档等无运行行为变更的任务可说明无运行影响并核对引用。所有任务合入和发版仍执行下述既有流程。
+
 ### 防返潮架构护栏（必守）
 
 以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：
@@ -63,7 +69,7 @@
 5. **交互准入自检与典型 `.xlsx` 端到端验收**：新增或改动 UI/手势/弹窗前须逐项对照 [新增编辑功能指南](docs/feature-development-guide.md) 的「交互层准入自检（6 条）」；大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md`（含「复合交互场景回归矩阵」）使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
    - 复合交互矩阵共 17 项。第 6–12 项覆盖透视图绑定、整列合并与继承样式、反向拖选及表尾定位、筛选后手排和拒绝无副作用、零勾选统计菜单、不连续格式混合态、输入法和菜单按键。第 13–17 项覆盖智能填充、纠正、多列验证、预览、混合字段和汇总公式。改动时同步维护真实操作回归和 `scripts/test-data-integrity.ps1` 的逐名清单。
    - `ai_composer_must_share_text_edit_input_guards` 与 `bare_text_edit_must_use_ui_kit` 共同禁止 AI 草稿恢复独立 IME 状态或裸输入框。画布命令应以当前对象的唯一绑定为准，选区命令应在成功替换选区时才清除合并闭合范围。
-6. **架构治理路线图与 M0–M6 分级自动化门禁**见 `docs/architecture-roadmap.md`。Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
+6. [架构治理路线图](docs/architecture-roadmap.md)覆盖 M0–M10。现行 Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
    - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression

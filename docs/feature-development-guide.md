@@ -2,6 +2,8 @@
 
 先写一句可验收的操作定义。比如“对多选区中未被筛除的数值常量乘以同一个因子，重复坐标只处理一次，任何结果溢出则整批拒绝”。再确定操作修改内容、格式还是两者，以及撤销需要恢复哪些状态。
 
+选入口前按[性能与可靠性准入](performance-governance.md#开发准入)标记受影响的场景。比如给多选区批量写入公式，要同时考虑前台输入、依赖更新、取消后释放和协作者接收顺序。把具体风险写进行为契约，复用下表的提交入口。
+
 ## 从需求选入口
 
 | 场景 | 入口 | 调用方负责 |
@@ -189,6 +191,8 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 - [回归矩阵第 6–12 项](ACCEPTANCE_CHECKLIST.md#三复合交互场景回归矩阵)的用例逐名登记到 `scripts/test-data-integrity.ps1`。每个测试都用独立的 `TestEnv`，无需连接真实 AI 服务。
 
 ## 各阶段怎么验证
+
+按[验证记录](performance-governance.md#验证记录)交付功能与性能证据。涉及共享时，分别报告[双人三表回归](shared-performance.md)实际使用的规模和构建配置。缩量测试检查正确性，优化构建专项单独报告耗时。
 
 在任务 worktree 根目录使用 Windows MSVC 工具链。首次使用先执行 `cargo fetch --locked --target x86_64-pc-windows-msvc`。本地开发可指定一组关联测试，每个过滤名都必须匹配并通过。
 
