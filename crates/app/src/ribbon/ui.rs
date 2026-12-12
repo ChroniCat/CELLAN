@@ -1395,9 +1395,10 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                     .is_some_and(|next_w| used + w + next_w + reserve > avail)
             });
         let full_fits = known.is_some() && !favor_analysis && used + w + reserve <= avail;
-        let compact_w = if full_fits { g.compact_w } else { compact_group_width(ui, g) };
+        let compact_w = g.compact_w;
         let compact_fits = known.is_some() && !favor_analysis
             && compact_w + 18.0 + reserve <= avail - used
+            && g.id != "GroupStyles" // 样式组默认已是一列菜单，不能再压成图标。
             && compact_w + 12.0 < w
             && !g.compact_needs_text;
         if panel_log {
@@ -1408,8 +1409,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
         if known.is_some() && !full_fits && compact_fits {
             let x0 = ui.cursor().min.x;
-            let style_width = (g.id == "GroupStyles").then_some(compact_w);
-            group_compact(app, ui, RibbonFrameCtx { style_width, ..rc }, g);
+            group_compact(app, ui, rc, g);
             used += (ui.cursor().min.x - x0).max(24.0);
             i += 1;
             continue;
@@ -1430,6 +1430,13 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 }
                 collapsed_started = true;
             }
+            let mut draw_folded = |ui: &mut egui::Ui, group: &Group| {
+                if group.id == "GroupStyles" {
+                    group_compact(app, ui, rc, group);
+                } else {
+                    nodes(app, ui, rc, &group.children);
+                }
+            };
             let g_disp = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
             let trigger_w = (measure(ui, g_disp, 12.0) + 16.0).max(52.0);
             if ui.clip_rect().right() - ui.cursor().left() >= trigger_w + reserve {
@@ -1438,8 +1445,8 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(6.0);
-                    folded_popup = menu_chevron(ui, &tab.id, g_disp, g_icon, |ui| {
-                        nodes(app, ui, rc, &g.children);
+                    folded_popup = menu_chevron(ui, &tab.id, g_disp, g_icon, |ui, _| {
+                        draw_folded(ui, g);
                     }).or(folded_popup);
                 });
                 used += (ui.cursor().min.x - x0).max(52.0);
@@ -1450,11 +1457,12 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             // 极端窄（首组就超宽）时把「更多」钉在裁切区右侧，别让它画到窗口外。
             let mut more = |ui: &mut egui::Ui| {
                 let label = crate::i18n::pick("更多", "More");
-                folded_popup = menu_chevron(ui, &tab.id, label, Icon::PivotOptions, |ui| {
+                folded_popup = menu_chevron(ui, &tab.id, label, Icon::PivotOptions, |ui, submenu| {
                     for h in &tab.groups[i..] {
                         let h_disp = crate::i18n::tr_ribbon_label(&h.id, &h.label, false);
                         ui.menu_button(h_disp, |ui| {
-                            nodes(app, ui, rc, &h.children);
+                            draw_folded(ui, h);
+                            *submenu = ui.min_rect();
                         });
                     }
                 }).or(folded_popup);
@@ -1504,6 +1512,8 @@ fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Grou
     let g_label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
     if g.id == "GroupPivotStyles" {
         ui_kit::group(ui, g_label, |ui| draw_pivot_style_gallery_group(app, ui));
+    } else if g.id == "GroupStyles" {
+        group_compact(app, ui, rc, g);
     } else {
         match &g.launcher {
             Some(l) => {
@@ -1770,7 +1780,6 @@ fn node_mid(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &N
             let (c2, full) = m.ctl.mid_view();
             menu_a11y(app, ui, rc, c2, m, full);
         }
-        Node::Gallery { ctl, items, .. } => gallery_compact(app, ui, rc, ctl, items),
         Node::ComboBox { ctl, items, width } => {
             let w2 = if ctl.id == "Font" {
                 (*width).min(106.0)
@@ -1864,8 +1873,6 @@ fn node_narrow(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n:
         Node::Menu(m) if m.ctl.size != Size::Large && m.ctl.image.is_some() => {
             menu_a11y(app, ui, rc, &narrow_ctl(&m.ctl), m, m.ctl.label.as_deref());
         }
-        // 样式库整条 349px，1440 下必须收成「单元格样式 ▾」下拉
-        Node::Gallery { ctl, items, .. } => gallery_compact(app, ui, rc, ctl, items),
         Node::Box {
             vertical,
             top,
@@ -1897,27 +1904,48 @@ fn style_menu_label(c: &Ctl) -> String {
     crate::i18n::tr_ribbon_label(&c.id, mid.label.as_deref().unwrap_or(""), true).replace('\n', " ")
 }
 
-fn compact_group_width(ui: &egui::Ui, g: &Group) -> f32 {
-    if g.id != "GroupStyles" {
-        return g.compact_w;
-    }
-    g.children.iter().filter_map(|node| match node {
+fn style_menu_ctl(node: &Node) -> Option<&Ctl> {
+    match node {
         Node::Menu(m) => Some(&m.ctl),
         Node::Gallery { ctl, .. } => Some(ctl),
         _ => None,
-    })
-    .map(|ctl| measure(ui, &style_menu_label(ctl), 12.0) + MENU_BUTTON_PADDING)
-    .fold(52.0, f32::max)
+    }
 }
 
-/// Excel 的二级压缩：分组内的大按钮改成 24px 小按钮，排成 3–4 列的小网格。
-/// 组名仍然在底部，命令一个不少；真正放不下时才由调用方退化成「组名 ▾」。
+fn style_menu_popup(ctx: &egui::Context, node: &Node, pos: egui::Pos2) -> Option<Popup> {
+    let kind = match node {
+        Node::Gallery { items, .. } => PopupKind::Items(items.clone()),
+        Node::Menu(m) => PopupKind::Menu(m.clone()),
+        _ => return None,
+    };
+    Some(Popup { kind, pos, opened_at: ctx.input(|i| i.time) })
+}
+
+// “表格样式”的菜单和“插入表格”子命令共用操作名，按键只展开顶层菜单。
+pub(crate) fn style_keytip_popup(ctx: &egui::Context, tab: &super::Tab, action: &str) -> Option<Popup> {
+    let group = tab.groups.iter().find(|g| g.id == "GroupStyles")?;
+    let node = group.children.iter().find(|n| style_menu_ctl(n).is_some_and(|c| c.action() == action))?;
+    let anchor = egui::Id::new(("style_keytip", action));
+    let pos = ctx.data(|d| d.get_temp::<egui::Pos2>(anchor))
+        .unwrap_or_else(|| ctx.available_rect().left_top());
+    style_menu_popup(ctx, node, pos)
+}
+
+fn style_menu_width(ui: &egui::Ui, g: &Group) -> f32 {
+    g.children.iter().filter_map(style_menu_ctl)
+        .map(|ctl| measure(ui, &style_menu_label(ctl), 12.0) + MENU_BUTTON_PADDING)
+        .fold(52.0, f32::max)
+}
+
+/// 样式组始终纵排三个下拉菜单，其他组在宽度不足时排成 3–4 列小图标。
 fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group) {
-    let w = rc.style_width.unwrap_or(g.compact_w);
+    let style_width = (g.id == "GroupStyles").then(|| style_menu_width(ui, g));
+    let rc = RibbonFrameCtx { style_width, ..rc };
+    let w = style_width.unwrap_or(g.compact_w);
     let x0 = ui.cursor().min.x;
     let mut leaves = Vec::new();
     compact_leaves(&g.children, &mut leaves);
-    let cols = if rc.style_width.is_some() { 1 } else if leaves.len() >= 6 { 4 } else { 3 };
+    let cols = if style_width.is_some() { 1 } else if leaves.len() >= 6 { 4 } else { 3 };
     let rows_count = leaves.len().div_ceil(cols);
     let (pad_top, row_gap) = if rows_count <= 2 { (10.0, 8.0) } else { (0.0, 2.0) };
     let body = |ui: &mut egui::Ui| {
@@ -1987,12 +2015,9 @@ fn compact_leaves<'a>(list: &'a [Node], out: &mut Vec<&'a Node>) {
 }
 
 fn node_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node) {
-    let style_menu = match n {
-        Node::Gallery { ctl, .. } => Some(ctl),
-        Node::Menu(m) if rc.style_width.is_some() => Some(&m.ctl),
-        _ => None,
-    };
-    if let Some(ctl) = style_menu {
+    if (rc.style_width.is_some() || matches!(n, Node::Gallery { .. }))
+        && let Some(ctl) = style_menu_ctl(n)
+    {
         let st = app.ctl_state_with_style(&ctl.id, rc.cur);
         if !st.visible {
             return;
@@ -2014,18 +2039,12 @@ fn node_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n
             && key.starts_with(&app.chrome.keytip_prefix)
         {
             draw_keytip(ui, key, resp.rect);
+            let anchor = egui::Id::new(("style_keytip", ctl.action()));
+            ui.ctx().data_mut(|d| d.insert_temp(anchor, resp.rect.left_bottom()));
         }
         if resp.clicked() && enabled {
             app.chrome.ribbon_sub = None;
-            app.chrome.ribbon_popup = Some(Popup {
-                kind: match n {
-                    Node::Gallery { items, .. } => PopupKind::Items(items.clone()),
-                    Node::Menu(m) => PopupKind::Menu(m.clone()),
-                    _ => unreachable!(),
-                },
-                pos: resp.rect.left_bottom(),
-                opened_at: ui.input(|i| i.time),
-            });
+            app.chrome.ribbon_popup = style_menu_popup(ui.ctx(), n, resp.rect.left_bottom());
         }
         return;
     }
@@ -2102,7 +2121,7 @@ fn node(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node)
         Node::Split { ctl, menu } => split(app, ui, rc, ctl, menu),
         Node::Menu(m) => menu(app, ui, rc, m),
         Node::DropDown { ctl, items } => dropdown(app, ui, rc, ctl, items),
-        Node::Gallery { ctl, items, .. } => gallery(app, ui, rc, ctl, items),
+        Node::Gallery { .. } => node_compact(app, ui, rc, n),
         Node::ComboBox { ctl, items, width } => combo(app, ui, rc, ctl, items, *width),
         Node::EditBox {
             ctl,
@@ -3849,67 +3868,11 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                             }
                         }
                         PopupKind::Items(items) => {
-                            let is_styles = items.first().is_some_and(|i| i.id.starts_with("Style"));
                             for it in items {
-                                if is_styles {
-                                    let (bg, fg, bold) = style_preview(&it.id);
-                                    let (rect, r) =
-                                        ui.allocate_exact_size(Vec2::new(inner_w, 27.0), Sense::click());
-                                    let pal = crate::theme::palette();
-                                    let row_bg = ui_kit::anim_state_bg(
-                                        ui.ctx(),
-                                        r.id,
-                                        true,
-                                        false,
-                                        r.hovered(),
-                                        r.is_pointer_button_down_on(),
-                                        pal.theme.is_dark(),
-                                    );
-                                    if row_bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rect, 4.0, row_bg);
-                                    }
-                                    let sw = Rect::from_center_size(
-                                        egui::pos2(rect.left() + 20.0, rect.center().y),
-                                        Vec2::new(26.0, 18.0),
-                                    );
-                                    ui.painter().rect(
-                                        sw,
-                                        3.0,
-                                        bg,
-                                        egui::Stroke::new(1.0_f32, Color32::from_rgb(198, 206, 218)),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui.painter().text(
-                                        sw.center(),
-                                        Align2::CENTER_CENTER,
-                                        "Aa",
-                                        if bold {
-                                            ui_kit::ui_bold_in(ui.ctx(), 11.0)
-                                        } else {
-                                            FontId::proportional(11.0)
-                                        },
-                                        fg,
-                                    );
-                                    let item_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
-                                    ui.painter().text(
-                                        egui::pos2(rect.left() + 40.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        item_lbl,
-                                        FontId::proportional(12.0),
-                                        ui.visuals().text_color(),
-                                    );
-                                    ui_kit::a11y_name(&r, item_lbl, true, None);
-                                    if r.clicked() {
-                                        fire = Some(it.id.clone());
-                                        close = true;
-                                    }
-                                } else {
-                                    let item_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
-                                    let r = ui_kit::popup_item(ui, item_lbl, true, inner_w);
-                                    if r.clicked() {
-                                        fire = Some(it.id.clone());
-                                        close = true;
-                                    }
+                                let item_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
+                                if ui_kit::popup_item(ui, item_lbl, true, inner_w).clicked() {
+                                    fire = Some(it.id.clone());
+                                    close = true;
                                 }
                             }
                         }
@@ -4355,135 +4318,6 @@ fn slider(
     }
 }
 
-fn gallery(
-    app: &mut SheetApp,
-    ui: &mut egui::Ui,
-    rc: RibbonFrameCtx<'_>,
-    c: &Ctl,
-    items: &[Item],
-) {
-    let st = app.ctl_state_with_style(&c.id, rc.cur);
-    if !st.visible {
-        return;
-    }
-    let w = c.width.unwrap_or(330.0).min(330.0);
-    let enabled = on_enabled(c, &st);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 65.0), Sense::hover());
-    let arrow_w = 24.0;
-    let area = Rect::from_min_max(rect.min, egui::pos2(rect.right() - arrow_w, rect.bottom()));
-    let inline_items = &items[..items.len().min(5)];
-    let n = inline_items.len().max(1) as f32;
-    let tw = area.width() / n;
-    let mut fire: Option<String> = None;
-    for (i, it) in inline_items.iter().enumerate() {
-        let r = Rect::from_min_size(
-            egui::pos2(area.left() + i as f32 * tw + 1.0, area.top() + 1.0),
-            Vec2::new(tw - 2.0, 63.0),
-        );
-        let it_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
-        let resp = ui.interact(r, ui.id().with(("gal", &c.id, i)), Sense::click());
-        if rc.a11y {
-            ui_kit::a11y_name(&resp, it_lbl, enabled, None);
-        }
-        let pal = crate::theme::palette();
-        let (bg, fg, bold) = style_preview(&it.id);
-        let bg = if resp.hovered() { bg.gamma_multiply(0.94) } else { bg };
-        ui.painter().rect(
-            r,
-            3.0,
-            bg,
-            egui::Stroke::new(1.0_f32, if resp.hovered() { pal.accent } else { pal.card_border }),
-            egui::StrokeKind::Inside,
-        );
-        if bg != Color32::WHITE {
-            let band = Rect::from_min_max(r.min, egui::pos2(r.right(), r.top() + 5.0));
-            ui.painter().rect_filled(band, 0.0, bg.gamma_multiply(0.85));
-        }
-        let pos = egui::pos2(r.center().x, r.top() + 21.0);
-        let font = if bold {
-            ui_kit::ui_bold_in(ui.ctx(), 13.0)
-        } else {
-            FontId::proportional(12.0)
-        };
-        ui.painter().text(pos, Align2::CENTER_CENTER, "Aa", font, fg);
-        let line = egui::Stroke::new(1.0_f32, Color32::from_black_alpha(26));
-        let y_line = r.top() + 36.0;
-        ui.painter().line_segment(
-            [egui::pos2(r.left() + 6.0, y_line), egui::pos2(r.right() - 6.0, y_line)],
-            line,
-        );
-        // 底部主题自适应名称条，保证浅色/深色/高对比主题下样式名始终清晰可读
-        let cap_rect = Rect::from_min_max(
-            egui::pos2(r.left() + 1.0, r.bottom() - 18.0),
-            egui::pos2(r.right() - 1.0, r.bottom() - 1.0),
-        );
-        ui.painter().rect_filled(
-            cap_rect,
-            egui::CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 },
-            pal.card_bg,
-        );
-        ui.painter().text(
-            cap_rect.center(),
-            Align2::CENTER_CENTER,
-            it_lbl,
-            FontId::proportional(11.0),
-            pal.text,
-        );
-        if resp.hovered() && enabled {
-            crate::wps_menus::emit_style_gallery_hover(ui.ctx(), &it.id);
-        }
-        if resp.clicked() && enabled {
-            crate::wps_menus::clear_live_style_preview(ui.ctx());
-            fire = Some(it.id.clone());
-        }
-    }
-    let arrow_rect = Rect::from_min_max(egui::pos2(rect.right() - arrow_w, rect.top()), rect.max);
-    let ar = ui.interact(arrow_rect, ui.id().with(("galarrow", &c.id)), Sense::click());
-    if rc.a11y {
-        let tip_buf;
-        let base: &str = if let Some(l) = c.label.as_deref().filter(|s| !s.is_empty()) {
-            crate::i18n::tr_ribbon_label(&c.id, l, false)
-        } else if let Some(t) = st.tip.as_deref().filter(|s| !s.is_empty()) {
-            crate::i18n::tr_ribbon_tip(t)
-        } else {
-            tip_buf = tip_of(c);
-            if tip_buf.is_empty() { &c.id } else { &tip_buf }
-        };
-        let expand_lbl = if crate::i18n::is_en() {
-            format!("{base} expand")
-        } else {
-            format!("{base} 展开")
-        };
-        ui_kit::a11y_name(&ar, &expand_lbl, enabled, None);
-    }
-    if ar.hovered() {
-        ui.painter().rect_filled(arrow_rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
-    ui_kit::caret(
-        ui,
-        egui::pos2(rect.right() - arrow_w / 2.0, rect.center().y),
-        ui.visuals().text_color(),
-    );
-    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
-        if let Some(k) = &c.keytip {
-            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
-                draw_keytip(ui, k, arrow_rect);
-            }
-        }
-    }
-    if ar.clicked() && enabled {
-        app.chrome.ribbon_sub = None;
-        app.chrome.ribbon_popup = Some(Popup {
-            kind: PopupKind::Items(items.to_vec()),
-            pos: egui::pos2(rect.right() - arrow_w, rect.top()),
-            opened_at: ui.input(|i| i.time),
-        });
-    }
-    if let Some(a) = fire {
-        app.ribbon_action(&a, ui.ctx());
-    }
-}
-
 fn first_group_icon(nodes: &[Node]) -> Icon {
     for n in nodes {
         match n {
@@ -4532,7 +4366,7 @@ fn menu_chevron(
     tab_id: &str,
     label: &str,
     icon: Icon,
-    add_contents: impl FnOnce(&mut egui::Ui),
+    add_contents: impl FnOnce(&mut egui::Ui, &mut Rect),
 ) -> Option<egui::Id> {
     let pop_id = ui.make_persistent_id(("ribbon_collapsed_grp", tab_id, label));
     let pass_id = pop_id.with("pass");
@@ -4548,17 +4382,19 @@ fn menu_chevron(
         let screen = ui.ctx().screen_rect();
         let px = resp.rect.left().clamp(screen.left() + 6.0, (screen.right() - 260.0).max(6.0));
         let py = resp.rect.bottom() + 4.0;
+        // “更多”的子菜单在另一个图层，按下其中的命令时需保持父菜单到释放。
+        let mut submenu = Rect::NOTHING;
         let area = egui::Area::new(pop_id.with("area"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(px, py))
             .show(ui.ctx(), |ui| {
                 ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        add_contents(ui);
+                        add_contents(ui, &mut submenu);
                     });
                 });
             });
-        if ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[resp.rect, area.response.rect]) {
+        if ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[resp.rect, area.response.rect, submenu]) {
             ui.memory_mut(|m| m.close_popup());
             ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
         }
@@ -4566,60 +4402,6 @@ fn menu_chevron(
         ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
     }
     ui.memory(|m| m.is_popup_open(pop_id)).then_some(pop_id)
-}
-
-/// 紧凑模式的样式库：整条 349px 的缩略图放不下时，收成 76px 纯菜单大按钮（不画虚假拆分横线）。
-fn gallery_compact(
-    app: &mut SheetApp,
-    ui: &mut egui::Ui,
-    rc: RibbonFrameCtx<'_>,
-    c: &Ctl,
-    items: &[Item],
-) {
-    let st = app.ctl_state_with_style(&c.id, rc.cur);
-    if !st.visible {
-        return;
-    }
-    let raw_label: &str = c
-        .label
-        .as_deref()
-        .or(st.label.as_deref())
-        .filter(|l| !l.is_empty())
-        .unwrap_or("单元格样式");
-    let full_label = crate::i18n::tr_ribbon_label(&c.id, raw_label, false);
-    let vis_label = crate::i18n::tr_ribbon_label(&c.id, raw_label, rc.mid);
-    let enabled = on_enabled(c, &st);
-    let ic = c.image.as_deref().and_then(icon_of).unwrap_or(Icon::CellStyle);
-    let r = ui
-        .add_enabled_ui(enabled, |ui| {
-            let galley = layout_big_text(ui, vis_label);
-            let w = (galley.size().x + 14.0).max(58.0);
-            let resp = ui_kit::big_sized_menu_galley(ui, ic, Some(galley), Vec2::new(w, 76.0));
-            attach_lazy_tip(resp, st.tip.as_deref(), c)
-        })
-        .inner;
-    if rc.a11y {
-        ui_kit::a11y_name(&r, full_label, enabled, None);
-    }
-    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
-        if let Some(k) = &c.keytip {
-            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
-                draw_keytip(ui, k, r.rect);
-            }
-        }
-    }
-    if r.clicked() && enabled {
-        app.chrome.ribbon_sub = None;
-        app.chrome.ribbon_popup = Some(Popup {
-            kind: PopupKind::Items(items.to_vec()),
-            pos: r.rect.left_bottom(),
-            opened_at: ui.input(|i| i.time),
-        });
-    }
-}
-
-fn style_preview(id: &str) -> (Color32, Color32, bool) {
-    crate::wps_menus::style_preset_visuals(id)
 }
 
 pub fn icon_of(name: &str) -> Option<Icon> {
@@ -5002,6 +4784,64 @@ mod compact_tests {
         assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
             kind: PopupKind::Menu(m), ..
         }) if m.ctl.id == "DataValidationMenu"));
+    }
+
+    #[test]
+    fn home_style_keytips_open_menus_without_applying_commands() {
+        use egui::Key;
+        let _env = crate::test_env::TestEnv::new("style-keytips");
+        for (key, name) in [(Key::L, "条件格式"), (Key::T, "套用表格格式"), (Key::J, "单元格样式")] {
+            let mut probe = RibbonProbe::new(1440.0, false);
+            let dirty = probe.app.wb.dirty;
+            probe.app.chrome.keytips = true;
+            probe.app.chrome.keytip_tab = Some(1);
+            let anchor = probe.bounds(name).left_bottom();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = probe.ctx.run(input, |ctx| probe.app.handle_keys(ctx));
+            let popup = probe.app.chrome.ribbon_popup.as_ref().expect("style keytip opens a menu");
+            assert_eq!(popup.pos, anchor);
+            assert!(match (&popup.kind, key) {
+                (PopupKind::Menu(m), Key::L) => m.ctl.id == "ConditionalFormatting",
+                (PopupKind::Menu(m), Key::T) => m.ctl.id == "FormatAsTable",
+                (PopupKind::Items(items), Key::J) => items.len() == 20 && items[0].id == "StyleNormal",
+                _ => false,
+            });
+            assert!(probe.app.wb.sheet(0).tables.is_empty());
+            assert_eq!(probe.app.wb.dirty, dirty);
+        }
+    }
+
+    #[test]
+    fn home_styles_use_one_menu_column_at_every_width() {
+        let _env = crate::test_env::TestEnv::new("home-styles");
+        for width in [970.0, 1024.0, 1280.0, 1440.0, 1920.0, 2560.0, 760.0] {
+            let mut probe = RibbonProbe::new(width, false);
+            if width == 760.0 { probe.click("更多"); }
+            if width < 1024.0 { probe.click("样式"); }
+            let out = probe.settled();
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == "Aa")), "inline style previews at {width}");
+            let rows = ["条件格式", "套用表格格式", "单元格样式"].map(|name| probe.bounds(name));
+            for pair in rows.windows(2) {
+                let (upper, lower) = (pair[0], pair[1]);
+                assert!(upper.bottom() <= lower.top()
+                    && (upper.left() - lower.left()).abs() < 1.0
+                    && (upper.right() - lower.right()).abs() < 1.0,
+                    "style menus must align at {width}: {rows:?}");
+            }
+            probe.click("单元格样式");
+            let popup = probe.app.chrome.ribbon_popup.as_ref()
+                .unwrap_or_else(|| panic!("style gallery did not open at {width}"));
+            assert!(matches!(&popup.kind, PopupKind::Items(items) if items.len() == 20));
+            probe.click("好");
+            assert!(probe.app.chrome.ribbon_popup.is_none());
+            assert_ne!(probe.app.wb.sheet(0).style_of(0, 0), 0, "style not applied at {width}");
+        }
     }
 
     #[test]
@@ -5596,20 +5436,11 @@ mod compact_tests {
                     .find(|(_, n)| n.label() == Some(name))
                     .and_then(|(_, n)| n.bounds())
             };
-            // 普通分组内 76px 大按钮顶边：优先取完整 76px 菜单按钮，否则取「粘贴」拆分按钮顶边
-            let (ref_y0, ref_y1) = if let Some(b) = bounds_of("查找和选择")
-                .or_else(|| bounds_of("排序和筛选"))
-                .or_else(|| bounds_of("条件格式"))
-            {
-                (b.y0, b.y1)
-            } else {
-                let top = bounds_of("粘贴").expect("粘贴大按钮应存在");
-                (top.y0, top.y0 + 76.0)
-            };
-            let collapsed = bounds_of("更多")
-                .or_else(|| bounds_of("冻结"))
-                .or_else(|| bounds_of("编辑"))
-                .expect("窄屏下应出现折叠分组按钮或「更多」按钮");
+            // “条件格式”是 24px 菜单行，“冻结”可能是拆分按钮的主区。用粘贴顶边和真实折叠入口。
+            let ref_y0 = bounds_of("粘贴").expect("粘贴大按钮应存在").y0;
+            let ref_y1 = ref_y0 + 76.0;
+            let label = if width == 1320.0 { "编辑" } else { "更多" };
+            let collapsed = bounds_of(label).unwrap_or_else(|| panic!("width={width}: 应出现折叠入口 {label}"));
             assert!(
                 (collapsed.y0 - ref_y0).abs() < 0.5 && (collapsed.y1 - ref_y1).abs() < 0.5,
                 "width={width}: 折叠按钮 y=({:.2}..{:.2}) 必须与普通组 76px 大按钮 y=({:.2}..{:.2}) 像素级对齐",

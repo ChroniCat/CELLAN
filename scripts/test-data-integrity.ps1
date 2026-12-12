@@ -376,6 +376,8 @@ try {
         "chart_view::tests::dark_and_high_contrast_adapt_all_light_chart_themes_preserving_darkbi_and_export",
         "ai_agent::grouped_undo_tests::ai_ux_turbo_requires_confirmation_and_does_not_persist_across_restarts",
         "ai_agent::grouped_undo_tests::ai_drag_drop_folder_mounts_readonly_shows_hover_and_preserves_xlsx_drop",
+        "ribbon::ui::compact_tests::home_style_keytips_open_menus_without_applying_commands",
+        "ribbon::ui::compact_tests::home_styles_use_one_menu_column_at_every_width",
         "ribbon::ui::compact_tests::compact_styles_keep_gallery_and_more_distinct",
         "ribbon::ui::compact_tests::single_line_tabs_open_xml_groups_and_commands",
         "ribbon::ui::compact_tests::single_line_overflow_preserves_submenus_and_context",

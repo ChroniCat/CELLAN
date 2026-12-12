@@ -364,7 +364,7 @@
             <button id="FmtTableTotals" label="切换汇总行" imageMso="Sum" onAction="ToggleTotals"/>
             <button id="FmtTableToRange" label="转换为普通区域" imageMso="TableToRange" onAction="TableToRange"/>
           </menu>
-          <gallery id="CellStylesGallery" label="单元格样式" imageMso="CellStyle" sizeString="349" columns="5" keytip="J">
+          <gallery id="CellStylesGallery" label="单元格样式" imageMso="CellStyle" columns="5" keytip="J">
             <item id="StyleNormal" label="常规"/>
             <item id="StyleTitle" label="标题"/>
             <item id="StyleHeading" label="强调"/>
