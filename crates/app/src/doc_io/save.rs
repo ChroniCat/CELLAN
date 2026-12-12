@@ -1082,11 +1082,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         c.tasks.base_hash_rx = None;
                         c.doc.collab.wb_base_hash = saved_base_hash(c.wb, biff8_receipt.as_ref());
                         if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
-                            net.notify_saved_receipt_with_receipts(
+                            net.notify_saved_receipt_with_digest(
                                 clock,
                                 cursor,
                                 biff8_receipt,
                                 ooxml_charts,
+                                Some(c.doc.collab.wb_base_hash.clone()),
                             );
                         }
                     }
@@ -1255,11 +1256,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if let (Some(net), Some((clock, cursor))) =
                                 (doc.core.net.as_ref(), saved_host)
                             {
-                                net.notify_saved_receipt_with_receipts(
+                                net.notify_saved_receipt_with_digest(
                                     clock,
                                     cursor,
                                     biff8_receipt,
                                     ooxml_charts,
+                                    Some(doc.state.collab.wb_base_hash.clone()),
                                 );
                             }
                         }

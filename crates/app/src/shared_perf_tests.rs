@@ -574,12 +574,25 @@ fn two_editors_three_tabs_converge_and_reopen() {
         // Let the normal scheduler save later edits too. Checking the original
         // files below must not be masked by a final forced write.
         let drain = Instant::now();
+        let mut observed = [None; 3];
         loop {
             let mut pending = 0;
             for i in 0..3 {
                 let tasks = tab_tasks(&apps[0], i);
                 assert!(tasks.autosave_retry_at.is_none(), "tab {i} save failed");
-                if tasks.saving.is_some() || book(&apps[0], i).dirty || tasks.last_save_ms.is_none()
+                let saving = tasks.saving.is_some();
+                let dirty = book(&apps[0], i).dirty;
+                let state = (saving, dirty, tasks.last_save_ms);
+                if observed[i] != Some(state) {
+                    observed[i] = Some(state);
+                    println!(
+                        "AUTOSAVE_STAGE tab={i} elapsed_ms={} saving={saving} dirty={dirty} last_save_ms={} quiet_ms={}",
+                        drain.elapsed().as_millis(),
+                        tasks.last_save_ms.unwrap_or_default(),
+                        tasks.last_edit.map_or(0, |t| t.elapsed().as_millis())
+                    );
+                }
+                if saving || dirty || tasks.last_save_ms.is_none()
                 {
                     pending += 1;
                 }

@@ -1699,6 +1699,9 @@ struct HostWatermark {
     /// Monotonic counter incremented on every host `Saved` broadcast so `capture_intro`
     /// retries if an in-place save completes concurrently with overlay capture.
     save_gen: u64,
+    /// A new snapshot can replace the path before its Saved receipt is polled.
+    /// Invalidate outstanding legacy reads at both boundaries.
+    readback_gen: u64,
     op_seqs: SeqMap,
     style_seqs: SeqMap,
     log_floor_seq: u64,
@@ -1722,6 +1725,7 @@ impl Default for HostWatermark {
         Self {
             seq: 1,
             save_gen: 0,
+            readback_gen: 0,
             op_seqs: SeqMap::new(),
             style_seqs: SeqMap::new(),
             log_floor_seq: 0,
@@ -1740,7 +1744,10 @@ impl Default for HostWatermark {
 
 impl HostWatermark {
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            readback_gen: self.readback_gen.wrapping_add(1),
+            ..Self::default()
+        };
     }
 
     fn record_checkpoint(&mut self, hash: String, wm_seq: u64, struct_rev: usize) {
@@ -1753,6 +1760,13 @@ impl HostWatermark {
             cps.pop_front();
         }
         cps.push_back((hash, wm_seq.max(1), struct_rev));
+    }
+
+    fn record_readback_checkpoint(&mut self, generation: u64, hash: String, seq: u64, srev: usize) {
+        // 迟启动的回读可能读到下次保存的完整文件，前后元数据一致也不能再绑定旧水位。
+        if self.readback_gen == generation {
+            self.record_checkpoint(hash, seq, srev);
+        }
     }
 
     fn find_checkpoint(&self, hash: &str) -> Option<(u64, usize)> {
@@ -6653,6 +6667,10 @@ impl Net {
         if !self.hosting {
             return None;
         }
+        if let Some(wm) = &self.host_watermark {
+            let mut w = lock_unpoison(wm);
+            w.readback_gen = w.readback_gen.wrapping_add(1);
+        }
         let cursor = self.current_watermark_cursor();
         *self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock, cursor));
         cursor
@@ -6661,7 +6679,7 @@ impl Net {
     /// 使用拍保存快照时刻捕获的 `(wm_seq, struct_rev)` 异步校验文件 `(len, modified)` 稳定后登记检查点并广播 `Saved`。
     #[allow(dead_code)]
     pub fn broadcast_saved_with_cursor(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.send_saved_receipt_impl(clock, cursor, true, None, None);
+        self.notify_saved_receipt_with_receipts(clock, cursor, None, None);
     }
 
     fn send_saved_receipt_impl(
@@ -6671,6 +6689,7 @@ impl Net {
         explicit_cursor: bool,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+        digest: Option<String>,
     ) {
         if !self.hosting {
             return;
@@ -6685,22 +6704,25 @@ impl Net {
                 *staged = None;
             }
         }
-        let mut recorded_biff8_checkpoint = false;
+        let checkpoint_hash = biff8.as_ref().map(|r| hex::encode(r.new_source)).or_else(|| {
+            digest.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        let mut readback_gen = None;
         if let Some(wm) = &self.host_watermark {
             let mut w = wm.lock().unwrap_or_else(|e| e.into_inner());
             w.save_gen = w.save_gen.saturating_add(1);
-            if let (Some((saved_seq, saved_srev)), Some(biff8_rcpt)) = (cursor, biff8.as_ref()) {
-                let cur_srev = self
-                    .host_structs
-                    .as_ref()
-                    .map_or(0, |h| h.lock().unwrap_or_else(|e| e.into_inner()).len());
-                if explicit_cursor || (w.seq == saved_seq && cur_srev == saved_srev) {
-                    w.record_checkpoint(hex::encode(biff8_rcpt.new_source), saved_seq, saved_srev);
-                    recorded_biff8_checkpoint = true;
+            w.readback_gen = w.readback_gen.wrapping_add(1);
+            readback_gen = Some(w.readback_gen);
+            if let (Some((saved_seq, saved_srev)), Some(mut hash)) = (cursor, checkpoint_hash) {
+                let current_srev = || self.host_structs.as_ref().map_or(0, |h| lock_unpoison(h).len());
+                if explicit_cursor || (w.seq == saved_seq && current_srev() == saved_srev) {
+                    hash.make_ascii_lowercase();
+                    w.record_checkpoint(hash, saved_seq, saved_srev);
+                    readback_gen = None;
                 }
             }
         }
-        if !recorded_biff8_checkpoint
+        if let Some(generation) = readback_gen
             && let (Some((saved_seq, saved_srev)), Some(hp), Some(wm)) =
                 (cursor, &self.host_file_path, &self.host_watermark)
             && let Some(path) = hp.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -6759,7 +6781,7 @@ impl Net {
                 if !explicit_cursor && (wm_guard.seq != saved_seq || cur_srev != saved_srev) {
                     return;
                 }
-                wm_guard.record_checkpoint(hash, saved_seq, saved_srev);
+                wm_guard.record_readback_checkpoint(generation, hash, saved_seq, saved_srev);
             });
         }
         // A save made while the workbook was behind cannot acknowledge
@@ -6818,9 +6840,22 @@ impl Net {
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     ) {
+        self.notify_saved_receipt_with_digest(clock, cursor, biff8, ooxml_charts, None);
+    }
+
+    /// digest 仅可来自本次成功写盘的整文件 SHA-256（十六进制），仅用于宿主本地检查点。
+    /// BIFF8 优先使用自身回执。无可用摘要时沿用异步读盘校验。
+    pub fn notify_saved_receipt_with_digest(
+        &self,
+        clock: u64,
+        cursor: Option<(u64, usize)>,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+        ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+        digest: Option<String>,
+    ) {
         // A missing cursor here was captured before the disk write. Do not
         // infer one from a queue that may have drained during the save.
-        self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts);
+        self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts, digest);
     }
 
     pub fn broadcast_saved(&self, clock: u64) {
@@ -6845,7 +6880,7 @@ impl Net {
             }
         };
         if let Some(cur) = staged {
-            self.send_saved_receipt_impl(clock, cur, true, biff8, ooxml_charts);
+            self.send_saved_receipt_impl(clock, cur, true, biff8, ooxml_charts, None);
             return;
         }
         let cursor = {
@@ -6866,7 +6901,7 @@ impl Net {
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
         };
-        self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts);
+        self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts, None);
     }
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
@@ -15507,6 +15542,65 @@ mod integrity_tests {
         host.notify_saved_receipt_with_receipts(100, new_cursor, Some(receipt(22)), None);
         assert_eq!(host.host_watermark.as_ref().unwrap().lock().unwrap()
             .find_checkpoint(&hex::encode(receipt(22).new_source)), new_cursor);
+    }
+
+    #[test]
+    fn saved_digest_uses_exact_snapshot_cursor_without_rereading_file() {
+        let _env = crate::test_env::TestEnv::new("save-checkpoint-digest");
+        let (host, _) = host_for_test(1, "Host", "digest-doc", "pw");
+        let checkpoint = |hash: &str| {
+            lock_unpoison(host.host_watermark.as_ref().unwrap()).find_checkpoint(hash)
+        };
+        // 无可读文件，检查点只能来自本次写盘回执。写盘期间房间继续推进。
+        assert!(lock_unpoison(host.host_file_path.as_ref().unwrap()).is_none());
+        let saved = host.note_save_snapshot(1).unwrap();
+        let digest = hex::encode(Sha256::digest(b"saved-workbook"));
+        host.broadcast_structural(0, &Structural::InsertRows { at: 0, n: 1 }).unwrap();
+        host.broadcast_op(super::tests::op(1, 42.0, 2, 1));
+        let current = host.current_watermark_cursor().unwrap();
+        assert!(current.0 > saved.0 && current.1 > saved.1);
+        host.notify_saved_receipt_with_digest(1, Some(saved), None, None, Some(digest.clone()));
+        assert_eq!(checkpoint(&digest), Some(saved));
+
+        // 快照时游标缺失，即使现在已追平也不能登记。BIFF8 仍以自身回执为准。
+        let other = hex::encode(Sha256::digest(b"other-workbook"));
+        host.notify_saved_receipt_with_digest(2, None, None, None, Some(other.clone()));
+        assert_eq!(checkpoint(&other), None);
+        let biff = sheetcore::sync::Biff8SaveReceipt {
+            prev_source: None, new_source: [22; 32], committed_row_ops: Vec::new(),
+        };
+        let biff_hash = hex::encode(biff.new_source);
+        host.notify_saved_receipt_with_digest(2, Some(current), Some(biff), None, Some(other.clone()));
+        assert_eq!(checkpoint(&biff_hash), Some(current));
+        assert_eq!(checkpoint(&other), None);
+    }
+
+    #[test]
+    fn late_readback_cannot_replace_a_newer_saved_digest_checkpoint() {
+        let _env = crate::test_env::TestEnv::new("save-checkpoint-late-readback");
+        let (host, _) = host_for_test(1, "Host", "late-readback-doc", "pw");
+        let wm = host.host_watermark.as_ref().unwrap();
+        let old = host.note_save_snapshot(1).unwrap();
+        host.broadcast_saved_with_cursor(1, Some(old));
+        let old_gen = lock_unpoison(wm).readback_gen;
+        host.broadcast_op(super::tests::op(1, 42.0, 2, 1));
+        let new = host.note_save_snapshot(2).unwrap();
+        assert_ne!(new, old);
+        let digest = hex::encode(Sha256::digest(b"new-workbook"));
+        {
+            let mut pending = lock_unpoison(wm);
+            pending.record_readback_checkpoint(old_gen, digest.clone(), old.0, old.1);
+            assert_eq!(pending.find_checkpoint(&digest), None);
+        }
+        host.notify_saved_receipt_with_digest(2, Some(new), None, None, Some(digest.clone()));
+        // 确定性模拟上次异步回读在新文件已落盘后才开始读，避免依赖线程时序。
+        let mut wm = lock_unpoison(wm);
+        wm.record_readback_checkpoint(old_gen, digest.clone(), old.0, old.1);
+        assert_eq!(wm.find_checkpoint(&digest), Some(new));
+        let before_reset = wm.readback_gen;
+        wm.reset();
+        wm.record_readback_checkpoint(before_reset, digest.clone(), new.0, new.1);
+        assert_eq!(wm.find_checkpoint(&digest), None);
     }
 
     #[test]

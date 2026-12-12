@@ -69,6 +69,11 @@ impl SaveTarget {
         }
     }
 
+    /// Digest bound to this target. Commit still verifies the file before replacing it.
+    pub fn expected_digest(&self) -> Option<[u8; 32]> {
+        self.expected
+    }
+
     pub fn exists_at_selection(&self) -> bool {
         self.expected.is_some()
     }

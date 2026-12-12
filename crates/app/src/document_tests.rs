@@ -66,6 +66,45 @@ fn dirty_large_autosave_tab(app: &mut SheetApp, path: PathBuf, age: u64) {
 }
 
 #[test]
+fn large_autosave_slow_previous_write_only_limits_continuous_edits() {
+    let env = crate::test_env::TestEnv::new("large-autosave-idle");
+    let mut app = app();
+    app.app.autosave = true;
+    app.workspace.has_open_workbook = true;
+    let path = env.path("idle.xlsx");
+    dirty_large_autosave_tab(&mut app, path.clone(), 4);
+    {
+        let (tasks, wb) = (&mut app.tasks, &app.wb);
+        let now = Instant::now();
+        tasks.last_save_ms = Some(4_000);
+        assert_eq!(tasks.autosave_windows(wb), (1_500, 32_000));
+        tasks.last_edit = Some(now);
+        assert!(!tasks.autosave_due(wb, None));
+        tasks.last_edit = Some(Instant::now() - Duration::from_millis(1_550));
+        assert!(tasks.autosave_due(wb, None));
+        assert!(!tasks.autosave_due_while_editing_and_recalc(wb, None, false, None, true));
+        tasks.last_edit = Some(now - Duration::from_secs(3));
+        assert!(tasks.autosave_due(wb, None));
+        assert!(!tasks.autosave_due_while_editing(wb, None, true, Some(now)));
+        assert!(tasks.autosave_due_while_editing_and_recalc(wb, None, false, None, true));
+        tasks.autosave_retry_at = Some(now + Duration::from_secs(12));
+        assert!(!tasks.autosave_due(wb, None));
+        tasks.autosave_retry_at = None;
+        tasks.last_edit = Some(now);
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(33));
+        assert!(tasks.autosave_due(wb, None));
+        tasks.last_save_ms = Some(7_500);
+        assert!(!tasks.autosave_due(wb, None));
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(3));
+        tasks.last_edit = None;
+    }
+    app.tick_autosave(None);
+    assert!(app.tasks.large_autosave_running);
+    wait_for_background_saves(&mut app);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(4.0));
+}
+
+#[test]
 fn large_autosave_waits_without_snapshot_and_rechecks_tab_after_switch() {
     let env = crate::test_env::TestEnv::new("large-autosave-tabs");
     let mut app = app();

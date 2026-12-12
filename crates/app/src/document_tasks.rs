@@ -1056,6 +1056,12 @@ impl DocumentTasks {
 
     const LARGE_AUTOSAVE_CELLS: usize = 50_000;
 
+    const LARGE_IDLE_MS: u64 = 1_500;
+
+    fn office_autosave(wb: &Workbook) -> bool {
+        is_office_backed_save(wb) || wb.biff8_source.is_some() || wb.xlsb_source.is_some()
+    }
+
     pub(crate) fn large_for_autosave(wb: &Workbook) -> bool {
         wb.sheets.iter().map(|s| s.len()).sum::<usize>() > Self::LARGE_AUTOSAVE_CELLS
     }
@@ -1064,9 +1070,7 @@ impl DocumentTasks {
     pub(crate) fn autosave_windows(&self, wb: &Workbook) -> (u64, u64) {
         let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
         let last_ms = self.last_save_ms.unwrap_or(0);
-        let office_backed = is_office_backed_save(wb)
-            || wb.biff8_source.is_some()
-            || wb.xlsb_source.is_some();
+        let office_backed = Self::office_autosave(wb);
         let legacy_binary = wb.path.as_deref().is_some_and(is_legacy_binary_path);
         if office_backed {
             // Office COM roundtrips and binary in-place patches spawn external processes
@@ -1097,7 +1101,9 @@ impl DocumentTasks {
             }
         } else if total_cells > Self::LARGE_AUTOSAVE_CELLS {
             let backoff_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
-            (backoff_ms, backoff_ms)
+            // A slow save limits the frequency of writes during continuous edits.
+            // Once edits stop, waiting another 8x the old latency buys no coalescing.
+            (Self::LARGE_IDLE_MS, backoff_ms)
         } else if last_ms > 250 {
             // A slow first write (for example, audit initialization) should not
             // leave subsequent edits to a small workbook unsaved for a minute.
@@ -1248,7 +1254,15 @@ impl DocumentTasks {
             due = due.max(retry);
         }
         if bg_recalc_active {
-            let recalc_cap = first + Duration::from_millis(eff_max_ms.max(BG_RECALC_DEFER_MAX_MS));
+            let mut recalc_cap = first + Duration::from_millis(eff_max_ms.max(BG_RECALC_DEFER_MAX_MS));
+            if Self::large_for_autosave(wb)
+                && !wb.path.as_deref().is_some_and(is_legacy_binary_path)
+                && !Self::office_autosave(wb)
+            {
+                // The save worker can finish pending calculation on its snapshot.
+                // Give an in-flight recalc a short grace period after idle.
+                recalc_cap = recalc_cap.min(quiet + Duration::from_millis(500));
+            }
             if now < recalc_cap {
                 if let Some(ctx) = ctx {
                     let wait = recalc_cap
@@ -1737,7 +1751,7 @@ impl DocumentTasks {
                             .extension()
                             .and_then(|s| s.to_str())
                             .map(|s| s.to_ascii_lowercase());
-                        let _ = vault.capture_file(sheetcore::backup::vault::CaptureFileRequest {
+                        let request = sheetcore::backup::vault::CaptureFileRequest {
                             source_path: target.clone(),
                             doc_key: sheetcore::backup::vault::DocKey::Path(norm),
                             title,
@@ -1748,7 +1762,16 @@ impl DocumentTasks {
                             is_unsigned_draft: false,
                             load_incomplete: false,
                             sheet_names: Vec::new(),
-                        });
+                        };
+                        // Signed writes use a separate replacement path.
+                        let expected = if signing_certificate.is_none() {
+                            approved.expected_digest()
+                        } else {
+                            None
+                        };
+                        if let Err(error) = vault.capture_before_save(request, expected) {
+                            let _ = history_tx.send(format!("保存前的本地备份提示：{error:#}"));
+                        }
                     }
                 }
             }

@@ -294,6 +294,149 @@ fn large_single_sheet_fastcdc_dedup_on_small_edit() {
     assert_eq!(loaded.sheets[0].get_f64(9_999, 1), Some(9999.0 * 1.25 + 100.0));
 }
 
+fn save_request(path: &Path, trigger: BackupTrigger) -> CaptureFileRequest {
+    CaptureFileRequest {
+        source_path: path.to_owned(),
+        doc_key: DocKey::Path(normalize_doc_path(path)),
+        title: "save".into(),
+        original_path: Some(path.to_owned()),
+        ext: None,
+        trigger,
+        note: String::new(),
+        is_unsigned_draft: false,
+        load_incomplete: false,
+        sheet_names: Vec::new(),
+    }
+}
+
+fn measured_capture(
+    vault: &Vault,
+    request: CaptureFileRequest,
+    expected: Option<[u8; 32]>,
+) -> (CaptureOutcome, u64) {
+    struct Counted<'a>(File, &'a std::cell::Cell<u64>);
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.set(self.1.get() + n as u64);
+            Ok(n)
+        }
+    }
+    impl Seek for Counted<'_> {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    let bytes = std::cell::Cell::new(0);
+    let outcome = vault
+        .capture_with_source(request, expected, |path| {
+            let (file, len) = open_capture_source(path)?;
+            Ok((Counted(file, &bytes), len))
+        })
+        .unwrap();
+    (outcome, bytes.get())
+}
+
+#[test]
+fn presave_reuses_only_latest_approved_path_without_reading_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let path = tmp.path().join("original.bin");
+    let original = b"approved";
+    let digest: [u8; 32] = Sha256::digest(original).into();
+    fs::write(&path, original).unwrap();
+    let first = vault
+        .capture_file(save_request(&path, BackupTrigger::PostSave))
+        .unwrap();
+    let req = || save_request(&path, BackupTrigger::PreSave);
+    let mut normalized = req();
+    normalized.doc_key = DocKey::Path(path.to_string_lossy().into_owned());
+    let (hit, read) = measured_capture(&vault, normalized, Some(digest));
+    assert_eq!(read, 0);
+    assert_eq!(hit.meta(), first.meta());
+    assert!(!hit.is_created());
+    for expected in [None, Some([0; 32])] {
+        let (_, read) = measured_capture(&vault, req(), expected);
+        assert_eq!(read, original.len() as u64);
+    }
+
+    // Same length and document key but a different source (e.g. a staged file).
+    let mut staged = req();
+    staged.source_path = tmp.path().join("different.bin");
+    fs::write(&staged.source_path, b"modified").unwrap();
+    let (other, read) = measured_capture(&vault, staged, Some(digest));
+    assert_eq!(read, 2 * original.len() as u64);
+    assert!(other.is_created());
+    // The earlier snapshot still exists, but is no longer the latest.
+    let (restored, read) = measured_capture(&vault, req(), Some(digest));
+    assert!(restored.is_created());
+    assert_eq!(read, 2 * original.len() as u64);
+    let manual = save_request(&path, BackupTrigger::Manual);
+    let explicit = vault.capture_before_save(manual, Some(digest)).unwrap();
+    assert!(explicit.is_created());
+}
+
+#[test]
+fn presave_repairs_missing_objects_and_rejects_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let path = tmp.path().join("original.xlsx");
+    crate::xlsx::save_atomic(&path, &sample_workbook_with_date_and_formula()).unwrap();
+    let digest = Some(Sha256::digest(fs::read(&path).unwrap()).into());
+    let req = || save_request(&path, BackupTrigger::PreSave);
+    let first = vault.capture_before_save(req(), digest).unwrap();
+    let meta = first.meta();
+    let manifest = read_manifest(&vault.snap_path(&meta.doc_id, &meta.snap_id).unwrap()).unwrap();
+    let id = manifest.payload.unique_chunks().into_iter().next().unwrap();
+    let object = vault.object_path(&id).unwrap();
+    fs::remove_file(&object).unwrap();
+    let (repaired, read) = measured_capture(&vault, req(), digest);
+    assert!(read >= meta.logical_bytes);
+    let verified = vault.verify_snapshot(&meta.doc_id, &meta.snap_id).unwrap();
+    assert!(verified.ok);
+    let mut sealed = fs::read(&object).unwrap();
+    sealed[0] ^= 1;
+    fs::write(&object, sealed).unwrap();
+    vault
+        .set_pinned(&meta.doc_id, &repaired.meta().snap_id, true)
+        .unwrap();
+    let another = manifest
+        .payload
+        .unique_chunks()
+        .into_iter()
+        .find(|other| other != &id)
+        .unwrap();
+    fs::remove_file(vault.object_path(&another).unwrap()).unwrap();
+    assert!(matches!(
+        vault.capture_before_save(req(), digest),
+        Err(VaultError::CorruptedChunk { .. })
+    ));
+}
+
+#[test]
+fn postsave_reads_small_ooxml_once_and_streams_over_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let path = tmp.path().join("saved.xlsx");
+    crate::xlsx::save_atomic(&path, &sample_workbook_with_date_and_formula()).unwrap();
+    let post = |path| save_request(path, BackupTrigger::PostSave);
+    let (saved, read) = measured_capture(&vault, post(&path), None);
+    let meta = saved.meta();
+    assert_eq!(read, fs::metadata(&path).unwrap().len());
+    assert_eq!(meta.sheet_names[0], "总账");
+    let verified = vault.verify_snapshot(&meta.doc_id, &meta.snap_id).unwrap();
+    assert!(verified.ok);
+
+    let large = tmp.path().join("large.bin");
+    File::create(&large)
+        .unwrap()
+        .set_len(POST_SAVE_BUFFER_LIMIT + 1)
+        .unwrap();
+    let (saved, read) = measured_capture(&vault, post(&large), None);
+    assert_eq!(saved.meta().logical_bytes, POST_SAVE_BUFFER_LIMIT + 1);
+    assert_eq!(read, 2 * (POST_SAVE_BUFFER_LIMIT + 1));
+}
+
 #[test]
 fn auto_skip_identical_vs_manual_and_prerestore_zero_added_bytes() {
     let tmp = tempfile::tempdir().unwrap();

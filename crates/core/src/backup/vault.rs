@@ -34,7 +34,26 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
+const POST_SAVE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
 const SMALL_PART_CDC_THRESHOLD: u64 = cdc::AVG_CHUNK_SIZE as u64;
+
+trait CaptureReader: Read + Seek {}
+impl<T: Read + Seek> CaptureReader for T {}
+
+// Keep the same OS handle across hashing and ingestion, even if the path is
+// atomically replaced. Deny concurrent in-place writes on Windows.
+fn open_capture_source(path: &Path) -> io::Result<(File, u64)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(1 | 4);
+    }
+    let file = opts.open(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
 
 #[derive(Debug)]
 pub enum VaultError {
@@ -534,8 +553,18 @@ impl Vault {
 
     /// Capture an existing file on disk into the incremental backup vault.
     pub fn capture_file(&self, req: CaptureFileRequest) -> Result<CaptureOutcome, VaultError> {
-        let _gc = self.gc_lock_shared()?;
-        self.capture_file_under_gc_lock(req)
+        self.capture_with_source(req, None, open_capture_source)
+    }
+
+    /// Capture the approved original before a conditional save. The caller must
+    /// still verify this exact digest at replacement time. A hit proves only that
+    /// the approved bytes have a backup, not that the path is still unchanged.
+    pub fn capture_before_save(
+        &self,
+        req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+    ) -> Result<CaptureOutcome, VaultError> {
+        self.capture_with_source(req, expected, open_capture_source)
     }
 
     /// Stage an in-memory `Workbook` into a private temporary directory and ingest it.
@@ -600,10 +629,45 @@ impl Vault {
         Ok(outcome)
     }
 
-    fn capture_file_under_gc_lock(
+    // Keep the existing object-presence guarantee for incremental deduplication.
+    // Missing objects can be recreated from the original. Authenticate objects
+    // touched since publication instead of accepting a possibly damaged chunk.
+    fn presave_objects_available(&self, latest: &SnapshotManifest) -> Result<bool, VaultError> {
+        let path = self.snap_path(&latest.meta.doc_id, &latest.meta.snap_id)?;
+        // Pin and note changes rewrite the manifest without recapturing objects.
+        let created = UNIX_EPOCH
+            .checked_add(std::time::Duration::from_millis(latest.meta.created_unix_ms))
+            .unwrap_or(UNIX_EPOCH);
+        let published = fs::metadata(path)?.modified()?.min(created);
+        let chunks = latest.payload.unique_chunks();
+        let mut complete = !chunks.is_empty() || latest.meta.logical_bytes == 0;
+        // A recapture will reuse existing objects by ID. Check the remaining
+        // objects even after finding a missing one.
+        for id in chunks {
+            let Ok(path) = self.object_path(&id) else {
+                complete = false;
+                continue;
+            };
+            let Ok(meta) = fs::metadata(path) else {
+                complete = false;
+                continue;
+            };
+            if !meta.is_file() {
+                complete = false;
+            } else if meta.len() == 0 || meta.modified()? >= published {
+                self.read_chunk(&id)?;
+            }
+        }
+        Ok(complete)
+    }
+
+    fn capture_with_source<R: Read + Seek>(
         &self,
         req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+        open: impl FnOnce(&Path) -> io::Result<(R, u64)>,
     ) -> Result<CaptureOutcome, VaultError> {
+        let _gc = self.gc_lock_shared()?;
         let doc_key = match req.doc_key {
             DocKey::Path(p) => DocKey::Path(normalize_doc_path(Path::new(&p))),
             DocKey::Untitled(u) => DocKey::Untitled(u),
@@ -611,26 +675,37 @@ impl Vault {
         let doc_id = doc_key.doc_id();
         let _doc_lock = self.doc_lock(&doc_id)?;
 
-        // Open source file once and keep the same OS handle across Pass 1, format detection,
-        // and Pass 2 ingestion. On Windows `share_mode(1 | 4)` denies concurrent in-place writes
-        // while allowing atomic replacement; keeping the handle avoids any path TOCTOU mismatch.
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
+        let (mut source, source_len) = open(&req.source_path)?;
+        let existing = self.load_doc_manifests_unlocked(&doc_id)?;
+        let mut latest = existing
+            .first()
+            .filter(|m| m.meta.doc_id == doc_id && m.meta.doc_key == doc_key);
+        if req.trigger == BackupTrigger::PreSave
+            && let Some(expected) = expected
+            && let Some(m) = latest
+            && m.meta.logical_bytes == source_len
+            && m.meta.file_sha256 == crate::audit::hex_encode(&expected)
+            && matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path))
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(1 | 4);
+            if self.presave_objects_available(m)? {
+                return Ok(CaptureOutcome::Unchanged(m.meta.clone()));
+            }
+            // Also bypass both ordinary duplicate checks and parent reuse so
+            // that missing objects are really ingested again.
+            latest = None;
         }
-        let mut src_file = opts.open(&req.source_path)?;
 
         // Pass 1: Compute full-file SHA-256, exact length, and leading magic bytes.
+        let mut buffered = (req.trigger == BackupTrigger::PostSave
+            && source_len <= POST_SAVE_BUFFER_LIMIT)
+            .then(|| Vec::with_capacity(source_len as usize));
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut head = [0u8; 8];
         let mut head_len = 0usize;
         let mut logical_bytes = 0u64;
         loop {
-            let n = src_file.read(&mut buf)?;
+            let n = source.read(&mut buf)?;
             if n == 0 {
                 break;
             }
@@ -641,16 +716,28 @@ impl Vault {
             }
             hasher.update(&buf[..n]);
             logical_bytes = logical_bytes.saturating_add(n as u64);
+            if logical_bytes > source_len {
+                buffered = None;
+            } else if let Some(bytes) = &mut buffered {
+                bytes.extend_from_slice(&buf[..n]);
+            }
         }
         let file_sha256 = crate::audit::hex_encode(&hasher.finalize());
 
-        let existing = self.load_doc_manifests_unlocked(&doc_id)?;
         if req.trigger.skips_identical_content()
-            && let Some(latest) = existing.first()
+            && let Some(latest) = latest
             && latest.meta.file_sha256 == file_sha256
         {
             return Ok(CaptureOutcome::Unchanged(latest.meta.clone()));
         }
+
+        // Reuse exactly the bytes hashed above for format detection and ingestion.
+        // Large workbooks keep streaming through the original handle.
+        let mut cursor = buffered.map(io::Cursor::new);
+        let mut src_file: &mut dyn CaptureReader = match &mut cursor {
+            Some(bytes) => bytes,
+            None => &mut source,
+        };
 
         let ext = req
             .ext
@@ -685,7 +772,7 @@ impl Vault {
         }
         let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
 
-        let parent_ooxml = existing.first().and_then(|m| match &m.payload {
+        let parent_ooxml = latest.and_then(|m| match &m.payload {
             SnapshotPayload::OoxmlParts { entries } => Some(entries.as_slice()),
             SnapshotPayload::RawChunks { .. } => None,
         });
@@ -717,7 +804,7 @@ impl Vault {
             };
 
         if req.trigger.skips_identical_content()
-            && let Some(latest) = existing.first()
+            && let Some(latest) = latest
             && !latest.meta.content_hash.is_empty()
             && latest.meta.content_hash == content_hash
         {
@@ -785,7 +872,7 @@ impl Vault {
 
     fn ingest_ooxml_parts(
         &self,
-        src_file: &mut File,
+        src_file: &mut impl CaptureReader,
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
     ) -> Result<Option<(SnapshotPayload, String, u64, u64)>, VaultError> {
@@ -962,7 +1049,7 @@ impl Vault {
 
     fn ingest_raw_chunks(
         &self,
-        src_file: &mut File,
+        src_file: &mut impl CaptureReader,
         try_compress: bool,
         expected_bytes: u64,
         expected_sha256: &str,
