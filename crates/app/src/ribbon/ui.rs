@@ -142,6 +142,11 @@ pub(crate) fn context_tab_visible(app: &SheetApp, set_id: &str) -> bool {
 
 /// Lay out ordinary and contextual tabs in the space left by the two toolbars.
 pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
+    // Ctrl+F1 hides the body entirely. The tab row still runs and can release its popups.
+    if app.chrome.ribbon_collapsed && dismiss_inactive_group(ui, None) {
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
+    }
     let guard = RibbonGuard::new(app);
     let ribbon = &guard.ribbon;
     let app = &mut *guard.app;
@@ -242,7 +247,9 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
         if resp.clicked() {
             let prior = resp.id.with("collapsed_before_click");
-            let collapse = if resp.double_clicked() {
+            // egui also counts rapid clicks on adjacent tabs as a double click.
+            // The first click of a real double click has already activated this tab.
+            let collapse = if resp.double_clicked() && app.chrome.ribbon_tab == i {
                 !ui.data(|d| d.get_temp::<bool>(prior)).unwrap_or(app.chrome.ribbon_collapsed)
             } else {
                 ui.data_mut(|d| d.insert_temp(prior, app.chrome.ribbon_collapsed));
@@ -908,6 +915,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
             ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
         }
         if row.memory(|m| m.is_popup_open(more_id)) {
+            row.ctx().data_mut(|d| d.insert_temp(single_line_owner(), (1usize, more_id)));
             let screen = row.ctx().screen_rect();
             let pop_w = 196.0_f32;
             let px = btn_r
@@ -1007,6 +1015,21 @@ fn single_line_owner() -> egui::Id {
     egui::Id::new("single_line_group_owner")
 }
 
+/// Close only the popup belonging to the old single-line group. Other dialogs may
+/// have opened their own popup while the command group was disappearing.
+fn dismiss_inactive_group(ui: &egui::Ui, active_tab: Option<usize>) -> bool {
+    ui.memory_mut(|m| {
+        let key = single_line_owner();
+        let Some((tab, id)) = m.data.get_temp::<(usize, egui::Id)>(key) else { return false };
+        if active_tab == Some(tab) { return false; }
+        if m.is_popup_open(id) || (tab == 104 && m.is_popup_open(egui::Id::new("pivot_style_gallery_pop"))) {
+            m.close_popup();
+        }
+        m.data.remove::<(usize, egui::Id)>(key);
+        true
+    })
+}
+
 /// 外框固定 38 点，组名沿用 XML 翻译。弹层直接绘制原组，保留拆分按钮、子菜单和上下文权限。
 fn single_line_groups(
     ui: &mut egui::Ui,
@@ -1072,7 +1095,10 @@ fn single_line_groups(
                                     let label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
                                     if ui_kit::popup_item(ui, label, true, 0.0).clicked() {
                                         let id = row.make_persistent_id(&g.id);
-                                        ctx.memory_mut(|m| m.open_popup(id));
+                                        ctx.memory_mut(|m| {
+                                            m.open_popup(id);
+                                            m.data.insert_temp(single_line_owner(), (tab_index, id));
+                                        });
                                         ui_kit::clear_popup_dismiss_pass(&ctx, id.with("pass"));
                                     }
                                 }
@@ -1199,17 +1225,9 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
     }
     // 键盘切页或上下文消失时没有外部鼠标按下。收起旧页的组菜单，否则网格继续被空弹层阻挡。
-    if ui.memory(|m| m.any_popup_open()) {
-        ui.memory_mut(|m| {
-            if let Some((tab, id)) = m.data.get_temp::<(usize, egui::Id)>(single_line_owner())
-                && (!single_line || tab != app.chrome.ribbon_tab)
-            {
-                if m.is_popup_open(id) || m.is_popup_open(egui::Id::new("pivot_style_gallery_pop")) {
-                    m.close_popup();
-                }
-                m.data.remove::<(usize, egui::Id)>(single_line_owner());
-            }
-        });
+    if dismiss_inactive_group(ui, single_line.then_some(app.chrome.ribbon_tab)) {
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
     }
     if single_line && app.chrome.ribbon_tab == 1 {
         compact_ribbon_bar_inner(app, ui);
@@ -4691,6 +4709,7 @@ mod compact_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     ui.horizontal(|ui| tabs(&mut self.app, ui));
+                    if self.app.chrome.ribbon_collapsed { return; }
                     if self.app.app.prefs.compact_ribbon {
                         let row = ui.vertical(|ui| draw_compact_ribbon_bar(&mut self.app, ui));
                         assert!((row.response.rect.height() - ui_kit::COMPACT_RIBBON_H).abs() < 1.0);
@@ -4762,6 +4781,7 @@ mod compact_tests {
         ] {
             probe.click(tab);
             assert_eq!(probe.app.chrome.ribbon.tabs[probe.app.chrome.ribbon_tab].label, tab);
+            assert!(!probe.app.chrome.ribbon_collapsed, "rapidly switching to {tab} collapsed the ribbon");
             assert!(probe.bounds(group).height() >= 23.0);
         }
         probe.click("公式审核");
@@ -4782,6 +4802,36 @@ mod compact_tests {
         assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
             kind: PopupKind::Menu(m), ..
         }) if m.ctl.id == "WpsDataMenu"));
+
+        // A keyboard collapse leaves no pointer click to dismiss groups or their submenus.
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(probe.app.chrome.ribbon_popup.is_none() && probe.app.chrome.ribbon_sub.is_none());
+        for (tab, label) in [(5, "更多"), (5, "获取数据"), (1, "更多精简工具")] {
+            probe.app.chrome.ribbon_collapsed = false;
+            probe.app.chrome.ribbon_tab = tab;
+            probe.click(label);
+            assert!(probe.ctx.memory(|m| m.any_popup_open()));
+            probe.app.chrome.ribbon_collapsed = true;
+            probe.frame(vec![]);
+            assert!(!probe.ctx.memory(|m| m.any_popup_open()), "{label} blocked input while collapsed");
+        }
+        probe.app.chrome.ribbon_collapsed = false;
+        probe.app.chrome.ribbon_tab = 5;
+        probe.click("更多");
+        probe.click("批处理工具");
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(!probe.ctx.memory(|m| m.any_popup_open()), "pending group blocked input after collapse");
+        probe.app.chrome.ribbon_collapsed = false;
+        probe.click("更多");
+        let unrelated = egui::Id::new("find-options");
+        probe.ctx.memory_mut(|m| m.open_popup(unrelated));
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(probe.ctx.memory(|m| m.is_popup_open(unrelated)));
+        probe.ctx.memory_mut(|m| m.close_popup());
+        probe.app.chrome.ribbon_collapsed = false;
 
         probe.width = 1024.0;
         probe.app.wb.sheet_mut(0).tables.push(sheetcore::table::Table {
