@@ -126,7 +126,7 @@ pub(crate) trait DocIoHost {
         images: &[PathBuf],
         files: &[PathBuf],
     ) -> bool;
-    fn try_drop_dirs_to_ai(&mut self, dirs: Vec<PathBuf>, only_dirs: bool) -> bool;
+    fn try_drop_dirs_to_ai(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, only_dirs: bool) -> bool;
     fn pivot_bg_running(&self) -> bool;
     fn pivot_has_save_after_refresh(&self) -> bool;
     fn set_pivot_save_after_refresh(
@@ -512,7 +512,7 @@ mod tests {
         fn ai_is_busy(&self) -> bool { false }
         fn ai_sync_sandbox_mounts(&mut self, _doc_uid: u64) {}
         fn try_drop_on_ai_panel(&mut self, _: Option<egui::Pos2>, _: &[PathBuf], _: &[PathBuf], _: &[PathBuf]) -> bool { false }
-        fn try_drop_dirs_to_ai(&mut self, _: Vec<PathBuf>, _: bool) -> bool { false }
+        fn try_drop_dirs_to_ai(&mut self, _: &egui::Context, _: Vec<PathBuf>, _: bool) -> bool { false }
         fn pivot_bg_running(&self) -> bool { false }
         fn pivot_has_save_after_refresh(&self) -> bool { false }
         fn set_pivot_save_after_refresh(&mut self, _: u64, _: bool, _: Option<document_sign_ui::SignatureChoice>) {}

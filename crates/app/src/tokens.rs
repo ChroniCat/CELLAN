@@ -73,6 +73,15 @@ pub mod size {
     pub const SHEET_TAB_PAD: f32 = 26.0;
 }
 
+/// Shared window geometry. Compact toolbar buttons retain size::BTN_H.
+pub mod dialog {
+    pub const INSET: i8 = 20;
+    pub const TITLE_H: f32 = 44.0;
+    pub const FIELD_H: f32 = 26.0;
+    pub const ACTION_MIN: [f32; 2] = [84.0, 32.0];
+    pub const ACTION_PADDING: [f32; 2] = [14.0, 6.0];
+}
+
 /// 图标光学尺寸：16/20/24/32 四档，UI-29.2 逐个尺寸验证清晰度
 pub mod icon {
     /// 分组对话框启动器那种斜箭头

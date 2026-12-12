@@ -64,7 +64,7 @@ fn cons_fn_label(f: sheetcore::consolidate::ConsFn) -> &'static str {
     }
 }
 
-fn cmp_op_label(op: sheetcore::sort_filter::CmpOp) -> &'static str {
+pub(crate) fn cmp_op_label(op: sheetcore::sort_filter::CmpOp) -> &'static str {
     if !crate::i18n::is_en() {
         return op.label();
     }
@@ -84,7 +84,7 @@ fn cmp_op_label(op: sheetcore::sort_filter::CmpOp) -> &'static str {
     }
 }
 
-fn dyn_filter_label(df: sheetcore::sort_filter::DynamicFilter) -> &'static str {
+pub(crate) fn dyn_filter_label(df: sheetcore::sort_filter::DynamicFilter) -> &'static str {
     if !crate::i18n::is_en() {
         return df.label();
     }

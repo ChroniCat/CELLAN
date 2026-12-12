@@ -11,6 +11,16 @@ type Rect = (u32, u32, u32, u32);
 pub(crate) const ASYNC_REPLACE_THRESHOLD: usize = 1_024;
 
 #[derive(Clone, PartialEq)]
+struct SearchSheetRevision {
+    identity: u64,
+    cells: sheetcore::store::CellVersion,
+    styles: u64,
+    coordinates: u64,
+    // Filtering, manual row hiding and column hiding each invalidate visible-only results.
+    visibility: [u64; 3],
+}
+
+#[derive(Clone, PartialEq)]
 struct Query {
     needle: String,
     options: SearchOpts,
@@ -18,7 +28,7 @@ struct Query {
     sheet: Option<usize>,
     rects: Vec<Rect>,
     gate: crate::bg_gate::CoordGate,
-    revisions: Vec<(u64, sheetcore::store::CellVersion, u64, u64, u64, u64)>,
+    revisions: Vec<SearchSheetRevision>,
     dates: sheetcore::model::DateSystem,
 }
 
@@ -26,7 +36,7 @@ impl Query {
     fn same_scope(&self, other: &Self) -> bool {
         self.gate.doc_uid == other.gate.doc_uid
             && self.sheet == other.sheet
-            && self.revisions.iter().map(|v| v.0).eq(other.revisions.iter().map(|v| v.0))
+            && self.revisions.iter().map(|v| v.identity).eq(other.revisions.iter().map(|v| v.identity))
     }
 
     fn same_request(&self, other: &Self) -> bool {
@@ -37,11 +47,9 @@ impl Query {
             && self.order == other.order
             && self.rects == other.rects
             && self.dates == other.dates
-            && self
-                .revisions
-                .iter()
-                .map(|v| (v.3, v.4, v.5))
-                .eq(other.revisions.iter().map(|v| (v.3, v.4, v.5)))
+            && self.revisions.iter().zip(&other.revisions).all(|(a, b)| {
+                a.coordinates == b.coordinates && a.visibility == b.visibility
+            })
     }
 
 
@@ -147,11 +155,46 @@ pub(super) struct Replacement {
     text: String,
     replace_formula_results: bool,
     worker: Option<mpsc::Receiver<ReplacementPlan>>,
+    review: Option<Box<FormulaReview>>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Drop for Replacement {
-    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(review) = self.review.take()
+            && review.plan.hits >= ASYNC_REPLACE_THRESHOLD
+        {
+            std::thread::spawn(move || drop(review));
+        }
+    }
+}
+
+/// Keep the exact staged changes while the dialog asks for consent. No write
+/// permissions are cached here. They are checked just before the actual commit.
+struct FormulaReview {
+    query: Query,
+    plan: ReplacementPlan,
+    confirmed: bool,
+}
+
+pub(super) struct FormulaImpact {
+    pub(super) count: usize,
+    pub(super) cleared: usize,
+    pub(super) example: sheetcore::undo::CellDelta,
+}
+
+impl Replacement {
+    pub(super) fn formula_review(&self) -> Option<(usize, &FormulaImpact)> {
+        let review = self.review.as_ref()?;
+        Some((review.plan.changes, review.plan.overwrite.as_ref()?))
+    }
+
+    pub(super) fn confirm_formula_review(&mut self) {
+        if let Some(review) = self.review.as_mut() {
+            review.confirmed = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,7 +212,7 @@ pub(super) enum SingleReplacePlan {
     NotAMatch,
     /// 批注模式命中：转交批注正文替换（仅作者名命中时不会改写批注正文）。
     Comment,
-    /// 值模式命中公式计算结果且未勾选“替换公式结果”。
+    /// 值模式命中公式计算结果且未勾选“将匹配的公式改为固定值”。
     FormulaResultProtected,
     /// 命中但替换后文本无变化。
     NoChange,
@@ -189,7 +232,9 @@ pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell,
     if opts.in_formula {
         Some(Cell { formula: Some(next.into()), value: cell.value.clone() })
     } else {
-        Some(Cell { value: Value::parse_input(&next), formula: None })
+        // The preview and the committed value must use the source workbook's date system.
+        let value = sheetcore::input_parse::parse_cell_input(&next, "", wb.date_system).value;
+        Some(Cell { value, formula: None })
     }
 }
 
@@ -202,6 +247,7 @@ struct ReplacementPlan {
     changes: usize,
     conflicts: usize,
     formulas: usize,
+    overwrite: Option<FormulaImpact>,
     formula_edit: bool,
 }
 
@@ -209,7 +255,7 @@ impl ReplacementPlan {
     fn build(baseline: &Workbook, before: Arc<Workbook>, hits: &[Hit], needle: &str,
         opts: &SearchOpts, replace: &str, replace_results: bool, cancelled: &AtomicBool) -> Option<Self> {
         let mut result = Self { before, sheets: Default::default(), history: None, sample: Vec::new(),
-            hits: hits.len(), changes: 0, conflicts: 0, formulas: 0, formula_edit: false };
+            hits: hits.len(), changes: 0, conflicts: 0, formulas: 0, overwrite: None, formula_edit: false };
         if needle.is_empty() {
             return Some(result);
         }
@@ -253,8 +299,16 @@ impl ReplacementPlan {
             prepared.set(row,col,after.clone());
             keys.push((row,col));
             let style = live.style_of(row,col);
-            deltas.push(sheetcore::undo::CellDelta { dynamic, sheet: si, row, col, before, after,
-                before_style: style, after_style: style });
+            let delta = sheetcore::undo::CellDelta { dynamic, sheet: si, row, col, before, after,
+                before_style: style, after_style: style };
+            if delta.before.formula.is_some() && delta.after.formula.is_none() {
+                let impact = result.overwrite.get_or_insert_with(|| FormulaImpact {
+                    count: 0, cleared: 0, example: delta.clone(),
+                });
+                impact.count += 1;
+                impact.cleared += usize::from(delta.after.value.is_empty());
+            }
+            deltas.push(delta);
         }
         for (_, keys) in result.sheets.values_mut() {
             if !keys.is_sorted() { keys.sort_unstable(); }
@@ -280,7 +334,15 @@ impl ReplacementPlan {
     fn status(&self) -> String {
         if self.hits == 0 { return "没找到可替换的内容".into(); }
         let mut status = format!("找到 {} 处，替换 {} 处", self.hits, self.changes);
-        if self.formulas != 0 { status.push_str(&format!("，跳过 {} 处公式结果（可勾选“替换公式结果”）", self.formulas)); }
+        if self.formulas != 0 { status.push_str(&format!("，跳过 {} 处公式结果，已保留公式", self.formulas)); }
+        if let Some(impact) = &self.overwrite {
+            if impact.count > impact.cleared {
+                status.push_str(&format!("，其中 {} 个公式已转为固定值", impact.count - impact.cleared));
+            }
+            if impact.cleared > 0 {
+                status.push_str(&format!("，已清空 {} 个公式单元格", impact.cleared));
+            }
+        }
         if self.conflicts != 0 { status.push_str(&format!("；跳过扫描后已更改的 {} 处", self.conflicts)); }
         if self.formulas == 0 && self.conflicts == 0 {
             if self.changes == self.hits { status.push_str("（全部成功）"); }
@@ -316,10 +378,10 @@ impl Navigation {
             let i = self.query.sheet.unwrap_or(n);
             let live = &wb.sheets[i];
             let prior = &self.snapshot.sheets[i];
-            (a.2 == b.2
+            (a.styles == b.styles
                 || (!strict_style
                     && live.same_display_styles_in(prior, &now.rects, &wb.styles, &self.snapshot.styles)))
-                && (a.1 == b.1 || live.same_cells_in(prior, &now.rects, now.options.in_formula))
+                && (a.cells == b.cells || live.same_cells_in(prior, &now.rects, now.options.in_formula))
         });
         if matches { *self.verified.borrow_mut() = Some(now.clone()); }
         matches
@@ -425,6 +487,7 @@ impl SheetApp {
             query: Arc::clone(&nav.query),
             text: self.find.replace.clone(),
             replace_formula_results: self.find.replace_formula_results,
+            review: None,
             worker: None, cancelled: Arc::new(AtomicBool::new(false)),
         });
         if nav.receiver.is_some() {
@@ -464,6 +527,25 @@ impl SheetApp {
         let hits = nav.hits.clone();
         let scan = self.find_jobs.find_scan.as_ref().unwrap();
         let large = hits.len() >= ASYNC_REPLACE_THRESHOLD;
+        if let Some(review) = &scan.review {
+            // Unlike normal index reuse, an approval is for exactly the inputs
+            // shown. A concurrent edit must not silently change its scope.
+            if !self.find.open || self.find.tab != 1 || current != review.query
+                || review.plan.sheets.keys().any(|&si| {
+                    let live = self.wb.sheet(si);
+                    let before = review.plan.before.sheet(si);
+                    !live.spilled.ptr_eq(&before.spilled)
+                        || !live.dynamic_formula_declarations().ptr_eq(before.dynamic_formula_declarations())
+                })
+            {
+                self.cancel_find_scan();
+                self.status = crate::i18n::pick("替换预览已失效，请重新执行全部替换", "Preview expired. Run Replace All again.").into();
+            } else if review.confirmed {
+                let review = self.find_jobs.find_scan.as_mut().unwrap().review.take().unwrap();
+                self.publish_replace_plan(review.plan);
+            }
+            return;
+        }
         let plan = if let Some(rx) = &scan.worker {
             match rx.try_recv() {
                 Ok(plan) => plan,
@@ -537,8 +619,10 @@ impl SheetApp {
             }
         }
         if !conflicts.is_empty() {
-            if plan.changes > sheetcore::undo::COW_BATCH_THRESHOLD && plan.sheets.len() == 1 {
-                // Rebuild compressed history from the latest snapshot off-thread.
+            if plan.overwrite.is_some()
+                || (plan.changes > sheetcore::undo::COW_BATCH_THRESHOLD && plan.sheets.len() == 1)
+            {
+                // Rebuild compressed history or the exact formula preview off-thread.
                 // The original hit set and command-time values remain authoritative.
                 self.find_jobs.find_scan.as_mut().unwrap().worker = None;
                 std::thread::spawn(move || drop(plan));
@@ -551,6 +635,22 @@ impl SheetApp {
             if plan.changes == 0 { plan.history = None; }
             plan.sheets.retain(|_,(_,keys)| !keys.is_empty());
         }
+        if plan.overwrite.is_some() {
+            if !self.find.open || self.find.tab != 1 {
+                self.cancel_find_scan();
+                return;
+            }
+            let scan = self.find_jobs.find_scan.as_mut().unwrap();
+            scan.worker = None;
+            scan.review = Some(Box::new(FormulaReview { query: current, plan, confirmed: false }));
+            self.status = crate::i18n::pick("等待确认将公式转为固定值", "Waiting for confirmation to replace formulas with values").into();
+            return;
+        }
+        self.publish_replace_plan(plan);
+    }
+
+    fn publish_replace_plan(&mut self, plan: ReplacementPlan) {
+        let large = plan.hits >= ASYNC_REPLACE_THRESHOLD;
         let commit_guard = self.find_jobs.find_scan.as_ref().unwrap().commit_guard.clone();
         let status = plan.status();
         let prepared = match self.prepare_replacement_tx(
@@ -608,27 +708,20 @@ impl SheetApp {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| sheet.is_none_or(|si| si == *i))
-                .map(|(_, sh)| {
-                    (
-                        sh.identity,
-                        sh.cell_version().clone(),
-                        if track_style {
-                            sh.display_style_revision()
-                        } else {
-                            0
-                        },
-                        sh.coordinate_revision(),
-                        if skip_hidden {
-                            sh.hidden_rows.revision()
-                        } else {
-                            0
-                        },
-                        if skip_hidden {
-                            sh.hidden_rows_user.revision()
-                        } else {
-                            0
-                        },
-                    )
+                .map(|(_, sh)| SearchSheetRevision {
+                    identity: sh.identity,
+                    cells: sh.cell_version().clone(),
+                    styles: if track_style { sh.display_style_revision() } else { 0 },
+                    coordinates: sh.coordinate_revision(),
+                    visibility: if skip_hidden {
+                        [
+                            sh.hidden_rows.revision(),
+                            sh.hidden_rows_user.revision(),
+                            sh.hidden_cols.revision(),
+                        ]
+                    } else {
+                        [0; 3]
+                    },
                 })
                 .collect(),
             dates: if self.find.in_formula { Default::default() } else { self.wb.date_system },
@@ -815,6 +908,7 @@ impl SheetApp {
                 if query.options.skip_hidden {
                     snap.hidden_rows = sh.hidden_rows.clone();
                     snap.hidden_rows_user = sh.hidden_rows_user.clone();
+                    snap.hidden_cols = sh.hidden_cols.clone();
                 }
                 if query.options.in_comments {
                     snap.notes = sh.notes.clone();
@@ -1060,7 +1154,9 @@ impl SheetApp {
             return;
         }
         self.finish_navigation_index();
-        if self.find_jobs.find_scan.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+        if self.find_jobs.find_scan.as_ref().is_some_and(|s| s.review.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if self
             .find_jobs.find_navigation
             .as_ref()
@@ -1146,6 +1242,208 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn formula_review_app(ctx: &egui::Context, literals: usize) -> SheetApp {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        let matching = Cell { value: Value::Number(4.), formula: Some("=2+2".into()) };
+        app.wb.sheets[0].set(0, 0, matching.clone());
+        app.wb.sheets[0].set(0, 1, matching);
+        app.wb.sheets[0].hidden_cols.insert(1);
+        app.wb.sheets[0].set(0, 2, Cell { value: Value::Number(5.), formula: Some("=2+3".into()) });
+        for r in 1..=literals as u32 {
+            app.wb.sheets[0].set(r, 0, Cell { value: Value::Number(4.), formula: None });
+        }
+        app.find.open = true;
+        app.find.tab = 1;
+        app.find.find = "4".into();
+        app.find.replace = "9".into();
+        app.find.whole_cell = true;
+        app.find.skip_hidden = true;
+        app.find.replace_formula_results = true;
+        app
+    }
+
+    fn await_formula_review(app: &mut SheetApp, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.find_jobs.find_scan.as_ref().is_some_and(|s| s.formula_review().is_none()) {
+            app.poll_find_scan();
+            assert!(std::time::Instant::now() < deadline, "{}", app.status);
+            std::thread::yield_now();
+        }
+        let (total, impact) = app.find_jobs.find_scan.as_ref().and_then(Replacement::formula_review)
+            .unwrap_or_else(|| panic!("missing formula review: {}", app.status));
+        assert_eq!((total, impact.count), (expected, 1));
+        assert_eq!((impact.example.sheet, impact.example.row, impact.example.col), (0, 0, 0));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+    }
+
+    #[test]
+    fn formula_review_click_cancel_confirm_undo_and_roundtrip() {
+        let env = crate::test_env::TestEnv::new("replace-review-dialog");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = formula_review_app(&ctx, 1);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let draw = |app: &mut SheetApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 720.))),
+                events, ..Default::default()
+            }, |ctx| {
+                app.poll_find_scan();
+                app.poll_navigation(ctx);
+                app.find_dialog(ctx);
+            })
+        };
+        let click = |app: &mut SheetApp, label: &str| {
+            for _ in 0..4 { let _ = draw(app, vec![]); }
+            let out = draw(app, vec![]);
+            let texts: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.contains(t.pos + t.galley.size() * 0.5) =>
+                    Some((t.galley.text(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect();
+            let pos = texts.iter().find(|(t, _)| *t == label)
+                .unwrap_or_else(|| panic!("missing {label}: {texts:?}")).1;
+            if label == "确认替换" {
+                for expected in ["将修改 2 个单元格，其中 1 个公式将变为固定值", "!A1", "=2+2", "替换后  9"] {
+                    assert!(texts.iter().any(|(t, _)| t.contains(expected)), "{texts:?}");
+                }
+            }
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let _ = draw(app, vec![]);
+        };
+        click(&mut app, "全部替换");
+        await_formula_review(&mut app, 2);
+        let selected = app.sel;
+        for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+            for pressed in [true, false] {
+                let _ = draw(&mut app, vec![egui::Event::Key {
+                    key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        assert_eq!(app.sel, selected);
+        await_formula_review(&mut app, 2);
+        click(&mut app, "取消");
+        assert!(app.find_jobs.find_scan.is_none());
+        assert!(!app.wb.dirty);
+        assert_eq!(app.undo.depth(), (0, 0));
+        click(&mut app, "全部替换");
+        await_formula_review(&mut app, 2);
+        click(&mut app, "确认替换");
+        assert_eq!(app.undo.depth(), (1, 0), "{}", app.status);
+        let check = |wb: &Workbook| {
+            assert_eq!(wb.sheet(0).value(0, 0), Value::Number(9.));
+            assert!(wb.sheet(0).get(0, 0).unwrap().formula.is_none());
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(9.));
+            assert_eq!(wb.sheet(0).get(0, 1).unwrap().formula.as_deref(), Some("=2+2"));
+            assert_eq!(wb.sheet(0).get(0, 2).unwrap().formula.as_deref(), Some("=2+3"));
+        };
+        check(&app.wb);
+        let path = env.path("reviewed.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        check(&sheetcore::xlsx::load(&path).unwrap());
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref(), Some("=2+2"));
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(4.));
+        assert!(app.apply_undo(true));
+        check(&app.wb);
+        app.find.clear_session_transient();
+        assert!(!app.find.replace_formula_results);
+    }
+
+    #[test]
+    fn formula_review_uses_workbook_date_system_for_display_and_commit() {
+        let _env = crate::test_env::TestEnv::new("replace-review-date");
+        let ctx = egui::Context::default();
+        let mut app = formula_review_app(&ctx, 0);
+        app.wb.date_system = sheetcore::model::DateSystem::D1904;
+        let mut style = app.wb.styles.get(0).clone();
+        style.format = "yyyy-mm-dd".into();
+        let style = app.wb.styles.intern(style);
+        let value = sheetcore::input_parse::parse_cell_input("2026-11-25", "", app.wb.date_system).value;
+        app.wb.sheets[0].set(0, 0, Cell { value, formula: Some("=DATE(2026,11,25)".into()) });
+        app.wb.sheets[0].set_style(0, 0, style);
+        app.find.find = "2026".into();
+        app.find.replace = "2027".into();
+        app.find.whole_cell = false;
+        app.replace_all();
+        await_formula_review(&mut app, 1);
+        let scan = app.find_jobs.find_scan.as_mut().unwrap();
+        let example = &scan.formula_review().unwrap().1.example;
+        assert_eq!(sheetcore::style::format_cell_value_display(
+            &example.after.value, example.after_style, &app.wb.styles, app.wb.date_system,
+        ), "2027-11-25");
+        scan.confirm_formula_review();
+        app.poll_find_scan();
+        assert_eq!(sheetcore::style::format_cell_display(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, 0, 0,
+        ), "2027-11-25");
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref(), Some("=DATE(2026,11,25)"));
+    }
+
+    #[test]
+    fn formula_review_rejects_stale_inputs_visibility_and_late_locks() {
+        let _env = crate::test_env::TestEnv::new("replace-review-stale");
+        let ctx = egui::Context::default();
+        for change in 0..6 {
+            let mut app = formula_review_app(&ctx, 1);
+            app.replace_all();
+            await_formula_review(&mut app, 2);
+            app.find_jobs.find_scan.as_mut().unwrap().confirm_formula_review();
+            match change {
+                0 => { app.wb.sheets[0].hidden_cols.remove(&1); }
+                1 => app.find.replace = "12".into(),
+                2 => app.find.open = false,
+                3 => app.wb.sheets[0].set(1, 0, text("peer edit")),
+                4 => { app.doc.collab.locks.request(0, 1, 0, 66, "late holder", app.lock_now()); }
+                _ => app.find.replace_formula_results = false,
+            }
+            app.poll_find_scan();
+            assert!(app.find_jobs.find_scan.is_none(), "change {change}: {}", app.status);
+            assert_eq!(app.undo.depth(), (0, 0), "change {change}: {}", app.status);
+            assert!(!app.wb.dirty);
+            assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref(), Some("=2+2"));
+            if change == 3 { assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("peer edit".into())); }
+        }
+    }
+
+    #[test]
+    fn formula_review_counts_only_changes_across_worker_threshold() {
+        let _env = crate::test_env::TestEnv::new("replace-review-worker");
+        let ctx = egui::Context::default();
+        for total in [ASYNC_REPLACE_THRESHOLD - 1, ASYNC_REPLACE_THRESHOLD, ASYNC_REPLACE_THRESHOLD + 1] {
+            let mut app = formula_review_app(&ctx, total - 1);
+            app.replace_all();
+            await_formula_review(&mut app, total);
+            app.find_jobs.find_scan.as_mut().unwrap().confirm_formula_review();
+            app.poll_find_scan();
+            assert_eq!(app.undo.depth(), (1, 0), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).value(total as u32 - 1, 0), Value::Number(9.));
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref(), Some("=2+2"));
+        }
+        let mut app = formula_review_app(&ctx, 1);
+        app.find.replace = "4".into();
+        app.replace_all();
+        assert!(app.find_jobs.find_scan.is_none());
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        app.find.replace.clear();
+        app.replace_all();
+        await_formula_review(&mut app, 2);
+        let scan = app.find_jobs.find_scan.as_ref().unwrap();
+        assert_eq!(scan.formula_review().unwrap().1.cleared, 1);
+        app.cancel_find_scan();
+        assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref(), Some("=2+2"));
+    }
 
     #[test]
     fn selection_search_reuses_unaffected_hits_and_uses_command_time_replacement_baseline() {
@@ -2034,6 +2332,86 @@ mod tests {
     }
 
     #[test]
+    fn visible_only_rechecks_hidden_columns_in_workbook_navigation_and_replacement() {
+        let _env = crate::test_env::TestEnv::new("visible-workbook-columns");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        for si in 0..=1 {
+            app.wb.sheets[si].set(0, 1, text("old"));
+            app.wb.sheets[si].set(0, 2, text("old"));
+        }
+        app.wb.sheets[0].hidden_cols.insert(1);
+        app.find.scope = 1;
+        app.find.find = "old".into();
+        app.find.replace = "new".into();
+        app.find.skip_hidden = true;
+        app.sel = (0, 1);
+        app.sel_end = app.sel;
+        app.replace_current();
+        assert_eq!(app.sel, (0, 2));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.current_find_count(), Some(3));
+
+        // An inactive sheet's column visibility must invalidate the workbook index.
+        app.wb.sheets[1].hidden_cols.insert(2);
+        assert!(app.current_find_hits().is_none());
+        app.refresh_inline_find_hits();
+        assert_eq!(app.current_find_hits().unwrap().as_slice(), &[
+            Hit { sheet: 0, row: 0, col: 2 },
+            Hit { sheet: 1, row: 0, col: 1 },
+        ]);
+        app.replace_all();
+        assert_eq!(app.undo.depth(), (1, 0));
+        let check = |app: &SheetApp, visible: &str| {
+            for (si, hidden_col, visible_col) in [(0, 1, 2), (1, 2, 1)] {
+                assert_eq!(app.wb.sheets[si].value(0, hidden_col), Value::Text("old".into()));
+                assert_eq!(app.wb.sheets[si].value(0, visible_col), Value::Text(visible.into()));
+            }
+        };
+        check(&app, "new");
+        app.do_undo(false);
+        check(&app, "old");
+        app.do_undo(true);
+        check(&app, "new");
+
+        app.find.skip_hidden = false;
+        app.refresh_inline_find_hits();
+        assert_eq!(app.current_find_count(), Some(2));
+        app.wb.sheets[1].hidden_cols.clear();
+        assert_eq!(app.current_find_count(), Some(2), "unfiltered queries ignore visibility changes");
+        app.replace_all();
+        assert_eq!(app.wb.sheets[0].value(0, 1), Value::Text("new".into()));
+        assert_eq!(app.wb.sheets[1].value(0, 2), Value::Text("new".into()));
+    }
+
+    #[test]
+    fn visible_only_discards_pending_replace_after_hiding_columns() {
+        let _env = crate::test_env::TestEnv::new("visible-columns-pending-replace");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for row in 0..ASYNC_REPLACE_THRESHOLD as u32 {
+            app.wb.sheets[0].set(row, 0, text("old"));
+        }
+        app.wb.sheets[0].set(0, 1, text("old"));
+        app.find.find = "old".into();
+        app.find.replace = "new".into();
+        app.find.skip_hidden = true;
+        app.replace_all();
+        assert!(app.find_jobs.find_scan.as_ref().unwrap().is_worker_started());
+        app.wb.sheets[0].hidden_cols.insert(0);
+        app.poll_find_scan();
+        assert!(app.find_jobs.find_scan.is_none());
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("old".into()));
+        assert_eq!(app.wb.sheets[0].value(0, 1), Value::Text("old".into()));
+
+        // Retrying uses a fresh index, leaving only the visible B1 to replace.
+        app.replace_all();
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("old".into()));
+        assert_eq!(app.wb.sheets[0].value(0, 1), Value::Text("new".into()));
+    }
+
+    #[test]
     fn clear_filter_criteria_clears_top_dynamic_multi_color_and_undo_restores_all() {
         use sheetcore::sort_filter::{ColorFilter, DynamicFilter, Filter, TopFilter};
 
@@ -2211,7 +2589,7 @@ mod tests {
         app.replace_all();
         assert_eq!(app.wb.sheets[0].value(2, 0), Value::Text("保留XX原样".into()));
 
-        // 2. 批注全部替换（普通 + 通配符 + 线程回复 + 仅可见行 + 撤销）
+        // 2. 批注全部替换（普通 + 通配符 + 线程回复 + 仅可见单元格 + 撤销）
         app.wb.sheets[0].notes.insert(
             CellRef::new(0, 1),
             Note { r: 0, c: 1, text: "审核CE2868通过".into(), author: "张总".into() },
@@ -2220,6 +2598,11 @@ mod tests {
             CellRef::new(1, 1),
             Note { r: 1, c: 1, text: "隐藏行CE2869".into(), author: "张总".into() },
         );
+        app.wb.sheets[0].notes.insert(
+            CellRef::new(0, 2),
+            Note { r: 0, c: 2, text: "隐藏列CE2869".into(), author: "张总".into() },
+        );
+        app.wb.sheets[0].hidden_cols.insert(2);
         let tc = ThreadedComment {
             r: 2,
             c: 1,
@@ -2250,6 +2633,7 @@ mod tests {
         app.replace_all();
 
         assert_eq!(app.wb.sheets[0].notes.get(&CellRef::new(0, 1)).unwrap().text, "审核OK通过");
+        assert_eq!(app.wb.sheets[0].notes.get(&CellRef::new(0, 2)).unwrap().text, "隐藏列CE2869");
         assert_eq!(
             app.wb.sheets[0].notes.get(&CellRef::new(1, 1)).unwrap().text,
             "隐藏行CE2869",
@@ -2488,17 +2872,20 @@ mod tests {
                 text(if [1, 2, 4_500].contains(&r) { "TARGET" } else { "pad" }),
             );
         }
-        // 隐藏近处的第 2 行 (r=1) 与远处的第 4501 行 (r=4500)
+        // 近处和远处都有隐藏行、隐藏列命中。
+        app.wb.sheets[0].set(0, 1, text("TARGET"));
+        app.wb.sheets[0].set(4_501, 1, text("TARGET"));
+        app.wb.sheets[0].hidden_cols.insert(1);
         app.wb.sheets[0].hidden_rows.insert(1);
         app.wb.sheets[0].hidden_rows_user.insert(4_500);
         app.find.find = "TARGET".into();
         app.find.skip_hidden = true;
         app.sel = (0, 0);
         app.find_next(false);
-        // nearby() 必须跳过隐藏的 r=1，直接落到可见的 r=2
+        // nearby() 必须跳过隐藏的 B1 和 A2，直接落到可见的 A3。
         assert_eq!(app.sel, (2, 0));
         wait_for_index(&mut app);
-        // 后台线程快照必须保留 hidden_rows / hidden_rows_user，最终仅命中 1 处 (r=2)
+        // 后台线程快照必须保留筛选隐藏行与手动隐藏的行、列。
         assert_eq!(app.find.hits, 1);
         assert_eq!(
             app.current_find_hits().unwrap().iter().map(|h| h.row).collect::<Vec<_>>(),

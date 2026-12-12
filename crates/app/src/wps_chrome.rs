@@ -428,6 +428,26 @@ impl SheetTabLayout {
     }
 }
 
+/// Use one description in the tab, overflow list and accessibility tree.
+fn document_state(saving: bool, editing: bool, dirty: bool) -> Option<&'static str> {
+    if saving {
+        Some(crate::i18n::pick("保存中", "Saving"))
+    } else if editing {
+        Some(crate::i18n::pick("编辑中", "Editing"))
+    } else if dirty {
+        Some(crate::i18n::pick("未保存", "Unsaved"))
+    } else {
+        None
+    }
+}
+
+fn document_description(title: &str, state: Option<&str>) -> String {
+    match state {
+        Some(label) => format!("{title} · {label}"),
+        None => title.to_owned(),
+    }
+}
+
 /// Reserve the new-document button and, when needed, the document switcher.
 /// Keep the active tab in the visible run even when it is the last of many.
 fn document_tab_layout(count: usize, active: usize, available: f32) -> (std::ops::Range<usize>, f32) {
@@ -442,6 +462,18 @@ fn document_tab_layout(count: usize, active: usize, available: f32) -> (std::ops
     let end = (active.saturating_add(1)).clamp(slots, count);
     let max_width = if count <= 2 { 210.0 } else { 180.0 };
     (end - slots..end, (budget / slots as f32 - DOC_TAB_GAP).clamp(DOC_TAB_MIN, max_width))
+}
+
+#[cfg(test)]
+#[test]
+fn document_state_distinguishes_saving_editing_and_unsaved() {
+    let _env = crate::test_env::TestEnv::new("document-tab-state");
+    crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    assert_eq!(document_state(true, true, true), Some("保存中"));
+    assert_eq!(document_state(false, true, true), Some("编辑中"));
+    assert_eq!(document_state(false, false, true), Some("未保存"));
+    assert_eq!(document_description("账簿", document_state(false, false, false)), "账簿");
+    assert_eq!(document_description("账簿", document_state(true, false, false)), "账簿 · 保存中");
 }
 
 #[cfg(test)]
@@ -1754,7 +1786,7 @@ impl SheetApp {
         };
         let chrome_tab_stroke = is_hc.then(|| Stroke::new(1.25_f32, pal.card_border));
 
-        let mut tab_metas: Vec<(u64, String, bool, bool, crate::collab_session::TabCollabBadge)> = Vec::new();
+        let mut tab_metas = Vec::new();
         if self.workspace.has_open_workbook {
             for i in 0..self.workspace.tabs.len() {
                 let uid = self.tab_uid(i).unwrap_or(i as u64);
@@ -1762,9 +1794,9 @@ impl SheetApp {
                 if i == self.workspace.active_tab && self.interaction.selected_sheets.len() > 1 {
                     title.push_str(crate::i18n::pick(" [工作组]", " [Group]"));
                 }
-                let (dirty, collab) = match &self.workspace.tabs[i] {
+                let (state, collab) = match &self.workspace.tabs[i] {
                     TabSlot::Active => (
-                        self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
+                        document_state(self.tasks.saving.is_some(), self.editing.is_some(), self.wb.dirty),
                         crate::collab_session::tab_collab_badge(
                             self.net.as_ref(),
                             self.doc.collab.room_lost,
@@ -1772,7 +1804,7 @@ impl SheetApp {
                         ),
                     ),
                     TabSlot::Parked(d) => (
-                        d.core.wb.dirty || d.core.tasks.saving.is_some(),
+                        document_state(d.core.tasks.saving.is_some(), false, d.core.wb.dirty),
                         crate::collab_session::tab_collab_badge(
                             d.core.net.as_ref(),
                             d.state.collab.room_lost,
@@ -1783,7 +1815,7 @@ impl SheetApp {
                 tab_metas.push((
                     uid,
                     title,
-                    dirty,
+                    state,
                     !self.workspace.show_start && i == self.workspace.active_tab,
                     collab,
                 ));
@@ -1908,7 +1940,16 @@ impl SheetApp {
                     (rect.width() * 0.19).clamp(188.0, 260.0)
                 };
                 let sx = acc.left() - search_w - 10.0;
-                let right_limit = if show_search { sx - 10.0 } else { acc.left() - 10.0 };
+                let mut right_limit = if show_search { sx - 10.0 } else { acc.left() - 10.0 };
+                if show_search && !self.app.backstage && right_limit - left_end > 165.0
+                    && (self.ai.open || self.app.non_ai_sidebar().is_some())
+                {
+                    let button = Rect::from_center_size(
+                        egui::pos2(sx - 21.0, rect.center().y), Vec2::new(28.0, 26.0),
+                    );
+                    ui_kit::workspace_panels::title_toggle(ui, self.doc_uid, button);
+                    right_limit = button.left() - 6.0;
+                }
 
                 // 3. Chrome 风格文档标签直接融入第 1 排（支持平滑弹簧拖拽重排与悬浮微动效）
                 let mut cur_x = left_end;
@@ -1922,7 +1963,8 @@ impl SheetApp {
                         slot_idx: usize,
                         uid: u64,
                         title: String,
-                        dirty: bool,
+                        state: Option<&'static str>,
+                        state_text: Option<std::sync::Arc<egui::Galley>>,
                         active: bool,
                         collab: crate::collab_session::TabCollabBadge,
                         galley: std::sync::Arc<egui::Galley>,
@@ -1932,12 +1974,20 @@ impl SheetApp {
 
                     let mut vis_items: Vec<VisDocTab> = Vec::with_capacity(visible.len());
                     for i in visible {
-                        let (uid, title, dirty, active, collab) = &tab_metas[i];
+                        let (uid, title, state, active, collab) = &tab_metas[i];
                         let font = if *active { ui_kit::medium_in(ctx, ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) };
                         let tc = if *active { pal.text } else { pal.text_weak };
                         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, tc);
                         let collab_pad = if collab.is_active() { 13.0 } else { 0.0 };
-                        let padding = (if *dirty { 44.0 } else { 36.0 }) + collab_pad;
+                        // Reserve space for the filename and close button before adding the label.
+                        let state_text = state.map(|label| painter.layout_no_wrap(
+                            label.to_owned(), ui_kit::medium_in(ctx, 11.0), pal.warn_fg,
+                        )).filter(|g| width_limit - collab_pad - g.size().x >= 114.0);
+                        let padding = 36.0 + collab_pad + match &state_text {
+                            Some(g) => g.size().x + 10.0,
+                            None if state.is_some() => 10.0,
+                            None => 0.0,
+                        };
                         job.wrap = egui::text::TextWrapping::truncate_at_width((width_limit - padding).max(20.0));
                         let galley = painter.layout_job(job);
                         let tw = (galley.size().x + padding).clamp(DOC_TAB_MIN, width_limit);
@@ -1945,7 +1995,8 @@ impl SheetApp {
                             slot_idx: i,
                             uid: *uid,
                             title: title.clone(),
-                            dirty: *dirty,
+                            state: *state,
+                            state_text,
                             active: *active,
                             collab: *collab,
                             galley,
@@ -2152,6 +2203,10 @@ impl SheetApp {
                         }
                         if item.active {
                             ui_kit::paint_chrome_tab_lifted(&painter, tab, 8.0, 8.0, lift_t, pal.page_bg, chrome_tab_stroke);
+                            painter.hline(
+                                (tab.left() + 10.0)..=(tab.right() - 10.0),
+                                tab.top() + 1.0, Stroke::new(2.0_f32, pal.accent),
+                            );
                         } else {
                             if lift_t > 0.01 {
                                 let shadow_alpha = (if pal.theme.is_dark() { 84.0 } else { 32.0 } * lift_t)
@@ -2208,8 +2263,11 @@ impl SheetApp {
                         }
                         let text_pos = egui::pos2(text_left, tab_cy - item.galley.size().y / 2.0);
                         painter.galley_with_override_text_color(text_pos, item.galley.clone(), text_col);
-                        if item.dirty {
-                            painter.circle_filled(egui::pos2(tab.right() - 27.0, tab_cy), 3.0, pal.warn_fg);
+                        if let Some(label) = &item.state_text {
+                            let pos = egui::pos2(close.left() - label.size().x - 2.0, tab_cy - label.size().y / 2.0);
+                            painter.galley(pos, label.clone(), pal.warn_fg);
+                        } else if item.state.is_some() {
+                            painter.circle_filled(egui::pos2(close.left() - 6.0, tab_cy), 3.0, pal.warn_fg);
                         }
                         let close_hov = ui_kit::anim_hover(ctx, cr.id.with("hov"), !is_dragging_any && cr.hovered());
                         let close_fill = if !is_dragging_any && cr.is_pointer_button_down_on() {
@@ -2228,15 +2286,7 @@ impl SheetApp {
                             cc,
                         );
                         let en = crate::i18n::is_en();
-                        let mut tab_tip = if item.dirty {
-                            if en {
-                                format!("{} (unsaved changes)", item.title)
-                            } else {
-                                format!("{}（有未保存的修改）", item.title)
-                            }
-                        } else {
-                            item.title.clone()
-                        };
+                        let mut tab_tip = document_description(&item.title, item.state);
                         if let Some(collab_note) = item.collab.tooltip_suffix(en) {
                             tab_tip.push_str(" · ");
                             tab_tip.push_str(&collab_note);
@@ -2330,16 +2380,8 @@ impl SheetApp {
                                             .max_height(max_h - 12.0)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                for (i, (_uid, title, dirty, active, badge)) in tab_metas.iter().enumerate() {
-                                                    let mut text = if *dirty {
-                                                        if crate::i18n::is_en() {
-                                                            format!("{title} (unsaved)")
-                                                        } else {
-                                                            format!("{title}（未保存）")
-                                                        }
-                                                    } else {
-                                                        title.clone()
-                                                    };
+                                                for (i, (_uid, title, state, active, badge)) in tab_metas.iter().enumerate() {
+                                                    let mut text = document_description(title, *state);
                                                     if let Some(suffix) = badge.tooltip_suffix(crate::i18n::is_en()) {
                                                         text.push_str(" · ");
                                                         text.push_str(&suffix);
@@ -2941,7 +2983,7 @@ impl SheetApp {
                                                 self.interaction.selected_sheets.len()
                                             );
                                         } else {
-                                            self.interaction.selected_sheets.clear();
+                                            self.interaction.clear_sheet_group();
                                         }
                                     } else {
                                         self.interaction.selected_sheets.clear();
@@ -3235,16 +3277,16 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
         self.wb.sheet(self.sheet_idx).freeze.is_some()
     }
 
-    fn compact_is_ai_open(&self) -> bool {
-        self.ai.open
+    fn compact_is_ai_open(&self, ctx: &egui::Context) -> bool {
+        self.ai.open && ui_kit::workspace_panels::visible(ctx, self.doc_uid, true)
     }
 
     fn compact_run_action(&mut self, action: &str, ctx: &egui::Context) {
         self.ribbon_action(action, ctx);
     }
 
-    fn compact_toggle_ai(&mut self) {
-        self.toggle_ai_assistant(None);
+    fn compact_toggle_ai(&mut self, ctx: &egui::Context) {
+        self.toggle_ai_from_ui(ctx);
     }
 
     fn compact_toggle_color_popup(&mut self, want_font: bool, pos: egui::Pos2) {

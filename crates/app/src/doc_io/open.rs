@@ -96,7 +96,7 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
         } else {
             if !dropped_dirs.is_empty() {
                 let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
-                if host.try_drop_dirs_to_ai(dropped_dirs.clone(), only_dirs) {
+                if host.try_drop_dirs_to_ai(ctx, dropped_dirs.clone(), only_dirs) {
                     ctx.request_repaint();
                 } else {
                     let (c, _) = host.io_mut();

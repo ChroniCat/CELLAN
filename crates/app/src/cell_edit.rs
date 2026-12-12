@@ -59,16 +59,24 @@ impl SheetApp {
         self.begin_edit_at(None, spot);
     }
 
-    pub(crate) fn toggle_ai_assistant(&mut self, force_open: Option<bool>) {
+    pub(crate) fn toggle_ai_from_ui(&mut self, ctx: &egui::Context) {
+        let hidden = self.ai.open && !ui_kit::workspace_panels::visible(ctx, self.doc_uid, true);
+        if self.toggle_ai_assistant(hidden.then_some(true)) && hidden {
+            ui_kit::workspace_panels::reveal(ctx, self.doc_uid, true);
+        }
+    }
+
+    pub(crate) fn toggle_ai_assistant(&mut self, force_open: Option<bool>) -> bool {
         let next = force_open.unwrap_or(!self.ai.open);
         if next {
             self.dialogs.data.filter_popup = None;
             if !self.finish_pending_edit() {
-                return;
+                return false;
             }
             self.ai.request_input_focus = true;
         }
         self.ai.open = next;
+        true
     }
 
     pub(crate) fn begin_edit_at(&mut self, initial: Option<String>, spot: EditSpot) {

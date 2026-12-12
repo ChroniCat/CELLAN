@@ -288,6 +288,97 @@ mod checkbox_tests {
     }
 
     #[test]
+    fn format_dialog_red_negative_labels_match_number_and_currency_previews() {
+        let _env = crate::test_env::TestEnv::new("format-dialog-red-negative");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let value = sheetcore::Value::Number(-98.76);
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::Cell { value: value.clone(), formula: None });
+        app.open_format_dialog();
+        let fmt = &mut app.dialogs.format;
+        fmt.fmt_num_dec = 2;
+        fmt.fmt_num_sep = true;
+        fmt.fmt_num_zero = 0;
+        fmt.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+        fmt.fmt_num_cur_mode = sheetcore::currency::CurrencyDisplayMode::Symbol;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let draw = |app: &mut SheetApp, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| app.draw_format_dialog_wps(ctx),
+            )
+        };
+        let scroll = |app: &mut SheetApp, pos, dy| {
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = draw(app, vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            // 等待滚轮惯性结束，用当前可见行的真实坐标点击。
+            for _ in 0..24 { let _ = draw(app, vec![]); }
+            draw(app, vec![])
+        };
+        let click = |app: &mut SheetApp, label: &str| {
+            for _ in 0..3 { let _ = draw(app, vec![]); }
+            let mut out = draw(app, vec![]);
+            // 货币页还有币种、显示形式和常用币种列表，负数选项的末行可能在页内滚动区下方。
+            if label.starts_with("红色，") && dialog_text(&out, label).is_none() {
+                let pos = dialog_text(&out, "负数显示方式").expect("负数选项应可滚动到").center();
+                out = scroll(app, pos, -360.0);
+            }
+            let pos = dialog_text(&out, label)
+                .unwrap_or_else(|| panic!("分类 {} 找不到 {label}", app.dialogs.format.fmt_num_cat)).center();
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            draw(app, vec![])
+        };
+
+        for (category, symbol) in [("数值", ""), ("货币", "¥")] {
+            click(&mut app, category);
+            for (label, sign) in [("红色，带负号", "-"), ("红色，无负号", "")] {
+                let out = click(&mut app, label);
+                let code = &app.dialogs.format.fmt_state.format;
+                assert_eq!(code, &format!("{symbol}#,##0.00;[Red]{sign}{symbol}#,##0.00"));
+                assert_eq!(sheetcore::style::format_color(&value, code), Some([255, 0, 0]));
+                let note = dialog_text(&out, label).unwrap();
+                let sample = format!("{sign}{symbol}1,234.10");
+                let preview = format!("{sign}{symbol}98.76");
+                let red = crate::theme::palette().err_fg;
+                // 行内示例有同文案的常规黑色版本，需连同行高位置和实际着色一起核对。
+                let has_red = |out: &egui::FullOutput, text: &str, row: Option<f32>| {
+                    out.shapes.iter().any(|s| {
+                        let egui::Shape::Text(t) = &s.shape else { return false; };
+                        let center = t.pos + t.galley.size() * 0.5;
+                        t.galley.text() == text && !t.galley.elided
+                            && s.clip_rect.contains(center)
+                            && row.is_none_or(|y| (center.y - y).abs() < 2.0)
+                            && t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color) == red
+                    })
+                };
+                assert!(has_red(&out, &sample, Some(note.center().y)), "{category} {label} 选项应显示 {sample}");
+                let out = if dialog_text(&out, &preview).is_none() {
+                    scroll(&mut app, note.center(), 360.0)
+                } else {
+                    out
+                };
+                assert!(has_red(&out, &preview, None), "{category} {label} 预览应显示 {preview}");
+            }
+        }
+        click(&mut app, "取消");
+        assert!(!app.dialogs.format.fmt_dlg);
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), 0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), value);
+        assert!(!app.undo.can_undo());
+    }
+
+    #[test]
     fn format_dialog_bounds_keep_six_tabs_and_special_lists_usable() {
         let _env = crate::test_env::TestEnv::new("format-dialog-bounds");
         let ctx = egui::Context::default();
@@ -2441,7 +2532,14 @@ impl SheetApp {
                                             fmt_list_frame(pal).show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.spacing_mut().item_spacing.y = 1.5;
-                                                for idx in [0u8, 4, 2, 3, 1] {
+                                                // 与数值、货币格式构造器共用同一个选项编号。
+                                                for (idx, note) in [
+                                                    (0, tr("常规负号", "Minus sign")),
+                                                    (1, tr("红色，带负号", "Red with minus")),
+                                                    (2, tr("财务括号", "Parentheses")),
+                                                    (3, tr("红色括号", "Red parentheses")),
+                                                    (4, tr("红色，无负号", "Red without minus")),
+                                                ] {
                                                     let sample_code = category_code_sample(
                                                         self.dialogs.format.fmt_num_cat,
                                                         self.dialogs.format.fmt_num_dec,
@@ -2469,13 +2567,6 @@ impl SheetApp {
                                                         ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
                                                     } else {
                                                         FontId::proportional(ui_kit::T_BODY)
-                                                    };
-                                                    let note = match idx {
-                                                        0 => tr("常规负号", "Minus sign"),
-                                                        4 => tr("红色负号", "Red minus"),
-                                                        2 => tr("财务括号", "Parentheses"),
-                                                        3 => tr("红色括号", "Red parentheses"),
-                                                        _ => tr("红色无负号", "Red without minus"),
                                                     };
                                                     if fmt_option_row(
                                                         ui,

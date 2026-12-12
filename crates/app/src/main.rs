@@ -3157,6 +3157,11 @@ impl SheetApp {
                     app.workspace.show_start = false;
                     app.ai.open = true;
                 }
+                "comments" => {
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.open_non_ai_sidebar(app_state::RightSidebarSlot::Comments);
+                }
                 "recovery_demo" => {
                     app.workspace.has_open_workbook = true;
                     app.workspace.show_start = false;
@@ -8126,7 +8131,7 @@ impl SheetApp {
             pivot_grid_filter_open: self.pivot_ui.grid_filter.is_some(),
             palette_open: self.chrome.palette_open,
             find_open: self.find.open,
-            ai_open: self.ai.open,
+            ai_open: self.ai.open && ui_kit::workspace_panels::visible(ctx, self.doc_uid, true),
             ctx_menu_open: self.interaction.ctx_menu.is_some(),
             has_active_drag: self.interaction.cell_move.is_some()
                 || self.interaction.cell_move_armed.is_some()
@@ -8156,7 +8161,7 @@ impl SheetApp {
                     return;
                 }
                 if key_dispatch::is_toggle_ai_shortcut(&dispatch_ctx, &snap) {
-                    self.toggle_ai_assistant(None);
+                    self.toggle_ai_from_ui(ctx);
                     return;
                 }
             }
@@ -8282,7 +8287,7 @@ impl SheetApp {
                 return;
             }
             PreModalAction::ToggleAiAssistant => {
-                self.toggle_ai_assistant(None);
+                self.toggle_ai_from_ui(ctx);
                 return;
             }
             PreModalAction::SurrenderFocusForGridTab => {
@@ -13311,6 +13316,20 @@ impl SheetApp {
         if !self.find.open {
             return;
         }
+        // The review owns keyboard input. Do not step through results behind it.
+        if let Some(scan) = self.find_jobs.find_scan.as_mut()
+            && let Some((total, impact)) = scan.formula_review()
+        {
+            match find_replace::formula_review_dialog(ctx, &self.wb, total, impact) {
+                Some(true) => {
+                    scan.confirm_formula_review();
+                    ctx.request_repaint();
+                }
+                Some(false) => self.cancel_find_scan(),
+                None => {}
+            }
+            return;
+        }
         self.sync_find_scope_with_grid_selection();
         if let Some(hits) = self.current_find_hits().filter(|h| !h.is_empty())
             && let Some(up) =
@@ -13595,10 +13614,26 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
     fn create_from_template(&mut self, k: usize) { doc_io::tabs::create_from_template(self, k); }
 
-    /// 首页：通顶侧栏 + 四宫格快捷入口卡片 + 自适应全高「最近打开」列表
+    /// 首页显示最近与固定文件，以及可恢复的草稿和仍在打开的协作工作簿。
     fn home_page(&mut self, ui: &mut egui::Ui) {
         let _ = self.ensure_recent_cache();
         let actions = {
+            // 与标题栏共用协作判定。未连接的共享盘文件没有会话，不能只凭路径推断。
+            let mut sessions = Vec::new();
+            if self.workspace.has_open_workbook {
+                for (index, tab) in self.workspace.tabs.iter().enumerate() {
+                    let (net, collab) = match tab {
+                        TabSlot::Active => (self.net.as_ref(), &self.doc.collab),
+                        TabSlot::Parked(d) => (d.core.net.as_ref(), &d.state.collab),
+                    };
+                    let badge = collab_session::tab_collab_badge(
+                        net, collab.room_lost, collab.peers_list.len(),
+                    );
+                    if badge.is_active() && let Some(uid) = self.tab_uid(index) {
+                        sessions.push(home_page::HomeSession { uid, title: self.tab_title(index), badge });
+                    }
+                }
+            }
             let recent_entries = self.app.recent_cache.as_deref().unwrap_or(&[]);
             let mut hctx = home_page::HomePageCtx {
                 has_open_workbook: self.workspace.has_open_workbook,
@@ -13610,6 +13645,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     || self.dialogs.collab_chart_app.help_open
                     || self.dialogs.collab_chart_app.profile_open,
                 crash_draft_count: self.app.recovery_orphans.len(),
+                sessions: &sessions,
                 home_query: &mut self.app.home_query,
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
@@ -13627,6 +13663,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
                 home_page::HomePageAction::OpenBackupCenter => {
                     self.open_backup_center(None);
+                }
+                home_page::HomePageAction::ReviewDrafts => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                 }
                 home_page::HomePageAction::TogglePin(p) => {
                     recent::toggle_pin(&p);
@@ -13654,13 +13693,23 @@ fn elide(s: &str, max_chars: usize) -> String {
                     } else {
                         self.workspace.show_start = false;
                     }
-                    self.toggle_ai_assistant(Some(true));
+                    if self.toggle_ai_assistant(Some(true)) {
+                        ui_kit::workspace_panels::reveal(ui.ctx(), self.doc_uid, true);
+                    }
                 }
                 home_page::HomePageAction::OpenMembersFromHome => {
                     self.dialogs.collab_chart_app.members_open = true;
                 }
                 home_page::HomePageAction::ReturnToWorkbook => {
                     self.workspace.show_start = false;
+                }
+                home_page::HomePageAction::ResumeSession(uid) => {
+                    if let Some(index) = self.find_tab_by_uid(uid) {
+                        self.switch_tab(index);
+                        if self.doc_uid == uid {
+                            self.workspace.show_start = false;
+                        }
+                    }
                 }
                 home_page::HomePageAction::OpenRecent(path) => {
                     if self.workspace.has_open_workbook {
@@ -15390,8 +15439,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn is_delegated_collab_client(&self) -> bool { SheetApp::is_delegated_collab_client(self) }
     fn command_enabled(&self, action: &str) -> bool { SheetApp::command_enabled(self, action) }
     fn command_exec(&mut self, action: &str, ctx: &egui::Context) { SheetApp::command_exec(self, action, ctx); }
-    fn toggle_comments_panel(&mut self) { SheetApp::toggle_comments_panel(self); }
-    fn toggle_ai_assistant(&mut self, force_open: Option<bool>) { SheetApp::toggle_ai_assistant(self, force_open); }
+    fn toggle_comments_panel(&mut self, ctx: &egui::Context) { SheetApp::toggle_comments_panel(self, ctx); }
+    fn toggle_ai_from_ui(&mut self, ctx: &egui::Context) { SheetApp::toggle_ai_from_ui(self, ctx); }
     fn open_firewall_port(&mut self) { SheetApp::open_firewall_port(self); }
     fn matching_defined_name_for_sel(&self) -> Option<String> { SheetApp::matching_defined_name_for_sel(self) }
     fn sel_rect(&self) -> (u32, u32, u32, u32) { SheetApp::sel_rect(self) }
@@ -17519,15 +17568,18 @@ impl doc_io::DocIoHost for SheetApp {
         }
         true
     }
-    fn try_drop_dirs_to_ai(&mut self, dirs: Vec<PathBuf>, only_dirs: bool) -> bool {
-        if !(self.ai.open || only_dirs) {
-            return false;
-        }
-        if !self.ai.open {
+    fn try_drop_dirs_to_ai(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, only_dirs: bool) -> bool {
+        let visible = self.ai.open && !self.workspace.show_start && !self.app.backstage
+            && ui_kit::workspace_panels::visible(ctx, self.doc_uid, true);
+        if !visible {
+            if !only_dirs {
+                return false;
+            }
             self.ai.open = true;
             self.workspace.show_start = false;
             self.app.backstage = false;
             self.workspace.has_open_workbook = true;
+            ui_kit::workspace_panels::reveal(ctx, self.doc_uid, true);
         }
         if self.ai.busy {
             self.ai.status_hint = "AI 正在执行任务，请等待完成后再拖入文件夹".into();

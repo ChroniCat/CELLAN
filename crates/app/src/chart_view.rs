@@ -441,55 +441,52 @@ pub(crate) fn effective_chart_theme_for_id(
             th.grid = [96, 96, 96];
             th.minor_grid = [58, 58, 58];
             th.axis_line = [210, 210, 210];
-        } else if transparent_bg {
-            th.bg = [pal.grid_bg.r(), pal.grid_bg.g(), pal.grid_bg.b()];
-            th.plot_bg = th.bg;
-            th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
-            th.grid = [58, 68, 86];
-            th.minor_grid = [42, 49, 64];
-            th.axis_line = [116, 128, 150];
         } else {
-            let sub = pal.surface_subtle();
-            match theme_id {
-                ChartThemeId::Financial => {
-                    th.bg = [36, 35, 34];
-                    th.plot_bg = [30, 29, 28];
-                    th.border = [64, 61, 56];
-                    th.grid = [62, 59, 54];
-                    th.minor_grid = [46, 44, 41];
-                    th.axis_line = [122, 118, 112];
-                }
-                ChartThemeId::Executive => {
-                    th.bg = [28, 33, 44];
-                    th.plot_bg = [23, 28, 38];
-                    th.border = [52, 62, 78];
-                    th.grid = [50, 60, 78];
-                    th.minor_grid = [37, 45, 60];
-                    th.axis_line = [108, 124, 148];
-                }
-                ChartThemeId::Morandi => {
-                    th.bg = [38, 36, 35];
-                    th.plot_bg = [32, 31, 30];
-                    th.border = [68, 64, 60];
-                    th.grid = [64, 60, 56];
-                    th.minor_grid = [48, 45, 43];
-                    th.axis_line = [126, 120, 114];
-                }
-                ChartThemeId::Monochrome => {
-                    th.bg = [32, 32, 34];
-                    th.plot_bg = [26, 26, 28];
-                    th.border = [62, 62, 66];
-                    th.grid = [58, 58, 62];
-                    th.minor_grid = [44, 44, 47];
-                    th.axis_line = [120, 120, 126];
-                }
-                _ => {
-                    th.bg = [pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b()];
-                    th.plot_bg = [sub.r(), sub.g(), sub.b()];
-                    th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
-                    th.grid = [54, 64, 82];
-                    th.minor_grid = [40, 48, 62];
-                    th.axis_line = [108, 122, 144];
+            // Use the inspector surface for cards, keep authored tints for themed
+            // cards and leave transparent charts on the grid.
+            let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+            let plot = if transparent_bg { pal.grid_bg } else { pal.surface_subtle() };
+            th.bg = rgb(if transparent_bg { pal.grid_bg } else { pal.card_bg });
+            th.plot_bg = rgb(plot);
+            th.border = rgb(pal.card_border);
+            th.grid = rgb(pal.grid_line.lerp_to_gamma(pal.card_border, 0.75));
+            th.minor_grid = rgb(plot.lerp_to_gamma(pal.grid_line, 0.8));
+            th.axis_line = rgb(pal.text_muted);
+            if !transparent_bg {
+                match theme_id {
+                    ChartThemeId::Financial => {
+                        th.bg = [36, 35, 34];
+                        th.plot_bg = [30, 29, 28];
+                        th.border = [64, 61, 56];
+                        th.grid = [62, 59, 54];
+                        th.minor_grid = [46, 44, 41];
+                        th.axis_line = [122, 118, 112];
+                    }
+                    ChartThemeId::Executive => {
+                        th.bg = [28, 33, 44];
+                        th.plot_bg = [23, 28, 38];
+                        th.border = [52, 62, 78];
+                        th.grid = [50, 60, 78];
+                        th.minor_grid = [37, 45, 60];
+                        th.axis_line = [108, 124, 148];
+                    }
+                    ChartThemeId::Morandi => {
+                        th.bg = [38, 36, 35];
+                        th.plot_bg = [32, 31, 30];
+                        th.border = [68, 64, 60];
+                        th.grid = [64, 60, 56];
+                        th.minor_grid = [48, 45, 43];
+                        th.axis_line = [126, 120, 114];
+                    }
+                    ChartThemeId::Monochrome => {
+                        th.bg = [32, 32, 34];
+                        th.plot_bg = [26, 26, 28];
+                        th.border = [62, 62, 66];
+                        th.grid = [58, 58, 62];
+                        th.minor_grid = [44, 44, 47];
+                        th.axis_line = [120, 120, 126];
+                    }
+                    _ => {}
                 }
             }
         }
@@ -7136,6 +7133,26 @@ mod tests {
             assert!(saw_dimmed_c0, "non-hovered series 0 must render with reduced alpha");
         });
 
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn dark_chart_surface_follows_sheet_and_panel_layers() {
+        let _env = crate::test_env::TestEnv::new("chart-surface-layers");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Dark);
+        let pal = crate::theme::palette();
+        let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+        for &tid in ChartThemeId::all() {
+            if tid == ChartThemeId::DarkBi { continue; }
+            let th = effective_chart_theme_for_id(tid, true);
+            assert_eq!(th.bg, rgb(pal.grid_bg));
+            assert_eq!(th.plot_bg, th.bg);
+            assert!(th.plot_bg[1] < th.minor_grid[1] && th.minor_grid[1] < th.grid[1]);
+            assert!(th.grid[1] < th.axis_line[1] && th.axis_line[1] < th.text_fg[1]);
+        }
+        assert!(pal.page_bg.g() < pal.grid_bg.g());
+        assert!(pal.grid_bg.g() < pal.surface_subtle().g());
+        assert!(pal.surface_subtle().g() < pal.card_bg.g());
         crate::theme::set_current_theme(crate::theme::AppTheme::Light);
     }
 

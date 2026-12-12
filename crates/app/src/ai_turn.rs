@@ -2631,8 +2631,8 @@ impl SheetApp {
             })
     }
 
-    /// 实时切换 AI 执行模式（手动 / 自动 / 极速）。
-    /// 手动与自动模式持久化写入 `ai.ini`；极速模式仅在当前会话内生效（不持久化到磁盘），
+    /// 实时切换 AI 执行模式（手动 / 自动 / 跳过确认）。
+    /// 手动与自动模式持久化写入 `ai.ini`；跳过确认模式仅在当前会话内生效（不持久化到磁盘），
     /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
     pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
         self.set_ai_execution_mode_with_persist(mode, true, ctx);
@@ -2679,7 +2679,7 @@ impl SheetApp {
                     "已切换为本次会话自动模式（重启后恢复已保存模式）"
                 }
                 (AiExecutionMode::Turbo, _) => {
-                    "已启用极速模式（仅本次会话，高风险操作将免确认执行）"
+                    "已开启跳过确认（仅本次会话，高风险操作将免确认执行）"
                 }
             }
             .into();

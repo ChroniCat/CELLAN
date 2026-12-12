@@ -140,8 +140,68 @@ pub(crate) fn context_tab_visible(app: &SheetApp, set_id: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RibbonDisplay {
+    Full,
+    SingleLine,
+    TabsOnly,
+}
+
+/// 与折叠箭头共用当前状态。仅显示页签时，保留用户上一次展开的布局。
+pub(crate) fn display_menu(
+    ui: &mut egui::Ui,
+    collapsed: bool,
+    single_line: bool,
+    short_label: bool,
+) -> Option<RibbonDisplay> {
+    use crate::i18n::pick;
+    use RibbonDisplay::*;
+
+    let choices = [
+        (Full, pick("完整功能区", "Full ribbon")),
+        (SingleLine, pick("单行精简", "Single line")),
+        (TabsOnly, pick("仅显示页签", "Tabs only")),
+    ];
+    let current = if collapsed { 2 } else { usize::from(single_line) };
+    let label = if short_label { pick("功能区", "Ribbon") } else { choices[current].1 };
+    // 各模式预留相同宽度，避免切换时右上角的其余按钮左右跳动。
+    let width = if short_label {
+        measure(ui, label, ui_kit::T_BODY)
+    } else {
+        choices.iter().map(|(_, name)| measure(ui, name, ui_kit::T_BODY)).fold(0.0, f32::max)
+    }.ceil() + 30.0;
+    let mut picked = None;
+    let resp = ui_kit::combo_box_custom(ui, "ribbon_display_mode", label, width, |ui, close| {
+        for (mode, name) in choices {
+            if ui_kit::combo_option_row(ui, name, mode == choices[current].0, 110.0).clicked() {
+                picked = Some(mode);
+                *close = true;
+            }
+        }
+    });
+    ui_kit::a11y_role(
+        &resp,
+        pick("功能区显示方式", "Ribbon display"),
+        egui::accesskit::Role::ComboBox,
+        None,
+    );
+    resp.on_hover_text(pick(
+        "选择功能区显示方式。按 Ctrl+F1 或双击页签可折叠或展开。",
+        "Choose a ribbon layout. Press Ctrl+F1 or double-click a tab to collapse or expand.",
+    ));
+    picked
+}
+
 /// Lay out ordinary and contextual tabs in the space left by the two toolbars.
 pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
+    // Ctrl+F1 hides the body entirely. The tab row still runs and can release its popups.
+    if app.chrome.ribbon_collapsed || app.app.prefs.compact_ribbon {
+        track_folded_popup(ui, None);
+    }
+    if app.chrome.ribbon_collapsed && dismiss_inactive_group(ui, None) {
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
+    }
     let guard = RibbonGuard::new(app);
     let ribbon = &guard.ribbon;
     let app = &mut *guard.app;
@@ -161,13 +221,21 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
     }
 
-    let layouts: Vec<_> = tabs.iter()
+    let mut layouts: Vec<_> = tabs.iter()
         .map(|(index, tab)| {
             let lbl = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
             ui_kit::layout_tab(ui, lbl, *index == app.chrome.ribbon_tab)
         })
         .collect();
     let available = ui.available_width();
+    // 先把页签两侧各 10pt 的留白匀减至 6pt，再将放不下的页签移入菜单。
+    let total = layouts.iter().map(|(_, width)| width).sum::<f32>();
+    if total > available && !layouts.is_empty() {
+        let trim = ((total - available) / layouts.len() as f32).ceil().min(8.0);
+        for (_, width) in &mut layouts {
+            *width -= trim;
+        }
+    }
     let overflow = layouts.iter().map(|(_, width)| width).sum::<f32>() > available;
     let active_width = tabs.iter().position(|(i, _)| *i == app.chrome.ribbon_tab).map_or(0.0, |i| layouts[i].1);
     let mut remaining = available - 28.0 - active_width;
@@ -242,7 +310,9 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
         if resp.clicked() {
             let prior = resp.id.with("collapsed_before_click");
-            let collapse = if resp.double_clicked() {
+            // egui also counts rapid clicks on adjacent tabs as a double click.
+            // The first click of a real double click has already activated this tab.
+            let collapse = if resp.double_clicked() && app.chrome.ribbon_tab == i {
                 !ui.data(|d| d.get_temp::<bool>(prior)).unwrap_or(app.chrome.ribbon_collapsed)
             } else {
                 ui.data_mut(|d| d.insert_temp(prior, app.chrome.ribbon_collapsed));
@@ -390,6 +460,7 @@ struct RibbonFrameCtx<'a> {
     cur: &'a sheetcore::style::CellStyle,
     a11y: bool,
     mid: bool,
+    style_width: Option<f32>,
 }
 
 /// 当前页签的功能区主体。
@@ -398,14 +469,25 @@ pub fn body(app: &mut SheetApp, ui: &mut egui::Ui) {
     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(commands), |ui| command_groups(app, ui));
 }
 
+/// 仅允许单行布局复用当前页的原始渲染入口。页签和上下文权限仍由统一功能区决定。
+pub trait ActiveRibbonTabHost {
+    fn draw_active_ribbon_tab(&mut self, ui: &mut egui::Ui);
+}
+
+impl<T: crate::frame_pipeline::FramePipelineHost> ActiveRibbonTabHost for T {
+    fn draw_active_ribbon_tab(&mut self, ui: &mut egui::Ui) {
+        self.draw_ribbon_body(ui);
+    }
+}
+
 /// 单行精简功能区所需的窄宿主能力接口（遵循 M6 边界约束，只暴露必要的只读状态与受控动作入口）。
-pub trait CompactRibbonHost {
+pub trait CompactRibbonHost: ActiveRibbonTabHost {
     fn compact_current_style(&self) -> sheetcore::style::CellStyle;
     fn compact_ctl_state(&self, id: &str, cur: &sheetcore::style::CellStyle) -> super::CtlState;
     fn compact_is_frozen(&self) -> bool;
-    fn compact_is_ai_open(&self) -> bool;
+    fn compact_is_ai_open(&self, ctx: &egui::Context) -> bool;
     fn compact_run_action(&mut self, action: &str, ctx: &egui::Context);
-    fn compact_toggle_ai(&mut self);
+    fn compact_toggle_ai(&mut self, ctx: &egui::Context);
     fn compact_toggle_color_popup(&mut self, want_font: bool, pos: egui::Pos2);
     fn compact_font_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool);
     fn compact_size_combo_state_mut(&mut self) -> (&mut String, &mut bool, &mut bool);
@@ -413,14 +495,13 @@ pub trait CompactRibbonHost {
     fn compact_set_font_size(&mut self, size: f32);
 }
 
-/// 单行精简功能区（约 38px 高）：聚合最高频的编辑、字体、对齐、数字格式、数据/分析、视图与 AI 入口，
-/// 供 `UiPrefs::compact_ribbon` 启用时直接接入（`SheetApp` 已实现 `CompactRibbonHost`，可直接传入 `app`）；
-/// 窄视口下自动将放不下的尾部组收敛至「更多」下拉菜单。
-#[allow(dead_code)]
+const SINGLE_LINE_RIBBON: &str = "cellan_single_line_ribbon";
+
+/// 「开始」保留常用工具。其余页签和完整功能区共用 XML 分组、上下文可见性和命令分发。
 pub fn draw_compact_ribbon_bar(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui) {
-    let commands = egui::UiStackInfo::default().with_tag(crate::ui_icons::RIBBON_COMMANDS);
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(commands), |ui| {
-        compact_ribbon_bar_inner(host, ui);
+    let mode = egui::UiStackInfo::default().with_tag(SINGLE_LINE_RIBBON);
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(mode), |ui| {
+        host.draw_active_ribbon_tab(ui);
     });
 }
 
@@ -538,6 +619,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
         cur: &cur_style,
         a11y: a11y_active,
         mid: true,
+        style_width: None,
     };
     let pal = crate::theme::palette();
     let row_w = ui.available_width().max(120.0);
@@ -855,17 +937,18 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
     // 7. AI 助手快捷入口
     if overflow_groups.is_empty() && can_fit(&row, 70.0, true) {
         compact_ribbon_sep(&mut row, pal);
+        let active = host.compact_is_ai_open(row.ctx());
         let ai_resp = ui_kit::top_bar_action_pill(
             &mut row,
             "compact_ribbon_ai",
             crate::i18n::pick("AI", "AI"),
             ui_kit::TopBarPillStyle::AiBrand {
-                active: host.compact_is_ai_open(),
+                active,
             },
             crate::i18n::pick("打开/收起 AI 助手", "Toggle AI Assistant"),
         );
         if ai_resp.clicked() {
-            host.compact_toggle_ai();
+            host.compact_toggle_ai(row.ctx());
         }
     } else {
         overflow_groups.push(7);
@@ -896,6 +979,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
             ui_kit::clear_popup_dismiss_pass(row.ctx(), more_pass);
         }
         if row.memory(|m| m.is_popup_open(more_id)) {
+            row.ctx().data_mut(|d| d.insert_temp(single_line_owner(), (1usize, more_id)));
             let screen = row.ctx().screen_rect();
             let pop_w = 196.0_f32;
             let px = btn_r
@@ -976,7 +1060,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
                 host.compact_run_action(act, row.ctx());
             }
             if toggle_ai {
-                host.compact_toggle_ai();
+                host.compact_toggle_ai(row.ctx());
             }
             if close_now || ui_kit::should_dismiss_popup(row.ctx(), more_pass, &[btn_r, area.response.rect]) {
                 row.memory_mut(|m| m.close_popup());
@@ -991,7 +1075,188 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
     }
 }
 
+fn single_line_owner() -> egui::Id {
+    egui::Id::new("single_line_group_owner")
+}
+
+/// Close only the popup belonging to the old single-line group. Other dialogs may
+/// have opened their own popup while the command group was disappearing.
+fn dismiss_inactive_group(ui: &egui::Ui, active_tab: Option<usize>) -> bool {
+    ui.memory_mut(|m| {
+        let key = single_line_owner();
+        let Some((tab, id)) = m.data.get_temp::<(usize, egui::Id)>(key) else { return false };
+        if active_tab == Some(tab) { return false; }
+        if m.is_popup_open(id) || (tab == 104 && m.is_popup_open(egui::Id::new("pivot_style_gallery_pop"))) {
+            m.close_popup();
+        }
+        m.data.remove::<(usize, egui::Id)>(key);
+        true
+    })
+}
+
+/// 外框固定 38 点，组名沿用 XML 翻译。弹层直接绘制原组，保留拆分按钮、子菜单和上下文权限。
+fn single_line_groups(
+    ui: &mut egui::Ui,
+    tab: &super::Tab,
+    tab_index: usize,
+    mut draw_group: impl FnMut(&mut egui::Ui, &Group),
+) {
+    let (bar, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), ui_kit::COMPACT_RIBBON_H),
+        Sense::hover(),
+    );
+    let inner = bar.shrink2(Vec2::new(8.0, 0.0));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(&tab.id)
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.set_clip_rect(inner.intersect(ui.clip_rect()));
+    row.spacing_mut().item_spacing.x = 4.0;
+    let more_id = row.make_persistent_id("more_groups");
+    let more_label = crate::i18n::pick("更多", "More");
+    let more_galley = layout_text(&row, more_label, 12.0);
+    let more_w = more_galley.size().x + MENU_BUTTON_PADDING;
+    let mut first_hidden = tab.groups.len();
+    let mut anchor = Rect::NOTHING;
+    for (i, g) in tab.groups.iter().enumerate() {
+        let label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
+        let galley = layout_text(&row, label, 12.0);
+        let w = galley.size().x + MENU_BUTTON_PADDING;
+        let reserve = if i + 1 < tab.groups.len() { more_w + 4.0 } else { 0.0 };
+        if row.available_width() < w + reserve {
+            first_hidden = i;
+            break;
+        }
+        let id = row.make_persistent_id(&g.id);
+        let resp = group_trigger(&mut row, id, first_group_icon(&g.children), galley, w);
+        if row.memory(|m| m.is_popup_open(id)) || pivot_picker_open(&row, g) {
+            anchor = resp.rect;
+        }
+    }
+
+    let ctx = row.ctx().clone();
+    let bounds = ctx.screen_rect().shrink(5.0);
+    let frame = ui_kit::popup_frame(row.style());
+    let max_size = (bounds.size() - frame.total_margin().sum()).max(Vec2::splat(1.0));
+    if first_hidden < tab.groups.len() {
+        let more = group_trigger(&mut row, more_id, Icon::PivotOptions, more_galley, more_w);
+        if ctx.memory(|m| m.is_popup_open(more_id)) {
+            ctx.data_mut(|d| d.insert_temp(single_line_owner(), (tab_index, more_id)));
+            let area = egui::Area::new(more_id.with("list"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(more.rect.left_bottom() + Vec2::new(0.0, 4.0))
+                .constrain_to(bounds)
+                .show(&ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(188.0_f32.min(max_size.x));
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
+                            .max_height(max_size.y.min(360.0))
+                            .show(ui, |ui| {
+                                for g in &tab.groups[first_hidden..] {
+                                    let label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
+                                    if ui_kit::popup_item(ui, label, true, 0.0).clicked() {
+                                        let id = row.make_persistent_id(&g.id);
+                                        ctx.memory_mut(|m| {
+                                            m.open_popup(id);
+                                            m.data.insert_temp(single_line_owner(), (tab_index, id));
+                                        });
+                                        ui_kit::clear_popup_dismiss_pass(&ctx, id.with("pass"));
+                                    }
+                                }
+                            });
+                    });
+                });
+            if ui_kit::should_dismiss_popup(&ctx, more_id.with("pass"), &[more.rect, area.response.rect]) {
+                ctx.memory_mut(|m| m.close_popup());
+            }
+            return;
+        }
+        if !anchor.is_positive() {
+            anchor = more.rect;
+        }
+    } else if ctx.memory(|m| m.is_popup_open(more_id)) {
+        ctx.memory_mut(|m| m.close_popup());
+    }
+
+    let Some(g) = tab.groups.iter().find(|g| {
+        ctx.memory(|m| m.is_popup_open(row.make_persistent_id(&g.id))) || pivot_picker_open(&row, g)
+    }) else { return };
+    let id = row.make_persistent_id(&g.id);
+    ctx.data_mut(|d| d.insert_temp(single_line_owner(), (tab_index, id)));
+    let area = egui::Area::new(id.with("commands"))
+        .order(egui::Order::Foreground)
+        .default_size(Vec2::new(max_size.x.min(360.0), ui_kit::RIBBON_BODY_H + frame.total_margin().sum().y))
+        .fixed_pos(anchor.left_bottom() + Vec2::new(0.0, 4.0))
+        .constrain_to(bounds)
+        .show(&ctx, |ui| {
+            frame.show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([true, false])
+                    .max_width(max_size.x)
+                    .max_height(ui_kit::RIBBON_BODY_H)
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| draw_group(ui, g));
+                    });
+            });
+        });
+
+    // 子菜单由 ribbon_popup 接管。透视表样式面板自带独立弹层，打开后仍须保留其宿主。
+    // 首帧 Area 测量时有可能因屏幕底边约束覆盖触发按钮，不能把这次松开当成命令点击。
+    let hit = ctx.input(|i| i.pointer.primary_clicked()
+        && i.pointer.interact_pos().is_some_and(|p| !anchor.contains(p) && area.response.rect.contains(p)));
+    if ctx.memory(|m| m.is_popup_open(id))
+        && (hit || ui_kit::should_dismiss_popup(&ctx, id.with("pass"), &[anchor, area.response.rect]))
+    {
+        ctx.memory_mut(|m| m.close_popup());
+    }
+}
+
+fn pivot_picker_open(ui: &egui::Ui, group: &Group) -> bool {
+    group.id == "GroupPivotStyles"
+        && ui.memory(|m| m.is_popup_open(egui::Id::new("pivot_style_gallery_pop")))
+}
+
+const MENU_BUTTON_PADDING: f32 = 42.0;
+
+fn group_trigger(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    icon: Icon,
+    label: std::sync::Arc<egui::Galley>,
+    width: f32,
+) -> egui::Response {
+    let open = ui.memory(|m| m.is_popup_open(id));
+    let resp = menu_trigger(ui, icon, label.clone(), width, open);
+    ui_kit::a11y_name(&resp, &label.job.text, true, Some(open));
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+        ui_kit::clear_popup_dismiss_pass(ui.ctx(), id.with("pass"));
+    }
+    resp
+}
+
+fn menu_trigger(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: std::sync::Arc<egui::Galley>,
+    width: f32,
+    open: bool,
+) -> egui::Response {
+    let resp = ui_kit::labeled_w_on_galley(ui, icon, Some(label), width, open, "");
+    let pal = crate::theme::palette();
+    ui_kit::caret(
+        ui, egui::pos2(resp.rect.right() - 8.0, resp.rect.center().y),
+        if ui.is_enabled() { pal.text_weak } else { ui_kit::disabled_color(pal) },
+    );
+    ui_kit::focus_ring(ui, &resp, resp.rect, 4.0);
+    resp
+}
+
 fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
+    let single_line = ui.stack().iter().any(|node| node.tags().contains(SINGLE_LINE_RIBBON));
     // 上下文页签的宿主对象没了就退回「开始」（和 Excel 一样）
     // 文件还在后台打开时，选区/表格都还没就位，先别把上下文页签踢掉
     if app.tasks.open_rx.is_none() {
@@ -1022,6 +1287,16 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 1
             };
         }
+    }
+    // 键盘切页或上下文消失时没有外部鼠标按下。收起旧页的组菜单，否则网格继续被空弹层阻挡。
+    if dismiss_inactive_group(ui, single_line.then_some(app.chrome.ribbon_tab)) {
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
+    }
+    if single_line && app.chrome.ribbon_tab == 1 {
+        compact_ribbon_bar_inner(app, ui);
+        popup(app, ui);
+        return;
     }
     let cur_style = app.current_style();
     let a11y_active = ui_kit::is_accesskit_active(ui.ctx());
@@ -1073,46 +1348,56 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
     };
     ui_kit::reset_groups();
+    if single_line {
+        app.chrome.ribbon_compact = false;
+        ui_kit::set_group_pad(5.0);
+        let rc = RibbonFrameCtx { cur: &cur_style, a11y: a11y_active, mid: false, style_width: None };
+        single_line_groups(ui, tab, app.chrome.ribbon_tab, |ui, g| group(app, ui, rc, g, false));
+        popup(app, ui);
+        return;
+    }
     // UI-13.2：窄窗口把放不下的分组折叠成「组名 ▾」按钮，点开仍能执行全部命令。
     // 宽度取上一帧实测值；首帧先完整画一遍，第二帧起稳定。
     let avail = (ui.clip_rect().width() - 24.0).max(200.0);
-    // WPS 两级响应式布局：
-    // - >= 1720px：完整展开（含完整样式库、长中文标签）
-    // - 1280..1720px（标准 1440px 屏）：折叠样式库、关键命令展示精简 2 字中文标签、保持全部 8 组可见
-    // - < 1280px：纯图标紧凑模式
-    let mid_tier = avail >= 1280.0 && avail < 1720.0;
-    app.chrome.ribbon_compact = avail < 1280.0;
+    // 1280 宽的窗口扣掉卡片边距后仍能容下数据页常用命令的完整名称。
+    // 更窄时优先保留排序、验证、模拟分析等命令的短标签。
+    let label_min = if tab.id == "TabData" { 1200.0 } else { 1280.0 };
+    let mid_tier = avail >= label_min && avail < 1720.0;
+    app.chrome.ribbon_compact = avail < label_min;
     let rc = RibbonFrameCtx {
         cur: &cur_style,
         a11y: a11y_active,
         mid: mid_tier,
+        style_width: None,
     };
     ui_kit::set_group_pad(if mid_tier || app.chrome.ribbon_compact { 5.0 } else { 8.0 });
     let panel_log = crate::debug_flags::panel_log();
     let mut used = 0.0f32;
     let mut collapsed_started = false;
+    let mut folded_popup = None;
     let mut i = 0usize;
     while i < tab.groups.len() {
         let g = &tab.groups[i];
-        // 完整/中档/紧凑三种布局的组宽分开缓存，使用解析期预计算 key，零堆分配。
-        let cache_key: &str = if app.chrome.ribbon_compact {
-            &g.id_compact
-        } else if mid_tier {
-            &g.id_mid
-        } else {
-            &g.id
-        };
+        let cache_key = group_width_key(g, app.chrome.ribbon_compact, mid_tier);
         let known = app.chrome.ribbon_group_w.get(cache_key).copied();
         let w = known.unwrap_or(160.0);
-        let compact_w = g.compact_w;
         // UI-13.2 二级压缩：整组放不下时，先把大按钮收成小图标网格；
         // 小图标也放不下，才退化成「组名 ▾」/「更多 ▾」。
         // 「更多 ▾」的 60pt 只在后面还有组时才需要预留：最后一组放得下就照常画，
         // 否则悬浮卡片收窄 28px 后，1440 宽下 58px 的「加载项」会被白白挤进「更多」。
         let reserve = if i + 1 < tab.groups.len() { 60.0 } else { 0.0 };
-        let full_fits = known.is_some() && used + w + reserve <= avail;
-        let compact_fits = known.is_some()
-            && compact_w + 12.0 <= avail - used
+        // 批处理工具的两个大菜单较宽。若它们挤占了下一组模拟分析的位置，
+        // 先把这组菜单收拢为一个入口，保留原 XML 顺序和所有子菜单。
+        let favor_analysis = g.id == "GroupWpsData"
+            && tab.groups.get(i + 1).is_some_and(|next| {
+                let key = group_width_key(next, app.chrome.ribbon_compact, mid_tier);
+                next.id == "GroupWhatIf" && app.chrome.ribbon_group_w.get(key)
+                    .is_some_and(|next_w| used + w + next_w + reserve > avail)
+            });
+        let full_fits = known.is_some() && !favor_analysis && used + w + reserve <= avail;
+        let compact_w = if full_fits { g.compact_w } else { compact_group_width(ui, g) };
+        let compact_fits = known.is_some() && !favor_analysis
+            && compact_w + 18.0 + reserve <= avail - used
             && compact_w + 12.0 < w
             && !g.compact_needs_text;
         if panel_log {
@@ -1123,13 +1408,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
         if known.is_some() && !full_fits && compact_fits {
             let x0 = ui.cursor().min.x;
-            group_compact(app, ui, rc, g);
+            let style_width = (g.id == "GroupStyles").then_some(compact_w);
+            group_compact(app, ui, RibbonFrameCtx { style_width, ..rc }, g);
             used += (ui.cursor().min.x - x0).max(24.0);
             i += 1;
             continue;
         }
         // 给「更多 ▾」预留 60pt：不留的话最后会画到裁切区外（760×420 实测溢出 11px）
-        if known.is_some() && used + w + reserve > avail && used > 0.0 {
+        if known.is_some() && !full_fits && used > 0.0 {
             if !collapsed_started {
                 let pal = crate::theme::palette();
                 let center = ui.cursor().top() + ui_kit::RIBBON_BODY_H * 0.5;
@@ -1144,16 +1430,17 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 }
                 collapsed_started = true;
             }
-            if avail - used >= 92.0 {
+            let g_disp = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
+            let trigger_w = (measure(ui, g_disp, 12.0) + 16.0).max(52.0);
+            if ui.clip_rect().right() - ui.cursor().left() >= trigger_w + reserve {
                 let x0 = ui.cursor().min.x;
                 let g_icon = first_group_icon(&g.children);
-                let g_disp = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(6.0);
-                    menu_chevron(ui, g_disp, g_icon, |ui| {
+                    folded_popup = menu_chevron(ui, &tab.id, g_disp, g_icon, |ui| {
                         nodes(app, ui, rc, &g.children);
-                    });
+                    }).or(folded_popup);
                 });
                 used += (ui.cursor().min.x - x0).max(52.0);
                 i += 1;
@@ -1162,14 +1449,15 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             // 连「组名 ▾」都放不下：剩下的组统一进「更多」。
             // 极端窄（首组就超宽）时把「更多」钉在裁切区右侧，别让它画到窗口外。
             let mut more = |ui: &mut egui::Ui| {
-                menu_chevron(ui, crate::i18n::pick("更多", "More"), Icon::PivotOptions, |ui| {
+                let label = crate::i18n::pick("更多", "More");
+                folded_popup = menu_chevron(ui, &tab.id, label, Icon::PivotOptions, |ui| {
                     for h in &tab.groups[i..] {
                         let h_disp = crate::i18n::tr_ribbon_label(&h.id, &h.label, false);
                         ui.menu_button(h_disp, |ui| {
                             nodes(app, ui, rc, &h.children);
                         });
                     }
-                });
+                }).or(folded_popup);
             };
             let clip = ui.clip_rect();
             if clip.right() - ui.cursor().min.x >= 56.0 {
@@ -1196,7 +1484,19 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         used += w;
         i += 1;
     }
+    track_folded_popup(ui, folded_popup);
     popup(app, ui);
+}
+
+/// 不同密度的实测组宽分开缓存，使用 XML 解析期预计算的键。
+fn group_width_key(g: &Group, compact: bool, mid: bool) -> &str {
+    if compact {
+        &g.id_compact
+    } else if mid {
+        &g.id_mid
+    } else {
+        &g.id
+    }
 }
 
 fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group, dbg: bool) {
@@ -1338,7 +1638,7 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                 });
             });
 
-        let pop_id = ui.make_persistent_id("pivot_style_gallery_pop");
+        let pop_id = egui::Id::new("pivot_style_gallery_pop");
         let pass_id = pop_id.with("pass");
         let (btn_r, btn_resp) = ui.allocate_exact_size(Vec2::new(22.0, 44.0), Sense::click());
         let is_open = ui.memory(|m| m.is_popup_open(pop_id));
@@ -1438,7 +1738,7 @@ fn nodes(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[
     }
 }
 
-/// 功能区组专用：支持 full / mid(1280..1720 精简中文标签，零克隆预计算视图) / narrow(<1280 纯图标)
+/// 按可用宽度选择完整、精简标签或窄窗布局。
 fn nodes_auto(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[Node]) {
     let mid = !app.chrome.ribbon_compact && rc.mid;
     for n in list {
@@ -1513,13 +1813,37 @@ fn node_mid(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &N
     }
 }
 
+/// 保留容易混淆的命令名。原文仍供悬停提示、辅助技术与展开后的菜单使用。
+fn narrow_data_label(id: &str) -> Option<&'static str> {
+    if crate::i18n::is_en() {
+        return None;
+    }
+    Some(match id {
+        "TextToColumns" => "分列",
+        "SortAscending" => "升序",
+        "SortDescending" => "降序",
+        "DataFilter" => "筛选",
+        "MultiSort" => "排序",
+        "FilterAdvanced" => "高级",
+        "RemoveDuplicates" => "去重",
+        "DataValidationBtn" => "验证",
+        "FlashFill" => "填充",
+        "Solver" => "规划",
+        "GoalSeek" => "单变量",
+        "DataTable" => "运算表",
+        "ScenarioManager" => "方案",
+        _ => return None,
+    })
+}
+
 fn node_narrow(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node) {
-    let icon_only = |c: &Ctl| {
+    let narrow_ctl = |c: &Ctl| {
         let mut compact = c.clone();
         let label = compact.label.take();
         if compact.screentip.is_none() {
             compact.screentip = label;
         }
+        compact.label = narrow_data_label(&c.id).map(str::to_owned);
         compact.width = Some(24.0);
         compact
     };
@@ -1528,15 +1852,17 @@ fn node_narrow(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n:
             if c.size != Size::Large && c.label.is_some() && c.image.is_some() =>
         {
             let toggle = matches!(n, Node::Toggle(_));
-            button_a11y(app, ui, rc, &icon_only(c), toggle, c.label.as_deref());
+            button_a11y(app, ui, rc, &narrow_ctl(c), toggle, c.label.as_deref());
         }
         Node::Split { ctl, menu } if ctl.size != Size::Large && ctl.image.is_some() => {
-            let mut c2 = icon_only(ctl);
-            c2.arrow = Some(24.0);
+            let mut c2 = narrow_ctl(ctl);
+            if c2.label.is_none() {
+                c2.arrow = Some(24.0);
+            }
             split_a11y(app, ui, rc, &c2, menu, ctl.label.as_deref());
         }
         Node::Menu(m) if m.ctl.size != Size::Large && m.ctl.image.is_some() => {
-            menu_a11y(app, ui, rc, &icon_only(&m.ctl), m, m.ctl.label.as_deref());
+            menu_a11y(app, ui, rc, &narrow_ctl(&m.ctl), m, m.ctl.label.as_deref());
         }
         // 样式库整条 349px，1440 下必须收成「单元格样式 ▾」下拉
         Node::Gallery { ctl, items, .. } => gallery_compact(app, ui, rc, ctl, items),
@@ -1565,17 +1891,36 @@ fn node_narrow(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n:
     }
 }
 
+// 样式组的三项都带下拉。上下排列并按翻译后的实际字宽留出图标和箭头，避免横向硬塞缩略图。
+fn style_menu_label(c: &Ctl) -> String {
+    let (mid, _) = c.mid_view();
+    crate::i18n::tr_ribbon_label(&c.id, mid.label.as_deref().unwrap_or(""), true).replace('\n', " ")
+}
+
+fn compact_group_width(ui: &egui::Ui, g: &Group) -> f32 {
+    if g.id != "GroupStyles" {
+        return g.compact_w;
+    }
+    g.children.iter().filter_map(|node| match node {
+        Node::Menu(m) => Some(&m.ctl),
+        Node::Gallery { ctl, .. } => Some(ctl),
+        _ => None,
+    })
+    .map(|ctl| measure(ui, &style_menu_label(ctl), 12.0) + MENU_BUTTON_PADDING)
+    .fold(52.0, f32::max)
+}
+
 /// Excel 的二级压缩：分组内的大按钮改成 24px 小按钮，排成 3–4 列的小网格。
 /// 组名仍然在底部，命令一个不少；真正放不下时才由调用方退化成「组名 ▾」。
 fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group) {
-    let w = g.compact_w;
+    let w = rc.style_width.unwrap_or(g.compact_w);
     let x0 = ui.cursor().min.x;
     let mut leaves = Vec::new();
     compact_leaves(&g.children, &mut leaves);
-    let cols = if leaves.len() >= 6 { 4 } else { 3 };
+    let cols = if rc.style_width.is_some() { 1 } else if leaves.len() >= 6 { 4 } else { 3 };
     let rows_count = leaves.len().div_ceil(cols);
     let (pad_top, row_gap) = if rows_count <= 2 { (10.0, 8.0) } else { (0.0, 2.0) };
-    let body = |app: &mut SheetApp, ui: &mut egui::Ui| {
+    let body = |ui: &mut egui::Ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(w, 76.0),
             egui::Layout::top_down(egui::Align::Min),
@@ -1602,14 +1947,14 @@ fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, 
         Some(l) => {
             // 紧凑组也要保留右下角的对话框启动器，否则“格式单元格”会丢。
             let tip = crate::i18n::tr_ribbon_tip(l.screentip.as_deref().unwrap_or(""));
-            let hit = ui_kit::group_l_tip(ui, g_label, &g.id, tip, |ui| body(app, ui));
+            let hit = ui_kit::group_l_tip(ui, g_label, &g.id, tip, body);
             if hit {
                 let action = l.action().to_string();
                 app.ribbon_action(&action, ui.ctx());
             }
         }
         None => {
-            let _ = ui_kit::group(ui, g_label, |ui| body(app, ui));
+            let _ = ui_kit::group(ui, g_label, body);
         }
     }
     if crate::debug_flags::panel_log() {
@@ -1642,6 +1987,48 @@ fn compact_leaves<'a>(list: &'a [Node], out: &mut Vec<&'a Node>) {
 }
 
 fn node_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node) {
+    let style_menu = match n {
+        Node::Gallery { ctl, .. } => Some(ctl),
+        Node::Menu(m) if rc.style_width.is_some() => Some(&m.ctl),
+        _ => None,
+    };
+    if let Some(ctl) = style_menu {
+        let st = app.ctl_state_with_style(&ctl.id, rc.cur);
+        if !st.visible {
+            return;
+        }
+        let enabled = on_enabled(ctl, &st);
+        let name = ctl_label(ctl, &st, false);
+        let resp = ui.add_enabled_ui(enabled, |ui| {
+            let icon = ctl.image.as_deref().and_then(icon_of).unwrap_or(Icon::CellStyle);
+            let label = layout_text(ui, &style_menu_label(ctl), 12.0);
+            let w = rc.style_width.unwrap_or(label.size().x + MENU_BUTTON_PADDING);
+            let resp = menu_trigger(ui, icon, label, w, false);
+            attach_lazy_tip(resp, st.tip.as_deref(), ctl)
+        }).inner;
+        if rc.a11y {
+            ui_kit::a11y_name(&resp, &name, enabled, None);
+        }
+        if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled
+            && let Some(key) = &ctl.keytip
+            && key.starts_with(&app.chrome.keytip_prefix)
+        {
+            draw_keytip(ui, key, resp.rect);
+        }
+        if resp.clicked() && enabled {
+            app.chrome.ribbon_sub = None;
+            app.chrome.ribbon_popup = Some(Popup {
+                kind: match n {
+                    Node::Gallery { items, .. } => PopupKind::Items(items.clone()),
+                    Node::Menu(m) => PopupKind::Menu(m.clone()),
+                    _ => unreachable!(),
+                },
+                pos: resp.rect.left_bottom(),
+                opened_at: ui.input(|i| i.time),
+            });
+        }
+        return;
+    }
     // 压缩态是“小图标”，不是把大按钮等比缩小：标签超过两个汉字就只画图标，
     // 完整文字放进 screentip，避免 52px 宽按钮把“自动求和”截成“自动”。
     let icon_ctl = |c: &Ctl| -> Ctl {
@@ -1683,12 +2070,7 @@ fn node_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n
             ctl.width = Some(ctl.width.unwrap_or(84.0).min(84.0));
             dropdown(app, ui, rc, &ctl, items);
         }
-        Node::Gallery { ctl, items, .. } => {
-            let mut ctl = ctl.clone();
-            ctl.size = Size::Normal;
-            ctl.width = Some(ctl.width.unwrap_or(100.0).min(100.0));
-            gallery(app, ui, rc, &ctl, items);
-        }
+        Node::Gallery { .. } => unreachable!("handled by the compact style menu"),
         Node::ComboBox { ctl, items, width } => {
             let mut ctl = ctl.clone();
             ctl.size = Size::Normal;
@@ -1909,7 +2291,8 @@ fn button_a11y(
     }
     let label_cow = ctl_label(c, &st, rc.mid);
     let label: &str = label_cow.as_ref();
-    let icon = c.image.as_deref().and_then(icon_of);
+    // XML 对两个求解命令复用了同一图标。规划求解使用计算器，单变量求解保留靶心。
+    let icon = if c.id == "Solver" { Some(Icon::Calc) } else { c.image.as_deref().and_then(icon_of) };
     let on = toggle && st.checked;
     let enabled = on_enabled(c, &st);
 
@@ -4139,9 +4522,32 @@ fn first_group_icon(nodes: &[Node]) -> Icon {
     Icon::Grid
 }
 
+/// 放大窗口后，原来折叠的组可能不再绘制触发器。只释放该组仍占用的弹层。
+fn track_folded_popup(ui: &egui::Ui, visible: Option<egui::Id>) {
+    ui.memory_mut(|m| {
+        let key = egui::Id::new("ribbon_folded_group_owner");
+        let previous = m.data.get_temp::<egui::Id>(key);
+        if previous == visible { return; }
+        if previous.is_some_and(|id| m.is_popup_open(id)) {
+            m.close_popup();
+        }
+        if let Some(id) = visible {
+            m.data.insert_temp(key, id);
+        } else {
+            m.data.remove::<egui::Id>(key);
+        }
+    });
+}
+
 /// 窄屏整组折叠按钮：完整 76px 高大图标 + 组名 + 下拉箭头（与其余大按钮视觉等高，实测前进宽度）。
-fn menu_chevron(ui: &mut egui::Ui, label: &str, icon: Icon, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let pop_id = ui.make_persistent_id(("ribbon_collapsed_grp", label));
+fn menu_chevron(
+    ui: &mut egui::Ui,
+    tab_id: &str,
+    label: &str,
+    icon: Icon,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> Option<egui::Id> {
+    let pop_id = ui.make_persistent_id(("ribbon_collapsed_grp", tab_id, label));
     let pass_id = pop_id.with("pass");
     let galley = layout_text(ui, label, 12.0);
     let w = (galley.size().x + 16.0).max(52.0);
@@ -4172,6 +4578,7 @@ fn menu_chevron(ui: &mut egui::Ui, label: &str, icon: Icon, add_contents: impl F
     } else {
         ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
     }
+    ui.memory(|m| m.is_popup_open(pop_id)).then_some(pop_id)
 }
 
 /// 紧凑模式的样式库：整条 349px 的缩略图放不下时，收成 76px 纯菜单大按钮（不画虚假拆分横线）。
@@ -4404,6 +4811,308 @@ pub fn icon_of(name: &str) -> Option<Icon> {
 mod compact_tests {
     use super::*;
 
+    struct RibbonProbe {
+        ctx: egui::Context,
+        app: SheetApp,
+        width: f32,
+    }
+
+    impl RibbonProbe {
+        fn new(width: f32, single_line: bool) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.app.prefs.compact_ribbon = single_line;
+            app.chrome.ribbon_tab = 1;
+            Self { ctx, app, width }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(self.width, 440.0))),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.horizontal(|ui| tabs(&mut self.app, ui));
+                    if self.app.chrome.ribbon_collapsed { return; }
+                    if self.app.app.prefs.compact_ribbon {
+                        let row = ui.vertical(|ui| draw_compact_ribbon_bar(&mut self.app, ui));
+                        assert!((row.response.rect.height() - ui_kit::COMPACT_RIBBON_H).abs() < 1.0);
+                    } else {
+                        ui.horizontal_top(|ui| body(&mut self.app, ui));
+                    }
+                });
+            })
+        }
+
+        fn settled(&mut self) -> egui::FullOutput {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![])
+        }
+
+        fn bounds(&mut self, label: &str) -> Rect {
+            let nodes = self.settled().platform_output.accesskit_update.unwrap().nodes;
+            let b = nodes.iter().find_map(|(_, node)| {
+                if node.label() == Some(label) { node.bounds() } else { None }
+            }).unwrap_or_else(|| panic!("missing {label} at width {}: {:?}", self.width,
+                nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+            let rect = Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            );
+            assert!(rect.left() >= 0.0 && rect.right() <= self.width && rect.bottom() <= 440.0,
+                "{label} outside viewport at width {}: {rect:?}", self.width);
+            rect
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = self.bounds(label).center();
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_display_menu_respects_preference_and_short_window() {
+        use egui::{Event, Key, Modifiers};
+        let _env = crate::test_env::TestEnv::new("ribbon-display-choice");
+        let mut probe = RibbonProbe::new(1440.0, false);
+        crate::install_fonts(&probe.ctx);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        probe.app.workspace.has_open_workbook = true;
+        let original_dirty = probe.app.wb.dirty;
+        let draw = |p: &mut RibbonProbe, height: f32, events: Vec<Event>| {
+            let modifiers = events.iter().find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            }).unwrap_or_default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(p.width, height))),
+                events, modifiers, ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            p.ctx.run(input, |ctx| eframe::App::update(&mut p.app, ctx, &mut frame))
+        };
+        let bounds = |out: &egui::FullOutput, name: &str| {
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let r = nodes.iter().find_map(|(_, n)| {
+                if n.label() == Some(name) { n.bounds() } else { None }
+            }).unwrap_or_else(|| panic!("missing {name}: {:?}",
+                nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+            Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
+        };
+        let click = |p: &mut RibbonProbe, name: &str| {
+            for _ in 0..2 { let _ = draw(p, 440.0, vec![]); }
+            let out = draw(p, 440.0, vec![]);
+            let rect = bounds(&out, name);
+            assert!(rect.right() <= p.width && rect.bottom() <= 440.0, "{name} {rect:?}");
+            let pos = rect.center();
+            let _ = draw(p, 440.0, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(p, 440.0, vec![Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+
+        for _ in 0..3 { let _ = draw(&mut probe, 641.0, vec![]); }
+        let tall = probe.app.interaction.last_pane.y;
+        let _ = draw(&mut probe, 640.0, vec![]);
+        let short = probe.app.interaction.last_pane.y;
+        assert!(tall - short >= 10.0, "grid did not move up: {tall} vs {short}");
+        for width in [1440.0, 1080.0, 1079.0, 1024.0, 760.0] {
+            probe.width = width;
+            let _ = draw(&mut probe, 440.0, vec![]);
+            let out = draw(&mut probe, 440.0, vec![]);
+            let mut right = 0.0;
+            for name in ["自动保存", "开始", "共享", "AI 助手", "批注", "功能区显示方式", "折叠功能区"] {
+                let rect = bounds(&out, name);
+                assert!(rect.left() >= right && rect.right() <= width, "{name} {width} {rect:?} after {right}");
+                right = rect.right();
+                if name == "AI 助手" {
+                    assert_eq!(rect.width() < 45.0, width < 1080.0, "{width} {rect:?}");
+                }
+            }
+            assert!(!probe.app.app.prefs.compact_ribbon && !probe.app.chrome.ribbon_collapsed);
+        }
+        click(&mut probe, "功能区显示方式");
+        click(&mut probe, "单行精简");
+        assert!(crate::ui_prefs::UiPrefs::load().compact_ribbon);
+        let _ = draw(&mut probe, 440.0, vec![]);
+        let compact = probe.app.interaction.last_pane.y;
+        assert!(compact < short - 60.0);
+        click(&mut probe, "功能区显示方式");
+        click(&mut probe, "仅显示页签");
+        assert!(probe.app.chrome.ribbon_collapsed && probe.app.app.prefs.compact_ribbon);
+        let _ = draw(&mut probe, 440.0, vec![]);
+        assert!(probe.app.interaction.last_pane.y < compact - 30.0);
+        for pressed in [true, false] {
+            let _ = draw(&mut probe, 440.0, vec![Event::Key {
+                key: Key::F1, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND,
+            }]);
+        }
+        assert!(!probe.app.chrome.ribbon_collapsed && probe.app.app.prefs.compact_ribbon);
+        click(&mut probe, "功能区显示方式");
+        click(&mut probe, "完整功能区");
+        assert!(!probe.app.chrome.ribbon_collapsed && !crate::ui_prefs::UiPrefs::load().compact_ribbon);
+        assert_eq!(probe.app.wb.dirty, original_dirty);
+        assert!(!probe.app.undo.can_undo());
+    }
+
+    #[test]
+    fn data_tab_keeps_priority_labels_and_validation_menu_across_widths() {
+        let _env = crate::test_env::TestEnv::new("ribbon-data-widths");
+        let mut probe = RibbonProbe::new(1440.0, false);
+        crate::install_fonts(&probe.ctx);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        probe.click("数据");
+        for width in [1920.0, 1440.0, 1366.0, 1280.0, 1200.0, 1060.0, 1024.0, 760.0, 1280.0] {
+            probe.width = width;
+            let out = probe.settled();
+            let mut labels = vec!["分列", "升序", "降序", "筛选"];
+            if width >= 1280.0 {
+                labels.extend(["删除重复项", "数据验证", "规划求解", "单变量求解", "模拟运算表", "方案管理器"]);
+            } else {
+                labels.extend(["去重", "验证", "高级"]);
+                if width >= 1024.0 { labels.extend(["规划", "单变量", "运算表", "方案"]); }
+            }
+            let mut rects = Vec::new();
+            for label in labels {
+                let rect = out.shapes.iter().find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else { return None };
+                    if t.galley.text() != label { return None; }
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(!t.galley.elided && s.clip_rect.contains_rect(rect) && rect.right() <= width,
+                        "{label} clipped at {width}: {rect:?}");
+                    Some(rect)
+                }).unwrap_or_else(|| panic!("missing {label} at {width}"));
+                assert!(rects.iter().all(|other| !rect.intersects(*other)), "{label} overlaps at {width}");
+                rects.push(rect);
+            }
+            let main = probe.bounds("数据验证");
+            let arrow = probe.bounds("数据验证 选项");
+            assert!(main.right() <= arrow.left() && arrow.width() >= 14.0);
+        }
+        probe.width = 760.0;
+        probe.click("批处理工具");
+        probe.bounds("多表与批处理");
+        assert!(probe.ctx.memory(|m| m.any_popup_open()));
+        probe.width = 1440.0;
+        probe.bounds("多表与批处理");
+        assert!(!probe.ctx.memory(|m| m.any_popup_open()), "hidden group still captures input");
+        probe.width = 760.0;
+        probe.click("数据验证 选项");
+        probe.bounds("圈释无效数据");
+        assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
+            kind: PopupKind::Menu(m), ..
+        }) if m.ctl.id == "DataValidationMenu"));
+    }
+
+    #[test]
+    fn compact_styles_keep_gallery_and_more_distinct() {
+        let _env = crate::test_env::TestEnv::new("compact-styles");
+        for width in [1024.0, 1060.0] {
+            let mut probe = RibbonProbe::new(width, false);
+            let out = probe.settled();
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == "Aa")), "compressed gallery must not draw inline previews");
+            let gallery = probe.bounds("单元格样式");
+            let more = probe.bounds("更多");
+            assert!(gallery.right() <= more.left(), "overlapping buttons at {width}");
+            probe.click("单元格样式");
+            let popup = probe.app.chrome.ribbon_popup.as_ref().expect("style gallery opens");
+            assert!(matches!(&popup.kind, PopupKind::Items(items)
+                if items.first().unwrap().id == "StyleNormal" && items.last().unwrap().id == "StyleCurrency0"));
+        }
+    }
+
+    #[test]
+    fn single_line_tabs_open_xml_groups_and_commands() {
+        let _env = crate::test_env::TestEnv::new("compact-xml-groups");
+        let mut probe = RibbonProbe::new(1280.0, true);
+        for (tab, group) in [
+            ("插入", "图表"), ("页面布局", "页面设置"), ("数据", "排序和筛选"),
+            ("审阅", "中文简繁转换"), ("视图", "工作表视图"), ("帮助", "关于"),
+            ("开始", "冻结窗格"), ("公式", "公式审核"),
+        ] {
+            probe.click(tab);
+            assert_eq!(probe.app.chrome.ribbon.tabs[probe.app.chrome.ribbon_tab].label, tab);
+            assert!(!probe.app.chrome.ribbon_collapsed, "rapidly switching to {tab} collapsed the ribbon");
+            assert!(probe.bounds(group).height() >= 23.0);
+        }
+        probe.click("公式审核");
+        probe.click("监视窗口");
+        assert!(probe.app.dialogs.formula.watch_open);
+        assert!(!probe.ctx.memory(|m| m.any_popup_open()));
+    }
+
+    #[test]
+    fn single_line_overflow_preserves_submenus_and_context() {
+        let _env = crate::test_env::TestEnv::new("compact-xml-overflow");
+        let mut probe = RibbonProbe::new(380.0, true);
+        probe.app.chrome.ribbon_tab = 5;
+        probe.click("更多");
+        probe.click("批处理工具");
+        probe.click("多表与批处理");
+        probe.bounds("两表核对…");
+        assert!(matches!(&probe.app.chrome.ribbon_popup, Some(Popup {
+            kind: PopupKind::Menu(m), ..
+        }) if m.ctl.id == "WpsDataMenu"));
+
+        // A keyboard collapse leaves no pointer click to dismiss groups or their submenus.
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(probe.app.chrome.ribbon_popup.is_none() && probe.app.chrome.ribbon_sub.is_none());
+        for (tab, label) in [(5, "更多"), (5, "获取数据"), (1, "更多精简工具")] {
+            probe.app.chrome.ribbon_collapsed = false;
+            probe.app.chrome.ribbon_tab = tab;
+            probe.click(label);
+            assert!(probe.ctx.memory(|m| m.any_popup_open()));
+            probe.app.chrome.ribbon_collapsed = true;
+            probe.frame(vec![]);
+            assert!(!probe.ctx.memory(|m| m.any_popup_open()), "{label} blocked input while collapsed");
+        }
+        probe.app.chrome.ribbon_collapsed = false;
+        probe.app.chrome.ribbon_tab = 5;
+        probe.click("更多");
+        probe.click("批处理工具");
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(!probe.ctx.memory(|m| m.any_popup_open()), "pending group blocked input after collapse");
+        probe.app.chrome.ribbon_collapsed = false;
+        probe.click("更多");
+        let unrelated = egui::Id::new("find-options");
+        probe.ctx.memory_mut(|m| m.open_popup(unrelated));
+        probe.app.chrome.ribbon_collapsed = true;
+        probe.frame(vec![]);
+        assert!(probe.ctx.memory(|m| m.is_popup_open(unrelated)));
+        probe.ctx.memory_mut(|m| m.close_popup());
+        probe.app.chrome.ribbon_collapsed = false;
+
+        probe.width = 1024.0;
+        probe.app.wb.sheet_mut(0).tables.push(sheetcore::table::Table {
+            name: "Sales".into(), display: "Sales".into(), range: (0, 0, 2, 0),
+            columns: vec!["Total".into()], column_ids: vec![1], header_row: true, ..Default::default()
+        });
+        probe.click("表设计");
+        probe.click("工具");
+        probe.bounds("填充计算列");
+        probe.app.sel = (5, 5);
+        probe.app.sel_end = probe.app.sel;
+        probe.bounds("冻结窗格");
+        assert_eq!(probe.app.chrome.ribbon_tab, 1);
+        assert!(!probe.ctx.memory(|m| m.any_popup_open()), "stale table popup blocks grid input");
+    }
+
     #[test]
     fn value_selector_distinguishes_idle_open_and_high_contrast() {
         use crate::theme::{palette_for, set_current_theme, AppTheme};
@@ -4617,7 +5326,7 @@ mod compact_tests {
                 ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let cur = app.current_style();
-                        let rc = RibbonFrameCtx { cur: &cur, mid: false, a11y: true };
+                        let rc = RibbonFrameCtx { cur: &cur, mid: false, a11y: true, style_width: None };
                         split(app, ui, rc, &ctl, &menu);
                     });
                 })

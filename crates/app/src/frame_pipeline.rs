@@ -46,6 +46,8 @@ use crate::{
     zoom_bar, zoom_step_button,
 };
 
+mod status_feedback;
+
 // ============================================================================
 // 1. Public Frame Types & Pure Frame Decisions
 // ============================================================================
@@ -417,8 +419,8 @@ pub(crate) trait FramePipelineHost {
     fn is_delegated_collab_client(&self) -> bool;
     fn command_enabled(&self, action: &str) -> bool;
     fn command_exec(&mut self, action: &str, ctx: &egui::Context);
-    fn toggle_comments_panel(&mut self);
-    fn toggle_ai_assistant(&mut self, force_open: Option<bool>);
+    fn toggle_comments_panel(&mut self, ctx: &egui::Context);
+    fn toggle_ai_from_ui(&mut self, ctx: &egui::Context);
     fn open_firewall_port(&mut self);
     fn matching_defined_name_for_sel(&self) -> Option<String>;
     fn sel_rect(&self) -> (u32, u32, u32, u32);
@@ -2415,15 +2417,20 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
         let ribbon_pal = theme::palette();
         let ribbon_dark = ribbon_pal.theme.is_dark();
         let compact_ribbon = host.ctx().app.prefs.compact_ribbon;
+        // 矮屏只压缩留白。完整分组含三行命令与组名共 102pt，启动器下沿为 103pt。
+        let short_window = ctx.screen_rect().height() <= 640.0;
+        let (card_top, card_bottom) = if short_window { (1, 2) } else { (3, 6) };
         let ribbon_body_h = if compact_ribbon {
             crate::tokens::surface::COMPACT_RIBBON_H
+        } else if short_window {
+            104.0
         } else {
             ui_kit::RIBBON_BODY_H
         };
         let panel_h = if host.ctx().chrome.ribbon_collapsed {
             ui_kit::TAB_H + 6.0
         } else {
-            2.0 + ui_kit::TAB_H + 3.0 + ribbon_body_h + 6.0
+            2.0 + ui_kit::TAB_H + f32::from(card_top + card_bottom) + ribbon_body_h
         };
         egui::TopBottomPanel::top("ribbon")
             .show_separator_line(false)
@@ -2460,21 +2467,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 } else {
                     crate::i18n::pick("自动保存", "AutoSave")
                 };
-                let as_w = if full.width() >= 1120.0 {
-                    if delegated {
-                        if crate::i18n::is_en() { 110.0 } else { 90.0 }
-                    } else if crate::i18n::is_en() {
-                        88.0
-                    } else {
-                        78.0
-                    }
-                } else {
-                    34.0
-                };
-                let (as_r, as_resp) = tab_ui.allocate_exact_size(
-                    Vec2::new(as_w, 20.0),
-                    Sense::click(),
+                // 保留保存方式的名称，给后方可折叠的页签分配剩余空间。
+                let label_color = if delegated { ribbon_pal.text_weak } else { ribbon_pal.text };
+                let label = tab_ui.painter().layout_no_wrap(
+                    as_label.to_owned(), FontId::proportional(11.0), label_color,
                 );
+                let (as_r, as_resp) = tab_ui.allocate_exact_size(
+                    Vec2::new(34.0 + label.size().x.ceil(), 20.0),
+                    if delegated { Sense::hover() } else { Sense::click() },
+                );
+                ui_kit::a11y_name(&as_resp, as_label, !delegated, (!delegated).then_some(pill_on));
                 let as_pill = Rect::from_min_size(
                     egui::pos2(as_r.left(), as_r.center().y - 8.0),
                     Vec2::new(28.0, 16.0),
@@ -2527,15 +2529,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         Color32::WHITE,
                     );
                 }
-                if full.width() >= 1120.0 {
-                    tab_ui.painter().text(
-                        egui::pos2(as_pill.right() + 5.0, as_r.center().y),
-                        Align2::LEFT_CENTER,
-                        as_label,
-                        FontId::proportional(11.0),
-                        if delegated { ribbon_pal.text_weak } else { ribbon_pal.text },
-                    );
-                }
+                tab_ui.painter().galley(
+                    egui::pos2(as_pill.right() + 5.0, as_r.center().y - label.size().y * 0.5),
+                    label,
+                    label_color,
+                );
                 let hover_tip = if delegated {
                     crate::i18n::pick(
                         "协作原文件由主持人管理。Ctrl+S 可立即请求保存。",
@@ -2562,6 +2560,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         st.app.prefs.autosave = st.app.autosave;
                         st.app.prefs.save();
                     }
+                    *st.status = match (shared_host, !pill_on) {
+                        (true, true) => crate::i18n::pick("已开启此共享工作簿的自动保存", "AutoSave on for this shared workbook"),
+                        (true, false) => crate::i18n::pick("此共享工作簿已关闭自动保存，按 Ctrl+S 保存", "AutoSave off for this shared workbook. Press Ctrl+S to save."),
+                        (false, true) => crate::i18n::pick("已开启自动保存", "AutoSave on"),
+                        (false, false) => crate::i18n::pick("已关闭自动保存，按 Ctrl+S 保存", "AutoSave off. Press Ctrl+S to save."),
+                    }.into();
                 }
                 tab_ui.add_space(6.0);
                 for (i, (icon, action, qname)) in [
@@ -2718,16 +2722,54 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             st.chrome.ribbon_collapsed = !st.chrome.ribbon_collapsed;
                             st.chrome.ribbon_popup = None;
                             st.chrome.ribbon_sub = None;
+                            ctx.request_discard("ribbon_collapse");
                         }
-                        ui.add_space(crate::tokens::space::M);
+                        use crate::ribbon::ui::RibbonDisplay;
+                        let narrow = full.width() < if crate::i18n::is_en() { 1280.0 } else { 1080.0 };
+                        let gap = if narrow { 3.0 } else { crate::tokens::space::M };
+                        ui.add_space(gap);
+                        if let Some(mode) = crate::ribbon::ui::display_menu(ui, collapsed, compact_ribbon, narrow) {
+                            let st = host.ctx_mut();
+                            st.chrome.ribbon_collapsed = mode == RibbonDisplay::TabsOnly;
+                            if !st.chrome.ribbon_collapsed {
+                                let single_line = mode == RibbonDisplay::SingleLine;
+                                if st.app.prefs.compact_ribbon != single_line {
+                                    st.app.prefs.compact_ribbon = single_line;
+                                    st.app.prefs.save();
+                                }
+                            }
+                            st.chrome.ribbon_popup = None;
+                            st.chrome.ribbon_sub = None;
+                            ctx.request_discard("ribbon_display_mode");
+                        }
+                        ui.add_space(gap);
                         let (sep_right, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
                         ui.painter()
                             .rect_filled(sep_right, 0.0, ribbon_pal.chrome_separator());
-                        ui.add_space(crate::tokens::space::M);
+                        ui.add_space(gap);
+                        // 窄窗先收起辅助按钮的文字，保留工具提示、批注计数和可访问名称。
+                        // 协作中与断线警告仍显示完整状态。
+                        let action = |ui: &mut egui::Ui, id, label: &str, style, tip: &str| {
+                            let resp = ui_kit::top_bar_action_pill(
+                                ui, id, if narrow { "" } else { label }, style, tip,
+                            );
+                            if narrow {
+                                let active = match style {
+                                    ui_kit::TopBarPillStyle::AiBrand { active }
+                                    | ui_kit::TopBarPillStyle::CommentGhost { active, .. } => active,
+                                    ui_kit::TopBarPillStyle::ShareIdle { open }
+                                    | ui_kit::TopBarPillStyle::ShareLive { open, .. }
+                                    | ui_kit::TopBarPillStyle::ShareAlert { open } => open,
+                                };
+                                ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(active));
+                            }
+                            resp
+                        };
                         let (comments_open, comment_count) = {
                             let r = host.ctx();
-                            let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments);
+                            let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments)
+                                && ui_kit::workspace_panels::visible(ctx, r.doc_uid, false);
                             let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, |sh| {
                                 if sh.threads.is_empty() {
                                     sh.notes.len()
@@ -2742,7 +2784,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             });
                             (open, cnt)
                         };
-                        if ui_kit::top_bar_action_pill(
+                        if action(
                             ui,
                             "top_comments",
                             crate::i18n::pick("批注", "Comments"),
@@ -2757,11 +2799,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         )
                         .clicked()
                         {
-                            host.toggle_comments_panel();
+                            host.toggle_comments_panel(ctx);
                         }
-                        ui.add_space(crate::tokens::space::M);
-                        let ai_open = host.ctx().ai.open;
-                        if ui_kit::top_bar_action_pill(
+                        ui.add_space(gap);
+                        let ai_open = host.ctx().ai.open
+                            && ui_kit::workspace_panels::visible(ctx, host.ctx().doc_uid, true);
+                        if action(
                             ui,
                             "top_ai",
                             crate::i18n::pick("AI 助手", "AI Assistant"),
@@ -2773,9 +2816,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         )
                         .clicked()
                         {
-                            host.toggle_ai_assistant(None);
+                            host.toggle_ai_from_ui(ctx);
                         }
-                        ui.add_space(crate::tokens::space::M);
+                        ui.add_space(gap);
                         let members_open = host.ctx_mut().dialogs.collab_chart_app.members_open;
                         let net_state = {
                             let r = host.ctx();
@@ -2839,7 +2882,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             {
                                 host.ctx_mut().dialogs.collab_chart_app.members_open = true;
                             }
-                        } else if ui_kit::top_bar_action_pill(
+                        } else if action(
                             ui,
                             "top_share_idle",
                             crate::i18n::pick("共享", "Share"),
@@ -2856,15 +2899,20 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 !st.dialogs.collab_chart_app.members_open;
                         }
                         if host.ctx().wb.has_vba {
-                            ui.add_space(crate::tokens::space::M);
+                            ui.add_space(gap);
+                            let macro_warning = crate::i18n::pick(
+                                "含宏（保留不执行）",
+                                "Macros preserved (disabled)",
+                            );
                             ui.label(
-                                egui::RichText::new(crate::i18n::pick(
-                                    "含宏（保留不执行）",
-                                    "Macros preserved (disabled)",
-                                ))
+                                egui::RichText::new(if narrow {
+                                    crate::i18n::pick("含宏", "VBA")
+                                } else {
+                                    macro_warning
+                                })
                                 .size(11.0)
                                 .color(ribbon_pal.warn_fg),
-                            );
+                            ).on_hover_text(macro_warning);
                         }
                     },
                 );
@@ -2902,8 +2950,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         .outer_margin(egui::Margin {
                             left: 8,
                             right: 8,
-                            top: 3,
-                            bottom: 6,
+                            top: card_top,
+                            bottom: card_bottom,
                         })
                         .show(ui, |ui| {
                             let avail = ui.max_rect();
@@ -2933,12 +2981,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 egui::ScrollArea::horizontal()
                                     .id_salt("ribbon_scroll")
                                     .auto_shrink([false, false])
-                                    .max_height(ui_kit::RIBBON_BODY_H)
+                                    .max_height(ribbon_body_h)
                                     .scroll_bar_visibility(
                                         egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                     )
                                     .show(&mut body_ui, |ui| {
-                                        ui.set_height(ui_kit::RIBBON_BODY_H);
+                                        ui.set_height(ribbon_body_h);
                                         ui.horizontal_top(|ui| {
                                             ui.add_space(10.0);
                                             host.draw_ribbon_body(ui);
@@ -4462,6 +4510,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 let _ = std::fs::write(path, body);
             }
             let mut tools_rect = bar;
+            let skipped = stat_snapshot.acc.as_ref().filter(|_| stat_mask != 0)
+                .map_or(0, |acc| acc.skipped_manual);
+            let feedback = status_feedback::Feedback::new(
+                ui, &host.ctx(), host.recent_fns_slice(), skipped,
+            );
             let has_alert_actions = {
                 let rd = host.ctx();
                 rd.doc.calc.manual_calc
@@ -4469,7 +4522,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     || !rd.doc.collab.cancelled_offline_drafts.is_empty()
                     || rd.doc.collab.cancelled_offline_drafts_dropped > 0
             };
-            tools_rect.min.x += if has_alert_actions { 172.0 } else { 132.0 };
+            let pinned = feedback.preferred_width(ui);
+            let alert_space = if has_alert_actions { (bar.width() - 348.0 - pinned).clamp(0.0, 108.0) } else { 0.0 };
+            tools_rect.min.x += (pinned + alert_space)
+                .max(if has_alert_actions { 172.0 } else { 132.0 });
             let tools = ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt("status_tools")
@@ -4515,7 +4571,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     if zoom_step_button(ui, true, z_now < 4.0).clicked() {
                         host.set_zoom(z_now + 0.1);
                     }
-                    if bar.width() >= 680.0 {
+                    if bar.width() >= 680.0 && tools_rect.width() >= 560.0 {
                         let mut zoom = host.ctx().doc.view.zoom;
                         if zoom_bar(ui, &mut zoom) {
                             host.set_zoom_interactive(zoom, ui.ctx());
@@ -4696,7 +4752,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     ui.painter().rect_filled(sep_v, 0.0, status_pal.chrome_separator());
                     ui.add_space(4.0);
                     let spot_on = host.ctx().app.prefs.spotlight;
-                    let compact = bar.width() < 860.0;
+                    let compact = bar.width() < 860.0 || tools_rect.width() < 620.0;
                     let spot_lbl = crate::i18n::pick("聚光灯", "Spotlight");
                     let spot_w = if compact {
                         22.0
@@ -4871,6 +4927,70 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             );
             let mut left_rect = bar;
             left_rect.max.x = (tools.response.rect.left() - 4.0).max(tools_rect.left());
+            // 模式、分组与筛选保持固定，状态消息横向滚动时也不会藏起来。
+            let mut indicators = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("status_feedback")
+                    .max_rect(left_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            indicators.shrink_clip_rect(left_rect);
+            {
+                let ui = &mut indicators;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
+                ui.add_space(8.0);
+                // 模式文字本身也是统计菜单的右键入口。
+                let status_hover = {
+                    let rd = host.ctx();
+                    if !feedback.hint.is_empty() {
+                        feedback.hint.to_string()
+                    } else if rd.status.is_empty() || rd.status == "就绪" {
+                        crate::i18n::pick("就绪", "Ready").to_string()
+                    } else {
+                        rd.status.to_string()
+                    }
+                };
+                ui.label(
+                    egui::RichText::new(feedback.mode)
+                        .size(11.0)
+                        .color(if host.ctx().editing.is_some() {
+                            status_pal.info_fg
+                        } else {
+                            status_pal.text_weak
+                        }),
+                )
+                .on_hover_text(feedback.tooltip(&status_hover))
+                .context_menu(|ui| {
+                    // 全部取消勾选时普通帧不查询统计，右键「就绪」也不走统计图标的弹层。
+                    // 只在此菜单实际打开期间按当前选区查询，保持后台计算与缓存校验语义。
+                    let refreshed;
+                    let snapshot = if stat_mask == 0 {
+                        let (label, area) = host.selection_stats_label_cached(ui.ctx(), 0b11_1111);
+                        refreshed = cached_status_stats(host.ctx().caches, &label, stat_mask, stat_sep, area);
+                        &refreshed
+                    } else {
+                        &stat_snapshot
+                    };
+                    if let Some(copied) =
+                        stats_mask_menu(ui, &mut stat_mask, &mut stat_sep, snapshot)
+                    {
+                        stat_copy_text = Some(copied);
+                    }
+                });
+                let (ungroup, popup) = feedback.draw(ui, &host.ctx());
+                if ungroup {
+                    let st = host.ctx_mut();
+                    st.interaction.clear_sheet_group();
+                    *st.status = crate::i18n::pick("已取消工作表分组", "Sheets ungrouped").into();
+                    ctx.request_repaint();
+                }
+                if popup {
+                    host.ctx_mut().chrome.dialog_modal = true;
+                }
+            }
+            left_rect.min.x = (indicators.min_rect().right() + 4.0).min(left_rect.right());
             let mut messages = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("status_messages")
@@ -4884,46 +5004,6 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 .auto_shrink([false, false])
                 .show(&mut messages, |ui| {
                     ui.horizontal_centered(|ui| {
-                        ui.add_space(8.0);
-                        // Excel 的状态栏左边只写「就绪 / 输入 / 编辑」，不写「单元格模式」这种
-                        // UIA 名称；模式文字本身也是统计菜单的右键入口。
-                        let (mode, status_hover) = {
-                            let rd = host.ctx();
-                            let mode = if rd.editing.is_some() {
-                                crate::i18n::pick("输入", "Enter")
-                            } else {
-                                crate::i18n::pick("就绪", "Ready")
-                            };
-                            let hov = if rd.status.is_empty() || rd.status == "就绪" {
-                                crate::i18n::pick("就绪", "Ready").to_string()
-                            } else {
-                                rd.status.to_string()
-                            };
-                            (mode, hov)
-                        };
-                        ui.label(
-                            egui::RichText::new(mode)
-                                .size(11.0)
-                                .color(status_pal.text_weak),
-                        )
-                        .on_hover_text(status_hover)
-                        .context_menu(|ui| {
-                            // 全部取消勾选时普通帧不查询统计，右键「就绪」也不走统计图标的弹层。
-                            // 只在此菜单实际打开期间按当前选区查询，保持后台计算与缓存校验语义。
-                            let refreshed;
-                            let snapshot = if stat_mask == 0 {
-                                let (label, area) = host.selection_stats_label_cached(ui.ctx(), 0b11_1111);
-                                refreshed = cached_status_stats(host.ctx().caches, &label, stat_mask, stat_sep, area);
-                                &refreshed
-                            } else {
-                                &stat_snapshot
-                            };
-                            if let Some(copied) =
-                                stats_mask_menu(ui, &mut stat_mask, &mut stat_sep, snapshot)
-                            {
-                                stat_copy_text = Some(copied);
-                            }
-                        });
                         let show_updating = {
                             let rd = host.ctx();
                             !rd.doc.calc.manual_calc && rd.tasks.recalc_pending()
@@ -5346,13 +5426,23 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
         host.sync_pivot_sidebar_selection();
     }
     // 单一非 AI 侧边栏槽位校验：全应用仅允许「AI 助手」+ 最多 1 个非 AI 侧边栏同时展开
-    let dual_sidebars_open = host.enforce_sidebar_slots();
-    ui_kit::set_side_panel_dual_open(ctx, dual_sidebars_open);
-    let active_slot = if show_workspace_sidebars {
+    host.enforce_sidebar_slots();
+    let open_slot = if show_workspace_sidebars {
         host.ctx().app.non_ai_sidebar()
     } else {
         None
     };
+    let ai_open = show_workspace_sidebars && host.ctx().ai.open;
+    let view = if show_workspace_sidebars {
+        let r = host.ctx();
+        ui_kit::workspace_panels::begin(
+            ctx, r.doc_uid, ai_open, open_slot,
+            r.ai.pending_preview.is_some() || r.ai.pending_python.is_some(),
+        )
+    } else {
+        Default::default()
+    };
+    let active_slot = view.visible_slot();
     match active_slot {
         Some(RightSidebarSlot::Files) => {
             let mut to_open: Option<PathBuf> = None;
@@ -5382,11 +5472,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
         )
         | None => {}
     }
-    let show_ai = show_workspace_sidebars && host.ctx().ai.open;
-    if show_ai {
+    if view.show_ai() {
         host.draw_ai_panel(ctx);
     } else {
         host.ctx_mut().ai.ai_panel_rect = None;
+        host.ctx_mut().ai.attach_menu_open = false;
     }
     match active_slot {
         Some(RightSidebarSlot::Comments) => host.draw_comments_panel(ctx),
@@ -5402,13 +5492,17 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     }
     // 阶段 4 渲染侧边栏期间（例如点击任意非 AI/AI 侧边栏右上角 × 关闭或切换槽位）若改变了侧栏占槽，
     // 立即丢弃本 pass 并当帧重排，避免已关闭的侧边栏残影 1 帧。
+    ui_kit::workspace_panels::end(ctx);
+    if show_workspace_sidebars && ui_kit::workspace_panels::take_ai_request(ctx, host.ctx().doc_uid) {
+        host.toggle_ai_from_ui(ctx);
+    }
     let post_slot = if show_workspace_sidebars {
         host.ctx().app.non_ai_sidebar()
     } else {
         None
     };
     let post_ai = show_workspace_sidebars && host.ctx().ai.open;
-    if post_slot != active_slot || post_ai != show_ai {
+    if post_slot != open_slot || post_ai != ai_open {
         host.ctx_mut().app.multipass_nav_streak = 0;
         ctx.request_discard("sidebar_slot_transition");
     }
@@ -6161,6 +6255,116 @@ fn drain_consumed_typing_events(
 mod tests {
     use super::*;
     use crate::app_state::CanvasFocusKey;
+
+    #[test]
+    fn autosave_label_stays_visible_and_clickable_at_compact_and_wide_widths() {
+        use egui::accesskit::{Role, Toggled};
+        let _env = crate::test_env::TestEnv::new("autosave-ribbon-click");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.app.prefs.autosave = false;
+        let original_dirty = app.wb.dirty;
+        for width in [760.0, 1024.0, 1440.0] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 720.0));
+            let draw = |app: &mut crate::SheetApp, events| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ctx| { let _ = update_phase3_top_chrome_and_formula_bar(app, ctx); },
+                )
+            };
+            let _ = draw(&mut app, vec![]);
+            for enabled in [true, false] {
+                let out = draw(&mut app, vec![]);
+                let label = out.shapes.iter().find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else { return None; };
+                    if t.galley.text() != "自动保存" { return None; }
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(!t.galley.elided && s.clip_rect.contains_rect(rect) && screen.contains_rect(rect),
+                        "{width} 自动保存标签被裁剪 {rect:?}");
+                    Some(rect)
+                }).unwrap_or_else(|| panic!("{width} 缺少自动保存标签"));
+                let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+                let button = tree.nodes.iter().map(|(_, node)| node)
+                    .find(|node| node.role() == Role::Button && node.label() == Some("自动保存"))
+                    .expect("自动保存应可由辅助技术识别");
+                assert_eq!(button.toggled(), Some(if enabled { Toggled::False } else { Toggled::True }));
+                let bounds = button.bounds().unwrap();
+                // 用标签开启，再用文字左侧的开关关闭。两处都必须属于同一点击范围。
+                let pos = if enabled {
+                    label.center()
+                } else {
+                    egui::pos2((bounds.x0 as f32 + label.left()) * 0.5, label.center().y)
+                };
+                let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = draw(&mut app, vec![egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                assert_eq!(app.app.autosave, enabled, "{width} 单击开关或文字应切换状态");
+                assert_eq!(app.app.prefs.autosave, enabled);
+                assert_eq!(crate::ui_prefs::UiPrefs::load().autosave, enabled);
+                assert!(app.status.contains(if enabled { "已开启自动保存" } else { "已关闭自动保存，按 Ctrl+S 保存" }));
+                assert_eq!(app.wb.dirty, original_dirty);
+                assert!(!app.undo.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn autosave_guest_cannot_toggle_host_managed_workbook() {
+        let env = crate::test_env::TestEnv::new("autosave-ribbon-guest");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let path = env.path("managed.xlsx");
+        let (_host, port) = crate::net::host_for_test(1, "Host", "managed.xlsx", "test");
+        app.net = Some(crate::net::join(
+            2, "Guest".into(), "managed.xlsx".into(), &format!("127.0.0.1:{port}"), "test".into(),
+        ).unwrap());
+        app.wb.path = Some(path.clone());
+        app.doc.collab.shared_client_source = Some((app.doc_uid, path));
+        app.doc.collab.joined_doc = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = true;
+        app.app.prefs.autosave = true;
+        assert!(app.is_delegated_collab_client());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(760., 620.));
+        let draw = |app: &mut crate::SheetApp, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| { let _ = update_phase3_top_chrome_and_formula_bar(app, ctx); },
+            )
+        };
+        let _ = draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let pos = out.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None; };
+            if t.galley.text() != "主持人管理" { return None; }
+            let rect = Rect::from_min_size(t.pos, t.galley.size());
+            assert!(screen.contains_rect(rect) && s.clip_rect.contains_rect(rect));
+            Some(rect.center())
+        }).expect("访客必须能看到保存方式");
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("主持人管理") && n.is_disabled()));
+        let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = draw(&mut app, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(app.app.autosave && app.app.prefs.autosave);
+        assert!(app.tasks.shared_autosave.is_none());
+    }
 
     fn sample_chrome_key() -> CenterChromeKey {
         CenterChromeKey {

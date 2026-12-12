@@ -21,7 +21,7 @@ pub struct SearchOpts {
     pub use_wildcards: bool,
     /// 在单元格批注（notes）中查找
     pub in_comments: bool,
-    /// 仅搜索可见行：跳过筛选隐藏行（`hidden_rows`）和手动隐藏行（`hidden_rows_user`）
+    /// 仅搜索可见单元格，跳过筛选隐藏行和手动隐藏的行、列。
     pub skip_hidden: bool,
     /// 按格式筛选：匹配单元格填充色（`Some(Some(rgb))` = 指定色，`Some(None)` = 无填充，`None` = 不限）
     pub match_fill: Option<Option<[u8; 3]>>,
@@ -977,7 +977,7 @@ impl CompiledSearch {
         self.scope_rects.is_empty() || rects_contain(&self.scope_rects, row, col)
     }
 
-    /// 统一单格命中判定：与 `scoped_hits` 共享同一套作用域、隐藏行、格式、批注/公式/显示值与空白底色语义。
+    /// 统一单格命中判定：与 `scoped_hits` 共享同一套作用域、行列可见性、格式、批注/公式/显示值与空白底色语义。
     pub fn matches_cell(&self, wb: &Workbook, sheet: usize, row: u32, col: u32) -> bool {
         if self.is_empty() || !self.in_scope(sheet, row, col) {
             return false;
@@ -985,7 +985,7 @@ impl CompiledSearch {
         let Some(sh) = wb.sheets.get(sheet) else {
             return false;
         };
-        if self.prep.opts.skip_hidden && row_is_hidden(sh, row) {
+        if self.prep.opts.skip_hidden && cell_is_hidden(sh, row, col) {
             return false;
         }
         if self.prep.has_format_filter()
@@ -1112,9 +1112,10 @@ impl CompiledSearch {
 }
 
 #[inline]
-fn row_is_hidden(sh: &crate::model::Sheet, row: u32) -> bool {
-    (!sh.hidden_rows.is_empty() && sh.hidden_rows.contains(&row))
-        || (!sh.hidden_rows_user.is_empty() && sh.hidden_rows_user.contains(&row))
+fn cell_is_hidden(sh: &crate::model::Sheet, row: u32, col: u32) -> bool {
+    sh.hidden_cols.contains(&col)
+        || sh.hidden_rows.contains(&row)
+        || sh.hidden_rows_user.contains(&row)
 }
 
 enum PageHidden {
@@ -1190,8 +1191,6 @@ fn search_comments_on_sheet(
     if prep.has_format_filter() && style_cache.is_some_and(|sc| !sc.any_matches_format) {
         return Some(Vec::new());
     }
-    let skip_hidden = prep.opts.skip_hidden
-        && (!sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty());
     let mut keys: Vec<crate::model::CellRef> =
         Vec::with_capacity(sh.notes.len() + sh.threads.len());
     keys.extend(sh.notes.keys().copied());
@@ -1205,7 +1204,7 @@ fn search_comments_on_sheet(
         {
             return None;
         }
-        if skip_hidden && row_is_hidden(sh, k.row) {
+        if prep.opts.skip_hidden && cell_is_hidden(sh, k.row, k.col) {
             continue;
         }
         if !norm_rects.is_empty() && !rects_contain(norm_rects, k.row, k.col) {
@@ -1571,7 +1570,7 @@ fn scan_styled_blanks_in_range(
 struct SheetStyleFlags {
     has_any_styles: bool,
     has_row_styles: bool,
-    skip_hidden: bool,
+    skip_hidden_rows: bool,
 }
 
 fn search_workbook_pages(
@@ -1598,7 +1597,7 @@ fn search_workbook_pages(
                 || !sh.row_styles.is_empty()
                 || !sh.col_styles.is_empty(),
             has_row_styles: !sh.row_styles.is_empty(),
-            skip_hidden: prep.opts.skip_hidden
+            skip_hidden_rows: prep.opts.skip_hidden
                 && (!sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty()),
         })
         .collect();
@@ -1675,7 +1674,7 @@ fn search_workbook_pages(
         let fl = &sheet_flags[si];
         let base = pi * PAGE_ROWS;
         let hidden_buf: [u64; 4];
-        let hidden_mask: Option<&[u64; 4]> = if fl.skip_hidden {
+        let hidden_mask: Option<&[u64; 4]> = if fl.skip_hidden_rows {
             match page_hidden_mask(sh, base) {
                 PageHidden::None => None,
                 PageHidden::All => return true,
@@ -1687,10 +1686,12 @@ fn search_workbook_pages(
         } else {
             None
         };
+        // Skip an entire column slab before scanning values or explicit styles on blank cells.
+        let include_col = |col: &u32| !prep.opts.skip_hidden || !sh.hidden_cols.contains(col);
         let page_start = out.len();
         if norm_rects.is_empty() {
             if let Some(page) = page_opt {
-                for (col, slab) in page.cols.iter_entries() {
+                for (col, slab) in page.cols.iter_entries().filter(|(col, _)| include_col(col)) {
                     if !scan_slab_in_range(
                         wb,
                         si,
@@ -1716,7 +1717,7 @@ fn search_workbook_pages(
                 }
             }
             if let Some(sp) = style_page_opt {
-                for col in sp.iter_nonempty_cols(0, u32::MAX) {
+                for col in sp.iter_nonempty_cols(0, u32::MAX).filter(include_col) {
                     let Some(scol) = sp.get_col(col) else {
                         continue;
                     };
@@ -1752,7 +1753,7 @@ fn search_workbook_pages(
                 let r_hi = (r2 - base).min(PAGE_ROWS - 1);
                 let prior = &norm_rects[..i];
                 if let Some(page) = page_opt {
-                    for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                    for (col, slab) in page.cols.iter_entries_in(c1, c2).filter(|(col, _)| include_col(col)) {
                         if !scan_slab_in_range(
                             wb,
                             si,
@@ -1778,7 +1779,7 @@ fn search_workbook_pages(
                     }
                 }
                 if let Some(sp) = style_page_opt {
-                    for col in sp.iter_nonempty_cols(c1, c2) {
+                    for col in sp.iter_nonempty_cols(c1, c2).filter(include_col) {
                         let Some(scol) = sp.get_col(col) else {
                             continue;
                         };
@@ -1974,7 +1975,7 @@ pub fn normalize_needle(needle: &str, opts: &SearchOpts) -> String {
 
 /// 单格是否命中；内部委托给 `CompiledSearch::without_style_cache(...).matches_cell(...)`，
 /// 不重建全表 `StyleSearchCache`，与 `scoped_hits` 保持严格一致：
-/// - `opts.skip_hidden` 为 `true` 时，位于 `hidden_rows` 或 `hidden_rows_user` 的行直接返回 `false`；
+/// - `opts.skip_hidden` 为 `true` 时，位于筛选隐藏行或手动隐藏行、列的单元格直接返回 `false`；
 /// - 仅格式查找（`needle.is_empty() && opts.has_format_filter()`）时，非空格按有效样式匹配；
 ///   指定具体填充色（`opts.match_fill == Some(Some(rgb))`）且非公式/批注模式下，
 ///   带有显式单元格样式（`sh.styles`）的空白格同样命中。
@@ -2570,6 +2571,64 @@ mod wave5_search_tests {
         assert!(cell_matches(&wb, 0, 0, 0, "华东", &opts_all));
         assert!(!cell_matches(&wb, 0, 0, 0, "复核", &opts_cmt_vis));
         assert!(cell_matches(&wb, 0, 8, 0, "复核", &opts_cmt_vis));
+    }
+
+    #[test]
+    fn visible_only_skips_hidden_columns_for_values_formulas_formats_and_comments() {
+        use crate::model::{CellRef, Sheet};
+        use crate::notes::Note;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Other"));
+        let yellow = [255, 255, 0];
+        let fill = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(yellow),
+            ..Default::default()
+        });
+        // No hidden rows. Each sheet hides a different column, with a styled blank on
+        // a page that has no stored values and a note outside the used cell bounds.
+        for (sheet, hidden) in [(0, 1), (1, 0)] {
+            let sh = &mut wb.sheets[sheet];
+            sh.hidden_cols.insert(hidden);
+            for c in 0..=1 {
+                sh.set(0, c, Cell { value: Value::Text("match".into()), formula: None });
+                sh.set(1, c, Cell { value: Value::Number(42.0), formula: Some("=40+2".into()) });
+                sh.set_style(300, c, fill);
+                sh.notes.insert(CellRef::new(600, c), Note {
+                    r: 600, c, author: "A".into(), text: "review".into(),
+                });
+            }
+        }
+        let overlap = [(0, 0, 600, 1), (1, 1, 600, 1)];
+        for (needle, row, mut opts) in [
+            ("match", 0, SearchOpts::default()),
+            ("40+2", 1, SearchOpts { in_formula: true, ..Default::default() }),
+            ("", 300, SearchOpts { match_fill: Some(Some(yellow)), ..Default::default() }),
+            ("review", 600, SearchOpts { in_comments: true, ..Default::default() }),
+        ] {
+            let expected = [Hit { sheet: 0, row, col: 0 }, Hit { sheet: 1, row, col: 1 }];
+            for rects in [&[][..], &overlap[..]] {
+                for visible_only in [false, true] {
+                    opts.skip_hidden = visible_only;
+                    let query = CompiledSearch::new(&wb, None, rects, needle, &opts);
+                    for order in [SearchOrder::RowMajor, SearchOrder::ColumnMajor] {
+                        let hits = query.all_hits(&wb, order);
+                        if visible_only {
+                            assert_eq!(hits, expected, "query {opts:?}, scope {rects:?}");
+                        } else {
+                            assert_eq!(hits.len(), 4);
+                        }
+                    }
+                    for sheet in 0..=1 {
+                        for col in 0..=1 {
+                            let found = !visible_only || col == sheet as u32;
+                            assert_eq!(query.matches_cell(&wb, sheet, row, col), found);
+                            assert_eq!(cell_matches(&wb, sheet, row, col, needle, &opts), found);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
