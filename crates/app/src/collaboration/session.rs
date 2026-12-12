@@ -492,6 +492,23 @@ impl SheetApp {
         }
     }
 
+    // Immediate delivery belongs only to the committing document. Do not give
+    // unrelated parked tabs another full pass on every foreground keystroke.
+    pub(crate) fn drain_committed_outbox(&mut self) {
+        self.drain_current_outbox(COLLAB_OUTBOX_FRAME_BUDGET);
+    }
+
+    fn drain_current_outbox(&mut self, share: usize) -> DrainStepReport {
+        drain_doc_collab_outbox(
+            self.doc_uid,
+            &mut self.doc.collab.outbox,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            Some((share, COLLAB_OUTBOX_FRAME_BUDGET)),
+            None,
+        )
+    }
+
     /// One outbound allowance per window pass. Reserve half for the foreground
     /// under contention and give any unused operations back to the parked rooms.
     /// 仅发送提交点已签发单调 Lamport `ts` 的不可变分片，绝不重新读取工作簿或补签时间戳。
@@ -514,14 +531,7 @@ impl SheetApp {
         }
         let mut remaining = COLLAB_OUTBOX_FRAME_BUDGET;
         let active_budget = if parked.is_empty() { remaining } else { remaining / 2 };
-        let active_report = drain_doc_collab_outbox(
-            self.doc_uid,
-            &mut self.doc.collab.outbox,
-            self.net.as_ref(),
-            self.doc.collab.room_lost,
-            Some((active_budget, remaining)),
-            None,
-        );
+        let active_report = self.drain_current_outbox(active_budget);
         remaining -= active_report.dispatched_ops;
         let count = parked.len();
         if count > 1 {
@@ -2752,11 +2762,17 @@ mod collab_outbox_session_tests {
         let ctx = egui::Context::default();
         let mut app = three_outboxes(&ctx);
         let limit = COLLAB_OUTBOX_FRAME_BUDGET;
-        queue_cells(&mut app.doc.collab, app.doc_uid, app.net.as_ref().unwrap(), limit + limit / 2);
         for tab in &mut app.workspace.tabs[..2] {
             let TabSlot::Parked(doc) = tab else { panic!() };
             queue_cells(&mut doc.state.collab, doc.core.doc_uid, doc.core.net.as_ref().unwrap(), limit / 2);
         }
+        app.enqueue_collab_cell_ops(&[(0, 0, 0)]);
+        assert_eq!(app.doc.collab.outbox.dispatched_cell_log().len(), 1);
+        for tab in &app.workspace.tabs[..2] {
+            let TabSlot::Parked(doc) = tab else { panic!() };
+            assert_eq!(doc.state.collab.outbox.pending_ops(), limit / 2);
+        }
+        queue_cells(&mut app.doc.collab, app.doc_uid, app.net.as_ref().unwrap(), limit + limit / 2);
         // Drive the real phase. A duplicate drain after poll_find_scan would
         // incorrectly use a second allowance even with no find job.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {

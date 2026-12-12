@@ -2208,7 +2208,7 @@ impl SheetApp {
             .outbox
             .enqueue_cells(self.doc_uid, &session_id, ops);
         if was_empty && live {
-            let _ = self.drain_collab_outbox_frame();
+            self.drain_committed_outbox();
         }
         commit_seq
     }
@@ -2239,7 +2239,7 @@ impl SheetApp {
             .outbox
             .enqueue_styles(self.doc_uid, &session_id, sheet, items);
         if was_empty && live {
-            let _ = self.drain_collab_outbox_frame();
+            self.drain_committed_outbox();
         }
         commit_seq
     }
@@ -2270,7 +2270,7 @@ impl SheetApp {
             .outbox
             .enqueue_styles_with_before(self.doc_uid, &session_id, sheet, items);
         if was_empty && live {
-            let _ = self.drain_collab_outbox_frame();
+            self.drain_committed_outbox();
         }
         commit_seq
     }
@@ -2306,7 +2306,7 @@ impl SheetApp {
                 .outbox
                 .enqueue_sheet_meta(self.doc_uid, &session_id, sheet, kind);
         if was_empty && live {
-            let _ = self.drain_collab_outbox_frame();
+            self.drain_committed_outbox();
         }
         commit_seq
     }
@@ -2335,7 +2335,7 @@ impl SheetApp {
                 .outbox
                 .enqueue_merge(self.doc_uid, &session_id, sheet, rect, on);
         if was_empty && live {
-            let _ = self.drain_collab_outbox_frame();
+            self.drain_committed_outbox();
         }
         commit_seq
     }
