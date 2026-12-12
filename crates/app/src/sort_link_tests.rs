@@ -196,6 +196,74 @@ fn filtered_text_sort_discards_worker_if_filter_header_added_while_pending() {
 }
 
 #[test]
+fn room_sort_rechecks_cross_sheet_color_threshold_after_guest_submission() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let env = TestEnv::new("room-color-sort-threshold");
+    let red = [230, 10, 20];
+    // A changed threshold invalidates the color sort only. Editing beside the
+    // threshold and sorting by value on the same formatted range both remain valid.
+    for (mode, edited_col, accepted) in [(4, 0, false), (5, 1, true), (0, 0, true)] {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets.push(Sheet::new("Limit"));
+            wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(1.5), formula: None });
+            let sh = wb.sheet_mut(0);
+            sh.cf.dxfs.push(Dxf { fill: Some(red), color: Some(red), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 0)],
+                rules: vec![CfRule {
+                    priority: 1, stop: true,
+                    kind: CfKind::Expr { formula: "A1<Limit!$A$1".into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+        });
+        for app in [&mut host, &mut guest] {
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(1.5));
+        }
+        guest.sel = (0, 0);
+        guest.sel_end = (1, 0);
+        let depth = guest.undo.depth();
+        guest.run_sort(&crate::DataDlg {
+            keys: vec![(0, true, true)], sort_mode: mode, sort_color_rgb: Some(red),
+            ..Default::default()
+        });
+        assert!(guest.net.as_ref().unwrap().pending_structure(), "{}", guest.status);
+        // Deliberately keep the host's polling loop stopped until the edit commits.
+        assert!(host.switch_sheet_view(1));
+        host.sel = (0, edited_col);
+        host.sel_end = host.sel;
+        host.begin_edit(Some("0".into()));
+        assert!(host.commit_edit(None), "{}", host.status);
+        let state = (host.undo.depth(), host.doc_gen, host.wb.dirty);
+        until(&mut host, &mut guest, |_, g| !g.net.as_ref().unwrap().pending_structure()
+            && g.wb.sheet(1).value(0, edited_col) == Value::Number(0.));
+        let matches = |app: &SheetApp, sorted: bool| {
+            let sh = app.wb.sheet(0);
+            let first = u32::from(sorted);
+            sh.value(first, 0) == Value::Number(2.)
+                && sh.value(1 - first, 0) == Value::Number(1.)
+                && app.wb.styles.get(sh.style_of(first, 0)).bold
+                && app.wb.sheet(1).value(0, edited_col) == Value::Number(0.)
+        };
+        for app in [&host, &guest] {
+            assert!(matches(app, accepted), "mode={mode} col={edited_col} {}", app.status);
+        }
+        if accepted {
+            assert_eq!(guest.undo.depth().0, depth.0 + 1);
+            for redo in [false, true] {
+                guest.do_undo(redo);
+                until(&mut host, &mut guest, |h, g| matches(h, redo) && matches(g, redo));
+            }
+        } else {
+            assert_eq!(guest.undo.depth(), depth);
+            assert_eq!((host.undo.depth(), host.doc_gen, host.wb.dirty), state);
+        }
+    }
+}
+
+#[test]
 fn room_sort_rejects_unrepresentable_dynamic_changes_but_allows_independent_sort() {
     let env = TestEnv::new("room-sort-dynamic");
     let ctx = eframe::egui::Context::default();

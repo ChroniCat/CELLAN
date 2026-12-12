@@ -760,11 +760,12 @@ impl SheetApp {
         let connection = self.net.as_ref().map(|n| n.handle_id());
         let mut events_iter = events.into_iter().peekable();
         let mut first = true;
+        let mut replaying_intro = false;
         while let Some(mut e) = events_iter.next() {
             if !first && self.net.as_ref().map(|n| n.handle_id()) != connection {
                 break;
             }
-            if !first && let Some((ctx, deadline)) = budget {
+            if !first && !replaying_intro && let Some((ctx, deadline)) = budget {
                 if std::time::Instant::now() >= *deadline && let Some(n) = self.net.as_mut() {
                     for remaining in events_iter.rev() {
                         n.frame_tail.push_front(remaining);
@@ -775,9 +776,11 @@ impl SheetApp {
                 }
             }
             first = false;
-            // 旧主持人已收件时，接任者仍可能缺少未落盘的修改。只暂存这次握手，
-            // 等完整快照核验通过后再执行会清空当前工作簿的 Welcome。暂存绑定在
-            // 原连接上，跨帧继续按同一预算收取事件，不抢读队列或覆盖已收好的快照。
+            // 首次加入时文件已打开，Welcome 清表后若断线会留下空表或部分远端数据。
+            // 接任者还可能缺少旧主持人已收件但未落盘的修改。两者都只暂存这次握手，
+            // 完整收齐后再执行 Welcome。暂存绑定原连接，跨帧继续使用同一收取预算。
+            let first_file_join = self.doc.collab.shift_intro.room_id.is_empty()
+                && self.wb.path.is_some() && !self.wb.dirty;
             // A verified reconnect on the same socket endpoint can replace
             // remote-only changes. A new connection has no prior peer clock,
             // so always check its full snapshot when the workbook is dirty.
@@ -794,29 +797,48 @@ impl SheetApp {
                                     p.cells.values().any(|op| op.site == p.site && op.ts > 1)
                                 })))));
             if let Some(n) = self.net.as_mut()
-                && (verify_takeover || !n.takeover.intro.is_empty())
+                && (verify_takeover || !n.takeover.intro.is_empty()
+                    || (first_file_join && !n.hosting && matches!(e, NetEvent::Welcome { .. })))
             {
+                // 增量快照的后台构建器可在收取期间请求当前基线，回复不修改工作簿。
+                if let NetEvent::CaptureDeltaBase(reply) = &e
+                    && matches!(n.takeover.intro.first(), Some(NetEvent::Welcome { delta_sync: true, .. }))
+                {
+                    let _ = reply.send(sheetcore::sync::DeltaBase::capture(&self.wb));
+                    continue;
+                }
                 let complete = matches!(e, NetEvent::SnapshotDone
                     | NetEvent::PreparedSnapshotDone(_) | NetEvent::DeltaSnapshotDone(_));
-                let aborted = matches!(e, NetEvent::Disconnected(_) | NetEvent::HostClosing { .. }
-                    | NetEvent::Denied(_))
-                    || (!n.takeover.intro.is_empty() && matches!(e, NetEvent::Welcome { .. }));
+                let failed = matches!(e, NetEvent::Disconnected(_) | NetEvent::HostClosing { .. }
+                    | NetEvent::Denied(_));
+                let aborted = failed || (!n.takeover.intro.is_empty() && matches!(e, NetEvent::Welcome { .. }));
                 n.takeover.intro.push(e);
                 if !complete && !aborted {
                     continue;
                 }
-                let pending = std::mem::take(&mut n.takeover.intro);
-                if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last()
-                    && pending.iter().rev().find_map(|ev| match ev {
+                let mut pending = std::mem::take(&mut n.takeover.intro);
+                let accepted = if first_file_join {
+                    complete
+                } else if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last() {
+                    pending.iter().rev().find_map(|ev| match ev {
                         NetEvent::CellShiftOverlay { overlay, .. } => Some(overlay),
                         _ => None,
                     }).is_some_and(|overlay| overlay.covers_pending_edits(
                         &self.wb, &snapshot.sheets, &n.takeover.saved,
                     ))
-                {
+                } else {
+                    false
+                };
+                if accepted {
+                    // 收齐后从清表到装入快照不能跨帧。此间手动退出会连同原连接
+                    // 丢掉 frame_tail，导致清空的工作簿永远等不到终结事件。
+                    replaying_intro = true;
                     let mut intro = pending.into_iter();
                     e = intro.next().expect("pending Welcome");
                     events_iter = intro.chain(events_iter).collect::<Vec<_>>().into_iter().peekable();
+                } else if first_file_join && failed {
+                    // 首次握手失败保留原来的断线重试、协议升级和拒绝原因处理。
+                    e = pending.pop().expect("pending join failure");
                 } else {
                     e = NetEvent::Denied(net::UNCONFIRMED_TAKEOVER.into());
                 }
@@ -1744,6 +1766,8 @@ impl SheetApp {
                 net::NetEvent::SnapshotDone
                 | net::NetEvent::PreparedSnapshotDone(_)
                 | net::NetEvent::DeltaSnapshotDone(_) => {
+                    // 先复位，确保即使下面请求重新同步，下一事件仍按原帧预算派发。
+                    replaying_intro = false;
                     let (full_snapshot, prepared) = match e {
                         net::NetEvent::PreparedSnapshotDone(snap) => (Some(snap), None),
                         net::NetEvent::DeltaSnapshotDone(delta) => (None, Some(delta)),
@@ -3223,6 +3247,27 @@ mod frame_budget_tests {
         app.net = Some(net::host_for_test(1, "B", "replacement", "pw").0);
         app.poll_net_frame(&ctx);
         assert_eq!(app.status, "5");
+    }
+
+    #[test]
+    fn expired_frame_installs_received_snapshot_before_manual_leave() {
+        let env = crate::test_env::TestEnv::new("net-frame-join-leave");
+        let (mut host, mut guest, done) =
+            crate::collaboration::peer_equality_b1_tests::split_initial_file_join(&env.path("intro.xlsx"));
+        guest.poll_net();
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert!(!guest.doc.collab.joined_doc);
+        // The last event starts replay after the frame deadline. Only the
+        // handshake may run past the deadline, never the following live event.
+        guest.doc.collab.pending_bg_net_events = vec![done, NetEvent::Error("after join".into())];
+        guest.poll_net_frame_until(&egui::Context::default(), std::time::Instant::now());
+        let live_event_deferred = matches!(guest.net.as_ref().unwrap().frame_tail.front(),
+            Some(NetEvent::Error(msg)) if msg == "after join");
+        guest.leave_session();
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(91.0));
+        assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+        assert!(live_event_deferred);
+        host.leave_session();
     }
 
     #[test]

@@ -357,6 +357,93 @@ fn b1_remote_freeze_survives_stale_save_receipt_without_local_writes() {
     host.leave_session();
 }
 
+// Drive a real file join, holding back only the final event so the UI sees an
+// exact frame boundary, independent of socket speed or worker scheduling.
+pub(super) fn split_initial_file_join(path: &std::path::Path) -> (SheetApp, SheetApp, net::NetEvent) {
+    let mut local = Workbook::new_blank();
+    local.sheets[0].set(0, 0, cell_num(17.0));
+    local.sheets[0].freeze = Some((1, 0));
+    sheetcore::xlsx::save_atomic(path, &local).unwrap();
+    let mut remote = sheetcore::xlsx::load(path).unwrap();
+    remote.sheets[0].set(0, 0, cell_num(91.0));
+    remote.sheets[0].freeze = Some((2, 1));
+    remote.dirty = true;
+    let (host_net, port) = net::host_for_test(1, "Host", "intro.xlsx", "b1pw");
+    let addr = format!("127.0.0.1:{port}");
+    crate::session_lock::write_session(
+        path, &addr, "Host", &host_net.session_id, crate::session_lock::now_ms(),
+    ).unwrap();
+    let mut host = make_host(remote, host_net);
+    let mut guest = make_app(sheetcore::xlsx::load(path).unwrap(), "Guest");
+    assert!(!guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((1, 0)));
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.join_shared();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        host.poll_net();
+        let Some(ev) = guest.net.as_ref().unwrap().events.try_recv().ok() else {
+            assert!(Instant::now() < deadline, "waiting for initial snapshot");
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if matches!(ev, net::NetEvent::SnapshotDone | net::NetEvent::PreparedSnapshotDone(_)) {
+            assert!(guest.doc.collab.pending_bg_net_events.iter().any(|e|
+                matches!(e, net::NetEvent::Welcome { delta_sync: false, .. })));
+            return (host, guest, ev);
+        }
+        guest.doc.collab.pending_bg_net_events.push(ev);
+    }
+}
+
+#[test]
+fn b1_initial_join_interrupted_before_snapshot_preserves_clean_file() {
+    let env = crate::test_env::TestEnv::new("initial-join-interrupted");
+    let path = env.path("intro.xlsx");
+    for failure in [
+        net::NetEvent::Disconnected("10061 连接中断".into()),
+        net::NetEvent::Denied("快照读取失败".into()),
+    ] {
+        let (mut host, mut guest, _done) = split_initial_file_join(&path);
+        let denied = matches!(failure, net::NetEvent::Denied(_));
+        guest.poll_net();
+        assert!(!guest.doc.collab.joined_doc);
+        guest.doc.collab.pending_bg_net_events.push(failure);
+        guest.poll_net();
+        assert!(guest.net.is_none());
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(guest.wb.sheet(0).freeze, Some((1, 0)));
+        assert_eq!(guest.wb.path.as_deref(), Some(path.as_path()));
+        assert!(!guest.wb.dirty);
+        assert!(guest.status.contains(if denied { "快照读取失败" } else { "10061" }));
+        host.leave_session();
+    }
+}
+
+#[test]
+fn b1_initial_join_parked_tab_applies_only_complete_snapshot() {
+    let env = crate::test_env::TestEnv::new("initial-join-parked");
+    let (mut host, mut guest, done) = split_initial_file_join(&env.path("intro.xlsx"));
+    guest.poll_net();
+    guest.new_document();
+    let active_uid = guest.doc_uid;
+    let crate::TabSlot::Parked(doc) = &mut guest.workspace.tabs[0] else { panic!("file not parked") };
+    assert_eq!(doc.core.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(doc.core.wb.sheet(0).freeze, Some((1, 0)));
+    assert!(!doc.state.collab.joined_doc);
+    doc.state.collab.pending_bg_net_events.push(done);
+    guest.poll_net();
+    assert_eq!(guest.doc_uid, active_uid);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Empty);
+    guest.switch_tab(0);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(91.0));
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
 fn reconnect_to_successor(
     path: &std::path::Path,
     edit: impl FnOnce(&mut SheetApp, &mut SheetApp),

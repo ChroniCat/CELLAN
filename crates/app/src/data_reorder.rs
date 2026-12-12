@@ -848,6 +848,15 @@ impl Operation {
             && sort_filter::has_declared_sort_header(sheet, rect)
     }
 
+    fn uses_sort_formatting(&self) -> bool {
+        matches!(self, Self::Multi { keys, .. } if keys.iter().any(Self::format_key))
+    }
+
+    fn format_key(key: &data_tools::SortKey) -> bool {
+        matches!(key.mode, data_tools::SortMode::FillColor(_) | data_tools::SortMode::FontColor(_)
+            | data_tools::SortMode::Icon { .. })
+    }
+
     fn row_data_rect(&self, sheet: &Sheet, mut rect: Rect, declared_header: bool) -> Rect {
         if matches!(self, Self::Rows { detect_header: true, .. }) {
             // A declared header is a minimum. Merged groups may span several rows.
@@ -949,52 +958,9 @@ pub(crate) struct Pending {
     rx: Receiver<Result<(Sheet, Sheet, PreparedChanges), String>>,
 }
 
-// RuleFormulas translates relative coordinates from the first sqref cell. For
-// scalar expressions over literal cells, the two endpoint offsets cover every
-// read on the key line. Do not guess the dependencies of names, functions,
-// indirect references or a referenced cell that itself needs evaluation.
-fn same_rule_inputs(
-    node: &sheetcore::formula::Node,
-    offsets: Rect,
-    sheet: usize,
-    before: &sheetcore::Workbook,
-    live: &sheetcore::Workbook,
-) -> bool {
-    use sheetcore::formula::Node;
-    let same = |n| same_rule_inputs(n, offsets, sheet, before, live);
-    match node {
-        Node::Number(_) | Node::Text(_) | Node::Bool(_) => true,
-        Node::Unary(_, n) | Node::Percent(n) => same(n),
-        Node::Binary(_, a, b) => same(a) && same(b),
-        Node::Ref(r) if r.book.is_none() && r.sheet2.is_none() => {
-            let index = match &r.sheet {
-                None => sheet,
-                Some(name) => {
-                    let Some(i) = before.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name))
-                    else { return false };
-                    i
-                }
-            };
-            let row = |dr| r.row + if r.row_abs { 0 } else { i64::from(dr) };
-            let col = |dc| r.col + if r.col_abs { 0 } else { i64::from(dc) };
-            let (r1, c1, r2, c2) = (row(offsets.0), col(offsets.1), row(offsets.2), col(offsets.3));
-            if r1 < 0 || c1 < 0 || r2 >= 1_048_576 || c2 >= 16_384 {
-                return false;
-            }
-            let rect = (r1 as u32, c1 as u32, r2 as u32, c2 as u32);
-            let (old, now) = (before.sheet(index), live.sheet(index));
-            old.same_cells_in(now, &[rect], false) && old.same_cells_in(now, &[rect], true)
-                && (!old.has_formulas()
-                    || ((r2 - r1 + 1) * (c2 - c1 + 1) <= ASYNC_REORDER_CELLS as i64
-                        && !old.iter_rect_views(rect).any(|(_, cell)| cell.has_formula())))
-        }
-        _ => false,
-    }
-}
-
 impl Pending {
     fn color_sort_inputs_match(&self, live: &sheetcore::Workbook, generation: u64) -> bool {
-        use sheetcore::cf::{CfBlock, CfKind};
+        use sheetcore::cf::CfBlock;
         let Some(start) = self.conditional_format_gen else { return true };
         let Operation::Multi { keys, horizontal, styles, cf_book, .. } = self.operation.as_ref()
         else { return false };
@@ -1032,39 +998,25 @@ impl Pending {
         // Recalculation may replace cached values without advancing doc_gen.
         let unchanged = start == generation && before.sheets.iter().zip(&live.sheets)
             .all(|(a, b)| a.cell_version() == b.cell_version());
-        let mut formulas = sheetcore::formula::RuleFormulas::default();
         for block in old.cf.blocks.iter().filter(applies) {
             if current.next() != Some(block) {
                 return false;
             }
-            let (ar, ac, _, _) = block.ranges[0];
             for rule in &block.rules {
                 if rule.kind.dxf_id().is_some_and(|id| old.cf.dxfs.get(id) != now.cf.dxfs.get(id)) {
                     return false;
                 }
-                if unchanged { continue; }
-                // Statistics are shared by *all* areas, even those outside the sorted records.
-                if matches!(rule.kind, CfKind::Top { .. } | CfKind::Avg { .. } | CfKind::Dup { .. }
-                    | CfKind::Scale { .. } | CfKind::Bar { .. } | CfKind::IconSet { .. })
-                    && (!old.same_cells_in(now, &block.ranges, false)
-                        || !old.same_cells_in(now, &block.ranges, true))
-                {
-                    return false;
-                }
-                let mut valid = true;
-                rule.kind.visit_formulas(|_, text| {
-                    if !valid || text.is_empty() { return; }
-                    valid = formulas.shifted(text.trim(), 0, 0).is_ok_and(|node| {
-                        let same = |offsets| same_rule_inputs(&node, offsets, self.sheet, before, live);
-                        if !matches!(rule.kind, CfKind::Expr { .. } | CfKind::CellIs { .. }) {
-                            return same((0, 0, 0, 0)); // Scale, bar and icon thresholds do not shift.
-                        }
-                        block.ranges.iter().all(|&r| keys.iter().filter_map(|k| key_span(r, k))
-                            .all(|(r1, c1, r2, c2)| r1 >= ar && c1 >= ac
-                                && same((r1 - ar, c1 - ac, r2 - ar, c2 - ac))))
-                    });
-                });
-                if !valid { return false; }
+            }
+            if unchanged { continue; }
+            let spans = block.ranges.iter().flat_map(|&r| keys.iter().filter_map(move |k| key_span(r, k)));
+            if !block.visit_sort_inputs(before, self.sheet, spans, |i, rect, direct| {
+                let (old, now) = (before.sheet(i), live.sheet(i));
+                old.same_cells_in(now, &[rect], false) && old.same_cells_in(now, &[rect], true)
+                    && (!direct || !old.has_formulas()
+                        || (u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1) <= ASYNC_REORDER_CELLS
+                            && !old.iter_rect_views(rect).any(|(_, cell)| cell.has_formula())))
+            }) {
+                return false;
             }
         }
         current.next().is_none()
@@ -1343,13 +1295,7 @@ impl SheetApp {
         }
         let declared_header = operation.declared_header(sheet, rect);
         // A first rule can appear mid-sort, and existing rules can read other sheets.
-        let conditional_format_gen = match &operation {
-            Operation::Multi { keys, .. } if keys.iter().any(|key| matches!(key.mode,
-                data_tools::SortMode::FillColor(_) | data_tools::SortMode::FontColor(_)
-                    | data_tools::SortMode::Icon { .. }
-            )) => Some(self.doc_gen),
-            _ => None,
-        };
+        let conditional_format_gen = operation.uses_sort_formatting().then_some(self.doc_gen);
         let snapshot = sheet.reorder_snapshot();
         let index = self.sheet_idx;
         let focus = (index, self.sel.0, self.sel.1);
@@ -1585,13 +1531,21 @@ impl SheetApp {
 
     fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) {
         use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
-        let Some(patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
+        let Some(mut patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
             matches!(operation, Operation::Dedup { .. })) else {
             self.status = "数据重排超出协作事务范围，未写入".into();
             return;
         };
         if patch.is_empty() {
             self.status = operation.completed(count);
+            return;
+        }
+        if let Operation::Multi { keys, horizontal, .. } = operation
+            && operation.uses_sort_formatting()
+            && !patch.guard_sort_formatting(&self.wb, *horizontal,
+                keys.iter().filter(|k| Operation::format_key(k)).map(|k| k.col).collect())
+        {
+            self.status = "无法核对本次排序依赖的条件格式，协作工作簿未修改".into();
             return;
         }
         let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return; };
