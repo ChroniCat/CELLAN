@@ -6266,7 +6266,8 @@ fn tab_switch_keeps_live_collab_outbox_for_bounded_parked_draining() {
     let session_id = host_net.outbox_session_id();
     app.doc.collab.peer = Some(Peer::new(1));
     app.net = Some(host_net);
-    let ops: Vec<_> = (0..10_000u32)
+    let total_ops = 20_000usize;
+    let ops: Vec<_> = (0..total_ops as u32)
         .map(|r| {
             app.doc.collab.peer.as_mut().unwrap().local_set_shared(
                 0,
@@ -6281,25 +6282,27 @@ fn tab_switch_keeps_live_collab_outbox_for_bounded_parked_draining() {
         .collect();
     app.doc.collab.outbox.enqueue_cells(app.doc_uid, &session_id, ops);
 
-    // Switching tabs must NOT synchronously drain all 10,000 ops; the parked tab retains its outbox.
+    // Switching tabs drains at most one bounded frame (8,192 ops) and leaves the tail on the
+    // parked `DocSession`, never stalling `switch_tab` on unbounded `drain_collab_outbox_all()`.
     app.open_in_new_tab(PathBuf::new());
     let parked_pending = match &app.workspace.tabs[0] {
         TabSlot::Parked(doc) => doc.state.collab.outbox.pending_ops(),
         TabSlot::Active => panic!("tab 0 must be parked"),
     };
+    let expected_after_switch = total_ops - crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET;
     assert_eq!(
-        parked_pending, 10_000,
-        "switch_tab must not stall UI by synchronously draining a live tab's outbox"
+        parked_pending, expected_after_switch,
+        "switch_tab must drain at most one frame budget and retain remaining ops on parked tab"
     );
 
-    // Bounded frame draining progressively flushes the parked tab's outbox within budget (8,192/frame).
+    // Bounded frame draining progressively flushes the parked tab's remaining tail within budget.
     let _ = app.drain_collab_outbox_frame();
     let after_one = match &app.workspace.tabs[0] {
         TabSlot::Parked(doc) => doc.state.collab.outbox.pending_ops(),
         TabSlot::Active => panic!("tab 0 must be parked"),
     };
     assert!(
-        after_one > 0 && after_one < 10_000,
+        after_one > 0 && after_one < expected_after_switch,
         "one frame drain must advance parked outbox incrementally without exceeding budget, got {after_one}"
     );
     let _ = app.drain_collab_outbox_frame();

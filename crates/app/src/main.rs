@@ -13930,11 +13930,14 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.interaction.on_doc_switch_reset();
         self.editor.on_doc_switch_reset(preserve_edit);
         self.clipboard.on_doc_switch_reset();
-        // Keep live connected outbox on `DocSession` so `drain_collab_outbox_frame` drains parked
-        // tabs incrementally within the 8,192-op frame budget instead of stalling `switch_tab`.
+        // Drain at most one bounded frame (<= 8,192 ops) when switching away from a live session
+        // so normal edits flush cleanly while huge 100k+ batches never stall `switch_tab` (any
+        // remaining ops stay on the parked `DocSession` for subsequent frames' bounded drain).
         // Still discard stale unsendable outbox entries when no live session owns the tab.
         if self.net.is_none() || self.doc.collab.room_lost {
             self.doc.collab.outbox.clear();
+        } else if !self.doc.collab.outbox.is_empty() {
+            let _ = self.drain_collab_outbox_frame();
         }
         self.find_jobs.on_doc_switch_reset();
         self.find.clear_session_transient();
