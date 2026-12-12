@@ -14,7 +14,7 @@ try {
     }
     # Always exercise the small correctness fixture here. Timed workloads run separately.
     foreach ($key in @('CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
-                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS')) {
+                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES')) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         # PowerShell 7 can bind $null to an empty string, which is not a valid integer setting.
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue

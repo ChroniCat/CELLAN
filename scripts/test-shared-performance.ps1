@@ -6,7 +6,8 @@ param(
     [ValidateRange(0, 86400)][int]$Seconds = 60,
     [ValidateRange(0, 60000)][int]$MaxJoinFrameMs = 50,
     [ValidateRange(0, 60000)][int]$MaxLiveP95Ms = 50,
-    [string]$OutJson
+    [string]$OutJson,
+    [switch]$CollectResources
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,7 @@ try {
         LOCALAPPDATA = $profilePath
         CARGO_PROFILE_BENCH_LTO = 'off'
         CARGO_PROFILE_BENCH_CODEGEN_UNITS = '32'
+        CELLAN_SHARED_RESOURCES = [int]$CollectResources.IsPresent
         CELLAN_SHARED_ROWS = $Rows
         CELLAN_SHARED_ROUNDS = $Rounds
         CELLAN_SHARED_SECONDS = $Seconds
@@ -61,7 +63,7 @@ try {
         Get-Content -LiteralPath $diagnostics -Tail 60 | Out-Host
         throw "Shared workbook tests failed ($code). See $diagnostics"
     }
-    $report = ConvertFrom-SharedPerformanceLog -Lines (Get-Content -LiteralPath $log) -Rows $Rows -Rounds $Rounds -Seconds $Seconds
+    $report = ConvertFrom-SharedPerformanceLog -Lines (Get-Content -LiteralPath $log) -Rows $Rows -Rounds $Rounds -Seconds $Seconds -RequireResources:$CollectResources
     if (!$OutJson) { $OutJson = Join-Path $run 'results.json' }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutJson))
     [IO.File]::WriteAllText($OutJson, ($report | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))

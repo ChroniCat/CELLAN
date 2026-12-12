@@ -40,6 +40,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 
 脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对两个测试的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
 
+### 第四阶段资源采样
+
+后续需要观察持续编辑时的资源变化，可在原命令后加 `-CollectResources`。默认不开启。下面的短验证只跑一轮加入场景，双端完成六轮编辑和最后的保存重开检查，不等待指定时长。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1 -Rows 4096 -Rounds 1 -Seconds 0 -CollectResources
+```
+
+同一测试进程运行两个客户端。三份工作簿准备好后先记录 `pairs=0` 的基准值，随后每约 30 秒及结束时，在当轮双方数值和公式一致后记录一条 `SHARED_RESOURCE`。末次采样在断开连接、保存重开之前。时间和轮次与 `windows` 中对应区间对齐，用于联合查看区间 CPU 毫秒数、界面帧耗时和同步延迟。采样在编辑与绘制计时之外执行，会产生少量额外进程开销。
+
+报告新增 `resources.samples` 和 `resources.summary`。前者按时间保留原值，后者给出各字段的首值、末值、采样峰值和末值减首值（`initial`、`last`、`peak`、`delta`）。原性能比较指标不变。采样开启时，读取失败、缺失或重复采样、轮次错位和累计数回退都会使验证失败。
+
+| 字段 | 含义 |
+| --- | --- |
+| `rss_bytes`、`private_bytes` | 进程工作集和私有提交量，单位为字节。后者包括未驻留的私有提交内存 |
+| `threads`、`handles` | 当前测试进程的线程数与句柄数 |
+| `calc_queued`、`calc_running`、`silent_snapshots` | 当前开表及计算队列长度、运行数和已占用的静默重算快照名额 |
+| `calc_finished`、`calc_withdrawn`、`disposed_batches` | 进程启动以来开表与计算队列累计结束的任务（含执行后取消）、启动前撤回的任务和后台释放批次。独立保存队列不计入前两项 |
+
+短验证只检查采样链路。读数包含测试框架和缓存预热开销，瞬时峰值可能落在采样点之间。仅凭首末差值无法判断内存泄漏。采样依赖编辑轮次完成，无法独立判定界面挂起。
+
 ### 如何判读结果
 
 1. `SHARED_JOIN` 在三个房间同时加入。每轮依次测试全量快照、每份修改一格、修改十万格或行数一半中的较小值、每行修改一格。每份逐格核对修改值和未改列。全量组以 `changed=0` 标记。每组的 `wall` 为加入总耗时，`poll_total` 和 `poll_peak` 为界面处理协作消息的总耗时与单次峰值，单位均为毫秒。比较版本时分别取各组多轮峰值的中位数。

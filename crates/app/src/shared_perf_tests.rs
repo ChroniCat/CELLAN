@@ -309,6 +309,71 @@ fn check(wb: &sheetcore::Workbook, expected: [f64; 2], rows: u32) -> bool {
     }) && wb.sheet(0).value(rows - 1, 0) == Value::Number(rows as f64)
 }
 
+// Same process as both loopback clients. Only run between edit rounds, never
+// inside draw(), switch_tab() or the interval timed for convergence.
+#[cfg(windows)]
+fn sample_resources(pairs: usize) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::{GetCurrentProcess, GetProcessHandleCount},
+        },
+    };
+
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of_val(&memory) as u32;
+    let mut handles = 0;
+    // SAFETY: both calls use the current process pseudo-handle and writable
+    // outputs. The extended memory buffer is identified by its full byte size.
+    unsafe {
+        let process = GetCurrentProcess();
+        if K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size) == 0
+            || GetProcessHandleCount(process, &mut handles) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    // Measure handles before acquiring our own snapshot. OwnedHandle also
+    // closes it on enumeration errors. Only retain the current PID's count.
+    let threads = unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while ok != 0 && entry.th32ProcessID != std::process::id() {
+            ok = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        entry.cntThreads
+    };
+    let jobs = crate::recalc_sched::workload();
+    println!(
+        "SHARED_RESOURCE pairs={pairs} rss_bytes={} private_bytes={} threads={threads} handles={handles} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}",
+        memory.WorkingSetSize, memory.PrivateUsage, jobs.queued, jobs.running,
+        jobs.finished, jobs.withdrawn, jobs.snapshots, jobs.disposed,
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sample_resources(_: usize) -> std::io::Result<()> {
+    Err(std::io::Error::other("resource sampling requires Windows"))
+}
+
 #[test]
 fn two_editors_three_tabs_converge_and_reopen() {
     let env = crate::test_env::TestEnv::new("shared-editors");
@@ -324,6 +389,10 @@ fn two_editors_three_tabs_converge_and_reopen() {
     let mut edits = 0.0f64;
     let mut delivery = Vec::new();
     let mut round = 0usize;
+    let resources = setting("RESOURCES", 0, 0, 1) == 1;
+    if resources {
+        sample_resources(0).expect("initial process resource sample");
+    }
     let started = Instant::now();
     let mut last = started;
     let mut cpu = crate::slow_frame::cpu_ms();
@@ -387,6 +456,9 @@ fn two_editors_three_tabs_converge_and_reopen() {
                 crate::slow_frame::working_set() / 1048576,
                 now_cpu.saturating_sub(cpu)
             );
+            if resources {
+                sample_resources(round).expect("process resource sample after convergence");
+            }
             let limit = setting("LIVE_P95_MS", 0, 0, 60_000);
             assert!(
                 limit == 0 || p95 <= f64::from(limit),

@@ -50,6 +50,65 @@ $large = $first -creplace "^test $joinName \.\.\. ", '' -creplace '4099', '25000
 $single = ConvertFrom-SharedPerformanceLog (@("test $joinName ...") + $large + $short + $end) 250000 1 0
 if ($single.metrics.bulk_peak_ms -ne 3 -or $single.joins.Count -ne 4) { throw 'Invalid one-round run' }
 
+# Resource samples are optional for old logs. A sampled run has an initial
+# reading plus one matching observation for every completed edit window.
+if ($report.PSObject.Properties['resources']) { throw 'Unexpected resources in a legacy report' }
+$baseline = 'SHARED_RESOURCE pairs=0 rss_bytes=128974848 private_bytes=150000000 threads=12 handles=221 calc_queued=3 calc_running=1 calc_finished=10 calc_withdrawn=0 silent_snapshots=2 disposed_batches=7'
+$mid = 'SHARED_RESOURCE pairs=10 rss_bytes=129000000 private_bytes=170000000 threads=15 handles=225 calc_queued=6 calc_running=2 calc_finished=17 calc_withdrawn=1 silent_snapshots=3 disposed_batches=8'
+$last = 'SHARED_RESOURCE pairs=12 rss_bytes=104857600 private_bytes=145000000 threads=11 handles=220 calc_queued=0 calc_running=0 calc_finished=21 calc_withdrawn=1 silent_snapshots=0 disposed_batches=11'
+$head = $first + $second + @('ok', "test $liveName ... $baseline")
+$window1 = $live[1].Substring("test $liveName ... ".Length)
+$sampled = $head + @($window1, $mid, $live[2], $last) + $end
+$sampleReport = ConvertFrom-SharedPerformanceLog $sampled 4099 2 31 -RequireResources |
+    ConvertTo-Json -Depth 6 | ConvertFrom-Json
+$points = $sampleReport.resources.samples
+$stats = $sampleReport.resources.summary
+if ($points.Count -ne 3 -or $points[0].seconds -ne 0 -or $points[1].seconds -ne 30.01 -or
+    $points[2].pairs -ne 12 -or $stats.private_bytes.delta -ne -5000000 -or
+    $stats.private_bytes.peak -ne 170000000 -or $stats.handles.last -ne 220 -or
+    $stats.calc_queued.initial -ne 3 -or $stats.calc_finished.delta -ne 11 -or
+    $stats.disposed_batches.delta -ne 4 -or $stats.silent_snapshots.last -ne 0) {
+    throw 'Invalid sampled resource trend'
+}
+foreach ($name in $expected.Keys) {
+    if ($sampleReport.metrics.$name -ne $expected[$name]) { throw "Sampling changed $name" }
+}
+# A six-round smoke run has just one window. Keep byte counters and signed
+# differences above 32-bit range exact, even with a comma decimal separator.
+$largeBaseline = $head -creplace 'private_bytes=150000000', 'private_bytes=12884901888'
+$shortWindow = $window1.Replace('pairs=10 seconds=30.01', 'pairs=6 seconds=0.12')
+$shortLast = $last.Replace('pairs=12', 'pairs=6').Replace('private_bytes=145000000', 'private_bytes=4294967296')
+try {
+    [Threading.Thread]::CurrentThread.CurrentCulture = [cultureinfo]'de-DE'
+    $oneWindow = ConvertFrom-SharedPerformanceLog ($largeBaseline + @($shortWindow, $shortLast) + $end) 4099 2 0 -RequireResources
+    if ($oneWindow.resources.samples.Count -ne 2 -or $oneWindow.resources.samples[1].seconds -ne 0.12d -or
+        $oneWindow.resources.summary.private_bytes.delta -ne -8589934592) {
+        throw 'Incorrect single-window or large-counter trend'
+    }
+} finally {
+    [Threading.Thread]::CurrentThread.CurrentCulture = $prior
+}
+$badSamples = @(
+    @{ lines = $lines; required = $true }
+    @{ lines = $head + @($window1, $live[2], $last) + $end }
+    @{ lines = $head + @($window1, $mid, $live[2]) + $end }
+    @{ lines = $head + @($window1, $mid, $mid, $live[2], $last) + $end }
+    @{ lines = $lines[0..($lines.Count - 3)] + @($last) + $end }
+    @{ lines = $sampled -creplace 'pairs=12 rss_bytes', 'pairs=11 rss_bytes' }
+    @{ lines = $sampled -creplace 'handles=220', 'handles=0' }
+    @{ lines = $sampled -creplace 'threads=12 ', '' }
+    @{ lines = $sampled -creplace 'calc_finished=21', 'calc_finished=16' }
+    @{ lines = $sampled -creplace 'calc_withdrawn=1', 'calc_withdrawn=-1' }
+    @{ lines = $sampled -creplace 'private_bytes=145000000', 'private_bytes=NaN' }
+)
+foreach ($case in $badSamples) {
+    try {
+        [void](ConvertFrom-SharedPerformanceLog $case.lines 4099 2 31 -RequireResources:([bool]$case['required']))
+    } catch { continue }
+    throw "Invalid resource log accepted: $($case.lines -join ' ')"
+}
+Write-Host "Resource trend checks passed (including $($badSamples.Count) invalid sample sets)"
+
 # Each mutation independently invalidates the otherwise valid two-round log.
 $mutations = [ordered]@{
     $joinName = 'shared_perf_tests::renamed'

@@ -125,7 +125,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 ### 后续自动化计划
 
-成绩单复用已有的 `CELLAN / Windows Gate`。下表是待建设项，尚未新增定时任务。
+成绩单复用已有的 `CELLAN / Windows Gate`。第四阶段已在双人三表测试中提供可选的[进程资源采样](shared-performance.md#第四阶段资源采样)，支持按轮次查看资源与延迟。反复开关表、独立心跳监控、挂起注入和定时长测仍待建设。
 
 | 阶段 | 任务和建议触发时机 | 完成依据 |
 | --- | --- | --- |

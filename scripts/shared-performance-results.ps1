@@ -24,7 +24,9 @@ function Get-SharedPerformanceMedian([decimal[]]$Values) {
     return ($Values[$mid - 1] + $Values[$mid]) / 2
 }
 
-function ConvertFrom-SharedPerformanceLog([string[]]$Lines, [int]$Rows, [int]$Rounds, [int]$Seconds) {
+function ConvertFrom-SharedPerformanceLog(
+    [string[]]$Lines, [int]$Rows, [int]$Rounds, [int]$Seconds, [switch]$RequireResources
+) {
     $joinTest = 'shared_perf_tests::three_shared_books_join_and_check_every_cell'
     $liveTest = 'shared_perf_tests::two_editors_three_tabs_converge_and_reopen'
     $tests = @()
@@ -32,6 +34,9 @@ function ConvertFrom-SharedPerformanceLog([string[]]$Lines, [int]$Rows, [int]$Ro
     $passed = $false
     $joins = [Collections.Generic.List[object]]::new()
     $windows = [Collections.Generic.List[object]]::new()
+    $resources = [Collections.Generic.List[object]]::new()
+    $gauges = @('rss_bytes','private_bytes','threads','handles','calc_queued','calc_running','silent_snapshots')
+    $cumulative = @('calc_finished','calc_withdrawn','disposed_batches')
     $prev = $null
 
     foreach ($line in $Lines) {
@@ -70,6 +75,25 @@ function ConvertFrom-SharedPerformanceLog([string[]]$Lines, [int]$Rows, [int]$Ro
             })
             if ($ready -ne 3) { throw 'Missing or repeated room completion' }
             $joins.Add([pscustomobject]$join)
+        } elseif ($active -ceq $liveTest -and $line -cmatch '^SHARED_RESOURCE (.+)$') {
+            $sample = Read-SharedPerformanceFields $Matches[1] (@('pairs') + $gauges + $cumulative) @()
+            # One baseline before edits, then one sample directly following each window.
+            if ($resources.Count -ne $windows.Count -or
+                (!$prev -and $sample.pairs -ne 0) -or ($prev -and $sample.pairs -ne $prev.pairs)) {
+                throw 'Missing, repeated or misplaced process resource sample'
+            }
+            foreach ($key in @('rss_bytes','private_bytes','threads','handles')) {
+                if ($sample[$key] -lt 1) { throw "Invalid process resource counter '$key'" }
+            }
+            if ($resources.Count) {
+                foreach ($key in $cumulative) {
+                    if ($sample[$key] -lt $resources[$resources.Count - 1].$key) {
+                        throw "Cumulative process counter '$key' decreased"
+                    }
+                }
+            }
+            $sample.seconds = if ($prev) { $prev.seconds } else { 0 }
+            $resources.Add([pscustomobject]$sample)
         } elseif ($active -ceq $liveTest -and $line -cmatch '^SHARED_LIVE (.+)$') {
             $window = Read-SharedPerformanceFields $Matches[1] @('pairs','frames','gt50','rss_mib','process_cpu_ms') @(
                 'seconds','p95_ms','peak_ms','switch_peak_ms','edit_peak_ms','converge_p95_ms'
@@ -129,8 +153,26 @@ function ConvertFrom-SharedPerformanceLog([string[]]$Lines, [int]$Rows, [int]$Ro
     $metrics.frames = [long]($windows | Measure-Object frames -Sum).Sum
     $metrics.gt50 = [long]($windows | Measure-Object gt50 -Sum).Sum
     $metrics.pairs = $prev.pairs
-    return [ordered]@{
+    $report = [ordered]@{
         schema_version = 1; rows = $Rows; rounds = $Rounds; seconds = $Seconds
         metrics = $metrics; tests = $tests; joins = $joins.ToArray(); windows = $windows.ToArray()
     }
+    if ($RequireResources -or $resources.Count) {
+        if ($resources.Count -ne $windows.Count + 1) { throw 'Incomplete process resource samples' }
+        $summary = [ordered]@{}
+        foreach ($key in ($gauges + $cumulative)) {
+            $initial = $resources[0].$key
+            $last = $resources[$resources.Count - 1].$key
+            $peak = $initial
+            foreach ($point in $resources) {
+                if ($point.$key -gt $peak) { $peak = $point.$key }
+            }
+            $summary[$key] = [ordered]@{
+                initial = $initial; last = $last; peak = $peak; delta = $last - $initial
+            }
+        }
+        # Keep optional observations separate from the fixed performance metric inventory.
+        $report.resources = [ordered]@{ samples = $resources.ToArray(); summary = $summary }
+    }
+    return $report
 }
