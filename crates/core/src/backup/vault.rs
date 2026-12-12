@@ -34,7 +34,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
-const POST_SAVE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
+const CAPTURE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
+const LARGE_WORKSHEET_BYTES: u64 = 2 * 1024 * 1024;
 const SMALL_PART_CDC_THRESHOLD: u64 = cdc::AVG_CHUNK_SIZE as u64;
 
 trait CaptureReader: Read + Seek {}
@@ -376,6 +377,63 @@ fn parse_snap_ts_us(snap_id: &str) -> u128 {
         .unwrap_or(0)
 }
 
+// Only trade part-level deduplication for a byte-exact first checkpoint when
+// chunking the package will process at most half the worksheet bytes. Retain
+// the ordinary ZIP content checks before publishing any object.
+fn validate_large_package<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    package_bytes: u64,
+) -> Result<bool, VaultError> {
+    let mut worksheet_bytes = 0u64;
+    for i in 0..zip.len() {
+        let Ok(part) = zip.by_index_raw(i) else {
+            return Ok(false);
+        };
+        if !matches!(
+            part.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Ok(false);
+        }
+        if part.name().starts_with("xl/worksheets/") && part.name().ends_with(".xml") {
+            worksheet_bytes = worksheet_bytes.saturating_add(part.size());
+        }
+    }
+    if worksheet_bytes < LARGE_WORKSHEET_BYTES || package_bytes > worksheet_bytes / 2 {
+        return Ok(false);
+    }
+
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    for i in 0..zip.len() {
+        let mut part = zip
+            .by_index(i)
+            .map_err(|e| VaultError::Other(format!("读取 OOXML 部件失败：{e}")))?;
+        if part.is_dir() {
+            continue;
+        }
+        let mut crc = flate2::Crc::new();
+        let mut total = 0u64;
+        loop {
+            let n = part.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+            if total > part.size() {
+                break;
+            }
+        }
+        if total != part.size() || crc.sum() != part.crc32() {
+            return Err(VaultError::Other(format!(
+                "OOXML 部件 {} 完整性校验失败，已中止备份",
+                part.name()
+            )));
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Debug)]
 pub struct Vault {
     root: PathBuf,
@@ -553,7 +611,7 @@ impl Vault {
 
     /// Capture an existing file on disk into the incremental backup vault.
     pub fn capture_file(&self, req: CaptureFileRequest) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_source(req, None, open_capture_source)
+        self.capture_with_source(req, None, false, open_capture_source)
     }
 
     /// Capture the approved original before a conditional save. The caller must
@@ -564,7 +622,17 @@ impl Vault {
         req: CaptureFileRequest,
         expected: Option<[u8; 32]>,
     ) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_source(req, expected, open_capture_source)
+        self.capture_with_source(req, expected, false, open_capture_source)
+    }
+
+    /// Like `capture_before_save`, with a byte-exact first checkpoint for
+    /// large, highly compressed worksheets. Only opt in for automatic saves.
+    pub fn capture_before_large_autosave(
+        &self,
+        req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+    ) -> Result<CaptureOutcome, VaultError> {
+        self.capture_with_source(req, expected, true, open_capture_source)
     }
 
     /// Stage an in-memory `Workbook` into a private temporary directory and ingest it.
@@ -665,6 +733,7 @@ impl Vault {
         &self,
         req: CaptureFileRequest,
         expected: Option<[u8; 32]>,
+        large_autosave: bool,
         open: impl FnOnce(&Path) -> io::Result<(R, u64)>,
     ) -> Result<CaptureOutcome, VaultError> {
         let _gc = self.gc_lock_shared()?;
@@ -695,10 +764,21 @@ impl Vault {
             latest = None;
         }
 
+        let ext = req
+            .ext
+            .as_deref()
+            .or_else(|| req.source_path.extension().and_then(|e| e.to_str()))
+            .map(sanitize_ext)
+            .unwrap_or_else(|| "xlsx".to_owned());
+        let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
+        let first_package = large_autosave
+            && req.trigger == BackupTrigger::PreSave
+            && existing.is_empty()
+            && ooxml_ext
+            && matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path));
+
         // Pass 1: Compute full-file SHA-256, exact length, and leading magic bytes.
-        let mut buffered = (req.trigger == BackupTrigger::PostSave
-            && source_len <= POST_SAVE_BUFFER_LIMIT)
-            .then(|| Vec::with_capacity(source_len as usize));
+        let mut buffered = None;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut head = [0u8; 8];
@@ -713,6 +793,13 @@ impl Vault {
                 let take = (head.len() - head_len).min(n);
                 head[head_len..head_len + take].copy_from_slice(&buf[..take]);
                 head_len += take;
+            }
+            if logical_bytes == 0
+                && source_len <= CAPTURE_BUFFER_LIMIT
+                && (req.trigger == BackupTrigger::PostSave
+                    || (first_package && buf[..n].starts_with(b"PK\x03\x04")))
+            {
+                buffered = Some(Vec::with_capacity(source_len as usize));
             }
             hasher.update(&buf[..n]);
             logical_bytes = logical_bytes.saturating_add(n as u64);
@@ -739,13 +826,6 @@ impl Vault {
             None => &mut source,
         };
 
-        let ext = req
-            .ext
-            .as_deref()
-            .or_else(|| req.source_path.extension().and_then(|e| e.to_str()))
-            .map(sanitize_ext)
-            .unwrap_or_else(|| "xlsx".to_owned());
-
         let looks_like_zip = head_len >= 4 && &head[..4] == b"PK\x03\x04";
         let looks_like_cfb = head_len >= 4 && &head[..4] == &[0xD0, 0xCF, 0x11, 0xE0];
         let mut is_encrypted = false;
@@ -770,8 +850,6 @@ impl Vault {
                 is_signed = crate::document_sign::signed_opc(&mut zip).unwrap_or(false);
             }
         }
-        let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
-
         let parent_ooxml = latest.and_then(|m| match &m.payload {
             SnapshotPayload::OoxmlParts { entries } => Some(entries.as_slice()),
             SnapshotPayload::RawChunks { .. } => None,
@@ -781,7 +859,12 @@ impl Vault {
         let (payload, content_hash, added_bytes, reused_bytes) =
             if looks_like_zip && ooxml_ext && !is_encrypted && !is_signed {
                 src_file.rewind()?;
-                match self.ingest_ooxml_parts(&mut src_file, parent_ooxml, &mut sheet_names)? {
+                match self.ingest_ooxml_parts(
+                    &mut src_file,
+                    parent_ooxml,
+                    &mut sheet_names,
+                    first_package.then_some((logical_bytes, file_sha256.as_str())),
+                )? {
                     Some(res) => res,
                     None => {
                         src_file.rewind()?;
@@ -875,8 +958,10 @@ impl Vault {
         src_file: &mut impl CaptureReader,
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
+        first_package: Option<(u64, &str)>,
     ) -> Result<Option<(SnapshotPayload, String, u64, u64)>, VaultError> {
-        let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, src_file)) else {
+        let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut *src_file))
+        else {
             return Ok(None);
         };
         if zip.index_for_name("xl/workbook.xml").is_none() {
@@ -884,6 +969,13 @@ impl Vault {
         }
         if sheet_names.is_empty() {
             *sheet_names = extract_ooxml_sheet_names(&mut zip);
+        }
+        if let Some((len, hash)) = first_package
+            && validate_large_package(&mut zip, len)?
+        {
+            drop(zip);
+            src_file.rewind()?;
+            return self.ingest_raw_chunks(src_file, false, len, hash).map(Some);
         }
 
         let parent_map: HashMap<&str, &ZipPartRef> = parent_entries

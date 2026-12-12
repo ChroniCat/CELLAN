@@ -314,6 +314,15 @@ fn measured_capture(
     request: CaptureFileRequest,
     expected: Option<[u8; 32]>,
 ) -> (CaptureOutcome, u64) {
+    measured_capture_mode(vault, request, expected, false)
+}
+
+fn measured_capture_mode(
+    vault: &Vault,
+    request: CaptureFileRequest,
+    expected: Option<[u8; 32]>,
+    large_autosave: bool,
+) -> (CaptureOutcome, u64) {
     struct Counted<'a>(File, &'a std::cell::Cell<u64>);
     impl Read for Counted<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -329,7 +338,7 @@ fn measured_capture(
     }
     let bytes = std::cell::Cell::new(0);
     let outcome = vault
-        .capture_with_source(request, expected, |path| {
+        .capture_with_source(request, expected, large_autosave, |path| {
             let (file, len) = open_capture_source(path)?;
             Ok((Counted(file, &bytes), len))
         })
@@ -430,11 +439,129 @@ fn postsave_reads_small_ooxml_once_and_streams_over_limit() {
     let large = tmp.path().join("large.bin");
     File::create(&large)
         .unwrap()
-        .set_len(POST_SAVE_BUFFER_LIMIT + 1)
+        .set_len(CAPTURE_BUFFER_LIMIT + 1)
         .unwrap();
     let (saved, read) = measured_capture(&vault, post(&large), None);
-    assert_eq!(saved.meta().logical_bytes, POST_SAVE_BUFFER_LIMIT + 1);
-    assert_eq!(read, 2 * (POST_SAVE_BUFFER_LIMIT + 1));
+    assert_eq!(saved.meta().logical_bytes, CAPTURE_BUFFER_LIMIT + 1);
+    assert_eq!(read, 2 * (CAPTURE_BUFFER_LIMIT + 1));
+}
+
+// Keep the fixture cheap to build and valid to reopen. Padding after the XML
+// root gives the worksheet the same expansion ratio as repetitive rows.
+fn compressible_worksheet(path: &Path) {
+    crate::xlsx::save_atomic(path, &sample_workbook_with_date_and_formula()).unwrap();
+    let mut zip = ZipArchive::new(io::Cursor::new(fs::read(path).unwrap())).unwrap();
+    let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
+    for i in 0..zip.len() {
+        let raw = zip.by_index_raw(i).unwrap();
+        if raw.name() != "xl/worksheets/sheet1.xml" {
+            out.raw_copy_file(raw).unwrap();
+            continue;
+        }
+        drop(raw);
+        let mut part = zip.by_index(i).unwrap();
+        out.start_file(
+            part.name(),
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        io::copy(&mut part, &mut out).unwrap();
+        out.write_all(&vec![b' '; LARGE_WORKSHEET_BYTES as usize])
+            .unwrap();
+    }
+    fs::write(path, out.finish().unwrap().into_inner()).unwrap();
+}
+
+fn saved_payload(vault: &Vault, snapshot: &CaptureOutcome) -> SnapshotPayload {
+    let meta = snapshot.meta();
+    read_manifest(&vault.snap_path(&meta.doc_id, &meta.snap_id).unwrap())
+        .unwrap()
+        .payload
+}
+
+#[test]
+fn large_autosave_preserves_first_package_then_resumes_part_dedup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let path = tmp.path().join("large.xlsx");
+    compressible_worksheet(&path);
+    let original = fs::read(&path).unwrap();
+    let expected = Some(Sha256::digest(&original).into());
+    let before = || save_request(&path, BackupTrigger::PreSave);
+    let (first, read) = measured_capture_mode(&vault, before(), expected, true);
+    assert_eq!(read, original.len() as u64);
+    let meta = first.meta();
+    assert_eq!(meta.sheet_names, ["总账", "明细"]);
+    assert!(matches!(
+        saved_payload(&vault, &first),
+        SnapshotPayload::RawChunks { .. }
+    ));
+    let copy = vault
+        .materialize_to_temp(&meta.doc_id, &meta.snap_id)
+        .unwrap();
+    assert_eq!(fs::read(copy.path()).unwrap(), original);
+    assert_eq!(crate::xlsx::load(copy.path()).unwrap().sheets.len(), 2);
+    let hit = vault
+        .capture_before_large_autosave(before(), expected)
+        .unwrap();
+    assert_eq!(hit.meta().snap_id, meta.snap_id);
+
+    let post = || {
+        vault
+            .capture_file(save_request(&path, BackupTrigger::PostSave))
+            .unwrap()
+    };
+    inject_media_part(&path, "xl/media/one.png", b"one");
+    let next = post();
+    assert!(matches!(
+        saved_payload(&vault, &next),
+        SnapshotPayload::OoxmlParts { .. }
+    ));
+    inject_media_part(&path, "xl/media/two.png", b"two");
+    let edited = post();
+    assert!(edited.is_created());
+    assert!(edited.meta().reused_bytes >= LARGE_WORKSHEET_BYTES);
+    assert!(!post().is_created());
+}
+
+#[test]
+fn large_autosave_first_capture_checks_crc_and_preserves_regular_captures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let path = tmp.path().join("original.xlsx");
+    compressible_worksheet(&path);
+    let req = || save_request(&path, BackupTrigger::PreSave);
+    let bytes = fs::read(&path).unwrap();
+    let marker = b"stored-crc-test-marker";
+    inject_media_part(&path, "xl/media/marker.png", marker);
+    let mut damaged = fs::read(&path).unwrap();
+    let offset = damaged
+        .windows(marker.len())
+        .position(|s| s == marker)
+        .unwrap();
+    damaged[offset] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    assert!(vault.capture_before_large_autosave(req(), None).is_err());
+    assert!(
+        vault
+            .list_snapshots(&doc_id_for_path(&path))
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::write(&path, bytes).unwrap();
+    let regular = vault.capture_before_save(req(), None).unwrap();
+    assert!(matches!(
+        saved_payload(&vault, &regular),
+        SnapshotPayload::OoxmlParts { .. }
+    ));
+    inject_media_part(&path, "xl/media/marker.png", marker);
+    let later = vault.capture_before_large_autosave(req(), None).unwrap();
+    assert!(matches!(
+        saved_payload(&vault, &later),
+        SnapshotPayload::OoxmlParts { .. }
+    ));
+    assert!(later.meta().reused_bytes >= LARGE_WORKSHEET_BYTES);
 }
 
 #[test]

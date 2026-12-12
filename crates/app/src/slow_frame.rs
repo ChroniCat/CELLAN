@@ -5,6 +5,12 @@ use std::time::{Duration, Instant};
 const LIMIT: Duration = Duration::from_millis(50);
 const LOG_LIMIT: u64 = 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PHASES: std::cell::Cell<Timings> = std::cell::Cell::default();
+}
+
+#[cfg_attr(test, derive(Clone, Copy))]
 #[derive(Default)]
 pub(crate) struct Timings {
     pub(crate) sync: Duration,
@@ -91,6 +97,8 @@ impl Frame {
     }
 
     pub(crate) fn finish(self, counts: impl FnOnce() -> (usize, usize, usize)) {
+        #[cfg(test)]
+        TEST_PHASES.with(|slot| slot.set(self.phases));
         let total = self.start.elapsed();
         if total < LIMIT {
             return;

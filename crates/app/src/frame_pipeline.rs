@@ -2148,6 +2148,18 @@ fn poll_background_tasks(
     times: &mut crate::slow_frame::Timings,
 ) {
     host.run_phase1_async_polls(ctx, times);
+    // Check after polling so the final receipt (including failure) immediately
+    // releases the priority hint. The active save also schedules a 100ms wake.
+    let competing_save = {
+        let st = host.ctx();
+        st.workspace.tabs.len() > 1
+            && st.net.as_ref().is_some_and(|net| net.hosting)
+            && (st.tasks.large_autosave_running || st.workspace.tabs.iter().any(|tab| {
+                matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.large_autosave_running)
+            }))
+            && ctx.input(|i| i.focused)
+    };
+    host.ctx_mut().workspace.autosave_pace.prioritize_window(competing_save);
     host.tick_backup_center(ctx);
     {
         let r = host.ctx();

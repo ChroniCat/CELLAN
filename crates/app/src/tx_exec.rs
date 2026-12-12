@@ -1893,17 +1893,43 @@ impl SheetApp {
     ) -> Result<TxBatchOutcome, TxError> {
         batch.guard.verify(self)?;
         let tx_intent = TxIntent::CellBatch(batch.intent);
+        // Sample before execution marks the workbook dirty. Never let one
+        // shared edit cover earlier local-only changes on a delegated guest.
+        let prior_seq = (broadcast_touched && !defer_recalc
+            // A pending local save has provisionally cleared the dirty flag.
+            && self.tasks.saving.is_none()
+            && self.is_delegated_collab_client()
+            && self.only_shared_cell_edits()
+            && self.net.as_ref().is_some_and(|net| net.is_live()))
+            .then(|| self.doc.collab.outbox.latest_commit_seq());
         let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
             .with_delivery(delivery);
-        Ok(self.finalize_local_commit(
+        let outcome = self.finalize_local_commit(
             commit,
             LocalCommitOptions {
                 defer_recalc,
                 broadcast_collab: broadcast_touched,
                 ..LocalCommitOptions::local_only()
             },
-        ))
+        );
+        // Only pure cell ops can use the cell clock. Mixed edits have their own
+        // coverage rules. The receipt still has to pass clock and watermark checks.
+        let sync = &outcome.collab_sync;
+        if let Some(seq) = prior_seq
+            && !sync.cells.is_empty()
+            && sync.styles.is_empty() && sync.meta.is_empty() && sync.rich.is_empty()
+            && sync.overwritten_spills.is_empty()
+            && self.doc.collab.outbox.latest_commit_seq() > seq
+            && self.doc.collab.outbox.is_empty()
+            && let Some(peer) = self.doc.collab.peer.as_ref()
+        {
+            // The outbox is empty when the network thread accepts the ops.
+            // Only an ACK observed before Saved proves the host received them.
+            self.doc.collab.outbox.require_batch_ack(peer.clock);
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+        }
+        Ok(outcome)
     }
 
     fn apply_tx_effects_internal(

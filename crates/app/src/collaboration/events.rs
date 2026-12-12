@@ -3025,7 +3025,7 @@ impl SheetApp {
                         self.set_status_warn(msg);
                     }
                 }
-                net::NetEvent::Saved { room_id, clock, watermark_seq, biff8, ooxml_charts } => {
+                net::NetEvent::Saved { room_id, acked_op_ts, clock, watermark_seq, biff8, ooxml_charts } => {
                     // 后台标签可能尚在处理旧批次，而读取线程已切换到新房间的水位。
                     let Some(room) = self.net.as_ref().map(|n| n.save_receipt_room()) else { continue };
                     let current = room.lock().unwrap_or_else(|e| e.into_inner());
@@ -3035,6 +3035,7 @@ impl SheetApp {
                     let dirty = self.wb.dirty;
                     doc_io::save::receive_host_save_with_receipts(
                         self,
+                        acked_op_ts,
                         clock,
                         watermark_seq,
                         biff8,

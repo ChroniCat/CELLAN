@@ -252,7 +252,17 @@ fn worker_loop(
             BackupWorkerCmd::CaptureWorkbook { doc_uid, .. } => Some(*doc_uid),
             _ => None,
         };
+        let automatic = matches!(
+            &cmd,
+            BackupWorkerCmd::CaptureWorkbook { manual: false, .. }
+                | BackupWorkerCmd::RekeyAndCaptureSaved { capture_on_save: true, .. }
+        );
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _priority = if automatic {
+                crate::recalc_sched::ThreadPriorityGuard::automatic_backup()
+            } else {
+                None
+            };
             handle_cmd(&root, cmd)
         }));
         let msg = match res {

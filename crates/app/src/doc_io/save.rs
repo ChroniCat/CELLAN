@@ -39,11 +39,13 @@ pub(crate) fn receive_host_save_with_biff8(
     watermark_seq: Option<u64>,
     biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
 ) {
-    receive_host_save_with_receipts(host, clock, watermark_seq, biff8_receipt, None);
+    let acked = host.io_ref().0.net.as_ref().map_or(0, |net| net.acked_op_ts());
+    receive_host_save_with_receipts(host, acked, clock, watermark_seq, biff8_receipt, None);
 }
 
 pub(crate) fn receive_host_save_with_receipts(
     host: &mut impl DocIoHost,
+    acked_op_ts: u64,
     clock: u64,
     watermark_seq: Option<u64>,
     biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
@@ -93,7 +95,9 @@ pub(crate) fn receive_host_save_with_receipts(
             }
         }
     }
-    receive_host_save_with_watermark(host, clock, watermark_seq);
+    if host.io_ref().0.doc.collab.outbox.batch_ack_satisfied(acked_op_ts) {
+        receive_host_save_with_watermark(host, clock, watermark_seq);
+    }
     // Phase B: After host receipt coverage has been checked and dirty flags cleared,
     // stamp persisted OOXML chart `(part, drawing)` and purge `deleted_charts` on guests
     // so subsequent guest edits/deletes/undos and failover takeovers match the saved `.xlsx`.
@@ -146,13 +150,12 @@ pub(crate) fn receive_host_save_with_watermark(
     watermark_seq: Option<u64>,
 ) {
     let delegated = host.is_delegated_collab_client();
-    let covers = host.host_receipt_covers_workbook();
-    let (c, _) = host.io_mut();
+    let (c, _) = host.io_ref();
     let was_waiting = c
         .doc
         .collab
         .delegated_save_pending
-        .is_some_and(|(uid, _)| uid == *c.doc_uid);
+        .is_some_and(|(uid, _)| uid == c.doc_uid);
     let wm_ok = c
         .net
         .as_ref()
@@ -161,15 +164,21 @@ pub(crate) fn receive_host_save_with_watermark(
         && !c.doc.collab.room_lost
         && c.doc.collab.joined_doc
         && c.wb.path.is_none();
-    let eligible = delegated || (remote_guest && was_waiting);
-    if eligible
-        && covers
+    let remote_request = remote_guest && was_waiting;
+    let candidate = (delegated || remote_request)
         && wm_ok
         && c.tasks.saving.is_none()
         && c.wb.biff8_row_ops.is_empty()
         && c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock)
-        && (c.wb.dirty || was_waiting)
-    {
+        && (c.wb.dirty || was_waiting);
+    // Skip metadata and pivot comparisons for receipts that cannot affect this
+    // guest. An outstanding remote request still needs the negative response.
+    if !candidate && !(remote_request && wm_ok) {
+        return;
+    }
+    let covers = host.host_receipt_covers_workbook();
+    let (c, _) = host.io_mut();
+    if candidate && covers {
         if let Some(net) = c.net.as_ref() {
             net.clear_saved_watermark(watermark_seq);
         }
@@ -366,6 +375,7 @@ pub(crate) fn receive_host_save_with_watermark(
             c.doc.collab.wb_base_hash.clear();
         }
         c.wb.dirty = false;
+        c.doc.collab.outbox.confirm_saved_batches();
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
         if was_waiting {
             c.doc.collab.delegated_save_pending = None;
@@ -375,7 +385,7 @@ pub(crate) fn receive_host_save_with_watermark(
                 "主持人已保存共享工作簿".into()
             };
         }
-    } else if remote_guest && was_waiting && wm_ok && !covers {
+    } else if remote_request && wm_ok && !covers {
         c.doc.collab.delegated_save_pending = None;
         *c.status =
             "主持人已保存共享工作簿，但本机仍有主持人无法确认的本地改动，请使用「另存为」保留副本"
@@ -1419,12 +1429,23 @@ pub(crate) fn closing_document(host: &impl DocIoHost, uid: u64) -> bool {
 /// after every tab switch, permission change or close request.
 #[derive(Default)]
 pub(crate) struct AutosavePace {
+    priority: Option<crate::recalc_sched::ThreadPriorityGuard>,
     not_before: Option<Instant>,
     waiting_since: Option<Instant>,
 }
 
 impl AutosavePace {
     const GAP: Duration = Duration::from_millis(500);
+
+    // Switching back to normal after every frame can cost an entire Windows
+    // scheduling quantum under contention. Hold only while the save competes.
+    pub(crate) fn prioritize_window(&mut self, competing: bool) {
+        if !competing {
+            self.priority = None;
+        } else if self.priority.is_none() {
+            self.priority = crate::recalc_sched::ThreadPriorityGuard::shared_autosave();
+        }
+    }
 
     pub(crate) fn note_slow_frame(&mut self, now: Instant) {
         self.not_before = Some(now + Self::GAP);

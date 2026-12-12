@@ -195,6 +195,8 @@ pub enum NetEvent {
     /// 宿主已完成原文件保存，通知在线成员清除脏状态
     Saved {
         room_id: String,
+        // Local receive order only. A later ACK must not validate an older save.
+        acked_op_ts: u64,
         clock: u64,
         watermark_seq: Option<u64>,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
@@ -12515,6 +12517,7 @@ fn join_session(
                         }
                         Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, .. } => {
                             let _ = evt_tx.send(NetEvent::Saved {
+                                acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire),
                                 room_id: conn_room_id.clone(), clock, watermark_seq, biff8, ooxml_charts,
                             });
                         }

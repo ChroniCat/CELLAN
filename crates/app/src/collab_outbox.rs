@@ -236,6 +236,8 @@ pub(crate) struct DrainStepReport {
 pub(crate) struct CollabOutbox {
     chunks: VecDeque<OutboxChunk>,
     next_commit_seq: u64,
+    /// Last delegated cell batch that must have reached the host before Saved.
+    required_batch_ack: u64,
     deny_baseline: Option<u64>,
     guest_session: Option<String>,
     rejoin_meta: Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)>,
@@ -250,6 +252,23 @@ impl CollabOutbox {
 
     fn alloc_commit_seq(&mut self) -> u64 {
         self.next_commit_seq = self.next_commit_seq.saturating_add(1);
+        self.next_commit_seq
+    }
+
+    pub(crate) fn require_batch_ack(&mut self, ts: u64) {
+        self.required_batch_ack = self.required_batch_ack.max(ts);
+    }
+
+    pub(crate) fn batch_ack_satisfied(&self, acked: u64) -> bool {
+        acked >= self.required_batch_ack
+    }
+
+    pub(crate) fn confirm_saved_batches(&mut self) {
+        self.required_batch_ack = 0;
+    }
+
+    /// Includes transactions already dispatched during this UI turn.
+    pub(crate) fn latest_commit_seq(&self) -> u64 {
         self.next_commit_seq
     }
 
@@ -1057,6 +1076,7 @@ impl CollabOutbox {
         let dropped = self.pending_ops();
         self.chunks.clear();
         self.guest_session = None;
+        self.required_batch_ack = 0;
         self.rejoin_meta.clear();
         self.deny_baseline = None;
         dropped

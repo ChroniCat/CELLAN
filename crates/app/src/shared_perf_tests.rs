@@ -248,6 +248,7 @@ fn paired_apps(
     contexts: &[egui::Context; 2],
     rows: u32,
     disk_fixture: bool,
+    delegated: bool,
 ) -> [Box<SheetApp>; 2] {
     let mut host = Box::new(start(&contexts[0]));
     let mut guest = Box::new(start(&contexts[1]));
@@ -272,9 +273,12 @@ fn paired_apps(
             if idx > 0 {
                 app.new_document();
             }
-            let path = env.path(&format!("{name}-{site}.xlsx"));
+            let source = if delegated { 1 } else { site };
+            let path = env.path(&format!("{name}-{source}.xlsx"));
             if disk_fixture {
-                std::fs::copy(&template, &path).unwrap();
+                if site == source {
+                    std::fs::copy(&template, &path).unwrap();
+                }
                 app.wb = sheetcore::xlsx::load(&path).unwrap();
             } else {
                 app.wb = wb.clone();
@@ -303,6 +307,12 @@ fn paired_apps(
         )
         .unwrap();
         client.enable_fast_snapshot_handoff_with_styles(&guest.wb.styles);
+        if delegated {
+            // Welcome must see the original path before installing room data.
+            assert_eq!(host.wb.path, guest.wb.path);
+            guest.doc.collab.shared_client_source =
+                Some((guest.doc_uid, guest.wb.path.clone().unwrap()));
+        }
         guest.net = Some(client);
         let end = Instant::now() + Duration::from_secs(45);
         while !guest.doc.collab.joined_doc || guest.doc.collab.in_snapshot {
@@ -312,6 +322,9 @@ fn paired_apps(
             std::thread::sleep(Duration::from_millis(3));
         }
         assert!(guest.doc.collab.snapshot_is_delta);
+        if delegated {
+            assert!(guest.is_delegated_collab_client());
+        }
     }
     [host, guest]
 }
@@ -413,12 +426,38 @@ fn tab_tasks(app: &SheetApp, index: usize) -> &DocumentTasks {
     }
 }
 
+// CPU accounting is coarse on Windows. Compare aggregates with elapsed time,
+// not individual sub-millisecond samples.
+#[cfg(windows)]
+fn ui_cpu_us() -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let (mut start, mut end, mut kernel, mut user) = Default::default();
+    // SAFETY: the handle is for this thread and the four FILETIME outputs are writable.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut start, &mut end, &mut kernel, &mut user) } == 0 {
+        return 0;
+    }
+    let ticks = |t: windows_sys::Win32::Foundation::FILETIME| {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    };
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+#[cfg(not(windows))]
+fn ui_cpu_us() -> u64 { 0 }
+
 // Keep at most one measurement window, even on multi-hour runs.
 #[derive(Default)]
 struct SaveSamples {
     host: Vec<f64>,
     guest: Vec<f64>,
     delivery: Vec<f64>,
+    switch: Vec<f64>,
+    edit: Vec<f64>,
+    sync: Vec<f64>,
+    save: Vec<f64>,
+    calc: Vec<f64>,
+    grid: Vec<f64>,
+    draw: Vec<f64>,
 }
 
 impl SaveSamples {
@@ -427,6 +466,13 @@ impl SaveSamples {
             ("host", &mut self.host),
             ("guest", &mut self.guest),
             ("delivery", &mut self.delivery),
+            ("switch", &mut self.switch),
+            ("edit", &mut self.edit),
+            ("sync", &mut self.sync),
+            ("save", &mut self.save),
+            ("calc", &mut self.calc),
+            ("grid", &mut self.grid),
+            ("draw", &mut self.draw),
         ] {
             let n = values.len();
             if n == 0 {
@@ -447,6 +493,68 @@ impl SaveSamples {
 
 #[test]
 fn two_editors_three_tabs_converge_and_reopen() {
+    run_shared_edits(false);
+}
+
+#[test]
+fn delegated_cell_batch_cannot_cover_an_earlier_local_only_change() {
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let env = crate::test_env::TestEnv::new("delegated-local-only");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let contexts = [egui::Context::default(), egui::Context::default()];
+    let [host, mut guest] = paired_apps(&env, &contexts, 4096, true, true);
+    write_number(&mut guest, 1, 234.);
+    assert!(guest.host_receipt_covers_workbook());
+    // A high room clock from another writer does not acknowledge this guest.
+    doc_io::save::receive_host_save_with_receipts(
+        &mut *guest, 0, u64::MAX, Some(u64::MAX), None, None,
+    );
+    assert!(guest.wb.dirty);
+    let local = Cell { value: Value::Number(123.), formula: None };
+    guest.execute_cell_batch_tx(
+        CellBatchIntent::new(0, vec![CellWrite::cell(5, 0, local)]),
+        None,
+        (0, 5, 0),
+    ).unwrap();
+    assert!(!guest.host_receipt_covers_workbook());
+    write_number(&mut guest, 1, 456.);
+    assert!(!guest.host_receipt_covers_workbook());
+    guest.receive_host_save_with_watermark(u64::MAX, Some(u64::MAX));
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(5, 0), Value::Number(123.));
+
+    // A pending Save As temporarily clears dirty. If it fails, a concurrent
+    // shared batch must not have certified the old local value for the host.
+    let app = guest.as_mut();
+    app.tasks.start_save_checked(
+        &mut app.wb, env.path("failed-copy.xlsx"), None, None, None,
+        |_| Some("simulated save error".into()),
+    );
+    assert!(!app.wb.dirty && app.tasks.saving.is_some());
+    write_number(app, 1, 789.);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.tasks.saving.is_some() {
+        assert!(Instant::now() < deadline);
+        app.poll_save();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.host_receipt_covers_workbook());
+    app.receive_host_save_with_watermark(u64::MAX, Some(u64::MAX));
+    assert!(app.wb.dirty);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(123.));
+    for app in [&guest, &host] {
+        for net in nets(app) {
+            net.shutdown();
+        }
+    }
+}
+
+#[test]
+fn three_shared_originals_delegate_autosave_and_reopen() {
+    run_shared_edits(true);
+}
+
+fn run_shared_edits(delegated: bool) {
     let env = crate::test_env::TestEnv::new("shared-editors");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let rows = setting("ROWS", 8192, 4096, 500_000);
@@ -454,9 +562,9 @@ fn two_editors_three_tabs_converge_and_reopen() {
     let contexts = [egui::Context::default(), egui::Context::default()];
     // Unset preserves the in-memory reference workload. Explicit 0 and 1 use
     // identical on-disk books, with autosave enabled only for the host in 1.
-    let disk_fixture = std::env::var_os("CELLAN_SHARED_ON").is_some();
-    let autosave = setting("ON", 0, 0, 1) == 1;
-    let mut apps = paired_apps(&env, &contexts, rows, disk_fixture);
+    let disk_fixture = delegated || std::env::var_os("CELLAN_SHARED_ON").is_some();
+    let autosave = delegated || setting("ON", 0, 0, 1) == 1;
+    let mut apps = paired_apps(&env, &contexts, rows, disk_fixture, delegated);
     apps[0].app.autosave = autosave;
     let mut samples = [SaveSamples::default(), SaveSamples::default()];
     let mut values = [[1., 2.]; 3];
@@ -472,6 +580,7 @@ fn two_editors_three_tabs_converge_and_reopen() {
     }
     let started = Instant::now();
     let mut last = started;
+    let mut ui_cpu = ui_cpu_us();
     let mut cpu = crate::slow_frame::cpu_ms();
     loop {
         // Classify the whole pair by host activity before either user edits.
@@ -485,13 +594,19 @@ fn two_editors_three_tabs_converge_and_reopen() {
             let idx = (round + site * ((round / 3) % 2)) % 3;
             let t = Instant::now();
             apps[site].switch_tab(idx);
-            switches = switches.max(t.elapsed().as_secs_f64() * 1000.);
+            let switch_ms = t.elapsed().as_secs_f64() * 1000.;
+            switches = switches.max(switch_ms);
             assert_eq!(apps[site].workspace.active_tab, idx);
             let value = 10_000. + (round * 10 + site) as f64;
             values[idx][site] = value;
             let edit = Instant::now();
             write_number(&mut apps[site], site as u32, value);
-            edits = edits.max(edit.elapsed().as_secs_f64() * 1000.);
+            let edit_ms = edit.elapsed().as_secs_f64() * 1000.;
+            edits = edits.max(edit_ms);
+            if disk_fixture {
+                sample.switch.push(switch_ms);
+                sample.edit.push(edit_ms);
+            }
             apps[site]
                 .net
                 .as_ref()
@@ -503,8 +618,15 @@ fn two_editors_three_tabs_converge_and_reopen() {
             for (site, (app, ctx)) in apps.iter_mut().zip(&contexts).enumerate() {
                 // Count the synchronous tab switch and input against that
                 // client's next frame, without charging it the other user's work.
-                let dt = std::mem::take(&mut input_ms[site]) + draw(app, ctx);
+                let draw_ms = draw(app, ctx);
+                let dt = std::mem::take(&mut input_ms[site]) + draw_ms;
                 if disk_fixture {
+                    let phases = crate::slow_frame::TEST_PHASES.with(|slot| slot.take());
+                    sample.sync.push(phases.sync.as_secs_f64() * 1000.);
+                    sample.save.push(phases.save.as_secs_f64() * 1000.);
+                    sample.calc.push(phases.calc.as_secs_f64() * 1000.);
+                    sample.grid.push(phases.grid.as_secs_f64() * 1000.);
+                    sample.draw.push(draw_ms);
                     if site == 0 {
                         sample.host.push(dt);
                     } else {
@@ -548,6 +670,9 @@ fn two_editors_three_tabs_converge_and_reopen() {
                 now_cpu.saturating_sub(cpu)
             );
             if disk_fixture {
+                let current = ui_cpu_us();
+                println!("AUTOSAVE_CPU pairs={round} ui_us={}", current.saturating_sub(ui_cpu));
+                ui_cpu = current;
                 for (busy, sample) in samples.iter_mut().enumerate() {
                     sample.report(busy, round);
                 }
@@ -592,8 +717,11 @@ fn two_editors_three_tabs_converge_and_reopen() {
                         tasks.last_edit.map_or(0, |t| t.elapsed().as_millis())
                     );
                 }
-                if saving || dirty || tasks.last_save_ms.is_none()
-                {
+                if delegated {
+                    let guest = tab_tasks(&apps[1], i);
+                    assert!(guest.saving.is_none() && guest.last_save_ms.is_none());
+                }
+                if saving || dirty || tasks.last_save_ms.is_none() {
                     pending += 1;
                 }
             }
@@ -613,6 +741,19 @@ fn two_editors_three_tabs_converge_and_reopen() {
             "AUTOSAVE_DRAIN books=3 elapsed_ms={}",
             drain.elapsed().as_millis()
         );
+        if delegated {
+            let receipt_start = Instant::now();
+            while (0..3).any(|i| book(&apps[1], i).dirty) {
+                assert!(receipt_start.elapsed() < Duration::from_secs(10), "guest still dirty");
+                for (app, ctx) in apps.iter_mut().zip(&contexts) {
+                    draw(app, ctx);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for i in 0..3 {
+                assert!(tab_tasks(&apps[1], i).last_save_ms.is_none());
+            }
+        }
     }
     for app in apps.iter().rev() {
         for net in nets(app) {

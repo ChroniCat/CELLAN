@@ -166,6 +166,101 @@ impl Drop for DependencyBuild {
     }
 }
 
+/// Own the thread handle so dropping a window or unwinding a backup always
+/// restores the original thread, even when disposal runs on another worker.
+pub(crate) struct ThreadPriorityGuard {
+    #[cfg(windows)]
+    thread: std::os::windows::io::OwnedHandle,
+}
+
+impl ThreadPriorityGuard {
+    #[cfg(windows)]
+    fn adjust(priority: i32) -> Option<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::DuplicateHandle,
+            System::Threading::{
+                GetCurrentProcess, GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
+            },
+        };
+        // SAFETY: the pseudo-handles belong to this process. DuplicateHandle
+        // returns a new non-inherited handle owned solely by the guard.
+        unsafe {
+            let thread = GetCurrentThread();
+            if GetThreadPriority(thread) != THREAD_PRIORITY_NORMAL {
+                return None;
+            }
+            let process = GetCurrentProcess();
+            let mut handle = std::ptr::null_mut();
+            if DuplicateHandle(process, thread, process, &mut handle, THREAD_SET_INFORMATION, 0, 0) == 0 {
+                return None;
+            }
+            let owned = OwnedHandle::from_raw_handle(handle);
+            if SetThreadPriority(thread, priority) == 0 {
+                return None;
+            }
+            Some(Self { thread: owned })
+        }
+    }
+
+    pub(crate) fn automatic_backup() -> Option<Self> {
+        #[cfg(windows)]
+        return Self::adjust(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+        #[cfg(not(windows))]
+        None
+    }
+
+    pub(crate) fn shared_autosave() -> Option<Self> {
+        #[cfg(windows)]
+        return Self::adjust(windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
+        #[cfg(not(windows))]
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThreadPriorityGuard {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        // SAFETY: the owned handle remains valid until after drop completes.
+        unsafe { SetThreadPriority(self.thread.as_raw_handle(), THREAD_PRIORITY_NORMAL); }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn autosave_priority_is_local_to_one_operation_even_on_unwind() {
+    let _env = crate::test_env::TestEnv::new("autosave-thread-priority");
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    assert_eq!(current(), THREAD_PRIORITY_NORMAL);
+    let mut pace = crate::doc_io::save::AutosavePace::default();
+    for _ in 0..3 {
+        pace.prioritize_window(true);
+        assert_eq!(current(), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert!(ThreadPriorityGuard::automatic_backup().is_none());
+    }
+    pace.prioritize_window(false);
+    assert_eq!(current(), THREAD_PRIORITY_NORMAL);
+    pace.prioritize_window(true);
+    std::thread::spawn(move || drop(pace)).join().unwrap();
+    assert_eq!(current(), THREAD_PRIORITY_NORMAL);
+    let mut observed = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ThreadPriorityGuard::automatic_backup();
+        observed = Some(current());
+        panic!("simulate failed backup");
+    }));
+    assert!(result.is_err());
+    assert_eq!(observed, Some(THREAD_PRIORITY_BELOW_NORMAL));
+    assert_eq!(current(), THREAD_PRIORITY_NORMAL);
+}
+
 fn set_background_thread_priority() {
     #[cfg(windows)]
     unsafe {

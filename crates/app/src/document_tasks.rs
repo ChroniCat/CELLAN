@@ -1769,7 +1769,12 @@ impl DocumentTasks {
                         } else {
                             None
                         };
-                        if let Err(error) = vault.capture_before_save(request, expected) {
+                        let captured = if large_auto && signing_certificate.is_none() {
+                            vault.capture_before_large_autosave(request, expected)
+                        } else {
+                            vault.capture_before_save(request, expected)
+                        };
+                        if let Err(error) = captured {
                             let _ = history_tx.send(format!("保存前的本地备份提示：{error:#}"));
                         }
                     }
