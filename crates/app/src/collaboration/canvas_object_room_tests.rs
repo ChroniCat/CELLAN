@@ -1,7 +1,7 @@
 //! Comprehensive multi-peer TCP room tests for Protocol Gen 5 Collaborative Canvas Objects:
 //! Shapes/TextBoxes, Regular Charts + `OoxmlChartSaveReceipt`, Floating Pictures,
 //! atomic Picture-to-Cell embed (`_xlfn.DISPIMG`), Undo/Redo, CAS/Lock/Protection arbitration,
-//! late-join & delta reconnect, failover takeover, Gen 5<->Gen 4 interop, and BIFF8 `.xls` safety.
+//! late-join & delta reconnect, failover takeover, Gen 7<->Gen 6 interop, and BIFF8 `.xls` safety.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -913,7 +913,7 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
     let env = crate::test_env::TestEnv::new("collab-canvas-gen5-gen4-biff8");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
-    // --- Part A: Gen 5 <-> Gen 4 interop gate ---
+    // --- Part A: Gen 7 <-> Gen 6 interop gate ---
     let xlsx_path = env.path("interop.xlsx");
     sheetcore::xlsx::save_atomic(&xlsx_path, &make_chart_workbook()).unwrap();
     let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
@@ -928,7 +928,7 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
 
     let port = host.net.as_ref().unwrap().port;
     let pw = info.secret.clone();
-    let handshake_peer = move |site: u32, proto_gen: u16, min_gen: u16| {
+    let handshake_peer = move |site: u32, proto_gen: u16, table_filter_sync: bool| {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut w = stream.try_clone().unwrap();
@@ -944,11 +944,11 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
             "t": "Hello", "site": site, "name": format!("Gen{proto_gen}Peer{site}"), "doc": "interop.xlsx",
             "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g{proto_gen}-{site}"),
             "protocol_gen": proto_gen,
-            "min_protocol_gen": min_gen,
+            "min_protocol_gen": proto_gen - 1,
             "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
             "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
             "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
-            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "table_filter_sync": table_filter_sync, "sort_permutation": true, "palette_styles": true,
             "binary_v3": false, "compact_v3": false
         });
         let mut sealed = sess.seal(&hello.to_string());
@@ -962,34 +962,32 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         (stream, resp)
     };
 
-    // Retired Gen 4 peer (< PROTOCOL_GEN_MIN_SUPPORTED = 5) is denied immediately at handshake.
-    let jh_gen4 = std::thread::spawn({
-        let f = handshake_peer.clone();
-        move || f(19, 4, 3)
-    });
-    poll_until(&mut [&mut host, &mut guest5], "wait Gen 4 handshake denial", |_| jh_gen4.is_finished());
-    let (_, denied_gen4) = jh_gen4.join().unwrap();
-    assert_eq!(denied_gen4["t"], "Denied", "{denied_gen4}");
-    assert!(
-        denied_gen4["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("升级"),
-        "expected upgrade guidance on Gen 4 handshake denial: {denied_gen4}"
-    );
+    // Both retired generations are denied at handshake, even with full baseline flags.
+    for generation in [4, 5] {
+        let jh = std::thread::spawn({
+            let f = handshake_peer.clone();
+            move || f(19, generation, true)
+        });
+        poll_until(&mut [&mut host, &mut guest5], "wait retired peer denial", |_| jh.is_finished());
+        let (_, retired) = jh.join().unwrap();
+        assert_eq!(retired["t"], "Denied", "{retired}");
+        assert!(
+            retired["reason"].as_str().unwrap_or("").contains("升级"),
+            "expected upgrade guidance on Gen {generation} handshake denial: {retired}"
+        );
+    }
 
-    // Gen 5 (PROTOCOL_GEN_MIN_SUPPORTED) peer joins cleanly and keeps CanvasObjects enabled
-    // (Gen 5 supports CanvasObjects!), while Gen 6 sheet-filter sync is gated until Gen 5 leaves.
+    // Missing table_filter_sync in Gen 6 gates SheetFilter without disabling CanvasObjects.
     let jh = std::thread::spawn({
         let f = handshake_peer.clone();
-        move || f(20, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 4)
+        move || f(20, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, false)
     });
-    poll_until(&mut [&mut host, &mut guest5], "wait Gen 5 handshake", |_| jh.is_finished());
-    let (gen5_stream, welcome) = jh.join().unwrap();
+    poll_until(&mut [&mut host, &mut guest5], "wait limited Gen 6 handshake", |_| jh.is_finished());
+    let (limited_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host keeps canvas_object_tx enabled while gating Gen 6 sheet filter for Gen 5 peer",
+        "host keeps canvas_object_tx enabled while gating Gen 6 sheet filter for limited Gen 6 peer",
         |p| {
             p[0].net.as_ref().unwrap().supports_canvas_object_tx()
                 && !p[0].net.as_ref().unwrap().supports_sheet_filter_sync()
@@ -1008,17 +1006,17 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         "插入形状",
     )
     .unwrap();
-    // CanvasObjects commits cleanly with Gen 5 peer online!
+    // CanvasObjects commits cleanly with limited Gen 6 peer online!
     host.submit_canvas_objects_in_room(tb_patch).unwrap();
     poll_until(
         &mut [&mut host, &mut guest5],
-        "canvas patch commits while Gen 5 peer is online",
+        "canvas patch commits while limited Gen 6 peer is online",
         |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
     );
-    drop(gen5_stream);
+    drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host re-enables sheet_filter_sync after Gen 5 leaves",
+        "host re-enables sheet_filter_sync after limited Gen 6 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
 

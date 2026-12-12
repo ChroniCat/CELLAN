@@ -1438,9 +1438,10 @@ mod tests {
 
     #[test]
     fn gen6_peer_eq_wire_roundtrip_bounds_redaction_and_audit_mode_req() {
-        // Protocol constants & registry remain strictly pinned at Gen 6 / Min 5 / 14 Hello bools.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 6);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 5);
+        // The Gen 6 metadata wire format is still supported without another Hello flag.
+        assert_eq!(PROTOCOL_GEN_CURRENT, 7);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 6);
+        assert_eq!(crate::sync::PROTOCOL_GEN_PEER_EQ_META, 6);
         assert_eq!(HELLO_CAPABILITY_REGISTRY.len(), 14);
 
         let mut page = PageSetup::default();

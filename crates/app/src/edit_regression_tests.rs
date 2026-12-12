@@ -11418,8 +11418,16 @@ fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() 
     );
 
     // 3) 在输入框内从右向左拖选括号内文本，再点选网格 E1 替换选中内容
-    let drag_from = egui::pos2(ed_rect.right() - 10.0, ed_rect.center().y);
-    let drag_to = egui::pos2(ed_rect.left() + 34.0, ed_rect.center().y);
+    // 按真实字体测量括号内的区间。固定像素在不同字体下可能选到 M(A1:B4)，
+    // 这种截断函数名的选区必须拒绝替换，不能生成看似有效的 =SUE1。
+    let cursor_pos = |prefix: &str| {
+        let width = ctx.fonts(|f| {
+            f.layout_no_wrap(prefix.into(), app.grid_editor_font(), egui::Color32::WHITE).size().x
+        });
+        egui::pos2(ed_rect.left() + 5.5 + width, ed_rect.center().y)
+    };
+    let drag_from = cursor_pos("=SUM(A1:B4");
+    let drag_to = cursor_pos("=SUM(");
     drag_grid(&mut app, &ctx, drag_from, drag_to);
     assert_eq!(
         app.editing.as_ref().unwrap().buf,
@@ -11433,17 +11441,14 @@ fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() 
         .unwrap()
         .text_selection
         .expect("在输入框内拖选应形成有效文本选区");
-    assert!(s < e, "在输入框内拖选应形成有效文本选区");
+    assert_eq!((s, e), (5, 10), "应准确选中括号中的 A1:B4");
     let e1 = egui::pos2(
         HEAD_W + app.wb.sheets[0].cols.pos(4) + 12.0,
         HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
     );
     click_grid(&mut app, &ctx, e1);
     let after = &app.editing.as_ref().unwrap().buf;
-    assert!(
-        after.contains("E1") && !after.contains("E1A1:B4"),
-        "点选网格单元格应替换输入框内选中的括号内容，实际为 {after:?}"
-    );
+    assert_eq!(after, "=SUM(E1)", "点选网格单元格应仅替换括号内容");
 }
 
 #[test]
@@ -22647,4 +22652,185 @@ fn formula_bar_click_other_cell_commits_and_transfers_focus_unless_expecting_ref
     assert_eq!(app.sel, (3, 3));
     assert_eq!(app.wb.sheet(0).formula_of(4, 0), Some("=A1+A1"));
     assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(20.0));
+}
+
+fn select_sum_endpoint_in_formula_bar(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    selection: (usize, usize),
+) {
+    for col in 0..4 {
+        app.wb.sheet_mut(0).set(7, col, number(f64::from(col + 1)));
+    }
+    app.wb.sheet_mut(0).set(7, 4, Cell {
+        value: Value::Number(3.0),
+        formula: Some("=SUM(A8:B8)".into()),
+    });
+    app.sel = (7, 4);
+    app.sel_end = app.sel;
+    select_formula_bar_text(app, ctx, selection);
+}
+
+fn select_formula_bar_text(app: &mut SheetApp, ctx: &egui::Context, selection: (usize, usize)) {
+    ui_frame(app, ctx, vec![]);
+    let bar = formula_bar_point(app);
+    click(app, ctx, bar);
+    ui_frame(app, ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some(selection);
+    ui_frame(app, ctx, vec![]);
+    assert_eq!(app.editing.as_ref().unwrap().text_selection, Some(selection));
+}
+
+fn click_formula_target(app: &mut SheetApp, ctx: &egui::Context, row: u32, col: u32) {
+    let sh = app.wb.sheet(app.sheet_idx);
+    let pos = app.interaction.last_pane + egui::vec2(
+        HEAD_W + sh.cols.pos(col) + sh.cols.size(col) * 0.5,
+        HEAD_H + sh.rows.pos(row) + sh.rows.size(row) * 0.5,
+    );
+    click(app, ctx, pos);
+    ui_frame(app, ctx, vec![]);
+}
+
+#[test]
+fn formula_bar_partial_reference_selection_preserves_formula_on_click() {
+    let _env = crate::test_env::TestEnv::new("fx-partial-reference");
+    // Only B or only 8 in B8. Replacing either fragment can produce a valid but wrong range.
+    for selection in [(8, 9), (9, 10)] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        select_sum_endpoint_in_formula_bar(&mut app, &ctx, selection);
+        let history = app.undo.depth();
+        let generation = app.doc_gen;
+        assert!(!app.wb.dirty);
+        click_formula_target(&mut app, &ctx, 7, 3);
+        assert!(
+            app.editing.is_none(),
+            "partial selection {selection:?} must not rewrite the draft to {:?}",
+            app.editing.as_ref().map(|e| &e.buf)
+        );
+        assert_eq!(app.sel, (7, 3));
+        assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:B8)"));
+        assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(3.0));
+        assert_eq!(app.wb.sheet(0).value(7, 3), Value::Number(4.0));
+        assert_eq!(app.undo.depth(), history);
+        assert_eq!(app.doc_gen, generation);
+        assert!(!app.wb.dirty);
+    }
+}
+
+#[test]
+fn formula_bar_repeated_endpoint_picks_preserve_range_and_undo_once() {
+    let _env = crate::test_env::TestEnv::new("fx-repeated-endpoint");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    select_sum_endpoint_in_formula_bar(&mut app, &ctx, (8, 10));
+    for (col, expected) in [(2, "=SUM(A8:C8)"), (3, "=SUM(A8:D8)")] {
+        click_formula_target(&mut app, &ctx, 7, col);
+        assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some(expected));
+        assert_eq!(app.sel, (7, 4));
+        assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:B8)"));
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:D8)"));
+    assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(10.0));
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.ribbon_action("Undo", &ctx);
+    assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:B8)"));
+    assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(3.0));
+    assert_eq!(app.undo.depth(), (0, 1));
+    app.ribbon_action("Redo", &ctx);
+    assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:D8)"));
+    assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(10.0));
+}
+
+#[test]
+fn formula_bar_endpoint_range_picks_replace_entire_reference() {
+    let _env = crate::test_env::TestEnv::new("fx-endpoint-range");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    select_sum_endpoint_in_formula_bar(&mut app, &ctx, (8, 10));
+    click_formula_target(&mut app, &ctx, 7, 2);
+    // 函数提示层可能覆盖左侧列标。点击它不能穿透，点击右侧可见列标才替换。
+    let column = |col| app.interaction.last_pane
+        + egui::vec2(HEAD_W + app.wb.sheet(0).cols.pos(col) + 12.0, HEAD_H * 0.5);
+    let (col_d, col_l) = (column(3), column(11));
+    if pointer_over_formula_help(&ctx, col_d) {
+        click(&mut app, &ctx, col_d);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A8:C8)");
+    }
+    assert!(!pointer_over_formula_help(&ctx, col_l));
+    click(&mut app, &ctx, col_l);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(L:L)");
+    assert_eq!(app.editor.pick_span, Some((5, 8)));
+    assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some("=SUM(A8:B8)"));
+    assert_eq!(app.undo.depth(), (0, 0));
+
+    for drag in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.sel = (7, 4);
+        app.sel_end = app.sel;
+        app.begin_edit_at(Some("=SUM(A8:B8)".into()), EditSpot::FormulaBar);
+        let ed = app.editing.as_mut().unwrap();
+        ed.caret = 10;
+        ed.text_selection = Some((8, 10));
+        let sh = app.wb.sheet(0);
+        let c8 = egui::pos2(HEAD_W + sh.cols.pos(2) + 12.0, HEAD_H + sh.rows.pos(7) + 10.0);
+        let d9 = egui::pos2(HEAD_W + sh.cols.pos(3) + 12.0, HEAD_H + sh.rows.pos(8) + 10.0);
+        if drag {
+            drag_grid(&mut app, &ctx, c8, d9);
+        } else {
+            click_grid(&mut app, &ctx, c8);
+            assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A8:C8)");
+            click_grid_mods(&mut app, &ctx, d9, egui::Modifiers::SHIFT);
+        }
+        assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(C8:D9)", "drag={drag}");
+        assert_eq!(app.editor.pick_span, Some((5, 10)));
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+}
+
+#[test]
+fn formula_bar_qualified_coordinate_pick_keeps_one_sheet_prefix() {
+    let _env = crate::test_env::TestEnv::new("fx-qualified-ref");
+    for switch_sheet in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(sheetcore::Sheet::new("财务 表"));
+        app.wb.sheets.push(sheetcore::Sheet::new("明细 表"));
+        app.wb.sheet_mut(1).set(0, 0, number(1.0));
+        app.wb.sheet_mut(1).set(7, 3, number(8.0));
+        app.wb.sheet_mut(2).set(7, 3, number(20.0));
+        let original = "='财务 表'!A1+1";
+        app.wb.sheet_mut(0).set(7, 4, Cell {
+            value: Value::Number(2.0),
+            formula: Some(original.into()),
+        });
+        app.sel = (7, 4);
+        app.sel_end = app.sel;
+        let start = "='财务 表'!".chars().count();
+        select_formula_bar_text(&mut app, &ctx, (start, start + 2));
+        if switch_sheet {
+            assert!(app.activate_sheet_tab(2));
+            ui_frame(&mut app, &ctx, vec![]);
+        }
+        click_formula_target(&mut app, &ctx, 7, 3);
+        let (expected, total) = if switch_sheet {
+            ("='明细 表'!D8+1", 21.0)
+        } else {
+            ("='财务 表'!D8+1", 9.0)
+        };
+        assert_eq!(app.editing.as_ref().map(|ed| ed.buf.as_str()), Some(expected));
+        assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some(original));
+        ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+        assert_eq!(app.sheet_idx, 0);
+        assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some(expected));
+        assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(total));
+        assert_eq!(app.undo.depth(), (1, 0));
+        app.ribbon_action("Undo", &ctx);
+        assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some(original));
+        assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(2.0));
+    }
 }

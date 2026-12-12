@@ -2669,6 +2669,7 @@ pub enum CellShiftConflict {
     Pivot,
     ArrayOrSpill,
     AutoFilter,
+    CombinedFilters,
     Chart,
     Sparkline,
     ProtectedRange,
@@ -2686,6 +2687,7 @@ impl CellShiftConflict {
             Self::Pivot => "位移区域与数据透视表相交，无法部分移动单元格",
             Self::ArrayOrSpill => "位移区域涉及数组公式或动态数组溢出区，无法部分移动单元格",
             Self::AutoFilter => "位移区域与自动筛选区域相交，请先关闭筛选或改用整行/整列插入删除",
+            Self::CombinedFilters => "表格筛选和高级筛选共同隐藏了行，无法单独还原可见性。请先清除高级筛选，再删除表格筛选列",
             Self::Chart => "位移区域涉及图表数据源，无法部分移动单元格，请改用整行/整列插入删除",
             Self::Sparkline => "位移区域与迷你图数据源部分交叉或将导致数据源失效，请改用整行/整列插入删除",
             Self::ProtectedRange => "位移区域与允许编辑区域相交，请改用整行/整列插入删除",
@@ -2982,6 +2984,18 @@ pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op
         return;
     }
     let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return; };
+    // shift_filter removes a deleted column's criteria. Remember whether the
+    // worksheet filter lost a condition, including an explicit empty allow-list.
+    let removed_criterion = matches!(*op, Structural::DeleteCols { at, n }
+        if sheet.ordinary_filter().is_some_and(|f| {
+            (at..at.saturating_add(n).min(crate::sync::MAX_COLS)).any(|col| f.has_col(col))
+        }));
+    // Column shifts leave row coordinates intact. An in-place Advanced Filter
+    // shares its row mask with table filters, including any overlapping rows.
+    // Detect it before remapping, while the old table criteria still apply.
+    let explicit_rows = (matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. })
+        && sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system))
+        .then(|| sheet.hidden_rows.clone());
     let deferred_fills = if let Structural::InsertRows { at, n } = *op {
         sheet.insert_rows_deferred_fills(at, n)
     } else {
@@ -2989,6 +3003,17 @@ pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op
         Vec::new()
     };
     tx.apply_workbook_references(wb);
+    if removed_criterion {
+        wb.reapply_sheet_filters(sheet_idx);
+    } else if let Some(rows) = explicit_rows
+        && rows != wb.sheets[sheet_idx].hidden_rows
+    {
+        let sheet = &mut wb.sheets[sheet_idx];
+        sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(
+            rows.intervals().iter().chain(sheet.hidden_rows.intervals()).copied(),
+        );
+        sheet.filter_dirty = true;
+    }
     if !deferred_fills.is_empty() {
         wb.sheets[sheet_idx].apply_table_row_fills(deferred_fills);
     }

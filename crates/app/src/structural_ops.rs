@@ -4116,6 +4116,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     if !host.flush_before_ordered_change() {
         return false;
     }
+    let next_is_sort = host.ctx_mut().undo.next_is_sort(redo);
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
     if next_changes_table_filter && table_filter_sync_unavailable(host) {
         return false;
@@ -4531,7 +4532,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         *ctx.nav_rect = None;
         applied.touched_count() > 0
             && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
-                !sh.tables.is_empty() && sh.filters().any(|f| f.has_any_active())
+                (next_is_sort || !sh.tables.is_empty()) && sh.filters().any(|f| f.has_any_active())
+                    // 结构快照已恢复高级筛选与表格筛选的并集，单独重算表格会丢失前者。
+                    && !(applied.structural && applied.coord_changed && ctx.wb.has_in_place_advanced_filter(sheet))
             })
     };
     if need_filter_recalc {

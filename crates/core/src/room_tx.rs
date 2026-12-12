@@ -2185,6 +2185,10 @@ impl RoomTxPatch {
         TxPatch::from(self.clone())
     }
 
+    pub fn needs_dynamic_array_sync(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.needs_dynamic_array_sync())
+    }
+
     pub fn needs_record_move_sync(&self) -> bool {
         matches!(self, Self::ConditionalPaste(p) if p.cut || p.reorder_rect().is_some()
             || p.sheets.iter().any(|s| !s.hyperlinks.is_empty()) || p.carries_formula_values())

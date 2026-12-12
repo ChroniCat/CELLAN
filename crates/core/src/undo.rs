@@ -7374,6 +7374,17 @@ impl UndoStack {
         notes.as_ref()?.threads.iter().find_map(|(_, _, before, after)| check(before, after))
     }
 
+    /// Offline history only needs to know whether to refresh filter visibility.
+    /// Avoid copying or inverting the permutation of a large sort.
+    pub fn next_is_sort(&self, redo: bool) -> bool {
+        let entry = if redo { self.undone.last() } else { self.done.last() };
+        match entry {
+            Some(Entry::Cells(_, _, Some(_), _, _) | Entry::NumericSort(_, _)) => true,
+            Some(Entry::CowBatch(_, action)) => action.permutation.is_some(),
+            _ => false,
+        }
+    }
+
     pub fn next_sort_permutation(&self, redo: bool) -> Option<crate::data_tools::LinePermutation> {
         let entry = if redo { self.undone.last()? } else { self.done.last()? };
         let (region, horizontal, mut order) = match entry {

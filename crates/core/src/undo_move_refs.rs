@@ -1,6 +1,23 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
 use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}};
 
+impl Workbook {
+    /// Apply the dependents already checked and captured by a cut or drag transaction.
+    /// Keep each formula's cached result and declaration while invalidating old spill tails.
+    pub fn apply_move_formula_rewrites(&mut self, rewrites: &[(usize, u32, u32, String)]) {
+        for &(sheet, row, col, ref formula) in rewrites {
+            let sh = self.sheet_mut(sheet);
+            let state = sh.input_state(row, col);
+            let Some(input) = state.input.filter(|cell| cell.formula.is_some()) else {
+                continue;
+            };
+            let mut cell = input.into_owned();
+            cell.formula = Some(formula.as_str().into());
+            sh.set_with_dynamic_declaration(row, col, cell, state.declared_dynamic);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PastedValidation {
     sheet_id: u64,

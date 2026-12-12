@@ -3,6 +3,8 @@
 //! 只做「看得见」的部分：比较规则、包含文本、重复/唯一、前 N、高于/低于平均、
 //! 公式规则、色阶、数据条。图标集读取但不着色（见 README 的已知限制）。
 
+mod sort_inputs;
+
 use crate::model::{Sheet, Value};
 use std::collections::HashMap;
 

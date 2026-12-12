@@ -9,6 +9,16 @@ pub(super) struct ReorderGuard {
     before: [u8; 32],
     after: [u8; 32],
     formula_values: [u8; 32],
+    // Older hosts ignore this field and confirm the original formula digest.
+    // Their replies omit the field, so use it only for first-time validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sort_basis: Option<SortBasis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum SortBasis {
+    Values,
+    Format { horizontal: bool, keys: Vec<u32> },
 }
 
 fn formula_values(sheet: &Sheet, rect: Rect) -> [u8; 32] {
@@ -29,7 +39,79 @@ fn formula_values(sheet: &Sheet, rect: Rect) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let r = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (r.0 <= r.2 && r.1 <= r.3).then_some(r)
+}
+
+fn has_sort_rules(sheet: &Sheet, rect: Rect) -> bool {
+    sheet.cf.blocks.iter()
+        .any(|b| b.ranges.iter().any(|&r| intersection(r, rect).is_some()))
+}
+
+// Forward validation only. Undo and redo replay the confirmed permutation, even
+// if an external threshold has since changed. A rule on an unrelated field
+// in the same record must not block sorting on a manually colored key.
+fn formatted_sort_digest(
+    wb: &Workbook, si: usize, rect: Rect, values: [u8; 32], horizontal: bool, keys: &[u32],
+) -> Option<[u8; 32]> {
+    let sheet = wb.sheets.get(si)?;
+    if keys.is_empty() || keys.len() > 64 || !keys.windows(2).all(|w| w[0] < w[1]) {
+        return None;
+    }
+    let (r1, c1, r2, c2) = rect;
+    let axis = if horizontal { r1..=r2 } else { c1..=c2 };
+    if !keys.iter().all(|k| axis.contains(k)) { return None; }
+    let key_span = |k| if horizontal { (k, c1, k, c2) } else { (r1, k, r2, k) };
+    let mut hash = Sha256::new().chain_update(b"sort-by-format").chain_update(values);
+    hash.update(serde_json::to_vec(&(horizontal, keys)).ok()?);
+    hash.update([u8::from(wb.date_system.is_1904()), u8::from(wb.precision_as_displayed)]);
+    let mut inputs = BTreeSet::new();
+    let mut matched = false;
+    for block in &sheet.cf.blocks {
+        let mut spans = block.ranges.iter().flat_map(|&r|
+            keys.iter().filter_map(move |&k| intersection(r, key_span(k)))).peekable();
+        if spans.peek().is_none() { continue; }
+        matched = true;
+        hash.update(serde_json::to_vec(block).ok()?);
+        for rule in &block.rules {
+            if let Some(id) = rule.kind.dxf_id() {
+                hash.update(serde_json::to_vec(&sheet.cf.dxfs.get(id)).ok()?);
+            }
+            if matches!(rule.kind, crate::cf::CfKind::TimePeriod { .. }) {
+                hash.update(crate::cf::today_excel_serial().to_le_bytes());
+            }
+        }
+        if !block.visit_sort_inputs(wb, si, spans, |index, range, direct| {
+            inputs.insert((index, range, direct));
+            inputs.len() <= MAX_ENTRIES
+        }) {
+            return None;
+        }
+    }
+    if !matched { return Some(values); }
+    let mut bytes = Vec::new();
+    let mut remaining = MAX_ENTRIES;
+    for (index, range, direct) in inputs {
+        let source = wb.sheets.get(index)?;
+        hash.update(serde_json::to_vec(&(index, &source.name, range, direct)).ok()?);
+        for (p, v) in source.iter_rect_views(range) {
+            remaining = remaining.checked_sub(1)?;
+            // Direct reads can evaluate transitive dependencies. Statistical
+            // rules use stored values, whose caches are checked here as well.
+            if direct && v.has_formula() { return None; }
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, &(
+                p.row, p.col, v.formula(), ValueWire::from(v.value().as_ref()),
+                source.is_declared_dynamic_formula(p.row, p.col),
+            )).ok()?;
+            hash.update(&bytes);
+        }
+    }
+    Some(hash.finalize().into())
+}
+
+fn baseline(wb: &Workbook, si: usize, rect: Rect) -> ([u8; 32], bool) {
     let sheet = wb.sheet(si);
     let (r1, c1, r2, c2) = rect;
     let inside = |p: &CellRef| (r1..=r2).contains(&p.row) && (c1..=c2).contains(&p.col);
@@ -82,6 +164,7 @@ fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
             inputs.update(&bytes);
         }
     }
+    let mut declared = false;
     for p in points {
         let pos = (p.row, p.col);
         let input = ShiftValue::read(sheet, p.row, p.col);
@@ -100,13 +183,19 @@ fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
         )
         .expect("serializable cell inputs");
         inputs.update(&bytes);
+        // Keep ordinary Gen 6 digests stable. A declaration on a retained
+        // row is also part of the sort's input, even if that row never moves.
+        if sheet.is_declared_dynamic_formula(p.row, p.col) {
+            declared = true;
+            inputs.update(b"dynamic");
+        }
     }
-    inputs.finalize().into()
+    (inputs.finalize().into(), declared)
 }
 
 impl ReorderGuard {
     pub(super) fn matches(&self, wb: &Workbook, si: usize, forward: bool) -> bool {
-        baseline(wb, si, self.rect) == if forward { self.before } else { self.after }
+        baseline(wb, si, self.rect).0 == if forward { self.before } else { self.after }
     }
 }
 
@@ -120,14 +209,33 @@ impl ConditionalPastePatch {
     ) -> Option<Self> {
         let mut patch = Self::between(before, after, si, false, false)?;
         patch.carry_manual_formula_values(before, after);
+        let (prior, old_declared) = baseline(before, si, rect);
+        let (next, new_declared) = baseline(after, si, rect);
+        if old_declared || new_declared {
+            patch.declarations.get_or_insert_with(Vec::new);
+        }
         patch.reorder = Some(ReorderGuard {
             rect,
             dedup,
-            before: baseline(before, si, rect),
-            after: baseline(after, si, rect),
+            before: prior,
+            after: next,
             formula_values: formula_values(before.sheet(si), rect),
+            sort_basis: (!dedup).then_some(SortBasis::Values),
         });
         patch.wire_valid().then_some(patch)
+    }
+
+    /// Bind an unsubmitted sort to the source formatting, without adding writes
+    /// or locks on the cells the conditional rules only read.
+    pub fn guard_sort_formatting(&mut self, wb: &Workbook, horizontal: bool, mut keys: Vec<u32>) -> bool {
+        let Some(g) = self.reorder.as_mut().filter(|g| !g.dedup) else { return false };
+        keys.sort_unstable();
+        keys.dedup();
+        let Some(digest) = formatted_sort_digest(wb, self.destination, g.rect, g.formula_values, horizontal, &keys)
+        else { return false };
+        g.sort_basis = Some(SortBasis::Format { horizontal, keys });
+        g.formula_values = digest;
+        true
     }
 
     pub fn reorder_is_sort(&self) -> bool {
@@ -139,8 +247,106 @@ impl ConditionalPastePatch {
     }
 
     pub fn reorder_formula_values_match(&self, wb: &Workbook) -> bool {
-        self.reorder
-            .as_ref()
-            .is_none_or(|g| formula_values(wb.sheet(self.destination), g.rect) == g.formula_values)
+        let Some(g) = &self.reorder else { return true };
+        let Some(sheet) = wb.sheets.get(self.destination) else { return false };
+        let formulas = formula_values(sheet, g.rect);
+        match &g.sort_basis {
+            Some(SortBasis::Format { horizontal, keys }) => !g.dedup &&
+                formatted_sort_digest(wb, self.destination, g.rect, formulas, *horizontal, keys) == Some(g.formula_values),
+            Some(SortBasis::Values) => !g.dedup && formulas == g.formula_values,
+            // With overlapping rules a legacy request is ambiguous.
+            None => (g.dedup || !has_sort_rules(sheet, g.rect)) && formulas == g.formula_values,
+        }
     }
+}
+
+#[test]
+fn room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests() {
+    use crate::cf::{CfBlock, CfKind, CfRule, Cfvo, CfvoKind, Dxf};
+    let mut wb = Workbook::new_blank();
+    let number = |v| Cell { value: crate::Value::Number(v), formula: None };
+    wb.sheets.push(Sheet::new("Limit"));
+    wb.sheet_mut(1).set(0, 0, number(8.));
+    let rect = (0, 0, 1, 0);
+    let sh = wb.sheet_mut(0);
+    sh.set(0, 0, number(2.));
+    sh.set(1, 0, number(9.));
+    sh.set(0, 5, Cell { value: crate::Value::Number(3.), formula: Some("=100".into()) });
+    sh.cf.dxfs.push(Dxf { fill: Some([240, 0, 0]), ..Default::default() });
+    sh.cf.blocks.push(CfBlock {
+        ranges: vec![rect, (0, 5, 0, 5)],
+        rules: vec![
+            CfRule { priority: 1, stop: false, kind: CfKind::Expr {
+                formula: "A1>8".into(), dxf: 0,
+            }},
+            CfRule { priority: 2, stop: false, kind: CfKind::IconSet {
+                set: "3Arrows".into(), reverse: false, show_value: true,
+                thresholds: vec![
+                    Cfvo::min(), Cfvo::new(CfvoKind::Percent, 40.),
+                    Cfvo { kind: CfvoKind::Formula, formula: "Limit!$A$1".into(), val: 0. },
+                ],
+            }},
+        ],
+        pivot: false,
+    });
+    let mut sorted = wb.clone();
+    sorted.sheet_mut(0).set(0, 0, number(9.));
+    sorted.sheet_mut(0).set(1, 0, number(2.));
+    let plain = ConditionalPastePatch::between_reorder(&wb, &sorted, 0, rect, false).unwrap();
+    let mut guarded = plain.clone();
+    assert!(guarded.guard_sort_formatting(&wb, false, vec![0]));
+    let wire = serde_json::to_vec(&guarded).unwrap();
+    let guarded: ConditionalPastePatch = serde_json::from_slice(&wire).unwrap();
+    assert!(guarded.reorder_formula_values_match(&wb));
+    assert!(guarded.cells.iter().all(|c| c.sheet == 0 && c.col == 0));
+    let formulas = formula_values(wb.sheet(0), rect);
+    assert_eq!(plain.reorder.as_ref().unwrap().formula_values, formulas);
+    assert_ne!(guarded.reorder.as_ref().unwrap().formula_values, formulas);
+    // An older host accepts the value sort and drops the marker from its
+    // canonical response. Its receipt must remain replayable in both directions.
+    let mut receipt = serde_json::to_value(&plain).unwrap();
+    assert!(receipt["reorder"].as_object_mut().unwrap().remove("sort_basis").is_some());
+    let legacy: ConditionalPastePatch = serde_json::from_value(receipt).unwrap();
+    assert_ne!(guarded.reorder, legacy.reorder);
+    assert!(!legacy.reorder_formula_values_match(&wb));
+    let mut replica = sorted.clone();
+    assert!(legacy.apply(&mut replica, false));
+    assert!(legacy.apply(&mut replica, true));
+    let mut changed = wb.clone();
+    changed.sheet_mut(1).set(0, 1, number(11.));
+    assert!(guarded.reorder_formula_values_match(&changed));
+    changed.sheet_mut(1).set(0, 0, number(10.));
+    assert!(!guarded.reorder_formula_values_match(&changed));
+    assert!(plain.reorder_formula_values_match(&changed));
+    sorted.sheet_mut(1).set(0, 0, number(10.));
+    assert!(guarded.apply(&mut sorted, false));
+    assert_eq!(sorted.sheet(1).value(0, 0), crate::Value::Number(10.));
+    let mut changed = wb.clone();
+    changed.sheet_mut(0).set_formula_cache(0, 5, crate::Value::Number(100.));
+    assert!(!guarded.reorder_formula_values_match(&changed));
+    let mut changed = wb.clone();
+    changed.sheet_mut(0).cf.dxfs[0].fill = Some([0, 0, 230]);
+    assert!(!guarded.reorder_formula_values_match(&changed));
+    changed.sheet_mut(0).cf.blocks.clear();
+    assert!(!guarded.reorder_formula_values_match(&changed));
+    changed.sheet_mut(0).cf_dirty = true;
+    assert!(plain.reorder_formula_values_match(&changed));
+    changed.sheet_mut(0).cf.blocks.push(CfBlock {
+        ranges: vec![(0, 25, 1, 25)],
+        rules: wb.sheet(0).cf.blocks[0].rules.clone(),
+        pivot: false,
+    });
+    assert!(legacy.reorder_formula_values_match(&changed));
+    assert!(plain.reorder_formula_values_match(&changed));
+    assert!(!guarded.reorder_formula_values_match(&changed));
+    wb.sheet_mut(0).cf.blocks[0].rules[0].kind = CfKind::Expr {
+        formula: "INDIRECT(\"Limit!A1\")>8".into(), dxf: 0,
+    };
+    assert!(!plain.clone().guard_sort_formatting(&wb, false, vec![0]));
+    let mut wide = ConditionalPastePatch::between_reorder(&wb, &replica, 0, (0, 0, 1, 1), false).unwrap();
+    assert!(!wide.guard_sort_formatting(&wb, false, vec![2]));
+    assert!(wide.guard_sort_formatting(&wb, false, vec![1]));
+    assert!(wide.reorder_formula_values_match(&wb));
+    wb.sheet_mut(0).cf.blocks[0].ranges.push((0, 1, 1, 1));
+    assert!(!wide.reorder_formula_values_match(&wb));
 }

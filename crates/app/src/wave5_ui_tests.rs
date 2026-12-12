@@ -65,6 +65,175 @@ fn filtered_delete_rows_preserves_hidden_rows_and_single_step_undo_redo() {
 }
 
 #[test]
+fn delete_filtered_column_rebuilds_visibility_subtotal_and_history_across_reopen() {
+    let env = crate::test_env::TestEnv::new("wave5-delete-filter-column");
+    for second_filter in [false, true] {
+        let (mut app, ctx) = new_test_app();
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let sh = app.wb.sheet_mut(0);
+        let text = |s: &str| Cell { value: Value::text(s), formula: None };
+        for (col, title) in ["Group", "Amount", "Double"].into_iter().enumerate() {
+            sh.set(0, col as u32, text(title));
+        }
+        for (row, group, amount) in [(1, "drop", 2.), (2, "keep", 9.), (3, "keep", 5.)] {
+            sh.set(row, 0, text(group));
+            sh.set(row, 1, Cell { value: Value::Number(amount), formula: None });
+        }
+        sh.set_with_dynamic_declaration(1, 2, Cell {
+            value: Value::Number(4.), formula: Some("=B2*2".into()),
+        }, true);
+        sh.set(5, 4, Cell { value: Value::Number(0.), formula: Some("=SUBTOTAL(9,B2:B4)".into()) });
+        sh.set(7, 4, text("Manual"));
+        sh.hidden_rows_user.insert(7);
+        sh.layout_dirty = true;
+        sh.set(8, 4, text("Notes"));
+        sh.merges = vec![(8, 4, 8, 5)].into();
+        sh.merges_dirty = true;
+        let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 3, 2);
+        filter.allows.insert(0, ["keep".to_owned()].into_iter().collect());
+        if second_filter {
+            filter.allows.insert(1, ["2".to_owned(), "9".to_owned()].into_iter().collect());
+        }
+        assert_eq!(app.wb.apply_ordinary_filter(0, Some(filter)), Some(true));
+        sheetcore::formula::recalc_all(&mut app.wb);
+        let check = |sh: &sheetcore::Sheet, deleted: bool, phase: &str| {
+            let col = u32::from(!deleted);
+            let f = sh.ordinary_filter().unwrap();
+            assert_eq!(f.range, (0, 0, 3, col + 1));
+            assert_eq!(f.has_any_active(), !deleted || second_filter);
+            assert_eq!(sh.hidden_rows.contains(&1), !deleted, "phase={phase} second={second_filter}");
+            assert!(!sh.hidden_rows.contains(&2));
+            assert_eq!(sh.hidden_rows.contains(&3), second_filter);
+            assert!(sh.hidden_rows_user.contains(&7));
+            assert!(!sh.hidden_rows_user.contains(&1));
+            let subtotal = 9. + if deleted { 2. } else { 0. } + if second_filter { 0. } else { 5. };
+            assert_eq!(sh.value(5, col + 3), Value::Number(subtotal), "phase={phase} second={second_filter}");
+            assert_eq!(sh.value(1, col), Value::Number(2.));
+            assert_eq!(sh.formula_of(1, col + 1).unwrap().trim_start_matches('='),
+                if deleted { "A2*2" } else { "B2*2" });
+            assert!(sh.is_declared_dynamic_formula(1, col + 1));
+            assert_eq!(sh.dynamic_formula_declarations().len(), 1);
+            assert!(sh.merges.contains(&(8, col + 3, 8, col + 4)));
+            assert_eq!(sh.value(8, col + 3), Value::text("Notes"));
+        };
+        check(app.wb.sheet(0), false, "before");
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 0);
+        app.ctx_menu_run(CtxAct::DeleteCols, 0, &ctx);
+        assert_eq!(app.undo.depth().0, 1, "{}", app.status);
+        check(app.wb.sheet(0), true, "delete");
+        app.ribbon_action("Undo", &ctx);
+        check(app.wb.sheet(0), false, "undo");
+        app.ribbon_action("Redo", &ctx);
+        check(app.wb.sheet(0), true, "redo");
+        let path = env.path(&format!("delete-filter-{second_filter}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        check(sheetcore::xlsx::load(&path).unwrap().sheet(0), true, "reopen");
+        // The newly visible row must be eligible for the next visible-only deletion.
+        app.sel = (1, 0);
+        app.sel_end = (1, 16_383);
+        app.ctx_menu_run(CtxAct::DeleteRows, 0, &ctx);
+        assert_eq!(app.undo.depth().0, 2, "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(9.));
+        assert!(app.wb.sheet(0).dynamic_formula_declarations().is_empty());
+        app.ribbon_action("Undo", &ctx);
+        check(app.wb.sheet(0), true, "undo row deletion");
+    }
+}
+
+#[test]
+fn delete_unrelated_column_preserves_advanced_filter_with_table_and_manual_hiding() {
+    let env = crate::test_env::TestEnv::new("wave5-advanced-filter-delete-column");
+    for with_table in [false, true] {
+        let (mut app, ctx) = new_test_app();
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let sh = app.wb.sheet_mut(0);
+        let text = |s: &str| Cell { value: Value::text(s), formula: None };
+        sh.set(0, 0, text("Unrelated"));
+        sh.set(0, 1, text("Area"));
+        sh.set(0, 2, text("Amount"));
+        sh.set(0, 4, text("Area"));
+        sh.set(1, 4, text("East"));
+        for (row, area) in [(1, "East"), (2, "West"), (3, "West"), (4, "East")] {
+            sh.set(row, 1, text(area));
+            sh.set(row, 2, Cell { value: Value::Number(f64::from(row)), formula: None });
+        }
+        sh.set(7, 1, text("Manual"));
+        sh.hidden_rows_user.insert(7);
+        sh.layout_dirty = true;
+        if with_table {
+            // Table hides rows 1 and 3, Advanced Filter hides 2 and 3.
+            let mut filter = sheetcore::sort_filter::Filter::new(0, 6, 4, 6);
+            filter.allows.insert(6, ["keep".to_owned()].into_iter().collect());
+            for (r, tag) in [(0, "Tag"), (1, "skip"), (2, "keep"), (3, "skip"), (4, "keep")] {
+                sh.set(r, 6, text(tag));
+            }
+            sh.tables.push(sheetcore::table::Table {
+                name: "SideTable".into(), display: "SideTable".into(),
+                range: filter.range, columns: vec!["Tag".into()], column_ids: vec![1],
+                header_row: true, filter: Some(Box::new(filter)), ..Default::default()
+            });
+            sh.tables_dirty = true;
+            app.wb.refresh_table_filter_rows(0);
+        }
+        app.apply_adv_filter_dlg(&AdvFilterDlg {
+            list_range: "B1:C5".into(), criteria_range: "E1:E2".into(), copy_to: String::new(),
+            in_place: true, unique_only: false, msg: String::new(),
+        }).unwrap();
+        let check = |wb: &sheetcore::Workbook, deleted: bool, phase: &str| {
+            let sh = wb.sheet(0);
+            let col = u32::from(!deleted);
+            assert_eq!(sh.value(0, col), Value::text("Area"));
+            assert!(sh.ordinary_filter().is_none());
+            assert_eq!(sh.hidden_rows.contains(&1), with_table);
+            assert!(sh.hidden_rows.contains(&2), "phase={phase} table={with_table}");
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4));
+            assert!(sh.hidden_rows_user.contains(&7));
+            assert!(wb.has_in_place_advanced_filter(0));
+            if with_table {
+                let tag = col + 5;
+                assert!(sh.filter_for_range((0, tag, 4, tag)).unwrap().has_col(tag));
+            }
+        };
+        check(&app.wb, false, "before");
+        let depth = app.undo.depth().0;
+        if with_table {
+            // The current file and room formats store only the union. Removing
+            // Tag would make row 1 visible but must not reveal the overlap at 3.
+            let state = (app.doc_gen, app.wb.dirty, app.undo.depth());
+            app.sel = (0, 6);
+            app.sel_end = (1_048_575, 6);
+            app.ctx_menu_run(CtxAct::DeleteCols, 0, &ctx);
+            assert!(app.status.contains("高级筛选"), "{}", app.status);
+            assert_eq!((app.doc_gen, app.wb.dirty, app.undo.depth()), state);
+            check(&app.wb, false, "refused ambiguous deletion");
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 0);
+        app.ctx_menu_run(CtxAct::DeleteCols, 0, &ctx);
+        assert_eq!(app.undo.depth().0, depth + 1, "{}", app.status);
+        check(&app.wb, true, "delete");
+        app.ribbon_action("Undo", &ctx);
+        check(&app.wb, false, "undo");
+        app.ribbon_action("Redo", &ctx);
+        check(&app.wb, true, "redo");
+        let path = env.path(&format!("advanced-filter-{with_table}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        check(&sheetcore::xlsx::load(&path).unwrap(), true, "reopen");
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 0);
+        app.ctx_menu_run(CtxAct::InsertCols, 0, &ctx);
+        assert_eq!(app.undo.depth().0, depth + 2, "{}", app.status);
+        check(&app.wb, false, "insert");
+        app.ribbon_action("Undo", &ctx);
+        check(&app.wb, true, "undo insert");
+    }
+}
+
+#[test]
 fn status_zoom_buttons_and_slider_share_the_full_sheet_range() {
     use egui::accesskit::{Action, ActionData, ActionRequest, Role};
     let _env = crate::test_env::TestEnv::new("status-zoom-range");

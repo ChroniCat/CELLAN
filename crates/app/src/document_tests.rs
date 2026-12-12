@@ -251,11 +251,23 @@ fn imported_ods_stays_intact_through_autosave_and_manual_save_as() {
 
 #[test]
 fn autosave_guest_writes_its_local_copy_without_writing_host_original() {
-    let env = crate::test_env::TestEnv::new("autosave-local-guest");
+    check_guest_copy_save(false);
+}
+
+#[test]
+fn deferred_ctrl_s_saves_only_the_parked_guests_local_copy() {
+    check_guest_copy_save(true);
+}
+
+fn join_local_workbook_copy(
+    env: &crate::test_env::TestEnv,
+    initial: &Workbook,
+    deferred: bool,
+) -> (SheetApp, SheetApp, PathBuf, PathBuf) {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let original = env.path("host.xlsx");
     let local = env.path("local.xlsx");
-    sheetcore::xlsx::save_atomic(&original, &book(1.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&original, initial).unwrap();
     std::fs::copy(&original, &local).unwrap();
     let mut host = app();
     host.wb = sheetcore::xlsx::load(&original).unwrap();
@@ -263,7 +275,7 @@ fn autosave_guest_writes_its_local_copy_without_writing_host_original() {
     host.start_host();
     let address = session_lock::read(&original).unwrap().host;
     let mut guest = app();
-    guest.app.autosave = true;
+    guest.app.autosave = !deferred;
     guest.wb = sheetcore::xlsx::load(&local).unwrap();
     guest.doc.collab.room_password = "room".into();
     guest.dialogs.collab_chart_app.join_addr = address;
@@ -276,13 +288,54 @@ fn autosave_guest_writes_its_local_copy_without_writing_host_original() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(guest.doc.collab.joined_doc && !guest.is_delegated_collab_client());
+    (host, guest, original, local)
+}
+
+fn check_guest_copy_save(deferred: bool) {
+    let env = crate::test_env::TestEnv::new(if deferred { "manual-parked-guest" } else { "autosave-local-guest" });
+    let (mut host, mut guest, original, local) = join_local_workbook_copy(&env, &book(1.), deferred);
     guest.begin_edit(Some("99".into()));
     assert!(guest.commit_edit(None));
-    guest.tasks.last_edit = Some(Instant::now() - Duration::from_secs(1));
+    if deferred {
+        guest.request_silent_bg_recalc();
+        guest.start_silent_recalc(&egui::Context::default());
+        guest.save(false);
+        assert!(guest.tasks.save_after_recalc, "{}", guest.status);
+        guest.open_in_new_tab(PathBuf::new());
+        assert!(parked(&guest, 0).state.calc.parked_pivot.as_ref().unwrap().has_pending_save());
+    } else {
+        guest.tasks.last_edit = Some(Instant::now() - Duration::from_secs(1));
+    }
     guest.tick_autosave(None);
+    if deferred {
+        finish_parked_formula_save(&mut guest, &egui::Context::default());
+    }
     wait_for_background_saves(&mut guest);
     assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(99.0));
     assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
+    if deferred {
+        assert!(!parked(&guest, 0).core.tasks.manual_save_queued);
+        guest.switch_tab(0);
+        // A second Ctrl+S during an in-flight write uses the ordinary manual
+        // queue. Parking must also let that request finish on the local copy.
+        for value in ["101", "102"] {
+            guest.sel = (0, 0);
+            guest.sel_end = guest.sel;
+            guest.begin_edit(Some(value.into()));
+            assert!(guest.commit_edit(None), "{}", guest.status);
+            guest.save(false);
+            assert!(guest.tasks.saving.is_some(), "{}", guest.status);
+        }
+        assert!(guest.tasks.manual_save_queued);
+        guest.switch_tab(1);
+        wait_for_background_saves(&mut guest);
+        guest.tick_autosave(None);
+        wait_for_background_saves(&mut guest);
+        assert!(!parked(&guest, 0).core.tasks.manual_save_queued);
+        assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(102.0));
+        assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
+        guest.switch_tab(0);
+    }
     guest.leave_session();
     host.leave_session();
 }
@@ -1185,6 +1238,240 @@ fn ctrl_s_during_background_recalc_saves_once_the_result_is_adopted() {
     wait_for_background_saves(&mut app);
     assert!(!app.wb.dirty);
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(41.0));
+}
+
+#[test]
+fn deferred_ctrl_s_leaves_the_next_uncommitted_draft_alone() {
+    let env = crate::test_env::TestEnv::new("deferred-save-draft");
+    let path = env.path("draft.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = start_deferred_formula_save(&path, &ctx);
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("777".into()));
+    let history = app.undo.depth();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.tasks.save_after_recalc && Instant::now() < deadline {
+        app.poll_silent_recalc();
+        app.advance_save_and_exit(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.tasks.save_after_recalc);
+    assert!(app.has_pending_save(), "{}", app.status);
+    wait_for_background_saves(&mut app);
+    assert_eq!(app.editing.as_ref().map(|ed| ed.buf.as_str()), Some("777"));
+    assert_eq!(app.undo.depth(), history);
+    assert_eq!(app.wb.sheets[0].value(0, 2), Value::Empty);
+    assert_deferred_formula_on_disk(&path);
+    assert!(app.commit_edit(None));
+    assert!(app.wb.dirty);
+    assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(777.0));
+}
+
+fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> SheetApp {
+    let mut app = app();
+    queue_deferred_formula_save(&mut app, path, ctx);
+    assert!(!app.has_pending_save());
+    app
+}
+
+fn queue_deferred_formula_save(app: &mut SheetApp, path: &std::path::Path, ctx: &egui::Context) {
+    app.app.autosave = false;
+    app.wb.path = Some(path.to_owned());
+    for row in 0..650 {
+        app.wb.sheets[0].set(row, 1, Cell {
+            value: Value::Number(0.0),
+            formula: Some("=$A$1*2".into()),
+        });
+    }
+    put(&mut app.wb, 21.0);
+    app.doc_gen += 1;
+    // Use the full worker directly. A fast CPU can finish the interactive plan synchronously.
+    app.request_silent_bg_recalc();
+    app.start_silent_recalc(ctx);
+    assert!(app.doc.calc.bg_recalc_rx.is_some());
+    app.save(false);
+    assert!(app.tasks.save_after_recalc);
+    assert!(app.tasks.saving.is_none());
+}
+
+fn finish_parked_formula_save(app: &mut SheetApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let foreground = app.doc_uid;
+    while app.has_pending_save() {
+        app.poll_parked_pivot_refreshes(ctx);
+        app.poll_save();
+        assert!(Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc_uid, foreground);
+}
+
+fn assert_deferred_formula_on_disk(path: &std::path::Path) {
+    let wb = sheetcore::xlsx::load(path).unwrap();
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(21.0));
+    assert_eq!(wb.sheets[0].value(0, 2), Value::Empty);
+    assert_eq!(wb.sheets[0].formula_of(649, 1), Some("=$A$1*2"));
+    assert_eq!(wb.sheets[0].value(649, 1), Value::Number(42.0));
+}
+
+#[test]
+fn deferred_ctrl_s_rechecks_committed_edits_before_saving_calculated_values() {
+    let env = crate::test_env::TestEnv::new("deferred-save-later-edit");
+    let path = env.path("edited.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = start_deferred_formula_save(&path, &ctx);
+    // Commit another input before the earlier worker has been polled.
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("33".into()));
+    assert!(app.commit_edit(None), "{}", app.status);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.tasks.save_after_recalc && Instant::now() < deadline {
+        app.poll_silent_recalc();
+        app.start_silent_recalc(&ctx);
+        app.advance_save_and_exit(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.tasks.save_after_recalc);
+    wait_for_background_saves(&mut app);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    for wb in [&app.wb, &saved] {
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(33.0));
+        assert_eq!(wb.sheet(0).formula_of(649, 1), Some("=$A$1*2"));
+        assert_eq!(wb.sheet(0).value(649, 1), Value::Number(66.0));
+    }
+    assert!(!app.wb.dirty);
+    assert_eq!(app.undo.depth(), (1, 0));
+}
+
+#[test]
+fn deferred_ctrl_s_survives_switching_workbooks_with_autosave_off() {
+    let env = crate::test_env::TestEnv::new("deferred-save-park");
+    let path = env.path("first.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = start_deferred_formula_save(&path, &ctx);
+    app.open_in_new_tab(PathBuf::new());
+    let other = env.path("other.xlsx");
+    app.wb.path = Some(other.clone());
+    put(&mut app.wb, 88.0);
+    app.advance_save_and_exit(&ctx);
+    app.tick_autosave(Some(&ctx));
+    assert!(parked(&app, 0).state.calc.parked_pivot.as_ref().unwrap().has_pending_save());
+    finish_parked_formula_save(&mut app, &ctx);
+    assert_deferred_formula_on_disk(&path);
+    let first = &parked(&app, 0).core;
+    assert!(!first.wb.dirty && !first.tasks.save_after_recalc && !first.tasks.manual_save_queued);
+    assert!(!other.exists());
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(88.0));
+    assert!(app.wb.dirty);
+}
+
+#[test]
+fn deferred_guest_copy_and_second_workbook_save_independently_with_active_draft() {
+    let env = crate::test_env::TestEnv::new("deferred-guest-and-local");
+    let ctx = egui::Context::default();
+    let mut initial = book(1.);
+    initial.sheet_mut(0).set(0, 1, Cell { value: Value::Number(2.), formula: Some("=A1*2".into()) });
+    let (mut host, mut guest, original, local) = join_local_workbook_copy(&env, &initial, true);
+    guest.begin_edit(Some("99".into()));
+    assert!(guest.commit_edit(None));
+    guest.request_silent_bg_recalc();
+    guest.start_silent_recalc(&ctx);
+    guest.save(false);
+    assert!(guest.tasks.save_after_recalc, "{}", guest.status);
+    guest.open_in_new_tab(PathBuf::new());
+    let second = env.path("second.xlsx");
+    queue_deferred_formula_save(&mut guest, &second, &ctx);
+    guest.open_in_new_tab(PathBuf::new());
+    put(&mut guest.wb, 88.);
+    guest.begin_edit(Some("777".into()));
+    finish_parked_formula_save(&mut guest, &ctx);
+    assert_eq!(guest.editing.as_ref().unwrap().buf, "777");
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(88.));
+    assert!(guest.wb.dirty && guest.wb.path.is_none());
+    for (idx, path) in [&local, &second].into_iter().enumerate() {
+        let doc = parked(&guest, idx);
+        assert_eq!(doc.core.wb.path.as_ref(), Some(path));
+        assert!(!doc.core.wb.dirty && !doc.core.tasks.manual_save_queued && !doc.core.tasks.save_after_recalc);
+    }
+    assert_deferred_formula_on_disk(&second);
+    for (path, n) in [(&original, 1.), (&local, 99.)] {
+        let saved = sheetcore::xlsx::load(path).unwrap();
+        assert_eq!(saved.sheet(0).value(0, 0), Value::Number(n));
+        assert_eq!(saved.sheet(0).formula_of(0, 1), Some("=A1*2"));
+        assert_eq!(saved.sheet(0).value(0, 1), Value::Number(n * 2.));
+    }
+    guest.switch_tab(0);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn deferred_ctrl_s_keeps_incompatible_xls_dirty_while_other_workbook_saves() {
+    let env = crate::test_env::TestEnv::new("deferred-xls-declaration");
+    let ctx = egui::Context::default();
+    let first = env.path("first.xlsx");
+    let legacy = env.path("legacy.xls");
+    let recovery = env.path("legacy-recovered.xlsx");
+    sheetcore::xls_write::write(&legacy, &book(5.)).unwrap();
+    let original = std::fs::read(&legacy).unwrap();
+    let mut app = start_deferred_formula_save(&first, &ctx);
+    app.open_in_new_tab(PathBuf::new());
+    app.wb = sheetcore::xlsx::load(&legacy).unwrap();
+    // The scalar result has no spill tail. BIFF8 could encode the formula
+    // itself, but cannot encode the explicit dynamic-array declaration.
+    app.wb.sheet_mut(0).set_with_dynamic_declaration(
+        1, 1, Cell { value: Value::Number(10.), formula: Some("=A1*2".into()) }, true,
+    );
+    app.wb.dirty = true;
+    app.doc_gen += 1;
+    app.request_silent_bg_recalc();
+    app.start_silent_recalc(&ctx);
+    app.save(false);
+    assert!(app.tasks.save_after_recalc, "{}", app.status);
+    app.open_in_new_tab(PathBuf::new());
+    put(&mut app.wb, 88.);
+    app.begin_edit(Some("777".into()));
+    finish_parked_formula_save(&mut app, &ctx);
+    assert_deferred_formula_on_disk(&first);
+    assert!(!parked(&app, 0).core.wb.dirty);
+    assert!(app.editing.is_some());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(88.));
+    let failed = parked(&app, 1);
+    assert!(failed.core.wb.dirty, "a missing declaration must not be acknowledged as saved");
+    assert!(std::fs::read(&legacy).unwrap() == original);
+    assert!(failed.core.wb.sheet(0).is_declared_dynamic_formula(1, 1));
+    let warning = failed.state.load.notice.as_ref().expect("owning tab needs the save error");
+    assert_eq!(warning.target_doc_uid, Some(failed.core.doc_uid));
+    assert!(warning.detail.contains("动态数组"), "{}", warning.detail);
+    sheetcore::xlsx::save_atomic(&recovery, &failed.core.wb).unwrap();
+    let recovered = sheetcore::xlsx::load(&recovery).unwrap();
+    assert!(recovered.sheet(0).is_declared_dynamic_formula(1, 1));
+    assert_eq!(recovered.sheet(0).value(1, 1), Value::Number(10.));
+    assert_eq!(recovered.sheet(0).formula_of(1, 1), Some("=A1*2"));
+}
+
+#[test]
+fn deferred_ctrl_s_is_consumed_when_switching_back_and_saving_directly() {
+    let env = crate::test_env::TestEnv::new("deferred-save-return");
+    let path = env.path("first.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = start_deferred_formula_save(&path, &ctx);
+    app.open_in_new_tab(PathBuf::new());
+    app.switch_tab(0);
+    app.save(false);
+    assert!(app.has_pending_save(), "{}", app.status);
+    wait_for_background_saves(&mut app);
+    assert_deferred_formula_on_disk(&path);
+    assert!(!app.tasks.manual_save_queued && !app.tasks.save_after_recalc);
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("777".into()));
+    assert!(app.commit_edit(None));
+    app.tick_autosave(Some(&ctx));
+    assert!(app.wb.dirty && !app.has_pending_save());
+    assert_deferred_formula_on_disk(&path);
 }
 
 #[test]
@@ -2456,6 +2743,7 @@ fn edits_made_while_disconnected_survive_the_rejoin_snapshot_and_reach_the_host(
     // 重连成功：宿主发来新的 Welcome 与完整快照（快照里没有这格）
     let net = b.net.as_ref().unwrap();
     net.inject_event_for_test(crate::net::NetEvent::Welcome {
+        room_id: net.connected_room_id(),
         peers: vec![(1, "甲".into(), 1)],
         delta_sync: false,
         clock: 0,
@@ -4447,6 +4735,7 @@ fn disconnected_guest_still_blocks_unsynced_table_creation() {
         .as_ref()
         .unwrap()
         .inject_event_for_test(crate::net::NetEvent::Welcome {
+            room_id: guest.net.as_ref().unwrap().connected_room_id(),
             peers: vec![(1, "宿主".into(), 0)],
             delta_sync: false,
             clock: 1,
@@ -4710,6 +4999,16 @@ fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lo
     }
     assert!(fguest.doc.collab.joined_doc);
 
+    // The new host can start below this room's final metadata sequence.
+    assert!(host_a.broadcast_sheet_meta(0, sheetcore::sync::SheetMetaKind::Freeze(Some((1, 0)))));
+    let old_seq = host_a.current_watermark_cursor().unwrap().0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fguest.net.as_ref().unwrap().received_watermark_for_test() < old_seq {
+        assert!(Instant::now() < deadline, "old room watermark did not arrive");
+        fguest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
     // 新宿主接任并更新同一文件旁的新鲜占用卡为 failover-s2
     host_a.shutdown();
     drop(host_a);
@@ -4759,6 +5058,9 @@ fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lo
         "verified host failover via fresh lock card must reconnect smoothly"
     );
     assert_eq!(fguest.wb.sheet(0).value(0, 0), Value::Number(250.0));
+    let new_seq = host_b.current_watermark_cursor().unwrap().0;
+    assert!(old_seq > new_seq);
+    assert!(fguest.net.as_ref().unwrap().save_watermark_satisfied(Some(new_seq)));
     fguest.leave_session();
     host_b.shutdown();
 }
@@ -6357,8 +6659,12 @@ fn multitab_p2_closing_parked_dirty_delegated_guest_requests_host_save_without_d
         "host receives A1=99 before Tab 0 parks",
         |p| p[0].wb.sheet(0).value(0, 0) == Value::Number(99.0),
     );
+    // Even a queued manual request cannot give a parked guest ownership of the shared file.
+    win.tasks.manual_save_queued = true;
     win.open_in_new_tab(PathBuf::new());
     assert_eq!(win.workspace.active_tab, 1);
+    win.tick_autosave(None);
+    assert!(parked(&win, 0).core.tasks.saving.is_none());
     assert!(parked(&win, 0).core.wb.dirty);
 
     // 关闭后台脏访客标签：必须委托给宿主保存，绝不直接起本地写盘覆写共享文件
@@ -7001,6 +7307,7 @@ fn multitab_p2_parked_pending_home_join_denied_or_disconnected_never_panics_or_h
                 fake_net.inject_event_for_test(net::NetEvent::Disconnected("连接中断".into()))
             }
             "welcome" => fake_net.inject_event_for_test(net::NetEvent::Welcome {
+                room_id: fake_net.connected_room_id(),
                 peers: vec![(9, "占位".into(), 0)],
                 delta_sync: false,
                 clock: 1,

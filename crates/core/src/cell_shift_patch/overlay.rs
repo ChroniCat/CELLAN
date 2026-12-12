@@ -1258,6 +1258,74 @@ struct OverlayStyles {
 }
 
 impl OverlayStyles {
+    fn covers_edits(
+        &self, wb: &Workbook, sheet: &Sheet, saved: Option<&Sheet>, palette: &[(CellStyle, StyleExtras)],
+    ) -> bool {
+        let same_style = |id, idx: u16| palette.get(idx as usize).is_some_and(|(style, extras)| {
+            wb.styles.get(id) == style && StyleExtras::read(wb, id) == *extras
+        });
+        for (dirty, local, prior, remote) in [
+            (sheet.row_styles_dirty, &sheet.row_styles, saved.map(|s| &s.row_styles), &self.rows),
+            (sheet.col_styles_dirty, &sheet.col_styles, saved.map(|s| &s.col_styles), &self.cols),
+        ] {
+            if !dirty { continue; }
+            if let Some(prior) = prior {
+                if !local.keys().chain(prior.keys()).all(|at| {
+                    if local.get(at) == prior.get(at) { return true; }
+                    let next = remote.binary_search_by_key(at, |&(key, _)| key).ok();
+                    match (local.get(at), next) {
+                        (Some(&id), Some(i)) => same_style(id, remote[i].1),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                }) { return false; }
+            } else if local.len() != remote.len() || !remote.iter().all(|&(at, i)|
+                local.get(&at).is_some_and(|&id| same_style(id, i))) {
+                return false;
+            }
+        }
+        if !sheet.styles_dirty && sheet.style_edits.is_empty() {
+            return true;
+        }
+        let mut edits = crate::CellJournal::default();
+        if let Some(prior) = saved {
+            sheet.styles.diff_into_journal(&prior.styles, &mut edits);
+            for key in sheet.style_edits.iter().filter(|k| !prior.style_edits.contains(k)) {
+                edits.insert(key);
+            }
+        } else {
+            // Without the original style map a missing entry may be a deletion.
+            let count: u64 = self.runs.iter().map(|&(_, lo, hi, _)| u64::from(hi - lo) + 1).sum();
+            if count != sheet.styles.len() as u64 {
+                return false;
+            }
+            for (key, _) in sheet.styles.iter() {
+                edits.insert(key);
+            }
+        }
+        // The overlay replaces the preliminary style frames. Index only changed
+        // columns, keeping uniform full-column formats as runs.
+        let mut columns = HashMap::<u32, Vec<(u32, u32, u16)>>::new();
+        for &(_, c) in edits.page_masks().keys() {
+            columns.entry(c).or_default();
+        }
+        for &(c, lo, hi, idx) in &self.runs {
+            if let Some(runs) = columns.get_mut(&c) {
+                runs.push((lo, hi, idx));
+            }
+        }
+        edits.iter().all(|key| {
+            let runs = &columns[&key.col];
+            let desired = runs.get(runs.partition_point(|&(_, hi, _)| hi < key.row))
+                .filter(|&&(lo, _, _)| lo <= key.row);
+            match (sheet.styles.get(&key), desired) {
+                (Some(&id), Some(&(_, _, idx))) => same_style(id, idx),
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    }
+
     fn capture(sh: &Sheet, mut palette: impl FnMut(u16) -> u16) -> Self {
         let mut out = Self::default();
         let mut last = HashMap::<u32, usize>::new();
@@ -1428,15 +1496,28 @@ fn merge_overlay_full_sources(
     out
 }
 
+fn covers_entries<K: Point, V: PartialEq>(
+    local: &HashMap<K, V>,
+    saved: Option<&HashMap<K, V>>,
+    incoming: &[((u32, u32), V)],
+) -> bool {
+    if let Some(prior) = saved {
+        return local.keys().chain(prior.keys()).all(|k| {
+            if local.get(k) == prior.get(k) { return true; }
+            let next = incoming.binary_search_by_key(&k.coords(), |(at, _)| *at)
+                .ok().map(|i| &incoming[i].1);
+            local.get(k) == next
+        });
+    }
+    local.len() == incoming.len()
+        && incoming.iter().all(|((r, c), v)| local.get(&K::point(*r, *c)) == Some(v))
+}
+
 fn replace_entries<K: Point, V: PartialEq + Clone>(
     map: &mut HashMap<K, V>,
     items: &[((u32, u32), V)],
 ) -> bool {
-    if map.len() == items.len()
-        && items
-            .iter()
-            .all(|((r, c), v)| map.get(&K::point(*r, *c)) == Some(v))
-    {
+    if covers_entries(map, None, items) {
         return false;
     }
     map.clear();
@@ -1448,6 +1529,52 @@ fn replace_entries<K: Point, V: PartialEq + Clone>(
     true
 }
 
+impl SheetOverlay {
+    fn covers_settings(&self, sheet: &Sheet) -> bool {
+        let layout = &self.layout;
+        let visibility = if sheet.very_hidden { 2 } else { u8::from(sheet.hidden) };
+        if (sheet.tab_color_dirty && self.tab_color != sheet.tab_color)
+            || (sheet.hidden_dirty && self.sheet_visibility.unwrap_or(0) != visibility)
+            || (sheet.view_dirty && (self.show_gridlines.unwrap_or(true) != sheet.show_gridlines
+                || self.show_headings.unwrap_or(true) != sheet.show_headings
+                || self.zoom_scale.unwrap_or(100) != sheet.zoom_scale))
+            || (sheet.tables_dirty && self.tables != sheet.tables)
+            || (sheet.filter_dirty && self.filter != sheet.filter.as_ref().map(OverlayFilter::capture))
+            || ((sheet.tables_dirty || sheet.filter_dirty || sheet.layout_dirty)
+                && layout.hidden_rows != sheet.hidden_rows.intervals())
+            || (sheet.protect_dirty && self.protection != sheet.protection)
+            || (sheet.protected_ranges_dirty && self.protected_ranges != sheet.protected_ranges)
+            || (sheet.sparklines_dirty && self.sparklines != sheet.sparklines)
+            || (sheet.ignored_errors_dirty && (self.ignored_errors.len() != sheet.ignored_errors.len()
+                || !self.ignored_errors.iter().all(|k| sheet.ignored_errors.contains(k))))
+            || (sheet.scenarios_dirty && (self.scenario_settings != OverlayScenarioSettings::capture(&sheet.scenario_settings)
+                || self.scenarios.len() != sheet.scenarios.len()
+                || !self.scenarios.iter().zip(&sheet.scenarios).all(|(a, b)| *a == OverlayScenario::capture(b))))
+            || (sheet.outline_pr_dirty && (layout.outline_summary_below.unwrap_or(true) != sheet.outline_summary_below
+                || layout.outline_summary_right.unwrap_or(true) != sheet.outline_summary_right
+                || layout.outline_symbols.unwrap_or(true) != sheet.outline_symbols))
+        {
+            return false;
+        }
+        // A drawing's geometry alone cannot prove that the successor has the
+        // edited assets or package parts needed for the next file save.
+        if sheet.pictures_dirty || sheet.charts_dirty || sheet.textboxes_dirty || sheet.foreign_anchors_dirty {
+            return false;
+        }
+        (!sheet.freeze_dirty || layout.freeze == sheet.freeze)
+            && (!sheet.page_dirty || layout.page == sanitize_page_setup(&sheet.page))
+            && (!sheet.layout_dirty
+                || (layout.rows == OverlayAxis::capture(&sheet.rows)
+                    && layout.cols == OverlayAxis::capture(&sheet.cols)
+                    && layout.hidden_rows_user == sheet.hidden_rows_user.intervals()
+                    && layout.hidden_cols == sheet.hidden_cols.intervals()
+                    && layout.row_levels.len() == sheet.row_levels.len()
+                    && layout.row_levels.iter().all(|(r, v)| sheet.row_levels.get(r) == Some(v))
+                    && layout.col_levels.len() == sheet.col_levels.len()
+                    && layout.col_levels.iter().all(|(c, v)| sheet.col_levels.get(c) == Some(v))))
+    }
+}
+
 impl CellShiftOverlay {
     #[inline]
     pub fn format_version(&self) -> u8 {
@@ -1457,6 +1584,115 @@ impl CellShiftOverlay {
     #[inline]
     pub fn is_full_state(&self) -> bool {
         self.format_version >= 1 && self.format_version <= CURRENT_OVERLAY_FORMAT_VERSION
+    }
+
+    /// Acknowledgement by the old host does not prove that the successor
+    /// inherited the unsaved edits. Check the actual cells and final overlay
+    /// before installing either. No workbook copy or file access is needed.
+    pub fn covers_pending_edits(&self, wb: &Workbook, incoming: &[Sheet], saved: &[Sheet]) -> bool {
+        // A deleted final tab has no surviving local sheet to check below.
+        let tabs_unchanged = saved.iter().map(|s| &s.name).eq(wb.sheets.iter().map(|s| &s.name));
+        if !self.is_full_state()
+            || (!tabs_unchanged && self.sheets.len() != wb.sheets.len())
+            || (wb.names_dirty && self.names != wb.names)
+            || (wb.protection_dirty && (!self.has_gen6_metadata || self.wb_protection != wb.protection))
+            || (wb.links_removed && !self.links_removed)
+            || (!wb.biff8_row_ops.is_empty() && self.biff8_row_ops != wb.biff8_row_ops)
+        {
+            return false;
+        }
+        // Pivot options and names can change without changing a single output
+        // cell. The full overlay replaces the models as a group.
+        if (!wb.pivots.is_empty() || !wb.pivots_removed_parts.is_empty()
+            || !wb.pivot_calc_fields.is_empty() || !wb.pivot_shifts.is_empty())
+            && (self.pivots_removed_parts != wb.pivots_removed_parts
+                || self.pivot_calc_fields != wb.pivot_calc_fields
+                || self.pivot_shifts != wb.pivot_shifts
+                || !self.pivot_models.as_ref().is_some_and(|models| {
+                    models.len() == wb.pivots.len() && models.iter().zip(&wb.pivots).all(|(a, b)| {
+                        *a == crate::pivot_sync::PortablePivotModel::from_model(b, wb)
+                    })
+                }))
+        {
+            return false;
+        }
+        wb.sheets.iter().enumerate().all(|(index, sheet)| {
+            let Some(remote) = self.sheets.get(index).filter(|s| s.name == sheet.name) else {
+                return false;
+            };
+            let cells = incoming.get(index);
+            let prior = saved.get(index).filter(|s| s.identity == sheet.identity && s.name == sheet.name);
+            let Some(declared) = remote.declared_dynamic_formulas.as_deref() else { return false };
+            if !declared.windows(2).all(|w| w[0] < w[1]) {
+                return false;
+            }
+            let same_declaration = |key: &CellRef| {
+                sheet.is_declared_dynamic_formula(key.row, key.col)
+                    == declared.binary_search(&(key.row, key.col)).is_ok()
+            };
+            let same_input = |key: CellRef| {
+                if !same_declaration(&key) { return false; }
+                let local = sheet.get_view(key.row, key.col)
+                    .filter(|v| !sheet.spilled.contains(&key) && !v.is_blank());
+                let other = cells.and_then(|s| s.get_view(key.row, key.col))
+                    .filter(|v| !v.is_blank() && remote.spilled.binary_search(&(key.row, key.col)).is_err());
+                match (local, other) {
+                    (Some(a), Some(b)) => a.same_input(&b),
+                    (None, None) => true,
+                    _ => false,
+                }
+            };
+            let covered = if let Some(before) = prior {
+                let unchanged_or_covered = |key: CellRef| {
+                    let original = before.get_view(key.row, key.col)
+                        .filter(|v| !before.spilled.contains(&key) && !v.is_blank());
+                    let local = sheet.get_view(key.row, key.col)
+                        .filter(|v| !sheet.spilled.contains(&key) && !v.is_blank());
+                    let unchanged = match (original, local) {
+                        (Some(a), Some(b)) => a.same_input(&b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    unchanged || same_input(key)
+                };
+                // A changed cache isn't an edit. A changed declaration is an
+                // edit even when the formula text and cached value are equal.
+                sheet.dynamic_formula_declarations().symmetric_difference(before.dynamic_formula_declarations())
+                    .copied().all(same_input)
+                    // A cell created and then deleted can be blank in both the
+                    // saved baseline and the live book while a lagging peer still has it.
+                    && sheet.cleared.iter().filter(|k| !before.cleared.contains(k)).all(same_input)
+                    && sheet.spilled.symmetric_difference(&before.spilled).copied().all(unchanged_or_covered)
+                    && sheet.cells.all_input_changes(&before.cells, unchanged_or_covered)
+            } else {
+                // No verified baseline. Check the sparse inputs in
+                // both directions since a missing local entry can mean a deletion.
+                sheet.dynamic_formula_declarations().len() == declared.len()
+                    && sheet.dynamic_formula_declarations().iter().all(same_declaration)
+                    && cells.map_or_else(
+                        || sheet.iter_views().all(|(key, _)| same_input(key)),
+                        |s| {
+                            // A literal and a computed spill result may have the
+                            // same stored value, but different input ownership.
+                            sheet.spilled.iter().copied().all(same_input)
+                                && remote.spilled.iter().all(|&(r, c)| same_input(CellRef::new(r, c)))
+                                && sheet.cells.all_input_changes(&s.cells, same_input)
+                        },
+                    )
+            };
+            if !covered || !remote.styles.covers_edits(wb, sheet, prior, &self.palette)
+                || (sheet.notes_dirty && !covers_entries(&sheet.notes, prior.map(|s| &*s.notes), &remote.notes))
+                || (sheet.threads_dirty && !covers_entries(&sheet.threads, None, &remote.threads))
+                || (sheet.rich_dirty && !covers_entries(&sheet.rich, prior.map(|s| &*s.rich), &remote.rich))
+                || (sheet.hyperlinks_dirty && !covers_entries(&sheet.hyperlinks, prior.map(|s| &*s.hyperlinks), &remote.links))
+                || (sheet.merges_dirty && !sheet.merges.iter().eq(remote.merges.iter()))
+                || (sheet.cf_dirty && sheet.cf != remote.cf)
+                || (sheet.dv_dirty && sheet.dv != remote.dv)
+            {
+                return false;
+            }
+            remote.covers_settings(sheet)
+        })
     }
 
     #[inline]
@@ -3293,6 +3529,79 @@ mod pivot_overlay_tests {
     use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
     use crate::textbox::TextBox;
 
+    #[test]
+    fn takeover_independent_pages_check_last_edit_and_deletion() {
+        // Rebuild the same sheet independently, as happens after loading a
+        // replacement snapshot. Identical content need not share any pages.
+        const N: u32 = 131_072;
+        let make = || {
+            let mut wb = Workbook::new_blank();
+            for row in 0..N {
+                wb.sheets[0].set(row, 0, Cell { value: Value::Number(row as f64), formula: None });
+            }
+            wb
+        };
+        let mut local = make();
+        let mut base = make();
+        base.sheets[0].identity = local.sheets[0].identity;
+        let mut successor = make();
+        let overlay = CellShiftOverlay::capture(&successor);
+        let check = |wb: &Workbook, incoming: &Workbook, saved: &[Sheet]| {
+            overlay.covers_pending_edits(wb, &incoming.sheets, saved)
+        };
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &base.sheets));
+        let independent = start.elapsed();
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &[]));
+        let no_base = start.elapsed();
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &local.sheets));
+        eprintln!("takeover {N} inputs: independent={independent:?}, no_base={no_base:?}, shared={:?}", start.elapsed());
+
+        let set = |wb: &mut Workbook, value| wb.sheets[0].set(N - 1, 0, Cell { value, formula: None });
+        set(&mut local, Value::Number(-1.0));
+        assert!(!check(&local, &successor, &base.sheets));
+        assert!(!check(&local, &successor, &[]));
+        set(&mut successor, Value::Number(-1.0));
+        assert!(check(&local, &successor, &base.sheets));
+        set(&mut local, Value::Empty);
+        assert!(!check(&local, &successor, &base.sheets));
+        assert!(!check(&local, &successor, &[]));
+        set(&mut successor, Value::Empty);
+        assert!(check(&local, &successor, &base.sheets));
+    }
+
+    #[test]
+    fn takeover_sparse_pages_keep_input_ownership_and_exact_numbers() {
+        let mut local = Workbook::new_blank();
+        let n = |v| Cell { value: Value::Number(v), formula: None };
+        local.sheets[0].set(255, 7, n(0.0));
+        local.sheets[0].set(256, 2, Cell { value: Value::Number(1.), formula: Some("=1".into()) });
+        let before = local.sheets.clone();
+        let mut remote = local.clone();
+        let check = |local: &Workbook, remote: &Workbook, saved: &[Sheet]| {
+            CellShiftOverlay::capture(remote).covers_pending_edits(local, &remote.sheets, saved)
+        };
+        local.sheets[0].set_formula_cache(256, 2, Value::Number(42.));
+        assert!(check(&local, &remote, &[]));
+        remote.sheets[0].set(256, 2, n(42.));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets = before.clone();
+        local.sheets[0].set(255, 7, n(-0.0));
+        assert!(!check(&local, &remote, &before));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets[0].set(255, 7, n(-0.0));
+        assert!(check(&local, &remote, &before));
+        remote.sheets[0].spilled.insert(CellRef::new(255, 7));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets = local.sheets.clone();
+        remote.sheets[0].set(1_048_575, 16_383, n(7.));
+        assert!(!check(&local, &remote, &[]));
+        assert!(check(&local, &remote, &before));
+        assert!(!check(&local, &remote, &remote.sheets));
+    }
+
     fn make_sales_wb() -> Workbook {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].name = "Sales".into();
@@ -3347,6 +3656,15 @@ mod pivot_overlay_tests {
         assert!(overlay.wire_valid());
         assert!(overlay.pivot_models.is_some());
         assert_eq!(overlay.pivots.len(), 1, "legacy PivotGeometry must still be emitted");
+
+        assert!(overlay.covers_pending_edits(&host, &host.sheets, &host.sheets));
+        let mut renamed = host.clone();
+        renamed.pivots[0].name = "RenamedAfterLastSave".into();
+        assert!(!overlay.covers_pending_edits(&renamed, &host.sheets, &host.sheets));
+        let mut deleted_tab = host.clone();
+        deleted_tab.sheets.push(Sheet::new("Removed"));
+        assert!(!CellShiftOverlay::capture(&deleted_tab)
+            .covers_pending_edits(&host, &deleted_tab.sheets, &deleted_tab.sheets));
 
         let json = serde_json::to_string(&overlay).unwrap();
         let decoded: CellShiftOverlay = serde_json::from_str(&json).unwrap();

@@ -724,10 +724,29 @@ impl CoordParticipant {
                 n,
                 delete,
                 band: None,
+                axis,
                 ..
             } => {
                 if *at >= limit {
                     return Err(CellShiftConflict::InvalidTarget);
+                }
+                if *delete && *axis == crate::refs::Axis::Col && *n > 0 {
+                    // Only the union of the two sets of rows is persisted. If
+                    // deleting an active table criterion could unhide rows, we
+                    // cannot infer which of them the Advanced Filter also hid.
+                    let sh = wb.sheet(sheet_idx);
+                    let end = at.saturating_add(*n).min(limit);
+                    if sh.ordinary_filter().is_none() && !sh.hidden_rows.is_empty()
+                        && sh.filters().any(|f| {
+                            let cols = (*at).max(f.range.1)..end.min(f.range.3.saturating_add(1));
+                            cols.into_iter().any(|col| f.has_col(col))
+                        })
+                    {
+                        let table_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+                        if !table_rows.is_empty() && table_rows != sh.hidden_rows {
+                            return Err(CellShiftConflict::CombinedFilters);
+                        }
+                    }
                 }
                 if !*delete {
                     if *n > limit - *at {

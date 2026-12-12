@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 1 of CELLAN Full Peer Equality
-//! (Host == Guest) in Protocol Gen 6 (`PROTOCOL_GEN_CURRENT = 6`, `MIN_SUPPORTED = 5`):
+//! (Host == Guest) introduced in Gen 6, exercised across Gen 7 and Gen 6.
 //! - AI equal access (`set_conditional_format`, `set_validation`, stale host warning removal)
 //! - Forecast & Scenario Summary sheet creation via `RoomTxPatch::SheetTab` + structure lock
 //! - Freeze Panes, Page Setup, Manual Page Breaks, Outline Grouping & Settings + undo/redo + `.xlsx` roundtrip
@@ -7,7 +7,7 @@
 //! - Sparklines, TabColor, Scenarios, IgnoredErrors, SheetView (zoom strictly local non-dirty), CalcSettings + delegated save coverage
 //! - Guest Edit Audit opt-in / strict tamper upgrade over TCP (`Msg::AuditModeReq` -> `AuditSync` / `AuditModeRejected`)
 //! - Invite-code guest remote host save (`Msg::SaveReq` -> `Msg::Saved` / `Msg::SaveRejected`)
-//! - Gen 6 <-> Gen 5 interop gating and late Gen 5 upgrade guidance.
+//! - Gen 6 capability checks and Gen 5 upgrade guidance.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -79,13 +79,8 @@ fn poll_until(
     }
 }
 
-fn connect_room(
-    wb: Workbook,
-    doc_title: &str,
-    guest_shared_path: Option<std::path::PathBuf>,
-) -> (SheetApp, SheetApp, u16) {
+fn make_host(wb: Workbook, host_net: net::Net) -> SheetApp {
     let mut host = make_app(wb, "Host");
-    let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b1pw");
     let mut host_peer = Peer::new(1);
     host_peer.seed_workbook(&host.wb);
     host_net.seed_snapshot(
@@ -106,6 +101,16 @@ fn connect_room(
     host.doc.collab.peer = Some(host_peer);
     host.doc.collab.joined_doc = true;
     host.undo.begin_host_history(1);
+    host
+}
+
+fn connect_room(
+    wb: Workbook,
+    doc_title: &str,
+    guest_shared_path: Option<std::path::PathBuf>,
+) -> (SheetApp, SheetApp, u16) {
+    let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b1pw");
+    let mut host = make_host(wb, host_net);
 
     let guest_wb = if let Some(p) = guest_shared_path.as_ref().filter(|p| p.exists()) {
         sheetcore::xlsx::load(p).unwrap_or_else(|_| Workbook::new_blank())
@@ -313,6 +318,772 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
     assert_eq!(host.wb.sheets.len(), 2);
     assert_eq!(guest.wb.sheets.len(), 2);
 
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_remote_freeze_survives_stale_save_receipt_without_local_writes() {
+    let env = crate::test_env::TestEnv::new("remote-freeze-receipt");
+    let path = env.path("freeze.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+    let (mut host, mut guest, _) = connect_room(
+        sheetcore::xlsx::load(&path).unwrap(), "freeze.xlsx", Some(path.clone()),
+    );
+    assert!(guest.is_delegated_collab_client());
+    let clock = host.doc.collab.peer.as_ref().unwrap().clock;
+    let (old_seq, _) = host.net.as_ref().unwrap().current_watermark_cursor().unwrap();
+    host.sel = (2, 1);
+    host.sel_end = host.sel;
+    host.ribbon_action("FreezePanes", &egui::Context::default());
+    poll_until(&mut [&mut host, &mut guest], 8000, "host freeze and watermark", |p| {
+        p[1].wb.sheet(0).freeze == Some((2, 1))
+            && p[1].net.as_ref().unwrap().received_watermark_for_test() > old_seq
+    });
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert!(guest.host_receipt_covers_workbook());
+    assert!(guest.doc.collab.peer.as_ref().unwrap().clock <= clock);
+    // Deliver the old receipt deterministically after the actual TCP metadata update.
+    guest.receive_host_save_with_watermark(clock, Some(old_seq));
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, None);
+    host.save(false);
+    poll_until(&mut [&mut host, &mut guest], 10000, "current save acknowledged", |p| {
+        !p[0].wb.dirty && p[0].tasks.saving.is_none() && !p[1].wb.dirty
+    });
+    assert!(!guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+// Drive a real file join, holding back only the final event so the UI sees an
+// exact frame boundary, independent of socket speed or worker scheduling.
+pub(super) fn split_initial_file_join(path: &std::path::Path) -> (SheetApp, SheetApp, net::NetEvent) {
+    let mut local = Workbook::new_blank();
+    local.sheets[0].set(0, 0, cell_num(17.0));
+    local.sheets[0].freeze = Some((1, 0));
+    sheetcore::xlsx::save_atomic(path, &local).unwrap();
+    let mut remote = sheetcore::xlsx::load(path).unwrap();
+    remote.sheets[0].set(0, 0, cell_num(91.0));
+    remote.sheets[0].freeze = Some((2, 1));
+    remote.dirty = true;
+    let (host_net, port) = net::host_for_test(1, "Host", "intro.xlsx", "b1pw");
+    let addr = format!("127.0.0.1:{port}");
+    crate::session_lock::write_session(
+        path, &addr, "Host", &host_net.session_id, crate::session_lock::now_ms(),
+    ).unwrap();
+    let mut host = make_host(remote, host_net);
+    let mut guest = make_app(sheetcore::xlsx::load(path).unwrap(), "Guest");
+    assert!(!guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((1, 0)));
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.join_shared();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        host.poll_net();
+        let Some(ev) = guest.net.as_ref().unwrap().events.try_recv().ok() else {
+            assert!(Instant::now() < deadline, "waiting for initial snapshot");
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if matches!(ev, net::NetEvent::SnapshotDone | net::NetEvent::PreparedSnapshotDone(_)) {
+            assert!(guest.doc.collab.pending_bg_net_events.iter().any(|e|
+                matches!(e, net::NetEvent::Welcome { delta_sync: false, .. })));
+            return (host, guest, ev);
+        }
+        guest.doc.collab.pending_bg_net_events.push(ev);
+    }
+}
+
+#[test]
+fn b1_initial_join_interrupted_before_snapshot_preserves_clean_file() {
+    let env = crate::test_env::TestEnv::new("initial-join-interrupted");
+    let path = env.path("intro.xlsx");
+    for failure in [
+        net::NetEvent::Disconnected("10061 连接中断".into()),
+        net::NetEvent::Denied("快照读取失败".into()),
+    ] {
+        let (mut host, mut guest, _done) = split_initial_file_join(&path);
+        let denied = matches!(failure, net::NetEvent::Denied(_));
+        guest.poll_net();
+        assert!(!guest.doc.collab.joined_doc);
+        guest.doc.collab.pending_bg_net_events.push(failure);
+        guest.poll_net();
+        assert!(guest.net.is_none());
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(guest.wb.sheet(0).freeze, Some((1, 0)));
+        assert_eq!(guest.wb.path.as_deref(), Some(path.as_path()));
+        assert!(!guest.wb.dirty);
+        assert!(guest.status.contains(if denied { "快照读取失败" } else { "10061" }));
+        host.leave_session();
+    }
+}
+
+#[test]
+fn b1_initial_join_parked_tab_applies_only_complete_snapshot() {
+    let env = crate::test_env::TestEnv::new("initial-join-parked");
+    let (mut host, mut guest, done) = split_initial_file_join(&env.path("intro.xlsx"));
+    guest.poll_net();
+    guest.new_document();
+    let active_uid = guest.doc_uid;
+    let crate::TabSlot::Parked(doc) = &mut guest.workspace.tabs[0] else { panic!("file not parked") };
+    assert_eq!(doc.core.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(doc.core.wb.sheet(0).freeze, Some((1, 0)));
+    assert!(!doc.state.collab.joined_doc);
+    doc.state.collab.pending_bg_net_events.push(done);
+    guest.poll_net();
+    assert_eq!(guest.doc_uid, active_uid);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Empty);
+    guest.switch_tab(0);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(91.0));
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+fn reconnect_to_successor(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
+) -> (SheetApp, SheetApp) {
+    sheetcore::xlsx::save_atomic(path, &Workbook::new_blank()).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let start_host = |wb: Workbook, listener, room: &str| {
+        let now = crate::session_lock::now_ms();
+        crate::session_lock::write_session(path, &addr.to_string(), "Host", room, now).unwrap();
+        let n = net::host_on_with_session(
+            listener, 1, "Host".into(), "takeover.xlsx".into(), "b1pw".into(), room.into(), now,
+        ).unwrap();
+        make_host(wb, n)
+    };
+    let mut old = start_host(sheetcore::xlsx::load(path).unwrap(), listener, "room-a");
+    let mut guest = make_app(sheetcore::xlsx::load(path).unwrap(), "Guest");
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.dialogs.collab_chart_app.join_addr = addr.to_string();
+    guest.join_shared();
+    poll_until(&mut [&mut old, &mut guest], 8000, "guest joins old room", |p| {
+        p[1].is_delegated_collab_client()
+    });
+    edit(&mut old, &mut guest);
+    // The successor inherits the synchronized in-memory workbook, not a saved file.
+    old.net.take().unwrap().shutdown();
+    let host = start_host(old.wb.clone(), std::net::TcpListener::bind(addr).unwrap(), "room-b");
+    (host, guest)
+}
+
+fn finish_takeover(host: &mut SheetApp, guest: &mut SheetApp) {
+    poll_until(&mut [host, guest], 8000, "new room snapshot", |p| {
+        p[1].doc.collab.shift_intro.room_id == "room-b" && p[1].is_delegated_collab_client()
+    });
+}
+
+fn save_on_successor(host: &mut SheetApp, guest: &mut SheetApp) {
+    host.save(false);
+    poll_until(&mut [host, guest], 10000, "successor save received", |p| {
+        !p[0].wb.dirty && p[0].tasks.saving.is_none() && !p[1].wb.dirty
+    });
+}
+
+#[test]
+fn b1_takeover_lower_watermark_confirms_synced_guest_freeze_only_after_save() {
+    let env = crate::test_env::TestEnv::new("takeover-freeze-receipt");
+    let path = env.path("takeover.xlsx");
+    let mut old_seq = 0;
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        let old_start = old.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+        guest.sel = (2, 1);
+        guest.sel_end = guest.sel;
+        guest.ribbon_action("FreezePanes", &egui::Context::default());
+        poll_until(&mut [&mut *old, &mut *guest], 8000, "old host confirms guest freeze", |p| {
+            p[0].wb.sheet(0).freeze == Some((2, 1))
+                && p[1].net.as_ref().unwrap().received_watermark_for_test() > old_start
+        });
+        old_seq = old.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+        assert!(guest.net.as_ref().unwrap().save_watermark_satisfied(Some(old_seq)));
+        assert!(guest.wb.dirty && old.wb.dirty);
+    });
+    finish_takeover(&mut host, &mut guest);
+    let seq = host.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+    assert!(seq < old_seq);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    assert!(guest.wb.dirty && guest.host_receipt_covers_workbook());
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, None);
+    assert!(guest.net.as_ref().unwrap().save_watermark_satisfied(Some(seq)),
+        "the old room's acknowledged watermark must not block a new room save");
+    save_on_successor(&mut host, &mut guest);
+    assert!(!guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_queued_old_receipt_cannot_use_successor_watermark() {
+    let env = crate::test_env::TestEnv::new("takeover-queued-receipt");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        let clock = old.doc.collab.peer.as_ref().unwrap().clock;
+        let cursor = old.net.as_ref().unwrap().note_save_snapshot(clock).unwrap();
+        old.sel = (2, 1);
+        old.sel_end = old.sel;
+        old.ribbon_action("FreezePanes", &egui::Context::default());
+        poll_until(&mut [&mut *old, &mut *guest], 8000, "remote freeze before stale receipt", |p| {
+            p[1].wb.sheet(0).freeze == Some((2, 1))
+                && p[1].net.as_ref().unwrap().received_watermark_for_test() > cursor.0
+        });
+        assert!(!guest.net.as_ref().unwrap().save_watermark_satisfied(Some(cursor.0)));
+        old.net.as_ref().unwrap().notify_saved_receipt(clock, Some(cursor));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let ev = guest.net.as_ref().unwrap().events.recv_timeout(wait).unwrap();
+            let saved = matches!(ev, net::NetEvent::Saved { .. });
+            guest.doc.collab.pending_bg_net_events.push(ev);
+            if saved { break; }
+        }
+    });
+    // A parked tab may still have a prefetched batch while its reader reconnects.
+    poll_until(&mut [&mut host], 10000, "reader accepts successor", |_| {
+        let reader = guest.net.as_ref().unwrap();
+        reader.connected_room_id() == "room-b" && reader.received_watermark_for_test() == 1
+    });
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    guest.poll_net();
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty,
+        "an old receipt processed after the reader reconnects must not clear an unsaved freeze");
+    finish_takeover(&mut host, &mut guest);
+    save_on_successor(&mut host, &mut guest);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_preserves_unconfirmed_guest_freeze_missing_from_successor() {
+    let env = crate::test_env::TestEnv::new("takeover-pending-freeze");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        // Stop the host before its UI can accept the guest's optimistic change.
+        let seq = old.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+        guest.sel = (2, 1);
+        guest.sel_end = guest.sel;
+        guest.ribbon_action("FreezePanes", &egui::Context::default());
+        assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+        assert!(!guest.net.as_ref().unwrap().save_watermark_satisfied(Some(seq)));
+        assert_eq!(old.wb.sheet(0).freeze, None);
+    });
+    poll_until(&mut [&mut host, &mut guest], 10000, "takeover decision", |p| {
+        p[1].net.is_none()
+            || (p[1].doc.collab.shift_intro.room_id == "room-b" && p[1].is_delegated_collab_client())
+    });
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)),
+        "a replacement snapshot must not overwrite an unconfirmed local change");
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(host.wb.sheet(0).freeze, None);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, None);
+    let copy = env.path("recovered.xlsx");
+    sheetcore::xlsx::save_atomic(&copy, &guest.wb).unwrap();
+    assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_acknowledged_freeze_missing_from_successor_keeps_original() {
+    let env = crate::test_env::TestEnv::new("takeover-missing-freeze");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        let before = old.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+        guest.sel = (2, 1);
+        guest.sel_end = guest.sel;
+        guest.ribbon_action("FreezePanes", &egui::Context::default());
+        // The host's reader can ACK the change before the host's UI has consumed it.
+        poll_until(&mut [&mut *guest], 8000, "old network acknowledgment", |p| {
+            p[0].net.as_ref().unwrap().received_watermark_for_test() > before
+        });
+        let seq = guest.net.as_ref().unwrap().received_watermark_for_test();
+        assert!(old.net.as_ref().unwrap().current_watermark_cursor().is_none());
+        assert!(guest.net.as_ref().unwrap().save_watermark_satisfied(Some(seq)));
+        assert_eq!(old.wb.sheet(0).freeze, None);
+    });
+    poll_until(&mut [&mut host, &mut guest], 10000, "successor layout checked", |p| {
+        p[1].net.is_none()
+            || (p[1].doc.collab.shift_intro.room_id == "room-b" && p[1].is_delegated_collab_client())
+    });
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(host.wb.sheet(0).freeze, None);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, None);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_other_peers_cannot_confirm_a_pending_freeze() {
+    let env = crate::test_env::TestEnv::new("takeover-unrelated-style");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        let n = old.net.as_ref().unwrap();
+        let seq = n.current_watermark_cursor().unwrap().0;
+        // A guest view request must wait for the host UI. Queue the freeze behind it so
+        // neither can be acknowledged by the host reader before the independent changes.
+        assert!(guest.commit_peer_eq_meta(0, "隐藏网格线", SheetMetaKind::SheetView {
+            show_gridlines: false, show_headings: true,
+        }).unwrap());
+        guest.sel = (2, 1);
+        guest.sel_end = guest.sel;
+        guest.ribbon_action("FreezePanes", &egui::Context::default());
+        // The old host's UI has yet to arbitrate the request while unrelated traffic continues.
+        n.broadcast_style(0, vec![(9, 3, sheetcore::style::CellStyle { bold: true, ..Default::default() })]);
+        n.broadcast_merge(0, (11, 0, 11, 1), true);
+        let after = seq + 2;
+        poll_until(&mut [&mut *guest], 8000, "independent room changes", |p| {
+            p[0].net.as_ref().unwrap().received_watermark_for_test() >= after
+        });
+        assert_eq!(old.wb.sheet(0).freeze, None);
+        assert!(!guest.net.as_ref().unwrap().save_watermark_satisfied(Some(after)),
+            "an unrelated style and merge must not acknowledge the pending local freeze");
+    });
+    poll_until(&mut [&mut host, &mut guest], 10000, "protect unsynced draft", |p| {
+        p[1].net.is_none()
+            || (p[1].doc.collab.shift_intro.room_id == "room-b" && p[1].is_delegated_collab_client())
+    });
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+fn sync_cell_and_guest_freeze(old: &mut SheetApp, guest: &mut SheetApp) {
+    old.begin_edit(Some("17".into()));
+    assert!(old.commit_edit(None));
+    poll_until(&mut [&mut *old, &mut *guest], 8000, "old room input", |p| {
+        p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0)
+    });
+    guest.sel = (2, 1);
+    guest.sel_end = guest.sel;
+    guest.ribbon_action("FreezePanes", &egui::Context::default());
+    poll_until(&mut [old, guest], 8000, "guest freeze acknowledged", |p| {
+        p[0].wb.sheet(0).freeze == Some((2, 1))
+            && p[0].net.as_ref().unwrap().current_watermark_cursor().is_some_and(|(seq, _)|
+                p[1].net.as_ref().unwrap().received_watermark_for_test() == seq)
+    });
+}
+
+#[test]
+fn b1_takeover_interrupted_snapshot_keeps_local_cells_and_layout() {
+    let env = crate::test_env::TestEnv::new("takeover-interrupted");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, sync_cell_and_guest_freeze);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        host.poll_net();
+        let Some(ev) = guest.net.as_ref().unwrap().events.try_recv().ok() else {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let welcome = matches!(&ev, net::NetEvent::Welcome { room_id, .. } if room_id == "room-b");
+        guest.doc.collab.pending_bg_net_events.push(ev);
+        if welcome { break; }
+    }
+    // Stop the introduction exactly after the verified Welcome, before any snapshot.
+    guest.doc.collab.pending_bg_net_events.push(net::NetEvent::Disconnected("连接中断".into()));
+    guest.poll_net();
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert!(guest.net.is_none());
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_preserves_pending_guest_freeze() {
+    let env = crate::test_env::TestEnv::new("takeover-new-address");
+    let path = env.path("takeover.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+    let (mut old, mut guest, _) = connect_room(
+        sheetcore::xlsx::load(&path).unwrap(), "takeover.xlsx", Some(path.clone()),
+    );
+    let old_room = guest.net.as_ref().unwrap().connected_room_id();
+    // Keep the freeze queued behind an operation that requires the old host UI.
+    // A freeze by itself can be acknowledged by the socket reader before shutdown.
+    assert!(guest.commit_peer_eq_meta(0, "隐藏网格线", SheetMetaKind::SheetView {
+        show_gridlines: false, show_headings: true,
+    }).unwrap());
+    guest.sel = (2, 1);
+    guest.sel_end = guest.sel;
+    guest.ribbon_action("FreezePanes", &egui::Context::default());
+    let (host_net, port) = net::host_for_test(1, "Host", "takeover.xlsx", "b1pw");
+    let mut host = make_host(sheetcore::xlsx::load(&path).unwrap(), host_net);
+    let addr = format!("127.0.0.1:{port}");
+    let room = host.net.as_ref().unwrap().session_id.clone();
+    crate::session_lock::write_session(&path, &addr, "Host", &room, crate::session_lock::now_ms()).unwrap();
+    old.net.take().unwrap().shutdown();
+    poll_until(&mut [&mut guest], 8000, "old room disconnected", |p| p[0].doc.collab.room_lost);
+    let previous = guest.net.as_ref().unwrap();
+    assert!(!previous.save_watermark_satisfied(Some(previous.received_watermark_for_test())));
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.join_lock(&crate::session_lock::read(&path).unwrap());
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), old_room,
+        "auto-discovery must not replace a session with unconfirmed changes");
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+fn takeover_at_new_address(
+    path: &std::path::Path,
+    prepare: impl FnOnce(&mut Workbook),
+    edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
+    change_successor: impl FnOnce(&mut Workbook),
+) -> (SheetApp, SheetApp) {
+    takeover_with_session(path, false, prepare, edit, change_successor)
+}
+
+fn takeover_with_session(
+    path: &std::path::Path,
+    reuse_room: bool,
+    prepare: impl FnOnce(&mut Workbook),
+    edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
+    change_successor: impl FnOnce(&mut Workbook),
+) -> (SheetApp, SheetApp) {
+    let mut base = Workbook::new_blank();
+    base.sheets[0].set(0, 1, cell_num(3.0));
+    sheetcore::xlsx::save_atomic(path, &base).unwrap();
+    let mut prior = sheetcore::xlsx::load(path).unwrap();
+    prepare(&mut prior);
+    let (mut old, mut guest, old_port) = connect_room(prior, "takeover.xlsx", Some(path.to_owned()));
+    edit(&mut old, &mut guest);
+    guest.drain_collab_outbox_all();
+    poll_until(&mut [&mut old, &mut guest], 8000, "old room acknowledged", |p| {
+        p[0].net.as_ref().unwrap().current_watermark_cursor().is_some_and(|(seq, _)|
+            p[1].net.as_ref().unwrap().received_watermark_for_test() == seq
+                && p[1].net.as_ref().unwrap().save_watermark_satisfied(Some(seq)))
+    });
+    assert!(guest.wb.dirty);
+    let host_net = if reuse_room {
+        net::host_on_with_session(
+            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            1, "Host".into(), "takeover.xlsx".into(), "b1pw".into(),
+            old.net.as_ref().unwrap().session_id.clone(), crate::session_lock::now_ms(),
+        ).unwrap()
+    } else {
+        net::host_for_test(1, "Host", "takeover.xlsx", "b1pw").0
+    };
+    let port = host_net.port;
+    assert_ne!(port, old_port);
+    let room = host_net.session_id.clone();
+    let mut snapshot = old.wb.clone();
+    change_successor(&mut snapshot);
+    let mut host = make_host(snapshot, host_net);
+    crate::session_lock::write_session(
+        path, &format!("127.0.0.1:{port}"), "Host", &room, crate::session_lock::now_ms(),
+    ).unwrap();
+    old.net.take().unwrap().shutdown();
+    poll_until(&mut [&mut guest], 8000, "disconnected guest", |p| p[0].doc.collab.room_lost);
+    guest.doc.collab.room_password = "b1pw".into();
+    guest.join_lock(&crate::session_lock::read(path).unwrap());
+    poll_until(&mut [&mut host, &mut guest], 8000, "replacement snapshot checked", |p| {
+        p[1].net.is_none()
+            || (p[1].doc.collab.shift_intro.room_id == room && p[1].is_delegated_collab_client())
+    });
+    (host, guest)
+}
+
+#[test]
+fn b1_takeover_new_address_same_session_does_not_restore_deleted_input() {
+    let env = crate::test_env::TestEnv::new("takeover-same-room-deletion");
+    let (mut host, mut guest) = takeover_with_session(
+        &env.path("takeover.xlsx"), true, |_| {}, |old, guest| {
+            assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Number(3.0));
+            old.sel = (0, 1);
+            old.sel_end = old.sel;
+            crate::cell_edit_ops::CellStyleHost::clear_selection_contents(old);
+            poll_until(&mut [old, guest], 8000, "room deletion", |p| {
+                p[1].wb.sheet(0).value(0, 1) == Value::Empty
+            });
+        }, |wb| wb.sheets[0].set(0, 1, cell_num(3.0)),
+    );
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Empty);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_accepts_synced_inputs_and_layout_then_saves() {
+    let env = crate::test_env::TestEnv::new("takeover-new-synced");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = takeover_at_new_address(
+        &path, |_| {}, sync_cell_and_guest_freeze,
+        |wb| {
+            wb.sheets[0].set(0, 1, cell_num(9.0));
+            wb.sheets[0].set_with_dynamic_declaration(0, 3, cell_formula("=7"), true);
+        },
+    );
+    assert!(guest.is_delegated_collab_client() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Number(9.0));
+    assert!(guest.wb.sheet(0).is_declared_dynamic_formula(0, 3));
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    save_on_successor(&mut host, &mut guest);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(0).value(0, 0), Value::Number(17.0));
+    assert_eq!(saved.sheet(0).value(0, 1), Value::Number(9.0));
+    assert!(saved.sheet(0).is_declared_dynamic_formula(0, 3));
+    assert_eq!(saved.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_acknowledged_freeze() {
+    let env = crate::test_env::TestEnv::new("takeover-new-stale-layout");
+    let (mut host, mut guest) = takeover_at_new_address(
+        &env.path("takeover.xlsx"), |_| {}, sync_cell_and_guest_freeze,
+        |wb| wb.sheets[0].freeze = None,
+    );
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_formula_replaced_by_its_value() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-input");
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |_| {}, |old, guest| {
+        guest.begin_edit(Some("=B1+14".into()));
+        poll_until(&mut [&mut *old, &mut *guest], 8000, "edit granted", |p| p[1].editing.is_some());
+        assert!(guest.commit_edit(None));
+        guest.drain_collab_outbox_all();
+        poll_until(&mut [old, guest], 8000, "old host received formula", |p| {
+            p[0].wb.sheet(0).formula_of(0, 0).is_some()
+                && p[1].net.as_ref().unwrap().acked_op_ts() > 1
+        });
+    }, |wb| wb.sheets[0].set(0, 0, cell_num(17.0)));
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert!(guest.wb.sheet(0).formula_of(0, 0).is_some());
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_preserves_input_reverted_after_host_save() {
+    let env = crate::test_env::TestEnv::new("takeover-save-baseline");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = takeover_at_new_address(&path, |_| {}, |old, guest| {
+        let change = |old: &mut SheetApp, guest: &mut SheetApp, n: i32| {
+            old.sel = (0, 1);
+            old.sel_end = old.sel;
+            old.begin_edit(Some(n.to_string()));
+            assert!(old.commit_edit(None));
+            poll_until(&mut [old, guest], 8000, "old room edit", |p| {
+                p[1].wb.sheet(0).value(0, 1) == Value::Number(n as f64)
+            });
+        };
+        change(old, guest, 8);
+        save_on_successor(old, guest);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 1), Value::Number(8.0));
+        change(old, guest, 3);
+    }, |wb| wb.sheets[0].set(0, 1, cell_num(8.0)));
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Number(3.0));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_dynamic_declaration() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-declaration");
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |wb| {
+        wb.sheets[0].set_with_dynamic_declaration(0, 0, cell_formula("=7"), true);
+        wb.dirty = true;
+    }, |old, guest| {
+        assert!(guest.wb.sheet(0).is_declared_dynamic_formula(0, 0));
+        old.sel = (1, 1);
+        old.sel_end = old.sel;
+        old.begin_edit(Some("22".into()));
+        assert!(old.commit_edit(None));
+        poll_until(&mut [old, guest], 8000, "room edit", |p| {
+            p[1].wb.sheet(0).value(1, 1) == Value::Number(22.0)
+        });
+    }, |wb| wb.sheets[0].set_dynamic_formula_declaration(0, 0, false));
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert!(guest.wb.sheet(0).is_declared_dynamic_formula(0, 0));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_guest_style() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-style");
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |_| {}, |old, guest| {
+        guest.ribbon_action("Bold", &egui::Context::default());
+        guest.drain_collab_outbox_all();
+        poll_until(&mut [old, guest], 8000, "guest style", |p| {
+            p[0].wb.styles.get(p[0].wb.sheet(0).style_of(0, 0)).bold
+        });
+    }, |wb| wb.sheets[0].set_style(0, 0, 0));
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert!(guest.wb.styles.get(guest.wb.sheet(0).style_of(0, 0)).bold);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_guest_note() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-note");
+    let key = sheetcore::model::CellRef::new(2, 4);
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |_| {}, |old, guest| {
+        assert_eq!(guest.set_comment_cell(0, 2, 4, "甲", Some("Guest"), false), Ok(true));
+        guest.drain_collab_outbox_all();
+        poll_until(&mut [old, guest], 8000, "guest note", |p| {
+            p[0].wb.sheet(0).notes.contains_key(&key)
+        });
+    }, |wb| { wb.sheets[0].notes.remove(&key); });
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).notes[&key].text, "甲");
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_guest_tab_color() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-tab-color");
+    let color = Some([12, 140, 80]);
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |_| {}, |old, guest| {
+        ctx_menu_ops::run_ctx_menu_action(
+            guest, ctx_menu_ops::CtxAct::TabColor(color), 0, &egui::Context::default(),
+        );
+        poll_until(&mut [old, guest], 8000, "guest tab color", |p| {
+            p[0].wb.sheet(0).tab_color == color && p[1].wb.sheet(0).tab_color_dirty
+        });
+    }, |wb| wb.sheets[0].tab_color = None);
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).tab_color, color);
+    assert!(guest.wb.sheet(0).tab_color_dirty);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_new_address_rejects_missing_sheet_filter() {
+    let env = crate::test_env::TestEnv::new("takeover-stale-filter");
+    let (mut host, mut guest) = takeover_at_new_address(&env.path("takeover.xlsx"), |wb| {
+        wb.sheets[0].set(0, 0, cell_text("Item"));
+        wb.sheets[0].set(1, 0, cell_num(11.0));
+        wb.sheets[0].set(2, 0, cell_num(22.0));
+    }, |old, guest| {
+        old.sel = (0, 0);
+        old.sel_end = (2, 0);
+        old.start_filter();
+        poll_until(&mut [old, guest], 8000, "room sheet filter", |p| {
+            p[0].wb.sheet(0).filter.is_some() && p[1].wb.sheet(0).filter == p[0].wb.sheet(0).filter
+                && p[1].wb.sheet(0).filter_dirty
+        });
+    }, |wb| wb.sheets[0].filter = None);
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert!(guest.wb.sheet(0).filter.is_some() && guest.wb.sheet(0).filter_dirty);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_takeover_parked_tab_keeps_latest_of_two_completed_snapshots() {
+    parked_takeover(false);
+}
+
+#[test]
+fn b1_takeover_rejected_third_room_retains_second_snapshot_and_freeze() {
+    parked_takeover(true);
+}
+
+fn parked_takeover(keep_second: bool) {
+    fn park_through_snapshot(host: &mut SheetApp, guest: &mut SheetApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            host.poll_net();
+            while let Ok(ev) = guest.net.as_ref().unwrap().events.try_recv() {
+                let done = matches!(ev, net::NetEvent::SnapshotDone
+                    | net::NetEvent::PreparedSnapshotDone(_) | net::NetEvent::DeltaSnapshotDone(_));
+                guest.doc.collab.pending_bg_net_events.push(ev);
+                if done { return; }
+            }
+            assert!(Instant::now() < deadline, "snapshot did not arrive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let env = crate::test_env::TestEnv::new("takeover-parked-twice");
+    let path = env.path("takeover.xlsx");
+    let (mut second, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        if keep_second { sync_cell_and_guest_freeze(old, guest); }
+    });
+    if keep_second {
+        assert_eq!(second.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(second.wb.sheet(0).freeze, Some((2, 1)));
+    }
+    park_through_snapshot(&mut second, &mut guest);
+    let addr = ("127.0.0.1", second.net.as_ref().unwrap().port);
+    second.net.take().unwrap().shutdown();
+    let listener = std::net::TcpListener::bind(addr).unwrap();
+    let now = crate::session_lock::now_ms();
+    crate::session_lock::write_session(
+        &path, &listener.local_addr().unwrap().to_string(), "Host", "room-c", now,
+    ).unwrap();
+    let n = net::host_on_with_session(
+        listener, 1, "Host".into(), "takeover.xlsx".into(), "b1pw".into(), "room-c".into(), now,
+    ).unwrap();
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    wb.sheets[0].set(2, 3, cell_num(91.0));
+    let mut third = make_host(wb, n);
+    park_through_snapshot(&mut third, &mut guest);
+    // Process both room introductions in one UI turn, after the reader completed both.
+    guest.poll_net();
+    if keep_second {
+        assert!(guest.net.is_none());
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+        assert_eq!(guest.wb.sheet(0).value(2, 3), Value::Empty);
+        assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    } else {
+        assert_eq!(guest.doc.collab.shift_intro.room_id, "room-c");
+        assert!(guest.is_delegated_collab_client());
+        assert_eq!(guest.wb.sheet(0).value(2, 3), Value::Number(91.0),
+            "room B must not consume room C's prepared workbook");
+    }
+    guest.leave_session();
+    third.leave_session();
+}
+
+#[test]
+fn b1_takeover_lower_clock_confirms_synced_cells_only_after_save() {
+    let env = crate::test_env::TestEnv::new("takeover-cell-clock");
+    let path = env.path("takeover.xlsx");
+    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        old.begin_edit(Some("78".into()));
+        assert!(old.commit_edit(None));
+        poll_until(&mut [&mut *old, &mut *guest], 8000, "cell in old room", |p| {
+            p[1].wb.sheet(0).value(0, 0) == Value::Number(78.0)
+                && p[1].doc.collab.peer.as_ref().unwrap().clock > 1
+        });
+        assert!(guest.wb.dirty && old.wb.dirty);
+    });
+    finish_takeover(&mut host, &mut guest);
+    assert!(guest.wb.dirty && guest.host_receipt_covers_workbook());
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(78.0));
+    assert!(guest.doc.collab.peer.as_ref().unwrap().clock <= host.doc.collab.peer.as_ref().unwrap().clock,
+        "the previous room's Lamport clock must not block a new room save");
+    save_on_successor(&mut host, &mut guest);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(78.0));
     guest.leave_session();
     host.leave_session();
 }
@@ -1123,7 +1894,7 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     wb.dirty = false;
     let (mut host, mut guest6, port) = connect_room(wb, "interop.xlsx", None);
 
-    let handshake_gen5 = move |site: u32| -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    let handshake = move |site: u32, generation: u16, room_tx: bool| {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut w = stream.try_clone().unwrap();
@@ -1135,13 +1906,12 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
         let rk = sheetcore::wire::RoomKey::derive("b1pw", &room_salt);
         let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
-        let gen5 = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
         let hello = json!({
-            "t": "Hello", "site": site, "name": format!("Gen5Peer{site}"), "doc": "interop.xlsx",
-            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g5-{site}"),
-            "protocol_gen": gen5,
-            "min_protocol_gen": gen5 - 1,
-            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "t": "Hello", "site": site, "name": format!("Gen{generation}Peer{site}"), "doc": "interop.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g{generation}-{site}"),
+            "protocol_gen": generation,
+            "min_protocol_gen": generation - 1,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": room_tx,
             "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
             "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
             "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
@@ -1171,18 +1941,28 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         jh.join().unwrap()
     };
 
-    // 1. Gen 5 peer joins cleanly before any Gen 6 peer-eq metadata commits.
-    let (gen5_stream, _gen5_sess, welcome) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake_gen5(3)));
-    assert_eq!(welcome["t"], "Welcome", "Gen 5 peer should join: {welcome}");
+    // 1. Gen 5 is outside the window. A full Gen 6 peer can participate throughout.
+    let (_, _, retired) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(7, 5, true)));
+    assert_eq!(retired["t"], "Denied", "{retired}");
+    assert!(retired["reason"].as_str().unwrap_or("").contains("升级客户端"));
+    let (_gen6_stream, _, full) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, 6, true)));
+    assert_eq!(full["t"], "Welcome", "{full}");
+    assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
+
+    // A Gen 6 peer without RoomTx may join only before the room has used peer-equality metadata.
+    let (limited_stream, _limited_sess, welcome) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, 6, false)));
+    assert_eq!(welcome["t"], "Welcome", "limited Gen 6 peer should join: {welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host sees Gen 5 peer online and gates peer_eq_meta",
+        "host sees limited Gen 6 peer online and gates peer_eq_meta",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
 
-    // 2. While Gen 5 peer is online:
+    // 2. While limited Gen 6 peer is online:
     //    - Host cannot commit Gen 6 TabColor (blocked cleanly with upgrade guidance);
     //    - Guest's Gen 6 TabColor is rolled back by host!
     //    - Gen 5 Freeze STILL succeeds!
@@ -1210,24 +1990,24 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host rolls back guest TabColor while Gen 5 peer online",
+        "host rolls back guest TabColor while limited Gen 6 peer online",
         |p| p[0].wb.sheet(0).tab_color.is_none() && p[1].wb.sheet(0).tab_color.is_none(),
     );
     host.commit_peer_eq_meta(0, "冻结", SheetMetaKind::Freeze(Some((1, 0))))
-        .expect("Gen 5 Freeze must remain allowed with Gen 5 peer online");
+        .expect("Gen 5 Freeze must remain allowed with limited Gen 6 peer online");
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "Freeze syncs even with Gen 5 peer online",
+        "Freeze syncs even with limited Gen 6 peer online",
         |p| p[1].wb.sheet(0).freeze == Some((1, 0)),
     );
 
-    // 3. Gen 5 peer leaves -> Gen 6 peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
-    drop(gen5_stream);
+    // 3. limited Gen 6 peer leaves -> Gen 6 peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
+    drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host re-enables peer_eq_meta after Gen 5 peer leaves",
+        "host re-enables peer_eq_meta after limited Gen 6 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
     let before_out = OutlineState::capture(guest6.wb.sheet(0));
@@ -1246,13 +2026,17 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "guest Outline commits after Gen 5 peer leaves",
+        "guest Outline commits after limited Gen 6 peer leaves",
         |p| p[0].wb.sheet(0).row_levels.get(&1) == Some(&1),
     );
 
-    // 4. Late/rejoining Gen 5 peer is now cleanly denied with upgrade guidance!
+    // 4. Reject both a limited Gen 6 rejoin and a retired Gen 5 peer.
+    let (_, _, limited) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, 6, false)));
+    assert_eq!(limited["t"], "Denied", "{limited}");
+    assert!(limited["reason"].as_str().unwrap_or("").contains("工作表元数据"));
     let (_late_s, _late_sess, denied) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake_gen5(4)));
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(4, 5, true)));
     assert_eq!(denied["t"], "Denied", "late Gen 5 peer must be denied: {denied}");
     assert!(
         denied["reason"].as_str().unwrap_or("").contains("升级"),

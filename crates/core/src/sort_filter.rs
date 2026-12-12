@@ -1133,14 +1133,7 @@ pub fn sort_header_rows(sheet: &Sheet, region: (u32, u32, u32, u32)) -> u32 {
     }
 
     // 3. 当前区域顶行已挂自动筛选或表格标题行
-    if sheet.filter.as_ref().is_some_and(|f| {
-        f.range.0 == r1 && f.range.1 <= c2 && f.range.3 >= c1 && f.range.2 > r1
-    }) {
-        return 1;
-    }
-    if sheet.tables.iter().any(|t| {
-        t.header_row && t.range.0 == r1 && t.range.1 <= c2 && t.range.3 >= c1 && t.range.2 > r1
-    }) {
+    if has_declared_sort_header(sheet, region) {
         return 1;
     }
 
@@ -1150,6 +1143,16 @@ pub fn sort_header_rows(sheet: &Sheet, region: (u32, u32, u32, u32)) -> u32 {
     }
 
     0
+}
+
+/// A reorder snapshot omits filters and table definitions. Capture just their
+/// contribution to header detection without scanning the data on the UI thread.
+pub fn has_declared_sort_header(sheet: &Sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
+    let overlaps_top = |(top, left, bottom, right)| {
+        top == r1 && left <= c2 && right >= c1 && bottom > r1
+    };
+    r2 > r1 && (sheet.filter.as_ref().is_some_and(|f| overlaps_top(f.range))
+        || sheet.tables.iter().any(|t| t.header_row && overlaps_top(t.range)))
 }
 
 fn row_is_styled_text_header(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {

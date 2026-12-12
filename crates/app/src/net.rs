@@ -66,10 +66,14 @@ impl SortVote {
     }
 }
 
+pub(crate) const UNCONFIRMED_TAKEOVER: &str =
+    "无法确认新主持人已同步本地修改，已保留当前工作簿。请先另存副本，再加入新主持人的会话。";
+
 #[derive(Debug, Clone)]
 pub enum NetEvent {
     Connected,
     Welcome {
+        room_id: String,
         peers: Vec<(u32, String, u8)>,
         delta_sync: bool,
         clock: u64,
@@ -190,6 +194,7 @@ pub enum NetEvent {
     SaveRejected { reason: String },
     /// 宿主已完成原文件保存，通知在线成员清除脏状态
     Saved {
+        room_id: String,
         clock: u64,
         watermark_seq: Option<u64>,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
@@ -2792,6 +2797,31 @@ pub(crate) struct CoordEpoch {
     pub shift_seq: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct GuestTakeover {
+    // Retain only one verified shared-file baseline, with CoW cell and style pages.
+    pub(crate) saved: Vec<sheetcore::Sheet>,
+    pub(crate) intro: Vec<NetEvent>,
+    pub(crate) replacing_connection: bool,
+    // The network reader can reset its watermark to zero on a verified
+    // change of room before the UI sees Welcome. Remember local authorship
+    // separately until a save receipt covers this document.
+    pub(crate) local_metadata: AtomicBool,
+}
+
+impl GuestTakeover {
+    pub(crate) fn for_replacement(&mut self) -> Self {
+        // Reusing the room ID does not prove that a new endpoint has our edits.
+        // Never transfer queued events between connections.
+        Self {
+            saved: std::mem::take(&mut self.saved),
+            replacing_connection: true,
+            local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
+            intro: Vec::new(),
+        }
+    }
+}
+
 pub struct Net {
     pub site: u32,
     structure_seen: Mutex<StructureProgress>,
@@ -2834,6 +2864,7 @@ pub struct Net {
     // Coalesced events deferred at a UI frame boundary. Owned by the same
     // connection as the receiver so changing rooms cannot leak queued writes.
     pub(crate) frame_tail: std::collections::VecDeque<NetEvent>,
+    pub(crate) takeover: GuestTakeover,
     pub hosting: bool,
     pub port: u16,
     pub addr: String,
@@ -5737,6 +5768,11 @@ impl Net {
             .clone()
     }
 
+    /// UI 校验并应用回执期间，读取线程不能切换房间或重置该房间的保存水位。
+    pub(crate) fn save_receipt_room(&self) -> Arc<Mutex<String>> {
+        self.connected_room_id.clone()
+    }
+
     /// 客户端：宿主在 Welcome 握手中声明的共享工作簿标题（用于单文件协作标签页展示真实文件名）
     pub fn connected_doc_title(&self) -> Option<String> {
         let t = self
@@ -6003,6 +6039,17 @@ impl Net {
                 && self.protocol_negotiation().is_some_and(|n| {
                     n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META
                 })
+        }
+    }
+    pub(crate) fn supports_dynamic_array_tx(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_dynamic_array_tx())
+            })
+        } else {
+            self.supports_room_tx() && self.protocol_negotiation().is_some_and(|n| {
+                n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_DYNAMIC_ARRAY_TX
+            })
         }
     }
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
@@ -6525,6 +6572,8 @@ impl Net {
         if self.hosting {
             return;
         }
+        let _room = lock_unpoison(&self.connected_room_id);
+        self.takeover.local_metadata.store(true, Ordering::Release);
         let cur_wm = self.last_watermark_seq.load(Ordering::Acquire);
         let _ = self.min_saved_watermark.try_update(
             Ordering::AcqRel,
@@ -6533,14 +6582,19 @@ impl Net {
         );
     }
 
-    /// 检查宿主发来的保存回执是否覆盖了本访客自上次保存以来发出的所有非单元格水位变更（列宽/行高/样式/合并等）。
+    pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {
+        let _room = lock_unpoison(&self.connected_room_id);
+        self.min_saved_watermark.load(Ordering::Acquire) > self.last_watermark_seq.load(Ordering::Acquire)
+    }
+
+    /// 远端的冻结、列宽等变更也会推进房间水位，即使本机没有待确认的编辑。
     pub fn save_watermark_satisfied(&self, saved_wm: Option<u64>) -> bool {
         let min_needed = self.min_saved_watermark.load(Ordering::Acquire);
-        if min_needed == 0 {
-            return true;
+        match saved_wm {
+            Some(wm) => wm >= min_needed && wm >= self.last_watermark_seq.load(Ordering::Acquire),
+            // 旧宿主不带水位时仍沿用原有的单元格时钟与本机待确认检查。
+            None => min_needed == 0,
         }
-        let cur_wm = self.last_watermark_seq.load(Ordering::Acquire);
-        saved_wm.is_some_and(|wm| wm >= min_needed && wm >= cur_wm)
     }
 
     /// 当宿主保存回执确认覆盖当前水位后，清理已落盘的最低水位要求（并发新编辑推进更高水位时自动保留）。
@@ -10731,6 +10785,7 @@ fn host_initialized(
         cmd: cmd_tx,
         events: evt_rx,
         frame_tail: Default::default(),
+        takeover: Default::default(),
         hosting: true,
         port,
         addr: format!("0.0.0.0:{port}"),
@@ -11614,10 +11669,26 @@ fn join_session(
                 let mut host_closing: Option<(u32, String)> = None;
                 let mut got_welcome = false;
                 let mut in_initial_snapshot = false;
+                // 同一笔操作可能拆成多帧。收到实际水位时再按序号差值保护本机待确认的操作。
+                let mut unrelated_change = false;
+                let advance_watermark = |seq: u64, unrelated: bool, committed: bool| {
+                    let _room = lock_unpoison(&connected_room_id_for_reader);
+                    let last = last_wm_for_reader.load(Ordering::Acquire);
+                    let mut min = min_saved_wm_for_reader.load(Ordering::Acquire);
+                    if unrelated && min > last {
+                        min = min.saturating_add(seq.saturating_sub(last));
+                    }
+                    if committed {
+                        min = min.max(seq);
+                    }
+                    min_saved_wm_for_reader.store(min, Ordering::Release);
+                    last_wm_for_reader.store(last.max(seq), Ordering::Release);
+                };
                 let mut shift_overlay = Vec::new();
                 let mut shift_parts = 0;
                 let mut shift_seq = 0;
                 let mut room_tx_seq = 0;
+                let mut dynamic_array_tx = false;
                 let mut shift_receipt = false;
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
@@ -11935,23 +12006,33 @@ fn join_session(
                                     break;
                                 }
                             }
-                            let same_room = {
-                                let mut rid = connected_room_id_for_reader
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let same = !rid.is_empty() && *rid == room_id;
-                                *rid = room_id.clone();
-                                same
-                            };
+                            {
+                                let mut current = lock_unpoison(&connected_room_id_for_reader);
+                                let same_room = !current.is_empty() && *current == room_id;
+                                if same_room {
+                                    acked_op_ts_for_reader.fetch_max(acked_op_ts, Ordering::AcqRel);
+                                    last_wm_for_reader.fetch_max(watermark, Ordering::AcqRel);
+                                } else {
+                                    // 已同步但未写盘的修改随新快照进入新的序号空间。旧房间尚未确认的
+                                    // 格式和工作表设置没有可跨房间重放的坐标，不能让新快照覆盖原稿。
+                                    let min = min_saved_wm_for_reader.load(Ordering::Acquire);
+                                    if !current.is_empty() && min != 0 {
+                                        if min > last_wm_for_reader.load(Ordering::Acquire) {
+                                            let _ = evt_tx.send(NetEvent::Denied(UNCONFIRMED_TAKEOVER.into()));
+                                            denied = true;
+                                            break;
+                                        }
+                                        min_saved_wm_for_reader.store(watermark, Ordering::Release);
+                                    }
+                                    acked_op_ts_for_reader.store(acked_op_ts, Ordering::Release);
+                                    last_wm_for_reader.store(watermark, Ordering::Release);
+                                    *current = room_id.clone();
+                                }
+                            }
                             if !remote_doc.trim().is_empty() {
                                 *connected_doc_title_for_reader
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner()) = remote_doc.clone();
-                            }
-                            if same_room {
-                                acked_op_ts_for_reader.fetch_max(acked_op_ts, Ordering::AcqRel);
-                            } else {
-                                acked_op_ts_for_reader.store(acked_op_ts, Ordering::Release);
                             }
                             let use_compact = caps.uses_compact_v3();
                             host_compact_flag.store(use_compact, Ordering::Release);
@@ -11969,6 +12050,7 @@ fn join_session(
                             palette_for_reader.store(caps.palette_styles, Ordering::Release);
                             let upgrade_notice = negotiation
                                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
+                            dynamic_array_tx = caps.supports_dynamic_array_tx();
                             *lock_unpoison(&protocol_negotiation_for_reader) = Some(negotiation);
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
                                 upgrade_notice.clone();
@@ -11987,7 +12069,6 @@ fn join_session(
                             conn_room_id = room_id;
                             conn_welcome_wm = watermark;
                             conn_welcome_srev = structure_revision;
-                            last_wm_for_reader.fetch_max(watermark, Ordering::AcqRel);
                             if !delta_sync {
                                 resume_state = None;
                             }
@@ -12009,7 +12090,9 @@ fn join_session(
                             }
                             connected_flag.store(true, Ordering::SeqCst);
                             let _ = evt_tx.send(NetEvent::Connected);
-                            let _ = evt_tx.send(NetEvent::Welcome { peers, delta_sync, clock });
+                            let _ = evt_tx.send(NetEvent::Welcome {
+                                room_id: conn_room_id.clone(), peers, delta_sync, clock,
+                            });
                             if let Some(message) = upgrade_notice {
                                 let _ = evt_tx.send(NetEvent::ProtocolUpgradeNotice {
                                     negotiation,
@@ -12041,6 +12124,7 @@ fn join_session(
                             let _ = evt_tx.send(NetEvent::SortRepairs { sheet,first_ts,items });
                         }
                         Msg::SortPermutation(plan) => {
+                            unrelated_change |= !in_initial_snapshot;
                             if active_vote.upgrade().is_some_and(|v| v.lock().unwrap_or_else(|e| e.into_inner()).is_some()) { break; }
                             let first_ts = plan.first_ts;
                             let (tx,rx) = channel();
@@ -12126,7 +12210,7 @@ fn join_session(
                                 acked_op_ts_for_reader.fetch_max(ack_ts, Ordering::AcqRel);
                                 finish_guest_flush(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
-                            last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                            advance_watermark(seq, std::mem::take(&mut unrelated_change) || ack_ts > 0, false);
                             if synced_once && !conn_room_id.is_empty() {
                                 resume_state =
                                     Some((conn_room_id.clone(), seq, structure_revision));
@@ -12136,13 +12220,7 @@ fn join_session(
                             }
                         }
                         Msg::Op(op) => {
-                            if !in_initial_snapshot
-                                && op.site != site
-                                && min_saved_wm_for_reader.load(Ordering::Acquire)
-                                    > last_wm_for_reader.load(Ordering::Acquire)
-                            {
-                                min_saved_wm_for_reader.fetch_add(1, Ordering::AcqRel);
-                            }
+                            unrelated_change |= !in_initial_snapshot;
                             if let Some(d) = delta_builder.as_mut() {
                                 d.push(&evt_tx, vec![op]);
                             } else {
@@ -12150,13 +12228,7 @@ fn join_session(
                             }
                         }
                         Msg::Ops { ops } => {
-                            if !in_initial_snapshot
-                                && ops.iter().any(|o| o.site != site)
-                                && min_saved_wm_for_reader.load(Ordering::Acquire)
-                                    > last_wm_for_reader.load(Ordering::Acquire)
-                            {
-                                min_saved_wm_for_reader.fetch_add(1, Ordering::AcqRel);
-                            }
+                            unrelated_change |= !in_initial_snapshot;
                             if let Some(d) = delta_builder.as_mut() {
                                 d.push(&evt_tx, ops);
                             } else {
@@ -12175,8 +12247,7 @@ fn join_session(
                             if in_initial_snapshot || !shift_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > shift_seq {
                                 shift_seq = seq;
-                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
-                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                advance_watermark(seq, true, true);
                                 let _ = evt_tx.send(NetEvent::CellShiftCommitted {site,id,phase,first_ts,seq,patch,snapshot:false});
                             }
                         }
@@ -12229,11 +12300,11 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
-                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
-                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                advance_watermark(seq, true, true);
                                 if matches!(
                                     *patch,
                                     RoomTxPatch::AxisPermute(_)
@@ -12249,6 +12320,7 @@ fn join_session(
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
@@ -12263,8 +12335,7 @@ fn join_session(
                             if in_initial_snapshot || !pivot_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
-                                last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
-                                min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
+                                advance_watermark(seq, true, true);
                                 if patch.changes_sheets() {
                                     shift_seq = shift_seq.max(seq);
                                 }
@@ -12281,12 +12352,14 @@ fn join_session(
                             let _ = evt_tx.send(NetEvent::StructuralHistory(items));
                         }
                         Msg::Structural { site, sheet, op } => {
+                            unrelated_change |= !in_initial_snapshot;
                             if let Some((_, _, srev)) = resume_state.as_mut() {
                                 *srev = srev.saturating_add(1);
                             }
                             let _ = evt_tx.send(NetEvent::Structural { site, sheet, op });
                         }
                         Msg::StyleOp { site: author, sheet, items, .. } => {
+                            unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
@@ -12297,6 +12370,7 @@ fn join_session(
                             let _ = evt_tx.send(event);
                         }
                         Msg::StylePaletteOp { site: author, sheet, palette, items, .. } => {
+                            unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
@@ -12335,6 +12409,7 @@ fn join_session(
                             }
                         }
                         Msg::AxisStyleOp { site: author, sheet, patch, .. } => {
+                            unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             } else {
@@ -12359,6 +12434,7 @@ fn join_session(
                             }
                         }
                         Msg::MergeOp { site: msite, sheet, ts: _, r1, c1, r2, c2, on } => {
+                            unrelated_change |= !in_initial_snapshot && msite != site;
                             if in_initial_snapshot
                                 && let Some(b) = snap_builder.as_mut()
                             {
@@ -12375,13 +12451,7 @@ fn join_session(
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
                             let correction = msite == 0
                                 && (kind.is_host_arbitrated_filter() || kind.is_host_arbitrated_meta());
-                            if !in_initial_snapshot && !correction
-                                && msite != site
-                                && min_saved_wm_for_reader.load(Ordering::Acquire)
-                                    > last_wm_for_reader.load(Ordering::Acquire)
-                            {
-                                min_saved_wm_for_reader.fetch_add(1, Ordering::AcqRel);
-                            }
+                            unrelated_change |= !in_initial_snapshot && !correction && msite != site;
                             let _ = evt_tx.send(NetEvent::SheetMeta {
                                 site: msite,
                                 sheet,
@@ -12444,7 +12514,9 @@ fn join_session(
                             let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
                         }
                         Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, .. } => {
-                            let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts });
+                            let _ = evt_tx.send(NetEvent::Saved {
+                                room_id: conn_room_id.clone(), clock, watermark_seq, biff8, ooxml_charts,
+                            });
                         }
                         Msg::SaveRejected { reason } => {
                             let _ = evt_tx.send(NetEvent::SaveRejected { reason });
@@ -12661,6 +12733,7 @@ fn join_session(
         cmd: cmd_tx,
         events: evt_rx,
         frame_tail: Default::default(),
+        takeover: Default::default(),
         hosting: false,
         sockets,
         port: first_port,

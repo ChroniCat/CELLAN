@@ -153,6 +153,10 @@ impl SheetApp {
             self.status = "协作主持人版本较旧，请升级后重试".into();
             return false;
         }
+        if patch.needs_dynamic_array_sync() && !net.supports_dynamic_array_tx() {
+            self.status = "协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into();
+            return false;
+        }
         if self
             .doc.collab.shift_intro
             .conditional_queue

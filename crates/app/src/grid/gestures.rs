@@ -52,19 +52,12 @@ impl SheetApp {
                         && self.editor.pick_span.is_some()
                     {
                         let (_, anchor) = self.editor.pick_header_axis.unwrap();
-                        let span = self.editor.pick_span.unwrap();
                         let label = self.qualify_pick_header(is_col, anchor, idx);
-                        if let Some(ed) = self.editing.as_mut() {
-                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                            ed.buf = buf;
-                            ed.caret = caret;
-                            ed.text_selection = None;
-                            ed.caret_override = Some(caret);
-                            ed.focus_requested = true;
+                        if !self.insert_picked_label(&label, false) {
+                            return None;
                         }
                         let (lo, hi) = (anchor.min(idx), anchor.max(idx));
                         self.editor.pick_anchor = None;
-                        self.editor.pick_span = Some((span.0, span.0 + label.chars().count()));
                         self.editor.pick_rect = Some(if is_col {
                             (0u32, lo, 1_048_575u32, hi)
                         } else {
@@ -79,32 +72,11 @@ impl SheetApp {
                             (idx, 0u32, idx, 16_383u32)
                         };
                         let label = self.qualify_pick_header(is_col, idx, idx);
-                        let mut span = None;
-                        if let Some(ed) = self.editing.as_mut() {
-                            let char_len = ed.buf.chars().count();
-                            let active_sel = (!ctrl)
-                                .then_some(ed.text_selection)
-                                .flatten()
-                                .filter(|&(s, e)| {
-                                    s < e && e <= char_len && (ed.caret == s || ed.caret == e)
-                                });
-                            let (buf, caret) = if let Some(sel_span) = active_sel {
-                                replace_char_span(&ed.buf, sel_span, &label)
-                            } else if ctrl {
-                                insert_reference_ctrl(&ed.buf, ed.caret, &label)
-                            } else {
-                                insert_reference(&ed.buf, ed.caret, &label)
-                            };
-                            ed.buf = buf;
-                            ed.caret = caret;
-                            ed.text_selection = None;
-                            ed.caret_override = Some(caret);
-                            ed.focus_requested = true;
-                            span = Some((caret.saturating_sub(label.chars().count()), caret));
+                        if !self.insert_picked_label(&label, ctrl) {
+                            return None;
                         }
                         self.editor.pick_anchor = None;
                         self.editor.pick_header_axis = Some((is_col, idx));
-                        self.editor.pick_span = span;
                         self.editor.pick_rect = Some(rect);
                         self.editor.pick_drag = FormulaPickDrag::Header;
                         self.status = format!("已插入引用 {label}");
@@ -183,17 +155,10 @@ impl SheetApp {
                             (lo, 0u32, hi, 16_383u32)
                         };
                         if self.editor.pick_rect != Some(new_rect) {
-                            let span = self.editor.pick_span.unwrap();
                             let label = self.qualify_pick_header(is_col, anchor, cur);
-                            if let Some(ed) = self.editing.as_mut() {
-                                let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                                ed.buf = buf;
-                                ed.caret = caret;
-                                ed.text_selection = None;
-                                ed.caret_override = Some(caret);
-                                ed.focus_requested = true;
+                            if !self.insert_picked_label(&label, false) {
+                                return None;
                             }
-                            self.editor.pick_span = Some((span.0, span.0 + label.chars().count()));
                             self.editor.pick_rect = Some(new_rect);
                             self.status = format!("已插入引用 {label}");
                         }
@@ -230,22 +195,15 @@ impl SheetApp {
                 if let Some(p) = ui.ctx().pointer_interact_pos() {
                     if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
                         let a = self.editor.pick_anchor.unwrap();
-                        let span = self.editor.pick_span.unwrap();
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
                         let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
                         if self.editor.pick_rect != Some(new_rect) {
                             // 跨工作簿/跨表拖动时自动补限定符，同表则只写 A1 风格
                             let label = self.qualify_pick_range(a, (r, c));
-                            if let Some(ed) = self.editing.as_mut() {
-                                let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                                ed.buf = buf;
-                                ed.caret = caret;
-                                ed.text_selection = None;
-                                ed.caret_override = Some(caret);
-                                ed.focus_requested = true;
+                            if !self.insert_picked_label(&label, false) {
+                                return None;
                             }
-                            self.editor.pick_span = Some((span.0, span.0 + label.chars().count()));
                             self.editor.pick_rect = Some(new_rect);
                             self.status = format!("已插入引用 {label}");
                         }
@@ -1250,18 +1208,11 @@ impl SheetApp {
                         if shift && !pick_is_whole_axis && self.editor.pick_anchor.is_some() && self.editor.pick_span.is_some() {
                             // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格，跨工作簿/跨表保留限定符）
                             let a = self.editor.pick_anchor.unwrap();
-                            let span = self.editor.pick_span.unwrap();
                             let label = self.qualify_pick_range(a, (r, c));
-                            if let Some(ed) = self.editing.as_mut() {
-                                let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                                ed.buf = buf;
-                                ed.caret = caret;
-                                ed.text_selection = None;
-                                ed.caret_override = Some(caret);
-                                ed.focus_requested = true;
+                            if !self.insert_picked_label(&label, false) {
+                                return;
                             }
                             self.editor.pick_header_axis = None;
-                            self.editor.pick_span = Some((span.0, span.0 + label.chars().count()));
                             self.editor.pick_rect =
                                 Some((a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c)));
                             self.editor.pick_drag = FormulaPickDrag::Cells;

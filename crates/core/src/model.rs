@@ -2121,6 +2121,8 @@ impl Sheet {
             && self.merges.iter().filter(|r| intersects(r)).eq(before.merges.iter().filter(|r| intersects(r)))
             && self.arrays.iter().filter(|(_,r)| intersects(r)).eq(before.arrays.iter().filter(|(_,r)| intersects(r)))
             && !self.spilled.symmetric_difference(&before.spilled).any(|k| inside(*k))
+            && !self.declared_dynamic_formulas.symmetric_difference(&before.declared_dynamic_formulas)
+                .any(|k| inside(*k))
             && (self.rich == before.rich || self.rich.keys().chain(before.rich.keys())
                 .all(|&(r,c)| !inside(CellRef::new(r,c)) || self.rich.get(&(r,c)) == before.rich.get(&(r,c))))
             && (self.notes == before.notes || self.notes.keys().chain(before.notes.keys())
@@ -2197,6 +2199,35 @@ impl Sheet {
                 if !in_target(*k) && !self.threads.contains_key(k) {
                     prepared.threads.remove(k);
                 }
+            }
+        }
+    }
+
+    /// A sort moves authored declarations as well as cell pages. Keep concurrent
+    /// declarations outside the validated rectangle, including metadata-only edits.
+    pub fn rebase_reorder_changes(
+        &self, before: &Self, prepared: &mut Self, (r1,c1,r2,c2): (u32,u32,u32,u32),
+    ) {
+        let inside = |k: CellRef| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col);
+        self.rebase_row_changes(before, prepared, inside);
+        let old = &before.declared_dynamic_formulas;
+        let live = &self.declared_dynamic_formulas;
+        if old != live {
+            for k in old.symmetric_difference(live).filter(|k| !inside(**k)) {
+                prepared.set_dynamic_formula_declaration(k.row, k.col, live.contains(k));
+            }
+        }
+    }
+
+    /// Install validated and rebased sort results. CSV and replacement use their
+    /// own declaration policies and continue to install only the underlying pages.
+    pub fn take_reorder_changes(&mut self, result: &mut Self) {
+        self.take_row_changes(result);
+        let old = self.declared_dynamic_formulas.clone();
+        let new = &result.declared_dynamic_formulas;
+        if &old != new {
+            for k in old.symmetric_difference(new) {
+                self.set_dynamic_formula_declaration(k.row, k.col, new.contains(k));
             }
         }
     }
@@ -3519,6 +3550,10 @@ impl Workbook {
     pub fn sheet_mut(&mut self, idx: usize) -> &mut Sheet {
         let i = idx.min(self.sheets.len() - 1);
         &mut self.sheets[i]
+    }
+
+    pub fn take_reorder_changes(&mut self, idx: usize, result: &mut Sheet) {
+        self.sheet_mut(idx).take_reorder_changes(result);
     }
 
     /// 原子替换指定工作表的形状/文本框列表，并标记 `textboxes_dirty`，返回替换前的快照。

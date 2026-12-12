@@ -282,7 +282,8 @@ impl SheetApp {
     }
 
     pub(crate) fn finish_pending_edit(&mut self) -> bool {
-        if self.editor.dv_alert.is_none() && self.editing.is_some() {
+        if self.editor.dv_alert.is_none() && let Some(ed) = self.editing.as_mut() {
+            ed.skip_unchanged_formula = ed.spot == EditSpot::FormulaBar;
             self.commit_edit(None);
         }
         self.editing.is_none() && self.editor.dv_alert.is_none()
@@ -513,7 +514,8 @@ impl SheetApp {
             && self.editing.as_ref().is_some_and(|ed| !ed.ime_composing && !ed.buf.trim().is_empty())
             && self.wb.sheet(self.sheet_idx).input_state(self.sel.0, self.sel.1).is_empty())
             .then_some(self.sel);
-        if let Some(ed) = self.editing.take() {
+        if let Some(mut ed) = self.editing.take() {
+            let skip_unchanged_formula = std::mem::take(&mut ed.skip_unchanged_formula);
             let (r, c) = self.sel;
             if let Some(target) = self.pivot_inline_rename_target(self.sheet_idx, r, c) {
                 if !self.commit_pivot_inline_rename(target, &ed.buf) {
@@ -632,7 +634,6 @@ impl SheetApp {
                     }
                     text = sheetcore::xlinks::raw_formula(&self.wb, &text);
                 }
-                self.note_committed_formula_fns(&text);
                 let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 if self.wb.styles.quote_of(old_sid) {
                     let st = self.wb.styles.get(old_sid).clone();
@@ -684,6 +685,21 @@ impl SheetApp {
                 )
             } else { None };
             let table_grew = growth.is_some();
+            // Leaving an unchanged formula must not compare its calculated value with the
+            // temporary formula text and record a spurious edit. Explicit confirmation still recalculates.
+            if skip_unchanged_formula
+                && !is_cse && extra_sheets.is_empty() && !table_grew
+                && !rich_edit && style_update.is_none() && !has_ext_formula
+                && let Some(input) = cell.formula.as_deref()
+                && self.wb.sheet(self.sheet_idx).formula_of(r, c) == Some(input)
+            {
+                self.editor.edit_picked_books.clear();
+                self.release_lock();
+                return true;
+            }
+            if let Some(input) = cell.formula.as_deref() {
+                self.note_committed_formula_fns(input);
+            }
             let room_original = ((rich_edit || table_grew) && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone());
             let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
             if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {

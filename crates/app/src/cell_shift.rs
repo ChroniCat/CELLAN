@@ -2606,16 +2606,25 @@ impl SheetApp {
                 }
                 let mut newer = std::collections::HashSet::new();
                 let mut local_deltas = Vec::new();
-                for (c, op) in p
+                for (i, (c, op)) in p
                     .cells
                     .iter()
                     .zip(crate::net::paste_cell_ops(site, first_ts, &p.cells, phase))
+                    .enumerate()
                 {
                     let v = if forward { &c.after } else { &c.before };
                     if self.doc.collab.peer.as_mut().is_none_or(|peer| peer.apply(op)) {
                         let sh = self.wb.sheet_mut(c.sheet);
-                        let prev = sh.get(c.row, c.col).map(|old| old.into_owned()).unwrap_or_default();
+                        // Unchanged tail values on a Gen 6 wire are cached results.
+                        // Only Gen 7 array transactions explicitly carry authored inputs.
+                        let prev = if p.needs_dynamic_array_sync() {
+                            sh.authored_input(c.row, c.col)
+                        } else {
+                            sh.get(c.row, c.col)
+                        }.map(|old| old.into_owned()).unwrap_or_default();
                         let prev_sid = sh.style_of(c.row, c.col);
+                        let was_declared = sh.is_declared_dynamic_formula(c.row, c.col);
+                        let declared = p.declaration_at(i, forward);
                         let value = v.to_cell();
                         let changed_cell = !prev.same_input(&value)
                             || (carries_formula_values && value.formula.is_some() && prev.value != value.value);
@@ -2624,9 +2633,9 @@ impl SheetApp {
                         }
                         c.apply_style(&mut self.wb, forward);
                         let after_sid = self.wb.sheet(c.sheet).style_of(c.row, c.col);
-                        if local && (changed_cell || prev_sid != after_sid) {
+                        if local && (changed_cell || prev_sid != after_sid || was_declared != declared) {
                             local_deltas.push(sheetcore::undo::CellDelta {
-                                dynamic: None,
+                                dynamic: (was_declared || declared).then_some((was_declared, declared)),
                                 sheet: c.sheet,
                                 row: c.row,
                                 col: c.col,

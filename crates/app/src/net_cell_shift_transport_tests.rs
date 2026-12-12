@@ -753,6 +753,38 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
 
 
 #[test]
+fn dynamic_array_tx_gates_gen6_before_commit_and_on_late_join() {
+    let _env = crate::test_env::TestEnv::new("dynamic-array-tx-gen6");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (before, _) = seed(&host);
+    let mut after = before.clone();
+    after.sheet_mut(0).set_with_dynamic_declaration(
+        0, 1, Cell { value: Value::Number(7.), formula: Some("=A1".into()) }, true,
+    );
+    let patch = Arc::new(RoomTxPatch::ConditionalPaste(
+        sheetcore::cell_shift_patch::ConditionalPastePatch::between(&before, &after, 0, true, false).unwrap(),
+    ));
+    let (r, w, _, welcome) = handshake_room_with_features(port, 2, true, true);
+    assert_eq!(welcome["t"], "Welcome");
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    assert!(!host.supports_dynamic_array_tx());
+    let msg = host.request_room_tx(3, CellShiftPhase::Forward, patch.clone()).unwrap_err();
+    assert!(msg.contains("动态数组"), "{msg}");
+    assert!(!host.pending_structure());
+    drop((r, w));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    host.request_room_tx(4, CellShiftPhase::Forward, patch.clone()).unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. })) else { unreachable!() };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 4, .. }));
+    host.finish_structure();
+    let (_, _, _, denied) = handshake_room_with_features(port, 3, true, true);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("动态数组"), "{denied}");
+}
+
+#[test]
 fn conditional_paste_room_negotiates_old_guests_before_and_after_first_commit() {
     use sheetcore::{
         cell_shift_patch::ConditionalPastePatch,

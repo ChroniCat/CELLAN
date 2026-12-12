@@ -3422,12 +3422,7 @@ pub(crate) fn move_selection_with_history(
         }
         sheetcore::undo::NoteUndoEdit::install_links(ctx.wb, &link_changes);
         let move_note_edit = annotations.finish_undo_edit(ctx.wb.sheet(si), si, link_changes);
-        for (s, rr, cc, nf) in &ext_rewrites {
-            if let Some(mut cell) = ctx.wb.sheet(*s).get(*rr, *cc).map(|c| c.into_owned()) {
-                cell.formula = Some(nf.as_str().into());
-                ctx.wb.sheet_mut(*s).set(*rr, *cc, cell);
-            }
-        }
+        ctx.wb.apply_move_formula_rewrites(&ext_rewrites);
         let names_changed = refs.replay(ctx.wb, true);
         refs.install_cut_rich(ctx.wb, rich);
         let mut invalidate_render = false;

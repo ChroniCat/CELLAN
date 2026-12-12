@@ -106,6 +106,12 @@ pub struct ConditionalPastePatch {
     pub cut: bool,
     pub rich_edit: bool,
     pub cells: Vec<ShiftCell>,
+    // Gen 7. Indices refer to the sorted cells above. The declaration belongs to
+    // the authored input even when two formulas have identical text and cache.
+    // Some([]) also marks a transaction that depends on a spill tail or a
+    // retained declared row. None keeps ordinary Gen 6 request hashes stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declarations: Option<Vec<(u32, bool, bool)>>,
     pub sheets: Vec<PasteSheet>,
 }
 
@@ -413,6 +419,7 @@ impl ConditionalPastePatch {
         let references = PasteReferences::between(before, after);
         let reference_sheets: BTreeSet<_> = references.affected_sheets().collect();
         let mut cells = Vec::new();
+        let mut declarations = None;
         let mut sheets = Vec::new();
         for (sheet, (a, b)) in before.sheets.iter().zip(&after.sheets).enumerate() {
             if a.row_styles != b.row_styles || a.col_styles != b.col_styles {
@@ -447,6 +454,20 @@ impl ConditionalPastePatch {
             };
             a.cells().diff_into_journal(b.cells(), &mut touched);
             a.styles.diff_into_journal(&b.styles, &mut touched);
+            let old = a.dynamic_formula_declarations();
+            let new = b.dynamic_formula_declarations();
+            if !old.ptr_eq(new) {
+                for &k in old.symmetric_difference(new) {
+                    touched.insert(k);
+                }
+            }
+            if !a.spilled.ptr_eq(&b.spilled) {
+                for &k in a.spilled.symmetric_difference(&b.spilled) {
+                    if a.authored_input(k.row, k.col).is_some() || b.authored_input(k.row, k.col).is_some() {
+                        touched.insert(k);
+                    }
+                }
+            }
             for p in &rich {
                 touched.insert(CellRef::new(p.row, p.col));
             }
@@ -460,12 +481,18 @@ impl ConditionalPastePatch {
                 let (r, c) = (k.row, k.col);
                 let (before_style, before_extras) = style_parts(before, sheet, r, c);
                 let (after_style, after_extras) = style_parts(after, sheet, r, c);
+                let flags = (old.contains(&k), new.contains(&k));
+                if flags.0 || flags.1 {
+                    declarations.get_or_insert_with(Vec::new).push((cells.len() as u32, flags.0, flags.1));
+                } else if a.spilled.contains(&k) || b.spilled.contains(&k) {
+                    declarations.get_or_insert_with(Vec::new);
+                }
                 cells.push(ShiftCell {
                     sheet,
                     row: r,
                     col: c,
-                    before: ShiftValue::read(a, r, c),
-                    after: ShiftValue::read(b, r, c),
+                    before: ShiftValue::read_authored(a, r, c),
+                    after: ShiftValue::read_authored(b, r, c),
                     before_style,
                     after_style,
                     before_extras,
@@ -531,6 +558,7 @@ impl ConditionalPastePatch {
             cut,
             rich_edit,
             cells,
+            declarations,
             sheets,
         };
         if cut {
@@ -551,6 +579,23 @@ impl ConditionalPastePatch {
                 }
             }
         }
+    }
+
+    pub fn needs_dynamic_array_sync(&self) -> bool {
+        self.declarations.is_some()
+    }
+
+    fn declared_inputs(&self) -> &[(u32, bool, bool)] {
+        self.declarations.as_deref().unwrap_or_default()
+    }
+
+    pub fn declaration_at(&self, index: usize, forward: bool) -> bool {
+        let declarations = self.declared_inputs();
+        declarations.binary_search_by_key(&index, |entry| entry.0 as usize)
+            .is_ok_and(|i| {
+                let (_, before, after) = declarations[i];
+                if forward { after } else { before }
+            })
     }
 
     pub fn carries_formula_values(&self) -> bool {
@@ -625,6 +670,13 @@ impl ConditionalPastePatch {
             && self.sheets.len() <= crate::sync::MAX_SHEET_INDEX + 1
             && self.sheets.iter().any(|s| s.sheet == self.destination)
             && self.cells.len() <= MAX_ENTRIES
+            && self.declared_inputs().len() <= self.cells.len()
+            && self.declared_inputs().windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.declared_inputs().iter().all(|&(i, before, after)| {
+                (before || after) && self.cells.get(i as usize).is_some_and(|c| {
+                    (!before || c.before.formula.is_some()) && (!after || c.after.formula.is_some())
+                })
+            })
             && self
                 .cells
                 .windows(2)
@@ -727,11 +779,19 @@ impl ConditionalPastePatch {
         self.can_install(wb)
             && self.reorder.as_ref().is_none_or(|g| g.matches(wb, self.destination, forward))
             && self.references.matches(wb, forward)
-            && self.cells.iter().all(|c| {
+            && self.cells.iter().enumerate().all(|(i, c)| {
+                // A newly spilled value can equal the requested literal. Legacy
+                // replay would treat that write as a no-op, so require a retry.
+                if !self.needs_dynamic_array_sync()
+                    && wb.sheet(c.sheet).spilled.contains(&CellRef::new(c.row, c.col))
+                {
+                    return false;
+                }
                 let (st, ex) = style_parts(wb, c.sheet, c.row, c.col);
-                let actual = ShiftValue::read(wb.sheet(c.sheet), c.row, c.col);
+                let actual = ShiftValue::read_authored(wb.sheet(c.sheet), c.row, c.col);
                 let expected = pick(&c.before, &c.after, !forward);
                 (actual.formula == expected.formula && (actual.formula.is_some() || actual.value == expected.value))
+                    && wb.sheet(c.sheet).is_declared_dynamic_formula(c.row, c.col) == self.declaration_at(i, !forward)
                     && st == *pick(&c.before_style, &c.after_style, !forward)
                     && ex == *pick(&c.before_extras, &c.after_extras, !forward)
             })
@@ -777,7 +837,14 @@ impl ConditionalPastePatch {
         for c in &self.cells {
             let sh = wb.sheet_mut(c.sheet);
             let value = pick(&c.before, &c.after, forward);
-            if ShiftValue::read(sh, c.row, c.col) != *value
+            // A Gen 6 host can include a cached spill result as an unchanged
+            // cell. Match its comparison so that result never becomes a literal.
+            let current = if self.needs_dynamic_array_sync() {
+                ShiftValue::read_authored(sh, c.row, c.col)
+            } else {
+                ShiftValue::read(sh, c.row, c.col)
+            };
+            if current != *value
                 || (carries_formula_values && value.formula.is_some()
                     && ValueWire::from(&sh.value(c.row, c.col)) != value.value)
             {
@@ -794,6 +861,15 @@ impl ConditionalPastePatch {
         forward: bool,
         accepts: impl Fn(usize, u32, u32) -> bool,
     ) {
+        // A later cell edit wins over the entire input, including its declaration.
+        for &(index, before, after) in self.declared_inputs() {
+            let c = &self.cells[index as usize];
+            if accepts(c.sheet, c.row, c.col) {
+                wb.sheet_mut(c.sheet).set_dynamic_formula_declaration(
+                    c.row, c.col, if forward { after } else { before },
+                );
+            }
+        }
         if forward {
             for (id, asset) in &self.images {
                 wb.retired_cell_images.remove(id);
@@ -914,6 +990,100 @@ impl ConditionalPastePatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn declared_inputs_round_trip_and_reject_invalid_or_stale_declarations() {
+        let mut before = Workbook::new_blank();
+        let formula = |s: &str| Cell { value: crate::Value::Number(2.), formula: Some(s.into()) };
+        let sh = before.sheet_mut(0);
+        sh.set_with_dynamic_declaration(0, 0, formula("=1+1"), true);
+        sh.set_with_dynamic_declaration(1, 0, formula("=1+1"), false);
+        sh.set_with_dynamic_declaration(2, 0, formula("=1+1"), true);
+        let mut after = before.clone();
+        let sh = after.sheet_mut(0);
+        sh.set_dynamic_formula_declaration(0, 0, false);
+        sh.set_dynamic_formula_declaration(1, 0, true);
+        sh.set_with_dynamic_declaration(2, 0, formula("=2+0"), true);
+        sh.set(3, 0, Cell { value: crate::Value::Number(3.), formula: None });
+        let p = ConditionalPastePatch::between(&before, &after, 0, true, false).unwrap();
+        let patch: ConditionalPastePatch = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(patch.declared_inputs(), [(0, true, false), (1, false, true), (2, true, true)]);
+        let mut peer = before.clone();
+        for forward in [true, false, true] {
+            assert!(patch.apply(&mut peer, forward));
+            let expected = if forward { &after } else { &before };
+            assert_eq!(peer.sheet(0).dynamic_formula_declarations(), expected.sheet(0).dynamic_formula_declarations());
+            assert_eq!(peer.sheet(0).formula_of(2, 0), expected.sheet(0).formula_of(2, 0));
+        }
+        for entries in [
+            vec![(4, true, false)], vec![(1, false, true), (1, false, true)],
+            vec![(1, true, false), (0, false, true)], vec![(3, false, true)], vec![(0, false, false)],
+        ] {
+            let mut invalid = patch.clone();
+            invalid.declarations = Some(entries);
+            assert!(!invalid.wire_valid());
+        }
+        let mut old = patch.clone();
+        old.declarations = None;
+        assert!(serde_json::to_value(&old).unwrap().get("declarations").is_none());
+        assert!(!old.matches(&before, true));
+        let mut newer = before.clone();
+        newer.sheet_mut(0).set_dynamic_formula_declaration(0, 0, false);
+        assert!(!patch.matches(&newer, true));
+        patch.apply_metadata(&mut before, true, |_, r, _| r != 0);
+        assert!(before.sheet(0).is_declared_dynamic_formula(0, 0));
+        assert!(before.sheet(0).is_declared_dynamic_formula(1, 0));
+    }
+
+    #[test]
+    fn legacy_unchanged_spill_cache_stays_derived_but_new_literal_blocks_the_spill() {
+        let mut before = Workbook::new_blank();
+        before.sheet_mut(0).set(0, 0, Cell {
+            value: crate::Value::Empty, formula: Some("=SEQUENCE(3,1)".into()),
+        });
+        crate::formula::recalc_all_force(&mut before);
+        let mut after = before.clone();
+        after.sheet_mut(0).set(1, 0, Cell { value: crate::Value::Number(2.), formula: None });
+        let patch = ConditionalPastePatch::between(&before, &after, 0, true, false).unwrap();
+        assert_eq!(patch.cells.len(), 1);
+        assert!(patch.needs_dynamic_array_sync() && patch.declared_inputs().is_empty());
+        assert_eq!(patch.cells[0].before.value, ValueWire::Empty);
+        let mut legacy = patch.clone();
+        legacy.declarations = None;
+        assert!(!legacy.matches(&before, true));
+        legacy.cells[0].before = legacy.cells[0].after.clone();
+        let mut replica = before.clone();
+        assert!(!legacy.matches(&replica, true));
+        assert!(legacy.apply_committed(&mut replica, true));
+        assert!(replica.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        for forward in [true, false] {
+            assert!(patch.apply(&mut replica, forward));
+            crate::formula::recalc_all_force(&mut replica);
+            let sh = replica.sheet(0);
+            assert_eq!(sh.spilled.contains(&CellRef::new(1, 0)), !forward);
+            assert_eq!(crate::formula::is_cached_spill_error(&sh.value(0, 0)), forward);
+        }
+    }
+
+    #[test]
+    fn reorder_rejects_declaration_changes_in_an_unchanged_row() {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: crate::Value::Number(7.), formula: None });
+        sh.set(2, 0, Cell { value: crate::Value::Number(9.), formula: Some("=3*3".into()) });
+        let mut after = wb.clone();
+        after.sheet_mut(0).set(0, 0, Cell::default());
+        let p = ConditionalPastePatch::between_reorder(&wb, &after, 0, (0, 0, 2, 0), false).unwrap();
+        assert!(p.matches(&wb, true));
+        wb.sheet_mut(0).set_dynamic_formula_declaration(2, 0, true);
+        assert!(!p.matches(&wb, true));
+        assert!(!p.needs_dynamic_array_sync());
+        after.sheet_mut(0).set_dynamic_formula_declaration(2, 0, true);
+        let guarded = ConditionalPastePatch::between_reorder(&wb, &after, 0, (0, 0, 2, 0), false).unwrap();
+        assert!(guarded.needs_dynamic_array_sync());
+        assert!(guarded.declared_inputs().is_empty());
+        assert!(guarded.matches(&wb, true));
+    }
+
     #[test]
     fn manual_cut_keeps_cached_formula_results_on_wire_and_through_undo() {
         let mut before = Workbook::new_blank();

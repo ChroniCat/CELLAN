@@ -297,12 +297,47 @@ fn xlsb_original_file_and_sheet_protections_block_native_edits() {
 }
 
 #[test]
+fn native_binary_save_distinguishes_unused_dxf_from_referenced_styles() {
+    let dir = tempfile::tempdir().unwrap();
+    for source in ["metadata.xls", "real.xlsb"] {
+        let path = dir.path().join(source);
+        fs::copy(fixture(source), &path).unwrap();
+        let biff = source.ends_with(".xls");
+        if biff { add_opaque(&path); }
+        let mut wb = xlsx::load(&path).unwrap();
+        let original_cf = wb.sheet(0).cf.clone();
+        // Both native writers compare resolved rules. Structural edits can
+        // leave a DXF entry that is not referenced by any rule.
+        set(&mut wb, u32::from(biff), 0, Value::Number(24.));
+        wb.sheet_mut(0).cf.dxfs.push(Default::default());
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let reopened = xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheet(0).value(u32::from(biff), 0), Value::Number(24.));
+        assert_eq!(reopened.sheet(0).cf, original_cf);
+        if biff {
+            assert_eq!(streams(&path)[Path::new("/VendorObjects/attachment")], b"opaque attachment");
+        }
+    }
+}
+
+#[test]
 fn native_binary_save_rejects_metadata_changed_without_dirty_flags() {
     use sheetcore::Sheet;
     let dir = tempfile::tempdir().unwrap();
     let changes: &[(&str, fn(&mut Sheet))] = &[
         ("conditional formats", |s| {
-            s.cf.dxfs.push(Default::default())
+            // Structural edits can leave unused DXFs. Exercise a live rule,
+            // so a writer dropping its formatting cannot pass this check.
+            use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+            let dxf = s.cf.dxfs.len();
+            s.cf.dxfs.push(Dxf { fill: Some([230, 10, 20]), ..Default::default() });
+            s.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 0)],
+                rules: vec![CfRule {
+                    priority: 1, stop: true, kind: CfKind::Expr { formula: "A1>5".into(), dxf },
+                }],
+                pivot: false,
+            });
         }),
         ("scenario", |s| {
             s.scenarios
@@ -338,7 +373,7 @@ fn native_binary_save_rejects_metadata_changed_without_dirty_flags() {
                 Value::Number(24.),
             );
             change(wb.sheet_mut(0));
-            let err = xlsx::save_atomic(&path, &wb).expect_err(description);
+            let err = xlsx::save_atomic(&path, &wb).expect_err(&format!("{source} {description}"));
             let message = format!("{err:#}");
             assert!(
                 message.contains("原包写回只接受")

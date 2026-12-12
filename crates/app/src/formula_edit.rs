@@ -843,7 +843,7 @@ pub(crate) fn formula_expects_ref_at_caret(buf: &str, caret: usize) -> bool {
 /// 避免光标偶然落在 `=IF(A1>0,|SUM(...),0)` 逗号后、标识符前时拼出 `D5SUM(...)` 这类语法错误。
 pub(crate) fn formula_allows_ref_before_suffix(buf: &str, caret: usize) -> bool {
     let bpos = byte_index_of_char(buf, caret);
-    if is_inside_string_literal(buf, bpos) {
+    if is_inside_quoted_or_bracket(buf, bpos) {
         return false;
     }
     let rest = buf[bpos..].trim_start();
@@ -858,7 +858,7 @@ pub(crate) fn formula_allows_ref_before_suffix(buf: &str, caret: usize) -> bool 
 
 /// 判断编辑公式时鼠标点击单元格或行列标是否应插入/替换引用（对齐 Excel 行为）：
 /// - 处于本轮点选引用态（`pick_span` 有效且光标仍在引用末尾）时允许继续点选替换/扩选/Ctrl+追加；
-/// - 存在有效文本选区（非 Ctrl 点击）时，仅当选区位于合法引用槽位（起点 `s > 0` 左侧期待引用且终点右侧允许接引用）才替换；
+/// - 存在有效文本选区（非 Ctrl 点击）时，仅替换完整引用、完整端点或左右允许接引用的选区；
 /// - 否则仅当光标左侧期待引用且右侧允许接引用时才点选引用；其余情况（如完整公式末尾、数字/文本/右括号后、字符串内或紧邻既有标识符前）
 ///   一律提交编辑并把焦点与选区转移至被点击单元格。
 pub(crate) fn formula_accepts_mouse_ref_pick(
@@ -868,8 +868,19 @@ pub(crate) fn formula_accepts_mouse_ref_pick(
     pick_span: Option<(usize, usize)>,
     ctrl: bool,
 ) -> bool {
+    mouse_ref_pick_span(buf, caret, text_selection, pick_span, ctrl).is_some()
+}
+
+/// 点击准入与实际替换共用字符区间。空区间表示在光标处插入。
+pub(crate) fn mouse_ref_pick_span(
+    buf: &str,
+    caret: usize,
+    text_selection: Option<(usize, usize)>,
+    pick_span: Option<(usize, usize)>,
+    ctrl: bool,
+) -> Option<(usize, usize)> {
     if !buf.starts_with('=') {
-        return false;
+        return None;
     }
     let char_len = buf.chars().count();
     let caret = caret.min(char_len);
@@ -879,11 +890,16 @@ pub(crate) fn formula_accepts_mouse_ref_pick(
         .flatten()
         .filter(|&(s, e)| s < e && e <= char_len && (caret == s || caret == e))
     {
-        let s_byte = byte_index_of_char(buf, s);
-        let e_byte = byte_index_of_char(buf, e);
-        return s > 0
-            && !is_inside_string_literal(buf, s_byte)
-            && !is_inside_string_literal(buf, e_byte);
+        // 表名、结构化引用、字符串内的类似坐标不能单独取代。
+        if s == 0
+            || is_inside_quoted_or_bracket(buf, byte_index_of_char(buf, s))
+            || is_inside_quoted_or_bracket(buf, byte_index_of_char(buf, e))
+        {
+            return None;
+        }
+        // 显式选中 A1 时，保留 Sheet!、@ 和 #。只选 B8 中的 B 不能拼出 D88。
+        let slot = formula_expects_ref_at_caret(buf, s) && formula_allows_ref_before_suffix(buf, e);
+        return (slot || references::selected_reference(buf, (s, e)).is_some()).then_some((s, e));
     }
 
     if let Some((s, e)) = pick_span
@@ -891,10 +907,11 @@ pub(crate) fn formula_accepts_mouse_ref_pick(
         && e <= char_len
         && caret == e
     {
-        return true;
+        return Some((s, e));
     }
 
-    formula_expects_ref_at_caret(buf, caret) && formula_allows_ref_before_suffix(buf, caret)
+    (formula_expects_ref_at_caret(buf, caret) && formula_allows_ref_before_suffix(buf, caret))
+        .then_some((caret, caret))
 }
 
 /// 扫描从 `open`（`(` 字节偏移）开始的函数参数列表，返回 `(args, close_paren_byte_opt)`；
@@ -1293,5 +1310,58 @@ mod tests {
         assert!(formula_accepts_mouse_ref_pick("=SUM(A1:B4)", 5, Some((5, 10)), None, false));
         assert!(!formula_accepts_mouse_ref_pick("=SUM(A1:B4)", 11, Some((0, 11)), None, false));
         assert!(!formula_accepts_mouse_ref_pick("=IF(A1=\"abc\",1,0)", 11, Some((8, 11)), None, false));
+
+        // 选中整个引用可正向或反向改选，截断的引用不能退回到光标处或上一次的点选区间。
+        for caret in [4, 6] {
+            assert_eq!(
+                mouse_ref_pick_span("=A1+B1", caret, Some((4, 6)), None, false),
+                Some((4, 6))
+            );
+        }
+        assert!(!formula_accepts_mouse_ref_pick("=A1+B1", 4, Some((4, 5)), None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=A1+B1", 6, Some((5, 6)), Some((4, 6)), false));
+        assert_eq!(
+            mouse_ref_pick_span("=SUM(A8:C8)", 10, None, Some((8, 10)), false),
+            Some((8, 10))
+        );
+        for formula in ["=SUM(A1#)", "=@A1", "='财务 表'!A1+1", "=Sheet1!A1"] {
+            let start = formula.split_once("A1").unwrap().0.chars().count();
+            let end = start + 2;
+            assert!(formula_accepts_mouse_ref_pick(formula, end, Some((start, end)), None, false));
+            assert!(!formula_accepts_mouse_ref_pick(formula, end, Some((start + 1, end)), None, false));
+            assert!(!formula_accepts_mouse_ref_pick(formula, end, None, None, false));
+        }
+        for formula in ["='成本-A1-表'!B2", "=SUM(Table1[成本-A1-金额])", "=\"成本-A1-金额\""] {
+            let start = formula.split_once("A1").unwrap().0.chars().count();
+            let end = start + 2;
+            assert!(!formula_accepts_mouse_ref_pick(formula, end, Some((start, end)), None, false));
+        }
+        let quoted = "='成本-A1-表'!B2";
+        let end = quoted.chars().count();
+        assert!(formula_accepts_mouse_ref_pick(quoted, end, Some((1, end)), None, false));
+        assert_eq!(
+            references::replace_picked_reference("=SUM(A8:B8)", (5, 7), "D:D").0,
+            "=SUM(D:D)"
+        );
+        assert_eq!(
+            references::replace_picked_reference("=SUM('源 表'!A8:B8)", (14, 16), "'新 表'!C8").0,
+            "=SUM('新 表'!A8:C8)"
+        );
+        for (formula, selection) in [
+            ("=SUM(A8: B8)", (8, 11)),
+            ("=SUM(A8 : B8)", (5, 7)),
+            ("=SUM(A8:)", (8, 8)),
+            ("=SUM(:B8)", (5, 5)),
+        ] {
+            assert_eq!(
+                references::replace_picked_reference(formula, selection, "D:D"),
+                ("=SUM(D:D)".into(), (5, 8)),
+                "{formula}"
+            );
+        }
+        assert_eq!(
+            references::insert_reference_ctrl("=SUM(C8:B8)", 7, "D8").0,
+            "=SUM(C8:B8,D8)"
+        );
     }
 }
