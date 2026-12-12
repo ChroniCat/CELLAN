@@ -1541,12 +1541,13 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 2：v1.99 过渡代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 3：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 4：全员工作表协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 5（`N - 1`）：全员画布对象协同事务代际（形状/文本框、常规图表、浮动图片及嵌入单元格统一走 `RoomTxPatch::CanvasObjects`，全量快照与保存回执完整收敛）；
-/// - Gen 6（`N`）：全员工作表自动筛选与原地高级筛选协同代际（普通自动筛选、右键按值/颜色筛选、AI 筛选、重新应用与原地高级筛选统一走 `SheetMetaKind::SheetFilter` 宿主 CAS 仲裁与撤销回放）。
-pub const PROTOCOL_GEN_CURRENT: u16 = 6;
+/// - Gen 5：全员画布对象协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 6（`N - 1`）：全员工作表筛选、平权元数据及可撤销结构事务；
+/// - Gen 7（`N`）：整笔协作事务同步显式动态数组声明。
+pub const PROTOCOL_GEN_CURRENT: u16 = 7;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 5;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 6;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
@@ -1559,6 +1560,9 @@ pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
 
 /// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
 pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
+
+/// 引入动态数组声明随协作事务同步和回放的协议代际。
+pub const PROTOCOL_GEN_DYNAMIC_ARRAY_TX: u16 = 7;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1573,7 +1577,7 @@ pub const PROTOCOL_GEN_LEGACY_UNENCRYPTED: u16 = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelloFlagKind {
     /// 由指定协议代际起全面保证的基线能力。
-    /// 保留 wire 布尔字段仅用于与 `N - 1`（Gen 2 / v1.99）客户端/宿主互通；
+    /// 保留 wire 布尔字段仅用于与 `N - 1` 客户端/宿主互通；
     /// 待后续将 `PROTOCOL_GEN_MIN_SUPPORTED` 推进至 `retire_in_min_gen` 后即可整体安全退役。
     Baseline {
         guaranteed_since_gen: u16,
@@ -1887,7 +1891,7 @@ pub fn is_protocol_upgrade_message(msg: &str) -> bool {
 ///
 /// - 当对端处于当前代际（`protocol_gen >= PROTOCOL_GEN_CURRENT`）时，全部 12 项基线能力
 ///   与 3 项宿主 Welcome 基线能力均由代际本身保证为 `true`（即使 wire 未逐一展开）；
-/// - 当对端处于过渡代际 `N - 1`（Gen 2）时，`reorder_tx` 由最低代际保证为 `true`，
+/// - 当对端处于过渡代际 `N - 1` 时，`reorder_tx` 由最低代际保证为 `true`，
 ///   其余历史过渡字段按对端实际宣告保留精确兼容；
 /// - 可选传输能力（`binary_v3` / `compact_v3`）始终严格尊重双边协商结果，绝不被代际号强行覆盖。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2082,12 +2086,17 @@ impl ProtocolCapabilities {
 
     #[inline]
     pub const fn supports_sheet_filter_sync(&self) -> bool {
-        self.protocol_gen >= PROTOCOL_GEN_SHEET_FILTER_SYNC
+        self.protocol_gen >= PROTOCOL_GEN_SHEET_FILTER_SYNC && self.supports_table_filter_bundle()
     }
 
     #[inline]
     pub const fn supports_peer_eq_meta(&self) -> bool {
-        self.protocol_gen >= PROTOCOL_GEN_PEER_EQ_META
+        self.protocol_gen >= PROTOCOL_GEN_PEER_EQ_META && self.room_tx
+    }
+
+    #[inline]
+    pub const fn supports_dynamic_array_tx(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_DYNAMIC_ARRAY_TX
     }
 
     #[inline]
@@ -2098,7 +2107,7 @@ impl ProtocolCapabilities {
 
 /// 对未发送显式 `protocol_gen` 字段的既有握手帧推导其有效代际：
 /// - 显式携带 `protocol_gen > 0`：直接采用该代际号；
-/// - 未携带（0）且宣告 `reorder_tx == true`：映射为过渡代际 `N - 1`（Gen 2）；
+/// - 未携带（0）且宣告 `reorder_tx == true`：映射为历史过渡代际 Gen 2；
 /// - 未携带（0）且未宣告 `reorder_tx`：映射为历史淘汰代际 Gen 1（`< N - 1`）。
 #[inline]
 pub const fn infer_legacy_protocol_gen(raw_protocol_gen: u16, reorder_tx: bool) -> u16 {
@@ -2220,7 +2229,7 @@ pub enum Msg {
         /// 客户端要求的最低协作协议代际（0 表示未携带代际字段的既有旧客户端）。
         #[serde(default)]
         min_protocol_gen: u16,
-        // === Baseline wire-compat flags（Gen 3 起由协议代际保证；仅为 N-1/Gen 2 互通保留，Gen 4 随 min_gen=3 整体退役） ===
+        // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
         cell_shifts: bool,
@@ -6102,11 +6111,13 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 6);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 5);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 7);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 6);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
-        assert!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1);
+        assert_eq!(PROTOCOL_GEN_PEER_EQ_META, 6);
+        assert_eq!(PROTOCOL_GEN_DYNAMIC_ARRAY_TX, 7);
+        assert_eq!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED, 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
         let same = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED);
@@ -6123,8 +6134,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 5): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 4);
+        // N <-> N - 1 (Gen 6): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 5);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -6136,9 +6147,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 5 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 6 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 5 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 6 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -6146,7 +6157,11 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen5 = negotiate_with_current(5, 4);
+        assert!(gen5.is_rejected() && !gen5.is_allowed());
+        assert!(gen5.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
+        assert!(gen5.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
         let gen4 = negotiate_with_current(4, 3);
         assert!(gen4.is_rejected() && !gen4.is_allowed());
         let gen3 = negotiate_with_current(3, 2);
@@ -6175,7 +6190,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 8 requiring min Gen 7 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 9 requiring min Gen 8 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -6190,7 +6205,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=6, min=8): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=7, min=9): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -6198,24 +6213,24 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 6 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        // 1. Minimal Gen 7 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
         //    plus Gen 4 `supports_sheet_tab_tx()`, Gen 5 `supports_canvas_object_tx()`, and Gen 6
         //    `supports_sheet_filter_sync()`, while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen6_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen6Text","doc":"d","proof":"p","protocol_gen":6,"min_protocol_gen":5,"binary_v3":false,"compact_v3":false}"#,
+        let minimal_gen7_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen7Text","doc":"d","proof":"p","protocol_gen":7,"min_protocol_gen":6,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen6_text.effective_protocol_gen(), Some(6));
-        assert_eq!(minimal_gen6_text.effective_min_protocol_gen(), Some(5));
+        assert_eq!(minimal_gen7_text.effective_protocol_gen(), Some(7));
+        assert_eq!(minimal_gen7_text.effective_min_protocol_gen(), Some(6));
         assert_eq!(
-            minimal_gen6_text.negotiate_protocol(),
+            minimal_gen7_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 6,
-                peer_gen: 6,
+                local_gen: 7,
+                peer_gen: 7,
             })
         );
-        let caps = minimal_gen6_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 6);
+        let caps = minimal_gen7_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 7);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -6224,16 +6239,58 @@ mod tests {
         assert!(caps.supports_sheet_tab_tx());
         assert!(caps.supports_canvas_object_tx());
         assert!(caps.supports_sheet_filter_sync());
+        assert!(caps.supports_peer_eq_meta());
+        assert!(caps.supports_dynamic_array_tx());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
 
-        // 2. Gen 5 (N - 1) Hello JSON interops with upgrade guidance, preserves fine-grained N - 1 flags,
-        //    reports `supports_canvas_object_tx() == true`, and `supports_sheet_filter_sync() == false`.
+        // 2. Both directions preserve Gen 6 features only when their prerequisites are advertised.
+        for kind in ["Hello", "Welcome"] {
+            let mut wire = serde_json::json!({
+                "t": kind, "site": 3, "doc": "d", "protocol_gen": 6, "min_protocol_gen": 5,
+                "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true, "full_tx_overlay": true,
+                "conditional_paste": true, "table_image_sync": true, "sort_permutation": true,
+                "palette_styles": true, "pivot_sync": true, "validation_sync": true,
+                "table_filter_sync": true, "binary_v3": true, "compact_v3": false,
+            });
+            if kind == "Hello" {
+                wire["name"] = "Gen6".into();
+                wire["proof"] = "p".into();
+                wire["overlay_unicode_labels"] = true.into();
+            } else {
+                wire["peers"] = serde_json::json!([]);
+                wire["batch_ops"] = true.into();
+                wire["structural_ack"] = true.into();
+                wire["thread_changes"] = true.into();
+            }
+            let gen6: Msg = serde_json::from_value(wire.clone()).unwrap();
+            assert!(gen6.negotiate_protocol().unwrap().is_upgrade_recommended());
+            let caps6 = gen6.effective_capabilities().unwrap();
+            assert_eq!(caps6.protocol_gen, 6);
+            assert!(caps6.supports_sheet_tab_tx() && caps6.supports_canvas_object_tx());
+            assert!(caps6.supports_full_reorder_tx() && caps6.supports_sheet_filter_sync());
+            assert!(caps6.supports_peer_eq_meta() && !caps6.supports_dynamic_array_tx());
+            assert!(caps6.binary_v3 && !caps6.uses_compact_v3());
+
+            for missing in ["table_filter_sync", "room_tx", "conditional_paste"] {
+                let mut partial = wire.clone();
+                partial.as_object_mut().unwrap().remove(missing);
+                let peer: Msg = serde_json::from_value(partial).unwrap();
+                assert!(peer.negotiate_protocol().unwrap().is_upgrade_recommended());
+                let limited = peer.effective_capabilities().unwrap();
+                assert_eq!(limited.supports_sheet_filter_sync(), missing != "table_filter_sync");
+                assert_eq!(limited.supports_peer_eq_meta(), missing != "room_tx");
+                assert_eq!(limited.supports_full_reorder_tx(), missing == "table_filter_sync");
+                assert!(!limited.supports_dynamic_array_tx());
+            }
+        }
+
+        // Gen 5 fields remain readable for diagnosis, but the generation is below the window.
         let legacy_gen5: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":3,"name":"Gen5","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen5.effective_protocol_gen(), Some(5));
-        assert!(legacy_gen5.negotiate_protocol().unwrap().is_upgrade_recommended());
+        assert!(legacy_gen5.negotiate_protocol().unwrap().is_rejected());
         let caps5 = legacy_gen5.effective_capabilities().unwrap();
         assert_eq!(caps5.protocol_gen, 5);
         assert!(caps5.reorder_tx && caps5.cell_shifts && caps5.room_tx && caps5.full_tx_overlay);
@@ -6288,8 +6345,8 @@ mod tests {
             nonce: 1,
             salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
             room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
-            protocol_gen: 8,
-            min_protocol_gen: 7,
+            protocol_gen: PROTOCOL_GEN_CURRENT + 2,
+            min_protocol_gen: PROTOCOL_GEN_CURRENT + 1,
         };
         assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
 

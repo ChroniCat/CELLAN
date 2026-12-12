@@ -18,6 +18,24 @@ struct NetFrameBudget<'a> {
 }
 
 impl net::Net {
+    fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
+        *self.takeover.local_metadata.get_mut() = false;
+        let saved = wb.sheets.iter().map(|sheet| {
+            let mut inputs = sheet.search_snapshot();
+            inputs.spilled = sheet.spilled.clone();
+            inputs.cleared = sheet.cleared.clone();
+            inputs.style_edits = sheet.style_edits.clone();
+            inputs.notes = sheet.notes.clone();
+            inputs.rich = sheet.rich.clone();
+            inputs.hyperlinks = sheet.hyperlinks.clone();
+            inputs
+        }).collect();
+        let old = std::mem::replace(&mut self.takeover.saved, saved);
+        if !old.is_empty() {
+            crate::recalc_sched::dispose_large_value(old);
+        }
+    }
+
     fn receive_net_batch(
         &mut self,
         batch: &mut Vec<net::NetEvent>,
@@ -757,28 +775,44 @@ impl SheetApp {
                 }
             }
             first = false;
-            // 旧主持人已收件时，接任者仍可能缺少未落盘的布局。只暂存这次握手，
+            // 旧主持人已收件时，接任者仍可能缺少未落盘的修改。只暂存这次握手，
             // 等完整快照核验通过后再执行会清空当前工作簿的 Welcome。暂存绑定在
             // 原连接上，跨帧继续按同一预算收取事件，不抢读队列或覆盖已收好的快照。
-            let verify_layout = matches!(&e, NetEvent::Welcome { room_id, .. }
+            // A verified reconnect on the same socket endpoint can replace
+            // remote-only changes. A new connection has no prior peer clock,
+            // so always check its full snapshot when the workbook is dirty.
+            let verify_takeover = matches!(&e, NetEvent::Welcome { room_id, .. }
                 if !self.doc.collab.shift_intro.room_id.is_empty()
-                    && *room_id != self.doc.collab.shift_intro.room_id
-                    && self.must_keep_guest_edits());
+                    && self.wb.dirty && self.is_shared_client_source()
+                    && self.net.as_ref().is_some_and(|n| n.takeover.replacing_connection
+                        || (*room_id != self.doc.collab.shift_intro.room_id
+                            && (n.takeover.local_metadata.load(std::sync::atomic::Ordering::Acquire)
+                                || self.undo.can_undo() || self.undo.can_redo()
+                                || self.doc.collab.rejoin_outbox.is_some()
+                                || !self.doc.collab.outbox.is_empty()
+                                || self.doc.collab.peer.as_ref().is_some_and(|p| {
+                                    p.cells.values().any(|op| op.site == p.site && op.ts > 1)
+                                })))));
             if let Some(n) = self.net.as_mut()
-                && (verify_layout || !n.pending_takeover.is_empty())
+                && (verify_takeover || !n.takeover.intro.is_empty())
             {
                 let complete = matches!(e, NetEvent::SnapshotDone
                     | NetEvent::PreparedSnapshotDone(_) | NetEvent::DeltaSnapshotDone(_));
                 let aborted = matches!(e, NetEvent::Disconnected(_) | NetEvent::HostClosing { .. }
                     | NetEvent::Denied(_))
-                    || (!n.pending_takeover.is_empty() && matches!(e, NetEvent::Welcome { .. }));
-                n.pending_takeover.push(e);
+                    || (!n.takeover.intro.is_empty() && matches!(e, NetEvent::Welcome { .. }));
+                n.takeover.intro.push(e);
                 if !complete && !aborted {
                     continue;
                 }
-                let pending = std::mem::take(&mut n.pending_takeover);
-                if complete && pending.iter().any(|ev| matches!(ev,
-                    NetEvent::CellShiftOverlay { overlay, .. } if overlay.covers_pending_layout(&self.wb)))
+                let pending = std::mem::take(&mut n.takeover.intro);
+                if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last()
+                    && pending.iter().rev().find_map(|ev| match ev {
+                        NetEvent::CellShiftOverlay { overlay, .. } => Some(overlay),
+                        _ => None,
+                    }).is_some_and(|overlay| overlay.covers_pending_edits(
+                        &self.wb, &snapshot.sheets, &n.takeover.saved,
+                    ))
                 {
                     let mut intro = pending.into_iter();
                     e = intro.next().expect("pending Welcome");
@@ -1592,6 +1626,17 @@ impl SheetApp {
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { room_id: new_room, peers, delta_sync, clock } => {
+                    if let Some(n) = self.net.as_mut() {
+                        n.takeover.replacing_connection = false;
+                    }
+                    // Capture the clean local file before the first incoming snapshot
+                    // can overlay unsaved changes from the room.
+                    if !self.wb.dirty && self.is_shared_client_source()
+                        && self.doc.collab.shift_intro.room_id.is_empty()
+                        && let Some(n) = self.net.as_mut()
+                    {
+                        n.remember_saved_inputs(&self.wb);
+                    }
                     // Changing sites clears the old history. Keep it until the host and room are verified.
                     if let Some(peer) = self.doc.collab.peer.as_ref() {
                         self.undo.set_site(peer.site);
@@ -2907,13 +2952,21 @@ impl SheetApp {
                     if self.doc.collab.shift_intro.room_id != room_id || *current != room_id {
                         continue;
                     }
+                    let dirty = self.wb.dirty;
                     doc_io::save::receive_host_save_with_receipts(
                         self,
                         clock,
                         watermark_seq,
                         biff8,
                         ooxml_charts,
-                    )
+                    );
+                    // Only an accepted receipt advances our base. Stale or partial
+                    // saves leave the local workbook dirty and its baseline intact.
+                    if dirty && !self.wb.dirty && self.is_shared_client_source()
+                        && let Some(n) = self.net.as_mut()
+                    {
+                        n.remember_saved_inputs(&self.wb);
+                    }
                 }
                 net::NetEvent::PeerAuditIdentity { site, author } => {
                     self.doc.audit.audit_state.peer_identities.insert(site, author);

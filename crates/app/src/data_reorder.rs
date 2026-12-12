@@ -949,6 +949,128 @@ pub(crate) struct Pending {
     rx: Receiver<Result<(Sheet, Sheet, PreparedChanges), String>>,
 }
 
+// RuleFormulas translates relative coordinates from the first sqref cell. For
+// scalar expressions over literal cells, the two endpoint offsets cover every
+// read on the key line. Do not guess the dependencies of names, functions,
+// indirect references or a referenced cell that itself needs evaluation.
+fn same_rule_inputs(
+    node: &sheetcore::formula::Node,
+    offsets: Rect,
+    sheet: usize,
+    before: &sheetcore::Workbook,
+    live: &sheetcore::Workbook,
+) -> bool {
+    use sheetcore::formula::Node;
+    let same = |n| same_rule_inputs(n, offsets, sheet, before, live);
+    match node {
+        Node::Number(_) | Node::Text(_) | Node::Bool(_) => true,
+        Node::Unary(_, n) | Node::Percent(n) => same(n),
+        Node::Binary(_, a, b) => same(a) && same(b),
+        Node::Ref(r) if r.book.is_none() && r.sheet2.is_none() => {
+            let index = match &r.sheet {
+                None => sheet,
+                Some(name) => {
+                    let Some(i) = before.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name))
+                    else { return false };
+                    i
+                }
+            };
+            let row = |dr| r.row + if r.row_abs { 0 } else { i64::from(dr) };
+            let col = |dc| r.col + if r.col_abs { 0 } else { i64::from(dc) };
+            let (r1, c1, r2, c2) = (row(offsets.0), col(offsets.1), row(offsets.2), col(offsets.3));
+            if r1 < 0 || c1 < 0 || r2 >= 1_048_576 || c2 >= 16_384 {
+                return false;
+            }
+            let rect = (r1 as u32, c1 as u32, r2 as u32, c2 as u32);
+            let (old, now) = (before.sheet(index), live.sheet(index));
+            old.same_cells_in(now, &[rect], false) && old.same_cells_in(now, &[rect], true)
+                && (!old.has_formulas()
+                    || ((r2 - r1 + 1) * (c2 - c1 + 1) <= ASYNC_REORDER_CELLS as i64
+                        && !old.iter_rect_views(rect).any(|(_, cell)| cell.has_formula())))
+        }
+        _ => false,
+    }
+}
+
+impl Pending {
+    fn color_sort_inputs_match(&self, live: &sheetcore::Workbook, generation: u64) -> bool {
+        use sheetcore::cf::{CfBlock, CfKind};
+        let Some(start) = self.conditional_format_gen else { return true };
+        let Operation::Multi { keys, horizontal, styles, cf_book, .. } = self.operation.as_ref()
+        else { return false };
+        // same_sort_region checks style IDs. New styles appended elsewhere
+        // cannot change the original IDs' fill or font colors.
+        if let Some(old) = styles && !old.ptr_eq(&live.styles)
+            && (old.len() > live.styles.len() || (0..old.len()).any(|i| {
+                let (a, b) = (old.get(i as u16), live.styles.get(i as u16));
+                a.fill != b.fill || a.color != b.color
+            }))
+        {
+            return false;
+        }
+        let (top, left, bottom, right) = self.rect;
+        let key_span = |(r1, c1, r2, c2): Rect, key: &data_tools::SortKey| {
+            let (r1, c1, r2, c2) = (r1.max(top), c1.max(left), r2.min(bottom), c2.min(right));
+            let k = key.col;
+            if *horizontal {
+                ((r1..=r2).contains(&k) && c1 <= c2).then_some((k, c1, k, c2))
+            } else {
+                ((c1..=c2).contains(&k) && r1 <= r2).then_some((r1, k, r2, k))
+            }
+        };
+        let applies = |b: &&CfBlock| b.ranges.iter().any(|&r| keys.iter().any(|k| key_span(r, k).is_some()));
+        let now = live.sheet(self.sheet);
+        let mut current = now.cf.blocks.iter().filter(applies);
+        let Some(before) = cf_book else { return current.next().is_none() };
+        let old = before.sheet(self.sheet);
+        if before.date_system != live.date_system || before.precision_as_displayed != live.precision_as_displayed
+            || !before.sheets.iter().map(|s| (s.identity, &s.name))
+                .eq(live.sheets.iter().map(|s| (s.identity, &s.name)))
+        {
+            return false;
+        }
+        // Recalculation may replace cached values without advancing doc_gen.
+        let unchanged = start == generation && before.sheets.iter().zip(&live.sheets)
+            .all(|(a, b)| a.cell_version() == b.cell_version());
+        let mut formulas = sheetcore::formula::RuleFormulas::default();
+        for block in old.cf.blocks.iter().filter(applies) {
+            if current.next() != Some(block) {
+                return false;
+            }
+            let (ar, ac, _, _) = block.ranges[0];
+            for rule in &block.rules {
+                if rule.kind.dxf_id().is_some_and(|id| old.cf.dxfs.get(id) != now.cf.dxfs.get(id)) {
+                    return false;
+                }
+                if unchanged { continue; }
+                // Statistics are shared by *all* areas, even those outside the sorted records.
+                if matches!(rule.kind, CfKind::Top { .. } | CfKind::Avg { .. } | CfKind::Dup { .. }
+                    | CfKind::Scale { .. } | CfKind::Bar { .. } | CfKind::IconSet { .. })
+                    && (!old.same_cells_in(now, &block.ranges, false)
+                        || !old.same_cells_in(now, &block.ranges, true))
+                {
+                    return false;
+                }
+                let mut valid = true;
+                rule.kind.visit_formulas(|_, text| {
+                    if !valid || text.is_empty() { return; }
+                    valid = formulas.shifted(text.trim(), 0, 0).is_ok_and(|node| {
+                        let same = |offsets| same_rule_inputs(&node, offsets, self.sheet, before, live);
+                        if !matches!(rule.kind, CfKind::Expr { .. } | CfKind::CellIs { .. }) {
+                            return same((0, 0, 0, 0)); // Scale, bar and icon thresholds do not shift.
+                        }
+                        block.ranges.iter().all(|&r| keys.iter().filter_map(|k| key_span(r, k))
+                            .all(|(r1, c1, r2, c2)| r1 >= ar && c1 >= ac
+                                && same((r1 - ar, c1 - ac, r2 - ar, c2 - ac))))
+                    });
+                });
+                if !valid { return false; }
+            }
+        }
+        current.next().is_none()
+    }
+}
+
 enum PreparedChanges {
     Cells(data_tools::RowChanges),
     Room { count: usize },
@@ -1358,7 +1480,7 @@ impl SheetApp {
         let current = self.wb.sheet(pending.sheet);
         let whole_snapshot_matches = current.matches_reorder_source(&source)
             && current.dynamic_formula_declarations() == source.dynamic_formula_declarations();
-        if pending.conditional_format_gen.is_some_and(|generation| generation != self.doc_gen)
+        if !pending.color_sort_inputs_match(&self.wb, self.doc_gen)
             || pending.operation.declared_header(current, pending.rect) != pending.declared_header
             || (!whole_snapshot_matches && !current.same_sort_region(&source, pending.rect))
         {
@@ -1463,9 +1585,6 @@ impl SheetApp {
 
     fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) {
         use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
-        if !self.room_move_preserves_declarations(&draft) {
-            return;
-        }
         let Some(patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
             matches!(operation, Operation::Dedup { .. })) else {
             self.status = "数据重排超出协作事务范围，未写入".into();

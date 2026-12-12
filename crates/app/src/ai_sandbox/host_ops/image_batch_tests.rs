@@ -227,8 +227,11 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
     let mounts = photos(&env, 201);
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
 
-    // 1) Gen 6 peer equality: guest embedded image batch succeeds via ConditionalPaste,
-    //    converges on host & guest, and supports guest undo + redo!
+    // 1) A Gen 6 host still supports ConditionalPaste image batches and guest undo/redo.
+    let saved_neg = guest.net.as_ref().unwrap().protocol_negotiation();
+    guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+        sheetcore::sync::negotiate_with_current(6, 5),
+    ));
     let guest_receipt = stage(&guest, &mounts, 3)
         .into_patch()
         .commit_to_app(&mut guest)
@@ -285,12 +288,8 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
     );
     guest.wb.sheet_mut(0).protection = None;
     //    (c) Gen 5 host negotiation cleanly rejects guest embedded batch with upgrade guidance
-    let saved_neg = guest.net.as_ref().unwrap().protocol_negotiation();
     guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
-        sheetcore::sync::negotiate_with_current(
-            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-        ),
+        sheetcore::sync::negotiate_with_current(5, 4),
     ));
     let gen5_err = stage(&guest, &mounts, 1)
         .into_patch()

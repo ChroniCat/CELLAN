@@ -2783,6 +2783,31 @@ pub(crate) struct CoordEpoch {
     pub shift_seq: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct GuestTakeover {
+    // Retain only one verified shared-file baseline, with CoW cell and style pages.
+    pub(crate) saved: Vec<sheetcore::Sheet>,
+    pub(crate) intro: Vec<NetEvent>,
+    pub(crate) replacing_connection: bool,
+    // The network reader can reset its watermark to zero on a verified
+    // change of room before the UI sees Welcome. Remember local authorship
+    // separately until a save receipt covers this document.
+    pub(crate) local_metadata: AtomicBool,
+}
+
+impl GuestTakeover {
+    pub(crate) fn for_replacement(&mut self) -> Self {
+        // Reusing the room ID does not prove that a new endpoint has our edits.
+        // Never transfer queued events between connections.
+        Self {
+            saved: std::mem::take(&mut self.saved),
+            replacing_connection: true,
+            local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
+            intro: Vec::new(),
+        }
+    }
+}
+
 pub struct Net {
     pub site: u32,
     structure_seen: Mutex<StructureProgress>,
@@ -2825,7 +2850,7 @@ pub struct Net {
     // Coalesced events deferred at a UI frame boundary. Owned by the same
     // connection as the receiver so changing rooms cannot leak queued writes.
     pub(crate) frame_tail: std::collections::VecDeque<NetEvent>,
-    pub(crate) pending_takeover: Vec<NetEvent>,
+    pub(crate) takeover: GuestTakeover,
     pub hosting: bool,
     pub port: u16,
     pub addr: String,
@@ -6002,6 +6027,17 @@ impl Net {
                 })
         }
     }
+    pub(crate) fn supports_dynamic_array_tx(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_dynamic_array_tx())
+            })
+        } else {
+            self.supports_room_tx() && self.protocol_negotiation().is_some_and(|n| {
+                n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_DYNAMIC_ARRAY_TX
+            })
+        }
+    }
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
         lock_unpoison(&self.protocol_upgrade_notice).clone()
     }
@@ -6523,6 +6559,7 @@ impl Net {
             return;
         }
         let _room = lock_unpoison(&self.connected_room_id);
+        self.takeover.local_metadata.store(true, Ordering::Release);
         let cur_wm = self.last_watermark_seq.load(Ordering::Acquire);
         let _ = self.min_saved_watermark.try_update(
             Ordering::AcqRel,
@@ -6531,10 +6568,9 @@ impl Net {
         );
     }
 
-    pub(crate) fn must_keep_guest_edits(&self, dirty_layout: bool) -> bool {
+    pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {
         let _room = lock_unpoison(&self.connected_room_id);
-        let min = self.min_saved_watermark.load(Ordering::Acquire);
-        min != 0 && (dirty_layout || min > self.last_watermark_seq.load(Ordering::Acquire))
+        self.min_saved_watermark.load(Ordering::Acquire) > self.last_watermark_seq.load(Ordering::Acquire)
     }
 
     /// 远端的冻结、列宽等变更也会推进房间水位，即使本机没有待确认的编辑。
@@ -10714,7 +10750,7 @@ fn host_initialized(
         cmd: cmd_tx,
         events: evt_rx,
         frame_tail: Default::default(),
-        pending_takeover: Vec::new(),
+        takeover: Default::default(),
         hosting: true,
         port,
         addr: format!("0.0.0.0:{port}"),
@@ -11617,6 +11653,7 @@ fn join_session(
                 let mut shift_parts = 0;
                 let mut shift_seq = 0;
                 let mut room_tx_seq = 0;
+                let mut dynamic_array_tx = false;
                 let mut shift_receipt = false;
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
@@ -11978,6 +12015,7 @@ fn join_session(
                             palette_for_reader.store(caps.palette_styles, Ordering::Release);
                             let upgrade_notice = negotiation
                                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
+                            dynamic_array_tx = caps.supports_dynamic_array_tx();
                             *lock_unpoison(&protocol_negotiation_for_reader) = Some(negotiation);
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
                                 upgrade_notice.clone();
@@ -12227,6 +12265,7 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
@@ -12246,6 +12285,7 @@ fn join_session(
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
@@ -12658,7 +12698,7 @@ fn join_session(
         cmd: cmd_tx,
         events: evt_rx,
         frame_tail: Default::default(),
-        pending_takeover: Vec::new(),
+        takeover: Default::default(),
         hosting: false,
         sockets,
         port: first_port,

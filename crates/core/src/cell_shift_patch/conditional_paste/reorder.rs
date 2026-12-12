@@ -29,7 +29,7 @@ fn formula_values(sheet: &Sheet, rect: Rect) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
+fn baseline(wb: &Workbook, si: usize, rect: Rect) -> ([u8; 32], bool) {
     let sheet = wb.sheet(si);
     let (r1, c1, r2, c2) = rect;
     let inside = |p: &CellRef| (r1..=r2).contains(&p.row) && (c1..=c2).contains(&p.col);
@@ -82,6 +82,7 @@ fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
             inputs.update(&bytes);
         }
     }
+    let mut declared = false;
     for p in points {
         let pos = (p.row, p.col);
         let input = ShiftValue::read(sheet, p.row, p.col);
@@ -100,13 +101,19 @@ fn baseline(wb: &Workbook, si: usize, rect: Rect) -> [u8; 32] {
         )
         .expect("serializable cell inputs");
         inputs.update(&bytes);
+        // Keep ordinary Gen 6 digests stable. A declaration on a retained
+        // row is also part of the sort's input, even if that row never moves.
+        if sheet.is_declared_dynamic_formula(p.row, p.col) {
+            declared = true;
+            inputs.update(b"dynamic");
+        }
     }
-    inputs.finalize().into()
+    (inputs.finalize().into(), declared)
 }
 
 impl ReorderGuard {
     pub(super) fn matches(&self, wb: &Workbook, si: usize, forward: bool) -> bool {
-        baseline(wb, si, self.rect) == if forward { self.before } else { self.after }
+        baseline(wb, si, self.rect).0 == if forward { self.before } else { self.after }
     }
 }
 
@@ -120,11 +127,16 @@ impl ConditionalPastePatch {
     ) -> Option<Self> {
         let mut patch = Self::between(before, after, si, false, false)?;
         patch.carry_manual_formula_values(before, after);
+        let (prior, old_declared) = baseline(before, si, rect);
+        let (next, new_declared) = baseline(after, si, rect);
+        if old_declared || new_declared {
+            patch.declarations.get_or_insert_with(Vec::new);
+        }
         patch.reorder = Some(ReorderGuard {
             rect,
             dedup,
-            before: baseline(before, si, rect),
-            after: baseline(after, si, rect),
+            before: prior,
+            after: next,
             formula_values: formula_values(before.sheet(si), rect),
         });
         patch.wire_valid().then_some(patch)

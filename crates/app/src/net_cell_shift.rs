@@ -88,6 +88,7 @@ pub(super) struct ShiftJournal {
     used_room_tx: bool,
     used_conditional_paste: bool,
     used_reorder_tx: bool,
+    used_dynamic_array_tx: bool,
     used_table_image_sync: bool,
     used_validation_sync: bool,
     used_full_overlay_tx: bool,
@@ -247,13 +248,7 @@ impl CellShiftHost {
         conn: Option<u64>,
         revision: usize,
         requires_full_overlay: bool,
-        conditional_paste: bool,
-        reorder_tx: bool,
-        table_image_sync: bool,
-        validation_sync: bool,
-        sheet_tab_tx: bool,
-        canvas_object_tx: bool,
-        peer_eq_gen6: bool,
+        patch: &RoomTxPatch,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -262,31 +257,34 @@ impl CellShiftHost {
         if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
         }
-        if peer_eq_gen6 && !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
+        if patch.needs_dynamic_array_sync() && !roster.all_peers_have_cap(|c| c.supports_dynamic_array_tx()) {
+            return Err("房间中有旧版本客户端，请所有成员升级后再移动动态数组公式".into());
+        }
+        if patch.needs_peer_eq_gen6() && !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再执行该新版协作操作".into(),
             );
         }
-        if sheet_tab_tx && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
+        if patch.needs_sheet_tab_sync() && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
             );
         }
-        if canvas_object_tx && !roster.all_peers_have_cap(|c| c.supports_canvas_object_tx()) {
+        if patch.needs_canvas_object_sync() && !roster.all_peers_have_cap(|c| c.supports_canvas_object_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
-        if table_image_sync && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
+        if patch.needs_table_image_sync() && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
         }
-        if validation_sync && !roster.all_peers_have_cap(|c| c.supports_validation_bundle()) {
+        if patch.needs_validation_sync() && !roster.all_peers_have_cap(|c| c.supports_validation_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步数据验证".into());
         }
-        if reorder_tx && !roster.all_peers_have_cap(|c| c.supports_full_reorder_tx()) {
+        if patch.needs_record_move_sync() && !roster.all_peers_have_cap(|c| c.supports_full_reorder_tx()) {
             return Err("房间中有旧版本客户端，请升级后再执行共享数据重排".into());
         }
-        if conditional_paste && !roster.all_peers_have_cap(|c| c.supports_conditional_paste_bundle()) {
+        if matches!(patch, RoomTxPatch::ConditionalPaste(_)) && !roster.all_peers_have_cap(|c| c.supports_conditional_paste_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再粘贴条件格式".into());
         }
         if requires_full_overlay && !roster.all_peers_have_cap(|c| c.full_tx_overlay) {
@@ -859,19 +857,7 @@ impl CellShiftHost {
             {
                 return Ok(());
             }
-            self.check_room_tx(
-                site,
-                conn,
-                revision,
-                requires_full_overlay,
-                matches!(*patch, RoomTxPatch::ConditionalPaste(_)),
-                patch.needs_record_move_sync(),
-                patch.needs_table_image_sync(),
-                patch.needs_validation_sync(),
-                patch.needs_sheet_tab_sync(),
-                patch.needs_canvas_object_sync(),
-                patch.needs_peer_eq_gen6(),
-            )?;
+            self.check_room_tx(site, conn, revision, requires_full_overlay, &patch)?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
             match (phase, journal.entries.get(&(site, id))) {
@@ -912,19 +898,7 @@ impl CellShiftHost {
                 | RoomTxPatch::Subtotal(_)
         );
         let _order = lock_unpoison(&self.order);
-        self.check_room_tx(
-            site,
-            conn,
-            revision,
-            canonical_requires_full_overlay,
-            matches!(*canonical, RoomTxPatch::ConditionalPaste(_)),
-            canonical.needs_record_move_sync(),
-            canonical.needs_table_image_sync(),
-            canonical.needs_validation_sync(),
-            canonical.needs_sheet_tab_sync(),
-            canonical.needs_canvas_object_sync(),
-            canonical.needs_peer_eq_gen6(),
-        )?;
+        self.check_room_tx(site, conn, revision, canonical_requires_full_overlay, &canonical)?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
@@ -1170,6 +1144,7 @@ impl CellShiftHost {
         journal.used_table_image_sync |= canonical.needs_table_image_sync();
         journal.used_validation_sync |= canonical.needs_validation_sync();
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
+        journal.used_dynamic_array_tx |= canonical.needs_dynamic_array_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
@@ -2234,6 +2209,9 @@ impl CellShiftHost {
                 if j.used_validation_sync && !caps.validation_sync {
                     return Err("房间已使用数据验证同步，请升级客户端后加入".into());
                 }
+                if j.used_dynamic_array_tx && !caps.supports_dynamic_array_tx() {
+                    return Err("该房间已同步动态数组声明，请升级客户端后加入".into());
+                }
                 if j.used_reorder_tx && !caps.supports_full_reorder_tx() {
                     return Err("该房间已执行共享数据重排，请升级客户端后加入".into());
                 }
@@ -2554,6 +2532,9 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
+        }
+        if patch.needs_dynamic_array_sync() && !self.supports_dynamic_array_tx() {
+            return Err("协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into());
         }
         if patch.needs_peer_eq_gen6() && !self.supports_peer_eq_meta() {
             return Err(format!(

@@ -1838,10 +1838,18 @@ impl SheetApp {
         self.start_host_with_options(None, true);
     }
 
-    pub(crate) fn must_keep_guest_edits(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| !n.hosting && n.must_keep_guest_edits(
-            self.wb.dirty && self.wb.sheets.iter().any(|s| s.freeze_dirty || s.layout_dirty || s.page_dirty),
-        ))
+    fn has_unsent_or_unconfirmed_guest_edits(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.hosting
+            && (n.has_unconfirmed_guest_edits() || !self.doc.collab.outbox.is_empty()))
+    }
+
+    fn cannot_verify_guest_replacement(&self, successor: &str) -> bool {
+        let Some(n) = self.net.as_ref().filter(|n| !n.hosting) else { return false };
+        // Only a known shared file and room can be checked against the
+        // successor's full snapshot before replacing unsaved contents.
+        self.wb.dirty && (!self.is_shared_client_source() || self.doc.collab.in_snapshot
+            || successor.is_empty() || self.doc.collab.shift_intro.room_id.is_empty()
+            || n.connected_room_id() != self.doc.collab.shift_intro.room_id)
     }
 
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
@@ -1853,7 +1861,7 @@ impl SheetApp {
             return;
         }
         // 接任者可能使用另一地址。更换整个网络连接前同样要检查旧连接的未确认修改。
-        if self.must_keep_guest_edits() {
+        if self.has_unsent_or_unconfirmed_guest_edits() {
             self.set_status_warn(net::UNCONFIRMED_TAKEOVER);
             return;
         }
@@ -1863,6 +1871,10 @@ impl SheetApp {
         {
             self.dialogs.collab_chart_app.join_addr = info.host.clone();
             self.handle_protocol_mismatch_rejection(reason);
+            return;
+        }
+        if self.cannot_verify_guest_replacement(&info.session) {
+            self.set_status_warn(net::UNCONFIRMED_TAKEOVER);
             return;
         }
         let who = if info.user.is_empty() { info.machine.clone() } else { info.user.clone() };
@@ -1908,6 +1920,9 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
+                if let Some(prior) = self.net.as_mut() {
+                    n.takeover = prior.takeover.for_replacement();
+                }
                 self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
@@ -2556,21 +2571,24 @@ impl SheetApp {
         // 且文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入；
         // 有未保存本地修改时保留原标签并在新标签接收快照，绝不覆盖用户编辑。
         let has_unsynced_local_edits = self.wb.dirty && self.net.is_none();
-        let same_shared_doc =
-            !force_new_tab && source.is_some() && !has_unsynced_local_edits && self.net.is_none();
-        // 仅当当前标签是已断线的访客且重连到同一个原宿主地址时才就地重连；
-        // 已在线访客或指向其他宿主时必须开新标签，绝不覆盖或挤掉原协作会话！
+        // 断线访客既可重连原地址，也可通过同一共享文件的占用卡核对接任者的新地址。
+        let shared_reconnect = self.is_shared_client_source() && matching_lock.is_some();
         let reconnecting_guest = !force_new_tab
             && !is_invite_link
             && !self.workspace.show_start
             && self.doc.collab.room_lost
             && self.net.as_ref().is_some_and(|n| {
-                !n.hosting
-                    && n.addr
+                !n.hosting && (shared_reconnect || n.addr
                         .split(',')
-                        .any(|a| a.trim().eq_ignore_ascii_case(&addr))
+                        .any(|a| a.trim().eq_ignore_ascii_case(&addr)))
             });
-        if reconnecting_guest && self.must_keep_guest_edits() {
+        let same_shared_doc = !force_new_tab && source.is_some() && !has_unsynced_local_edits
+            && (self.net.is_none() || (reconnecting_guest && shared_reconnect));
+        if reconnecting_guest && (self.has_unsent_or_unconfirmed_guest_edits()
+            || self.cannot_verify_guest_replacement(
+                matching_lock.as_ref().map_or("", |info| info.session.as_str()),
+            ))
+        {
             self.set_status_warn(net::UNCONFIRMED_TAKEOVER);
             return;
         }
@@ -2681,6 +2699,9 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
+                if same_shared_doc && let Some(prior) = self.net.as_mut() {
+                    n.takeover = prior.takeover.for_replacement();
+                }
                 self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.status = format!("正在后台连接 {addr} …");

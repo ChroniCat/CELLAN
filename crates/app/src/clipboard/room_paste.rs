@@ -73,23 +73,6 @@ impl SheetApp {
         self.submit_room_paste_to_cells(original, cut, rich_edit, badge, [])
     }
 
-    /// The room patch carries values and formulas but no explicit array
-    /// declarations. Replacing a declared formula clears its flag, even if
-    /// both endpoints were declared. A move can rewrite other sheets too.
-    pub(crate) fn room_move_preserves_declarations(&mut self, draft: &Workbook) -> bool {
-        let lost = self.wb.sheets.iter().zip(&draft.sheets).any(|(before, after)| {
-            let declarations = before.dynamic_formula_declarations();
-            declarations != after.dynamic_formula_declarations()
-                || declarations.iter().any(|k| {
-                    before.formula_of(k.row, k.col) != after.formula_of(k.row, k.col)
-                })
-        });
-        if lost {
-            self.status = "本次协作操作无法保留动态数组声明，未写入。请在本地副本中操作。".into();
-        }
-        !lost
-    }
-
     pub(super) fn submit_room_paste_to_cells(
         &mut self,
         original: Workbook,
@@ -105,9 +88,6 @@ impl SheetApp {
         };
         if !net.supports_conditional_paste() {
             self.status = "协作主持人版本较旧，请升级后再执行此编辑".into();
-            return false;
-        }
-        if cut && !self.room_move_preserves_declarations(&draft) {
             return false;
         }
         let Some(p) = ConditionalPastePatch::between_with_cut_targets(
@@ -141,9 +121,6 @@ impl SheetApp {
             self.status = "协作会话已关闭，源与目标已保留".into();
             return false;
         }
-        if !self.room_move_preserves_declarations(&draft) {
-            return false;
-        }
         let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, true, false, keys,
         ) else {
@@ -174,6 +151,10 @@ impl SheetApp {
         };
         if !net.supports_conditional_paste() {
             self.status = "协作主持人版本较旧，请升级后重试".into();
+            return false;
+        }
+        if patch.needs_dynamic_array_sync() && !net.supports_dynamic_array_tx() {
+            self.status = "协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into();
             return false;
         }
         if self

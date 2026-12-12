@@ -210,18 +210,21 @@ fn room_sort_rejects_unrepresentable_dynamic_changes_but_allows_independent_sort
                 sh.set(row, 3, Cell { value: Value::Number(2. - f64::from(row)), formula: None });
             }
         });
-        host.workspace.show_start = false;
-        host.workspace.has_open_workbook = true;
-        host.sel = (0, 0);
-        host.sel_end = (1, 1);
-        let before = (host.undo.depth(), host.doc_gen, host.wb.dirty);
-        host.ribbon_action("SortAscending", &ctx);
-        assert!(host.status.contains("动态数组"), "{}", host.status);
-        assert!(!host.net.as_ref().unwrap().pending_structure());
-        assert_eq!((host.undo.depth(), host.doc_gen, host.wb.dirty), before);
-        host.sel = (0, 3);
-        host.sel_end = (1, 3);
-        host.ribbon_action("SortAscending", &ctx);
+        guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+            sheetcore::sync::negotiate_with_current(6, 5),
+        ));
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.sel = (0, 0);
+        guest.sel_end = (1, 1);
+        let before = (guest.undo.depth(), guest.doc_gen, guest.wb.dirty);
+        guest.ribbon_action("SortAscending", &ctx);
+        assert!(guest.status.contains("动态数组"), "{}", guest.status);
+        assert!(!guest.net.as_ref().unwrap().pending_structure());
+        assert_eq!((guest.undo.depth(), guest.doc_gen, guest.wb.dirty), before);
+        guest.sel = (0, 3);
+        guest.sel_end = (1, 3);
+        guest.ribbon_action("SortAscending", &ctx);
         until(&mut host, &mut guest, |h, g| [h, g].iter().all(|a| {
             a.wb.sheet(0).value(0, 3) == Value::Number(1.)
         }));
@@ -232,6 +235,57 @@ fn room_sort_rejects_unrepresentable_dynamic_changes_but_allows_independent_sort
         }
         assert!(host.wb.sheet(0).is_declared_dynamic_formula(0, 1));
         assert_eq!(host.wb.sheet(0).is_declared_dynamic_formula(1, 1), both_declared);
+    }
+}
+
+#[test]
+fn room_sort_dynamic_inputs_survive_guest_history_late_join_and_save() {
+    let env = TestEnv::new("room-sort-gen7");
+    let ctx = eframe::egui::Context::default();
+    for both in [false, true] {
+        let baseline = |book: &mut sheetcore::Workbook| {
+            for row in 0..2 {
+                let formula = if both && row == 1 { "=2+0" } else { "=1+1" };
+                book.sheet_mut(0).set_with_dynamic_declaration(
+                    row, 1, Cell { value: Value::Number(2.), formula: Some(formula.into()) },
+                    row == 0 || both,
+                );
+            }
+        };
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+        let matches = |wb: &sheetcore::Workbook, sorted: bool| {
+            let sh = wb.sheet(0);
+            (0..2).all(|row| {
+                let original = if sorted { 1 - row } else { row };
+                let expected = if both && original == 1 { "2+0" } else { "1+1" };
+                sh.value(row, 0) == Value::Number(2. - f64::from(original))
+                    && sh.is_declared_dynamic_formula(row, 1) == (both || original == 0)
+                    && sh.formula_of(row, 1).is_some_and(|f| f.trim_start_matches('=') == expected)
+            })
+        };
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.sel = (0, 0);
+        guest.sel_end = (1, 1);
+        guest.ribbon_action("SortAscending", &ctx);
+        until(&mut host, &mut guest, |h, g| matches(&h.wb, true) && matches(&g.wb, true));
+        for redo in [false, true] {
+            guest.do_undo(redo);
+            until(&mut host, &mut guest, |h, g| matches(&h.wb, redo) && matches(&g.wb, redo));
+        }
+        let mut late = SheetApp::new_with_context(&ctx, None);
+        baseline(&mut late.wb);
+        late.wb.path = Some(env.path("late-gen7.xlsx"));
+        let port = host.net.as_ref().unwrap().addr.rsplit(':').next().unwrap();
+        late.net = Some(crate::net::join(
+            3, "late".into(), "doc".into(), &format!("127.0.0.1:{port}"), "sort".into(),
+        ).unwrap());
+        late.doc.collab.peer = Some(sheetcore::sync::Peer::new(3));
+        late.undo.set_site(3);
+        until(&mut host, &mut late, |_, l| l.doc.collab.joined_doc && !l.doc.collab.in_snapshot && matches(&l.wb, true));
+        let path = env.path("room-sort-gen7.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &host.wb).unwrap();
+        assert!(matches(&sheetcore::xlsx::load(&path).unwrap(), true));
     }
 }
 
@@ -403,6 +457,133 @@ fn conditional_color_sort_rejects_first_rule_added_while_pending() {
 }
 
 #[test]
+fn conditional_color_sort_rebases_independent_edits_and_preserves_them_on_undo() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let _env = TestEnv::new("sort-independent-color-edits");
+    let ctx = eframe::egui::Context::default();
+    let last = (ASYNC_REORDER_CELLS / 4) as u32;
+    let red = [230, 10, 20];
+    let number = |n| Cell { value: Value::Number(n), formula: None };
+    for mode in [4, 5] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(Sheet::new("Limit"));
+        app.wb.sheet_mut(1).set(0, 0, number(8.));
+        let mut style = sheetcore::style::CellStyle::default();
+        style.fill = Some(red);
+        let id = app.wb.styles.intern(style);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(2.));
+        sh.set(1, 0, number(9.));
+        set_text(sh, last, 3, "Tail".into());
+        if mode == 4 {
+            sh.set_style(1, 0, id);
+        } else {
+            sh.cf.dxfs.push(Dxf { color: Some(red), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 0)],
+                rules: vec![CfRule {
+                    priority: 1, stop: true,
+                    kind: CfKind::Expr { formula: "A1>Limit!$A$1".into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+        }
+        app.sel = (0, 0);
+        app.sel_end = (last, 3);
+        app.run_sort(&crate::DataDlg {
+            keys: vec![(0, true, true)], sort_mode: mode, sort_color_rgb: Some(red),
+            ..Default::default()
+        });
+        assert!(app.tasks.reorder.is_some(), "{}", app.status);
+        // Both edits share a row with the key or threshold but neither is read by the rule.
+        for (sheet, col) in [(0, 5), (1, 1)] {
+            assert!(app.switch_sheet_view(sheet));
+            app.sel = (0, col);
+            app.sel_end = app.sel;
+            app.begin_edit(Some("44".into()));
+            assert!(app.commit_edit(None));
+        }
+        let edits = app.undo.depth().0;
+        wait_for_sort(&mut app);
+        let verify = |app: &SheetApp, first: f64| {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(first), "mode={mode} {}", app.status);
+            assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(44.));
+            assert_eq!(app.wb.sheet(1).value(0, 1), Value::Number(44.));
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(8.));
+        };
+        verify(&app, 9.);
+        assert_eq!(app.undo.depth().0, edits + 1);
+        app.ribbon_action("Undo", &ctx);
+        verify(&app, 2.);
+        app.ribbon_action("Redo", &ctx);
+        verify(&app, 9.);
+    }
+}
+
+#[test]
+fn conditional_icon_sort_distinguishes_recalculated_stats_from_unrelated_edits() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Cfvo, CfvoKind};
+    let _env = TestEnv::new("sort-icon-stats");
+    let ctx = eframe::egui::Context::default();
+    let last = (ASYNC_REORDER_CELLS / 4) as u32;
+    for recalculate in [true, false] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let sh = app.wb.sheet_mut(0);
+        for (row, value) in [(0, 2.), (1, 9.)] {
+            sh.set(row, 0, Cell { value: Value::Number(value), formula: None });
+        }
+        set_text(sh, last, 3, "Tail".into());
+        // F1 belongs to the same icon scale, but lies outside the sort rectangle.
+        sh.set(0, 5, Cell {
+            value: Value::Number(3.), formula: recalculate.then(|| "=100".into()),
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 1, 0), (0, 5, 0, 5)],
+            rules: vec![CfRule {
+                priority: 1, stop: false,
+                kind: CfKind::IconSet {
+                    set: "3Arrows".into(), reverse: false, show_value: true,
+                    thresholds: vec![Cfvo::min(), Cfvo::new(CfvoKind::Percent, 40.), Cfvo::new(CfvoKind::Percent, 80.)],
+                },
+            }],
+            pivot: false,
+        });
+        app.sel = (0, 0);
+        app.sel_end = (last, 3);
+        app.run_sort(&crate::DataDlg {
+            keys: vec![(0, true, true)], sort_mode: 6, sort_icon: Some(("3Arrows".into(), 2)),
+            ..Default::default()
+        });
+        assert!(app.tasks.reorder.is_some(), "{}", app.status);
+        if recalculate {
+            // Cache-only recalculation can change the icon without an authored edit.
+            sheetcore::formula::recalc_all(&mut app.wb);
+            assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(100.));
+        } else {
+            app.sel = (0, 6);
+            app.sel_end = app.sel;
+            app.begin_edit(Some("100".into()));
+            assert!(app.commit_edit(None));
+        }
+        let state = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+        wait_for_sort(&mut app);
+        if recalculate {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(2.));
+            assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(100.));
+            assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), state);
+        } else {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(9.));
+            assert_eq!(app.wb.sheet(0).value(0, 6), Value::Number(100.));
+            assert_eq!(app.undo.depth().0, state.0.0 + 1);
+        }
+    }
+}
+
+#[test]
 fn conditional_color_sort_rejects_changed_cross_sheet_threshold() {
     use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
     let _env = TestEnv::new("sort-cross-sheet-threshold");
@@ -548,30 +729,103 @@ fn room_cut_and_drag_keep_source_when_a_dynamic_dependent_cannot_be_rewritten() 
                 0, 0, Cell { value: Value::Number(1.), formula: Some("=Sheet1!A2".into()) }, true,
             );
         });
-        host.sel = (1, 0);
-        host.sel_end = host.sel;
-        let before = (host.undo.depth(), host.doc_gen, host.wb.dirty);
+        guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+            sheetcore::sync::negotiate_with_current(6, 5),
+        ));
+        guest.sel = (1, 0);
+        guest.sel_end = guest.sel;
+        let before = (guest.undo.depth(), guest.doc_gen, guest.wb.dirty);
         if cut {
             crate::clear_test_clipboard();
-            host.clip_copy(true, &eframe::egui::Context::default());
-            let stamp = host.clipboard.clip_stamp.clone();
-            host.sel = (2, 1);
-            host.sel_end = host.sel;
-            host.clip_paste(false, stamp);
+            guest.clip_copy(true, &eframe::egui::Context::default());
+            let stamp = guest.clipboard.clip_stamp.clone();
+            guest.sel = (2, 1);
+            guest.sel_end = guest.sel;
+            guest.clip_paste(false, stamp);
             crate::clear_test_clipboard();
         } else {
-            host.move_selection_by(1, 1);
+            guest.move_selection_by(1, 1);
         }
-        assert!(host.status.contains("动态数组"), "cut={cut}, {}", host.status);
-        assert!(!host.net.as_ref().unwrap().pending_structure());
-        assert_eq!((host.undo.depth(), host.doc_gen, host.wb.dirty), before);
-        guest.poll_net();
+        assert!(guest.status.contains("动态数组"), "cut={cut}, {}", guest.status);
+        assert!(!guest.net.as_ref().unwrap().pending_structure());
+        assert_eq!((guest.undo.depth(), guest.doc_gen, guest.wb.dirty), before);
+        host.poll_net();
         for app in [&host, &guest] {
             assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.));
             assert_eq!(app.wb.sheet(0).value(2, 1), Value::Empty);
             assert_eq!(app.wb.sheet(1).formula_of(0, 0), Some("=Sheet1!A2"));
         }
         assert!(host.wb.sheet(1).is_declared_dynamic_formula(0, 0));
+    }
+}
+
+#[test]
+fn room_cut_and_drag_rewrite_foreign_dynamic_formula_with_history_and_reopen() {
+    let env = TestEnv::new("room-move-gen7");
+    for cut in [true, false] {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets.push(Sheet::new("Summary"));
+            wb.sheet_mut(1).set_with_dynamic_declaration(
+                0, 0, Cell { value: Value::Number(1.), formula: Some("=Sheet1!A2".into()) }, true,
+            );
+        });
+        let matches = |wb: &sheetcore::Workbook, moved: bool| {
+            let (r, c, input) = if moved { (2, 1, "Sheet1!B3") } else { (1, 0, "Sheet1!A2") };
+            wb.sheet(0).value(r, c) == Value::Number(1.)
+                && wb.sheet(0).value(3 - r, 1 - c) == Value::Empty
+                && wb.sheet(1).is_declared_dynamic_formula(0, 0)
+                && wb.sheet(1).formula_of(0, 0).is_some_and(|f| f.trim_start_matches('=') == input)
+        };
+        guest.sel = (1, 0);
+        guest.sel_end = guest.sel;
+        if cut {
+            crate::clear_test_clipboard();
+            guest.clip_copy(true, &eframe::egui::Context::default());
+            let stamp = guest.clipboard.clip_stamp.clone();
+            guest.sel = (2, 1);
+            guest.sel_end = guest.sel;
+            guest.clip_paste(false, stamp);
+            crate::clear_test_clipboard();
+        } else {
+            guest.move_selection_by(1, 1);
+        }
+        until(&mut host, &mut guest, |h, g| matches(&h.wb, true) && matches(&g.wb, true));
+        for redo in [false, true] {
+            guest.do_undo(redo);
+            until(&mut host, &mut guest, |h, g| matches(&h.wb, redo) && matches(&g.wb, redo));
+        }
+        let path = env.path("room-move-gen7.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &host.wb).unwrap();
+        assert!(matches(&sheetcore::xlsx::load(&path).unwrap(), true));
+    }
+}
+
+#[test]
+fn room_drag_dynamic_spill_moves_only_authored_inputs_through_undo_and_redo() {
+    let env = TestEnv::new("room-drag-spill");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheet_mut(0).set_with_dynamic_declaration(
+            0, 1, Cell { value: Value::Empty, formula: Some("=SEQUENCE(3,1)".into()) }, true,
+        );
+        sheetcore::formula::recalc_all_force(wb);
+    });
+    let complete = |app: &SheetApp, col: u32| {
+        let sh = app.wb.sheet(0);
+        sh.is_declared_dynamic_formula(0, col)
+            && (0..3).all(|row| {
+                sh.value(row, col) == Value::Number(f64::from(row) + 1.)
+                    && sh.value(row, 5 - col) == Value::Empty
+                    && (row == 0 || (sh.authored_input(row, col).is_none()
+                        && sh.spilled.contains(&sheetcore::CellRef::new(row, col))))
+            })
+    };
+    guest.sel = (0, 1);
+    guest.sel_end = (2, 1);
+    guest.move_selection_by(0, 3);
+    until(&mut host, &mut guest, |h, g| complete(h, 4) && complete(g, 4));
+    for (redo, col) in [(false, 1), (true, 4)] {
+        guest.do_undo(redo);
+        until(&mut host, &mut guest, |h, g| complete(h, col) && complete(g, col));
     }
 }
 

@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 2 of CELLAN Full Peer Equality
-//! (Host == Guest) in Protocol Gen 6 (`PROTOCOL_GEN_CURRENT = 6`, `MIN_SUPPORTED = 5`):
+//! (Host == Guest) introduced in Gen 6, exercised across Gen 7 and Gen 6.
 //! - Full Collaborative Excel Tables (`RoomTxPatch::Table`):
 //!   - `make_table` (host + guest equal, concurrent non-overlapping `Table{n}` canonicalization)
 //!   - `apply_table_theme` (atomic create+theme+cell styles & re-theme + Undo/Redo + `.xlsx` roundtrip)
@@ -12,7 +12,7 @@
 //!   - Multi-interval blank row delete (`delete_blank_rows`) for Guest == Host
 //!   - Active lease fencing, `ProtOp::DeleteRows`, `coord_ack_seq`, delegated-save coverage
 //!   - `CollabOutbox` multi-interval coordinate rebasing & offline 1-step Undo/Redo
-//! - Gen 6 <-> Gen 5 interop gating & late Gen 5 denial + late Gen 6 overlay catch-up
+//! - Gen 7 <-> Gen 6 interop gating, late Gen 5 denial and overlay catch-up
 //! - Final zero-host-only functional restriction sweep.
 
 use std::io::{BufRead, BufReader, Write};
@@ -147,10 +147,12 @@ fn connect_room(
     (host, guest, port)
 }
 
-fn handshake_gen5(
+fn handshake_peer(
     port: u16,
     doc_title: &str,
     site: u32,
+    generation: u16,
+    room_tx: bool,
 ) -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
     let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -165,13 +167,12 @@ fn handshake_gen5(
     let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
     let rk = sheetcore::wire::RoomKey::derive("b2pw", &room_salt);
     let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
-    let gen5 = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
     let hello = json!({
-        "t": "Hello", "site": site, "name": format!("Gen5Peer{site}"), "doc": doc_title,
-        "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g5-b2-{site}"),
-        "protocol_gen": gen5,
-        "min_protocol_gen": gen5 - 1,
-        "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+        "t": "Hello", "site": site, "name": format!("Gen{generation}Peer{site}"), "doc": doc_title,
+        "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g{generation}-b2-{site}"),
+        "protocol_gen": generation,
+        "min_protocol_gen": generation - 1,
+        "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": room_tx,
         "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
         "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
         "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
@@ -1129,7 +1130,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
         jh.join().unwrap()
     };
 
-    // Room 1: Table gating while Gen 5 peer online -> succeeds after leave -> late Gen 5 denied!
+    // Room 1 has a full Gen 6 peer and a Gen 6 peer without RoomTx.
     let mut wb1 = Workbook::new_blank();
     {
         let sh = &mut wb1.sheets[0];
@@ -1143,26 +1144,33 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     }
     let (mut host, mut guest6, port1) = connect_room(wb1, "b2-interop-1.xlsx", None);
 
-    let (gen5_s, _sess, welcome) = wait_hs(
+    let (_gen6_stream, _, full) = wait_hs(
         &mut host,
         &mut guest6,
-        std::thread::spawn(move || handshake_gen5(port1, "b2-interop-1.xlsx", 3)),
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 6, 6, true)),
     );
-    assert_eq!(welcome["t"], "Welcome", "Gen 5 peer joins cleanly: {welcome}");
+    assert_eq!(full["t"], "Welcome", "{full}");
+    assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
+    let (limited_stream, _sess, welcome) = wait_hs(
+        &mut host,
+        &mut guest6,
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 3, 6, false)),
+    );
+    assert_eq!(welcome["t"], "Welcome", "limited Gen 6 peer joins cleanly: {welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host disables peer_eq_meta while Gen 5 peer online",
+        "host disables peer_eq_meta while limited Gen 6 peer online",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
 
-    // While Gen 5 peer is online: both Table AND DeleteRowIntervals are cleanly gated!
+    // While limited Gen 6 peer is online: both Table AND DeleteRowIntervals are cleanly gated!
     host.sel = (0, 0);
     host.sel_end = (1, 1);
     host.make_table();
     assert!(
         host.status.contains("升级"),
-        "expected Gen 5 upgrade guidance on host make_table: {}",
+        "expected upgrade guidance on host make_table: {}",
         host.status
     );
     assert!(host.wb.sheet(0).tables.is_empty());
@@ -1173,7 +1181,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "guest make_table rejected while Gen 5 peer online",
+        "guest make_table rejected while limited Gen 6 peer online",
         |p| p[1].status.contains("升级"),
     );
     assert!(host.wb.sheet(0).tables.is_empty());
@@ -1184,17 +1192,17 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     host.delete_empty_rows_in_sel();
     assert!(
         host.status.contains("升级"),
-        "expected Gen 5 upgrade guidance on host multi-interval delete: {}",
+        "expected upgrade guidance on host multi-interval delete: {}",
         host.status
     );
     assert_eq!(host.wb.sheet(0).value(6, 0), Value::Text("End".into()));
 
-    // Gen 5 peer leaves -> Table commits & latches used_table_tx -> late Gen 5 denied!
-    drop(gen5_s);
+    // limited Gen 6 peer leaves -> Table commits & latches used_table_tx -> late Gen 5 denied!
+    drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host re-enables Gen 6 after Gen 5 peer leaves",
+        "host re-enables Gen 6 after limited Gen 6 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
     guest6.sel = (0, 0);
@@ -1203,13 +1211,20 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     poll_until(
         &mut [&mut host, &mut guest6],
         8000,
-        "guest make_table commits after Gen 5 peer leaves",
+        "guest make_table commits after limited Gen 6 peer leaves",
         |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
     );
+    let (_, _, limited1) = wait_hs(
+        &mut host,
+        &mut guest6,
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 5, 6, false)),
+    );
+    assert_eq!(limited1["t"], "Denied", "{limited1}");
+    assert!(limited1["reason"].as_str().unwrap_or("").contains("升级客户端"));
     let (_late_s, _late_sess, denied1) = wait_hs(
         &mut host,
         &mut guest6,
-        std::thread::spawn(move || handshake_gen5(port1, "b2-interop-1.xlsx", 4)),
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 4, 5, true)),
     );
     assert_eq!(denied1["t"], "Denied", "late Gen 5 must be denied after Table tx: {denied1}");
     assert!(
@@ -1220,7 +1235,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     host.leave_session();
 
     // Room 2: DeleteRowIntervals latches used_delete_row_intervals_tx -> late Gen 5 denied,
-    //         while late Gen 6 peer joins with exact overlay state!
+    //         while a late Gen 6 peer can join and a current client gets the exact overlay state.
     let mut wb2 = Workbook::new_blank();
     {
         let sh = &mut wb2.sheets[0];
@@ -1244,7 +1259,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     let (_late_s2, _late_sess2, denied2) = wait_hs(
         &mut host2,
         &mut guest2,
-        std::thread::spawn(move || handshake_gen5(port2, "b2-interop-2.xlsx", 5)),
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 5, 5, true)),
     );
     assert_eq!(
         denied2["t"], "Denied",
@@ -1255,7 +1270,21 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
         "expected upgrade message: {denied2}"
     );
 
-    // Late Gen 6 peer joins and catches up via fresh overlay!
+    let (_, _, limited2) = wait_hs(
+        &mut host2,
+        &mut guest2,
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 7, 6, false)),
+    );
+    assert_eq!(limited2["t"], "Denied", "{limited2}");
+    assert!(limited2["reason"].as_str().unwrap_or("").contains("升级客户端"));
+    let (_late_gen6, _, supported) = wait_hs(
+        &mut host2,
+        &mut guest2,
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 8, 6, true)),
+    );
+    assert_eq!(supported["t"], "Welcome", "{supported}");
+
+    // A current client also receives the exact post-delete state through a fresh overlay.
     let mut late6 = make_app(Workbook::new_blank(), "LateGen6");
     late6.net = Some(
         net::join(
@@ -1265,7 +1294,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
             &format!("127.0.0.1:{port2}"),
             "b2pw".into(),
         )
-        .expect("late Gen 6 join"),
+        .expect("late join"),
     );
     late6.doc.collab.peer = Some(Peer::new(6));
     late6.doc.collab.in_snapshot = true;
@@ -1273,7 +1302,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     poll_until(
         &mut [&mut host2, &mut guest2, &mut late6],
         8000,
-        "late Gen 6 peer receives exact post-delete state",
+        "late peer receives exact post-delete state",
         |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
     );
     assert_eq!(late6.wb.sheet(0).value(0, 0), Value::Text("Top".into()));
@@ -1288,9 +1317,9 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
 
 #[test]
 fn b2_zero_host_only_functional_edit_restrictions_sweep() {
-    // 1. Protocol & overlay version invariants remain pinned in Gen 6 release train.
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 6);
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 5);
+    // 1. Protocol generation advances independently from the overlay format.
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 7);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 6);
     assert_eq!(
         sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION,
         1
