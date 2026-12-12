@@ -2686,6 +2686,9 @@ pub(crate) fn error_marks_fingerprint(marks: &std::collections::HashSet<(u32, u3
     (marks.len(), acc)
 }
 
+#[cfg(all(test, windows))]
+mod workbook_cycle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4206,7 +4209,7 @@ mod tests {
         );
     }
 
-    fn render_tab_frame(app: &mut SheetApp, ctx: &egui::Context) {
+    pub(super) fn render_tab_frame(app: &mut SheetApp, ctx: &egui::Context) {
         app.refresh_diagnostics(ctx);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0))),
