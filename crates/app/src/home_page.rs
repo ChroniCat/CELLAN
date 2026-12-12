@@ -1,7 +1,7 @@
 //! 启动主页（开始页）独立窄接口 UI 模块（M2-3a）。
 //!
 //! 遵循 `HomePageCtx<'_> -> Vec<HomePageAction>` 动作返回模式：
-//! - 仅读取窗口状态、搜索词、最近打开缓存与缩略图缓存；
+//! - 读取最近文件、恢复数量与打开标签的协作状态，保留搜索词与缩略图缓存；
 //! - 所有打开文档、模板新建、最近记录固定/移除/清理与面板跳转均通过 [`HomePageAction`] 返回给调用方派发；
 //! - 本模块生产代码对顶层应用结构体完全不可见（0 反向耦合）。
 
@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 
+use crate::collab_session::TabCollabBadge;
+use crate::i18n::pick;
 use crate::ui_icons::{self, Icon};
 use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, update};
 
@@ -17,21 +19,31 @@ pub(crate) enum HomePageAction {
     OpenAbout,
     OpenOptions,
     OpenBackupCenter,
+    ReviewDrafts,
     TogglePin(PathBuf),
     RemoveRecent(PathBuf),
     PruneMissingRecent,
     OpenAiFromHome,
     OpenMembersFromHome,
     ReturnToWorkbook,
+    ResumeSession(u64),
     OpenRecent(PathBuf),
     CreateFromTemplate(usize),
     OpenDialog,
+}
+
+/// 来自已打开的标签。只保留显示信息与重新定位所需的文档标识。
+pub(crate) struct HomeSession {
+    pub(crate) uid: u64,
+    pub(crate) title: String,
+    pub(crate) badge: TabCollabBadge,
 }
 
 pub(crate) struct HomePageCtx<'a> {
     pub(crate) has_open_workbook: bool,
     pub(crate) modal_blocking_escape: bool,
     pub(crate) crash_draft_count: usize,
+    pub(crate) sessions: &'a [HomeSession],
     pub(crate) home_query: &'a mut String,
     pub(crate) recent_entries: &'a [HomeRecentEntry],
     pub(crate) home_thumbs: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -47,7 +59,7 @@ pub(crate) fn home_rail_width(window_width: f32) -> f32 {
     }
 }
 
-/// 首页：通顶侧栏 + 四宫格快捷入口卡片 + 自适应全高「最近打开」列表。
+/// 首页优先显示最近记录，模板库由左侧导航进入。
 pub(crate) fn show_home_page(ui: &mut egui::Ui, ctx: &mut HomePageCtx<'_>) -> Vec<HomePageAction> {
     let rect = ui.max_rect();
     // At very high OS scaling, even the compact layout needs vertical scrolling.
@@ -83,17 +95,8 @@ fn draw_home_page(
     // 主区不透明铺底，左侧导航栏在 Win11 Mica 激活时使用半透明云母材质底色以透出桌面材质。
     p.rect_filled(main, 0.0, pal.page_bg);
     p.rect_filled(rail, 0.0, pal.rail_bg_mica(mica_active));
-    let mut open_wanted: Option<PathBuf> = None;
-    let mut pin_wanted: Option<PathBuf> = None;
-    let mut remove_wanted: Option<PathBuf> = None;
-    let mut prune_wanted = false;
-    let mut new_blank = false;
-    let mut pick = false;
-    let mut return_to_wb = false;
+    let mut action = None;
     let mut new_template: Option<usize> = None;
-    let mut open_about = false;
-    let mut open_options = false;
-    let mut open_backup_center = false;
 
     let view_id = egui::Id::new("home_page_view_mode");
     let mut view_mode: u8 = ui.ctx().data(|d| d.get_temp::<u8>(view_id).unwrap_or(0));
@@ -105,11 +108,17 @@ fn draw_home_page(
             }
         }
     }
-    if !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let search_id = egui::Id::new("home_search");
+    if !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && !ui_kit::text_edit_ime_busy(ui.ctx(), search_id)
+        && !ui_kit::text_edit_context_menu_open(ui.ctx(), search_id)
+    {
         if view_mode == 1 {
             view_mode = 0;
-        } else if ctx.has_open_workbook && ctx.home_query.is_empty() {
-            return_to_wb = true;
+        } else if !ctx.home_query.is_empty() {
+            ctx.home_query.clear();
+        } else if ctx.has_open_workbook {
+            action = Some(HomePageAction::ReturnToWorkbook);
         }
     }
 
@@ -129,8 +138,10 @@ fn draw_home_page(
         (crate::i18n::pick("模板库", "Templates"), 5),
         (crate::i18n::pick("备份中心", "Backup Center"), 6),
     ];
-    let mut open_ai_from_home = false;
-    let mut open_members_from_home = false;
+    // 为底部设置和版本预留空间。高缩放下还有「返回当前表格」时也不能重叠。
+    let rows = if ctx.has_open_workbook { 6.0 } else { 5.0 };
+    let extra = if ctx.has_open_workbook { 18.0 } else { 0.0 };
+    let step = ((rail.height() - 116.0 - extra) / rows).clamp(31.0, 42.0);
     let mut y = rail.top() + 14.0;
     let is_hc = pal.theme == theme::AppTheme::HighContrast;
     let rail_pad = if mini_rail { 8.0 } else { 12.0 };
@@ -147,7 +158,7 @@ fn draw_home_page(
     for (label, kind) in items {
         let row = Rect::from_min_size(
             egui::pos2(rail.left() + rail_pad, y),
-            Vec2::new(rail_w - rail_pad * 2.0, 38.0),
+            Vec2::new(rail_w - rail_pad * 2.0, step - 4.0),
         );
         let r = ui.interact(row, egui::Id::new(("home_nav", kind)), Sense::click());
         let active = (kind == 0 && view_mode == 0) || (kind == 5 && view_mode == 1);
@@ -216,42 +227,21 @@ fn draw_home_page(
                 selected_ink,
             );
         } else {
-            p.text(
-                egui::pos2(row.left() + 38.0, row.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(12.0),
-                pal.text,
-            );
-            if kind == 6 && ctx.crash_draft_count > 0 {
-                let badge = ctx.crash_draft_count.to_string();
-                let bw = (badge.len() as f32 * 7.0 + 10.0).max(20.0);
-                let br = Rect::from_center_size(
-                    egui::pos2(row.right() - bw * 0.5 - 8.0, row.center().y),
-                    Vec2::new(bw, 18.0),
-                );
-                p.rect_filled(br, 9.0, pal.warn_bg);
-                p.text(
-                    br.center(),
-                    Align2::CENTER_CENTER,
-                    badge,
-                    FontId::proportional(10.5),
-                    pal.warn_fg,
-                );
-            }
+            paint_fitted_label(&p, Rect::from_min_max(row.min + Vec2::new(38.0, 0.0),
+                row.max - Vec2::new(4.0, 0.0)), label, FontId::proportional(12.0), pal.text);
         }
         ui_kit::tab_focus_ring(ui, &r, row, 8.0, active);
         if r.clicked() {
             match kind {
                 0 => view_mode = 0,
-                3 => open_ai_from_home = true,
-                4 => open_members_from_home = true,
+                3 => action = Some(HomePageAction::OpenAiFromHome),
+                4 => action = Some(HomePageAction::OpenMembersFromHome),
                 5 => view_mode = 1,
-                6 => open_backup_center = true,
+                6 => action = Some(HomePageAction::OpenBackupCenter),
                 _ => {}
             }
         }
-        y += 42.0;
+        y += step;
     }
     if ctx.has_open_workbook {
         y += 6.0;
@@ -265,7 +255,7 @@ fn draw_home_page(
         y += 12.0;
         let back_card = Rect::from_min_size(
             egui::pos2(rail.left() + rail_pad, y),
-            Vec2::new(rail_w - rail_pad * 2.0, 38.0),
+            Vec2::new(rail_w - rail_pad * 2.0, step - 4.0),
         );
         let rb = ui.interact(back_card, egui::Id::new("home_nav_return"), Sense::click());
         let rb_hov = ui_kit::anim_hover(ui.ctx(), rb.id.with("hov"), rb.hovered());
@@ -300,20 +290,14 @@ fn draw_home_page(
         if mini_rail {
             rb.clone().on_hover_text(ret_lbl);
         } else {
-            ui_kit::paint_medium(
-                &p,
-                back_card.left_center() + Vec2::new(34.0, 0.0),
-                Align2::LEFT_CENTER,
-                ret_lbl,
-                12.0,
-                pal.accent,
-            );
+            paint_fitted_label(&p, Rect::from_min_max(back_card.min + Vec2::new(34.0, 0.0),
+                back_card.max - Vec2::new(4.0, 0.0)), ret_lbl, ui_kit::medium_in(ui.ctx(), 12.0), pal.accent);
         }
         ui_kit::focus_ring(ui, &rb, back_card, 8.0);
         if rb.clicked() {
-            return_to_wb = true;
+            action = Some(HomePageAction::ReturnToWorkbook);
         }
-        y += 42.0;
+        y += step;
     }
     // 左栏底部功能区：设置入口 + 关于版本卡片（固定沉底、留白舒展）
     let foot_card = Rect::from_min_size(
@@ -375,18 +359,12 @@ fn draw_home_page(
     }
     ui_kit::focus_ring(ui, &rs, settings_row, 8.0);
     if rs.clicked() {
-        open_options = true;
+        action = Some(HomePageAction::OpenOptions);
     }
 
     let rf = ui.interact(foot_card, egui::Id::new("home_rail_about"), Sense::click());
     let rf_hov = ui_kit::anim_hover(ui.ctx(), rf.id.with("hov"), rf.hovered());
-    p.rect(
-        foot_card,
-        8.0,
-        ui_kit::lerp_color(pal.page_bg, pal.card_bg, rf_hov),
-        Stroke::new(1.0_f32, pal.chrome_separator()),
-        egui::StrokeKind::Inside,
-    );
+    p.rect_filled(foot_card, 8.0, ui_kit::lerp_color(Color32::TRANSPARENT, rail_hover, rf_hov));
     if rf.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -420,7 +398,7 @@ fn draw_home_page(
     }
     ui_kit::focus_ring(ui, &rf, foot_card, 8.0);
     if rf.clicked() {
-        open_about = true;
+        action = Some(HomePageAction::OpenAbout);
     }
 
     // ---------------- 主区 ----------------
@@ -443,810 +421,697 @@ fn draw_home_page(
             view_mode = 0;
         }
     } else {
-    let query = ctx.home_query.trim().to_lowercase();
-    let filtered: Vec<&HomeRecentEntry> = ctx
-        .recent_entries
-        .iter()
-        .filter(|ent| query.is_empty() || ent.lower_haystack.contains(&query))
-        .collect();
-    let list_w = content_w;
-    let compact_cards = content_w < 760.0 || main.height() < 540.0;
-    let cols = if content_w < 520.0 { 2 } else { 4 };
-    let gap = if compact_cards { 8.0 } else { 16.0 };
-    let card_w = (content_w - (cols - 1) as f32 * gap) / cols as f32;
-    let card_h = if compact_cards { 40.0 } else { 132.0 };
-    let cards_h = if cols == 4 { card_h } else { card_h * 2.0 + gap };
-
-    p.text(
-        egui::pos2(left, top + 18.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::pick("开始使用", "Get Started"),
-        ui_kit::ui_bold_in(ui.ctx(), 20.0),
-        pal.text,
-    );
-    let cards_top = top + 44.0;
-    let quick_cards: [(usize, &str); 4] = [
-        (0, crate::i18n::pick("空白工作簿", "Blank Workbook")),
-        (1, crate::i18n::pick("打开本地文件", "Open Local File")),
-        (2, crate::i18n::pick("AI 助手", "AI Assistant")),
-        (3, crate::i18n::pick("局域网协作", "LAN Collaborate")),
-    ];
-    for (i, (kind, title)) in quick_cards.iter().enumerate() {
-        let (cx, cy) = (i % cols, i / cols);
-        let card = Rect::from_min_size(
-            egui::pos2(
-                left + cx as f32 * (card_w + gap),
-                cards_top + cy as f32 * (card_h + gap),
-            ),
-            Vec2::new(card_w, card_h),
+        let content = Rect::from_min_max(
+            egui::pos2(left, top),
+            egui::pos2(left + content_w, main.bottom() - margin),
         );
-        let id = if *kind == 0 {
-            egui::Id::new(("home_tpl", 0usize))
-        } else {
-            egui::Id::new(("home_quick", *kind))
-        };
-        let r = ui.interact(card, id, Sense::click());
-        if r.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        ui_kit::a11y_name(&r, title, true, None);
-        let card_hov = ui_kit::anim_toggle(ui.ctx(), id.with("card_hov"), r.hovered());
-        if compact_cards {
-            let icon = [Icon::NewFile, Icon::Open, Icon::AiSparkle, Icon::Share][*kind];
-            let (badge_bg, badge_ink) = quick_card_compact_accent(pal, *kind);
-            p.rect(
-                card,
-                6.0,
-                ui_kit::lerp_color(pal.card_bg, pal.hover, card_hov),
-                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, badge_ink, card_hov)),
-                egui::StrokeKind::Inside,
-            );
-            let badge_r = Rect::from_center_size(
-                card.left_center() + Vec2::new(19.0, 0.0),
-                Vec2::splat(24.0),
-            );
-            p.rect_filled(badge_r, 5.0, badge_bg);
-            ui_icons::draw_mono(
-                &p,
-                Rect::from_center_size(badge_r.center(), Vec2::splat(14.0)),
-                icon,
-                badge_ink,
-            );
-            let label = Rect::from_min_max(
-                card.min + Vec2::new(36.0, 0.0),
-                card.max - Vec2::new(6.0, 0.0),
-            );
-            paint_fitted_label(&p, label, title, ui_kit::medium_in(ui.ctx(), 12.0), pal.text);
-        } else {
-            paint_home_quick_card(&p, *kind, card, title, card_hov);
-        }
-        ui_kit::focus_ring(ui, &r, card, 6.0);
-        if r.clicked() {
-            match *kind {
-                0 => new_template = Some(0),
-                1 => pick = true,
-                2 => open_ai_from_home = true,
-                3 => open_members_from_home = true,
-                _ => {}
-            }
-        }
-    }
-
-    // ---------------- 最近打开（自适应占满页面下方剩余高度，支持滚轮浏览全部记录） ----------------
-    let cards_bottom = cards_top + cards_h;
-    let list_top = cards_bottom + if compact_cards { 12.0 } else { 20.0 };
-    let list_bottom = (rect.bottom() - margin).max(list_top + 80.0);
-    let table_card_h = list_bottom - list_top;
-
-    let list_card = Rect::from_min_size(
-        egui::pos2(left, list_top),
-        Vec2::new(list_w, table_card_h),
-    );
-    paint_home_card_shadow(&p, pal, list_card, 10.0, 0.0);
-    p.rect(
-        list_card,
-        10.0,
-        pal.card_bg,
-        Stroke::new(1.0_f32, pal.card_border),
-        egui::StrokeKind::Inside,
-    );
-
-    // 卡片一体化工具栏顶头（48px）
-    let tb_r = Rect::from_min_size(
-        egui::pos2(list_card.left() + 1.0, list_card.top() + 1.0),
-        Vec2::new(list_card.width() - 2.0, 47.0),
-    );
-    let rec_title = crate::i18n::pick("最近打开", "Recent");
-    let rec_font = ui_kit::medium_in(ui.ctx(), 14.0);
-    let rec_w = p
-        .layout_no_wrap(rec_title.to_string(), rec_font.clone(), Color32::PLACEHOLDER)
-        .size()
-        .x;
-    p.text(
-        egui::pos2(list_card.left() + 18.0, tb_r.center().y),
-        Align2::LEFT_CENTER,
-        rec_title,
-        rec_font,
-        pal.text,
-    );
-    let cnt_str = format!("{}", filtered.len());
-    let cnt_w = (cnt_str.len() as f32 * 7.0 + 14.0).max(24.0);
-    let cnt_pill = Rect::from_min_size(
-        egui::pos2(list_card.left() + 26.0 + rec_w, tb_r.center().y - 9.5),
-        Vec2::new(cnt_w, 19.0),
-    );
-    p.rect_filled(cnt_pill, 9.5, pal.hover);
-    p.text(
-        cnt_pill.center(),
-        Align2::CENTER_CENTER,
-        cnt_str,
-        ui_kit::medium_in(ui.ctx(), 11.0),
-        pal.text_weak,
-    );
-    let prune_w = if crate::i18n::is_en() { 88.0 } else { 66.0 };
-    if !filtered.is_empty() && list_w >= 460.0 {
-        let pr_lbl = crate::i18n::pick("清理失效", "Clean Missing");
-        let pr_r = Rect::from_min_size(
-            egui::pos2(cnt_pill.right() + 10.0, tb_r.center().y - 11.0),
-            Vec2::new(prune_w, 22.0),
-        );
-        let pr_resp = ui.interact(pr_r, egui::Id::new("home_prune_recent"), Sense::click());
-        ui_kit::a11y_name(&pr_resp, pr_lbl, true, None);
-        ui_kit::focus_ring(ui, &pr_resp, pr_r, 4.0);
-        let pr_hov = ui_kit::anim_hover(ui.ctx(), pr_resp.id.with("hov"), pr_resp.hovered());
-        let pr_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, pr_hov);
-        if pr_bg != Color32::TRANSPARENT {
-            p.rect_filled(pr_r, 4.0, pr_bg);
-        }
-        if pr_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        p.text(
-            pr_r.center(),
-            Align2::CENTER_CENTER,
-            pr_lbl,
-            FontId::proportional(11.0),
-            ui_kit::lerp_color(pal.text_weak, pal.text, pr_hov),
-        );
-        if pr_resp
-            .on_hover_text(crate::i18n::pick(
-                "移除已不存在的本地文件记录（网络共享盘路径不会被自动删除）",
-                "Remove missing local file entries (network share paths are preserved)",
-            ))
-            .clicked()
-        {
-            prune_wanted = true;
-        }
-    }
-    p.line_segment(
-        [
-            egui::pos2(list_card.left() + 1.0, list_card.top() + 48.0),
-            egui::pos2(list_card.right() - 1.0, list_card.top() + 48.0),
-        ],
-        Stroke::new(1.0_f32, pal.card_border),
-    );
-
-    if list_w >= 320.0 {
-        let tools_end = cnt_pill.right()
-            + if !filtered.is_empty() && list_w >= 460.0 {
-                prune_w + 22.0
-            } else {
-                12.0
-            };
-        let sw = (list_card.right() - 14.0 - tools_end).clamp(1.0, 260.0);
-        let sb = Rect::from_min_size(
-            egui::pos2(list_card.right() - 14.0 - sw, tb_r.center().y - 15.0),
-            Vec2::new(sw, 30.0),
-        );
-        p.rect(
-            sb,
-            6.0,
-            pal.header_bg,
-            Stroke::new(1.0_f32, pal.card_border),
-            egui::StrokeKind::Inside,
-        );
-        ui_icons::draw_excel(
-            &p,
-            Rect::from_min_size(
-                egui::pos2(sb.left() + 9.0, sb.center().y - 7.0),
-                Vec2::splat(14.0),
-            ),
-            Icon::Find,
-            pal.text_weak,
-            true,
-        );
-        let te_right = if ctx.home_query.is_empty() {
-            sb.right() - 8.0
-        } else {
-            sb.right() - 28.0
-        };
-        let te_rect = Rect::from_min_max(
-            egui::pos2(sb.left() + 26.0, sb.top() + 2.0),
-            egui::pos2(te_right, sb.bottom() - 2.0),
-        );
-        let te_resp = ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(te_rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    let hint = egui::RichText::new(crate::i18n::pick(
-                        "搜索文件名或目录…",
-                        "Search file name or folder…",
-                    ))
-                    .size(12.0)
-                    .color(pal.text_weak);
-                    ui_kit::singleline_edit(ui, ctx.home_query, |te| {
-                        te.frame(false)
-                            .margin(egui::Margin::symmetric(0, 4))
-                            .desired_width(te_rect.width().max(1.0))
-                            .font(FontId::proportional(12.0))
-                            .hint_text(hint)
-                    })
-                },
-            )
-            .inner;
-        if te_resp.has_focus() {
-            p.rect_stroke(
-                sb,
-                6.0,
-                Stroke::new(1.5_f32, pal.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if !ctx.home_query.is_empty() {
-            let xr = Rect::from_center_size(
-                egui::pos2(sb.right() - 15.0, sb.center().y),
-                Vec2::splat(18.0),
-            );
-            let x = ui.interact(xr, egui::Id::new("home_search_clear"), Sense::click());
-            ui_kit::a11y_name(&x, crate::i18n::pick("清除搜索", "Clear search"), true, None);
-            ui_kit::focus_ring(ui, &x, xr, 4.0);
-            let x_hov = ui_kit::anim_hover(ui.ctx(), x.id.with("hov"), x.hovered());
-            let x_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.pressed, x_hov);
-            if x_bg != Color32::TRANSPARENT {
-                p.rect_filled(xr, 4.0, x_bg);
-            }
-            if x.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            ui_icons::draw_mono(
-                &p,
-                Rect::from_center_size(xr.center(), Vec2::splat(12.0)),
-                Icon::Close,
-                ui_kit::lerp_color(pal.text_weak, pal.text, x_hov),
-            );
-            if x.clicked() {
-                ctx.home_query.clear();
-            }
-        }
-        if !ctx.home_query.is_empty()
-            && !ctx.modal_blocking_escape
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            ctx.home_query.clear();
-        }
-    }
-
-    let content_area = Rect::from_min_max(
-        egui::pos2(list_card.left() + 1.0, list_card.top() + 48.0),
-        egui::pos2(list_card.right() - 1.0, list_card.bottom() - 1.0),
-    );
-    if filtered.is_empty() {
-        let ep = p.with_clip_rect(content_area.intersect(p.clip_rect()));
-        let show_icon = content_area.height() >= 146.0;
-        let cy = content_area.center().y - if show_icon { 36.0 } else { 32.0 };
-        if show_icon {
-            let icon_bg = Rect::from_center_size(
-                egui::pos2(content_area.center().x, cy),
-                Vec2::splat(52.0),
-            );
-            ep.rect_filled(icon_bg, 12.0, pal.hover);
-            ui_icons::draw_mono(
-                &ep,
-                Rect::from_center_size(icon_bg.center(), Vec2::splat(24.0)),
-                Icon::Open,
-                pal.text_weak,
-            );
-        }
-        let title = if query.is_empty() {
-            crate::i18n::pick("还没有最近打开的文件", "No recent workbooks yet")
-        } else {
-            crate::i18n::pick("没有匹配的文件", "No matching files")
-        };
-        ui_kit::paint_medium(
-            &ep,
-            egui::pos2(content_area.center().x, cy + if show_icon { 44.0 } else { 12.0 }),
-            Align2::CENTER_CENTER,
-            title,
-            14.0,
-            pal.text,
-        );
-        let show_tpl_btn = query.is_empty() && content_area.width() >= 280.0;
-        let btn_y = cy + if show_icon { 84.0 } else { 50.0 };
-        let eb = Rect::from_center_size(
-            egui::pos2(
-                content_area.center().x - if show_tpl_btn { 60.0 } else { 0.0 },
-                btn_y,
-            ),
-            Vec2::new(112.0, 32.0),
-        );
-        let re = ui.interact(eb.intersect(content_area), egui::Id::new("home_empty_new"), Sense::click());
-        let re_hov = ui_kit::anim_hover(ui.ctx(), re.id.with("hov"), re.hovered());
-        ep.rect_filled(
-            eb,
-            6.0,
-            ui_kit::lerp_color(pal.accent, pal.accent_hover, re_hov),
-        );
-        if re.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let label = if query.is_empty() {
-            crate::i18n::pick("新建工作簿", "New Workbook")
-        } else {
-            crate::i18n::pick("清除搜索", "Clear Search")
-        };
-        ui_kit::paint_medium(
-            &ep,
-            eb.center(),
-            Align2::CENTER_CENTER,
-            label,
-            12.0,
-            pal.on_accent(),
-        );
-        ui_kit::a11y_name(&re, label, true, None);
-        ui_kit::focus_ring(ui, &re, eb, 6.0);
-        if re.clicked() {
-            if query.is_empty() {
-                new_blank = true;
-            } else {
-                ctx.home_query.clear();
-            }
-        }
-        if show_tpl_btn {
-            let tb = Rect::from_center_size(
-                egui::pos2(content_area.center().x + 60.0, btn_y),
-                Vec2::new(104.0, 32.0),
-            );
-            let rt = ui.interact(
-                tb.intersect(content_area),
-                egui::Id::new("home_empty_templates"),
-                Sense::click(),
-            );
-            let rt_hov = ui_kit::anim_hover(ui.ctx(), rt.id.with("hov"), rt.hovered());
-            ep.rect(
-                tb,
-                6.0,
-                ui_kit::lerp_color(pal.card_bg, pal.hover, rt_hov),
-                Stroke::new(
-                    1.0_f32,
-                    ui_kit::lerp_color(pal.card_border, pal.accent, rt_hov),
-                ),
-                egui::StrokeKind::Inside,
-            );
-            if rt.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let tpl_lbl = crate::i18n::pick("模板库", "Templates");
-            ui_kit::paint_medium(&ep, tb.center(), Align2::CENTER_CENTER, tpl_lbl, 12.0, pal.text);
-            ui_kit::a11y_name(&rt, tpl_lbl, true, None);
-            ui_kit::focus_ring(ui, &rt, tb, 6.0);
-            if rt.clicked() {
-                view_mode = 1;
-            }
-        }
-    } else {
-        // 列头栏（30px）
-        let head_r = Rect::from_min_size(
-            egui::pos2(list_card.left() + 1.0, list_card.top() + 48.5),
-            Vec2::new(list_card.width() - 2.0, 29.5),
-        );
-        p.rect_filled(head_r, 0.0, pal.header_bg);
-        p.line_segment(
-            [
-                egui::pos2(list_card.left() + 1.0, head_r.bottom()),
-                egui::pos2(list_card.right() - 1.0, head_r.bottom()),
-            ],
-            Stroke::new(1.0_f32, pal.card_border),
-        );
-        let show_dir_col = list_w >= 460.0;
-        let show_size_col = list_w >= 580.0;
-        let dir_col_x = list_card.left() + (list_w * 0.42).max(216.0);
-        let size_col_x = list_card.right() - 184.0;
-        p.text(
-            egui::pos2(list_card.left() + 18.0, head_r.center().y),
-            Align2::LEFT_CENTER,
-            crate::i18n::pick("文件名称", "Name"),
-            FontId::proportional(11.0),
-            pal.text_weak,
-        );
-        if show_dir_col {
-            p.text(
-                egui::pos2(dir_col_x, head_r.center().y),
-                Align2::LEFT_CENTER,
-                crate::i18n::pick("所在位置", "Location"),
-                FontId::proportional(11.0),
-                pal.text_weak,
-            );
-        }
-        if show_size_col {
-            p.text(
-                egui::pos2(size_col_x, head_r.center().y),
-                Align2::RIGHT_CENTER,
-                crate::i18n::pick("大小", "Size"),
-                FontId::proportional(11.0),
-                pal.text_weak,
-            );
-        }
-        p.text(
-            egui::pos2(list_card.right() - 62.0, head_r.center().y),
-            Align2::RIGHT_CENTER,
-            crate::i18n::pick("修改时间", "Modified"),
-            FontId::proportional(11.0),
-            pal.text_weak,
-        );
-
-        let row_h = 50.0;
-        let body_rect = Rect::from_min_max(
-            egui::pos2(list_card.left() + 1.0, head_r.bottom()),
-            egui::pos2(list_card.right() - 1.0, list_card.bottom() - 2.0),
-        );
-        let total_h = filtered.len() as f32 * row_h;
-        let vis_h = body_rect.height().max(0.0);
-        let max_scroll = (total_h - vis_h).max(0.0);
-        let scroll_id = egui::Id::new("home_recent_scroll");
-        let mut scroll_y = ui
-            .ctx()
-            .data_mut(|d| d.get_temp::<f32>(scroll_id).unwrap_or(0.0));
-        if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
-            if list_card.contains(hp) {
-                let dy = ui.input(|i| i.smooth_scroll_delta.y);
-                if dy.abs() > 0.0 {
-                    scroll_y -= dy;
-                }
-            }
-        }
-        scroll_y = scroll_y.clamp(0.0, max_scroll);
-        ui.ctx()
-            .data_mut(|d| d.insert_temp::<f32>(scroll_id, scroll_y));
-
-        let bp = p.with_clip_rect(body_rect.intersect(p.clip_rect()));
-        let body_top = body_rect.top() - scroll_y;
-
-        for (i, ent) in filtered.iter().enumerate() {
-            let row = Rect::from_min_size(
-                egui::pos2(list_card.left() + 1.0, body_top + i as f32 * row_h),
-                Vec2::new(list_card.width() - 2.0, row_h),
-            );
-            if row.bottom() <= body_rect.top() || row.top() >= body_rect.bottom() {
-                continue;
-            }
-            let path = &ent.path;
-            if !ctx.home_thumbs.contains_key(path) {
-                let thumb = if ent.size_txt == "共享盘" {
-                    None
-                } else {
-                    sheetcore::xlsx::read_part(path, "docProps/thumbnail.jpeg")
-                        .and_then(|b| image::load_from_memory(&b).ok())
-                        .map(|img| {
-                            let img = img.thumbnail(160, 120).to_rgba8();
-                            let size = [img.width() as usize, img.height() as usize];
-                            let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                            ui.ctx().load_texture(
-                                format!("home-thumb:{}", path.display()),
-                                color,
-                                egui::TextureOptions::LINEAR,
-                            )
-                        })
-                };
-                ctx.home_thumbs.insert(path.clone(), thumb);
-            }
-
-            let interact_rect = row.intersect(body_rect);
-            let r = ui.interact(interact_rect, egui::Id::new(("home_row", path)), Sense::click());
-            let row_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), r.hovered());
-            let row_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov);
-            if row_bg != Color32::TRANSPARENT {
-                bp.rect_filled(row, 0.0, row_bg);
-            }
-            if r.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if i > 0 {
-                bp.line_segment(
-                    [
-                        egui::pos2(row.left() + 18.0, row.top()),
-                        egui::pos2(row.right() - 18.0, row.top()),
-                    ],
-                    Stroke::new(1.0_f32, pal.hover),
-                );
-            }
-            let name = &ent.name;
-            let full_dir = path
-                .parent()
-                .map(|d| {
-                    let s = d.display().to_string();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                })
-                .unwrap_or_else(|| ent.short_dir.clone());
-
-            let box_r = Rect::from_min_size(
-                egui::pos2(row.left() + 18.0, row.center().y - 17.0),
-                Vec2::new(38.0, 34.0),
-            );
-            if let Some(Some(tex)) = ctx.home_thumbs.get(path) {
-                let inner_box = box_r.shrink(2.5);
-                let s = (inner_box.width() / tex.size()[0] as f32)
-                    .min(inner_box.height() / tex.size()[1] as f32)
-                    .min(1.0);
-                let sz = Vec2::new(tex.size()[0] as f32 * s, tex.size()[1] as f32 * s);
-                let ir = Rect::from_center_size(box_r.center(), sz);
-                let thumb_frame_bg = if pal.theme == theme::AppTheme::Light {
-                    Color32::WHITE
-                } else {
-                    pal.surface_subtle()
-                };
-                let thumb_tint = match pal.theme.resolve() {
-                    theme::AppTheme::Dark => Color32::from_rgb(218, 224, 232),
-                    theme::AppTheme::EyeCare => Color32::from_rgb(242, 248, 242),
-                    _ => Color32::WHITE,
-                };
-                bp.rect_filled(box_r, 6.0, thumb_frame_bg);
-                bp.image(
-                    tex.id(),
-                    ir,
-                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    thumb_tint,
-                );
-                bp.rect_stroke(
-                    box_r,
-                    6.0,
-                    Stroke::new(1.0_f32, pal.card_border),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
-                bp.rect(
-                    box_r,
-                    7.0,
-                    pal.accent_tint,
-                    Stroke::new(1.0_f32, pal.card_border),
-                    egui::StrokeKind::Inside,
-                );
-                let doc = Rect::from_center_size(box_r.center(), Vec2::new(16.0, 18.0));
-                bp.rect(
-                    doc,
-                    2.5,
-                    pal.card_bg,
-                    Stroke::new(1.2_f32, pal.accent),
-                    egui::StrokeKind::Inside,
-                );
-                bp.rect_filled(
-                    Rect::from_min_size(doc.min + Vec2::new(1.0, 1.0), Vec2::new(14.0, 4.0)),
-                    1.0,
-                    pal.accent,
-                );
-                let gs = Stroke::new(1.0_f32, pal.accent);
-                bp.line_segment(
-                    [
-                        egui::pos2(doc.left() + 3.0, doc.top() + 9.0),
-                        egui::pos2(doc.right() - 3.0, doc.top() + 9.0),
-                    ],
-                    gs,
-                );
-                bp.line_segment(
-                    [
-                        egui::pos2(doc.left() + 3.0, doc.top() + 13.0),
-                        egui::pos2(doc.right() - 3.0, doc.top() + 13.0),
-                    ],
-                    gs,
-                );
-                bp.line_segment(
-                    [
-                        egui::pos2(doc.center().x, doc.top() + 5.0),
-                        egui::pos2(doc.center().x, doc.bottom() - 2.0),
-                    ],
-                    gs,
-                );
-            }
-
-            let time_col_left = row.right() - 172.0;
-            let name_right = if show_dir_col {
-                dir_col_x
-            } else {
-                time_col_left
-            };
-            let cell = |left, right| {
-                Rect::from_min_max(egui::pos2(left, row.top()), egui::pos2(right - 8.0, row.bottom()))
-            };
-            paint_fitted_label(
-                &bp,
-                cell(row.left() + 68.0, name_right),
-                name,
-                ui_kit::medium_in(ui.ctx(), 12.0),
-                pal.text,
-            );
-            if show_dir_col {
-                let dir_right = if show_size_col {
-                    size_col_x - 54.0
-                } else {
-                    time_col_left
-                };
-                let dir_cell = cell(dir_col_x, dir_right);
-                let dir_font = FontId::proportional(11.0);
-                let full_fits = bp
-                    .layout_no_wrap(full_dir.clone(), dir_font.clone(), pal.text_weak)
-                    .size()
-                    .x
-                    <= dir_cell.width();
-                paint_fitted_label(
-                    &bp,
-                    dir_cell,
-                    if full_fits { &full_dir } else { &ent.short_dir },
-                    dir_font,
-                    pal.text_weak,
-                );
-            }
-            ui_kit::a11y_name(&r, name, true, None);
-            ui_kit::focus_ring(ui, &r, interact_rect, 2.0);
-            if show_size_col {
-                let size_disp = if ent.size_txt == "共享盘" {
-                    crate::i18n::pick("共享盘", "Network")
-                } else {
-                    ent.size_txt.as_str()
-                };
-                bp.text(
-                    egui::pos2(size_col_x, row.center().y),
-                    Align2::RIGHT_CENTER,
-                    size_disp,
-                    FontId::proportional(11.0),
-                    pal.text_weak,
-                );
-            }
-            let pin_id = egui::Id::new(("home_row_pin", path));
-            let remove_id = egui::Id::new(("home_row_rm", path));
-            let show_actions = r.has_focus()
-                || ui.memory(|m| m.has_focus(pin_id) || m.has_focus(remove_id))
-                || r.hovered()
-                || ui
-                    .input(|inp| inp.pointer.hover_pos())
-                    .is_some_and(|hp| interact_rect.contains(hp));
-            let sb_gutter = if max_scroll > 1.0 { 14.0 } else { 0.0 };
-            let pin_btn = Rect::from_center_size(
-                egui::pos2(row.right() - 44.0 - sb_gutter, row.center().y),
-                Vec2::splat(22.0),
-            )
-            .intersect(body_rect);
-            let rm_btn = Rect::from_center_size(
-                egui::pos2(row.right() - 20.0 - sb_gutter, row.center().y),
-                Vec2::splat(22.0),
-            )
-            .intersect(body_rect);
-            let mut row_action_clicked = false;
-            if show_actions || ent.pinned {
-                let pin_resp = ui.interact(pin_btn, pin_id, Sense::click());
-                let pin_hov = ui_kit::anim_hover(ui.ctx(), pin_id.with("hov"), pin_resp.hovered());
-                let pin_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.pressed, pin_hov);
-                if pin_bg != Color32::TRANSPARENT {
-                    bp.rect_filled(pin_btn, 4.0, pin_bg);
-                }
-                let pin_label = if ent.pinned {
-                    crate::i18n::pick("取消固定", "Unpin")
-                } else {
-                    crate::i18n::pick("固定到顶部", "Pin to top")
-                };
-                ui_icons::draw_mono(
-                    &bp,
-                    Rect::from_center_size(pin_btn.center(), Vec2::splat(14.0)),
-                    Icon::Pin,
-                    if ent.pinned {
-                        pal.accent
-                    } else {
-                        ui_kit::lerp_color(pal.text_weak, pal.text, pin_hov)
-                    },
-                );
-                ui_kit::a11y_name(&pin_resp, pin_label, true, Some(ent.pinned));
-                ui_kit::focus_ring(ui, &pin_resp, pin_btn, 4.0);
-                if pin_resp.on_hover_text(pin_label).clicked() {
-                    pin_wanted = Some(path.clone());
-                    row_action_clicked = true;
-                }
-            }
-            if show_actions {
-                let rm_resp = ui.interact(rm_btn, remove_id, Sense::click());
-                let rm_hov = ui_kit::anim_hover(ui.ctx(), remove_id.with("hov"), rm_resp.hovered());
-                let rm_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.err_bg, rm_hov);
-                if rm_bg != Color32::TRANSPARENT {
-                    bp.rect_filled(rm_btn, 4.0, rm_bg);
-                }
-                ui_icons::draw_mono(
-                    &bp,
-                    Rect::from_center_size(rm_btn.center(), Vec2::splat(12.0)),
-                    Icon::Close,
-                    ui_kit::lerp_color(pal.text_weak, pal.err_fg, rm_hov),
-                );
-                let rm_lbl = crate::i18n::pick("从最近列表移除", "Remove from recent");
-                ui_kit::a11y_name(&rm_resp, rm_lbl, true, None);
-                ui_kit::focus_ring(ui, &rm_resp, rm_btn, 4.0);
-                if rm_resp.on_hover_text(rm_lbl).clicked() {
-                    remove_wanted = Some(path.clone());
-                    row_action_clicked = true;
-                }
-            }
-            if !ent.mtime_txt.is_empty() {
-                bp.text(
-                    egui::pos2(row.right() - 62.0 - sb_gutter, row.center().y),
-                    Align2::RIGHT_CENTER,
-                    &ent.mtime_txt,
-                    FontId::proportional(11.0),
-                    pal.text_weak,
-                );
-            }
-            if r.on_hover_text(path.display().to_string()).clicked() && !row_action_clicked {
-                open_wanted = Some(path.clone());
-            }
-        }
-
-        if max_scroll > 1.0 && body_rect.height() > 8.0 {
-            let track = Rect::from_min_max(
-                egui::pos2(body_rect.right() - 7.0, body_rect.top() + 4.0),
-                egui::pos2(body_rect.right() - 3.0, body_rect.bottom() - 4.0),
-            );
-            let thumb_h = ((vis_h / total_h) * track.height())
-                .max(24.0)
-                .min(track.height());
-            let thumb_y =
-                track.top() + (scroll_y / max_scroll) * (track.height() - thumb_h).max(0.0);
-            bp.rect_filled(
-                Rect::from_min_size(egui::pos2(track.left(), thumb_y), Vec2::new(4.0, thumb_h)),
-                2.0,
-                pal.text_muted,
-            );
-        }
-    }
+        action = action.or(draw_home_files(ui, content, pal, ctx));
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(view_id, view_mode));
+    if let Ok(v) = std::env::var("SC_HOME_TEMPLATE")
+        && let Ok(k) = v.parse::<usize>()
+        && k < templates::ALL.len()
+    {
+        new_template = Some(k);
+    }
+    action.or_else(|| new_template.map(HomePageAction::CreateFromTemplate)).into_iter().collect()
+}
 
-    if let Ok(v) = std::env::var("SC_HOME_TEMPLATE") {
-        if let Ok(k) = v.parse::<usize>() {
-            if k < templates::ALL.len() {
-                new_template = Some(k);
-            }
+/// 文件操作在空态和有记录时共用同一对按钮。窄窗先收短文案，再只显示图标。
+fn file_actions(ui: &mut egui::Ui, area: Rect, pal: theme::ThemePalette) -> Option<HomePageAction> {
+    let gap = 8.0;
+    let width = ((area.width() - gap) * 0.5).clamp(1.0, 142.0);
+    let mut action = None;
+    for (is_open, icon, label, short, id, kind) in [
+        (
+            true,
+            Icon::Open,
+            pick("打开本地文件", "Open Local File"),
+            pick("打开", "Open"),
+            egui::Id::new(("home_quick", 1usize)),
+            HomePageAction::OpenDialog,
+        ),
+        (
+            false,
+            Icon::Plus,
+            pick("空白工作簿", "Blank Workbook"),
+            pick("新建", "New"),
+            egui::Id::new(("home_tpl", 0usize)),
+            HomePageAction::CreateFromTemplate(0),
+        ),
+    ] {
+        let right = area.right() - if is_open { width + gap } else { 0.0 };
+        let rect = Rect::from_min_size(egui::pos2(right - width, area.top()), Vec2::new(width, area.height()));
+        let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hover = ui_kit::anim_hover(ui.ctx(), r.id.with("hover"), r.hovered());
+        let (fill, ink, border) = if is_open {
+            (ui_kit::lerp_color(pal.accent, pal.accent_hover, hover), pal.on_accent(), Stroke::NONE)
+        } else {
+            (
+                ui_kit::lerp_color(pal.card_bg, pal.hover, hover),
+                pal.text,
+                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.accent, hover)),
+            )
+        };
+        let p = ui.painter_at(rect);
+        p.rect(rect, 7.0, fill, border, egui::StrokeKind::Inside);
+        let font = ui_kit::medium_in(ui.ctx(), 13.0);
+        let galley = [label, short]
+            .into_iter()
+            .map(|s| p.layout_no_wrap(s.to_owned(), font.clone(), ink))
+            .find(|g| g.size().x + 35.0 <= width);
+        let used = 16.0 + galley.as_ref().map_or(0.0, |g| g.size().x + 7.0);
+        let center = rect.center() + Vec2::new((16.0 - used) * 0.5, 0.0);
+        ui_icons::draw_mono(&p, Rect::from_center_size(center, Vec2::splat(16.0)), icon, ink);
+        if let Some(g) = galley {
+            p.galley(center + Vec2::new(15.0, -g.size().y * 0.5), g, ink);
+        }
+        ui_kit::a11y_name(&r, label, true, None);
+        if is_open && r.has_focus() {
+            p.rect_stroke(rect.shrink(3.0), 4.0, Stroke::new(1.5_f32, ink), egui::StrokeKind::Inside);
+        } else {
+            ui_kit::focus_ring(ui, &r, rect, 7.0);
+        }
+        if r.on_hover_text(format!("{label}  {}", if is_open { "Ctrl+O" } else { "Ctrl+N" })).clicked() {
+            action = Some(kind);
         }
     }
+    action
+}
 
-    let mut actions = Vec::new();
-    if open_about {
-        actions.push(HomePageAction::OpenAbout);
+fn draw_home_files(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    pal: theme::ThemePalette,
+    ctx: &mut HomePageCtx<'_>,
+) -> Option<HomePageAction> {
+    let roomy = rect.height() >= 430.0;
+    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 36.0));
+    let empty = ctx.recent_entries.is_empty() && ctx.home_query.is_empty();
+    let title = pick("最近打开", "Recent");
+    let p = ui.painter().clone();
+    let caption = p.text(
+        header.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        ui_kit::ui_bold_in(ui.ctx(), if rect.width() < 420.0 { 18.0 } else { 21.0 }),
+        pal.text,
+    );
+    let mut action = None;
+    if empty {
+        let hint = pick("常用文件可以固定在列表顶部", "Pin frequently used files to keep them at the top");
+        if rect.width() >= if crate::i18n::is_en() { 400.0 } else { 288.0 } {
+            paint_fitted_label(
+                &p,
+                Rect::from_min_max(egui::pos2(caption.right() + 14.0, header.top()), header.max),
+                hint,
+                FontId::proportional(12.0),
+                pal.text_weak,
+            );
+        }
+    } else {
+        let mut start = caption.right() + 12.0;
+        if rect.width() >= 474.0 {
+            let count = p.text(
+                egui::pos2(start, header.center().y),
+                Align2::LEFT_CENTER,
+                ctx.recent_entries.len().to_string(),
+                FontId::proportional(14.0),
+                pal.text_weak,
+            );
+            start = count.right() + 12.0;
+        }
+        action = file_actions(ui, Rect::from_min_max(egui::pos2(start, header.top()), header.max), pal);
     }
-    if open_options {
-        actions.push(HomePageAction::OpenOptions);
+
+    let mut top = header.bottom() + if roomy { 18.0 } else { 8.0 };
+    if ctx.crash_draft_count != 0 {
+        let n = ctx.crash_draft_count;
+        let label = if crate::i18n::is_en() {
+            if n == 1 { "1 recoverable draft".to_owned() } else { format!("{n} recoverable drafts") }
+        } else {
+            format!("有 {n} 份草稿可恢复")
+        };
+        let notice = Rect::from_min_size(egui::pos2(rect.left(), top), Vec2::new(rect.width(), 36.0));
+        if resume_row(
+            ui,
+            notice,
+            egui::Id::new("home_drafts"),
+            &label,
+            pick("查看草稿", "Review"),
+            Icon::Revision,
+            true,
+            pal,
+        ) {
+            action = Some(HomePageAction::ReviewDrafts);
+        }
+        top = notice.bottom() + 6.0;
     }
-    if open_backup_center {
-        actions.push(HomePageAction::OpenBackupCenter);
+    if !ctx.sessions.is_empty() {
+        // 限制协作区高度，后台打开多个共享工作簿时仍给文件列表留出空间。
+        let visible = if roomy { 2 } else { 1 };
+        let height = ctx.sessions.len().min(visible) as f32 * 38.0;
+        let notice = Rect::from_min_size(egui::pos2(rect.left(), top), Vec2::new(rect.width(), height));
+        let mut list =
+            ui.new_child(egui::UiBuilder::new().max_rect(notice).layout(egui::Layout::top_down(egui::Align::Min)));
+        list.spacing_mut().item_spacing = Vec2::ZERO;
+        egui::ScrollArea::vertical()
+            .id_salt("home_live_sessions")
+            .auto_shrink([false, false])
+            .max_height(height)
+            .show(&mut list, |ui| {
+                for session in ctx.sessions {
+                    let Some(status) = session.badge.tooltip_suffix(crate::i18n::is_en()) else { continue };
+                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
+                    if resume_row(
+                        ui,
+                        row.shrink2(Vec2::new(0.0, 1.0)),
+                        egui::Id::new(("home_session", session.uid)),
+                        &session.title,
+                        &status,
+                        Icon::Share,
+                        session.badge == TabCollabBadge::Disconnected,
+                        pal,
+                    ) {
+                        action = Some(HomePageAction::ResumeSession(session.uid));
+                    }
+                }
+            });
+        top = notice.bottom() + 6.0;
     }
-    if let Some(p) = pin_wanted {
-        actions.push(HomePageAction::TogglePin(p));
-    } else if let Some(p) = remove_wanted {
-        actions.push(HomePageAction::RemoveRecent(p));
-    } else if prune_wanted {
-        actions.push(HomePageAction::PruneMissingRecent);
-    } else if open_ai_from_home {
-        actions.push(HomePageAction::OpenAiFromHome);
-    } else if open_members_from_home {
-        actions.push(HomePageAction::OpenMembersFromHome);
-    } else if return_to_wb {
-        actions.push(HomePageAction::ReturnToWorkbook);
-    } else if let Some(path) = open_wanted {
-        actions.push(HomePageAction::OpenRecent(path));
-    } else if let Some(k) = new_template {
-        actions.push(HomePageAction::CreateFromTemplate(k));
-    } else if new_blank {
-        actions.push(HomePageAction::CreateFromTemplate(0));
-    } else if pick {
-        actions.push(HomePageAction::OpenDialog);
+    let content = Rect::from_min_max(egui::pos2(rect.left(), top), rect.max);
+    if empty {
+        p.hline(content.x_range(), top, Stroke::new(1.0_f32, pal.chrome_separator()));
+        let next = first_use(ui, content, pal);
+        return action.or(next);
     }
-    actions
+
+    let list = recent_toolbar(ui, content, pal, ctx, &mut action);
+    let query = ctx.home_query.trim().to_lowercase();
+    let mut rows: Vec<_> =
+        ctx.recent_entries.iter().filter(|row| query.is_empty() || row.lower_haystack.contains(&query)).collect();
+    if rows.is_empty() {
+        let mid = list.center();
+        let p = ui.painter_at(list);
+        ui_kit::paint_medium(
+            &p,
+            mid - Vec2::new(0.0, 11.0),
+            Align2::CENTER_CENTER,
+            pick("没有匹配的文件", "No matching files"),
+            15.0,
+            pal.text,
+        );
+        p.text(
+            mid + Vec2::new(0.0, 13.0),
+            Align2::CENTER_CENTER,
+            pick("换个文件名或目录，或按 Esc 清除搜索", "Try another name or press Esc to clear"),
+            FontId::proportional(12.0),
+            pal.text_weak,
+        );
+    } else {
+        // 按原顺序展示两个分组，即使后台元信息尚未返回也不会改变同组文件次序。
+        rows.sort_by_key(|row| !row.pinned);
+        let next = recent_list(ui, list, pal, &rows, ctx.home_thumbs);
+        action = action.or(next);
+    }
+    action
+}
+
+fn resume_row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    title: &str,
+    status: &str,
+    icon: Icon,
+    warn: bool,
+    pal: theme::ThemePalette,
+) -> bool {
+    let p = ui.painter_at(rect);
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (fill, ink) = if warn { (pal.warn_bg, pal.warn_fg) } else { (pal.accent_tint, pal.accent) };
+    let t = ui_kit::anim_hover(ui.ctx(), id.with("hover"), resp.hovered());
+    p.rect_filled(rect, 6.0, ui_kit::lerp_color(fill, ink, 0.08 * t));
+    ui_icons::draw_mono(
+        &p,
+        Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(16.0)),
+        icon,
+        ink,
+    );
+    let font = ui_kit::medium_in(ui.ctx(), 12.0);
+    let status_w = p.layout_no_wrap(status.to_owned(), font.clone(), ink).size().x.min(rect.width() * 0.48);
+    let x = rect.right() - 26.0 - status_w;
+    paint_fitted_label(
+        &p,
+        Rect::from_min_max(rect.min + Vec2::new(34.0, 0.0), egui::pos2(x - 8.0, rect.bottom())),
+        title,
+        font.clone(),
+        pal.text,
+    );
+    paint_fitted_label(
+        &p,
+        Rect::from_min_max(egui::pos2(x, rect.top()), rect.max - Vec2::new(24.0, 0.0)),
+        status,
+        font,
+        ink,
+    );
+    let tip = rect.right_center() - Vec2::new(12.0, 0.0);
+    let arrow = Stroke::new(1.5_f32, ink);
+    p.line_segment([tip - Vec2::new(4.0, 4.0), tip], arrow);
+    p.line_segment([tip, tip + Vec2::new(-4.0, 4.0)], arrow);
+    let label = format!("{title} · {status}");
+    ui_kit::a11y_name(&resp, &label, true, None);
+    ui_kit::focus_ring(ui, &resp, rect, 6.0);
+    resp.on_hover_text(label).clicked()
+}
+
+/// 冷启动没有记录，保留工作簿拖放提示和两个实际操作。搜索无结果走独立分支。
+fn first_use(ui: &mut egui::Ui, rect: Rect, pal: theme::ThemePalette) -> Option<HomePageAction> {
+    let p = ui.painter_at(rect);
+    let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
+    if dragging {
+        p.rect(
+            rect.shrink(4.0),
+            10.0,
+            pal.accent_tint,
+            Stroke::new(1.5_f32, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let illustrated = rect.width() >= 246.0 && rect.height() >= 278.0;
+    let h = if illustrated { 246.0 } else { 104.0 };
+    let mut y = rect.center().y - h * 0.5 - ((rect.height() - h) * 0.07).clamp(0.0, 28.0);
+    let x = rect.center().x;
+    if illustrated {
+        paint_empty_sheet(&p, egui::pos2(x, y + 57.0), pal);
+        y += 142.0;
+    }
+    p.text(
+        egui::pos2(x, y + 14.0),
+        Align2::CENTER_CENTER,
+        pick("开始使用", "Get Started"),
+        ui_kit::ui_bold_in(ui.ctx(), if illustrated { 23.0 } else { 19.0 }),
+        pal.text,
+    );
+    let hint = if dragging {
+        pick("松开鼠标以打开工作簿", "Drop to open your workbook")
+    } else if rect.width() < 372.0 {
+        pick("可以直接把工作簿拖到这里", "Drop a workbook here")
+    } else {
+        pick("拖入工作簿即可打开，下次可从最近列表继续。", "Drop a workbook here to add it to your recent files.")
+    };
+    p.text(egui::pos2(x, y + 44.0), Align2::CENTER_CENTER, hint, FontId::proportional(13.0), pal.text_weak);
+    let buttons = Rect::from_center_size(egui::pos2(x, y + 87.0), Vec2::new(rect.width().min(292.0), 36.0));
+    file_actions(ui, buttons, pal)
+}
+
+/// 用主题色绘制文件和活动选区，不依赖位图或示例文件。
+fn paint_empty_sheet(p: &egui::Painter, center: egui::Pos2, pal: theme::ThemePalette) {
+    let teal = if pal.theme == theme::AppTheme::HighContrast {
+        pal.accent
+    } else if pal.theme.is_dark() {
+        ui_kit::BRAND_AQUA_LIGHT
+    } else {
+        ui_kit::lerp_color(ui_kit::BRAND_AQUA, ui_kit::BRAND_MINT, 0.52)
+    };
+    let sheet = Rect::from_center_size(center + Vec2::new(0.0, 4.0), Vec2::new(150.0, 95.0));
+    let back = sheet.translate(Vec2::new(12.0, -11.0));
+    p.rect_filled(back, 8.0, ui_kit::lerp_color(pal.page_bg, teal, 0.19));
+    paint_home_card_shadow(p, pal, sheet, 8.0, 0.0);
+    p.rect(sheet, 8.0, pal.card_bg, Stroke::new(1.0_f32, pal.accent_border()), egui::StrokeKind::Inside);
+    p.rect_filled(
+        Rect::from_min_size(sheet.min, Vec2::new(sheet.width(), 18.0)),
+        egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 },
+        pal.accent,
+    );
+    let at = |x, y| sheet.min + Vec2::new(x, y);
+    p.rect_filled(Rect::from_min_size(at(10.0, 7.0), Vec2::new(35.0, 4.0)), 2.0, pal.on_accent());
+    let line = Stroke::new(1.0_f32, pal.grid_line);
+    for i in 0..4 {
+        let x = 30.0 * (i + 1) as f32;
+        let y = 18.0 + 15.0 * (i + 1) as f32;
+        p.line_segment([at(x, 18.0), at(x, 94.0)], line);
+        p.line_segment([at(1.0, y), at(149.0, y)], line);
+    }
+    let selection = Rect::from_min_max(at(30.0, 33.0), at(90.0, 63.0));
+    p.rect(selection, 2.0, pal.accent_tint, Stroke::new(1.6_f32, pal.accent), egui::StrokeKind::Middle);
+    p.rect_filled(Rect::from_center_size(selection.max, Vec2::splat(5.0)), 1.0, pal.accent);
+    for (i, height) in [12.0, 21.0, 31.0].into_iter().enumerate() {
+        p.rect_filled(
+            Rect::from_min_size(at(103.0 + 12.0 * i as f32, 78.0 - height), Vec2::new(7.0, height)),
+            2.0,
+            teal,
+        );
+    }
+    let pin = at(-3.0, 78.0);
+    p.circle_filled(pin, 18.0, pal.accent);
+    ui_icons::draw_mono(p, Rect::from_center_size(pin, Vec2::splat(19.0)), Icon::Pin, pal.on_accent());
+}
+
+fn recent_toolbar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    pal: theme::ThemePalette,
+    ctx: &mut HomePageCtx<'_>,
+    action: &mut Option<HomePageAction>,
+) -> Rect {
+    let p = ui.painter_at(rect);
+    let show_prune = rect.width() >= 277.0;
+    let reserve = if !show_prune {
+        0.0
+    } else if crate::i18n::is_en() {
+        108.0
+    } else {
+        85.0
+    };
+    let width = (rect.width() - reserve).clamp(1.0, 360.0);
+    let sb = Rect::from_min_size(rect.min, Vec2::new(width, 32.0));
+    p.rect(sb, 6.0, pal.card_bg, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+    ui_icons::draw_mono(
+        &p,
+        Rect::from_center_size(sb.left_center() + Vec2::new(17.0, 0.0), Vec2::splat(15.0)),
+        Icon::Find,
+        pal.text_weak,
+    );
+    let search_id = egui::Id::new("home_search");
+    let text = Rect::from_min_max(sb.min + Vec2::new(30.0, 2.0), sb.max - Vec2::new(28.0, 2.0));
+    let mut inner = ui
+        .new_child(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    inner.set_clip_rect(text.intersect(ui.clip_rect()));
+    let hint = if text.width() < 170.0 {
+        pick("搜索文件", "Search files")
+    } else {
+        pick("搜索文件名或目录", "Search file name or folder")
+    };
+    let edit = ui_kit::singleline_edit_with_id(&mut inner, search_id, ctx.home_query, |te| {
+        te.frame(false)
+            .margin(egui::Margin::symmetric(0, 4))
+            .desired_width(text.width().max(1.0))
+            .font(FontId::proportional(12.0))
+            .hint_text(egui::RichText::new(hint).size(12.0).color(pal.text_weak))
+    });
+    if edit.has_focus() {
+        p.rect_stroke(sb, 6.0, Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Inside);
+    }
+    if !ctx.home_query.is_empty() {
+        let xr = Rect::from_center_size(sb.right_center() - Vec2::new(15.0, 0.0), Vec2::splat(23.0));
+        let x = ui
+            .interact(xr, egui::Id::new("home_search_clear"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let label = pick("清除搜索", "Clear search");
+        ui_kit::a11y_name(&x, label, true, None);
+        if x.hovered() {
+            p.rect_filled(xr, 4.0, pal.hover);
+        }
+        ui_icons::draw_mono(&p, xr.shrink(5.0), Icon::Close, pal.text_weak);
+        ui_kit::focus_ring(ui, &x, xr, 4.0);
+        if x.on_hover_text(label).clicked() {
+            ctx.home_query.clear();
+            edit.request_focus();
+        }
+    }
+    // 文件清理作用于整个本地最近列表，搜索期间不把它显示成只清理搜索结果的操作。
+    if show_prune && ctx.home_query.is_empty() {
+        let r = Rect::from_min_size(
+            egui::pos2(rect.right() - reserve + 8.0, rect.top() + 2.0),
+            Vec2::new(reserve - 8.0, 28.0),
+        );
+        let resp = ui
+            .interact(r, egui::Id::new("home_prune_recent"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let label = pick("清理失效", "Clean Missing");
+        if resp.hovered() {
+            p.rect_filled(r, 5.0, pal.hover_on_page);
+        }
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.0),
+            if resp.hovered() { pal.text } else { pal.text_weak },
+        );
+        ui_kit::a11y_name(&resp, label, true, None);
+        ui_kit::focus_ring(ui, &resp, r, 5.0);
+        if resp
+            .on_hover_text(pick(
+                "从列表移除已失效的本地文件记录，保留已固定和共享盘记录",
+                "Remove missing local files from this list. Pinned files and network shares are kept.",
+            ))
+            .clicked()
+        {
+            *action = Some(HomePageAction::PruneMissingRecent);
+        }
+    }
+    Rect::from_min_max(egui::pos2(rect.left(), sb.bottom() + 10.0), rect.max)
+}
+
+fn recent_list(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    pal: theme::ThemePalette,
+    entries: &[&HomeRecentEntry],
+    thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+) -> Option<HomePageAction> {
+    let p = ui.painter_at(rect);
+    let mut action = None;
+    let mut body = rect;
+    let has_pins = entries.first().is_some_and(|e| e.pinned);
+    // 与标题行共用列边界，极窄窗口才将位置移到文件名下方。
+    let location_x = (rect.width() >= 460.0).then(|| rect.left() + (rect.width() * 0.42).max(216.0));
+    let show_size = rect.width() >= 580.0;
+    let show_time = rect.width() >= 385.0;
+    if rect.height() >= 155.0 {
+        let y = rect.top() + 15.0;
+        let label = |x, align, s| {
+            p.text(egui::pos2(x, y), align, s, FontId::proportional(11.5), pal.text_weak);
+        };
+        label(rect.left() + 12.0, Align2::LEFT_CENTER, pick("文件名称", "Name"));
+        if let Some(x) = location_x {
+            label(x, Align2::LEFT_CENTER, pick("所在位置", "Location"));
+        }
+        if show_size {
+            label(rect.right() - 190.0, Align2::RIGHT_CENTER, pick("大小", "Size"));
+        }
+        if show_time {
+            label(rect.right() - 84.0, Align2::RIGHT_CENTER, pick("修改时间", "Modified"));
+        }
+        body.min.y += 30.0;
+    }
+    let mut list =
+        ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    list.spacing_mut().item_spacing = Vec2::ZERO;
+    p.rect(
+        body,
+        8.0,
+        pal.card_bg,
+        if pal.theme == theme::AppTheme::HighContrast {
+            Stroke::new(1.0_f32, pal.card_border)
+        } else {
+            Stroke::NONE
+        },
+        egui::StrokeKind::Inside,
+    );
+    // 真正的滚动区可拖动滚动条；行和操作按钮由同一裁剪区命中。
+    egui::ScrollArea::vertical().id_salt("home_recent_scroll").auto_shrink([false, false]).show(&mut list, |ui| {
+        for (i, &ent) in entries.iter().enumerate() {
+            let starts_group = i == 0 || entries[i - 1].pinned != ent.pinned;
+            if has_pins && starts_group && rect.height() >= 125.0 {
+                let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+                let label =
+                    if ent.pinned { pick("已固定", "Pinned") } else { pick("其他文件", "Other files") };
+                let ink = if ent.pinned { pal.accent } else { pal.text_weak };
+                let g = ui.painter().text(
+                    strip.left_center() + Vec2::new(12.0, 1.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    ui_kit::medium_in(ui.ctx(), 11.5),
+                    ink,
+                );
+                ui.painter().hline(
+                    g.right() + 10.0..=strip.right() - 12.0,
+                    strip.center().y,
+                    Stroke::new(1.0_f32, pal.hover),
+                );
+            }
+            let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+            if !ui.is_rect_visible(row) {
+                continue;
+            }
+            if !starts_group {
+                ui.painter().hline(
+                    row.left() + 12.0..=row.right() - 12.0,
+                    row.top(),
+                    Stroke::new(1.0_f32, pal.hover),
+                );
+            }
+            action = action.take().or(recent_row(ui, row, pal, ent, thumbs, location_x, show_size, show_time));
+        }
+    });
+    action
+}
+
+fn recent_row(
+    ui: &mut egui::Ui,
+    row: Rect,
+    pal: theme::ThemePalette,
+    ent: &HomeRecentEntry,
+    thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    location_x: Option<f32>,
+    show_size: bool,
+    show_time: bool,
+) -> Option<HomePageAction> {
+    let path = &ent.path;
+    let pin_btn = Rect::from_center_size(row.right_center() - Vec2::new(54.0, 0.0), Vec2::splat(28.0));
+    let rm_btn = pin_btn.translate(Vec2::new(30.0, 0.0));
+    // 开文件与固定/移除为三个不重叠的点击区，避免快速移入按钮的首帧误开文件。
+    let open = Rect::from_min_max(row.min, egui::pos2(pin_btn.left() - 2.0, row.bottom()));
+    let r = ui
+        .interact(open, egui::Id::new(("home_row", path)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let bp = ui.painter_at(row);
+    let row_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), ui.rect_contains_pointer(row));
+    if row_hov > 0.0 {
+        bp.rect_filled(
+            row.shrink2(Vec2::new(3.0, 1.0)),
+            6.0,
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov),
+        );
+    }
+    let box_r = Rect::from_center_size(row.left_center() + Vec2::new(30.0, 0.0), Vec2::splat(34.0));
+    paint_recent_thumbnail(&bp, box_r, pal, ent, thumbs);
+    let name_x = box_r.right() + 11.0;
+    let end_x = row.right()
+        - if show_size {
+            268.0
+        } else if show_time {
+            183.0
+        } else {
+            75.0
+        };
+    let (name_cell, dir_cell) = if let Some(x) = location_x {
+        (
+            Rect::from_min_max(egui::pos2(name_x, row.top()), egui::pos2(x - 12.0, row.bottom())),
+            Rect::from_min_max(egui::pos2(x, row.top()), egui::pos2(end_x, row.bottom())),
+        )
+    } else {
+        let split = row.center().y + 1.0;
+        (
+            Rect::from_min_max(egui::pos2(name_x, row.top() + 6.0), egui::pos2(end_x, split)),
+            Rect::from_min_max(egui::pos2(name_x, split), egui::pos2(end_x, row.bottom() - 6.0)),
+        )
+    };
+    paint_fitted_label(&bp, name_cell, &ent.name, ui_kit::medium_in(ui.ctx(), 13.0), pal.text);
+    let path_text = path.display().to_string();
+    let dir = path.parent().map(|d| d.to_string_lossy());
+    let dir = dir.as_deref().unwrap_or(&ent.short_dir);
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+    let font = FontId::proportional(11.5);
+    let dir_w = bp.layout_no_wrap(dir.to_owned(), font.clone(), pal.text_weak).size().x;
+    let subtitle = if dir_w <= dir_cell.width() || ent.short_dir.is_empty() { dir } else { &ent.short_dir };
+    let network =
+        (ent.size_txt == "共享盘" && !show_size && dir_cell.width() >= 125.0)
+            .then(|| format!("{} · {subtitle}", pick("共享盘", "Network")));
+    let subtitle = network.as_deref().unwrap_or(subtitle);
+    paint_fitted_label(&bp, dir_cell, subtitle, font, pal.text_weak);
+    let metadata = |right: f32, width: f32, text: &str| {
+        let x = row.right() - right;
+        let clip = Rect::from_min_max(egui::pos2(x - width, row.top()), egui::pos2(x, row.bottom()));
+        bp.with_clip_rect(bp.clip_rect().intersect(clip)).text(
+            clip.right_center(),
+            Align2::RIGHT_CENTER,
+            text,
+            FontId::proportional(11.5),
+            pal.text_weak,
+        );
+    };
+    if show_size {
+        let size = if ent.size_txt == "共享盘" { pick("共享盘", "Network") } else { &ent.size_txt };
+        metadata(190.0, 73.0, size);
+    }
+    if show_time {
+        metadata(84.0, 94.0, &ent.mtime_txt);
+    }
+    ui_kit::a11y_name(&r, &ent.name, true, None);
+    ui_kit::focus_ring(ui, &r, open, 6.0);
+    let mut action = r.on_hover_text(path_text).clicked().then(|| HomePageAction::OpenRecent(path.clone()));
+    let pin_label = if ent.pinned { pick("取消固定", "Unpin") } else { pick("固定到顶部", "Pin to top") };
+    for (btn, id, icon, label, pin) in [
+        (pin_btn, "home_row_pin", Icon::Pin, pin_label, true),
+        (rm_btn, "home_row_rm", Icon::Close, pick("从最近列表移除", "Remove from recent"), false),
+    ] {
+        let b = ui
+            .interact(btn, egui::Id::new((id, path)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if b.hovered() {
+            bp.rect_filled(btn, 5.0, if pin { pal.pressed } else { pal.err_bg });
+        }
+        let ink = match (pin, b.hovered(), ent.pinned) {
+            (true, _, true) => pal.accent,
+            (true, true, _) => pal.text,
+            (false, true, _) => pal.err_fg,
+            _ => pal.text_weak,
+        };
+        if pin || b.has_focus() || ui.rect_contains_pointer(row) {
+            ui_icons::draw_mono(&bp, btn.shrink(if pin { 6.0 } else { 7.0 }), icon, ink);
+        }
+        ui_kit::a11y_name(&b, label, true, pin.then_some(ent.pinned));
+        ui_kit::focus_ring(ui, &b, btn, 5.0);
+        if b.on_hover_text(format!("{label} · {}", ent.name)).clicked() {
+            action = Some(if pin {
+                HomePageAction::TogglePin(path.clone())
+            } else {
+                HomePageAction::RemoveRecent(path.clone())
+            });
+        }
+    }
+    action
+}
+
+fn paint_recent_thumbnail(
+    bp: &egui::Painter,
+    box_r: Rect,
+    pal: theme::ThemePalette,
+    ent: &HomeRecentEntry,
+    thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+) {
+    let path = &ent.path;
+    // 元信息尚未返回时不能按本地文件探测，离线网络盘可能阻塞绘制。
+    if ent.size_txt != "—" && ent.size_txt != "共享盘" && !thumbs.contains_key(path) {
+        let thumb = sheetcore::xlsx::read_part(path, "docProps/thumbnail.jpeg")
+            .and_then(|b| image::load_from_memory(&b).ok())
+            .map(|img| {
+                let img = img.thumbnail(160, 120).to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                bp.ctx().load_texture(
+                    format!("home-thumb:{}", path.display()),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        thumbs.insert(path.clone(), thumb);
+    }
+    if let Some(Some(tex)) = thumbs.get(path) {
+        let [w, h] = tex.size();
+        let scale = (30.0 / w as f32).min(30.0 / h as f32).min(1.0);
+        let size = Vec2::new(w as f32 * scale, h as f32 * scale);
+        let tint = match pal.theme.resolve() {
+            theme::AppTheme::Dark => Color32::from_rgb(218, 224, 232),
+            theme::AppTheme::EyeCare => Color32::from_rgb(242, 248, 242),
+            _ => Color32::WHITE,
+        };
+        bp.image(
+            tex.id(),
+            Rect::from_center_size(box_r.center(), size),
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            tint,
+        );
+        bp.rect_stroke(box_r, 5.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+    } else {
+        bp.rect_filled(box_r, 7.0, pal.accent_tint);
+        ui_icons::draw_mono(bp, box_r.shrink(7.0), Icon::Sheet, pal.accent);
+    }
 }
 
 /// 主页「模板库」视图：财务与核算精选模板条 + 空白/办公模板网格（响应式折叠 + 纵向滚动，窄矮视口绝不裁切）。
@@ -1395,33 +1260,9 @@ fn paint_home_card_shadow(
     p.add(shadow.as_shape(rect, radius));
 }
 
-fn quick_card_compact_accent(pal: theme::ThemePalette, kind: usize) -> (Color32, Color32) {
-    if pal.theme == theme::AppTheme::HighContrast {
-        return (pal.hover, pal.accent);
-    }
-    match kind {
-        0 => (pal.accent_tint, pal.accent),
-        1 => (pal.warn_bg, pal.warn_fg),
-        2 => (pal.info_bg, pal.info_fg),
-        _ => (pal.accent_tint, pal.accent),
-    }
-}
-
-fn quick_card_hover_accent(pal: theme::ThemePalette, kind: usize) -> Color32 {
-    if pal.theme == theme::AppTheme::HighContrast {
-        return pal.accent;
-    }
-    match kind {
-        1 => pal.warn_fg,
-        2 => pal.info_fg,
-        _ => pal.accent,
-    }
-}
-
-/// 首页四宫格快捷卡片与 Backstage 新建卡片绘制（纯净矢量微缩插画 + 单行标题，无副标题小字）。
-pub(crate) fn paint_home_quick_card(
+/// 模板库和文件菜单共用的空白工作簿缩略图。
+fn paint_blank_template(
     p: &egui::Painter,
-    kind: usize,
     card: Rect,
     title: &str,
     hover_t: f32,
@@ -1432,7 +1273,7 @@ pub(crate) fn paint_home_quick_card(
     let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
     let draw_card = card.translate(Vec2::new(0.0, lift));
     paint_home_card_shadow(p, pal, draw_card, 10.0, hover_t);
-    let hover_border = quick_card_hover_accent(pal, kind);
+    let hover_border = pal.accent;
     p.rect(
         draw_card,
         10.0,
@@ -1486,196 +1327,33 @@ pub(crate) fn paint_home_quick_card(
         }
     };
 
-    match kind {
-        0 => {
-            // 空白工作簿：品牌强调色顶栏微洗 + A1 激活格示意 + 中心加号徽章
-            let hdr_tint = if is_hc {
-                pal.hover
-            } else {
-                pal.hover.lerp_to_gamma(pal.accent_tint, 0.55)
-            };
-            draw_base_grid(&pv_clip, hdr_tint);
-            let col_h = 15.0;
-            let row_w = 22.0;
-            let cw = (pv.width() - row_w) / 4.0;
-            let rh = (pv.height() - col_h) / 4.0;
-            let a1 = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w, pv.top() + col_h),
-                Vec2::new(cw, rh),
-            );
-            pv_clip.rect_filled(a1, 1.5, pal.header_sel);
-            pv_clip.rect_stroke(a1, 1.5, Stroke::new(1.2_f32, pal.accent), egui::StrokeKind::Inside);
+    // 空白工作簿：品牌强调色顶栏微洗 + A1 激活格示意 + 中心加号徽章
+    let hdr_tint = if is_hc {
+        pal.hover
+    } else {
+        pal.hover.lerp_to_gamma(pal.accent_tint, 0.55)
+    };
+    draw_base_grid(&pv_clip, hdr_tint);
+    let col_h = 15.0;
+    let row_w = 22.0;
+    let cw = (pv.width() - row_w) / 4.0;
+    let rh = (pv.height() - col_h) / 4.0;
+    let a1 = Rect::from_min_size(
+        egui::pos2(pv.left() + row_w, pv.top() + col_h),
+        Vec2::new(cw, rh),
+    );
+    pv_clip.rect_filled(a1, 1.5, pal.header_sel);
+    pv_clip.rect_stroke(a1, 1.5, Stroke::new(1.2_f32, pal.accent), egui::StrokeKind::Inside);
 
-            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 5.0);
-            pv_clip.circle_filled(center, 15.5, pal.accent_tint);
-            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.2_f32, pal.accent));
-            ui_icons::draw_mono(
-                &pv_clip,
-                Rect::from_center_size(center, Vec2::splat(16.0)),
-                Icon::Plus,
-                pal.accent,
-            );
-        }
-        1 => {
-            // 打开本地文件：温润文件夹与文档行微缩视图 + 居中目录徽章（与网格类卡片直观区分）
-            let surface = if is_hc {
-                pal.grid_bg
-            } else {
-                pal.surface_subtle().lerp_to_gamma(pal.warn_bg, 0.25)
-            };
-            pv_clip.rect_filled(pv, 6.0, surface);
-            let top_bar = Rect::from_min_size(pv.min, Vec2::new(pv.width(), 16.0));
-            pv_clip.rect_filled(
-                top_bar,
-                egui::CornerRadius {
-                    nw: 6,
-                    ne: 6,
-                    sw: 0,
-                    se: 0,
-                },
-                if is_hc { pal.header_bg } else { pal.warn_bg },
-            );
-            // 迷你文件夹标签页轮廓与三条文档占位行
-            let tab_w = (pv.width() * 0.34).clamp(32.0, 56.0);
-            pv_clip.rect_filled(
-                Rect::from_min_size(pv.min + Vec2::new(8.0, 4.0), Vec2::new(tab_w, 8.0)),
-                3.0,
-                if is_hc { pal.text_weak } else { pal.warn_border() },
-            );
-            let line_col = pal.grid_line;
-            for i in 0..3 {
-                let ly = pv.top() + 26.0 + i as f32 * 15.0;
-                let lw = pv.width() - 28.0 - (i as f32 * 14.0).min(36.0);
-                if lw > 12.0 && ly + 6.0 < pv.bottom() {
-                    pv_clip.rect_filled(
-                        Rect::from_min_size(egui::pos2(pv.left() + 14.0, ly), Vec2::new(lw, 5.0)),
-                        2.5,
-                        line_col,
-                    );
-                }
-            }
-            let center = egui::pos2(pv.center().x, pv.center().y + 5.0);
-            let badge_bg = if is_hc { pal.card_bg } else { pal.warn_bg };
-            let badge_border = if is_hc { pal.accent } else { pal.warn_border() };
-            let badge_fg = if is_hc { pal.accent } else { pal.warn_fg };
-            pv_clip.circle_filled(center, 16.0, badge_bg);
-            pv_clip.circle_stroke(center, 16.0, Stroke::new(1.2_f32, badge_border));
-            ui_icons::draw_mono(
-                &pv_clip,
-                Rect::from_center_size(center, Vec2::splat(16.0)),
-                Icon::Open,
-                badge_fg,
-            );
-        }
-        2 => {
-            // AI 助手：细网格 + 智能选区高亮 + 极光星芒徽章与柔和外环
-            let hdr_tint = if is_hc {
-                pal.hover
-            } else {
-                pal.hover.lerp_to_gamma(pal.info_bg, 0.55)
-            };
-            draw_base_grid(&pv_clip, hdr_tint);
-            let col_h = 15.0;
-            let row_w = 22.0;
-            let cw = (pv.width() - row_w) / 4.0;
-            let rh = (pv.height() - col_h) / 4.0;
-            let hl = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw * 0.85, pv.top() + col_h + rh * 0.85),
-                Vec2::new(cw * 2.15, rh * 2.1),
-            );
-            pv_clip.rect_filled(hl, 3.0, pal.info_bg);
-            pv_clip.rect_stroke(
-                hl,
-                3.0,
-                Stroke::new(1.2_f32, pal.info_fg),
-                egui::StrokeKind::Inside,
-            );
-            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 4.0);
-            if !is_hc {
-                pv_clip.circle_stroke(
-                    center,
-                    19.5,
-                    Stroke::new(1.0_f32, pal.info_border()),
-                );
-            }
-            pv_clip.circle_filled(center, 15.5, pal.info_bg);
-            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.2_f32, pal.info_fg));
-            ui_icons::draw_mono(
-                &pv_clip,
-                Rect::from_center_size(center, Vec2::splat(16.0)),
-                Icon::AiSparkle,
-                pal.info_fg,
-            );
-        }
-        _ => {
-            // 局域网协作：细网格 + 双人实时选区光标框 + 协作共享角标
-            let hdr_tint = if is_hc {
-                pal.hover
-            } else {
-                pal.hover.lerp_to_gamma(pal.accent_tint, 0.45)
-            };
-            draw_base_grid(&pv_clip, hdr_tint);
-            let col_h = 15.0;
-            let row_w = 22.0;
-            let cw = (pv.width() - row_w) / 4.0;
-            let rh = (pv.height() - col_h) / 4.0;
-            let (col_a, col_b) = if is_hc {
-                (pal.accent, pal.info_fg)
-            } else {
-                (
-                    Color32::from_rgb(16, 185, 129),
-                    pal.accent,
-                )
-            };
-            let fill_a = if is_hc {
-                pal.accent_tint
-            } else {
-                Color32::from_rgba_unmultiplied(col_a.r(), col_a.g(), col_a.b(), 26)
-            };
-            let fill_b = if is_hc {
-                pal.info_bg
-            } else {
-                Color32::from_rgba_unmultiplied(col_b.r(), col_b.g(), col_b.b(), 26)
-            };
-
-            let c_a = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw * 0.35, pv.top() + col_h + rh * 0.55),
-                Vec2::new(cw * 1.45, rh * 1.25),
-            );
-            pv_clip.rect_filled(c_a, 2.0, fill_a);
-            pv_clip.rect_stroke(c_a, 2.0, Stroke::new(1.5_f32, col_a), egui::StrokeKind::Inside);
-            pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(c_a.right() - 12.0, c_a.top() - 5.0), Vec2::new(12.0, 5.0)),
-                1.5,
-                col_a,
-            );
-
-            let c_b = Rect::from_min_size(
-                egui::pos2(pv.left() + row_w + cw * 2.0, pv.top() + col_h + rh * 1.85),
-                Vec2::new(cw * 1.45, rh * 1.25),
-            );
-            pv_clip.rect_filled(c_b, 2.0, fill_b);
-            pv_clip.rect_stroke(c_b, 2.0, Stroke::new(1.5_f32, col_b), egui::StrokeKind::Inside);
-            pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(c_b.left(), c_b.top() - 5.0), Vec2::new(12.0, 5.0)),
-                1.5,
-                col_b,
-            );
-
-            let badge = Rect::from_center_size(
-                egui::pos2(pv.right() - 16.0, pv.bottom() - 14.0),
-                Vec2::splat(20.0),
-            );
-            pv_clip.circle_filled(badge.center(), 10.0, pal.card_bg);
-            pv_clip.circle_stroke(badge.center(), 10.0, Stroke::new(1.0_f32, pal.card_border));
-            ui_icons::draw_mono(
-                &pv_clip,
-                Rect::from_center_size(badge.center(), Vec2::splat(12.0)),
-                Icon::Share,
-                pal.accent,
-            );
-        }
-    }
+    let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 5.0);
+    pv_clip.circle_filled(center, 15.5, pal.accent_tint);
+    pv_clip.circle_stroke(center, 15.5, Stroke::new(1.2_f32, pal.accent));
+    ui_icons::draw_mono(
+        &pv_clip,
+        Rect::from_center_size(center, Vec2::splat(16.0)),
+        Icon::Plus,
+        pal.accent,
+    );
 
     p.rect_stroke(
         pv,
@@ -1715,7 +1393,7 @@ pub(crate) fn paint_template_card_animated(
 ) {
     let hover_t = hover_t.clamp(0.0, 1.0);
     if idx == 0 {
-        paint_home_quick_card(p, 0, card, t.display_name(), hover_t);
+        paint_blank_template(p, card, t.display_name(), hover_t);
         return;
     }
     let pal = theme::palette();
@@ -1931,6 +1609,210 @@ pub(crate) fn paint_template_card_animated(
 mod tests {
     use super::*;
 
+    struct HomeProbe {
+        ctx: egui::Context,
+        size: Vec2,
+        scale: f32,
+        query: String,
+        entries: Vec<HomeRecentEntry>,
+        sessions: Vec<HomeSession>,
+        drafts: usize,
+        thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    }
+
+    impl HomeProbe {
+        fn new(width: f32, height: f32, scale: f32) -> Self {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            ctx.enable_accesskit();
+            Self {
+                ctx,
+                size: Vec2::new(width, height),
+                scale,
+                query: String::new(),
+                entries: Vec::new(),
+                sessions: Vec::new(),
+                drafts: 0,
+                thumbs: HashMap::new(),
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> (egui::FullOutput, Vec<HomePageAction>) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
+            let mut actions = Vec::new();
+            let out = self.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    actions = show_home_page(
+                        ui,
+                        &mut HomePageCtx {
+                            has_open_workbook: !self.sessions.is_empty(),
+                            modal_blocking_escape: false,
+                            crash_draft_count: self.drafts,
+                            sessions: &self.sessions,
+                            home_query: &mut self.query,
+                            recent_entries: &self.entries,
+                            home_thumbs: &mut self.thumbs,
+                        },
+                    );
+                });
+            });
+            (out, actions)
+        }
+
+        fn buttons(&mut self, label: &str) -> Vec<Rect> {
+            self.frame(vec![]);
+            let tree = self.frame(vec![]).0.platform_output.accesskit_update.unwrap();
+            tree.nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    if node.role() != egui::accesskit::Role::Button || node.label() != Some(label) {
+                        return None;
+                    }
+                    let b = node.bounds()?;
+                    Some(Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    ))
+                })
+                .collect()
+        }
+
+        fn button(&mut self, label: &str) -> Rect {
+            let buttons = self.buttons(label);
+            assert_eq!(buttons.len(), 1, "expected one {label}, got {buttons:?}");
+            let b = buttons[0];
+            assert!(
+                b.is_positive()
+                    && b.left() >= 0.0
+                    && b.right() <= self.size.x
+                    && b.top() >= 0.0
+                    && b.bottom() <= self.size.y,
+                "{label} outside {:?}: {b:?}",
+                self.size
+            );
+            b
+        }
+
+        fn click_at(&mut self, point: egui::Pos2) -> Vec<HomePageAction> {
+            let mut actions = Vec::new();
+            for pressed in [true, false] {
+                let pos = if pressed { point } else { point + Vec2::new(2.0 / self.scale, 0.0) };
+                actions.extend(
+                    self.frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ])
+                    .1,
+                );
+            }
+            actions
+        }
+
+        fn click(&mut self, label: &str) -> Vec<HomePageAction> {
+            let point = self.button(label).center();
+            self.click_at(point)
+        }
+    }
+
+    #[test]
+    fn home_empty_state_keeps_one_action_per_task_at_all_scales() {
+        let _env = crate::test_env::TestEnv::new("home-empty-actions");
+        let orig = theme::current_theme();
+        for (w, h, scale, style) in [
+            (1280.0, 800.0, 1.0, theme::AppTheme::Light),
+            (740.0, 420.0, 1.25, theme::AppTheme::Dark),
+            (376.0, 320.0, 1.5, theme::AppTheme::HighContrast),
+        ] {
+            theme::set_current_theme(style);
+            let mut probe = HomeProbe::new(w, h, scale);
+            let open = probe.button("打开本地文件");
+            let blank = probe.button("空白工作簿");
+            assert!(open.right() < blank.left());
+            assert!(matches!(probe.click("打开本地文件").as_slice(), [HomePageAction::OpenDialog]));
+            assert!(matches!(probe.click("空白工作簿").as_slice(), [HomePageAction::CreateFromTemplate(0)]));
+            assert!(matches!(probe.click("AI 助手").as_slice(), [HomePageAction::OpenAiFromHome]));
+            assert!(matches!(probe.click("局域网协作").as_slice(), [HomePageAction::OpenMembersFromHome]));
+            assert!(probe.buttons("清理失效").is_empty());
+            probe.button("模板库");
+            assert!(probe.ctx.read_response(egui::Id::new("home_search")).is_none());
+        }
+        theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn home_recent_pins_search_and_row_buttons_are_independent() {
+        let env = crate::test_env::TestEnv::new("home-recent-actions");
+        let mut probe = HomeProbe::new(810.0, 460.0, 1.25);
+        for (name, pinned) in [("Book.xlsx", false), ("Budget.xlsx", true)] {
+            let path = env.path(name);
+            probe.entries.push(HomeRecentEntry {
+                lower_haystack: path.to_string_lossy().to_lowercase(),
+                path,
+                name: name.into(),
+                short_dir: "docs".into(),
+                pinned,
+                size_txt: "—".into(),
+                mtime_txt: String::new(),
+            });
+        }
+        let top = probe.button("Budget.xlsx");
+        let other = probe.button("Book.xlsx");
+        assert!(top.bottom() <= other.top(), "pinned files must come first");
+        assert!(probe.thumbs.is_empty(), "pending metadata must not trigger local file I/O");
+        assert!(matches!(probe.click("取消固定").as_slice(),
+            [HomePageAction::TogglePin(p)] if p == &probe.entries[1].path));
+        assert!(matches!(probe.click("固定到顶部").as_slice(),
+            [HomePageAction::TogglePin(p)] if p == &probe.entries[0].path));
+        assert!(matches!(probe.click("Book.xlsx").as_slice(),
+            [HomePageAction::OpenRecent(p)] if p == &probe.entries[0].path));
+        let edit = probe.ctx.read_response(egui::Id::new("home_search")).unwrap().rect;
+        assert!(probe.click_at(edit.center()).is_empty());
+        probe.frame(vec![egui::Event::Text("BUDGET.XLSX".into())]);
+        assert!(probe.buttons("Book.xlsx").is_empty());
+        assert!(matches!(probe.click("从最近列表移除").as_slice(),
+            [HomePageAction::RemoveRecent(p)] if p == &probe.entries[1].path));
+        assert!(probe.click("清除搜索").is_empty());
+        assert!(probe.query.is_empty());
+        probe.button("Book.xlsx");
+        assert!(matches!(probe.click("清理失效").as_slice(), [HomePageAction::PruneMissingRecent]));
+    }
+
+    #[test]
+    fn home_session_and_recovery_notices_follow_real_state() {
+        let _env = crate::test_env::TestEnv::new("home-session-notices");
+        let mut probe = HomeProbe::new(1024.0, 600.0, 1.0);
+        let recovery = "有 2 份草稿可恢复 · 查看草稿";
+        let connected = "Budget.xlsx · 协作中 · 3 人在线";
+        let disconnected = "Ledger.xlsx · 协作已断开";
+        assert!(probe.buttons(recovery).is_empty() && probe.buttons(connected).is_empty());
+        probe.drafts = 2;
+        probe.sessions = vec![
+            HomeSession { uid: 41, title: "Budget.xlsx".into(), badge: TabCollabBadge::Guest { peers: 3 } },
+            HomeSession { uid: 52, title: "Ledger.xlsx".into(), badge: TabCollabBadge::Disconnected },
+        ];
+        assert!(matches!(probe.click(recovery).as_slice(), [HomePageAction::ReviewDrafts]));
+        assert!(matches!(probe.click("备份中心").as_slice(), [HomePageAction::OpenBackupCenter]));
+        assert!(matches!(probe.click(connected).as_slice(), [HomePageAction::ResumeSession(41)]));
+        assert!(matches!(probe.click(disconnected).as_slice(), [HomePageAction::ResumeSession(52)]));
+        probe.sessions.remove(0);
+        probe.drafts = 0;
+        probe.size = Vec2::new(400.0, 320.0);
+        assert!(probe.buttons(connected).is_empty() && probe.buttons(recovery).is_empty());
+        let back = probe.button("返回当前表格");
+        assert!(back.bottom() <= probe.button("设置").top());
+        assert!(matches!(probe.click(disconnected).as_slice(), [HomePageAction::ResumeSession(52)]));
+    }
+
     #[test]
     fn home_rail_width_responsive_breakpoints() {
         assert_eq!(home_rail_width(500.0), 52.0);
@@ -1961,6 +1843,7 @@ mod tests {
                     has_open_workbook: true,
                     modal_blocking_escape: false,
                     crash_draft_count: 0,
+                    sessions: &[],
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
@@ -1995,6 +1878,7 @@ mod tests {
                     has_open_workbook: false,
                     modal_blocking_escape: false,
                     crash_draft_count: 0,
+                    sessions: &[],
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
@@ -2053,6 +1937,7 @@ mod tests {
                             has_open_workbook: false,
                             modal_blocking_escape: false,
                             crash_draft_count: 0,
+                            sessions: &[],
                             home_query: &mut query,
                             recent_entries: &[],
                             home_thumbs: &mut thumbs,
@@ -2158,6 +2043,7 @@ mod tests {
                                 has_open_workbook: true,
                                 modal_blocking_escape: modal_blocking,
                                 crash_draft_count: 0,
+                                sessions: &[],
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
@@ -2350,6 +2236,7 @@ mod tests {
                                 has_open_workbook: false,
                                 modal_blocking_escape: false,
                                 crash_draft_count: 0,
+                                sessions: &[],
                                 home_query: &mut query,
                                 recent_entries: &[],
                                 home_thumbs: &mut thumbs,
@@ -2423,6 +2310,7 @@ mod tests {
                                 has_open_workbook: false,
                                 modal_blocking_escape: false,
                                 crash_draft_count: 0,
+                                sessions: &[],
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,

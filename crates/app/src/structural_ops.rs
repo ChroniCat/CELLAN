@@ -3773,11 +3773,29 @@ pub(crate) fn filter_match_summary_for_range(
 ) -> Option<String> {
     let sh = wb.sheet(sheet_idx);
     let f = sh.filter_for_range(range)?;
+    let (shown, total) = filter_match_counts(sh, f)?;
+    Some(format!("已筛选：找到 {shown} / {total} 条记录"))
+}
+
+/// 筛选结果与瞬时提示共用同一口径。手动隐藏只影响选区统计，不减少匹配记录。
+pub(crate) fn filter_match_counts(
+    sh: &sheetcore::Sheet,
+    f: &sheetcore::sort_filter::Filter,
+) -> Option<(usize, usize)> {
     if !f.has_any_active() {
         return None;
     }
     let (r1, _, r2, _) = f.range;
-    let used_r2 = sh.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
+    let mut used_r2 = sh.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
+    // 与筛选引擎的 effective_filter_last_row 同步合并区域的尾行。
+    // 引擎额外检查的第一行空白用于判断筛选边界，不是数据记录。
+    if r2 > used_r2.saturating_add(64) {
+        for &(top, _, bottom, _) in &sh.merges {
+            if top > r1 && top <= r2 {
+                used_r2 = used_r2.max(bottom.min(r2));
+            }
+        }
+    }
     let eff_r2 = if r2 > used_r2.saturating_add(64) {
         used_r2.min(r2)
     } else {
@@ -3787,11 +3805,30 @@ pub(crate) fn filter_match_summary_for_range(
         return None;
     }
     let total = (eff_r2 - r1) as usize;
-    let hidden = ((r1 + 1)..=eff_r2)
-        .filter(|r| sh.hidden_rows.contains(r))
-        .count();
+    let hidden = count_hidden_in(&sh.hidden_rows, r1 + 1, eff_r2);
     let shown = total.saturating_sub(hidden);
-    Some(format!("已筛选：找到 {shown} / {total} 条记录"))
+    Some((shown, total))
+}
+
+/// 仅走相交的压缩区间，整列选区可直接复用已维护的总数。
+pub(crate) fn count_hidden_in(
+    hidden: &sheetcore::layout::HiddenIndices,
+    first: u32,
+    last: u32,
+) -> usize {
+    let spans = hidden.intervals();
+    if spans.is_empty() || first > last {
+        return 0;
+    }
+    if first <= spans[0].0 && last >= spans[spans.len() - 1].1 {
+        return hidden.len();
+    }
+    let start = spans.partition_point(|&(_, end)| end < first);
+    spans[start..]
+        .iter()
+        .take_while(|&&(begin, _)| begin <= last)
+        .map(|&(begin, end)| (last.min(end) - first.max(begin)) as usize + 1)
+        .sum()
 }
 
 /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。

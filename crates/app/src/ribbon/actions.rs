@@ -1800,7 +1800,7 @@ impl SheetApp {
                     "已隐藏全部批注（悬停或选中单元格时自动展开）".into()
                 };
             }
-            "CommentsPanel" => self.toggle_comments_panel(),
+            "CommentsPanel" => self.toggle_comments_panel(ctx),
             "ExportCommentsSheet" => {
                 self.export_comments_summary_sheet(true);
             }
@@ -1843,7 +1843,11 @@ impl SheetApp {
             "ToggleFileTree" => {
                 use crate::app_state::{CloseReason, RightSidebarSlot};
                 if self.is_non_ai_sidebar_open(RightSidebarSlot::Files) {
-                    self.close_non_ai_sidebar(RightSidebarSlot::Files, CloseReason::UserDismiss);
+                    if crate::ui_kit::workspace_panels::visible(ctx, self.doc_uid, false) {
+                        self.close_non_ai_sidebar(RightSidebarSlot::Files, CloseReason::UserDismiss);
+                    } else {
+                        crate::ui_kit::workspace_panels::reveal(ctx, self.doc_uid, false);
+                    }
                 } else {
                     self.open_non_ai_sidebar(RightSidebarSlot::Files);
                 }

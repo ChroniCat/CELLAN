@@ -4568,11 +4568,12 @@ fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
                 app.interaction.last_view
             );
             // Floating Ribbon body card uses 8px side margins and 8px radius.
+            let expected_body_h = if h <= 640.0 { 104.0 } else { ui_kit::RIBBON_BODY_H };
             assert!(
                 rects.iter().any(|r| {
                     (r.rect.left() - 8.0).abs() <= 1.0
                         && (r.rect.right() - (w - 8.0)).abs() <= 1.0
-                        && (r.rect.height() - ui_kit::RIBBON_BODY_H).abs() <= 2.0
+                        && (r.rect.height() - expected_body_h).abs() <= 2.0
                         && r.fill == pal.ribbon_bg
                 }),
                 "ribbon body floating card missing at {w}x{h} ({theme:?})"
@@ -5392,12 +5393,15 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
 
     let _ = run(&mut app, vec![], egui::Modifiers::NONE);
     let out = run(&mut app, vec![], egui::Modifiers::NONE);
-    // 当前标签正在编辑公式，另一标签有未保存的数据，两者的无障碍名称相同。
+    // 当前标签正在编辑公式，另一标签有未保存的数据，选择未保存的后台文档。
     // AccessKit 节点顺序不固定，必须按选中状态找到要切换到的工作簿。
     let tabs = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    assert!(tabs.iter().any(|(_, node)| node.role() == Role::Tab
+        && node.label() == Some("未命名 · 编辑中") && node.is_selected() == Some(true)),
+        "当前工作簿应报告编辑状态");
     let mut targets = tabs.iter().map(|(_, node)| node).filter(|node| {
         node.role() == Role::Tab
-            && node.label() == Some("未命名（有未保存的修改）")
+            && node.label() == Some("未命名 · 未保存")
             && node.is_selected() == Some(false)
     });
     let bounds = targets.next().expect("应有另一个未选中的工作簿标签").bounds().unwrap();

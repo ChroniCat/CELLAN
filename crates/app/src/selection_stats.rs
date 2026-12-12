@@ -212,6 +212,7 @@ pub(crate) struct StatsAcc {
     pub(super) count: u64,
     pub(super) nums: u64,
     pub(super) sum: f64,
+    pub(super) skipped_manual: usize,
     min: f64,
     max: f64,
     format: Option<StatFormat>,
@@ -499,6 +500,34 @@ fn compute_stats_acc(
     compute_stats_acc_with_disjoint(sheet, None, rects, false, cancel)
 }
 
+/// 行号并集与非连续选区的列无关，同一手动隐藏行只提示一次。
+/// 正常路径已按起始行排序，不分配逐行集合，也不在重绘时重扫选区。
+fn skipped_manual_rows(
+    hidden: &sheetcore::layout::HiddenIndices,
+    rects: &[(u32, u32, u32, u32)],
+) -> usize {
+    if hidden.is_empty() {
+        return 0;
+    }
+    let mut sorted;
+    let rects = if rects.is_sorted_by_key(|rect| rect.0) {
+        rects
+    } else {
+        sorted = rects.to_vec();
+        sorted.sort_unstable_by_key(|rect| rect.0);
+        &sorted
+    };
+    let mut next = 0;
+    let mut skipped = 0;
+    for &(r1, _, r2, _) in rects {
+        if r2 >= next {
+            skipped += crate::structural_ops::count_hidden_in(hidden, r1.max(next), r2);
+            next = r2.saturating_add(1);
+        }
+    }
+    skipped
+}
+
 fn compute_stats_acc_with_disjoint(
     sheet: &sheetcore::model::Sheet,
     styles: Option<&StyleTable>,
@@ -552,6 +581,7 @@ fn compute_stats_acc_with_disjoint(
                             }
                         }
                     });
+                    total.skipped_manual = skipped_manual_rows(&sheet.hidden_rows_user, rects);
                     return total;
                 }
             }
@@ -561,6 +591,7 @@ fn compute_stats_acc_with_disjoint(
     visit_stats_values_with_disjoint(sheet, rects, known_disjoint, cancel, |r, c, v| {
         acc.add_cell(sheet, styles, r, c, v)
     });
+    acc.skipped_manual = skipped_manual_rows(&sheet.hidden_rows_user, rects);
     acc
 }
 
@@ -2222,6 +2253,328 @@ mod perf_tests {
             ]
         );
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    }
+
+    #[test]
+    fn status_bar_group_click_and_manual_hidden_rows_preserve_selection() {
+        let _env = crate::test_env::TestEnv::new("status-bar-group-and-hidden");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(sheetcore::Sheet::new("Second"));
+        app.interaction.selected_sheets.extend([0, 1]);
+        app.app.prefs.stat_mask = 8;
+        app.app.prefs.stat_num_sep = 0;
+        app.sel = (0, 0);
+        app.sel_end = (2, 0);
+        app.doc.view.extra_sel = vec![(1, 2, 3, 2)];
+        let sh = app.wb.sheet_mut(0);
+        for (r, c, n) in [(0, 0, 1.), (1, 0, 2.), (2, 0, 4.), (1, 2, 8.), (3, 2, 16.)] {
+            sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+        }
+        sh.hidden_rows_user.insert(1);
+        sh.hidden_rows_user.insert(8);
+        sh.hidden_cols.insert(2);
+        let before = (app.wb.dirty, app.undo.depth(), app.wb.sheet(0).cell_version().clone());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+        let group = find_text_rect(&out.shapes, "同步编辑 2 张表 · 取消分组")
+            .or_else(|| find_text_rect(&out.shapes, "同步 2 表 · 取消分组")).unwrap();
+        let manual = find_text_rect(&out.shapes, "统计已跳过 1 行（手动隐藏）")
+            .or_else(|| find_text_rect(&out.shapes, "跳过手动隐藏 1 行")).unwrap();
+        assert_eq!(app.selection_stats_label_cached(&ctx, 8), "求和: 21");
+        let sum = find_text_rect(&out.shapes, "求和: 21").expect("760 px 必须给一项统计留足位置");
+        assert!(group.right() < manual.left() && manual.right() < sum.left());
+        assert!(find_text_rect(&out.shapes, "已筛选 3/4 行").is_none());
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.1, click_events(group.center()));
+        assert!(app.interaction.selected_sheets.is_empty());
+        assert_eq!((app.sheet_idx, app.sel, app.sel_end), (0, (0, 0), (2, 0)));
+        assert_eq!(app.doc.view.extra_sel, [(1, 2, 3, 2)]);
+        assert_eq!(app.app.prefs.stat_mask, 8);
+        assert_eq!(before, (app.wb.dirty, app.undo.depth(), app.wb.sheet(0).cell_version().clone()));
+        app.wb.sheet_mut(0).hidden_rows_user.clear();
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.2, vec![]);
+        assert!(find_text_rect(&out.shapes, "同步编辑 2 张表 · 取消分组").is_none());
+        assert!(find_text_rect(&out.shapes, "统计已跳过 1 行（手动隐藏）").is_none());
+        assert!(find_text_rect(&out.shapes, "求和: 31").is_some());
+        app.app.prefs.stat_mask = 0;
+        app.wb.sheet_mut(0).hidden_rows_user.insert(1);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.3, vec![]);
+        assert!(find_text_rect(&out.shapes, "统计已跳过 1 行（手动隐藏）").is_none());
+        assert_eq!(app.app.prefs.stat_mask, 0);
+
+        let mut hidden = sheetcore::layout::HiddenIndices::default();
+        hidden.insert_range(10, 1_048_575);
+        let ranges = [(50, 2, 79, 2), (5, 0, 59, 0), (12, 1, 25, 1), (90, 0, 99, 0)];
+        assert_eq!(super::skipped_manual_rows(&hidden, &ranges), 80);
+        assert_eq!(super::skipped_manual_rows(&hidden, &[(0, 0, 1_048_575, 0)]), hidden.len());
+    }
+
+    #[test]
+    fn status_bar_filter_counts_and_condition_popup_follow_active_table() {
+        use sheetcore::sort_filter::Filter;
+        let _env = crate::test_env::TestEnv::new("status-bar-filter-popup");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.stat_mask = 8;
+        app.doc.view.scroll.y = 3000.0;
+        app.sel = (102, 2);
+        app.sel_end = (103, 2);
+        let sh = app.wb.sheet_mut(0);
+        for (r, c, s) in [(0, 0, "部门"), (1, 0, "销售"), (2, 0, "财务"),
+            (100, 2, "区域"), (101, 2, "东区"), (102, 2, "西区"), (103, 2, "西区")] {
+            sh.set(r, c, Cell { value: Value::Text(s.into()), formula: None });
+        }
+        sh.filter = Some(Filter::new(0, 0, 2, 0));
+        sh.tables.push(sheetcore::table::Table {
+            name: "Orders".into(), range: (100, 2, 103, 2), columns: vec!["区域".into()],
+            filter: Some(Box::new(Filter::new(100, 2, 103, 2))), ..Default::default()
+        });
+        sh.hidden_rows_user.insert(103);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+        assert!(find_text_rect(&out.shapes, "已筛选 3/3 行").is_none(), "打开箭头不代表已筛选");
+        let sh = app.wb.sheet_mut(0);
+        sh.filter.as_mut().unwrap().allows.insert(0, ["财务".to_owned()].into_iter().collect());
+        sh.tables[0].filter.as_mut().unwrap().allows.insert(2, ["西区".to_owned()].into_iter().collect());
+        assert_eq!(app.wb.reapply_sheet_filters(0).unwrap().0, 2);
+        let before = (app.wb.dirty, app.undo.depth(), app.doc.view.scroll, app.sel, app.sel_end);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.1, vec![]);
+        let label = find_text_rect(&out.shapes, "已筛选 2/3 行 +1").unwrap();
+        assert!(find_text_rect(&out.shapes, "统计已跳过 1 行（手动隐藏）").is_some());
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.2, click_events(label.center()));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.3, vec![]);
+        assert!(find_text_rect(&out.shapes, "当前筛选条件").is_some());
+        assert!(find_text_rect(&out.shapes, "Orders · C101:C104").is_some());
+        let table = find_text_rect(&out.shapes, "区域 (C101)  ·  西区").unwrap();
+        let sheet = find_text_rect(&out.shapes, "部门 (A1)  ·  财务").unwrap();
+        assert!(table.center().y < sheet.center().y);
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.4, click_events(label.center()));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.5, vec![]);
+        assert!(find_text_rect(&out.shapes, "当前筛选条件").is_none());
+        assert_eq!(before, (app.wb.dirty, app.undo.depth(), app.doc.view.scroll, app.sel, app.sel_end));
+        let sh = app.wb.sheet_mut(0);
+        sh.tables[0].filter.as_mut().unwrap().allows.clear();
+        sh.filter.as_mut().unwrap().allows.insert(0, Default::default());
+        assert_eq!(app.wb.reapply_sheet_filters(0).unwrap().0, 2);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::EnUs);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.6, vec![]);
+        assert!(find_text_rect(&out.shapes, "Filtered 0/2 rows").is_some());
+        assert!(find_text_rect(&out.shapes, "Stats skip 1 manually hidden row").is_some());
+        app.wb.sheet_mut(0).filter.as_mut().unwrap().allows.clear();
+        assert_eq!(app.wb.reapply_sheet_filters(0).unwrap().0, 0);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.7, vec![]);
+        assert!(find_text_rect(&out.shapes, "Filtered 0/2 rows").is_none());
+        assert!(app.wb.sheet(0).hidden_rows_user.contains(&103));
+
+        // 同一范围再次筛选，缓存必须按新隐藏区间更新。多选值在点击时展开。
+        let allowed = ["东区", "North", "South", "East", "West", "Other", "Central"];
+        let sh = app.wb.sheet_mut(0);
+        sh.tables[0].filter.as_mut().unwrap().allows.insert(
+            2, allowed.into_iter().map(str::to_owned).collect(),
+        );
+        assert_eq!(app.wb.reapply_sheet_filters(0).unwrap().0, 2);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.8, vec![]);
+        let label = find_text_rect(&out.shapes, "Filtered 1/3 rows").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.9, click_events(label.center()));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 2.1, vec![]);
+        let expand = find_text_rect(&out.shapes, "Show all values").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 2.2, click_events(expand.center()));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 2.5, vec![]);
+        assert!(allowed.iter().any(|value| find_text_rect(&out.shapes, value).is_some()));
+        assert_eq!(before, (app.wb.dirty, app.undo.depth(), app.doc.view.scroll, app.sel, app.sel_end));
+    }
+
+    #[test]
+    fn status_bar_whole_column_filter_follows_merged_tail() {
+        let _env = crate::test_env::TestEnv::new("status-bar-whole-column-merge");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("部门".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("财务".into()), formula: None });
+        let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 1_048_575, 0);
+        filter.allows.insert(0, ["财务".to_owned()].into_iter().collect());
+        let range = filter.range;
+        sh.filter = Some(filter);
+        app.wb.reapply_sheet_filters(0).unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 600.0));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+        assert!(find_text_rect(&out.shapes, "已筛选 1/1 行").is_some());
+        app.wb.sheet_mut(0).merges.push((1, 0, 4, 0));
+        app.wb.reapply_sheet_filters(0).unwrap();
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.1, vec![]);
+        assert!(find_text_rect(&out.shapes, "已筛选 4/4 行").is_some());
+        assert_eq!(
+            crate::structural_ops::filter_match_summary_for_range(&app.wb, 0, range).as_deref(),
+            Some("已筛选：找到 4 / 4 条记录")
+        );
+    }
+
+    #[test]
+    fn status_bar_narrow_combined_feedback_remains_clickable() {
+        let _env = crate::test_env::TestEnv::new("status-bar-narrow-combined");
+        for width in [520.0, 760.0] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::EnUs);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.wb.sheets.push(sheetcore::Sheet::new("Second"));
+            app.interaction.selected_sheets.extend([0, 1]);
+            app.app.prefs.stat_mask = 8;
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(1_048_575, 0, Cell { value: Value::Text("West".into()), formula: None });
+            let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 1_048_575, 0);
+            filter.allows.insert(0, [String::new(), "West".to_owned()].into_iter().collect());
+            sh.filter = Some(filter);
+            sh.hidden_rows_user.insert(3);
+            app.sel = (1, 0);
+            app.sel_end = (4, 0);
+            app.begin_edit(Some("=SUM(".into()));
+            let before = (app.undo.depth(), app.wb.dirty);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+            let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+            let locate = |out: &egui::FullOutput, labels: &[&str]| {
+                let rect = labels.iter().find_map(|s| find_text_rect(&out.shapes, s))
+                    .unwrap_or_else(|| panic!("{width}px 未找到 {labels:?}"));
+                assert!(out.shapes.iter().any(|shape| {
+                    shape.clip_rect.expand(1.0).contains_rect(rect)
+                        && labels.iter().any(|s| find_text_rect(std::slice::from_ref(shape), s) == Some(rect))
+                }), "{width}px {labels:?} 被裁剪");
+                rect
+            };
+            let mode = locate(&out, &["Pick refs · F2", "Arrows select refs · F2 to switch"]);
+            let group_labels = ["Ungroup", "2 sheets · Ungroup", "Editing 2 sheets · Ungroup"];
+            let group = locate(&out, &group_labels);
+            let filter = locate(&out, &["Filtered", "Filtered 1048575/1048575 rows"]);
+            assert!(mode.right() < group.left() && group.right() < filter.left());
+            let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.1, click_events(filter.center()));
+            let out = run_status_bar_frame(&mut app, &ctx, screen, 1.2, vec![]);
+            assert!(find_text_rect(&out.shapes, "Active filters").is_some());
+            let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.3, click_events(filter.center()));
+            let out = run_status_bar_frame(&mut app, &ctx, screen, 1.4, vec![]);
+            let group = locate(&out, &group_labels);
+            let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.5, click_events(group.center()));
+            assert!(app.interaction.selected_sheets.is_empty());
+            assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(");
+            assert_eq!(before, (app.undo.depth(), app.wb.dirty));
+        }
+    }
+
+    #[test]
+    fn status_bar_filter_conditions_use_percent_and_date_labels() {
+        let _env = crate::test_env::TestEnv::new("status-bar-filter-formatted-values");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.wb.date_system = sheetcore::model::DateSystem::D1904;
+        let mut style = app.wb.styles.get(0).clone();
+        style.format = "0.0%".into();
+        let percent = app.wb.styles.intern(style.clone());
+        style.format = "yyyy-mm-dd".into();
+        let date = app.wb.styles.intern(style);
+        let sh = app.wb.sheet_mut(0);
+        sh.set_col_style(0, percent);
+        sh.set_style(1, 1, date);
+        for (col, name, n) in [(0, "比例", 0.125), (1, "日期", 1.0)] {
+            sh.set(0, col, Cell { value: Value::Text(name.into()), formula: None });
+            sh.set(1, col, Cell { value: Value::Number(n), formula: None });
+        }
+        let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 1, 1);
+        filter.allows.insert(0, ["0.125".to_owned()].into_iter().collect());
+        filter.allows.insert(1, ["1".to_owned()].into_iter().collect());
+        sh.filter = Some(filter);
+        let before = (app.undo.depth(), app.wb.dirty);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 600.0));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+        let button = find_text_rect(&out.shapes, "已筛选 1/1 行").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.1, click_events(button.center()));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.2, vec![]);
+        assert!(find_text_rect(&out.shapes, "比例 (A1)  ·  12.5%").is_some());
+        assert!(find_text_rect(&out.shapes, "日期 (B1)  ·  1904-01-02").is_some());
+        app.wb.date_system = sheetcore::model::DateSystem::D1900;
+        app.wb.sheet_mut(0).set_col_style(0, 0);
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.3, vec![]);
+        assert!(find_text_rect(&out.shapes, "日期 (B1)  ·  1900-01-01").is_some());
+        assert!(find_text_rect(&out.shapes, "比例 (A1)  ·  0.125").is_some());
+        assert_eq!(before, (app.undo.depth(), app.wb.dirty));
+
+        // Deterministically hold the worker slot through two changes. No stale
+        // result may replace the latest request or leave the popup waiting.
+        let pending = std::sync::Arc::new(());
+        let slot = egui::Id::new("status_filter_conditions").with("labels_in_flight");
+        ctx.data_mut(|data| data.insert_temp(slot, std::sync::Arc::downgrade(&pending)));
+        app.wb.sheet_mut(0).filter.as_mut().unwrap().range.2 = 2049;
+        let loading = run_status_bar_frame(&mut app, &ctx, screen, 1.4, vec![]);
+        assert!(find_text_rect(&loading.shapes, "比例 (A1)  ·  正在读取筛选值…").is_some());
+        let sh = app.wb.sheet_mut(0);
+        sh.set_col_style(0, percent);
+        sh.set(1, 0, Cell { value: Value::Number(0.5), formula: None });
+        sh.filter.as_mut().unwrap().allows.insert(0, ["0.5".to_owned()].into_iter().collect());
+        let loading = run_status_bar_frame(&mut app, &ctx, screen, 1.5, vec![]);
+        assert!(find_text_rect(&loading.shapes, "比例 (A1)  ·  正在读取筛选值…").is_some());
+        drop(pending);
+        let started = std::time::Instant::now();
+        loop {
+            let elapsed = started.elapsed().as_secs_f64();
+            let out = run_status_bar_frame(&mut app, &ctx, screen, 1.6 + elapsed, vec![]);
+            if find_text_rect(&out.shapes, "比例 (A1)  ·  50.0%").is_some() {
+                break;
+            }
+            assert!(elapsed < 5.0, "最新请求未恢复");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn status_bar_formula_arrows_track_f2_and_reference_mode() {
+        use crate::EditMode;
+        let _env = crate::test_env::TestEnv::new("status-bar-formula-arrows");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.lang = crate::i18n::AppLang::ZhCn as u8;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        let before = (app.wb.dirty, app.undo.depth(), app.wb.sheet(0).cell_version().clone());
+        app.begin_edit(Some("=SUM(".into()));
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0))),
+                events, ..Default::default()
+            };
+            let mut window = eframe::Frame::_new_kittest();
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut window));
+            (out, app.editing.as_ref().map(|ed| (ed.mode, ed.buf.clone(), ed.caret)))
+        };
+        let key = |key| vec![egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = frame(vec![]);
+        let (out, _) = frame(vec![]);
+        assert!(find_text_rect(&out.shapes, "方向键选引用 · F2 切换").is_some());
+        let (_, edit) = frame(key(egui::Key::ArrowDown));
+        assert_eq!(edit, Some((EditMode::Point, "=SUM(A2".into(), 7)));
+        let (out, _) = frame(vec![]);
+        assert!(find_text_rect(&out.shapes, "方向键选引用 · F2 切换").is_some());
+        let _ = frame(key(egui::Key::F2));
+        let (out, edit) = frame(vec![]);
+        assert!(find_text_rect(&out.shapes, "方向键移光标 · F2 切换").is_some());
+        assert_eq!(edit, Some((EditMode::Edit, "=SUM(A2".into(), 7)));
+        let (_, edit) = frame(key(egui::Key::ArrowLeft));
+        assert_eq!(edit, Some((EditMode::Edit, "=SUM(A2".into(), 6)));
+        assert_eq!(before, (app.wb.dirty, app.undo.depth(), app.wb.sheet(0).cell_version().clone()));
     }
 
     #[test]

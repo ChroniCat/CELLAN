@@ -208,7 +208,7 @@ fn ai_mode_ui_label(mode: AiExecutionMode) -> &'static str {
     match mode {
         AiExecutionMode::Confirm => crate::i18n::pick("手动", "Manual"),
         AiExecutionMode::Auto => crate::i18n::pick("自动", "Auto"),
-        AiExecutionMode::Turbo => crate::i18n::pick("极速", "Turbo"),
+        AiExecutionMode::Turbo => crate::i18n::pick("跳过确认", "Skip prompts"),
     }
 }
 
@@ -223,8 +223,8 @@ fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
             "Auto mode: routine sheet edits and sandbox scripts run automatically (one-click undo); bulk overwrites (≥50 cells), clears/deletes, or file exports still ask first",
         ),
         AiExecutionMode::Turbo => crate::i18n::pick(
-            "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）",
-            "High risk · Turbo mode (this session only): skips confirmation for destructive edits and exports (read-only mounts, no-overwrite exports, and one-click undo still apply; resets on restart)",
+            "高风险 · 仅本次会话。删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）",
+            "High risk · This session only. skips confirmation for destructive edits and exports (read-only mounts, no-overwrite exports, and one-click undo still apply; resets on restart)",
         ),
     }
 }
@@ -2162,6 +2162,23 @@ impl SheetApp {
                     }
                 }
 
+                // Keep the draft intact while confirming. On a short screen the
+                // full panel is available to the decision, including the header.
+                if self.ai.pending_turbo_confirm == Some(PendingTurboConfirm::Composer) {
+                    let inset = if panel_rect.height() < 200.0 { 3 } else { 10 };
+                    let decision = egui::Frame::NONE.inner_margin(egui::Margin::same(inset))
+                        .show(ui, |ui| render_turbo_confirm_banner(
+                            ui, pal, "ai_composer_turbo_confirm", self.ai.persisted_exec_mode,
+                        )).inner;
+                    if let Some(confirmed) = decision {
+                        self.ai.pending_turbo_confirm = None;
+                        if confirmed {
+                            next_exec_mode = Some((AiExecutionMode::Turbo, false));
+                        }
+                    }
+                    return;
+                }
+
                 // 1. 悬浮卡片顶部标题栏（复用 ui_kit::side_panel_header，与其它右侧边栏完全同构）
                 let round_pill = self.ai.busy.then(|| {
                     if crate::i18n::is_en() {
@@ -2584,6 +2601,7 @@ impl SheetApp {
                                                     ui,
                                                     egui::Id::new("ai_settings_exec_mode"),
                                                     self.ai.draft_cfg.execution_mode,
+                                                    0.0,
                                                 ) {
                                                     if picked == AiExecutionMode::Turbo {
                                                         self.ai.pending_turbo_confirm =
@@ -2620,7 +2638,7 @@ impl SheetApp {
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(format!(
-                                                            "提示：极速模式仅在本次会话生效，重启软件后将自动恢复为已保存的「{}」模式。",
+                                                            "跳过确认仅对本次会话生效。重启软件后将自动恢复为已保存的「{}」模式。",
                                                             self.ai.persisted_exec_mode.label()
                                                         ))
                                                         .size(11.0)
@@ -2641,8 +2659,8 @@ impl SheetApp {
                                                         ),
                                                     )
                                                     .on_hover_text(crate::i18n::pick(
-                                                        "仅在「手动」模式生效；「自动 / 极速」模式会自动执行表内常规写入。",
-                                                        "Applies only in Manual mode; Auto and Turbo run routine writes automatically.",
+                                                        "仅在「手动」模式生效。其他模式会自动执行常规表内写入。",
+                                                        "Applies only in Manual mode. Other modes run routine edits automatically.",
                                                     ));
                                                 },
                                             );
@@ -3348,6 +3366,7 @@ impl SheetApp {
                 }
 
                 // 3. 底部悬浮输入卡片（白底轻阴影悬浮于微灰画布之上，与对话卡片形成统一层叠语言）
+                let compact_composer = body_ui.available_height() < 245.0;
                 let composer_resp = egui::TopBottomPanel::bottom("wps_ai_composer")
                     .resizable(false)
                     .show_separator_line(false)
@@ -3355,10 +3374,10 @@ impl SheetApp {
                         egui::Frame::NONE
                             .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin {
-                                left: 10,
-                                right: 10,
-                                top: 6,
-                                bottom: 10,
+                                left: if compact_composer { 4 } else { 10 },
+                                right: if compact_composer { 4 } else { 10 },
+                                top: if compact_composer { 4 } else { 6 },
+                                bottom: if compact_composer { 4 } else { 10 },
                             }),
                     )
                     .show_inside(&mut body_ui, |ui| {
@@ -3432,7 +3451,7 @@ impl SheetApp {
                                 }
                             });
                         }
-                        if !self.ai.busy && self.ai.confirmation_label.is_none() {
+                        if !compact_composer && !self.ai.busy && self.ai.confirmation_label.is_none() {
                             let active_sheet_has_data =
                                 self.wb.sheet(self.sheet_idx).used_bounds().is_some();
                             let quick_actions =
@@ -3461,23 +3480,6 @@ impl SheetApp {
                                         }
                                     }
                                 });
-                            }
-                        }
-                        if self.ai.pending_turbo_confirm == Some(PendingTurboConfirm::Composer) {
-                            if has_composer_header {
-                                ui.add_space(4.0);
-                            }
-                            has_composer_header = true;
-                            if let Some(confirmed) = render_turbo_confirm_banner(
-                                ui,
-                                pal,
-                                "ai_composer_turbo_confirm",
-                                self.ai.persisted_exec_mode,
-                            ) {
-                                self.ai.pending_turbo_confirm = None;
-                                if confirmed {
-                                    next_exec_mode = Some((AiExecutionMode::Turbo, false));
-                                }
                             }
                         }
                         if has_composer_header {
@@ -3513,19 +3515,19 @@ impl SheetApp {
                             .corner_radius(12.0)
                             .shadow(ui_kit::card_shadow(pal, 8, 2))
                             .inner_margin(egui::Margin {
-                                left: 12,
-                                right: 10,
-                                top: 10,
-                                bottom: 8,
+                                left: if compact_composer { 4 } else { 12 },
+                                right: if compact_composer { 4 } else { 10 },
+                                top: if compact_composer { 4 } else { 10 },
+                                bottom: if compact_composer { 4 } else { 8 },
                             })
                             .show(ui, |ui| {
                                 let avail_w = ui.available_width();
                                 ui.set_max_width(avail_w);
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, if compact_composer { 2.0 } else { 5.0 });
 
                                 let te_resp = egui::ScrollArea::vertical()
                                     .id_salt("ai_composer_scroll")
-                                    .max_height(120.0)
+                                    .max_height(if compact_composer { 24.0 } else { 120.0 })
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         let width = ui.available_width();
@@ -3534,7 +3536,7 @@ impl SheetApp {
                                                 .frame(false)
                                                 .margin(egui::Margin::ZERO)
                                                 .font(FontId::proportional(13.0))
-                                                .desired_rows(2)
+                                                .desired_rows(if compact_composer { 1 } else { 2 })
                                                 .desired_width(width)
                                                 .return_key(Some(egui::KeyboardShortcut::new(
                                                     egui::Modifiers::SHIFT,
@@ -3553,85 +3555,87 @@ impl SheetApp {
                                     .inner;
 
                                 // 盒内第 1 行：紧凑选区上下文芯片 + 状态提示
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let chip_max_w = (avail_w * 0.52).clamp(80.0, 176.0);
-                                    let (ctx_short, _) = elide_to_width(
-                                        ui.painter(),
-                                        &ctx_lbl,
-                                        FontId::proportional(11.0),
-                                        (chip_max_w - 22.0).max(40.0),
-                                    );
-                                    let cg = ui.painter().layout_no_wrap(
-                                        ctx_short.clone(),
-                                        FontId::proportional(11.0),
-                                        pal.text_weak,
-                                    );
-                                    let chip_w = cg.size().x + 22.0;
-                                    let (chip_r, chip_resp) = ui.allocate_exact_size(
-                                        Vec2::new(chip_w, 20.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect(
-                                        chip_r,
-                                        5.0,
-                                        pal.surface_subtle(),
-                                        Stroke::new(1.0_f32, pal.chrome_separator()),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui_icons::draw(
-                                        ui.painter(),
-                                        Rect::from_center_size(
-                                            egui::pos2(chip_r.left() + 9.0, chip_r.center().y),
-                                            Vec2::splat(11.0),
-                                        ),
-                                        Icon::Grid,
-                                        pal.brand_ink(),
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(chip_r.left() + 18.0, chip_r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        ctx_short,
-                                        FontId::proportional(11.0),
-                                        pal.text,
-                                    );
-                                    let ctx_tip = if crate::i18n::is_en() {
-                                        format!("Active selection context: {ctx_lbl}")
-                                    } else {
-                                        format!("当前选区上下文：{ctx_lbl}")
-                                    };
-                                    chip_resp.on_hover_text(ctx_tip);
-
-                                    if !self.ai.status_hint.is_empty() {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let rem_w = (ui.available_width() - 2.0).max(24.0);
-                                                let (st_short, clipped) = elide_to_width(
-                                                    ui.painter(),
-                                                    &self.ai.status_hint,
-                                                    FontId::proportional(11.0),
-                                                    rem_w,
-                                                );
-                                                let st_col = if last_has_err {
-                                                    pal.err_fg
-                                                } else {
-                                                    pal.text_weak
-                                                };
-                                                let r = ui.label(
-                                                    egui::RichText::new(st_short)
-                                                        .size(11.0)
-                                                        .color(st_col),
-                                                );
-                                                if clipped {
-                                                    r.on_hover_text(&self.ai.status_hint);
-                                                }
-                                            },
+                                if !compact_composer || !self.ai.status_hint.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let chip_max_w = (avail_w * 0.52).clamp(80.0, 176.0);
+                                        let (ctx_short, _) = elide_to_width(
+                                            ui.painter(),
+                                            &ctx_lbl,
+                                            FontId::proportional(11.0),
+                                            (chip_max_w - 22.0).max(40.0),
                                         );
-                                    }
-                                });
+                                        let cg = ui.painter().layout_no_wrap(
+                                            ctx_short.clone(),
+                                            FontId::proportional(11.0),
+                                            pal.text_weak,
+                                        );
+                                        let chip_w = cg.size().x + 22.0;
+                                        let (chip_r, chip_resp) = ui.allocate_exact_size(
+                                            Vec2::new(chip_w, 20.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect(
+                                            chip_r,
+                                            5.0,
+                                            pal.surface_subtle(),
+                                            Stroke::new(1.0_f32, pal.chrome_separator()),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui_icons::draw(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                egui::pos2(chip_r.left() + 9.0, chip_r.center().y),
+                                                Vec2::splat(11.0),
+                                            ),
+                                            Icon::Grid,
+                                            pal.brand_ink(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(chip_r.left() + 18.0, chip_r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            ctx_short,
+                                            FontId::proportional(11.0),
+                                            pal.text,
+                                        );
+                                        let ctx_tip = if crate::i18n::is_en() {
+                                            format!("Active selection context: {ctx_lbl}")
+                                        } else {
+                                            format!("当前选区上下文：{ctx_lbl}")
+                                        };
+                                        chip_resp.on_hover_text(ctx_tip);
 
-                                // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / 自动 / 极速），右为发送 / 停止按钮
+                                        if !self.ai.status_hint.is_empty() {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let rem_w = (ui.available_width() - 2.0).max(24.0);
+                                                    let (st_short, clipped) = elide_to_width(
+                                                        ui.painter(),
+                                                        &self.ai.status_hint,
+                                                        FontId::proportional(11.0),
+                                                        rem_w,
+                                                    );
+                                                    let st_col = if last_has_err {
+                                                        pal.err_fg
+                                                    } else {
+                                                        pal.text_weak
+                                                    };
+                                                    let r = ui.label(
+                                                        egui::RichText::new(st_short)
+                                                            .size(11.0)
+                                                            .color(st_col),
+                                                    );
+                                                    if clipped {
+                                                        r.on_hover_text(&self.ai.status_hint);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+
+                                // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / 自动 / 跳过确认），右为发送 / 停止按钮
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let plus_resp = ai_attach_plus_btn(
@@ -3654,6 +3658,7 @@ impl SheetApp {
                                         ui,
                                         egui::Id::new("ai_composer_exec_mode"),
                                         self.ai.cfg.execution_mode,
+                                        62.0,
                                     ) {
                                         if picked == AiExecutionMode::Turbo {
                                             self.ai.pending_turbo_confirm =
@@ -3762,87 +3767,20 @@ impl SheetApp {
                                     ui.spacing_mut().item_spacing.y = 10.0;
 
                                 // 4a. 空白欢迎态：品牌概览卡片 + 4 张独立推荐任务卡片
-                                if self.ai.messages.is_empty() {
-                                    egui::Frame::NONE
-                                        .fill(pal.card_bg)
-                                        .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                        .corner_radius(10.0)
-                                        .shadow(ui_kit::card_shadow(pal, 6, 1))
-                                        .inner_margin(egui::Margin::symmetric(13, 12))
-                                        .show(ui, |ui| {
-                                            let hero_w = (avail_msg_w - 28.0).max(80.0);
-                                            ui.set_width(hero_w);
-                                            ui.spacing_mut().item_spacing.y = 7.0;
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 10.0;
-                                                let (badge_r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(38.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().rect(
-                                                    badge_r,
-                                                    10.0,
-                                                    pal.info_bg,
-                                                    Stroke::new(1.0_f32, pal.info_border()),
-                                                    egui::StrokeKind::Inside,
-                                                );
-                                                ui_icons::draw_excel(
-                                                    ui.painter(),
-                                                    badge_r.shrink(8.5),
-                                                    Icon::AiSparkle,
-                                                    pal.brand_ink(),
-                                                    true,
-                                                );
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                                    let title_col_w = (hero_w - 48.0).max(60.0);
-                                                    let (hr, _) = ui.allocate_exact_size(
-                                                        Vec2::new(title_col_w, 20.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    ui_kit::paint_medium(
-                                                        ui.painter(),
-                                                        egui::pos2(hr.left(), hr.center().y),
-                                                        Align2::LEFT_CENTER,
-                                                        crate::i18n::pick("AI 助手", "AI Assistant"),
-                                                        15.0,
-                                                        pal.text,
-                                                    );
-                                                    let (sub_r, _) = ui.allocate_exact_size(
-                                                        Vec2::new(title_col_w, 15.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    let (sub_fit, _) = elide_to_width(
-                                                        ui.painter(),
-                                                        crate::i18n::pick(
-                                                            "表格分析 · 公式编写 · 排版整理",
-                                                            "Data Analysis · Formulas · Formatting",
-                                                        ),
-                                                        FontId::proportional(11.0),
-                                                        title_col_w,
-                                                    );
-                                                    ui.painter().text(
-                                                        egui::pos2(sub_r.left(), sub_r.center().y),
-                                                        Align2::LEFT_CENTER,
-                                                        sub_fit,
-                                                        FontId::proportional(11.0),
-                                                        pal.text_weak,
-                                                    );
-                                                });
-                                            });
-
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(crate::i18n::pick(
-                                                        "可分析表格数据、编写公式与整理排版，支持拖入文件并可随时撤销修改。",
-                                                        "Analyze tables, write live formulas, and format sheets. Drop files anytime — every edit is undoable.",
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(pal.text_weak),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
+                                if self.ai.messages.is_empty() && chat_rect.height() < 115.0 {
+                                    if chat_rect.height() >= 38.0 {
+                                        ui.label(egui::RichText::new(crate::i18n::pick(
+                                            "选中数据后，可让 AI 分析或解释当前选区。",
+                                            "Select data to ask AI about it.",
+                                        )).color(pal.text_weak).size(12.0));
+                                    }
+                                } else if self.ai.messages.is_empty() {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "可分析表格数据、编写公式与整理排版。选中单元格或拖入文件即可开始。",
+                                            "Select cells or drop a file to analyze data, write formulas, or format your sheet.",
+                                        )).size(12.0).color(pal.text_weak),
+                                    ).wrap());
 
                                     let (kicker_r, _) = ui.allocate_exact_size(
                                         Vec2::new(avail_msg_w, 16.0),
@@ -5784,6 +5722,7 @@ fn render_turbo_confirm_banner(
     persisted_mode: AiExecutionMode,
 ) -> Option<bool> {
     let mut decision = None;
+    let short = ui.available_height() < 150.0;
     let banner = egui::Frame::NONE
         .fill(pal.err_bg)
         .stroke(Stroke::new(1.0_f32, pal.err_border()))
@@ -5792,8 +5731,8 @@ fn render_turbo_confirm_banner(
         .inner_margin(egui::Margin {
             left: 12,
             right: 10,
-            top: 8,
-            bottom: 8,
+            top: if short { 3 } else { 8 },
+            bottom: if short { 3 } else { 8 },
         })
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 2.0).max(80.0));
@@ -5804,37 +5743,41 @@ fn render_turbo_confirm_banner(
                 ui_icons::draw(ui.painter(), ir, Icon::InvalidCircle, pal.err_fg);
                 ui.label(
                     egui::RichText::new(crate::i18n::pick(
-                        "确认开启「极速」模式？",
-                        "Enable Turbo Mode?",
+                        "本次会话跳过确认？",
+                        "Skip prompts for this session?",
                     ))
                     .font(ui_kit::medium_in(ui.ctx(), 12.0))
                     .color(pal.err_fg),
                 );
             });
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(if crate::i18n::is_en() {
+            // Keep both actions reachable. Only the explanation scrolls when
+            // the panel is extremely short.
+            let max_h = (ui.available_height() - 42.0).max(18.0);
+            egui::ScrollArea::vertical()
+                .id_salt((id_salt, "risk_details"))
+                .min_scrolled_height(16.0)
+                .auto_shrink([false, true])
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    let detail = if crate::i18n::is_en() {
                         format!(
-                            "High-risk operations (deleting rows/cols, clearing data, deduplication, bulk overwrites, deleting charts/pivots/comments, and exporting files) will run without confirmation.\nApplies to this session only and reverts to \"{}\" on restart.",
+                            "AI can delete rows, columns, charts, pivots and comments, clear data, remove duplicates, overwrite cells and export files without asking. Restart to restore {}.",
                             ai_mode_ui_label(persisted_mode)
                         )
                     } else {
                         format!(
-                            "开启后，删除行列、清空数据、去重、批量覆盖、删除图表/透视表/批注及导出文件等高风险操作都将直接执行，不再逐项确认。\n该模式仅在本次会话生效，重启软件后会自动恢复为已保存的「{}」模式。",
+                            "AI 会直接删除行列、清空数据、去重、批量覆盖、删除图表、透视表和批注，或导出文件。重启后恢复「{}」。",
                             persisted_mode.label()
                         )
-                    })
-                    .size(11.0)
-                    .color(pal.text),
-                )
-                .wrap(),
-            );
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(detail).size(11.0).color(pal.text)).wrap());
+                });
             ui.push_id(id_salt, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     if ui_kit::primary_button(
                         ui,
-                        crate::i18n::pick("确认开启极速模式", "Enable Turbo Mode"),
+                        crate::i18n::pick("确认跳过", "Skip prompts"),
                     )
                     .clicked()
                     {
@@ -6318,11 +6261,12 @@ fn ai_attach_menu_row(
     resp.on_hover_text(tip)
 }
 
-/// 紧凑三段式执行模式切换条（手动 / 自动 / 极速），统一 26px 高度，宽度严格受限不撑宽侧边栏。
+/// 紧凑三段式执行模式切换条（手动 / 自动 / 跳过确认），统一 26px 高度，宽度严格受限不撑宽侧边栏。
 fn ai_execution_mode_pill(
     ui: &mut egui::Ui,
     id: egui::Id,
     current: AiExecutionMode,
+    trailing_space: f32,
 ) -> Option<AiExecutionMode> {
     let pal = crate::theme::palette();
     let normal_font = FontId::proportional(11.0);
@@ -6345,7 +6289,12 @@ fn ai_execution_mode_pill(
         seg_widths[i] = (g.size().x + extra_w + pad_x * 2.0).ceil();
     }
     let natural_w = seg_widths.iter().sum::<f32>() + outer_pad * 2.0;
-    let max_row_w = ui.max_rect().width().max(96.0);
+    let max_row_w = if trailing_space > 0.0 {
+        (ui.available_width() - trailing_space).max(96.0)
+    } else {
+        // Settings use horizontal_wrapped, so the whole control can move to a new row.
+        ui.max_rect().width().max(96.0)
+    };
     let pill_w = natural_w.min(max_row_w);
     let scale = if natural_w > pill_w {
         (pill_w - outer_pad * 2.0) / seg_widths.iter().sum::<f32>().max(1.0)
@@ -6415,31 +6364,22 @@ fn ai_execution_mode_pill(
         } else {
             normal_font.clone()
         };
+        let warning_w = if is_turbo { 10.0 } else { 0.0 };
+        let mut job = egui::text::LayoutJob::simple_singleline(lbl.to_owned(), font, fg);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(
+            (seg_rect.width() - warning_w - 4.0).max(1.0),
+        );
+        let text = ui.painter().layout_job(job);
+        let start_x = seg_rect.center().x - (warning_w + text.size().x) * 0.5;
         if is_turbo {
-            let g = ui.painter().layout_no_wrap(lbl.to_owned(), font.clone(), fg);
-            let total_w = 10.0 + g.size().x;
-            let start_x = seg_rect.center().x - total_w * 0.5;
             paint_tiny_warn_triangle(
                 ui.painter(),
                 egui::pos2(start_x + 4.0, seg_rect.center().y),
                 if is_active { pal.err_fg } else { pal.warn_fg },
             );
-            ui.painter().text(
-                egui::pos2(start_x + 10.0, seg_rect.center().y),
-                Align2::LEFT_CENTER,
-                lbl,
-                font,
-                fg,
-            );
-        } else {
-            ui.painter().text(
-                seg_rect.center(),
-                Align2::CENTER_CENTER,
-                lbl,
-                font,
-                fg,
-            );
         }
+        let pos = egui::pos2(start_x + warning_w, seg_rect.center().y - text.size().y * 0.5);
+        ui.painter().galley(pos, text, fg);
         if seg_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -7291,7 +7231,7 @@ mod grouped_undo_tests {
         );
         assert!(joined.contains("商品照片"), "{joined}");
         assert!(joined.contains("导出目录"), "{joined}");
-        assert!(joined.contains("手动") && joined.contains("自动") && joined.contains("极速"), "{joined}");
+        assert!(joined.contains("手动") && joined.contains("自动") && joined.contains("跳过确认"), "{joined}");
         assert!(
             !joined.contains(&photos.to_string_lossy().to_string()),
             "chip/card visible text should show display name, not full host path: {joined}"
@@ -8011,7 +7951,7 @@ mod grouped_undo_tests {
         };
 
         // 1) High-risk operation (`clear_contents`): `pending_confirmation_allows_auto() == false`
-        //    -> ONLY 「执行此操作」 & 「取消」 (plus preview jump), NEVER 「切至极速继续」 or 「切至自动继续」!
+        //    -> ONLY 「执行此操作」 & 「取消」 (plus preview jump), NEVER 「切至跳过确认继续」 or 「切至自动继续」!
         app.ai.confirmation_label = Some("清空内容 · Sheet1!A1:B2".into());
         app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
             sheet_idx: 0,
@@ -8028,8 +7968,8 @@ mod grouped_undo_tests {
         assert!(joined.contains("执行此操作"), "{joined}");
         assert!(joined.contains("取消"), "{joined}");
         assert!(
-            !joined.contains("切至极速继续"),
-            "high-risk confirmation card must NEVER render 「切至极速继续」:\n{joined}"
+            !joined.contains("切至极速继续") && !joined.contains("切至跳过确认继续"),
+            "high-risk confirmation card must NEVER render 「切至跳过确认继续」:\n{joined}"
         );
         assert!(
             !joined.contains("切至自动继续"),
@@ -8037,7 +7977,7 @@ mod grouped_undo_tests {
         );
 
         // 2) Medium-risk operation in Confirm mode (`set_cells` overwriting 1 cell)
-        //    -> allows 「切至自动继续」, STILL never renders 「切至极速继续」!
+        //    -> allows 「切至自动继续」, STILL never renders 「切至跳过确认继续」!
         app.start_ai_prompt_with_wire("改写 A1".into(), None);
         app.ai.confirmation_label = Some("覆盖「Sheet1」中已有内容的 1 个单元格：A1".into());
         app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
@@ -8065,7 +8005,7 @@ mod grouped_undo_tests {
         assert!(joined2.contains("执行此操作"), "{joined2}");
         assert!(joined2.contains("切至自动继续"), "{joined2}");
         assert!(joined2.contains("取消"), "{joined2}");
-        assert!(!joined2.contains("切至极速继续"), "{joined2}");
+        assert!(!joined2.contains("切至极速继续") && !joined2.contains("切至跳过确认继续"), "{joined2}");
         app.stop_ai_generation();
     }
 
@@ -8118,11 +8058,11 @@ mod grouped_undo_tests {
         }
         let mut turbo_pos = None;
         for cs in &out.unwrap().shapes {
-            find_text_center(std::slice::from_ref(&cs.shape), "极速", &mut turbo_pos);
+            find_text_center(std::slice::from_ref(&cs.shape), "跳过确认", &mut turbo_pos);
         }
-        let turbo_pos = turbo_pos.expect("composer 极速 pill should render");
+        let turbo_pos = turbo_pos.expect("composer 跳过确认 pill should render");
 
-        // 1) Clicking 「极速」 does NOT immediately arm Turbo; it shows a high-risk confirmation prompt!
+        // 1) Clicking 「跳过确认」 does NOT immediately arm Turbo; it shows a high-risk confirmation prompt!
         for pressed in [true, false] {
             let mut click = raw.clone();
             click.events = vec![
@@ -8149,12 +8089,12 @@ mod grouped_undo_tests {
             collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
             find_text_center(
                 std::slice::from_ref(&cs.shape),
-                "确认开启极速模式",
+                "确认跳过",
                 &mut confirm_btn_pos,
             );
         }
         let joined = texts.join("\n");
-        assert!(joined.contains("确认开启「极速」模式？"), "{joined}");
+        assert!(joined.contains("本次会话跳过确认？"), "{joined}");
         assert!(joined.contains("删除行列") && joined.contains("清空数据"), "{joined}");
         let confirm_btn_pos = confirm_btn_pos.expect("confirm turbo button should render");
 

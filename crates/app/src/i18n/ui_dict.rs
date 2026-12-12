@@ -238,7 +238,7 @@ pub(super) const UI_TEXT_EN: &[(&str, &str)] = &[
     ("已深度思考 · 收起", "Thought Process · Collapse"),
     ("深度思考中…", "Thinking…"),
     ("输入需求，可拖入文件或粘贴路径…（Enter 发送）", "Ask AI, drop files, or paste a path… (Enter to send)"),
-    ("极速", "Turbo"),
+    ("跳过确认", "Skip prompts"),
     ("允许执行", "Approve"),
     ("拒绝", "Decline"),
     ("本次会话切至自动继续", "Switch to Auto for Session"),

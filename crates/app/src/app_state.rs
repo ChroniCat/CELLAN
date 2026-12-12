@@ -937,8 +937,12 @@ impl GridInteractionState {
         prev
     }
 
-    pub(crate) fn on_doc_switch_reset(&mut self) {
+    pub(crate) fn clear_sheet_group(&mut self) {
         self.selected_sheets.clear();
+    }
+
+    pub(crate) fn on_doc_switch_reset(&mut self) {
+        self.clear_sheet_group();
         self.nav_rect = None;
         self.dv_open = None;
         self.dv_query.clear();

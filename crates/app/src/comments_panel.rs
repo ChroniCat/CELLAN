@@ -847,9 +847,13 @@ impl SheetApp {
         }
     }
 
-    pub(crate) fn toggle_comments_panel(&mut self) {
+    pub(crate) fn toggle_comments_panel(&mut self, ctx: &egui::Context) {
         use crate::app_state::{CloseReason, RightSidebarSlot};
         if self.is_non_ai_sidebar_open(RightSidebarSlot::Comments) {
+            if !crate::ui_kit::workspace_panels::visible(ctx, self.doc_uid, false) {
+                crate::ui_kit::workspace_panels::reveal(ctx, self.doc_uid, false);
+                return;
+            }
             self.close_non_ai_sidebar(RightSidebarSlot::Comments, CloseReason::UserDismiss);
             self.status = "已关闭批注管理面板".into();
         } else {
@@ -2508,12 +2512,13 @@ impl SheetApp {
                 body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
                 body_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                // 筛选与搜索区（统一悬浮白卡内衬）
-                egui::Frame::NONE
+                // A short pane must leave room for at least the first result.
+                let empty_scope = total_count == 0 && self.comments_panel.query.is_empty();
+                let mut draw_filters = |ui: &mut egui::Ui| egui::Frame::NONE
                     .fill(pal.card_bg)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(&mut body_ui, |ui| {
-                        ui.set_width((body_rect.width() - 20.0).max(80.0));
+                    .inner_margin(egui::Margin::symmetric(10, if body_rect.height() < 120.0 { 3 } else { 8 }))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(80.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
                         // 范围切换 + 作者下拉
                         ui.horizontal(|ui| {
@@ -2540,6 +2545,7 @@ impl SheetApp {
                                 self.comments_panel.confirm_batch_delete = false;
                                 self.comments_panel.confirm_delete_one = None;
                             }
+                            if empty_scope { return; }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2589,7 +2595,7 @@ impl SheetApp {
                                 },
                             );
                         });
-
+                        if empty_scope { return; }
                         // 搜索框
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2777,6 +2783,16 @@ impl SheetApp {
                             });
                         }
                     });
+                if body_rect.height() < 230.0 && !empty_scope {
+                    egui::ScrollArea::vertical()
+                        .id_salt("comments_panel_filters")
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(28.0)
+                        .max_height((body_rect.height() * 0.55).max(28.0))
+                        .show(&mut body_ui, &mut draw_filters);
+                } else {
+                    draw_filters(&mut body_ui);
+                }
 
                 let sep_r = body_ui.available_rect_before_wrap();
                 body_ui.painter().line_segment(
@@ -3226,13 +3242,14 @@ impl SheetApp {
                     cr.height().max(48.0)
                 };
 
-                let scroll_h = body_ui.available_height().max(40.0);
+                let scroll_h = body_ui.available_height().max(1.0);
                 body_ui.scope(|ui| {
                     let orig_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
                     if filtered_len == 0 {
                         egui::ScrollArea::vertical()
                             .id_salt("comments_sidebar_scroll")
+                            .min_scrolled_height(16.0)
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(
@@ -3241,7 +3258,7 @@ impl SheetApp {
                             .show(ui, |ui| {
                                 ui.visuals_mut().widgets = orig_widgets;
                                 egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .inner_margin(egui::Margin::symmetric(10, if scroll_h < 60.0 { 1 } else { 8 }))
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 8.0;
                                         ui_kit::state_view(
@@ -3270,6 +3287,7 @@ impl SheetApp {
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("comments_sidebar_scroll")
+                            .min_scrolled_height(16.0)
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(

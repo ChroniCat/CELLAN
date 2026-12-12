@@ -18,7 +18,7 @@ pub enum AiExecutionMode {
     /// 自动模式：可一键撤销的表内编辑、排版与不写外盘的 Python 脚本自动执行；
     /// 仅清空/去重/删行列/删批注/删分析对象与向 `/output` 外盘导出前确认。
     Auto,
-    /// 极速模式：所有工具调用与 Python 沙箱全程免确认自动执行（仍受只读目录、
+    /// 跳过确认模式：所有工具调用与 Python 沙箱全程免确认自动执行（仍受只读目录、
     /// `/output` 仅新建、进程资源上限、工作表保护、协作锁与一键撤销约束）。
     Turbo,
 }
@@ -58,7 +58,7 @@ impl AiExecutionMode {
         match self {
             Self::Confirm => "手动",
             Self::Auto => "自动",
-            Self::Turbo => "极速",
+            Self::Turbo => "跳过确认",
         }
     }
 
@@ -68,7 +68,7 @@ impl AiExecutionMode {
         match self {
             Self::Confirm => "手动确认：覆盖单元格、格式/结构修改与 Python 脚本执行前逐项确认",
             Self::Auto => "自动模式：常规表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；批量覆盖已有数据（≥50 格）、清空/去重/删除或向 /output 外盘导出前确认",
-            Self::Turbo => "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重、批量覆盖及导出文件等高风险操作都将跳过确认直接执行（重启后自动恢复已保存的安全模式）",
+            Self::Turbo => "高风险 · 仅本次会话。删除行列、清空内容、去重、批量覆盖及导出文件等高风险操作都将跳过确认直接执行（重启后自动恢复已保存的安全模式）",
         }
     }
 
@@ -78,7 +78,7 @@ impl AiExecutionMode {
         match self {
             Self::Confirm => "已切换至手动模式",
             Self::Auto => "已切换至自动模式",
-            Self::Turbo => "已启用极速模式（仅本次会话）",
+            Self::Turbo => "已开启跳过确认（仅本次会话）",
         }
     }
 }
