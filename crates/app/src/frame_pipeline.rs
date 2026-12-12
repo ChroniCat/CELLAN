@@ -395,7 +395,7 @@ pub(crate) trait FramePipelineHost {
     ) -> bool;
     fn autofit_col(&mut self, ctx: &egui::Context, col: u32);
     fn autofit_row(&mut self, ctx: &egui::Context, row: u32);
-    fn run_phase1_async_polls(&mut self, ctx: &egui::Context);
+    fn run_phase1_async_polls(&mut self, ctx: &egui::Context, times: &mut crate::slow_frame::Timings);
 
     // Phase 2 grouped stage hooks
     fn run_phase2_pre_probe_dialogs(&mut self, ctx: &egui::Context);
@@ -521,18 +521,24 @@ pub(crate) fn run_frame(
     let _cell_cursor_guard = CellCursorFrameGuard(ctx);
 
     // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
+    let mut trace = crate::slow_frame::Frame::begin();
     let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
+    poll_background_tasks(host, ctx, &mut trace.phases);
     let chrome_key_before_ui = host.center_chrome_key();
     let focused_before_ui = ctx.memory(|m| m.focused());
     // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
+    let t = Instant::now();
     update_phase2_floating_dialogs_and_popups(host, ctx);
+    trace.phases.dialogs = t.elapsed();
     // 阶段 3：缩放手势、标题栏、功能区与编辑栏
     let fx_grid_preview = update_phase3_top_chrome_and_formula_bar(host, ctx);
     // 阶段 4：状态栏、工作表底栏、协作光标广播与左右侧边栏
     update_phase4_status_bar_and_sidebars(host, ctx);
     // 阶段 5：中央网格/开始页、快捷键分发、编辑栏零滞后预览、Chrome 同步与后台视图
+    let t = Instant::now();
     let clean_typing_surface_before =
         update_phase5_central_grid_and_chrome_sync(host, ctx, fx_grid_preview);
+    trace.phases.grid = t.elapsed();
     // 阶段 6：加载遮罩、收尾探针、空闲休眠重绘调度与纯净打字事件清理
     update_phase6_overlays_probes_and_repaint_schedule(
         host,
@@ -548,6 +554,12 @@ pub(crate) fn run_frame(
         chrome_key_before_ui,
         focused_before_ui,
     );
+    trace.finish(|| {
+        let st = host.ctx();
+        let rooms = usize::from(st.net.is_some()) + st.workspace.tabs.iter()
+            .filter(|t| matches!(t, TabSlot::Parked(d) if d.core.net.is_some())).count();
+        (st.workspace.tabs.len(), rooms, st.doc.collab.peers_list.len())
+    });
 }
 
 // ============================================================================
@@ -2124,7 +2136,15 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             }
         }
     }
-    host.run_phase1_async_polls(ctx);
+    frame_start
+}
+
+fn poll_background_tasks(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    times: &mut crate::slow_frame::Timings,
+) {
+    host.run_phase1_async_polls(ctx, times);
     host.tick_backup_center(ctx);
     {
         let r = host.ctx();
@@ -2152,7 +2172,6 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
-    frame_start
 }
 
 /// 帧阶段 2：浮动对话框、工具窗、透视表弹窗与周期性会话监控。

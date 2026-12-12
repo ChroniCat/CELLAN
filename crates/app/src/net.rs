@@ -89,6 +89,11 @@ pub enum NetEvent {
     SortRepairs { sheet:usize, first_ts:u64, items:Vec<sheetcore::sync::SortRepair> },
     /// 宿主初始/重连快照接收完毕
     SnapshotDone,
+    /// Full snapshots travel with their FIFO boundary, even if a new Welcome
+    /// reaches the reader before the UI consumes the previous connection.
+    PreparedSnapshotDone(Box<PreparedGuestSnapshot>),
+    CaptureDeltaBase(Sender<sheetcore::sync::DeltaBase>),
+    DeltaSnapshotDone(Box<sheetcore::sync::PreparedDelta>),
     Cursor(Cursor),
     /// 某格被批准编辑（含自己）
     LockOk { site: u32, name: String, sheet: usize, row: u32, col: u32 },
@@ -263,6 +268,39 @@ pub enum NetEvent {
     },
     Denied(String),
     Error(String),
+}
+
+impl NetEvent {
+    // The host's room watermark advances on the reader thread before the
+    // workbook is updated. These events can change that workbook. Count
+    // cells for the three event types the UI may coalesce across frames.
+    fn host_write_units(&self) -> u64 {
+        match self {
+            Self::Ops(ops) => ops.len() as u64,
+            Self::Styles { items, .. } | Self::ConfirmedStyles(items) => items.len() as u64,
+            Self::Sorted(_) | Self::CommittedSortStyles(_) | Self::LocalSortRepair(_)
+            | Self::CellShiftCommitted { .. } | Self::RoomTxCommitted { .. }
+            | Self::PivotSyncCommitted { .. } | Self::Structural { .. }
+            | Self::AxisStyles { .. } | Self::Merge { .. } | Self::SheetMeta { .. }
+            | Self::WriteRejected { .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// A prefetched event stays outstanding until its UI handler returns. Own
+/// the counter so replacing a connection cannot release the new room's work.
+#[must_use]
+pub(crate) struct ApplyingHostWrite {
+    pending: Arc<AtomicU64>,
+    units: u64,
+}
+
+impl Drop for ApplyingHostWrite {
+    fn drop(&mut self) {
+        let pending = self.pending.fetch_sub(self.units, Ordering::AcqRel);
+        debug_assert!(pending >= self.units, "host write was not queued");
+    }
 }
 
 static NEXT_NET_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1347,6 +1385,7 @@ fn accept_incoming_update_slice(
 #[derive(Clone)]
 struct EvtTx {
     tx: Sender<NetEvent>,
+    pending_host_writes: Option<Arc<AtomicU64>>,
     wake: Arc<Mutex<Option<eframe::egui::Context>>>,
     t0: std::time::Instant,
     last_cursor_wake_ms: Arc<AtomicU64>,
@@ -1354,11 +1393,12 @@ struct EvtTx {
 }
 
 impl EvtTx {
-    fn new(tx: Sender<NetEvent>) -> (Self, Arc<Mutex<Option<eframe::egui::Context>>>) {
+    fn new(tx: Sender<NetEvent>, hosting: bool) -> (Self, Arc<Mutex<Option<eframe::egui::Context>>>) {
         let wake = Arc::new(Mutex::new(None));
         (
             Self {
                 tx,
+                pending_host_writes: hosting.then(Default::default),
                 wake: wake.clone(),
                 t0: std::time::Instant::now(),
                 last_cursor_wake_ms: Arc::new(AtomicU64::new(0)),
@@ -1369,7 +1409,18 @@ impl EvtTx {
     }
 
     fn send(&self, ev: NetEvent) -> Result<(), std::sync::mpsc::SendError<NetEvent>> {
+        // Reserve before send while the room's commit is still ordered.
+        // The UI thread can receive and apply an event immediately.
+        if let Some(pending) = &self.pending_host_writes {
+            let units = ev.host_write_units();
+            if units != 0 {
+                pending.fetch_add(units, Ordering::Release);
+            }
+        }
         let res = self.tx.send(ev);
+        if let Err(err) = &res && let Some(pending) = &self.pending_host_writes {
+            pending.fetch_sub(err.0.host_write_units(), Ordering::AcqRel);
+        }
         if res.is_ok() {
             if let Ok(guard) = self.wake.lock() {
                 if let Some(ctx) = guard.as_ref() {
@@ -1600,8 +1651,8 @@ fn permute_seq_map(
 const MAX_SAVE_CHECKPOINTS: usize = 8;
 
 /// 后台在加入者监督线程中直接组装完成的列式工作簿快照，
-/// 供 UI 线程在 `SnapshotDone` 时以 `O(页数)` 原子移交，消除 50 万次 `BTreeMap` 插入与 `CellStyle` 深拷贝。
-#[allow(dead_code)]
+/// 随 `PreparedSnapshotDone` 原子移交给 UI 线程。
+#[derive(Clone)]
 pub struct PreparedGuestSnapshot {
     pub sheets: Vec<sheetcore::Sheet>,
     pub styles: sheetcore::style::StyleTable,
@@ -1612,7 +1663,15 @@ pub struct PreparedGuestSnapshot {
     pub host_site: u32,
 }
 
-#[allow(dead_code)]
+impl std::fmt::Debug for PreparedGuestSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedGuestSnapshot")
+            .field("sheets", &self.sheets.len())
+            .field("overlay_ops", &self.overlay_ops.len())
+            .finish()
+    }
+}
+
 impl PreparedGuestSnapshot {
     pub fn install(self, wb: &mut sheetcore::Workbook, peer: Option<&mut sheetcore::sync::Peer>) {
         sheetcore::sync::install_guest_snapshot_into_workbook(
@@ -2758,6 +2817,9 @@ pub struct Net {
     local_sort_ranges: Mutex<Vec<(u64,u64)>>,
     cmd: Sender<Cmd>,
     pub events: Receiver<NetEvent>,
+    // Coalesced events deferred at a UI frame boundary. Owned by the same
+    // connection as the receiver so changing rooms cannot leak queued writes.
+    pub(crate) frame_tail: std::collections::VecDeque<NetEvent>,
     pub hosting: bool,
     pub port: u16,
     pub addr: String,
@@ -2806,14 +2868,14 @@ pub struct Net {
     conn_nonce: Arc<AtomicU64>,
     host_audit_identities: Option<Arc<Mutex<HashMap<u32, sheetcore::audit::AuditAuthor>>>>,
     host_audit_sync: Option<Arc<Mutex<Option<(String, u64, String)>>>>,
-    staged_save_cursor: Mutex<Option<(u64, u64, usize)>>,
+    // An explicitly unavailable cursor must survive until completion too.
+    staged_save_cursor: Mutex<Option<(u64, Option<(u64, usize)>)>>,
     peer_update_dl: Arc<Mutex<Option<ActivePeerDownload>>>,
     update_seed_override: SharedUpdateSeed,
     seeder_queue: UpdateSeederQueue,
     cursor_throttle: CursorSendThrottle,
     fast_snapshot_handoff: Arc<AtomicBool>,
     seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>>,
-    ready_snapshot: Arc<Mutex<Option<PreparedGuestSnapshot>>>,
     evt_tx: EvtTx,
     t0: std::time::Instant,
 }
@@ -5295,6 +5357,8 @@ fn proof_matches(got: &str, expect: &str) -> bool {
 }
 
 impl Net {
+    pub(crate) fn handle_id(&self) -> u64 { self.handle_id }
+
     pub fn is_live(&self) -> bool {
         self.hosting || self.connected.load(Ordering::SeqCst)
     }
@@ -5501,6 +5565,10 @@ impl Net {
     }
 
     pub fn set_base_hash(&self, hash: String) {
+        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if !hash.is_empty() && self.has_pending_host_writes() {
+            return;
+        }
         if let Some(wm) = &self.host_watermark
             && !hash.is_empty()
         {
@@ -5532,6 +5600,9 @@ impl Net {
             return;
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.has_pending_host_writes() {
+            return;
+        }
         let srev = self
             .host_structs
             .as_ref()
@@ -5543,7 +5614,7 @@ impl Net {
         }
     }
 
-    /// 启用加入者后台列式工作簿快照直接移交（配合 `take_prepared_snapshot` 使用）。
+    /// 启用加入者后台列式工作簿快照直接移交，完成事件自带本次快照。
     #[allow(dead_code)]
     pub fn enable_fast_snapshot_handoff(&self) {
         self.fast_snapshot_handoff.store(true, Ordering::Release);
@@ -5558,12 +5629,6 @@ impl Net {
     ) {
         *self.seed_styles.lock().unwrap_or_else(|e| e.into_inner()) = Some(base_styles.clone());
         self.fast_snapshot_handoff.store(true, Ordering::Release);
-    }
-
-    /// 在收到 `NetEvent::SnapshotDone` 时取走后台已组装完毕的列式工作簿快照。
-    #[allow(dead_code)]
-    pub fn take_prepared_snapshot(&self) -> Option<PreparedGuestSnapshot> {
-        self.ready_snapshot.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn host_now_ms(&self) -> u64 {
@@ -6413,11 +6478,27 @@ impl Net {
         }
         true
     }
+
+    pub(crate) fn mark_event_applying(&self, event: &NetEvent) -> Option<ApplyingHostWrite> {
+        let pending = self.evt_tx.pending_host_writes.as_ref()?;
+        let units = event.host_write_units();
+        (units != 0).then(|| ApplyingHostWrite { pending: pending.clone(), units })
+    }
+
+    pub(crate) fn has_pending_host_writes(&self) -> bool {
+        self.evt_tx.pending_host_writes.as_ref().is_some_and(|n| n.load(Ordering::Acquire) != 0)
+    }
+
+    /// Only a caught-up workbook can be paired with the current room cursor.
+    /// Check under the same lock as the watermark update and event enqueue.
     pub fn current_watermark_cursor(&self) -> Option<(u64, usize)> {
         if !self.hosting {
             return None;
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.has_pending_host_writes() {
+            return None;
+        }
         let wm_seq = self.host_watermark.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).seq;
         let srev = self
             .host_structs
@@ -6572,14 +6653,9 @@ impl Net {
         if !self.hosting {
             return None;
         }
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        let wm_seq = self.host_watermark.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).seq;
-        let srev = self
-            .host_structs
-            .as_ref()
-            .map_or(0, |h| h.lock().unwrap_or_else(|e| e.into_inner()).len());
-        *self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock, wm_seq, srev));
-        Some((wm_seq, srev))
+        let cursor = self.current_watermark_cursor();
+        *self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock, cursor));
+        cursor
     }
 
     /// 使用拍保存快照时刻捕获的 `(wm_seq, struct_rev)` 异步校验文件 `(len, modified)` 稳定后登记检查点并广播 `Saved`。
@@ -6605,7 +6681,7 @@ impl Net {
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         {
             let mut staged = self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner());
-            if staged.is_some_and(|(c, _, _)| c <= clock) {
+            if staged.is_some_and(|(c, _)| c <= clock) {
                 *staged = None;
             }
         }
@@ -6686,6 +6762,18 @@ impl Net {
                 wm_guard.record_checkpoint(hash, saved_seq, saved_srev);
             });
         }
+        // A save made while the workbook was behind cannot acknowledge
+        // edits. Still forward physical file receipts when present so peers
+        // can rebase BIFF8/OOXML metadata without clearing their edits. A
+        // seeded workbook's clock starts at one.
+        let clock = if explicit_cursor && cursor.is_none() {
+            if biff8.is_none() && ooxml_charts.is_none() {
+                return;
+            }
+            0
+        } else {
+            clock
+        };
         let watermark_seq = cursor.map(|(seq, _)| seq);
         let msg = Msg::Saved {
             site: self.site,
@@ -6704,7 +6792,11 @@ impl Net {
     /// 宿主保存完成后的统一回执广播入口（按是否持有快照时刻游标自动分派，供活动与后台宿主复用）。
     #[allow(dead_code)]
     pub fn notify_saved_receipt(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.notify_saved_receipt_with_receipts(clock, cursor, None, None);
+        if cursor.is_some() {
+            self.notify_saved_receipt_with_receipts(clock, cursor, None, None);
+        } else {
+            self.send_saved_receipt_auto(clock, None, None);
+        }
     }
 
     /// 宿主保存完成后的统一回执广播入口（支持随附 BIFF8 `.xls` 新摘要与已落盘整行记录）。
@@ -6726,11 +6818,9 @@ impl Net {
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     ) {
-        if cursor.is_some() {
-            self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts);
-        } else {
-            self.send_saved_receipt_auto(clock, biff8, ooxml_charts);
-        }
+        // A missing cursor here was captured before the disk write. Do not
+        // infer one from a queue that may have drained during the save.
+        self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts);
     }
 
     pub fn broadcast_saved(&self, clock: u64) {
@@ -6748,30 +6838,34 @@ impl Net {
         }
         let staged = {
             let mut guard = self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_some_and(|(c, _, _)| c == clock) {
-                guard.take().map(|(_, seq, srev)| (seq, srev))
+            if guard.is_some_and(|(c, _)| c == clock) {
+                guard.take().map(|(_, cursor)| cursor)
             } else {
                 None
             }
         };
         if let Some(cur) = staged {
-            self.send_saved_receipt_impl(clock, Some(cur), true, biff8, ooxml_charts);
+            self.send_saved_receipt_impl(clock, cur, true, biff8, ooxml_charts);
             return;
         }
-        let cursor = (|| {
+        let cursor = {
             let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            if self.has_pending_host_writes() {
+                return;
+            }
             let max_clk = self
                 .host_max_clock
                 .as_ref()
                 .map_or(0, |c| c.load(Ordering::Acquire));
-            let wm_seq = self.host_watermark.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).seq;
+            let Some(wm) = &self.host_watermark else { return };
+            let wm_seq = wm.lock().unwrap_or_else(|e| e.into_inner()).seq;
             let srev = self
                 .host_structs
                 .as_ref()
                 .map_or(0, |h| h.lock().unwrap_or_else(|e| e.into_inner()).len());
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
-        })();
+        };
         self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts);
     }
 
@@ -7945,7 +8039,7 @@ fn host_initialized(
     let sockets = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let (evt_raw_tx, evt_rx) = channel::<NetEvent>();
-    let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx);
+    let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx, true);
     let alive = Arc::new(AtomicBool::new(true));
     let connected = Arc::new(AtomicBool::new(true));
     let stop_signal = new_stop_signal();
@@ -10601,6 +10695,7 @@ fn host_initialized(
         site,
         cmd: cmd_tx,
         events: evt_rx,
+        frame_tail: Default::default(),
         hosting: true,
         port,
         addr: format!("0.0.0.0:{port}"),
@@ -10683,7 +10778,6 @@ fn host_initialized(
         cursor_throttle: CursorSendThrottle::default(),
         fast_snapshot_handoff: Arc::new(AtomicBool::new(false)),
         seed_styles: Arc::new(Mutex::new(None)),
-        ready_snapshot: Arc::new(Mutex::new(None)),
         evt_tx: evt_tx_self,
         t0,
     };
@@ -10869,6 +10963,39 @@ fn connect_any_target(targets: &[String], timeout: Duration) -> std::io::Result<
 }
 
 const SNAPSHOT_EVENT_COALESCE: usize = 32_768;
+
+/// One per connection and snapshot. The network reader never waits for the
+/// UI to capture a base. If it is busy, the sorted winners still avoid a second
+/// tree build and a per-key lookup on the foreground thread.
+struct DeltaCollector {
+    peer: sheetcore::sync::Peer,
+    base: Option<Receiver<sheetcore::sync::DeltaBase>>,
+}
+
+impl DeltaCollector {
+    fn new(site: u32) -> Self {
+        Self { peer: sheetcore::sync::Peer::new(site), base: None }
+    }
+
+    fn push(&mut self, events: &EvtTx, ops: Vec<Op>) {
+        if self.base.is_none() && self.peer.cells.len() + ops.len() >= 4096 {
+            let (tx, rx) = channel();
+            let _ = events.send(NetEvent::CaptureDeltaBase(tx));
+            self.base = Some(rx);
+        }
+        for op in ops {
+            self.peer.apply(op);
+        }
+    }
+
+    fn finish(self) -> NetEvent {
+        if self.peer.cells.is_empty() {
+            return NetEvent::SnapshotDone;
+        }
+        let base = self.base.and_then(|rx| rx.try_recv().ok()).unwrap_or_default();
+        NetEvent::DeltaSnapshotDone(Box::new(sheetcore::sync::PreparedDelta::build(self.peer, base)))
+    }
+}
 
 struct PreparedGuestSnapshotBuilder {
     sheets: Vec<sheetcore::Sheet>,
@@ -11080,7 +11207,7 @@ fn join_session(
 
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let (evt_raw_tx, evt_rx) = channel::<NetEvent>();
-    let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx);
+    let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx, false);
     let evt_tx_clone = evt_tx.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let connected_flag = Arc::new(AtomicBool::new(false));
@@ -11147,8 +11274,6 @@ fn join_session(
     let fast_handoff_for_reader = fast_snapshot_handoff.clone();
     let seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>> = Arc::new(Mutex::new(None));
     let seed_styles_for_reader = seed_styles.clone();
-    let ready_snapshot: Arc<Mutex<Option<PreparedGuestSnapshot>>> = Arc::new(Mutex::new(None));
-    let ready_snapshot_for_reader = ready_snapshot.clone();
     let cmd_tx_for_stream = cmd_tx.clone();
 
     let pending_sorts: Arc<Mutex<std::collections::BTreeMap<u64,Arc<SortBatch>>>> = Default::default();
@@ -11462,6 +11587,7 @@ fn join_session(
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
                 let mut snap_builder: Option<PreparedGuestSnapshotBuilder> = None;
+                let mut delta_builder: Option<DeltaCollector> = None;
                 let mut conn_room_id = String::new();
                 let mut conn_welcome_wm = 0u64;
                 let mut conn_welcome_srev = 0usize;
@@ -11814,7 +11940,6 @@ fn join_session(
                             got_welcome = true;
                             in_initial_snapshot = true;
                             pending_snap_ops.clear();
-                            *ready_snapshot_for_reader.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             snap_builder = (!delta_sync
                                 && fast_handoff_for_reader.load(Ordering::Acquire))
                             .then(|| {
@@ -11822,6 +11947,8 @@ fn join_session(
                                     seed_styles_for_reader.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                                 )
                             });
+                            delta_builder = (delta_sync && fast_handoff_for_reader.load(Ordering::Acquire))
+                                .then(|| DeltaCollector::new(site));
                             conn_room_id = room_id;
                             conn_welcome_wm = watermark;
                             conn_welcome_srev = structure_revision;
@@ -11908,13 +12035,14 @@ fn join_session(
                                 }
                             });
                         }
-                        Msg::SnapshotChunk { ops, last } => {
-                            if last && shift_parts != 0 && !overlay_complete { break; }
+                        Msg::SnapshotChunk { ops, last: false } => {
                             if in_initial_snapshot {
                                 if let Some(b) = snap_builder.as_mut() {
                                     if !ops.is_empty() {
                                         b.apply_ops(ops);
                                     }
+                                } else if let Some(d) = delta_builder.as_mut() {
+                                    d.push(&evt_tx, ops);
                                 } else if !ops.is_empty() {
                                     pending_snap_ops.extend(ops);
                                     if pending_snap_ops.len() >= SNAPSHOT_EVENT_COALESCE {
@@ -11923,61 +12051,31 @@ fn join_session(
                                         ));
                                     }
                                 }
-                                if last {
-                                    in_initial_snapshot = false;
-                                    if let Some(b) = snap_builder.take() {
-                                        *ready_snapshot_for_reader.lock().unwrap_or_else(|e| e.into_inner()) =
-                                            Some(b.finish());
-                                    } else if !pending_snap_ops.is_empty() {
-                                        let _ = evt_tx.send(NetEvent::Ops(std::mem::take(
-                                            &mut pending_snap_ops,
-                                        )));
-                                    }
-                                    synced_once = true;
-                                    if !conn_room_id.is_empty() && conn_welcome_wm >= 1 {
-                                        resume_state = Some((
-                                            conn_room_id.clone(),
-                                            conn_welcome_wm,
-                                            conn_welcome_srev,
-                                        ));
-                                    }
-                                    finish_shift_snapshot(&evt_tx, &shift_pending_reader, &room_tx_pending_reader, shift_receipt);
-                                }
-                            } else {
-                                if !ops.is_empty() {
-                                    let _ = evt_tx.send(NetEvent::Ops(ops));
-                                }
-                                if last {
-                                    synced_once = true;
-                                    if !conn_room_id.is_empty() && conn_welcome_wm >= 1 {
-                                        resume_state = Some((
-                                            conn_room_id.clone(),
-                                            conn_welcome_wm,
-                                            conn_welcome_srev,
-                                        ));
-                                    }
-                                    finish_shift_snapshot(&evt_tx, &shift_pending_reader, &room_tx_pending_reader, shift_receipt);
-                                }
+                            } else if !ops.is_empty() {
+                                // Live cell batches also use nonterminal SnapshotChunk frames.
+                                let _ = evt_tx.send(NetEvent::Ops(ops));
                             }
                         }
-                        Msg::Snapshot { ops } => {
+                        Msg::SnapshotChunk { ops, last: true } | Msg::Snapshot { ops } => {
                             if shift_parts != 0 && !overlay_complete { break; }
                             in_initial_snapshot = false;
-                            if let Some(mut b) = snap_builder.take() {
+                            let done = if let Some(mut b) = snap_builder.take() {
                                 if !ops.is_empty() {
                                     b.apply_ops(ops);
                                 }
-                                *ready_snapshot_for_reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(b.finish());
+                                NetEvent::PreparedSnapshotDone(Box::new(b.finish()))
+                            } else if let Some(mut d) = delta_builder.take() {
+                                d.push(&evt_tx, ops);
+                                d.finish()
                             } else {
-                                if !ops.is_empty() {
-                                    pending_snap_ops.extend(ops);
-                                }
+                                pending_snap_ops.extend(ops);
                                 if !pending_snap_ops.is_empty() {
                                     let _ = evt_tx.send(NetEvent::Ops(std::mem::take(
                                         &mut pending_snap_ops,
                                     )));
                                 }
-                            }
+                                NetEvent::SnapshotDone
+                            };
                             synced_once = true;
                             if !conn_room_id.is_empty() && conn_welcome_wm >= 1 {
                                 resume_state = Some((
@@ -11986,7 +12084,7 @@ fn join_session(
                                     conn_welcome_srev,
                                 ));
                             }
-                            finish_shift_snapshot(&evt_tx, &shift_pending_reader, &room_tx_pending_reader, shift_receipt);
+                            finish_shift_snapshot(&evt_tx, &shift_pending_reader, &room_tx_pending_reader, shift_receipt, done);
                         }
                         Msg::Watermark { seq, structure_revision, ack_site, ack_ts } => {
                             if ack_site == site && ack_ts > 0 {
@@ -12010,7 +12108,11 @@ fn join_session(
                             {
                                 min_saved_wm_for_reader.fetch_add(1, Ordering::AcqRel);
                             }
-                            let _ = evt_tx.send(NetEvent::Ops(vec![op]));
+                            if let Some(d) = delta_builder.as_mut() {
+                                d.push(&evt_tx, vec![op]);
+                            } else {
+                                let _ = evt_tx.send(NetEvent::Ops(vec![op]));
+                            }
                         }
                         Msg::Ops { ops } => {
                             if !in_initial_snapshot
@@ -12020,7 +12122,11 @@ fn join_session(
                             {
                                 min_saved_wm_for_reader.fetch_add(1, Ordering::AcqRel);
                             }
-                            let _ = evt_tx.send(NetEvent::Ops(ops));
+                            if let Some(d) = delta_builder.as_mut() {
+                                d.push(&evt_tx, ops);
+                            } else {
+                                let _ = evt_tx.send(NetEvent::Ops(ops));
+                            }
                         }
                         Msg::CellShiftRejected {id,phase,reason} if shift_cap_reader.load(Ordering::Acquire) => {
                             reject_pending_shift(&evt_tx, &shift_pending_reader, id, phase, reason);
@@ -12519,6 +12625,7 @@ fn join_session(
         site,
         cmd: cmd_tx,
         events: evt_rx,
+        frame_tail: Default::default(),
         hosting: false,
         sockets,
         port: first_port,
@@ -12590,7 +12697,6 @@ fn join_session(
         cursor_throttle: CursorSendThrottle::default(),
         fast_snapshot_handoff,
         seed_styles,
-        ready_snapshot,
         evt_tx: evt_tx_clone,
         t0: std::time::Instant::now(),
     })
@@ -15028,21 +15134,19 @@ mod integrity_tests {
 
         let mut ui_ops_events = 0usize;
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
-        loop {
+        let prepared = loop {
             let ev = guest_net
                 .events
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap();
             match ev {
                 NetEvent::Ops(_) => ui_ops_events += 1,
-                NetEvent::SnapshotDone => break,
+                NetEvent::PreparedSnapshotDone(snapshot) => break snapshot,
+                NetEvent::SnapshotDone => panic!("expected a prepared full snapshot"),
                 _ => {}
             }
-        }
+        };
         assert_eq!(ui_ops_events, 0, "后台直接组装列式快照时不应向 UI 通道倾倒逐块 Ops");
-        let prepared = guest_net
-            .take_prepared_snapshot()
-            .expect("SnapshotDone 时应可取走已组装完成的列式工作簿快照");
         let mut guest_wb = sheetcore::Workbook::new_blank();
         let mut guest_peer = sheetcore::sync::Peer::new(2);
         prepared.install(&mut guest_wb, Some(&mut guest_peer));
@@ -15054,6 +15158,58 @@ mod integrity_tests {
         );
         assert!(guest_wb.styles.get(guest_wb.sheet(0).style_of(10, 0)).bold);
         assert_eq!(guest_wb.sheet(0).merge_at(2, 0), Some((2, 0, 3, 1)));
+    }
+
+    #[test]
+    fn fast_snapshot_handoff_retains_queued_full_base_across_delta_reconnect() {
+        let _env = crate::test_env::TestEnv::new("handoff-reconnect-fifo");
+        let (host, port) = host_for_test(1, "Host", "handoff", "pw");
+        host.broadcast_op(super::tests::op(0, 11.0, 2, 1));
+        // Keep the first Welcome behind the opt-in, regardless of thread scheduling.
+        let (release, gate) = channel();
+        *host.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+        }));
+        let mut guest = join(
+            2, "Guest".into(), "handoff".into(), &format!("127.0.0.1:{port}"), "pw".into(),
+        ).unwrap();
+        guest.enable_fast_snapshot_handoff();
+        release.send(()).unwrap();
+
+        // The UI has prefetched the terminal event, but has yet to install its data.
+        let full = wait_event(&guest, 8000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
+            .expect("prepared full snapshot");
+        guest.frame_tail.push_back(full);
+        guest.disconnect_socket_for_test();
+        assert!(wait_event(&guest, 8000, |e| matches!(e, NetEvent::Disconnected(_))).is_some());
+        host.broadcast_op(super::tests::op(1, 22.0, 3, 1));
+        assert!(matches!(
+            wait_event(&guest, 8000, |e| matches!(e, NetEvent::Welcome { .. })),
+            Some(NetEvent::Welcome { delta_sync: true, .. })
+        ));
+        let delta = wait_event(&guest, 8000, |e| matches!(e, NetEvent::DeltaSnapshotDone(_)))
+            .expect("delta snapshot");
+        guest.frame_tail.push_back(delta);
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        let mut peer = sheetcore::sync::Peer::new(2);
+        let Some(NetEvent::PreparedSnapshotDone(full)) = guest.frame_tail.pop_front() else {
+            panic!("lost the first snapshot on reconnect");
+        };
+        full.install(&mut wb, Some(&mut peer));
+        assert_eq!(wb.sheet(0).value(0, 0), sheetcore::Value::Number(11.0));
+        assert_eq!(wb.sheet(0).value(1, 0), sheetcore::Value::Empty);
+        peer.cells.clear(); // Delta Welcome resets the replica but keeps the workbook.
+        let Some(NetEvent::DeltaSnapshotDone(delta)) = guest.frame_tail.pop_front() else {
+            panic!("missing reconnect delta");
+        };
+        let (keys, _) = delta.install(&mut peer, &mut wb);
+        assert_eq!(keys, [(0, 1, 0)]);
+        assert_eq!(wb.sheet(0).value(0, 0), sheetcore::Value::Number(11.0));
+        assert_eq!(wb.sheet(0).value(1, 0), sheetcore::Value::Number(22.0));
+
+        host.broadcast_ops(vec![super::tests::op(2, 33.0, 4, 1), super::tests::op(3, 44.0, 5, 1)]);
+        assert!(wait_event(&guest, 8000, |e| matches!(e, NetEvent::Ops(ops) if ops.len() == 2)).is_some());
     }
 
     #[test]
@@ -15193,8 +15349,11 @@ mod integrity_tests {
                 guest_net.enable_fast_snapshot_handoff();
             }
 
-            assert!(wait_event(&guest_net, 6000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
-            let prepared = guest_net.take_prepared_snapshot().expect("prepared snapshot");
+            let Some(NetEvent::PreparedSnapshotDone(prepared)) =
+                wait_event(&guest_net, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
+            else {
+                panic!("expected a prepared full snapshot");
+            };
             let mut guest_peer = sheetcore::sync::Peer::new(10 + idx as u32);
             prepared.install(&mut guest_wb, Some(&mut guest_peer));
 
@@ -15236,6 +15395,104 @@ mod integrity_tests {
             assert_eq!(guest_wb.sheet(1).freeze, Some((2, 0)));
             assert_eq!(guest_wb.sheet(1).merge_at(1, 1), Some((1, 1, 2, 2)));
         }
+    }
+
+    #[test]
+    fn host_save_cursor_waits_for_coalesced_writes_across_ui_frames() {
+        let _env = crate::test_env::TestEnv::new("save-cursor-frame-tail");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let (net, _) = host_for_test(1, "Host", "queued", "pw");
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+        app.doc.calc.manual_calc = true;
+        let cursor = net.current_watermark_cursor().unwrap();
+        net.inject_event_for_test(NetEvent::Cursor(Cursor {
+            site: 2, name: "Editor".into(), color: 2, sheet: 0, row: 0, col: 0,
+            end_row: None, end_col: None,
+        }));
+        assert_eq!(net.current_watermark_cursor(), Some(cursor));
+
+        // More than one UI batch. Coalescing must retire every source chunk
+        // exactly once, even after the receiver itself has been drained.
+        for row in 0..160 {
+            net.inject_event_for_test(NetEvent::Ops(vec![
+                super::tests::op(row, f64::from(row), u64::from(row) + 2, 2),
+            ]));
+        }
+        for row in 0..2 {
+            net.inject_event_for_test(NetEvent::Styles {
+                site: 2, snapshot: false,
+                items: vec![(0, row, 0, CellStyle { bold: true, ..Default::default() })],
+            });
+        }
+        app.net = Some(net);
+        app.poll_net_frame(&ctx);
+        let net = app.net.as_mut().unwrap();
+        net.frame_tail.extend(net.events.try_iter());
+        assert!(!net.frame_tail.is_empty());
+        let info = crate::collab_session::doc_save_host_info(Some(net), &app.doc.collab).unwrap();
+        assert_eq!(info.0, net.session_id);
+        assert!(info.2.is_none());
+        net.record_save_checkpoint("old-save".into());
+        net.set_base_hash("old-open".into());
+        {
+            let wm = net.host_watermark.as_ref().unwrap().lock().unwrap();
+            assert!(wm.find_checkpoint("old-save").is_none());
+            assert!(wm.find_checkpoint("old-open").is_none());
+        }
+        app.poll_net();
+        assert_eq!(app.wb.sheet(0).value(159, 0), sheetcore::Value::Number(159.0));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 0)).bold);
+        let net = app.net.as_ref().unwrap();
+        assert_eq!(net.current_watermark_cursor(), Some(cursor));
+        assert_eq!(net.note_save_snapshot(161), Some(cursor));
+    }
+
+    #[test]
+    fn save_during_pending_guest_style_cannot_skip_it_for_a_late_joiner() {
+        let _env = crate::test_env::TestEnv::new("save-cursor-guest-style");
+        let (host, port) = host_for_test(1, "Host", "queued", "pw");
+        let addr = format!("127.0.0.1:{port}");
+        let editor = join(2, "Editor".into(), "queued".into(), &addr, "pw".into()).unwrap();
+        assert!(wait_event(&editor, 8000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        editor.broadcast_style(0, vec![(7, 3, CellStyle { italic: true, ..Default::default() })]);
+        let style = wait_event(&host, 8000, |e| matches!(e, NetEvent::Styles { site: 2, .. }))
+            .expect("guest style committed by the host reader");
+        // A style does not advance the cell clock. Even a high clock cannot
+        // prove the write was present in the workbook captured for the save.
+        let old_cursor = host.note_save_snapshot(100);
+        assert!(old_cursor.is_none());
+        let applying = host.mark_event_applying(&style).unwrap();
+        assert!(host.current_watermark_cursor().is_none());
+        drop(applying);
+        let caught_up = host.current_watermark_cursor().unwrap();
+        let receipt = |digest| sheetcore::sync::Biff8SaveReceipt {
+            prev_source: None, new_source: [digest; 32], committed_row_ops: Vec::new(),
+        };
+        let old_hash = hex::encode(receipt(11).new_source);
+        // Simulate completion after the UI has caught up. A physical receipt
+        // may still be needed for rebasing, but it cannot clear unsaved edits.
+        // The compatibility entry point must respect the staged absence too.
+        host.notify_saved_receipt(100, old_cursor);
+        host.notify_saved_receipt_with_receipts(100, old_cursor, Some(receipt(11)), None);
+        assert!(matches!(
+            wait_event(&editor, 8000, |e| matches!(e, NetEvent::Saved { .. })),
+            Some(NetEvent::Saved { clock: 0, watermark_seq: None, biff8: Some(b), .. }) if b == receipt(11)
+        ));
+        assert!(host.host_watermark.as_ref().unwrap().lock().unwrap()
+            .find_checkpoint(&old_hash).is_none());
+        let late = join_with_base(3, "Late".into(), "queued".into(), &addr, "pw".into(), old_hash).unwrap();
+        assert!(matches!(
+            wait_event(&late, 8000, |e| matches!(e, NetEvent::Welcome { .. })),
+            Some(NetEvent::Welcome { delta_sync: false, .. })
+        ));
+        assert!(wait_event(&late, 8000, |e| matches!(e, NetEvent::Styles { items, .. }
+            if items.iter().any(|(si, r, c, s)| (*si, *r, *c) == (0, 7, 3) && s.italic))).is_some());
+        let new_cursor = host.note_save_snapshot(100);
+        assert_eq!(new_cursor, Some(caught_up));
+        host.notify_saved_receipt_with_receipts(100, new_cursor, Some(receipt(22)), None);
+        assert_eq!(host.host_watermark.as_ref().unwrap().lock().unwrap()
+            .find_checkpoint(&hex::encode(receipt(22).new_source)), new_cursor);
     }
 
     #[test]
@@ -15646,7 +15903,7 @@ mod integrity_tests {
             last_pct: 0,
         })));
         let (tx, rx) = channel();
-        let (evt_tx, _wake) = EvtTx::new(tx);
+        let (evt_tx, _wake) = EvtTx::new(tx, false);
         // Site 3 sends invalid base64 claiming version "99.1": must NOT abort site 2's download!
         accept_incoming_update_slice(&dl_slot, &evt_tx, 3, "99.1", 0, 16, "!!!bad!!!", &[], false);
         assert!(dl_slot.lock().unwrap().is_some(), "unrelated peer must not abort active download");

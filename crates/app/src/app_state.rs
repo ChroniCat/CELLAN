@@ -544,7 +544,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) xlink_last_check: Option<Instant>,
     pub(crate) xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
     pub(crate) xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
-    pub(crate) xlink_tab_gens: HashMap<(u64, usize), (u64, u64, u64)>,
+    pub(crate) xlink_tab_gens: HashMap<(u64, usize), crate::doc_io::xlinks::OpenTabSync>,
     pub(crate) xlink_tab_uids: HashMap<(u64, usize), u64>,
     pub(crate) xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: HashSet<u64>,

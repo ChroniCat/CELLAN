@@ -204,6 +204,7 @@ mod ui_prefs;
 mod command;
 mod key_dispatch;
 mod frame_pipeline;
+mod slow_frame;
 mod palette;
 mod ribbon;
 mod system_fonts;
@@ -1805,6 +1806,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 }
 
 impl recalc_sched::RecalcSchedHost for SheetApp {
+    fn processing_parked_book(&self) -> bool { self.workspace.polling_parked_collab }
     fn ctx_mut(&mut self) -> recalc_sched::RecalcSchedCtx<'_> {
         recalc_sched::RecalcSchedCtx {
             wb: &mut self.wb,
@@ -2189,29 +2191,48 @@ enum RevisionWriteCmd {
         entry: sheetcore::revision::Entry,
         legacy: bool,
     },
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// A single ordered marker in the writer's FIFO. Opening and saving move this
+/// receiver to the worker that actually needs the preceding writes to be done.
+#[derive(Default)]
+pub(crate) struct RevisionBarrier(Option<std::sync::mpsc::Receiver<()>>);
+
+impl RevisionBarrier {
+    fn wait(self) {
+        if let Some(ack) = self.0 {
+            let _ = ack.recv();
+        }
+    }
 }
 
 /// Dedicated single-thread background writer for per-edit revision logs (`add_revision`).
 /// Keeps single-cell Enter/Tab commits free of synchronous disk I/O while guaranteeing
-/// linearizability via `flush()` before `reload_revisions()` or `Drop`.
+/// FIFO ordering of append, rotation and flush. Drop drains the remaining queue.
 #[derive(Default)]
 pub(crate) struct RevisionLogWriter {
     tx: Option<std::sync::mpsc::Sender<RevisionWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    write_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RevisionLogWriter {
     fn spawn_worker(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel::<RevisionWriteCmd>();
+        let write_failures = self.write_failures.clone();
         let handle = std::thread::spawn(move || {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     RevisionWriteCmd::Append { path, entry, legacy } => {
-                        if legacy {
-                            let _ = sheetcore::revision::append(&path, &entry);
+                        let result = if legacy {
+                            sheetcore::revision::append(&path, &entry)
                         } else {
-                            let _ = sheetcore::revision::append_audit(&path, &entry);
+                            sheetcore::revision::append_audit(&path, &entry)
+                        };
+                        if result.is_err() {
+                            // Report failures even when the corresponding open/save was cancelled.
+                            write_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     RevisionWriteCmd::Flush(ack) => {
@@ -2244,13 +2265,21 @@ impl RevisionLogWriter {
         }
     }
 
+    fn barrier(&self) -> RevisionBarrier {
+        let Some(tx) = &self.tx else { return RevisionBarrier::default() };
+        // A rendezvous channel would stall all later writes while an open worker
+        // is parsing, still queued or its save target picker has been cancelled.
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let _ = tx.send(RevisionWriteCmd::Flush(ack_tx));
+        RevisionBarrier(Some(ack_rx))
+    }
+
     fn flush(&self) {
-        if let Some(tx) = &self.tx {
-            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
-            if tx.send(RevisionWriteCmd::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv();
-            }
-        }
+        self.barrier().wait();
+    }
+
+    fn take_write_failures(&self) -> usize {
+        self.write_failures.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -2273,6 +2302,8 @@ pub(crate) struct OpenAuxData {
 }
 
 enum OpenMsg {
+    /// The worker resolved a different spelling of an already-open or loading path.
+    DuplicatePath(PathBuf),
     /// Cached first display, whether automatic formulas need checking, diagnostics, file hash.
     Loaded(Box<Workbook>, bool, Box<sheetcore::xlsx::LoadDiag>, String),
     /// 打开后的公式计算或外链刷新已完成。
@@ -4894,6 +4925,10 @@ impl SheetApp {
 
     fn reload_revisions(&mut self) {
         self.app.revision_writer.flush();
+        self.read_revision_log();
+    }
+
+    fn read_revision_log(&mut self) {
         if self.protected_workbook() {
             return;
         }
@@ -15196,22 +15231,34 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     }
     fn autofit_col(&mut self, ctx: &egui::Context, col: u32) { SheetApp::autofit_col(self, ctx, col); }
     fn autofit_row(&mut self, ctx: &egui::Context, row: u32) { SheetApp::autofit_row(self, ctx, row); }
-    fn run_phase1_async_polls(&mut self, ctx: &egui::Context) {
+    fn run_phase1_async_polls(&mut self, ctx: &egui::Context, times: &mut slow_frame::Timings) {
+        let t = std::time::Instant::now();
         self.poll_silent_recalc();
+        times.calc += t.elapsed();
         self.refresh_diagnostics(ctx);
         self.commit_edit_before_close(ctx);
+        let t = std::time::Instant::now();
         self.poll_net_frame(ctx);
+        times.sync = t.elapsed();
         self.poll_queued_paste();
+        let t = std::time::Instant::now();
         self.poll_open();
+        times.open = t.elapsed();
         self.poll_reorder();
         self.sync_history();
         self.sync_coord_epoch_side_effects();
+        let t = std::time::Instant::now();
         self.poll_save();
         self.poll_audit_async_with_ctx(Some(ctx));
         self.tick_autosave(Some(ctx));
+        times.save = t.elapsed();
+        let t = std::time::Instant::now();
         self.poll_auto_xlinks(ctx);
+        times.links = t.elapsed();
         self.poll_bg_import_and_macro(ctx);
+        let t = std::time::Instant::now();
         self.start_silent_recalc(ctx);
+        times.calc += t.elapsed();
     }
 
     fn run_phase2_pre_probe_dialogs(&mut self, ctx: &egui::Context) {
@@ -15306,6 +15353,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.spark_dialog(ctx);
         self.tb_dialog(ctx);
         self.poll_pivot_model_bg();
+        self.poll_parked_pivot_refreshes(ctx);
         self.tick_pivot_auto_refresh_with_ctx(Some(ctx));
         self.sync_pivot_sidebar_selection();
     }
@@ -17560,6 +17608,8 @@ impl doc_io::DocIoHost for SheetApp {
         self.pivot_ui.save_after_refresh = Some((doc_uid, force_dialog, cert));
     }
     fn finish_pivot_refreshes_before_park(&mut self) { SheetApp::finish_pivot_refreshes_before_park(self); }
+    fn park_pivot_refreshes(&mut self) { SheetApp::park_pivot_refreshes(self); }
+    fn restore_pivot_refreshes(&mut self) { SheetApp::restore_pivot_refreshes(self); }
     fn poll_pivot_model_bg(&mut self) { SheetApp::poll_pivot_model_bg(self); }
 
     fn editor_has_dv_alert(&self) -> bool { self.editor.dv_alert.is_some() }
@@ -17660,7 +17710,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn forget_image_links(&mut self, doc_uid: u64) { self.caches.image_links.forget(doc_uid); }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
 
-    fn flush_revision_writer(&mut self) { self.app.revision_writer.flush(); }
+    fn revision_barrier(&self) -> RevisionBarrier { self.app.revision_writer.barrier() }
     fn tree_set_recent(&mut self, paths: Vec<PathBuf>) { self.app.tree.set_recent(paths); }
     fn tree_locate_current(&mut self, abs: PathBuf) {
         self.app.tree.set_current(Some(abs.clone()));
@@ -17700,7 +17750,7 @@ impl doc_io::DocIoHost for SheetApp {
         SheetApp::apply_recalculated_workbook(wb, calculated);
     }
 
-    fn reload_revisions(&mut self) { SheetApp::reload_revisions(self); }
+    fn reload_revisions_after_open(&mut self) { self.read_revision_log(); }
     fn on_workbook_loaded_audit(&mut self) { SheetApp::on_workbook_loaded_audit(self); }
     fn views_key(&self) -> String { SheetApp::views_key(self) }
     fn set_notice(&mut self, banner: NoticeBanner) { SheetApp::set_notice(self, banner); }
@@ -17728,7 +17778,24 @@ impl doc_io::DocIoHost for SheetApp {
     fn detach_session_for_navigation(&mut self) { SheetApp::detach_session_for_navigation(self); }
     fn release_lock(&mut self) { SheetApp::release_lock(self); }
     fn open_resign_dialog(&mut self) { SheetApp::open_resign_dialog(self); }
-    fn poll_history_warnings(&mut self) { SheetApp::poll_history_warnings(self); }
+    fn poll_history_warnings(&mut self) {
+        SheetApp::poll_history_warnings(self);
+        let failed = self.app.revision_writer.take_write_failures();
+        if failed > 0 {
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: crate::i18n::pick("修订记录未能写入", "Revision log write failed").into(),
+                detail: if crate::i18n::is_en() {
+                    format!("{failed} revision entries could not be written. Check disk space and permissions.")
+                } else {
+                    format!("有 {failed} 条修订记录未能写入，请检查磁盘空间和写入权限。")
+                },
+                actions: Vec::new(),
+                tag: Some("revision_write"),
+                target_doc_uid: None,
+            });
+        }
+    }
     fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf) {
         SheetApp::on_backup_doc_saved(self, doc_uid, old_path, new_path);
     }
@@ -17952,7 +18019,8 @@ fn main() -> eframe::Result<()> {
             after_update_pid = pid_s.trim().parse::<u32>().ok();
         } else if !a.starts_with("--") {
             let p = single_instance::normalize_forward_path(PathBuf::from(a));
-            if !initial_paths.iter().any(|existing| single_instance::same_file_path(existing, &p)) {
+            // The open worker checks filesystem aliases before reading each workbook.
+            if !initial_paths.contains(&p) {
                 initial_paths.push(p);
             }
         }
@@ -18497,6 +18565,9 @@ mod wave5_ui_tests;
 
 #[cfg(test)]
 mod perf_typing_input_tests;
+
+#[cfg(test)]
+mod shared_perf_tests;
 
 #[cfg(test)]
 mod m41_integrity_tests;

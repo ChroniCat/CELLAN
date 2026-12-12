@@ -258,45 +258,51 @@ pub(crate) fn open_multiple_paths(
     }
 }
 
-/// 若目标文件已在当前窗口某个标签页中打开，直接切换到该标签页并保留其中的未保存编辑，绝不重读磁盘旧文件覆盖内存改动。
+fn delimited_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
+}
+
+fn has_workbook_signature(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut pair = [0; 2];
+    file.read_exact(&mut pair).is_ok() && (pair == *b"PK"
+        || (pair == [0xD0, 0xCF] && file.read_exact(&mut pair).is_ok() && pair == [0x11, 0xE0]))
+}
+
+/// Exact paths focus immediately. For workbooks the loader resolves aliases
+/// before reading any data. Text import needs a decision before its modal UI.
 pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path) -> bool {
-    let (has_open, active_hit, parked_idx) = {
-        let (c, _) = host.io_mut();
+    let (active_hit, parked_idx, writing_text) = {
+        let (c, _) = host.io_ref();
         if !c.workspace.has_open_workbook || path.as_os_str().is_empty() {
             return false;
         }
-        let active_hit = c
-            .wb
-            .path
-            .as_ref()
-            .is_some_and(|p| single_instance::same_file_path(p, path))
-            || c.tasks
-                .open_path
-                .as_ref()
-                .is_some_and(|p| single_instance::same_file_path(p, path));
+        let text_probe = delimited_extension(path).then(|| single_instance::PathComparison::new(path));
+        let matches = |p: &PathBuf| p == path || text_probe.as_ref().is_some_and(|probe| probe.matches(p));
+        let active_hit = c.wb.path.iter().chain(c.tasks.open_path.iter()).any(matches);
         let parked_idx = if active_hit {
             None
         } else {
             c.workspace.tabs.iter().position(|tab| match tab {
-                TabSlot::Parked(doc) => {
-                    doc.core
-                        .wb
-                        .path
-                        .as_ref()
-                        .is_some_and(|p| single_instance::same_file_path(p, path))
-                        || doc
-                            .core
-                            .tasks
-                            .open_path
-                            .as_ref()
-                            .is_some_and(|p| single_instance::same_file_path(p, path))
-                }
+                TabSlot::Parked(doc) => doc.core.wb.path.iter()
+                    .chain(doc.core.tasks.open_path.iter()).any(matches),
                 TabSlot::Active => false,
             })
         };
-        (true, active_hit, parked_idx)
+        let writing_text = !active_hit && parked_idx.is_none() && text_probe.is_some()
+            && c.workspace.tabs.iter().any(|tab| {
+                let (_, _, tasks, _) = tab_parts(&c, tab);
+                tasks.saving.iter().map(|save| &save.target)
+                    .chain(tasks.csv_export.iter().map(|job| &job.target)).any(matches)
+            });
+        (active_hit, parked_idx, writing_text)
     };
-    let _ = has_open;
+    if writing_text {
+        *host.io_mut().0.status = "此文件正在保存或导出，完成后再打开".into();
+        return true;
+    }
     let fname = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -358,11 +364,53 @@ pub(crate) fn open_any(host: &mut impl DocIoHost, path: PathBuf) {
         }
         open_path(host, path);
     } else {
-        tabs::open_in_new_tab(host, path);
+        tabs::open_in_new_tab_after_check(host, path);
     }
 }
 
+fn tab_parts<'a>(
+    c: &super::DocIoCoreRef<'a>,
+    tab: &'a TabSlot,
+) -> (u64, &'a Workbook, &'a DocumentTasks, bool) {
+    match tab {
+        TabSlot::Active => (c.doc_uid, c.wb, c.tasks, c.net.is_some()),
+        TabSlot::Parked(doc) => (doc.core.doc_uid, &doc.core.wb, &doc.core.tasks, doc.core.net.is_some()),
+    }
+}
+
+/// Prefer installed documents and pending writes. Loading slots only wait on
+/// earlier slots (uids are monotonic), including when an owner vanishes and
+/// several aliases are rechecked together after tab reordering.
+fn open_candidates(host: &impl DocIoHost, uid: u64) -> Vec<PathBuf> {
+    let (c, _) = host.io_ref();
+    let mut paths = Vec::new();
+    let mut loading = Vec::new();
+    for tab in &c.workspace.tabs {
+        let (other, wb, tasks, _) = tab_parts(&c, tab);
+        if other == uid { continue; }
+        paths.extend(wb.path.iter().cloned());
+        paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
+        paths.extend(tasks.csv_export.iter().map(|job| job.target.clone()));
+        if other < uid && let Some(p) = &tasks.open_path && wb.path.as_ref() != Some(p) {
+            loading.push((other, p.clone()));
+        }
+    }
+    loading.sort_by_key(|(other, _)| *other);
+    paths.extend(loading.into_iter().map(|(_, p)| p));
+    paths.dedup();
+    paths
+}
+
+pub(super) fn open_path_in_new_slot(host: &mut impl DocIoHost, path: PathBuf) {
+    let paths = open_candidates(host, host.io_ref().0.doc_uid);
+    open_path_with_candidates(host, path, paths);
+}
+
 pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
+    open_path_with_candidates(host, path, Vec::new());
+}
+
+fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
     host.detach_session_for_navigation();
     {
         let (c, a) = host.io_mut();
@@ -377,7 +425,14 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
     }
     // 加密探测（尤其 4–14 MB `.xls` 的 CFB FAT/DIFAT 解析）统一在后台打开线程完成，
     // 若需要密码再通过 `OpenMsg::NeedsPassword` 唤起密码框，绝不在 UI 线程同步读盘卡顿。
-    open_path_plain(host, path);
+    if paths.is_empty() || delimited_extension(&path) {
+        // Text paths have already had their alias check before the import modal.
+        open_path_plain(host, path);
+    } else {
+        host.reset_editor_state();
+        let slot = host.io_ref().0.workspace.active_tab;
+        start_open_worker(host, slot, path, paths);
+    }
 }
 
 pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
@@ -386,12 +441,7 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         tabs::open_in_new_tab(host, path);
         return;
     }
-    let is_delimited_text = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
-        && !sheetcore::crypto::has_magic(&path, b"PK")
-        && !sheetcore::crypto::has_magic(&path, &[0xD0, 0xCF, 0x11, 0xE0]);
+    let is_delimited_text = delimited_extension(&path) && !has_workbook_signature(&path);
     if is_delimited_text {
         host.reset_editor_state();
         let uid = {
@@ -422,38 +472,48 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         };
         return;
     }
-    host.flush_revision_writer();
     host.reset_editor_state();
+    let slot = host.io_ref().0.workspace.active_tab;
+    start_open_worker(host, slot, path, Vec::new());
+}
+
+fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, paths: Vec<PathBuf>) {
+    let mut revision_barrier = host.revision_barrier();
     let (tx, rx) = std::sync::mpsc::channel();
     let (hash_tx, hash_rx) = std::sync::mpsc::channel();
     let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
     let ctrl_bg = ctrl.clone();
     let (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg) = {
         let (c, a) = host.io_mut();
-        *c.tasks = DocumentTasks::default();
-        let wait_hash_for_share = c.doc.collab.auto_share;
+        let (tasks, wait_hash_for_share) = if slot == c.workspace.active_tab {
+            *c.status = format!("正在打开 {}…", path.display());
+            (c.tasks, c.doc.collab.auto_share)
+        } else {
+            let TabSlot::Parked(doc) = &mut c.workspace.tabs[slot] else { return };
+            (&mut doc.core.tasks, doc.state.collab.auto_share)
+        };
+        *tasks = DocumentTasks::default();
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
         let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {
             let (atx, arx) = std::sync::mpsc::channel();
-            c.tasks.open_aux_rx = Some(arx);
+            tasks.open_aux_rx = Some(arx);
             Some(atx)
         } else {
-            c.tasks.open_aux_rx = None;
+            tasks.open_aux_rx = None;
             None
         };
         let xlink_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let xlink_flag_bg = xlink_flag.clone();
-        c.tasks.open_rx = Some(rx);
-        c.tasks.open_aux_pending = use_async_aux;
-        c.tasks.open_untrusted_xlinks = Some(xlink_flag);
-        c.tasks.base_hash_rx = Some(hash_rx);
-        c.tasks.busy = true;
-        c.tasks.open_label = Some(path.display().to_string());
-        c.tasks.open_started = Some(std::time::Instant::now());
-        c.tasks.open_path = Some(path.clone());
-        c.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
-        *c.status = format!("正在打开 {}…", path.display());
+        tasks.open_rx = Some(rx);
+        tasks.open_aux_pending = use_async_aux;
+        tasks.open_untrusted_xlinks = Some(xlink_flag);
+        tasks.base_hash_rx = Some(hash_rx);
+        tasks.busy = true;
+        tasks.open_label = Some(path.display().to_string());
+        tasks.open_started = Some(std::time::Instant::now());
+        tasks.open_path = Some(path.clone());
+        tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg)
     };
     open_formulas::spawn_calculation(tx.clone(), move || {
@@ -462,6 +522,15 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         #[cfg(panic = "unwind")]
         let tx2 = tx.clone();
         let run_open = move || {
+            let probe = single_instance::PathComparison::new(&path);
+            if let Some(existing) = paths.into_iter().find(|candidate| probe.matches(candidate)) {
+                let _ = tx.send(OpenMsg::DuplicatePath(existing));
+                return;
+            }
+            // Legacy mode reloads the log on Loaded, without an auxiliary worker.
+            if aux_tx.is_none() {
+                std::mem::take(&mut revision_barrier).wait();
+            }
             let prof = std::env::var("SC_LOAD_PROF").is_ok();
             let t0 = std::time::Instant::now();
             if sheetcore::crypto::needs_password(&path) {
@@ -487,6 +556,7 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
                                     .unwrap_or_default();
                                 open_formulas::OpenAuxConfig {
                                     aux_tx,
+                                    revision_barrier,
                                     worker: None,
                                     path: wb_path,
                                     my_pubkey: cached_pubkey.clone(),
@@ -541,6 +611,7 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
                             .unwrap_or_default();
                         open_formulas::OpenAuxConfig {
                             aux_tx,
+                            revision_barrier,
                             worker: aux_worker,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
@@ -585,7 +656,7 @@ pub(crate) fn open_path_with_password_inner(
     pw: String,
     reprompt_on_err: bool,
 ) {
-    host.flush_revision_writer();
+    let mut revision_barrier = host.revision_barrier();
     host.reset_editor_state();
     let (tx, rx) = std::sync::mpsc::channel();
     let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
@@ -620,6 +691,9 @@ pub(crate) fn open_path_with_password_inner(
         #[cfg(panic = "unwind")]
         let tx2 = tx.clone();
         let run_open = move || {
+            if aux_tx.is_none() {
+                std::mem::take(&mut revision_barrier).wait();
+            }
             match sheetcore::xlsx::load_with_password_diag_with_control(&path, &pw, Some(ctrl_bg)) {
                 Ok((wb, diag)) => {
                     let base_hash = if diag.is_complete() && !wb.load_incomplete {
@@ -637,6 +711,7 @@ pub(crate) fn open_path_with_password_inner(
                             .unwrap_or_default();
                         open_formulas::OpenAuxConfig {
                             aux_tx,
+                            revision_barrier,
                             worker: None,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
@@ -769,6 +844,96 @@ pub(crate) fn build_load_incomplete_notice_with_policy(
     })
 }
 
+/// Only the empty loading slot that received this message may be discarded.
+/// Resolve the owner again by path because Loaded changes its document uid.
+fn finish_duplicate_open(host: &mut impl DocIoHost, uid: u64) {
+    let Some(idx) = tabs::find_tab_by_uid(host, uid) else { return };
+    let (active, owner_slot, request) = {
+        let (c, _) = host.io_ref();
+        let (_, wb, tasks, shared) = tab_parts(&c, &c.workspace.tabs[idx]);
+        let Some(owner) = &tasks.pending_duplicate_owner else { return };
+        if tasks.open_rx.is_none() || tasks.open_path.is_none() || !tasks.busy
+            || tasks.open_ctrl.as_ref().is_none_or(|ctrl| ctrl.is_cancelled())
+            || shared || wb.path.is_some() || wb.dirty
+            || tasks.saving.is_some() || tasks.csv_export.is_some()
+            || wb.sheets.len() != 1 || !wb.sheets[0].is_empty()
+        {
+            // The user cancelled or repurposed the slot. Only release the
+            // duplicate open, never discard an edit or another document task.
+            let (c, _) = host.io_mut();
+            let tasks = match &mut c.workspace.tabs[idx] {
+                TabSlot::Active => c.tasks,
+                TabSlot::Parked(doc) => &mut doc.core.tasks,
+            };
+            tasks.pending_duplicate_owner = None;
+            if tasks.open_label.is_some() {
+                tasks.open_rx = None;
+                tasks.open_aux_rx = None;
+                tasks.open_aux_pending = false;
+                tasks.base_hash_rx = None;
+                tasks.open_untrusted_xlinks = None;
+                tasks.open_ctrl = None;
+                tasks.open_label = None;
+                tasks.open_path = None;
+                tasks.open_started = None;
+                tasks.busy = false;
+            }
+            return;
+        }
+        if host.is_modal_blocking_open() || host.edit_doc_uid() == Some(uid)
+            || host.workbook_draft_window(Some(uid)).is_some() || host.tab_has_queued_edits(idx)
+        {
+            return;
+        }
+        let mut owner_slot = None;
+        for (i, tab) in c.workspace.tabs.iter().enumerate() {
+            if i == idx { continue; }
+            let (other, wb, tasks, _) = tab_parts(&c, tab);
+            if wb.path.as_ref() == Some(owner) || (other < uid && tasks.open_path.as_ref() == Some(owner)) {
+                owner_slot = Some(i);
+                break;
+            }
+            if tasks.saving.as_ref().is_some_and(|save| &save.target == owner)
+                || tasks.csv_export.as_ref().is_some_and(|job| &job.target == owner)
+            {
+                return; // never load the pre-save contents of a pending destination
+            }
+        }
+        (idx == c.workspace.active_tab, owner_slot, tasks.open_path.clone())
+    };
+    let Some(owner_slot) = owner_slot else {
+        // A closed or renamed owner no longer represents this request. Reuse
+        // the original slot, even when parked, without navigating the live tab.
+        let paths = open_candidates(host, uid);
+        if let Some(request) = request {
+            start_open_worker(host, idx, request, paths);
+        }
+        return;
+    };
+    if active {
+        if host.is_editing() { return; }
+        tabs::switch_tab(host, owner_slot);
+        if host.io_ref().0.doc_uid == uid { return; }
+    }
+    if let Some(idx) = tabs::find_tab_by_uid(host, uid) {
+        tabs::force_close_tab(host, idx);
+    }
+}
+
+// Keep the path reserved on its original tab until the user confirms or cancels.
+// A parked tab must not display a password prompt over an unrelated workbook.
+fn wait_for_open_password(tasks: &mut DocumentTasks, path: &Path, error: String) {
+    tasks.pending_open_password = (tasks.open_path.as_deref() == Some(path)).then_some(error);
+    tasks.busy = false;
+    tasks.open_label = None;
+    tasks.open_started = None;
+    tasks.open_ctrl = None;
+    tasks.open_aux_rx = None;
+    tasks.open_aux_pending = false;
+    tasks.open_untrusted_xlinks = None;
+    tasks.base_hash_rx = None;
+}
+
 /// 处理后台打开/重算的结果
 pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
     let mut msgs: Vec<OpenMsg> = Vec::new();
@@ -795,6 +960,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
     let mut finished = false;
     for msg in msgs {
         match msg {
+            OpenMsg::DuplicatePath(owner) => {
+                host.io_mut().0.tasks.pending_duplicate_owner = Some(owner);
+            }
             OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
                 if std::env::var("SC_LOAD_PROF").is_ok() {
                     eprintln!("[open] editable {:.3}s", since_start());
@@ -902,7 +1070,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     }
                     c.doc.audit.audit_state = fast_state;
                 } else {
-                    host.reload_revisions();
+                    host.reload_revisions_after_open();
                     host.on_workbook_loaded_audit();
                     // 工作表视图（存在本机，按文件路径分）
                     let key = host.views_key();
@@ -1361,29 +1529,18 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 }
             }
             OpenMsg::NeedsPassword(path) => {
-                {
-                    let (c, _) = host.io_mut();
-                    c.doc.calc.deps_pending = false;
-                    c.tasks.busy = false;
-                    c.tasks.open_label = None;
-                    c.tasks.open_started = None;
-                    c.tasks.open_path = None;
-                    c.tasks.open_ctrl = None;
-                    c.tasks.open_aux_rx = None;
-                    c.tasks.open_aux_pending = false;
-                    c.tasks.open_untrusted_xlinks = None;
-                    c.tasks.base_hash_rx = None;
-                    *c.status = "此文件受密码保护，请输入打开密码".into();
-                }
-                *host.security_dialogs_mut().1 = Some((path, String::new(), String::new()));
+                let (c, _) = host.io_mut();
+                c.doc.calc.deps_pending = false;
+                wait_for_open_password(c.tasks, &path, String::new());
+                *c.status = "此文件受密码保护，请输入打开密码".into();
                 finished = true;
             }
             OpenMsg::PasswordFailed(path, err) => {
                 let rebuild_deps = {
                     let (c, _) = host.io_mut();
                     c.doc.calc.deps_pending = false;
-                    c.tasks.busy = false;
                     *c.status = format!("密码验证失败：{err}");
+                    wait_for_open_password(c.tasks, &path, err);
                     if !c.doc.calc.deps_built {
                         c.doc.calc.deps_built = true;
                         Some(sheetcore::formula::deps::Deps::build(c.wb).into())
@@ -1391,7 +1548,6 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         None
                     }
                 };
-                *host.security_dialogs_mut().1 = Some((path, String::new(), err));
                 if let Some(d) = rebuild_deps {
                     host.set_deps(d);
                 }
@@ -1504,7 +1660,11 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
         host.set_notice(b);
     }
 
-    if finished || disconnected {
+    let duplicate = {
+        let (c, _) = host.io_ref();
+        c.tasks.pending_duplicate_owner.is_some().then_some(c.doc_uid)
+    };
+    if duplicate.is_none() && (finished || disconnected) {
         let need_silent_bg = {
             let (c, _) = host.io_mut();
             let mut need_silent_bg = false;
@@ -1535,7 +1695,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
             c.tasks.checking_open_formulas = false;
             c.tasks.open_label = None;
             c.tasks.open_started = None;
-            c.tasks.open_path = None;
+            if c.tasks.pending_open_password.is_none() {
+                c.tasks.open_path = None;
+            }
             c.tasks.clear_open_ctrl();
             c.tasks.open_recalc_revs.clear();
             need_silent_bg
@@ -1545,6 +1707,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
         }
     }
     poll_parked_open_tabs(host);
+    if let Some(uid) = duplicate {
+        finish_duplicate_open(host, uid);
+    }
+    super::dialogs::sync_open_password_prompt(host);
 }
 
 /// 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
@@ -1557,12 +1723,16 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     } else {
         None
     };
-    let mut pw_prompts: Vec<PathBuf> = Vec::new();
     let mut recent_updates: Vec<Vec<PathBuf>> = Vec::new();
+    let mut duplicates = Vec::new();
     {
         let (c, a) = host.io_mut();
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
+            if doc.core.tasks.pending_duplicate_owner.is_some() {
+                duplicates.push(doc.core.doc_uid);
+                continue;
+            }
             let mut parked_msgs = Vec::new();
             let mut parked_disconnected = false;
             if let Some(rx) = &doc.core.tasks.open_rx {
@@ -1586,6 +1756,11 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
             let mut parked_done = false;
             for msg in parked_msgs {
                 match msg {
+                    OpenMsg::DuplicatePath(owner) => {
+                        doc.core.tasks.pending_duplicate_owner = Some(owner);
+                        duplicates.push(doc.core.doc_uid);
+                        parked_disconnected = false;
+                    }
                     OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
                         doc.core.tasks.busy = false;
                         doc.core.tasks.open_label = None;
@@ -1818,21 +1993,14 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         parked_done = true;
                     }
                     OpenMsg::NeedsPassword(path) => {
-                        doc.core.tasks.busy = false;
-                        doc.core.tasks.open_label = None;
-                        doc.core.tasks.open_started = None;
-                        doc.core.tasks.open_path = None;
-                        doc.core.tasks.open_ctrl = None;
-                        doc.core.tasks.open_aux_rx = None;
-                        doc.core.tasks.open_aux_pending = false;
-                        doc.core.tasks.open_untrusted_xlinks = None;
-                        doc.core.tasks.base_hash_rx = None;
-                        pw_prompts.push(path);
+                        wait_for_open_password(&mut doc.core.tasks, &path, String::new());
                         parked_done = true;
                     }
-                    OpenMsg::RecalcCancelled
-                    | OpenMsg::PasswordFailed(_, _)
-                    | OpenMsg::Failed(_) => {
+                    OpenMsg::PasswordFailed(path, err) => {
+                        wait_for_open_password(&mut doc.core.tasks, &path, err);
+                        parked_done = true;
+                    }
+                    OpenMsg::RecalcCancelled | OpenMsg::Failed(_) => {
                         if doc.core.tasks.checking_open_formulas
                             && !doc.state.collab.joined_doc
                             && !doc.state.collab.in_snapshot
@@ -1928,19 +2096,18 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                 doc.core.tasks.recalc_total = None;
                 doc.core.tasks.open_label = None;
                 doc.core.tasks.open_started = None;
-                doc.core.tasks.open_path = None;
+                if doc.core.tasks.pending_open_password.is_none() {
+                    doc.core.tasks.open_path = None;
+                }
                 doc.core.tasks.clear_open_ctrl();
                 doc.core.tasks.open_recalc_revs.clear();
             }
         }
     }
+    for uid in duplicates {
+        finish_duplicate_open(host, uid);
+    }
     for paths in recent_updates {
         host.tree_set_recent(paths);
-    }
-    for path in pw_prompts {
-        let slot = host.security_dialogs_mut().1;
-        if slot.is_none() {
-            *slot = Some((path, String::new(), String::new()));
-        }
     }
 }

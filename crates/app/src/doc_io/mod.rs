@@ -15,6 +15,9 @@ pub(crate) mod save;
 pub(crate) mod tabs;
 pub(crate) mod xlinks;
 
+#[cfg(test)]
+mod open_path_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -78,7 +81,7 @@ pub(crate) struct DocIoAppRefs<'a> {
     pub(crate) xlink_last_check: &'a mut Option<Instant>,
     pub(crate) xlink_stamps: &'a mut HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
     pub(crate) xlink_resolved: &'a mut HashMap<(u64, usize), Option<PathBuf>>,
-    pub(crate) xlink_tab_gens: &'a mut HashMap<(u64, usize), (u64, u64, u64)>,
+    pub(crate) xlink_tab_gens: &'a mut HashMap<(u64, usize), xlinks::OpenTabSync>,
     pub(crate) xlink_tab_uids: &'a mut HashMap<(u64, usize), u64>,
     pub(crate) xlink_bg_rx: &'a mut Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: &'a mut HashSet<u64>,
@@ -133,6 +136,8 @@ pub(crate) trait DocIoHost {
         cert: Option<document_sign_ui::SignatureChoice>,
     );
     fn finish_pivot_refreshes_before_park(&mut self);
+    fn park_pivot_refreshes(&mut self) {}
+    fn restore_pivot_refreshes(&mut self) {}
     fn poll_pivot_model_bg(&mut self);
 
     fn editor_has_dv_alert(&self) -> bool;
@@ -184,7 +189,7 @@ pub(crate) trait DocIoHost {
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 
     // AppRuntime non-plain helper hooks
-    fn flush_revision_writer(&mut self);
+    fn revision_barrier(&self) -> crate::RevisionBarrier;
     fn tree_set_recent(&mut self, paths: Vec<PathBuf>);
     fn tree_locate_current(&mut self, abs: PathBuf);
     fn request_recent_metadata(&mut self, path: &Path);
@@ -212,7 +217,7 @@ pub(crate) trait DocIoHost {
     fn stop_parked_doc_session_at(doc: &mut DocSession, source: Option<&Path>);
     fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook);
 
-    fn reload_revisions(&mut self);
+    fn reload_revisions_after_open(&mut self);
     fn on_workbook_loaded_audit(&mut self);
     fn views_key(&self) -> String;
     fn set_notice(&mut self, banner: NoticeBanner);
@@ -331,7 +336,7 @@ mod tests {
         xlink_last_check: Option<Instant>,
         xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
         xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
-        xlink_tab_gens: HashMap<(u64, usize), (u64, u64, u64)>,
+        xlink_tab_gens: HashMap<(u64, usize), xlinks::OpenTabSync>,
         xlink_tab_uids: HashMap<(u64, usize), u64>,
         xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
         xlinks_trusted_docs: HashSet<u64>,
@@ -547,7 +552,7 @@ mod tests {
         fn commit_link_cache_change(&mut self) { self.doc_gen = self.doc_gen.wrapping_add(1); }
         fn forget_image_links(&mut self, _: u64) {}
         fn set_reveal_probe_selection(&mut self, _: bool) {}
-        fn flush_revision_writer(&mut self) {}
+        fn revision_barrier(&self) -> crate::RevisionBarrier { crate::RevisionBarrier::default() }
         fn tree_set_recent(&mut self, _: Vec<PathBuf>) {}
         fn tree_locate_current(&mut self, _: PathBuf) {}
         fn request_recent_metadata(&mut self, _: &Path) {}
@@ -557,7 +562,7 @@ mod tests {
         fn stop_parked_doc_session(_: &mut DocSession) {}
         fn stop_parked_doc_session_at(_: &mut DocSession, _: Option<&Path>) {}
         fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook) { *wb = calculated; }
-        fn reload_revisions(&mut self) {}
+        fn reload_revisions_after_open(&mut self) {}
         fn on_workbook_loaded_audit(&mut self) {}
         fn views_key(&self) -> String { "mock".into() }
         fn set_notice(&mut self, banner: NoticeBanner) { self.doc.load.push_notice(banner); }
@@ -728,6 +733,72 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "newer contents");
         assert!(!host.workspace.save_all_before_exit);
         assert!(!host.workspace.prompt_next_dirty_on_exit);
+        assert_eq!(host.doc.load.notice.as_ref().and_then(|n| n.tag), Some("csv_export_error"));
+    }
+
+    #[test]
+    fn saved_package_cannot_reuse_open_time_hash_on_active_or_parked_tab() {
+        let env = TestEnv::new("shared-saved-base");
+        for park in [false, true] {
+            let mut host = MockDocIoHost::new();
+            let path = env.path(&format!("version-{park}.xlsx"));
+            sheetcore::xlsx::save(&path, &host.wb).unwrap();
+            host.wb = sheetcore::xlsx::load(&path).unwrap();
+            let old = crate::session_lock::file_base_hash(&path);
+            assert!(!old.is_empty());
+            host.doc.collab.wb_base_hash = old.clone();
+            let (late, rx) = std::sync::mpsc::channel();
+            host.tasks.base_hash_rx = Some(rx);
+            host.wb.sheet_mut(0).set(0, 0, sheetcore::Cell {
+                value: sheetcore::Value::Number(31.0), formula: None,
+            });
+            host.wb.dirty = true;
+            host.tasks.start_save(&mut host.wb, path.clone());
+            if park {
+                tabs::open_in_new_tab(&mut host, PathBuf::new());
+            }
+            late.send((path.clone(), old.clone())).unwrap();
+            let end = Instant::now() + std::time::Duration::from_secs(12);
+            while save::has_pending_save(&host) {
+                save::poll_save(&mut host);
+                assert!(Instant::now() < end);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            if park {
+                tabs::switch_tab(&mut host, 0);
+            }
+            let hash = crate::session_lock::file_base_hash(&path);
+            assert_ne!(old, hash);
+            assert!(host.tasks.base_hash_rx.is_none());
+            assert_ne!(host.doc.collab.wb_base_hash, old);
+            assert!(host.doc.collab.wb_base_hash.is_empty() || host.doc.collab.wb_base_hash == hash);
+            assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+                sheetcore::Value::Number(31.0));
+        }
+    }
+
+    #[test]
+    fn shared_path_csv_worker_guards_alias_before_export() {
+        let env = TestEnv::new("csv-export-alias");
+        let original = env.path("source.csv");
+        std::fs::write(&original, b"keep original").unwrap();
+        std::fs::create_dir_all(env.path("aliases")).unwrap();
+        let alias = env.path("aliases").join("..").join("source.csv");
+        let approved = sheetcore::xlsx::SaveTarget::capture(&alias).unwrap();
+        let mut host = MockDocIoHost::new();
+        host.wb.path = Some(original.clone());
+        single_instance::PATH_LOOKUPS.with(|n| n.set(0));
+        save::start_csv_export(
+            &mut host.io_mut().0, approved, &[], ',', sheetcore::csv::Encoding::Utf8, false,
+        ).unwrap();
+        assert_eq!(single_instance::PATH_LOOKUPS.with(|n| n.get()), 0);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while save::has_pending_save(&host) && Instant::now() < deadline {
+            save::poll_save(&mut host);
+            std::thread::yield_now();
+        }
+        assert!(!save::has_pending_save(&host));
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep original");
         assert_eq!(host.doc.load.notice.as_ref().and_then(|n| n.tag), Some("csv_export_error"));
     }
 

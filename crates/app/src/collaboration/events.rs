@@ -7,37 +7,50 @@ use crate::*;
 // barriers must remain indivisible and in the same FIFO as cell/style edits.
 const NET_FRAME_ITEMS: usize = 8 * sheetcore::sync::LIVE_OP_BATCH;
 const NET_FRAME_MESSAGES: usize = 128;
+const NET_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(4);
 
 #[derive(Clone, Copy)]
 struct NetFrameBudget<'a> {
     ctx: &'a egui::Context,
     items: usize,
     messages: usize,
+    deadline: std::time::Instant,
 }
 
-fn receive_net_batch(
-    net: &net::Net,
-    batch: &mut Vec<net::NetEvent>,
-    budget: Option<NetFrameBudget<'_>>,
-) {
-    if net.hosting {
-        net.enable_cell_shift_authority();
-    }
-    let mut items = 0usize;
-    while let Ok(event) = net.events.try_recv() {
-        items += match &event {
-            net::NetEvent::Ops(ops) => ops.len(),
-            net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
-            _ => 1,
-        };
-        batch.push(event);
-        if let Some(limit) = budget
-            && (items >= limit.items || batch.len() >= limit.messages)
-        {
-            // The remaining events stay on their original connection. They
-            // cannot leak into a replacement session after disconnect.
-            limit.ctx.request_repaint();
-            break;
+impl net::Net {
+    fn receive_net_batch(
+        &mut self,
+        batch: &mut Vec<net::NetEvent>,
+        budget: Option<NetFrameBudget<'_>>,
+    ) {
+        if self.hosting {
+            self.enable_cell_shift_authority();
+        }
+        let mut items = 0usize;
+        // Keep the one-event fairness guarantee even after another room used
+        // the frame. Do not merge another large group into that last allowance.
+        let one_only = budget.is_some_and(|b| std::time::Instant::now() >= b.deadline);
+        while let Some(event) = self.frame_tail.pop_front().or_else(|| self.events.try_recv().ok()) {
+            items += match &event {
+                net::NetEvent::Ops(ops) => ops.len(),
+                net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
+                _ => 1,
+            };
+            let cursor = matches!(&event, net::NetEvent::Cursor(_));
+            if one_only && !cursor && !batch.is_empty() {
+                self.frame_tail.push_front(event);
+                if let Some(b) = budget { b.ctx.request_repaint(); }
+                break;
+            }
+            batch.push(event);
+            if let Some(limit) = budget
+                && ((one_only && !cursor) || items >= limit.items || batch.len() >= limit.messages)
+            {
+                // The remaining events stay on their original connection. They
+                // cannot leak into a replacement session after disconnect.
+                limit.ctx.request_repaint();
+                break;
+            }
         }
     }
 }
@@ -527,21 +540,26 @@ impl SheetApp {
     /// Split the frame allowance across live documents. Every connected tab
     /// gets at least one whole event, even if another room is continuously busy.
     pub(crate) fn poll_net_frame(&mut self, ctx: &egui::Context) {
+        self.poll_net_frame_until(ctx, std::time::Instant::now() + NET_FRAME_TIME);
+    }
+
+    fn poll_net_frame_until(&mut self, ctx: &egui::Context, deadline: std::time::Instant) {
         let rooms = usize::from(self.net.is_some()) + self.workspace.tabs.iter()
             .filter(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.net.is_some()))
             .count();
         let budget = NetFrameBudget {
             ctx,
+            deadline,
             items: NET_FRAME_ITEMS.div_ceil(rooms.max(1)),
             messages: NET_FRAME_MESSAGES.div_ceil(rooms.max(1)),
         };
-        if let Some(net) = &self.net {
-            receive_net_batch(net, &mut self.doc.collab.pending_bg_net_events, Some(budget));
+        if let Some(net) = self.net.as_mut() {
+            net.receive_net_batch(&mut self.doc.collab.pending_bg_net_events, Some(budget));
         }
         if self.doc.collab.pending_bg_net_events.is_empty() {
             self.poll_queued_paste();
         } else {
-            self.poll_net();
+            self.dispatch_prefetched(Some(budget));
         }
         self.poll_parked_collab_tabs(Some(budget));
     }
@@ -552,19 +570,33 @@ impl SheetApp {
             if idx == self.workspace.active_tab {
                 continue;
             }
-            let has_events = match &mut self.workspace.tabs[idx] {
+            let (has_events, has_calc) = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
-                    if let Some(n) = doc.core.net.as_ref() {
-                        receive_net_batch(n, &mut doc.state.collab.pending_bg_net_events, budget);
+                    if let Some(n) = doc.core.net.as_mut() {
+                        n.receive_net_batch(&mut doc.state.collab.pending_bg_net_events, budget);
                     }
-                    !doc.state.collab.pending_bg_net_events.is_empty()
+                    let calc = &doc.state.calc;
+                    let pending = doc.core.net.is_some() && budget.is_some()
+                        && !doc.state.collab.in_snapshot
+                        && (calc.bg_deps_rx.is_some() || calc.bg_recalc_rx.is_some()
+                            || (!calc.manual_calc && !doc.core.wb.calc_manual
+                                && doc.core.tasks.has_pending_calculation(false)));
+                    (!doc.state.collab.pending_bg_net_events.is_empty(), pending)
                 }
-                TabSlot::Active => false,
+                TabSlot::Active => (false, false),
             };
-            if has_events {
+            if has_events || has_calc {
                 let _ = self.with_parked_doc_shielded(idx, |app| {
-                    app.poll_net();
-                    app.sync_history();
+                    if has_events {
+                        app.dispatch_prefetched(budget);
+                        app.sync_history();
+                    }
+                    // A quiet room must also progress after the final incoming
+                    // edit exhausted its frame. Never evaluate a partial join.
+                    if let Some(b) = budget && app.net.is_some() && !app.doc.collab.in_snapshot {
+                        app.poll_silent_recalc();
+                        app.start_silent_recalc(b.ctx);
+                    }
                 });
             }
         }
@@ -652,14 +684,21 @@ impl SheetApp {
         }
     }
 
+    fn dispatch_prefetched(&mut self, budget: Option<NetFrameBudget<'_>>) {
+        self.doc.collab.pending_dispatch = budget.map(|b| (b.ctx.clone(), b.deadline));
+        self.poll_net();
+    }
+
     pub(crate) fn poll_net(&mut self) {
+        let dispatch = self.doc.collab.pending_dispatch.take();
+        let budget = dispatch.as_ref();
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
         // callers (notably the background paste coordinate guard) need a full
         // drain so an already queued structural change cannot be overtaken.
         let prefetched = !raw_events.is_empty();
-        if !prefetched && let Some(n) = self.net.as_ref() {
-            receive_net_batch(n, &mut raw_events, None);
+        if !prefetched && let Some(n) = self.net.as_mut() {
+            n.receive_net_batch(&mut raw_events, None);
         }
         if raw_events.is_empty() {
             if !self.workspace.polling_parked_collab {
@@ -699,8 +738,27 @@ impl SheetApp {
                 (_, other) => events.push(other),
             }
         }
+        let connection = self.net.as_ref().map(|n| n.handle_id());
         let mut events_iter = events.into_iter().peekable();
+        let mut first = true;
         while let Some(e) = events_iter.next() {
+            if !first && self.net.as_ref().map(|n| n.handle_id()) != connection {
+                break;
+            }
+            if !first && let Some((ctx, deadline)) = budget {
+                if std::time::Instant::now() >= *deadline && let Some(n) = self.net.as_mut() {
+                    for remaining in events_iter.rev() {
+                        n.frame_tail.push_front(remaining);
+                    }
+                    n.frame_tail.push_front(e);
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+            first = false;
+            // Keep the corresponding host write outstanding through the entire
+            // dispatch, including early returns and across deferred frame tails.
+            let _applying = self.net.as_ref().and_then(|net| net.mark_event_applying(&e));
             match e {
                 net::NetEvent::CaptureCellShiftOverlay(reply) => {
                     let mut extra_replies = Vec::new();
@@ -1489,6 +1547,11 @@ impl SheetApp {
                 }
                 net::NetEvent::Connected => {
                     eprintln!("[net] connected");
+                    // Connected and Welcome can now straddle two UI frames.
+                    // Keep edits gated until the matching snapshot is installed.
+                    if self.net.as_ref().is_some_and(|n| !n.hosting) {
+                        self.doc.collab.joined_doc = false;
+                    }
                     self.doc.collab.room_lost = false;
                     self.doc.collab.host_closed_gracefully = false;
                     self.doc.collab.closed_host_session = None;
@@ -1559,12 +1622,29 @@ impl SheetApp {
                         for ts in net.discard_pending_sorts() { self.undo.reject_sort(ts); }
                     }
                     if !delta_sync {
+                        self.discard_superseded_pivot_refreshes();
+                        // Incoming stores may reuse the exact revision numbers
+                        // of the previous document. Discard outstanding receipts
+                        // before any replacement, even on a parked tab.
+                        self.cancel_silent_recalc();
+                        if let Some(rx) = self.doc.calc.bg_deps_rx.take() {
+                            crate::recalc_sched::dispose_large_value(rx);
+                        }
+                        self.doc.calc.pending_dep_updates.clear();
+                        self.doc.calc.bg_recalc_concurrent_edits.clear();
+                        self.doc.calc.deps_built = false;
+                        self.tasks.structural_recalc = None;
+                        self.tasks.dirty_recalc_seeds.clear();
                         for sh in &mut self.wb.sheets {
                             sh.clear();
                         }
                     }
                     if let Some(peer) = self.doc.collab.peer.as_mut() {
-                        peer.cells.clear();
+                        if peer.cells.keys().len() >= 4096 || peer.cells.baseline().is_some() {
+                            crate::recalc_sched::dispose_large_value(std::mem::take(&mut peer.cells));
+                        } else {
+                            peer.cells.clear();
+                        }
                         peer.clock = peer.clock.max(clock);
                     }
                     let me = self.doc.collab.peer.as_ref().map(|p| p.site).unwrap_or(0);
@@ -1585,7 +1665,19 @@ impl SheetApp {
                     }
                     self.status = format!("已加入，在线 {} 人", self.doc.collab.peers_list.len());
                 }
-                net::NetEvent::SnapshotDone => {
+                net::NetEvent::CaptureDeltaBase(reply) => {
+                    if self.doc.collab.in_snapshot && self.doc.collab.snapshot_is_delta {
+                        let _ = reply.send(sheetcore::sync::DeltaBase::capture(&self.wb));
+                    }
+                }
+                net::NetEvent::SnapshotDone
+                | net::NetEvent::PreparedSnapshotDone(_)
+                | net::NetEvent::DeltaSnapshotDone(_) => {
+                    let (full_snapshot, prepared) = match e {
+                        net::NetEvent::PreparedSnapshotDone(snap) => (Some(snap), None),
+                        net::NetEvent::DeltaSnapshotDone(delta) => (None, Some(delta)),
+                        _ => (None, None),
+                    };
                     let shared_cells_only = self.only_shared_cell_edits();
                     self.doc.collab.in_snapshot = false;
                     self.doc.collab.joined_doc = true;
@@ -1674,7 +1766,7 @@ impl SheetApp {
                         std::collections::HashMap::new()
                     };
                     if !self.doc.collab.snapshot_is_delta {
-                        if let Some(snap) = self.net.as_ref().and_then(|n| n.take_prepared_snapshot()) {
+                        if let Some(snap) = full_snapshot {
                             snap.install(&mut self.wb, self.doc.collab.peer.as_mut());
                         } else if let Some(peer) = self.doc.collab.peer.as_ref() {
                             peer.apply_all_to_workbook(&mut self.wb);
@@ -1759,6 +1851,7 @@ impl SheetApp {
                                 self.record_post_sheet_tab_coverage(pre_cov);
                             }
                             if overlay.has_pivot_models() {
+                                self.discard_superseded_pivot_refreshes();
                                 let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
                                 self.doc.collab.shift_intro.synced_pivots_digest = Some(d);
                                 self.doc.collab.shift_intro.last_known_pivots_digest = Some(d);
@@ -1928,20 +2021,25 @@ impl SheetApp {
                         self.clear_transient_pivot_popups();
                     }
                     if self.doc.collab.snapshot_is_delta {
-                        let delta_keys: Vec<(usize, u32, u32)> = self
-                            .doc.collab.peer
-                            .as_ref()
-                            .map(|p| p.cells.keys().copied().collect())
-                            .unwrap_or_default();
-                        if !delta_keys.is_empty() {
-                            if let Some(peer) = self.doc.collab.peer.as_ref() {
-                                peer.apply_list_to_workbook(&mut self.wb, &delta_keys);
+                        let delta_keys = if let Some(peer) = self.doc.collab.peer.as_mut() {
+                            let (keys, old_pages) = self.wb.install_collab_delta(peer, prepared);
+                            if keys.len() >= 4096 {
+                                crate::recalc_sched::dispose_large_value(old_pages);
                             }
+                            keys
+                        } else {
+                            Vec::new()
+                        };
+                        if !delta_keys.is_empty() {
                             if overlay_needs_full_recalc {
                                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                                 self.recalc_all_and_deps_adaptive();
                             } else {
-                                self.fast_recalc_cells(&delta_keys);
+                                if let Some((_, deadline)) = budget {
+                                    self.fast_recalc_cells_with_deadline(&delta_keys, *deadline, false, false);
+                                } else {
+                                    self.fast_recalc_cells(&delta_keys);
+                                }
                             }
                             self.wb.dirty = true;
                             if pre_snap_shared_only {
@@ -2305,7 +2403,11 @@ impl SheetApp {
                             self.record_remote_ops(&applied_ops, before_ops);
                         }
                         self.tasks.last_edit = Some(std::time::Instant::now());
-                        self.fast_recalc_cells(&touched);
+                        if let Some((_, deadline)) = budget {
+                            self.fast_recalc_cells_with_deadline(&touched, *deadline, false, false);
+                        } else {
+                            self.fast_recalc_cells(&touched);
+                        }
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                         if !hosting && shared_cells_only {
@@ -2314,14 +2416,25 @@ impl SheetApp {
                     }
                 }
                 net::NetEvent::Cursor(c) => {
+                    // One bounded run of consecutive cursors occupies a single
+                    // slot. Never look past another event (especially a barrier).
                     let me = self.doc.collab.peer.as_ref().map(|p| p.site).unwrap_or(0);
-                    if std::env::var("SC_C2").is_ok() {
-                        eprintln!("[C2] 收到光标 site={} sheet={} ({},{}) 我={} 当前表={}", c.site, c.sheet, c.row, c.col, me, self.sheet_idx);
-                    }
-                    if c.site != me {
-                        let er = c.end_row.unwrap_or(c.row);
-                        let ec = c.end_col.unwrap_or(c.col);
-                        self.doc.collab.remote.insert(c.site, (c.sheet, c.name, c.color, c.row, c.col, er, ec));
+                    let tracing = std::env::var_os("SC_C2").is_some();
+                    let mut c = c;
+                    loop {
+                        if tracing {
+                            eprintln!("[C2] 收到光标 site={} sheet={} ({},{}) 我={} 当前表={}", c.site, c.sheet, c.row, c.col, me, self.sheet_idx);
+                        }
+                        if c.site != me {
+                            let er = c.end_row.unwrap_or(c.row);
+                            let ec = c.end_col.unwrap_or(c.col);
+                            self.doc.collab.remote.insert(c.site, (c.sheet, c.name, c.color, c.row, c.col, er, ec));
+                        }
+                        if budget.is_none() { break; }
+                        match events_iter.next_if(|e| matches!(e, net::NetEvent::Cursor(_))) {
+                            Some(net::NetEvent::Cursor(next)) => c = next,
+                            _ => break,
+                        }
                     }
                 }
                 net::NetEvent::TableFilterRequest { site, conn, revision, sheet, kind, done } => {
@@ -2557,6 +2670,15 @@ impl SheetApp {
                     }
                 }
                 net::NetEvent::SaveRequested { site, name } => {
+                    let refreshing = if self.workspace.polling_parked_collab {
+                        self.doc.calc.parked_pivot.is_some()
+                    } else {
+                        self.pivot_ui.bg_rx.is_some()
+                    };
+                    if refreshing && let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
+                        net.reject_save_request(site, "主持人正在刷新透视表，请刷新完成后再保存。".into());
+                        continue;
+                    }
                     if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_none() {
                         if let Some(net) = self.net.as_ref() {
                             net.reject_save_request(
@@ -2591,6 +2713,12 @@ impl SheetApp {
                             }
                             let other_paths = self.other_document_paths(self.workspace.active_tab);
                             let host = self.save_host();
+                            if host.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none()) {
+                                if let Some(net) = &self.net {
+                                    net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
+                                }
+                                continue;
+                            }
                             Self::prepare_audit_save_ctx_for(
                                 &self.wb,
                                 &self.doc.audit.audit_state,
@@ -2601,7 +2729,7 @@ impl SheetApp {
                                 self.doc.audit.rev.len(),
                             );
                             let deps_for_save = self.fresh_deps_for_worker();
-                            self.app.revision_writer.flush();
+                            self.tasks.revision_barrier = self.app.revision_writer.barrier();
                             match Self::start_document_save(
                                 &mut self.wb,
                                 &mut self.tasks,
@@ -2626,6 +2754,10 @@ impl SheetApp {
                             if let Some(net) = self.net.as_ref() {
                                 let clk = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
                                 let cur = net.current_watermark_cursor();
+                                if cur.is_none() {
+                                    net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
+                                    continue;
+                                }
                                 let biff8_receipt = self.wb.biff8_source.map(|source| {
                                     sheetcore::sync::Biff8SaveReceipt {
                                         prev_source: Some(source),
@@ -2928,7 +3060,9 @@ mod frame_budget_tests {
                 sheet: 0, row: 0, col: 0, site: 2, ts: rows as u64 + 1,
                 formula: None, value: ValueWire::Number(-1.0),
             }]));
-            let out = ctx.run(egui::RawInput::default(), |ctx| app.poll_net_frame(ctx));
+            // Isolate the item boundary from the CPU speed of the test runner.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let out = ctx.run(egui::RawInput::default(), |ctx| app.poll_net_frame_until(ctx, until));
             assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
             assert_eq!(app.doc.collab.peer.as_ref().unwrap().clock, rows.min(NET_FRAME_ITEMS) as u64);
             if rows >= NET_FRAME_ITEMS {
@@ -2937,7 +3071,7 @@ mod frame_budget_tests {
             } else {
                 assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
             }
-            app.poll_net_frame(&ctx);
+            app.poll_net_frame_until(&ctx, until);
             assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(-1.0));
             assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.0));
             assert_eq!(app.wb.sheet(0).value(rows as u32, 0), Value::Number(rows as f64));
@@ -2980,6 +3114,152 @@ mod frame_budget_tests {
             Value::Number((NET_FRAME_ITEMS + 1) as f64));
         let TabSlot::Parked(doc) = &app.workspace.tabs[0] else { unreachable!() };
         assert!(doc.state.collab.peers_list.iter().any(|p| p.1 == "after-styles"));
+    }
+
+    #[test]
+    fn expired_frame_keeps_fifo_and_drops_tail_with_connection() {
+        let _env = crate::test_env::TestEnv::new("net-frame-deadline");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        let limit = NetFrameBudget {
+            ctx: &ctx, items: NET_FRAME_ITEMS, messages: NET_FRAME_MESSAGES,
+            deadline: std::time::Instant::now(),
+        };
+        let batch = |s: &str| NetEvent::Error(s.to_owned());
+        app.doc.collab.pending_bg_net_events = vec![batch("1"), batch("2"), batch("3")];
+        app.dispatch_prefetched(Some(limit));
+        assert_eq!(app.status, "1");
+        assert_eq!(app.net.as_ref().unwrap().frame_tail.len(), 2);
+        app.net.as_ref().unwrap().inject_event_for_test(batch("4"));
+        app.poll_net_frame(&ctx);
+        assert_eq!(app.status, "4");
+        app.doc.collab.pending_bg_net_events = vec![batch("5"), batch("6")];
+        app.dispatch_prefetched(Some(limit));
+        app.net = Some(net::host_for_test(1, "B", "replacement", "pw").0);
+        app.poll_net_frame(&ctx);
+        assert_eq!(app.status, "5");
+    }
+
+    #[test]
+    fn expired_frame_separates_insert_from_writes_and_coalesces_cursors() {
+        let _env = crate::test_env::TestEnv::new("net-frame-insert");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        let until = std::time::Instant::now();
+        let net = app.net.as_ref().unwrap();
+        for row in 0..30 {
+            net.inject_event_for_test(NetEvent::Cursor(sheetcore::sync::Cursor {
+                site: 2 + row % 2, name: String::new(), color: 1, sheet: 0,
+                row, col: 0, end_row: None, end_col: None,
+            }));
+        }
+        inject_rows(&app, 1);
+        net.inject_event_for_test(NetEvent::Structural {
+            site: 2, sheet: 0, op: sheetcore::structural::Structural::InsertRows { at: 0, n: 1 },
+        });
+        net.inject_event_for_test(NetEvent::Ops(vec![Op {
+            sheet: 0, row: 0, col: 0, site: 2, ts: 2,
+            formula: None, value: ValueWire::Number(-1.0),
+        }]));
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(app.doc.collab.remote[&2].3, 28);
+        assert_eq!(app.doc.collab.remote[&3].3, 29);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.0));
+        app.poll_net_frame_until(&ctx, until);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(-1.0));
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.0));
+    }
+
+    #[test]
+    fn reconnect_gates_edits_and_drops_pre_snapshot_calculations() {
+        let _env = crate::test_env::TestEnv::new("net-frame-stale");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        app.net.as_mut().unwrap().hosting = false;
+        app.doc.collab.room_lost = true;
+        app.doc.collab.joined_doc = true;
+        app.doc.calc.manual_calc = false;
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.doc.calc.bg_recalc_rx = Some(rx);
+        let (dep_tx, dep_rx) = std::sync::mpsc::channel();
+        app.doc.calc.bg_deps_rx = Some(dep_rx);
+        let net = app.net.as_ref().unwrap();
+        net.inject_event_for_test(NetEvent::Connected);
+        net.inject_event_for_test(NetEvent::Welcome { peers: vec![], delta_sync: false, clock: 2 });
+        net.inject_event_for_test(NetEvent::PreparedSnapshotDone(Box::new({
+            let mut sheet = sheetcore::Sheet::new("Sheet1");
+            sheet.set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+            net::PreparedGuestSnapshot {
+                sheets: vec![sheet], styles: Default::default(), has_seed_styles: false,
+                merge_ops: vec![], overlay_ops: vec![], max_ts: 2, host_site: 2,
+            }
+        })));
+        let expired = std::time::Instant::now();
+        app.poll_net_frame_until(&ctx, expired);
+        assert!(!app.doc.collab.joined_doc);
+        assert!(!app.doc.collab.in_snapshot);
+        let deps = || Box::new(sheetcore::formula::deps::Deps::empty());
+        tx.send((app.doc_uid, app.workspace.wb_epoch, app.doc_gen,
+            crate::document_tasks::CalculatedSnapshot {
+                revisions: vec![app.wb.sheet(0).cell_revision()], workbook: Box::new(app.wb.clone()),
+            }, Some(deps()))).unwrap();
+        dep_tx.send((app.doc_uid, app.workspace.wb_epoch, app.doc_gen, deps())).unwrap();
+        app.poll_net_frame_until(&ctx, expired);
+        assert!(app.doc.collab.in_snapshot);
+        assert!(app.doc.calc.bg_deps_rx.is_none() && app.doc.calc.bg_recalc_rx.is_none());
+        app.poll_net_frame_until(&ctx, expired);
+        app.poll_silent_recalc();
+        assert!(app.doc.collab.joined_doc && !app.doc.collab.in_snapshot);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(20.0));
+    }
+
+    #[test]
+    fn quiet_parked_rooms_recalculate_without_stealing_focus() {
+        let _env = crate::test_env::TestEnv::new("net-frame-recalc");
+        let ctx = egui::Context::default();
+        let mut app = host(&ctx);
+        for i in 0..2 {
+            if i == 1 {
+                app.net = Some(net::host_for_test(3, "B", "other", "pw").0);
+                app.doc.collab.peer = Some(Peer::new(3));
+            }
+            app.doc.calc.manual_calc = false;
+            app.wb.calc_manual = false;
+            for row in 0..1500 {
+                app.wb.sheet_mut(0).set(row, 1, Cell {
+                    formula: Some("=A1*2".into()), value: Value::Number(0.0),
+                });
+            }
+            app.set_deps(sheetcore::formula::deps::Deps::build(&app.wb).into());
+            app.new_document();
+        }
+        let uid = app.doc_uid;
+        app.status = "foreground".into();
+        for slot in &app.workspace.tabs[..2] {
+            let TabSlot::Parked(d) = slot else { panic!() };
+            d.core.net.as_ref().unwrap().inject_event_for_test(NetEvent::Ops(vec![Op {
+                sheet: 0, row: 0, col: 0, site: 2, ts: 7,
+                formula: None, value: ValueWire::Number(21.0),
+            }]));
+        }
+        app.poll_net_frame_until(&ctx, std::time::Instant::now());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.workspace.tabs[..2].iter().all(|slot| {
+            matches!(slot, TabSlot::Parked(d) if d.core.wb.sheet(0).value(1499, 1) == Value::Number(42.0))
+        }) {
+            assert!(std::time::Instant::now() < end, "quiet rooms never converged");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.poll_net_frame(&ctx);
+        }
+        assert_eq!(app.doc_uid, uid);
+        assert_eq!(app.status, "foreground");
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
     }
 
     #[test]
