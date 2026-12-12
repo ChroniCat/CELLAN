@@ -700,6 +700,124 @@ fn pivot_wizard_rejects_existing_formulas_and_overlapping_source() {
 }
 
 #[test]
+fn parked_refresh_remote_model_supersedes_local_output_without_losing_save() {
+    let env = TestEnv::new("pivot-parked-remote");
+    let mut app = report_app(false);
+    app.wb.path = Some(env.path("pending.xlsx"));
+    let mut remote = app.wb.pivots[0].clone();
+    remote.options.grand_total_caption = Some("Remote".into());
+    let patch = sheetcore::pivot_sync::PivotSyncPatch {
+        label: "设置透视表".into(),
+        pivots: vec![sheetcore::pivot_sync::PortablePivotModel::from_model(&remote, &app.wb)],
+        ..Default::default()
+    };
+    let (_worker, rx) = std::sync::mpsc::channel();
+    app.pivot_ui.bg_rx = Some(rx);
+    app.save(false);
+    let uid = app.doc_uid;
+    app.new_document();
+    let (_foreground, front_rx) = std::sync::mpsc::channel();
+    app.pivot_ui.bg_rx = Some(front_rx);
+    app.with_parked_doc_shielded(0, |background| {
+        background.apply_committed_pivot_sync(2, 3, 4, 5, std::sync::Arc::new(patch));
+        assert_eq!(background.wb.pivots[0].options.grand_total_caption.as_deref(), Some("Remote"));
+        let job = background.doc.calc.parked_pivot.as_ref().unwrap();
+        assert!(job.running.is_none() && job.queue.is_empty());
+        assert_eq!(job.save.as_ref().map(|s| s.0), Some(uid));
+    }).unwrap();
+    assert!(app.pivot_ui.bg_rx.is_some());
+    assert!(app.wb.pivots.is_empty());
+}
+
+#[test]
+fn parked_refresh_resumes_save_deferred_by_formulas() {
+    let env = TestEnv::new("parked-save-recalc");
+    let ctx = egui::Context::default();
+    let mut app = report_app(false);
+    let path = env.path("deferred.xlsx");
+    app.wb.path = Some(path.clone());
+    app.app.autosave = false;
+    app.tasks.needs_full = true;
+    let (_inflight, rx) = std::sync::mpsc::channel();
+    app.doc.calc.bg_recalc_rx = Some(rx);
+    app.save(false);
+    assert!(app.tasks.save_after_recalc);
+    app.new_document();
+    let front = app.doc_uid;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while app.has_pending_save() {
+        app.poll_parked_pivot_refreshes(&ctx);
+        app.poll_save();
+        assert!(std::time::Instant::now() < deadline, "background Ctrl+S did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.doc_uid, front);
+    assert!(app.wb.path.is_none());
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(1).value(2, 1), Value::Number(100.));
+}
+
+#[test]
+fn parked_refresh_switches_before_completion_and_saves_only_the_original_report() {
+    use std::time::{Duration, Instant};
+    let env = TestEnv::new("pivot-switch-save");
+    let path = env.path("parked.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = report_app(false);
+    app.wb.path = Some(path.clone());
+    app.wb.sheet_mut(0).set(1, 1, number(185.));
+    let model = app.wb.pivots[0].clone();
+    let result = BgModelPivotDone {
+        doc_uid: app.doc_uid,
+        coord_epoch: app.wb.coord_epoch(),
+        source_id: app.wb.sheets[0].identity,
+        target_id: app.wb.sheets[1].identity,
+        pivot_id: model.id,
+        source_rev: app.wb.sheet(0).cell_revision(),
+        source_rect: model.spec.source,
+        computed: compute_table(app.wb.sheet(0), &model),
+        label: "refresh".into(),
+        record_undo: true,
+        pivots_before: app.wb.pivots.clone(),
+    };
+    let before = app.undo.depth().0;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        wait.recv_timeout(Duration::from_secs(5)).expect("tab switch waited for pivot");
+        tx.send(result).unwrap();
+    });
+    app.pivot_ui.bg_rx = Some(rx);
+    app.save(false);
+    assert!(app.pivot_ui.save_after_refresh.is_some());
+    app.new_document();
+    let front = app.doc_uid;
+    assert_eq!(app.workspace.active_tab, 1);
+    assert!(app.pivot_ui.bg_rx.is_none());
+    assert!(crate::doc_io::save::has_pending_save(&app));
+    app.poll_parked_pivot_refreshes(&ctx);
+    assert!(!path.exists());
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::doc_io::save::has_pending_save(&app) {
+        app.poll_parked_pivot_refreshes(&ctx);
+        app.poll_save();
+        assert!(Instant::now() < deadline, "save did not complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc_uid, front);
+    assert!(app.wb.pivots.is_empty());
+    assert!(app.wb.path.is_none());
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(1).value(2, 1), Value::Number(185.));
+    app.switch_tab(0);
+    assert_eq!(app.undo.depth().0, before + 1);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(185.));
+    app.ribbon_action("Undo", &ctx);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(100.));
+}
+
+#[test]
 fn pivot_refresh_recomputes_stale_background_geometry_and_source_values() {
     let _env = TestEnv::new("pivot-late-result");
     for change_anchor in [false, true] {

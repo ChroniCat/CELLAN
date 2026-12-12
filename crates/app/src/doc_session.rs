@@ -293,6 +293,7 @@ impl DocViewState {
 
 /// 单文档依赖图、后台重算与公式求值通道状态（16 字段）。
 pub(crate) struct DocCalcState {
+    pub(crate) parked_pivot: Option<Box<crate::pivot_ui::ParkedPivotRefresh>>,
     /// 手动计算模式
     pub(crate) manual_calc: bool,
     /// 依赖图：编辑后只重算受影响的公式
@@ -343,6 +344,7 @@ pub(crate) struct DocCalcState {
 impl DocCalcState {
     pub(crate) fn new_blank() -> Self {
         Self {
+            parked_pivot: None,
             manual_calc: false,
             deps: sheetcore::formula::deps::Deps::empty().into(),
             deps_built: true,
@@ -665,6 +667,8 @@ pub(crate) struct DocCollabState {
     pub(crate) failover_retry_at: Option<Instant>,
     /// 后台标签页预取出的待处理网络事件（零拷贝交给统一 `poll_net` 消费）
     pub(crate) pending_bg_net_events: Vec<net::NetEvent>,
+    /// Only attached to a prefetched frame. Direct drains have no deadline.
+    pub(crate) pending_dispatch: Option<(egui::Context, Instant)>,
 }
 
 impl DocCollabState {
@@ -743,6 +747,7 @@ impl DocCollabState {
             failover_nonce: 0,
             failover_retry_at: None,
             pending_bg_net_events: Vec::new(),
+            pending_dispatch: None,
         }
     }
 

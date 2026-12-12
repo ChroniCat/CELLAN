@@ -11,6 +11,21 @@ use crate::{NoticeAction, NoticeBanner, NoticeLevel, XlinkWatchResult};
 
 use super::{DocIoHost, save};
 
+#[cfg(test)]
+#[path = "xlinks_tests.rs"]
+mod tests;
+
+// The slab budget in sheetcore is per relationship. Bound its total cost even
+// when a document contains many external books or their indices are recycled.
+const MAX_TRACKED_OPEN_LINKS: usize = 16;
+
+pub(crate) struct OpenTabSync {
+    pub(crate) source_uid: u64,
+    target: String,
+    abs: Option<String>,
+    state: Option<sheetcore::xlinks::OpenLinkSync>,
+}
+
 /// Discard a result if a relationship was repointed, reindexed, or the
 /// destination was saved under another name while its XML was being read.
 pub(crate) struct XlinkWatch {
@@ -251,6 +266,16 @@ fn sync_open_sources(
         if only.is_some_and(|idx| idx != link_idx) {
             continue;
         }
+        let key = (uid, link_idx);
+        let link = &c.wb.links[li];
+        if a.xlink_tab_gens.get(&key).is_some_and(|old| old.target != link.target || old.abs != link.abs) {
+            // A peer or undo can repoint a relationship in place. A binding
+            // to its former tab must not win over the new explicit path.
+            a.xlink_tab_gens.remove(&key);
+            a.xlink_tab_uids.remove(&key);
+            a.xlink_resolved.remove(&key);
+            a.xlink_stamps.remove(&key);
+        }
         let Some(ti) = find_open_tab_for_link_parts(
             uid,
             wb_path.as_deref(),
@@ -274,28 +299,31 @@ fn sync_open_sources(
                 }
             }
         }
-        let filter_fp = bf.fingerprint();
-        let src_stamp = (src_doc.core.doc_uid, src_doc.core.doc_gen, filter_fp);
-        if a.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
-            && (c.wb.links[li].refreshed || !c.wb.links[li].cache.is_empty())
-        {
-            continue;
-        }
-        a.xlink_tab_gens.insert((uid, link_idx), src_stamp);
+        let link = &mut c.wb.links[li];
         if !bf.any_ref {
-            if c.wb.links[li].sheets.is_empty() {
-                c.wb.links[li].sheets =
-                    src_doc.core.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            a.xlink_tab_gens.remove(&key);
+            if link.sheets.is_empty() {
+                link.sheets = src_doc.core.wb.sheets.iter().map(|s| s.name.clone()).collect();
             }
             continue;
         }
-        let lbl = sheetcore::xlinks::label(&c.wb.links[li]);
-        if sheetcore::xlinks::sync_link_from_workbook_filtered(
-            &mut c.wb.links[li],
-            &src_doc.core.wb,
-            Some(bf),
-        ) {
-            changed_names.push(lbl);
+        let changed = if a.xlink_tab_gens.len() < MAX_TRACKED_OPEN_LINKS || a.xlink_tab_gens.contains_key(&key) {
+            let stamp = a.xlink_tab_gens.entry(key).or_insert_with(|| OpenTabSync {
+                source_uid: src_doc.core.doc_uid,
+                target: link.target.clone(),
+                abs: link.abs.clone(),
+                state: None,
+            });
+            if stamp.source_uid != src_doc.core.doc_uid {
+                stamp.source_uid = src_doc.core.doc_uid;
+                stamp.state = None;
+            }
+            sheetcore::xlinks::sync_open_link(link, &src_doc.core.wb, bf, &mut stamp.state)
+        } else {
+            sheetcore::xlinks::sync_link_from_workbook_filtered(link, &src_doc.core.wb, Some(bf))
+        };
+        if changed {
+            changed_names.push(sheetcore::xlinks::label(link));
         }
     }
     changed_names

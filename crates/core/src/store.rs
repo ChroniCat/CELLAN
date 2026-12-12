@@ -7074,6 +7074,25 @@ impl Store {
             .flat_map(|(pi, page)| page.formula_cells(pi))
     }
 
+    /// A shared page or column slab has identical formula text *and* cached values.
+    /// Visit only formula-bearing slabs that forked on either side of a calculation.
+    pub(crate) fn formula_cache_candidates<'a>(
+        &'a self,
+        live: &'a Self,
+    ) -> impl Iterator<Item = (CellRef, &'a Cell)> + 'a {
+        self.iter_pages()
+            .filter(move |&(pi, page)| page.may_have_formula && !self.same_page(live, pi))
+            .flat_map(move |(pi, page)| {
+                let prior = live.page(pi);
+                page.cols.iter_entries()
+                    .filter(move |&(col, slab)| {
+                        prior.and_then(|p| p.get_col(col))
+                            .is_none_or(|old| !Arc::ptr_eq(old, slab))
+                    })
+                    .flat_map(move |(col, slab)| MixedFormulaIter::new(pi * PAGE_ROWS, col, slab))
+            })
+    }
+
     pub fn formula_count(&self) -> usize {
         if self.len == 0 {
             return 0;

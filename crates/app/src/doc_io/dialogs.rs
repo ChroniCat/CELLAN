@@ -224,6 +224,51 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     }
 }
 
+/// A parked open retains its own request. Show it only after its tab is active.
+pub(super) fn sync_open_password_prompt(host: &mut impl DocIoHost) {
+    let tasks = host.io_ref().0.tasks;
+    let request = tasks.open_path.as_ref().zip(tasks.pending_open_password.as_ref())
+        .map(|(path, error)| (path.clone(), error.clone()));
+    let prompt = host.security_dialogs_mut().1;
+    match request {
+        Some((path, error)) if prompt.as_ref().is_none_or(|(shown, _, _)| shown != &path) => {
+            *prompt = Some((path, String::new(), error));
+        }
+        None => *prompt = None,
+        _ => {}
+    }
+}
+
+fn finish_open_password_prompt(host: &mut impl DocIoHost, confirm: bool) {
+    let Some((path, password, _)) = host.security_dialogs_mut().1.take() else { return };
+    let (c, _) = host.io_ref();
+    // The tab may have switched, closed or been reused since the prompt was drawn.
+    if c.tasks.pending_open_password.is_none() || c.tasks.open_path.as_ref() != Some(&path)
+        || c.tasks.open_rx.is_some()
+    {
+        return;
+    }
+    let ready = !c.wb.dirty && c.net.is_none()
+        && c.tasks.saving.is_none() && c.tasks.csv_export.is_none()
+        && (c.wb.path.as_ref() == Some(&path)
+            || (c.wb.path.is_none() && c.wb.sheets.len() == 1 && c.wb.sheets[0].is_empty()))
+        && !host.is_editing() && !host.tab_has_queued_edits(c.workspace.active_tab)
+        && host.workbook_draft_window(Some(c.doc_uid)).is_none();
+    let (c, _) = host.io_mut();
+    c.tasks.pending_open_password = None;
+    c.tasks.open_path = None;
+    if !confirm {
+        *c.status = crate::i18n::pick("已取消打开", "Open cancelled").into();
+    } else if !ready {
+        *c.status = crate::i18n::pick(
+            "当前标签已更改，已保留其内容。请重新打开文件。",
+            "This tab changed. Its contents were kept. Please reopen the file.",
+        ).into();
+    } else {
+        open::open_path_with_password_inner(host, path, password, true);
+    }
+}
+
 /// 打开密码框 / 修改密码框：验证后走解密加载或授权保存。
 pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let cur_uid = host.io_ref().0.doc_uid;
@@ -380,17 +425,8 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                 }
             });
     }
-    if go {
-        if let Some((path, pw, _)) = host.security_dialogs_mut().1.take() {
-            open::open_path_with_password_inner(host, path, pw, true);
-        }
-        return;
-    }
-    if close {
-        open_win = false;
-    }
-    if !open_win {
-        *host.security_dialogs_mut().1 = None;
+    if go || close || !open_win {
+        finish_open_password_prompt(host, go);
     }
 }
 
@@ -1334,5 +1370,113 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         });
     } else if do_dismiss || !open_win {
         host.io_mut().1.update_ui.dialog_open = false;
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    use crate::{OpenMsg, SheetApp, test_env::TestEnv};
+    use sheetcore::{Cell, Value, Workbook};
+    use std::time::{Duration, Instant};
+
+    fn drain(app: &mut SheetApp) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            open::poll_open(app);
+            if app.tasks.open_rx.is_none() && !app.workspace.tabs.iter().any(|tab| {
+                matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.open_rx.is_some())
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn shared_path_parked_password_only_resumes_its_own_loading_tab() {
+        let env = TestEnv::new("shared-path-password");
+        let path = env.path("encrypted.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(17.0), formula: None });
+        wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "fixture".into(), spin: 1000,
+        });
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), Some(path.clone()));
+        let owner = app.doc_uid;
+        tabs::open_in_new_tab(&mut app, PathBuf::new());
+        let second = app.doc_uid;
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(91.0), formula: None });
+        app.wb.dirty = true;
+        drain(&mut app);
+        assert!(app.dialogs.security.pw_prompt.is_none());
+        assert_eq!(app.doc_uid, second);
+
+        // Another spelling of the encrypted file must still find the parked owner.
+        std::fs::create_dir_all(env.path("alias")).unwrap();
+        open::open_any(&mut app, env.path("alias").join("..").join("encrypted.xlsx"));
+        drain(&mut app);
+        assert_eq!(app.workspace.tabs.len(), 2);
+        assert_eq!(app.doc_uid, owner);
+        assert_eq!(app.dialogs.security.pw_prompt.as_ref().unwrap().0, path);
+
+        // Switching between drawing and submitting the dialog cannot replace B.
+        tabs::switch_tab(&mut app, 1);
+        finish_open_password_prompt(&mut app, true);
+        assert_eq!(app.doc_uid, second);
+        assert!(app.tasks.open_rx.is_none() && app.wb.dirty);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.0));
+        tabs::switch_tab(&mut app, 0);
+        open::poll_open(&mut app);
+        app.dialogs.security.pw_prompt.as_mut().unwrap().1 = "fixture".into();
+        finish_open_password_prompt(&mut app, true);
+        drain(&mut app);
+        assert_eq!(app.wb.path.as_ref(), Some(&path));
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert!(app.tasks.pending_open_password.is_none());
+        tabs::switch_tab(&mut app, 1);
+        assert_eq!(app.doc_uid, second);
+        assert!(app.wb.dirty);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.0));
+    }
+
+    #[test]
+    fn shared_path_password_retry_preserves_reused_tab_and_cancel_releases_path() {
+        let env = TestEnv::new("shared-path-password-retry");
+        let path = env.path("retry.xlsx");
+        for confirm in [false, true] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            open::new_document(&mut app);
+            let owner = app.workspace.active_tab;
+            let owner_uid = app.doc_uid;
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.tasks.open_path = Some(path.clone());
+            app.tasks.open_rx = Some(rx);
+            tabs::open_in_new_tab(&mut app, PathBuf::new());
+            assert!(tx.send(OpenMsg::PasswordFailed(path.clone(), "retry".into())).is_ok());
+            open::poll_open(&mut app);
+            assert!(app.dialogs.security.pw_prompt.is_none());
+            assert_ne!(app.doc_uid, owner_uid);
+            tabs::switch_tab(&mut app, owner);
+            assert_eq!(app.doc_uid, owner_uid);
+            assert_eq!(app.tasks.pending_open_password.as_deref(), Some("retry"));
+            assert_eq!(app.tasks.open_path.as_ref(), Some(&path));
+            open::poll_open(&mut app);
+            assert_eq!(app.dialogs.security.pw_prompt.as_ref().unwrap().2, "retry");
+            if confirm {
+                app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+                app.wb.dirty = true;
+            }
+            finish_open_password_prompt(&mut app, confirm);
+            assert!(app.tasks.open_rx.is_none() && app.tasks.open_path.is_none());
+            assert!(app.tasks.pending_open_password.is_none());
+            assert!(app.dialogs.security.pw_prompt.is_none());
+            if confirm {
+                assert!(app.wb.dirty);
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(99.0));
+            }
+        }
     }
 }

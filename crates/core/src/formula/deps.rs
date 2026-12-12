@@ -1253,6 +1253,14 @@ impl Deps {
         self.has_spill_op_refs
     }
 
+    /// Batch fast path equivalent to no cell satisfying `cell_needs_update`.
+    /// An empty graph can still own structural subscriptions or be behind a formula edit.
+    pub fn no_cell_updates_possible(&self, wb: &crate::Workbook) -> bool {
+        self.is_empty()
+            && self.structural_sensitive.is_empty()
+            && wb.sheets.iter().all(|s| !s.has_formulas())
+    }
+
     /// A value-to-value edit can share the existing immutable graph with a worker.
     pub fn cell_needs_update(&self, wb: &crate::Workbook, key: CellKey) -> bool {
         self.refs.contains_key(&key)
@@ -1266,8 +1274,8 @@ impl Deps {
             || wb
                 .sheets
                 .get(key.0)
-                .and_then(|s| s.get(key.1, key.2))
-                .is_some_and(|c| c.formula.is_some())
+                .and_then(|s| s.get_view(key.1, key.2))
+                .is_some_and(|c| c.has_formula())
     }
 
     pub(crate) fn dynamic_cells(&self) -> impl Iterator<Item = CellKey> + '_ {
@@ -1334,10 +1342,44 @@ impl Deps {
     /// of recorded `OFFSET`/`INDIRECT` target rectangles so 50k formulas sharing a dynamic
     /// named range prune unrelated edits in O(unique rects).
     pub(crate) fn dynamic_cells_touching(&self, sorted_targets: &[CellKey]) -> Vec<CellKey> {
+        let mut out = Vec::new();
+        self.visit_dynamic_cells_touching(sorted_targets, false, |key| {
+            out.push(key);
+            true
+        });
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+        out
+    }
+
+    /// The bounded UI path already deduplicates in its dirty set. Stop as soon as
+    /// it overflows, even if a single watched range has thousands of subscribers.
+    /// A busy writer also defers to the worker, which acquires a normal read lock.
+    fn visit_dynamic_cells_touching(
+        &self,
+        sorted_targets: &[CellKey],
+        nonblocking: bool,
+        mut visit: impl FnMut(CellKey) -> bool,
+    ) -> bool {
         if sorted_targets.is_empty()
             || (self.volatile_refs.is_empty() && self.runtime_refs.is_empty())
         {
-            return Vec::new();
+            return true;
+        }
+        let watches = if nonblocking {
+            let Ok(guard) = self.dynamic_watches.try_read() else { return false };
+            guard
+        } else {
+            let Ok(guard) = self.dynamic_watches.read() else {
+                return self.dynamic_cells().all(visit);
+            };
+            guard
+        };
+        // Deep/cyclic names can read beyond the finite watch index.
+        if !self.runtime_refs.iter().copied().all(&mut visit) {
+            return false;
         }
         let max_sheet = sorted_targets.iter().map(|t| t.0).max().unwrap_or(0);
         let mut bboxes: Vec<Option<(i64, i64, i64, i64)>> = vec![None; max_sheet + 1];
@@ -1353,14 +1395,7 @@ impl Deps {
                 slot @ None => *slot = Some((ri, ci, ri, ci)),
             }
         }
-        let Ok(watches) = self.dynamic_watches.read() else {
-            return self.dynamic_cells().collect();
-        };
-        let mut out = Vec::new();
         // 1) Check unique watched target rects in O(unique_rects).
-        // Deep/cyclic names can perform reads beyond the collector's finite
-        // index, even when the same formula recorded an OFFSET rectangle.
-        out.extend(self.runtime_refs.iter().copied());
         for (cr, cells) in &watches.by_rect {
             if rect_hits_sorted_targets(
                 cr.sheet as usize,
@@ -1370,24 +1405,20 @@ impl Deps {
                 i64::from(cr.c2),
                 &bboxes,
                 sorted_targets,
-            ) {
-                out.extend(cells.iter().copied());
+            ) && !cells.iter().copied().all(&mut visit) {
+                return false;
             }
         }
         // 2) Only scan individual dynamic cells if some have never been evaluated yet.
         let total_dyn = self.volatile_refs.len() + self.runtime_refs.len();
         if watches.by_cell.len() < total_dyn {
             for key in self.dynamic_cells() {
-                if !watches.by_cell.contains_key(&key) {
-                    out.push(key);
+                if !watches.by_cell.contains_key(&key) && !visit(key) {
+                    return false;
                 }
             }
         }
-        if out.len() > 1 {
-            out.sort_unstable();
-            out.dedup();
-        }
-        out
+        true
     }
 
     /// Recalculate visibility-aware formulas that could read the filtered sheet, plus
@@ -4940,13 +4971,13 @@ impl Deps {
             if has_dyn {
                 let mut sorted_rc = frontier.clone();
                 sorted_rc.sort_unstable();
-                for dkey in self.dynamic_cells_touching(&sorted_rc) {
+                if !self.visit_dynamic_cells_touching(&sorted_rc, limit != usize::MAX, |dkey| {
                     if dirty.insert(dkey) {
                         next.push(dkey);
-                        if dirty.len() > limit {
-                            return None;
-                        }
                     }
+                    dirty.len() <= limit
+                }) {
+                    return None;
                 }
             }
             let skip_now = if first_wave {
@@ -5062,6 +5093,72 @@ mod tests {
                 formula: Some(text.into()),
             },
         );
+    }
+
+    #[test]
+    fn empty_dependency_fast_path_requires_no_formulas_or_remaining_watches() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Remote"));
+        let mut deps = Deps::empty();
+        let key = (1, 100_000, 5);
+        assert!(deps.no_cell_updates_possible(&wb));
+        deps.structural_sensitive.insert(key);
+        assert!(deps.is_empty());
+        assert!(deps.cell_needs_update(&wb, key));
+        assert!(!deps.no_cell_updates_possible(&wb));
+        deps.structural_sensitive.remove(&key);
+        deps.visibility.insert(key);
+        assert!(!deps.no_cell_updates_possible(&wb));
+        deps.visibility.remove(&key);
+        assert!(deps.no_cell_updates_possible(&wb));
+        formula(&mut wb, key.0, key.1, key.2, "=1");
+        assert!(!deps.no_cell_updates_possible(&wb));
+        assert!(deps.cell_needs_update(&wb, key));
+        wb.sheets[key.0].set(key.1, key.2, Cell { value: Value::Number(1.0), formula: None });
+        assert!(deps.no_cell_updates_possible(&wb));
+    }
+
+    #[test]
+    fn bounded_dynamic_dependencies_stop_before_materializing_all_subscribers() {
+        let mut deps = Deps::empty();
+        let n = 8_192usize;
+        for row in 0..n as u32 {
+            let key = (0, row, 5);
+            deps.volatile_refs.insert(key);
+            deps.record_dynamic_watch(key, 0, 0, 0, 0, 0);
+        }
+        let edit = [(0, 0, 0)];
+        let mut visited = 0;
+        assert!(!deps.visit_dynamic_cells_touching(&edit, true, |_| {
+            visited += 1;
+            visited <= 96
+        }));
+        assert_eq!(visited, 97);
+        assert!(deps.edit_closure_limited(&edit, 96).is_none());
+        assert!(deps.edit_closure_limited(&[(0, 1, 0)], 96).unwrap().is_empty());
+
+        // A second matching watch on an existing subscriber must not consume a new slot.
+        deps.record_dynamic_watch((0, 2, 5), 0, 0, 0, 1, 0);
+        let complete = deps.edit_closure(&edit);
+        assert_eq!(complete.len(), n);
+        assert!(deps.edit_closure_limited(&edit, n - 1).is_none());
+        assert_eq!(deps.edit_closure_limited(&edit, n).unwrap(), complete);
+        assert_eq!(deps.edit_closure_limited(&edit, n + 1).unwrap(), complete);
+        assert_eq!(deps.dynamic_cells_touching(&edit).len(), n);
+    }
+
+    #[test]
+    fn bounded_dynamic_dependencies_defer_while_watches_are_busy() {
+        let mut deps = Deps::empty();
+        let key = (0, 7, 3);
+        deps.volatile_refs.insert(key);
+        deps.record_dynamic_watch(key, 0, 0, 0, 0, 0);
+        let edit = [(0, 0, 0)];
+        let guard = deps.dynamic_watches.write().unwrap();
+        assert!(deps.edit_closure_limited(&edit, 96).is_none());
+        drop(guard);
+        assert_eq!(deps.edit_closure_limited(&edit, 96).unwrap(), HashSet::from([key]));
+        assert_eq!(deps.edit_closure(&edit), HashSet::from([key]));
     }
 
     #[test]
