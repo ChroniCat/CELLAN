@@ -4503,6 +4503,16 @@ fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lo
     }
     assert!(fguest.doc.collab.joined_doc);
 
+    // The new host can start below this room's final metadata sequence.
+    assert!(host_a.broadcast_sheet_meta(0, sheetcore::sync::SheetMetaKind::Freeze(Some((1, 0)))));
+    let old_seq = host_a.current_watermark_cursor().unwrap().0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fguest.net.as_ref().unwrap().received_watermark_for_test() < old_seq {
+        assert!(Instant::now() < deadline, "old room watermark did not arrive");
+        fguest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
     // 新宿主接任并更新同一文件旁的新鲜占用卡为 failover-s2
     host_a.shutdown();
     drop(host_a);
@@ -4552,6 +4562,9 @@ fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lo
         "verified host failover via fresh lock card must reconnect smoothly"
     );
     assert_eq!(fguest.wb.sheet(0).value(0, 0), Value::Number(250.0));
+    let new_seq = host_b.current_watermark_cursor().unwrap().0;
+    assert!(old_seq > new_seq);
+    assert!(fguest.net.as_ref().unwrap().save_watermark_satisfied(Some(new_seq)));
     fguest.leave_session();
     host_b.shutdown();
 }

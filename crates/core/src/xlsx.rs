@@ -2178,6 +2178,8 @@ struct SavedChart {
     part: String,
     drawing: String,
     anchor: (u32, u32, u32, u32),
+    rotation: i32,
+    picture_depth: usize,
     ref_fixes: Vec<(String, String)>,
     created: Option<(crate::charts::Chart, String, String)>,
     saved_content: Option<crate::charts::Chart>,
@@ -2186,7 +2188,10 @@ struct SavedChart {
 fn chart_content_matches(live: &crate::charts::Chart, saved: &crate::charts::Chart) -> bool {
     let mut a = live.clone();
     let mut b = saved.clone();
+    // Drawing geometry is compared separately when the receipt is applied.
     a.anchor = b.anchor;
+    a.rotation = b.rotation;
+    a.picture_depth = b.picture_depth;
     a.part = b.part.clone();
     a.drawing = b.drawing.clone();
     a.ref_fixes.clear();
@@ -2519,8 +2524,11 @@ impl SaveReceipt {
                     if chart.ref_fixes.starts_with(&baseline.ref_fixes) {
                         chart.ref_fixes.drain(..baseline.ref_fixes.len());
                     }
+                    // A drawing-only edit can leave the chart XML and content_dirty unchanged.
                     dirty |= saved_index != index
                         || baseline.anchor != chart.anchor
+                        || baseline.rotation != chart.rotation
+                        || baseline.picture_depth != chart.picture_depth
                         || (baseline.created.is_none() && baseline.drawing != chart.drawing)
                         || !chart.ref_fixes.is_empty()
                         || chart.content_dirty;
@@ -2809,7 +2817,10 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
                 SavedChart {
                     uid: chart.uid.raw(),
                     part: chart.part.clone(), drawing: chart.drawing.clone(),
-                    anchor: chart.anchor, ref_fixes: chart.ref_fixes.clone(),
+                    anchor: chart.anchor,
+                    rotation: chart.rotation,
+                    picture_depth: chart.picture_depth,
+                    ref_fixes: chart.ref_fixes.clone(),
                     created,
                     saved_content,
                 }
@@ -7954,6 +7965,117 @@ mod tests {
         loaded.sheets[0].hyperlinks_dirty = true;
         save_atomic(&copy, &loaded).unwrap();
         assert!(load(&copy).unwrap().sheets[0].hyperlinks.is_empty());
+    }
+
+    fn check_chart_layout_receipt(
+        rotation: i32,
+        picture_depth: usize,
+        snapshot_title: Option<&str>,
+        new_title: Option<&str>,
+    ) {
+        use crate::canvas_sync::CanvasObjectsPatch;
+        use crate::charts::ChartKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart-layout.xlsx");
+        let mut seed = Workbook::new_blank();
+        let sh = &mut seed.sheets[0];
+        sh.set(0, 1, Cell { value: Value::text("金额"), formula: None });
+        sh.set(1, 0, Cell { value: Value::text("一月"), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(12.0), formula: None });
+        let mut chart = crate::chart_write::chart_from_selection(
+            sh, &sh.name, (0, 0, 1, 1), "销售", ChartKind::Column,
+        );
+        chart.picture_depth = 1;
+        sh.charts.push(chart);
+        let png = include_bytes!("../tests/fixtures/c16/logo.png");
+        sh.pictures.push(crate::pic::Picture {
+            rect: (4, 5, 7, 8),
+            off: [0; 4],
+            part: crate::pic_write::memory_part(png, "png"),
+            data: Some(std::sync::Arc::new(png.to_vec())),
+            ext: "png".into(),
+            name: "图片".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        save_atomic(&path, &seed).unwrap();
+        let mut live = load(&path).unwrap();
+        assert_eq!(live.sheets[0].pictures.len(), 1);
+        assert_eq!(live.sheets[0].charts[0].picture_depth, 1);
+
+        // Move an existing chart, then start a background save as DocumentTasks does.
+        let mut moved = live.sheets[0].charts[0].clone();
+        let anchor = (2, 4, 14, 11);
+        moved.anchor = anchor;
+        if let Some(title) = snapshot_title {
+            moved.title = title.into();
+        }
+        let move_patch = CanvasObjectsPatch::prepare_charts(&live, 0, &[moved], &[], "移动图表").unwrap();
+        assert!(move_patch.apply(&mut live, true));
+        let snapshot = live.clone();
+        live.dirty = false;
+
+        // Only the title changes chart XML. Rotation and stacking change the drawing.
+        let changed = (rotation, picture_depth) != (0, 1) || new_title.is_some();
+        if changed {
+            let mut edited = live.sheets[0].charts[0].clone();
+            edited.rotation = rotation;
+            edited.picture_depth = picture_depth;
+            if let Some(title) = new_title {
+                edited.title = title.into();
+            }
+            let edit = CanvasObjectsPatch::prepare_charts(&live, 0, &[edited], &[], "调整图表").unwrap();
+            assert!(edit.apply(&mut live, true));
+        }
+        assert!(live.sheets[0].charts_dirty);
+        assert_eq!(live.sheets[0].charts[0].content_dirty, snapshot_title.is_some() || new_title.is_some());
+        assert!(!live.sheets[0].pictures_dirty);
+        let (receipt, _) = save_snapshot_with_receipt(&path, snapshot).unwrap();
+        // No formulas need recalculating, so calculation_matches is true even with later edits.
+        receipt.adopt_document(&mut live, &path, true);
+        assert_eq!(live.sheets[0].charts_dirty, changed);
+        assert_eq!(live.sheets[0].charts[0].content_dirty, new_title.is_some());
+        assert_eq!(live.dirty, changed);
+
+        if changed {
+            let snapshot = live.clone();
+            live.dirty = false;
+            let (receipt, _) = save_snapshot_with_receipt(&path, snapshot).unwrap();
+            receipt.adopt_document(&mut live, &path, true);
+            assert!(!live.sheets[0].charts_dirty && !live.dirty);
+            assert!(!live.sheets[0].charts[0].content_dirty);
+        }
+        let reopened = load(&path).unwrap();
+        let sh = &reopened.sheets[0];
+        assert_eq!(sh.pictures.len(), 1);
+        assert_eq!(sh.charts.len(), 1);
+        assert_eq!(sh.charts[0].title, new_title.or(snapshot_title).unwrap_or("销售"));
+        assert_eq!(sh.charts[0].anchor, anchor);
+        assert_eq!(sh.charts[0].rotation, rotation);
+        assert_eq!(sh.charts[0].picture_depth, picture_depth);
+    }
+
+    #[test]
+    fn chart_layout_receipt_preserves_post_snapshot_rotation() {
+        check_chart_layout_receipt(90 * 60_000, 1, None, None);
+    }
+
+    #[test]
+    fn chart_layout_receipt_preserves_post_snapshot_picture_depth() {
+        check_chart_layout_receipt(0, 0, None, None);
+    }
+
+    #[test]
+    fn chart_layout_receipt_preserves_post_snapshot_title_and_layout() {
+        check_chart_layout_receipt(90 * 60_000, 0, None, Some("季度销售"));
+        // A title already in the snapshot can retire even while the newer layout remains dirty.
+        check_chart_layout_receipt(90 * 60_000, 0, Some("季度销售"), None);
+    }
+
+    #[test]
+    fn chart_layout_receipt_clears_unchanged_snapshot() {
+        check_chart_layout_receipt(0, 1, None, None);
     }
 
     #[test]

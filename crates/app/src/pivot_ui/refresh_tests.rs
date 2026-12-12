@@ -719,7 +719,7 @@ fn pivot_refresh_recomputes_stale_background_geometry_and_source_values() {
             computed: compute_table(app.wb.sheet(0), &snapshot),
             label: "refresh".into(),
             record_undo: true,
-            pivots_before: app.wb.pivots.clone(),
+            before: PivotRefreshBefore::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         app.pivot_ui.bg_rx = Some(rx);
@@ -763,25 +763,140 @@ fn pivot_refresh_resolves_new_item_outside_previously_watched_output() {
     assert_eq!(app.wb.sheet(1).value(0, 4), Value::Number(50.));
 }
 
+fn two_reports_with_pending_source_growth(auto: bool) -> SheetApp {
+    let mut app = report_app(auto);
+    let mut second = app.wb.pivots[0].clone();
+    second.id = next_pivot_id();
+    second.name = "Department".into();
+    second.anchor = (0, 3);
+    second.rect = (0, 3, 0, 3);
+    let id = second.id;
+    app.wb.pivots.push(second);
+    app.recompute_pivot_by_id(id, "initialize", false);
+    for row in 2..=8001 {
+        app.wb.sheet_mut(0).set(row, 0, text("North"));
+        app.wb.sheet_mut(0).set(row, 1, number(1.));
+    }
+    app.wb.sheet_mut(0).set(1, 1, number(300.));
+    app
+}
+
+#[test]
+fn pivot_single_bg_refresh_undo_preserves_sibling_changes_and_deletion() {
+    let _env = TestEnv::new("pivot-bg-independent-history");
+    let ctx = egui::Context::default();
+    for delete in [false, true] {
+        let mut app = two_reports_with_pending_source_growth(true);
+        let second = app.wb.pivots[1].id;
+        let depth = app.undo.depth().0;
+        app.sel = (1, 0);
+        app.sel_end = app.sel;
+        assert!(app.run_pivot_command("PivotRefresh"));
+        assert!(app.pivot_ui.bg_rx.is_some());
+        // Commit an independent action before consuming the result from the worker.
+        app.sel = (1, 3);
+        app.sel_end = app.sel;
+        assert!(app.run_pivot_command(if delete { "PivotDelete" } else { "PivotToggleAutoRefresh" }));
+        assert_eq!(app.undo.depth().0, depth + 1);
+        app.finish_pivot_refreshes_before_park();
+        assert_eq!(app.undo.depth().0, depth + 2);
+        for (action, amount, sibling_changed) in [
+            ("", 8300., true),
+            ("Undo", 100., true),
+            ("Undo", 100., false),
+            ("Redo", 100., true),
+            ("Redo", 8300., true),
+        ] {
+            if !action.is_empty() {
+                app.ribbon_action(action, &ctx);
+            }
+            assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(amount));
+            let sibling = app.wb.pivots.iter().find(|p| p.id == second);
+            if delete && sibling_changed {
+                assert!(sibling.is_none(), "{action} restored a deleted report");
+                assert_eq!(app.wb.sheet(1).value(2, 4), Value::Empty);
+            } else {
+                assert_eq!(sibling.unwrap().options.auto_refresh, !sibling_changed, "{action}");
+                assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(100.));
+            }
+        }
+    }
+}
+
+#[test]
+fn pivot_bg_refresh_undo_includes_shared_slicer_connections() {
+    let _env = TestEnv::new("pivot-bg-linked-history");
+    for already_running in [false, true] {
+        let mut app = two_reports_with_pending_source_growth(false);
+        let (host, other) = (app.wb.pivots[0].id, app.wb.pivots[1].id);
+        let sid = next_pivot_id();
+        app.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+            id: sid,
+            col: 0,
+            title: "Region".into(),
+            ..Default::default()
+        });
+        if already_running {
+            app.recompute_pivot_by_id(other, "刷新数据透视表", true);
+            assert!(app.pivot_ui.bg_rx.is_some());
+        }
+        // The connection changes both models, although only the linked report is recomputed.
+        app.apply_pivot_report_connections(host, sid, &[host, other]);
+        assert!(app.pivot_ui.bg_rx.is_some());
+        app.finish_pivot_refreshes_before_park();
+        assert_eq!(app.undo.depth(), (1, 0));
+        let cache = app.wb.pivots[0].imported_cache.clone();
+        assert!(cache.is_some());
+        assert_eq!(app.wb.pivots[1].imported_cache, cache);
+        assert_eq!(app.wb.pivots[1].options.slicers.len(), 1);
+        assert!(app.apply_undo(false));
+        assert!(app.wb.pivots[0].imported_cache.is_none());
+        assert!(app.wb.pivots[0].options.slicers[0].cache_name.is_empty());
+        assert!(app.wb.pivots[1].imported_cache.is_none());
+        assert!(app.wb.pivots[1].options.slicers.is_empty());
+        assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(100.));
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.pivots[0].imported_cache, cache);
+        assert_eq!(app.wb.pivots[1].imported_cache, cache);
+        assert_eq!(app.wb.pivots[1].options.slicers.len(), 1);
+        assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(8300.));
+    }
+}
+
+#[test]
+fn pivot_rejected_bg_refresh_restores_linked_models_and_preserves_independent_edit() {
+    let _env = TestEnv::new("pivot-bg-rejection");
+    let mut app = two_reports_with_pending_source_growth(false);
+    let (host, other) = (app.wb.pivots[0].id, app.wb.pivots[1].id);
+    let sid = next_pivot_id();
+    app.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+        id: sid,
+        col: 0,
+        title: "Region".into(),
+        ..Default::default()
+    });
+    let before = app.wb.pivots.clone();
+    let depth = app.undo.depth();
+    app.apply_pivot_report_connections(host, sid, &[host, other]);
+    assert!(app.pivot_ui.bg_rx.is_some());
+    assert!(app.wb.pivots[0].imported_cache.is_some());
+    // Both reports must roll back if output becomes read-only during computation.
+    app.wb.sheets[1].set(15, 7, text("保留"));
+    app.wb.sheets[1].protection = Some(Default::default());
+    app.finish_pivot_refreshes_before_park();
+    assert!(app.status.contains("保护"), "{}", app.status);
+    assert_eq!(app.undo.depth(), depth);
+    assert_eq!(app.wb.sheet(1).value(15, 7), Value::text("保留"));
+    assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(100.));
+    assert_eq!(app.wb.pivots, before);
+}
+
 #[test]
 fn pivot_batch_refresh_all_large_reports_save_and_history() {
     let env = TestEnv::new("large-pivot-batch");
     let ctx = egui::Context::default();
     for auto in [false, true] {
-        let mut app = report_app(auto);
-        let mut second = app.wb.pivots[0].clone();
-        second.id = next_pivot_id();
-        second.name = "Department".into();
-        second.anchor = (0, 3);
-        second.rect = (0, 3, 0, 3);
-        let id = second.id;
-        app.wb.pivots.push(second);
-        app.recompute_pivot_by_id(id, "initialize", false);
-        for row in 2..=8001 {
-            app.wb.sheet_mut(0).set(row, 0, text("North"));
-            app.wb.sheet_mut(0).set(row, 1, number(1.));
-        }
-        app.wb.sheet_mut(0).set(1, 1, number(300.));
+        let mut app = two_reports_with_pending_source_growth(auto);
         let depth = app.undo.depth();
         if auto { app.tick_pivot_auto_refresh(); }
         else { app.refresh_pivots_modern(true); }
@@ -1495,6 +1610,35 @@ fn pivot_batch3_non_intrusive_slicer_report_connections_select_regions_and_grid_
 
 #[test]
 fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
+    use sheetcore::pivot_sync::pivots_digest;
+    use sheetcore::sync::{Cursor, Peer};
+    use std::time::{Duration, Instant};
+
+    #[track_caller]
+    fn poll_room_until(
+        app: &mut SheetApp,
+        mut other: Option<&mut SheetApp>,
+        ready: impl Fn(&SheetApp, Option<&SheetApp>) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            app.poll_net();
+            if let Some(peer) = other.as_deref_mut() {
+                peer.poll_net();
+            }
+            if ready(app, other.as_deref()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pivot room timed out: app={}, peer={:?}",
+                app.status,
+                other.as_deref().map(|peer| peer.status.as_str())
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     let _env = TestEnv::new("pivot-zero-collab-restrictions");
 
     enum Mode {
@@ -1523,30 +1667,41 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
         let pid0 = app.wb.pivots[0].id;
         assert!(app.recompute_pivot_by_id_checked(pid0, "seed", false));
 
+        let mut other = None;
         let mut _keep_alive_peer: Option<crate::net::Net> = None;
         match mode {
-            Mode::SoloHost => {
-                let (host_net, _port) = crate::net::host_for_test(1, "SoloHost", "pivot.xlsx", "pw");
+            Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest => {
+                let (host_net, port) = crate::net::host_for_test(1, "Host", "pivot.xlsx", "pw");
+                let mut peer = Peer::new(1);
+                peer.seed_workbook(&app.wb);
+                host_net.seed_snapshot(&peer, &app.wb, Cursor {
+                    site: 1, name: "Host".into(), color: 1, sheet: 0,
+                    row: 0, col: 0, end_row: None, end_col: None,
+                });
+                app.doc.collab.peer = Some(peer);
+                app.undo.set_site(1);
                 app.net = Some(host_net);
-            }
-            Mode::MultiHost => {
-                let (host_net, port) = crate::net::host_for_test(1, "MultiHost", "pivot.xlsx", "pw");
-                let addr = format!("127.0.0.1:{port}");
-                _keep_alive_peer = Some(
-                    crate::net::join(2, "GuestPeer".into(), "pivot.xlsx".into(), &addr, "pw".into())
-                        .unwrap(),
-                );
-                app.net = Some(host_net);
-            }
-            Mode::CollabGuest => {
-                let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
-                let addr = format!("127.0.0.1:{port}");
-                _keep_alive_peer = Some(host_net);
-                app.net = Some(
-                    crate::net::join(2, "CollabGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
-                        .unwrap(),
-                );
-                app.doc.collab.joined_doc = true;
+                app.poll_net();
+                if !matches!(mode, Mode::SoloHost) {
+                    let mut guest = SheetApp::new_with_context(&egui::Context::default(), None);
+                    guest.workspace.show_start = false;
+                    guest.workspace.has_open_workbook = true;
+                    guest.wb = app.wb.clone();
+                    let addr = format!("127.0.0.1:{port}");
+                    guest.net = Some(
+                        crate::net::join(2, "Guest".into(), "pivot.xlsx".into(), &addr, "pw".into())
+                            .unwrap(),
+                    );
+                    guest.doc.collab.peer = Some(Peer::new(2));
+                    guest.undo.set_site(2);
+                    poll_room_until(&mut guest, Some(&mut app), |guest, _| {
+                        guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot
+                    });
+                    if matches!(mode, Mode::CollabGuest) {
+                        std::mem::swap(&mut app, &mut guest);
+                    }
+                    other = Some(guest);
+                }
             }
             Mode::OfflineRoomLost => {
                 let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
@@ -1647,8 +1802,22 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
         assert_eq!(app.wb.pivots[idx_same].options.slicers.len(), 1);
 
         // 6) PivotChart creation must succeed with zero collab blocking
+        // Let both peers apply the preceding pivot edits before submitting the chart.
+        if let Some(peer) = other.as_mut() {
+            let expected = pivots_digest(&app.wb);
+            poll_room_until(&mut app, Some(peer), |app, peer| {
+                app.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+                    && peer.is_some_and(|p| pivots_digest(&p.wb) == expected)
+            });
+        }
         let charts_before = app.wb.sheet(p0_sheet).charts.len();
         assert!(app.run_pivot_command("PivotChart"));
+        if matches!(mode, Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest) {
+            poll_room_until(&mut app, other.as_mut(), |app, peer| {
+                app.wb.sheet(p0_sheet).charts.len() == charts_before + 1
+                    && peer.is_none_or(|p| p.wb.sheet(p0_sheet).charts.len() == charts_before + 1)
+            });
+        }
         assert_eq!(app.wb.sheet(p0_sheet).charts.len(), charts_before + 1);
 
         // 7) Filter pages & can_show_pivot_filter_pages
@@ -2036,7 +2205,7 @@ fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions(
             computed: compute_table(app.wb.sheet(0), &p1_v1),
             label: "edit p1 v1".into(),
             record_undo: true,
-            pivots_before: pivots_before_v0,
+            before: PivotRefreshBefore::capture(pivots_before_v0, &app.wb.pivots),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         app.pivot_ui.bg_rx = Some(rx);

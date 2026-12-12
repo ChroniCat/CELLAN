@@ -498,6 +498,37 @@ pub(crate) enum FieldSettingsPopup {
     },
 }
 
+/// Only edits made by this command before computation belong to its history.
+/// A shared slicer can change several reports. A plain refresh changes none yet.
+#[derive(Default)]
+struct PivotRefreshBefore {
+    changed: std::collections::HashMap<u64, PivotTableModel>,
+}
+
+impl PivotRefreshBefore {
+    fn capture(before: Vec<PivotTableModel>, live: &[PivotTableModel]) -> Self {
+        let current: std::collections::HashMap<_, _> = live.iter().map(|p| (p.id, p)).collect();
+        let changed = before.into_iter()
+            .filter(|p| current.get(&p.id).is_some_and(|&model| model != p))
+            .map(|p| (p.id, p))
+            .collect();
+        Self { changed }
+    }
+
+    fn coalesce(&mut self, later: Self) {
+        for (id, model) in later.changed {
+            self.changed.entry(id).or_insert(model);
+        }
+    }
+
+    // Build the transaction in current order, including new reports and excluding deleted ones.
+    fn materialize(mut self, live: &[PivotTableModel]) -> Vec<PivotTableModel> {
+        live.iter()
+            .map(|p| self.changed.remove(&p.id).unwrap_or_else(|| p.clone()))
+            .collect()
+    }
+}
+
 pub(crate) struct BgModelPivotDone {
     pub doc_uid: u64,
     pub coord_epoch: u64,
@@ -509,7 +540,7 @@ pub(crate) struct BgModelPivotDone {
     pub computed: ComputedPivot,
     pub label: String,
     pub record_undo: bool,
-    pub pivots_before: Vec<PivotTableModel>,
+    before: PivotRefreshBefore,
 }
 
 struct QueuedPivotRefresh {
@@ -517,7 +548,7 @@ struct QueuedPivotRefresh {
     id: u64,
     label: String,
     record_undo: bool,
-    before: Option<PivotTableModel>,
+    before: PivotRefreshBefore,
 }
 
 struct DeferredFieldLayout {
@@ -1473,7 +1504,8 @@ impl SheetApp {
     ) -> bool {
         if self.pivot_ui.bg_rx.is_some() {
             let before = self.pivot_ui.pending_undo_pivots_before.take()
-                .and_then(|models| models.into_iter().find(|p| p.id == pivot_id));
+                .map(|models| PivotRefreshBefore::capture(models, &self.wb.pivots))
+                .unwrap_or_default();
             if let Some(existing) = self
                 .pivot_ui
                 .queued_refreshes
@@ -1481,9 +1513,7 @@ impl SheetApp {
                 .rev()
                 .find(|q| q.document == self.doc_uid && q.id == pivot_id)
             {
-                if existing.before.is_none() {
-                    existing.before = before;
-                }
+                existing.before.coalesce(before);
                 let prev_undo = existing.record_undo;
                 existing.record_undo |= record_undo;
                 if record_undo || !prev_undo {
@@ -1502,31 +1532,20 @@ impl SheetApp {
         let pending_before = self.pivot_ui.pending_undo_pivots_before.take();
         let Some(src_idx) = self.source_sheet_index_of(&self.wb.pivots[pidx]) else {
             self.status = format!("找不到透视表源工作表「{}」", self.wb.pivots[pidx].source_sheet);
-            if let Some(previous) =
-                pending_before.and_then(|v| v.into_iter().find(|p| p.id == pivot_id))
-            {
-                self.wb.pivots[pidx] = previous;
+            if let Some(before) = pending_before {
+                self.restore_pivot_refresh_models(before);
             }
             return false;
         };
-        // Local auto-refresh (`!record_undo && !collab`) only needs this single pivot for error
-        // rollback / old-name lookup, avoiding cloning every `PivotTableModel` in the workbook.
-        let need_full_pivots_before = record_undo || self.net.is_some() || self.doc.collab.room_lost;
-        let pivots_before = pending_before.unwrap_or_else(|| {
-            if need_full_pivots_before {
-                self.wb.pivots.clone()
-            } else {
-                vec![self.wb.pivots[pidx].clone()]
-            }
-        });
-        self.wb.pivots[pidx].ensure_ext_synced();
+        // Normalize the copy first. The live layout must not change before the write checks.
         let mut model_snap = self.wb.pivots[pidx].clone_for_compute();
+        model_snap.ensure_ext_synced();
         if let Some(name) = &model_snap.source_name {
             let named = sheetcore::pivot_parse::named_pivot_source(&self.wb, Some(src_idx), name);
             let Some((si, rect)) = named else {
                 self.status = format!("找不到透视表数据源「{name}」，请更改数据源");
-                if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                    self.wb.pivots[pidx] = previous;
+                if let Some(before) = pending_before {
+                    self.restore_pivot_refresh_models(before);
                 }
                 return false;
             };
@@ -1536,8 +1555,8 @@ impl SheetApp {
                 .all(|col| (rect.1..=rect.3).contains(&col));
             if si != src_idx || rect.2 <= rect.0 || rect.1 != model_snap.spec.source.1 || !cols_fit {
                 self.status = format!("数据源「{name}」的位置或字段已改变，请重新选择数据源");
-                if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                    self.wb.pivots[pidx] = previous;
+                if let Some(before) = pending_before {
+                    self.restore_pivot_refresh_models(before);
                 }
                 return false;
             }
@@ -1557,6 +1576,9 @@ impl SheetApp {
         let row_span = src_rect.2.saturating_sub(src_rect.0);
 
         if row_span > 8_000 {
+            let before = pending_before
+                .map(|models| PivotRefreshBefore::capture(models, &self.wb.pivots))
+                .unwrap_or_default();
             let doc_uid = self.doc_uid;
             let coord_epoch = self.wb.coord_epoch();
             let source_id = self.wb.sheets[src_idx].identity;
@@ -1583,7 +1605,7 @@ impl SheetApp {
                     computed,
                     label: lbl,
                     record_undo,
-                    pivots_before,
+                    before,
                 });
             });
             return true;
@@ -1591,6 +1613,13 @@ impl SheetApp {
 
         let computed = sheetcore::formula::with_date_system(self.wb.date_system, || {
             compute_table_with_styles(&self.wb.sheets[src_idx], &self.wb.styles, &model_snap)
+        });
+        let pivots_before = pending_before.unwrap_or_else(|| {
+            if record_undo || self.net.is_some() || self.doc.collab.room_lost {
+                self.wb.pivots.clone()
+            } else {
+                vec![self.wb.pivots[pidx].clone()]
+            }
         });
         self.commit_computed_pivot(
             pivot_id,
@@ -1743,12 +1772,9 @@ impl SheetApp {
                 break;
             };
             if request.document != self.doc_uid { continue; }
-            if let Some(before) = request.before {
-                let mut models = self.wb.pivots.clone();
-                if let Some(model) = models.iter_mut().find(|p| p.id == request.id) {
-                    *model = before;
-                    self.pivot_ui.pending_undo_pivots_before = Some(models);
-                }
+            if !request.before.changed.is_empty() && self.wb.pivots.iter().any(|p| p.id == request.id) {
+                self.pivot_ui.pending_undo_pivots_before =
+                    Some(request.before.materialize(&self.wb.pivots));
             }
             self.recompute_pivot_by_id(request.id, &request.label, request.record_undo);
         }
@@ -1762,7 +1788,7 @@ impl SheetApp {
             rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
         } else { rx.try_recv() };
         match result {
-            Ok(done) => {
+            Ok(mut done) => {
                 self.pivot_ui.bg_rx = None;
                 if done.doc_uid != self.doc_uid {
                     return;
@@ -1790,28 +1816,25 @@ impl SheetApp {
                         queued_idx.and_then(|idx| self.pivot_ui.queued_refreshes.remove(idx));
                     let record_undo =
                         done.record_undo || superseded.as_ref().is_some_and(|q| q.record_undo);
-                    let label = superseded
-                        .as_ref()
-                        .filter(|q| q.record_undo || !done.record_undo)
-                        .map(|q| q.label.as_str())
-                        .unwrap_or(&done.label);
-                    if same_location {
-                        let before = done
-                            .pivots_before
-                            .into_iter()
-                            .find(|p| p.id == done.pivot_id)
-                            .or_else(|| superseded.as_ref().and_then(|q| q.before.clone()));
-                        if let Some(before) = before {
-                            let mut models = self.wb.pivots.clone();
-                            if let Some(m) = models.iter_mut().find(|p| p.id == done.pivot_id) {
-                                *m = before;
-                                self.pivot_ui.pending_undo_pivots_before = Some(models);
-                            }
+                    if let Some(request) = superseded {
+                        if request.record_undo || !done.record_undo {
+                            done.label = request.label;
                         }
+                        done.before.coalesce(request.before);
                     }
-                    self.recompute_pivot_by_id(done.pivot_id, label, record_undo);
+                    if same_location && !done.before.changed.is_empty() {
+                        self.pivot_ui.pending_undo_pivots_before =
+                            Some(done.before.materialize(&self.wb.pivots));
+                    }
+                    self.recompute_pivot_by_id(done.pivot_id, &done.label, record_undo);
                     return;
                 }
+                let pivots_before = if done.record_undo || self.net.is_some() || self.doc.collab.room_lost {
+                    done.before.materialize(&self.wb.pivots)
+                } else {
+                    // Local automatic refresh needs only the target for rollback and name lookup.
+                    vec![done.before.changed.remove(&done.pivot_id).unwrap_or_else(|| p.clone())]
+                };
                 self.commit_computed_pivot(
                     done.pivot_id,
                     done.source_rev,
@@ -1819,12 +1842,24 @@ impl SheetApp {
                     done.computed,
                     &done.label,
                     done.record_undo,
-                    done.pivots_before,
+                    pivots_before,
                 );
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pivot_ui.bg_rx = None;
+            }
+        }
+    }
+
+    // A failed linked refresh must also undo its preparatory edits on the slicer host.
+    // Background snapshots already contain the latest versions of unrelated reports.
+    fn restore_pivot_refresh_models(&mut self, before: Vec<PivotTableModel>) {
+        let mut previous: std::collections::HashMap<_, _> =
+            before.into_iter().map(|p| (p.id, p)).collect();
+        for model in &mut self.wb.pivots {
+            if let Some(old) = previous.remove(&model.id) {
+                *model = old;
             }
         }
     }
@@ -1856,28 +1891,23 @@ impl SheetApp {
         let dirty_rect = union_rect(old_rect, est_new);
         if let Err(reason) = self.check_pivot_write(target_sheet, dirty_rect) {
             self.status = reason;
-            if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                self.wb.pivots[pidx] = previous;
-            }
+            self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         let same_sheet_source = (self.source_sheet_index_of(model) == Some(target_sheet)).then_some(src_rect);
         if same_sheet_source.is_some_and(|src| rect_overlaps(src, est_new)) {
             self.status = format!("透视表「{}」刷新已停止：透视表输出覆盖了源数据", model.name);
-            if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                self.wb.pivots[pidx] = previous;
-            }
+            self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
         for added in sheetcore::cf::subtract_rect(&[est_new], old_rect) {
             if let Err(reason) = validate_output(&self.wb, target_sheet, added, same_sheet_source, Some(model)) {
                 self.status = format!("透视表「{}」刷新已停止：{reason}", model.name);
-                if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
-                    self.wb.pivots[pidx] = previous;
-                }
+                self.restore_pivot_refresh_models(pivots_before);
                 return false;
             }
         }
+        self.wb.pivots[pidx].ensure_ext_synced();
         let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet], dirty_rect);
         let before_widths =
             capture_col_widths(&self.wb.sheets[target_sheet], dirty_rect.1, dirty_rect.3);

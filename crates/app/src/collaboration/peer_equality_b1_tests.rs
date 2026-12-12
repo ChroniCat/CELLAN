@@ -318,6 +318,41 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
 }
 
 #[test]
+fn b1_remote_freeze_survives_stale_save_receipt_without_local_writes() {
+    let env = crate::test_env::TestEnv::new("remote-freeze-receipt");
+    let path = env.path("freeze.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+    let (mut host, mut guest, _) = connect_room(
+        sheetcore::xlsx::load(&path).unwrap(), "freeze.xlsx", Some(path.clone()),
+    );
+    assert!(guest.is_delegated_collab_client());
+    let clock = host.doc.collab.peer.as_ref().unwrap().clock;
+    let (old_seq, _) = host.net.as_ref().unwrap().current_watermark_cursor().unwrap();
+    host.sel = (2, 1);
+    host.sel_end = host.sel;
+    host.ribbon_action("FreezePanes", &egui::Context::default());
+    poll_until(&mut [&mut host, &mut guest], 8000, "host freeze and watermark", |p| {
+        p[1].wb.sheet(0).freeze == Some((2, 1))
+            && p[1].net.as_ref().unwrap().received_watermark_for_test() > old_seq
+    });
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert!(guest.host_receipt_covers_workbook());
+    assert!(guest.doc.collab.peer.as_ref().unwrap().clock <= clock);
+    // Deliver the old receipt deterministically after the actual TCP metadata update.
+    guest.receive_host_save_with_watermark(clock, Some(old_seq));
+    assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, None);
+    host.save(false);
+    poll_until(&mut [&mut host, &mut guest], 10000, "current save acknowledged", |p| {
+        !p[0].wb.dirty && p[0].tasks.saving.is_none() && !p[1].wb.dirty
+    });
+    assert!(!guest.wb.sheet(0).freeze_dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).freeze, Some((2, 1)));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn b1_freeze_page_setup_breaks_and_outline_guest_host_sync_undo_roundtrip() {
     let env = crate::test_env::TestEnv::new("b1-freeze-page-outline");
     let path = env.path("meta-roundtrip.xlsx");

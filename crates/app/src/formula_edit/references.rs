@@ -644,14 +644,26 @@ pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String,
     (out, replace_start + label.chars().count())
 }
 
+// 坐标右侧还跟有 ":B8" 时，Ctrl 追加和整段替换都要越过原终点。
+fn right_endpoint_end(buf: &str, caret: usize) -> Option<usize> {
+    let suffix = &buf[byte_index_of_char(buf, caret)..];
+    let right = suffix.trim_start().strip_prefix(':')?.trim_start();
+    let end = a1_end_bytes(right.as_bytes(), 0)?;
+    if right[end..].chars().next().is_some_and(is_ref_ident_char) {
+        return None;
+    }
+    Some(caret + suffix[..suffix.len() - right.len() + end].chars().count())
+}
+
 /// Ctrl+点选/拖选公式引用：若光标紧跟在已有引用之后，自动补 `,` 追加下一段引用
 /// （如 `=SUM(D384:D385` → `=SUM(D384:D385,D388`）；否则与 `insert_reference` 一致。
 pub(crate) fn insert_reference_ctrl(buf: &str, caret: usize, label: &str) -> (String, usize) {
     let chars: Vec<char> = buf.chars().collect();
     let caret = caret.min(chars.len());
     let replace_start = preceding_ref_start(&chars, caret);
-    let mut out: String = chars[..caret].iter().collect();
     let added_comma = replace_start < caret;
+    let caret = if added_comma { right_endpoint_end(buf, caret).unwrap_or(caret) } else { caret };
+    let mut out: String = chars[..caret].iter().collect();
     if added_comma {
         out.push(',');
     }
@@ -669,6 +681,75 @@ pub(crate) fn replace_char_span(buf: &str, span: (usize, usize), text: &str) -> 
     out.push_str(text);
     out.extend(chars[e..].iter());
     (out, s + text.chars().count())
+}
+
+/// 仅接受完整引用、限定符后的完整坐标或区域的一个完整端点。
+/// 返回引用起点、坐标起点、引用终点，三者均为字符下标。
+pub(super) fn selected_reference(
+    buf: &str,
+    (s, e): (usize, usize),
+) -> Option<(usize, usize, usize)> {
+    let (start, end, _) = ref_spans(buf).into_iter().find(|&(a, b, _)| a <= s && e <= b)?;
+    let token = &buf[byte_index_of_char(buf, start)..byte_index_of_char(buf, end)];
+    let tail = token.rsplit('!').next()?;
+    // A1 坐标仅含 ASCII，表名可包含中文和转义单引号。
+    let body = end - tail.len();
+    let from_left = s == start || s == body;
+    let whole = from_left && e == end;
+    let endpoint = tail.split_once(':').is_some_and(|(left, right)| {
+        is_a1_ref(left) && is_a1_ref(right)
+            && ((from_left && e == body + left.len()) || (s == end - right.len() && e == end))
+    });
+    (whole || endpoint).then_some((start, body, end))
+}
+
+// 高亮扫描按连续 token 切分。允许冒号两侧有空格，或一个端点仍在输入中。
+fn picked_reference_bounds(buf: &str, span: (usize, usize)) -> Option<(usize, usize, usize)> {
+    let (s, e) = span;
+    let selected = selected_reference(buf, span);
+    if let Some(left) = buf[..byte_index_of_char(buf, s)].trim_end().strip_suffix(':') {
+        let chars: Vec<_> = left.trim_end().chars().collect();
+        let start = preceding_ref_start(&chars, chars.len());
+        if start < chars.len() {
+            let body = chars[start..].iter().rposition(|&ch| ch == '!')
+                .map_or(start, |i| start + i + 1);
+            return Some((start, body, e));
+        }
+    }
+    if let Some(end) = right_endpoint_end(buf, e) {
+        let (start, body, _) = selected.unwrap_or((s, s, e));
+        return Some((start, body, end));
+    }
+    selected
+}
+
+/// 单格改选只写当前端点。拖动、Shift 扩选、整行列及透视取数等完整表达式替换整个引用。
+/// 返回新草稿和下次继续点选时可替换的字符区间。
+pub(crate) fn replace_picked_reference(
+    buf: &str,
+    mut span: (usize, usize),
+    label: &str,
+) -> (String, (usize, usize)) {
+    let mut replacement = std::borrow::Cow::Borrowed(label);
+    let mut picked_len = label.chars().count();
+    if !is_a1_ref(label)
+        && let Some((start, body, end)) = picked_reference_bounds(buf, span)
+    {
+        if let Some((prefix, cell)) = label.rsplit_once('!').filter(|(_, cell)| is_a1_ref(cell)) {
+            // 跨表改选右端点时，整段区域共享新的表名，下一次仍只改右端点。
+            if span.0 > body {
+                let left = &buf[byte_index_of_char(buf, body)..byte_index_of_char(buf, span.0)];
+                replacement = std::borrow::Cow::Owned(format!("{prefix}!{left}{cell}"));
+                picked_len = cell.len();
+            }
+            span.0 = start;
+        } else {
+            let retain_prefix = span.0 >= body && !label.contains('!') && looks_like_ref(label);
+            span = (if retain_prefix { body } else { start }, end);
+        }
+    }
+    let (text, caret) = replace_char_span(buf, span, &replacement);
+    (text, (caret - picked_len, caret))
 }
 
 /// 绝对单元格引用：`$A$1`。

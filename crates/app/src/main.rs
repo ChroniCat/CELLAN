@@ -73,13 +73,13 @@ use formula_edit::references::{
     cycle_formula_ref_at, cycle_formula_ref_span, external_sheet_ref_name,
     foreign_ref_highlights, formula_layout_job, insert_reference, insert_reference_ctrl,
     parse_local_ref_token, pick_qualified_header_label,
-    pick_qualified_range_label, range_label, ref_byte_spans, ref_color, replace_char_span,
+    pick_qualified_range_label, range_label, ref_byte_spans, ref_color, replace_picked_reference,
     sheet_ref_name, wiz_range_label, wiz_range_label_with_abs,
 };
 #[cfg(test)]
 use formula_edit::{
     formula_help, formula_help_at, formula_help_keys,
-    references::{cycle_formula_ref, pick_range_label, ref_spans, whole_col_label, whole_row_label},
+    references::{cycle_formula_ref, pick_range_label, ref_spans, replace_char_span, whole_col_label, whole_row_label},
 };
 mod grid;
 mod cell_edit;
@@ -564,6 +564,8 @@ pub(crate) struct EditState {
     rich_color: [u8; 3],
     rich_format_changed: bool,
     spot: EditSpot,
+    /// 离开公式栏时只提交有变化的公式。校验失败重新编辑之前会清除此一次性请求。
+    skip_unchanged_formula: bool,
     /// 自动补全当前高亮项；缓冲区/候选变化时会被夹到范围内。
     complete_idx: usize,
     /// 最近一次处理 Alt+Enter 的帧，防止同一帧重复插入换行
@@ -629,6 +631,7 @@ impl EditState {
         Self {
             buf,
             spot: EditSpot::Grid,
+            skip_unchanged_formula: false,
             rich: Default::default(),
             rich_color: [0; 3],
             rich_format_changed: false,
@@ -7575,7 +7578,9 @@ impl SheetApp {
                 ed.spot = EditSpot::FormulaBar;
             }
             ed.focus_requested = true;
-            ed.caret_override = Some(ed.caret);
+            // 切表只清除旧网格的锚点，保留公式栏里显式选中的待替换坐标。
+            ed.selection_override = ed.text_selection;
+            ed.caret_override = ed.text_selection.is_none().then_some(ed.caret);
         }
         self.status = format!("点选引用（回车写回 {back}）");
         true
@@ -7725,6 +7730,31 @@ impl SheetApp {
         self.insert_pick_reference_with_ctrl(r, c, false)
     }
 
+    /// 单元格与表头使用同一段草稿。连续改选区域终点只替换本轮点选的字符，保留冒号前的起点。
+    fn insert_picked_label(&mut self, label: &str, ctrl: bool) -> bool {
+        let pick_span = self.editor.pick_span;
+        let Some(ed) = self.editing.as_mut() else { return false };
+        let Some(span) = formula_edit::mouse_ref_pick_span(
+            &ed.buf, ed.caret, ed.text_selection, pick_span, ctrl,
+        ) else {
+            return false;
+        };
+        let (buf, picked) = if ctrl {
+            let (buf, caret) = insert_reference_ctrl(&ed.buf, ed.caret, label);
+            (buf, (caret - label.chars().count(), caret))
+        } else {
+            replace_picked_reference(&ed.buf, span, label)
+        };
+        ed.buf = buf;
+        ed.caret = picked.1;
+        ed.text_selection = None;
+        ed.selection_override = None;
+        ed.caret_override = Some(picked.1);
+        ed.focus_requested = true;
+        self.editor.pick_span = Some(picked);
+        true
+    }
+
     /// 公式点选引用（支持 `ctrl = true` 时自动补 `,` 追加非连续引用段，如 `=SUM(A1:A3,C1:C3`）。
     fn insert_pick_reference_with_ctrl(&mut self, r: u32, c: u32, ctrl: bool) -> String {
         let label = self
@@ -7732,30 +7762,11 @@ impl SheetApp {
             .then(|| self.build_getpivotdata_formula_at(r, c))
             .flatten()
             .unwrap_or_else(|| self.qualify_pick_cell(r, c));
-        let mut span = None;
-        if let Some(ed) = self.editing.as_mut() {
-            let char_len = ed.buf.chars().count();
-            let active_sel = (!ctrl)
-                .then_some(ed.text_selection)
-                .flatten()
-                .filter(|&(s, e)| s < e && e <= char_len && (ed.caret == s || ed.caret == e));
-            let (buf, caret) = if let Some(sel_span) = active_sel {
-                replace_char_span(&ed.buf, sel_span, &label)
-            } else if ctrl {
-                insert_reference_ctrl(&ed.buf, ed.caret, &label)
-            } else {
-                insert_reference(&ed.buf, ed.caret, &label)
-            };
-            ed.buf = buf;
-            ed.caret = caret;
-            ed.text_selection = None;
-            ed.caret_override = Some(caret);
-            ed.focus_requested = true;
-            span = Some((caret.saturating_sub(label.chars().count()), caret));
+        if !self.insert_picked_label(&label, ctrl) {
+            return String::new();
         }
         self.editor.pick_anchor = Some((r, c));
         self.editor.pick_header_axis = None;
-        self.editor.pick_span = span;
         self.editor.pick_rect = Some((r, c, r, c));
         let _ = self.qualify_ref("");
         self.status = format!("已插入引用 {label}");
@@ -7805,19 +7816,13 @@ impl SheetApp {
         };
         let ref_txt = self.qualify_pick_range((rect.0, rect.1), (rect.2, rect.3));
         if let Some(ed) = self.editing.as_mut() {
-            if let Some((start, end)) = self.editor.pick_span {
-                let chars: Vec<char> = ed.buf.chars().collect();
-                let s = start.min(chars.len());
-                let e = end.min(chars.len());
-                let mut out: String = chars[..s].iter().collect();
-                out.push_str(&ref_txt);
-                let new_caret = s + ref_txt.chars().count();
-                out.extend(chars[e..].iter());
-                ed.buf = out;
-                ed.caret = new_caret;
-                ed.caret_override = Some(new_caret);
+            if let Some(span) = self.editor.pick_span {
+                let (buf, picked) = replace_picked_reference(&ed.buf, span, &ref_txt);
+                ed.buf = buf;
+                ed.caret = picked.1;
+                ed.caret_override = Some(picked.1);
                 ed.mode = EditMode::Point;
-                self.editor.pick_span = Some((s, new_caret));
+                self.editor.pick_span = Some(picked);
             } else {
                 let (buf, caret) = insert_reference(&ed.buf, ed.caret, &ref_txt);
                 let start = caret.saturating_sub(ref_txt.chars().count());

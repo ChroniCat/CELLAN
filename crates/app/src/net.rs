@@ -6438,14 +6438,14 @@ impl Net {
         );
     }
 
-    /// 检查宿主发来的保存回执是否覆盖了本访客自上次保存以来发出的所有非单元格水位变更（列宽/行高/样式/合并等）。
+    /// 远端的冻结、列宽等变更也会推进房间水位，即使本机没有待确认的编辑。
     pub fn save_watermark_satisfied(&self, saved_wm: Option<u64>) -> bool {
         let min_needed = self.min_saved_watermark.load(Ordering::Acquire);
-        if min_needed == 0 {
-            return true;
+        match saved_wm {
+            Some(wm) => wm >= min_needed && wm >= self.last_watermark_seq.load(Ordering::Acquire),
+            // 旧宿主不带水位时仍沿用原有的单元格时钟与本机待确认检查。
+            None => min_needed == 0,
         }
-        let cur_wm = self.last_watermark_seq.load(Ordering::Acquire);
-        saved_wm.is_some_and(|wm| wm >= min_needed && wm >= cur_wm)
     }
 
     /// 当宿主保存回执确认覆盖当前水位后，清理已落盘的最低水位要求（并发新编辑推进更高水位时自动保留）。
@@ -11789,8 +11789,11 @@ fn join_session(
                             }
                             if same_room {
                                 acked_op_ts_for_reader.fetch_max(acked_op_ts, Ordering::AcqRel);
+                                last_wm_for_reader.fetch_max(watermark, Ordering::AcqRel);
                             } else {
                                 acked_op_ts_for_reader.store(acked_op_ts, Ordering::Release);
+                                // 接任后的新房间有独立的序号空间。保留本地尚未确认的编辑要求。
+                                last_wm_for_reader.store(watermark, Ordering::Release);
                             }
                             let use_compact = caps.uses_compact_v3();
                             host_compact_flag.store(use_compact, Ordering::Release);
@@ -11825,7 +11828,6 @@ fn join_session(
                             conn_room_id = room_id;
                             conn_welcome_wm = watermark;
                             conn_welcome_srev = structure_revision;
-                            last_wm_for_reader.fetch_max(watermark, Ordering::AcqRel);
                             if !delta_sync {
                                 resume_state = None;
                             }
