@@ -1,3 +1,6 @@
+#[path = "support/shift_overlay.rs"]
+mod shift_overlay;
+
 use std::collections::HashSet;
 
 use sheetcore::{
@@ -654,7 +657,7 @@ fn cell_shift_parity_apply_patch_overlay_for_cfvo_hyperlinks_and_ignored_errors(
     assert!(op.apply(&mut via_apply, 0));
 
     let mut via_patch = make_wb();
-    let baseline = CellShiftOverlay::capture(&via_patch);
+    let baseline = shift_overlay::expected_after_undo(&via_patch);
     let patch = CellShiftPatch::prepare(&via_patch, 0, op).unwrap();
     let wire = serde_json::to_string(&patch).unwrap();
     let patch: CellShiftPatch = serde_json::from_str(&wire).unwrap();
@@ -702,8 +705,9 @@ fn cell_shift_parity_apply_patch_overlay_for_cfvo_hyperlinks_and_ignored_errors(
     assert!(!patch.apply(&mut via_patch, false));
     via_patch.sheets[0].ignored_errors.remove_if_present(&(5, 1));
 
-    // Clean undo restores exact baseline
+    // Undo must not advertise a clean host before a save receipt.
     assert!(patch.apply(&mut via_patch, false));
+    assert!(via_patch.dirty);
     assert_eq!(CellShiftOverlay::capture(&via_patch), baseline);
 }
 

@@ -1,6 +1,6 @@
 # CELLAN 稳定性审查第四轮
 
-本轮在 [第三轮](stability-review-3.md) 的 `d8a8f7aa` 上继续，主线基准为 `b9bc1a67`。用确定的操作顺序复现竞态，分别核对成功、拒绝、撤销和跨端状态。没有新增编辑入口或修改排序权限。
+本轮在 [第三轮](stability-review-3.md) 的 `d8a8f7aa` 上继续，起始主线为 `b9bc1a67`，验证期间合入了 `b0170f86` 的样式菜单更新。用确定的操作顺序复现竞态，分别核对成功、拒绝、撤销和跨端状态。没有新增编辑入口或修改排序权限。
 
 ## 第一阶段　保护提交和入房之间的中间状态
 
@@ -36,7 +36,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 [测试脚本](../scripts/test-stability-interop.ps1)默认使用 `b9bc1a67` 和当前提交。[跨进程用例](../scripts/stability-interop.rs)检查双方实际协商代际、初始快照 A1=11、来宾写入 B1=42、主持人写入 C1=84，以及来宾将 D1:D2 从 9、2 排为 2、9。第 6 代主持人场景还给排序区域设置条件格式。
 
-本机归档的 v2.5 使用第 5 代协议，无法充当第 6 代客户端。双进程验证不涵盖两台物理机、实际局域网质量或两个已发布客户端的联调。
+**本轮验收范围**为本机双进程。后续实机验收单列，使用两个支持相邻协议代际的发布客户端，在两台机器上互换主持人和来宾，分别核对初次加入、收发编辑、条件格式排序、断线接任和保存重开。本机归档的 v2.5 使用第 5 代协议，无法充当第 6 代客户端。
 
 ## 2026-12-12 验证记录
 
@@ -51,3 +51,19 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 跨进程测试的旧端取自主线 `b9bc1a67`，新端使用本轮源码。两次互换角色，四份日志中的协商代际、A1、B1、C1 和 D1:D2 均符合预期。全量接任耗时仍受工作簿大小、文本和元数据、网络及设备影响。
 
 扩展验证还发现[二进制工作簿回归](../crates/core/tests/binary_boundaries.rs)使用未引用的样式表项模拟条件格式变更。两种原生写入器都按生效的规则比较格式。现分别核对孤立样式可保存且重开后原规则保持不变、真实新增规则拒绝写回且文件逐字节不变。未改动这两种格式的保存逻辑。
+
+[坐标变换](../crates/core/tests/coord_transform.rs)、[图表和迷你图回归](../crates/core/tests/phase5_core.rs)原来把协作撤销和已保存的快照直接比较，唯一差异是 `host_clean`。依据[协作移动契约](../crates/core/tests/room_cell_shift.rs)共用[撤销后的预期快照](../crates/core/tests/support/shift_overlay.rs)，保留全量比较，另行断言初始快照已保存、撤销后工作簿待保存。连同二进制文件回归共 41 项通过，1 项需要独立签名样本，按原设置跳过。
+
+## 回归入口
+
+[数据完整性门禁](../scripts/test-data-integrity.ps1)新增七条必跑用例。跨版本测试使用独立脚本，需要两份源码及两个编译目录。
+
+| 场景 | 用例 |
+| --- | --- |
+| 排序 | `room_sort_rechecks_cross_sheet_color_threshold_after_guest_submission`、`room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests` |
+| 首次入房 | `b1_initial_join_interrupted_before_snapshot_preserves_clean_file`、`b1_initial_join_parked_tab_applies_only_complete_snapshot`、`expired_frame_installs_received_snapshot_before_manual_leave` |
+| 接任 | `takeover_independent_pages_check_last_edit_and_deletion`、`takeover_sparse_pages_keep_input_ownership_and_exact_numbers` |
+
+合入样式菜单后，106 项客户端回归、34 项架构守卫、53 项编辑准入检查、架构指标对比及 Windows Glow 调试构建通过。各套件部分重叠。全量 Gate 常规 29 组通过 462 项，按原设置跳过 4 项。首次数据完整性清单 938 项全部通过。主线增加两条样式菜单用例后，在严格模式下重新运行整份数据完整性清单，940 项全部通过。
+
+核心全量复跑使用 `cargo test --locked --offline -p sheetcore --no-fail-fast -- --test-threads=1`。共 2,625 项通过，0 项失败，45 项按原设置跳过。此前一次并行运行中的 BIFF 加载测试未通过，随后两次串行核心库运行均通过。未改动该测试或加载逻辑，并发失败原因仍待确认。

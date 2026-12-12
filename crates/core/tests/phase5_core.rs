@@ -1,3 +1,6 @@
+#[path = "support/shift_overlay.rs"]
+mod shift_overlay;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -232,7 +235,7 @@ fn cell_shift_chart_refs_transform_local_undo_patch_overlay_and_cas_guards() {
 
     // 3. Room CellShiftPatch + canonical_forward (guest without base-file charts) + Overlay + CAS!
     let mut host = wb.clone();
-    let baseline = CellShiftOverlay::capture(&host);
+    let baseline = shift_overlay::expected_after_undo(&host);
     let patch = CellShiftPatch::prepare(&host, 0, ins_op).unwrap();
     assert_eq!(patch.charts.len(), 2);
     assert!(patch.wire_valid());
@@ -356,7 +359,7 @@ fn cell_shift_sparklines_anchor_and_data_rect_parity_and_preflight_guards() {
 
     // 2. Room CellShiftPatch + Overlay + CAS guards for sparklines!
     let mut host = wb.clone();
-    let baseline = CellShiftOverlay::capture(&host);
+    let baseline = shift_overlay::expected_after_undo(&host);
     let patch = CellShiftPatch::prepare(&host, 0, ins_op).unwrap();
     assert!(patch.wire_valid());
     let wire = serde_json::to_string(&patch).unwrap();

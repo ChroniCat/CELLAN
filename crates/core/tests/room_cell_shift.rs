@@ -1,3 +1,6 @@
+#[path = "support/shift_overlay.rs"]
+mod shift_overlay;
+
 use sheetcore::{
     Cell, Sheet, Value, Workbook,
     cell_shift_patch::{CellShiftOverlay, CellShiftPatch},
@@ -118,12 +121,7 @@ fn fixture() -> Workbook {
 #[test]
 fn room_shift_replays_all_metadata_styles_and_foreign_references_atomically() {
     let mut host = fixture();
-    assert_eq!(CellShiftOverlay::capture(&host).host_clean(), Some(true));
-    // Undo is itself a pending edit. Compare all metadata against the same
-    // workbook with an unsaved change, including the host_clean wire flag.
-    let mut after_undo = host.clone();
-    after_undo.dirty = true;
-    let baseline = CellShiftOverlay::capture(&after_undo);
+    let baseline = shift_overlay::expected_after_undo(&host);
     let op = CellShift::new((0, 1, 1, 1), Shift::Horizontal, true);
     let patch = CellShiftPatch::prepare(&host, 0, op).unwrap();
     let json = serde_json::to_string(&patch).unwrap();
