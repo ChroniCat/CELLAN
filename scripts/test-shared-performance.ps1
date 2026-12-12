@@ -65,7 +65,11 @@ try {
         Get-Content -LiteralPath $diagnostics -Tail 60 | Out-Host
         throw "Shared workbook tests failed ($code). See $diagnostics"
     }
-    $report = ConvertFrom-SharedPerformanceLog -Lines (Get-Content -LiteralPath $log) -Rows $Rows -Rounds $Rounds -Seconds $Seconds -RequireResources:$CollectResources
+    $report = ConvertFrom-SharedPerformanceLog -Lines (Get-Content -LiteralPath $log) -Rows $Rows -Rounds $Rounds -Seconds $Seconds -RequireResources:$CollectResources -RequireDelegated
+    if ($MaxLiveP95Ms -and ($report.metrics.frame_p95_ms -gt $MaxLiveP95Ms -or
+        $report.delegated.metrics.frame_p95_ms -gt $MaxLiveP95Ms)) {
+        throw "Shared live frame P95 exceeded $MaxLiveP95Ms ms"
+    }
     if (!$OutJson) { $OutJson = Join-Path $run 'results.json' }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutJson))
     [IO.File]::WriteAllText($OutJson, ($report | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))

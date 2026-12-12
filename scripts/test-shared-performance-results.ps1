@@ -109,6 +109,39 @@ foreach ($case in $badSamples) {
 }
 Write-Host "Resource trend checks passed (including $($badSamples.Count) invalid sample sets)"
 
+# The current suite has a second independent editor run and a correctness-only test.
+$guard = 'shared_perf_tests::delegated_cell_batch_cannot_cover_an_earlier_local_only_change'
+$delegate = 'shared_perf_tests::three_shared_originals_delegate_autosave_and_reopen'
+$guardLine = "test $guard ... ok"
+$delegatedLines = @("test $delegate ... $baseline", ($window1 -creplace 'p95_ms=4\.00', 'p95_ms=5.00'),
+    $mid, $live[2], $last, 'ok')
+$remaining = $sampled -creplace '2 passed;', '4 passed;'
+$current = @($guardLine) + $delegatedLines + $remaining
+$both = ConvertFrom-SharedPerformanceLog $current 4099 2 31 -RequireDelegated -RequireResources |
+    ConvertTo-Json -Depth 6 | ConvertFrom-Json
+if ($both.tests.Count -ne 4 -or $both.metrics.frame_p95_ms -ne 4 -or $both.delegated.metrics.frame_p95_ms -ne 5 -or
+    $both.windows.Count -ne 2 -or $both.delegated.windows.Count -ne 2 -or
+    $both.resources.samples.Count -ne 3 -or $both.delegated.resources.samples.Count -ne 3) {
+    throw 'Shared editor runs must be reported independently'
+}
+$badSuites = @(
+    @{ lines = $sampled }
+    @{ lines = $delegatedLines + $remaining }
+    @{ lines = @($guardLine) + $remaining }
+    @{ lines = @($guardLine) + $current }
+    @{ lines = $current -creplace '4 passed;', '2 passed;' }
+    @{ lines = $current -creplace "$guard \.\.\. ok", "$guard ... FAILED" }
+    @{ lines = @($guardLine, $window1) + $delegatedLines + $remaining }
+    @{ lines = @($guardLine, "test $delegate ... ok") + $remaining }
+    @{ lines = @($guardLine) + $delegatedLines[0..3] + $remaining }
+    @{ lines = @($guardLine) + ($delegatedLines -creplace 'seconds=31.02', 'seconds=30.99') + $remaining }
+)
+foreach ($case in $badSuites) {
+    try { [void](ConvertFrom-SharedPerformanceLog $case.lines 4099 2 31 -RequireDelegated -RequireResources) } catch { continue }
+    throw "Invalid delegated suite accepted: $($case.lines -join ' ')"
+}
+Write-Host "Delegated autosave checks passed (including $($badSuites.Count) invalid suites)"
+
 # Each mutation independently invalidates the otherwise valid two-round log.
 $mutations = [ordered]@{
     $joinName = 'shared_perf_tests::renamed'

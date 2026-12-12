@@ -25,25 +25,27 @@ function Get-SharedPerformanceMedian([decimal[]]$Values) {
 }
 
 function ConvertFrom-SharedPerformanceLog(
-    [string[]]$Lines, [int]$Rows, [int]$Rounds, [int]$Seconds, [switch]$RequireResources
+    [string[]]$Lines, [int]$Rows, [int]$Rounds, [int]$Seconds, [switch]$RequireResources, [switch]$RequireDelegated
 ) {
     $joinTest = 'shared_perf_tests::three_shared_books_join_and_check_every_cell'
     $liveTest = 'shared_perf_tests::two_editors_three_tabs_converge_and_reopen'
+    $delegated = 'shared_perf_tests::three_shared_originals_delegate_autosave_and_reopen'
+    $localEdit = 'shared_perf_tests::delegated_cell_batch_cannot_cover_an_earlier_local_only_change'
+    $expected = @($joinTest, $liveTest)
+    $samplesByTest = @{ $liveTest = [Collections.Generic.List[string]]::new() }
+    if ($RequireDelegated) {
+        $expected += @($delegated, $localEdit)
+        $samplesByTest[$delegated] = [Collections.Generic.List[string]]::new()
+    }
     $tests = @()
     $active = ''
     $passed = $false
     $joins = [Collections.Generic.List[object]]::new()
-    $windows = [Collections.Generic.List[object]]::new()
-    $resources = [Collections.Generic.List[object]]::new()
-    $gauges = @('rss_bytes','private_bytes','threads','handles','calc_queued','calc_running','silent_snapshots')
-    $cumulative = @('calc_finished','calc_withdrawn','disposed_batches')
-    $prev = $null
-
     foreach ($line in $Lines) {
         # With --nocapture libtest may prefix the first sample on the same line.
         if ($line -cmatch '^test (\S+) \.\.\. ?(.*)$') {
             $active = $Matches[1]
-            if ($passed -or $active -cnotin @($joinTest, $liveTest) -or $active -cin $tests) {
+            if ($passed -or $active -cnotin $expected -or $active -cin $tests) {
                 throw "Unexpected or repeated shared performance test '$active'"
             }
             $tests += $active
@@ -51,7 +53,8 @@ function ConvertFrom-SharedPerformanceLog(
         }
         if ($active -and $line -cmatch '^(?:FAILED|ignored)(?:,.*)?$') { throw "Test did not pass '$active'" }
         if ($line -cmatch '^test result:') {
-            if ($passed -or $tests.Count -ne 2 -or $line -cnotmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored;') {
+            if ($passed -or $tests.Count -ne $expected.Count -or
+                $line -cnotmatch "^test result: ok\. $($expected.Count) passed; 0 failed; 0 ignored;") {
                 throw 'Invalid shared performance test summary'
             }
             $passed = $true
@@ -75,7 +78,50 @@ function ConvertFrom-SharedPerformanceLog(
             })
             if ($ready -ne 3) { throw 'Missing or repeated room completion' }
             $joins.Add([pscustomobject]$join)
-        } elseif ($active -ceq $liveTest -and $line -cmatch '^SHARED_RESOURCE (.+)$') {
+        } elseif ($samplesByTest.ContainsKey($active)) {
+            $samplesByTest[$active].Add($line)
+        } else {
+            throw 'Malformed or misplaced shared performance measurement'
+        }
+    }
+    if (!$passed) { throw 'Missing passing shared performance test summary' }
+    if ($joins.Count -ne 4 * $Rounds) { throw 'Unexpected shared join sample count' }
+
+    $groups = [ordered]@{ full = 0; one = 1; bulk = [Math]::Min(100000, ($Rows -shr 1)); all = $Rows }
+    $metrics = [ordered]@{}
+    foreach ($name in $groups.Keys) {
+        $samples = @($joins | Where-Object changed -eq $groups[$name])
+        if ($samples.Count -ne $Rounds -or @($samples.round | Sort-Object -Unique).Count -ne $Rounds) {
+            throw "Missing or repeated shared join round in group '$name'"
+        }
+        $metrics[$name + '_peak_ms'] = Get-SharedPerformanceMedian $samples.poll_peak
+        $metrics[$name + '_wall_ms'] = Get-SharedPerformanceMedian $samples.wall
+    }
+    $metrics.join_peak_ms = ($joins | Measure-Object poll_peak -Maximum).Maximum
+    # The two workloads restart their clocks and counters independently.
+    # Keep the historical in-memory metrics comparable with fixed references.
+    $live = ConvertFrom-SharedLiveMeasurements $samplesByTest[$liveTest] $Seconds -RequireResources:$RequireResources
+    foreach ($key in $live.metrics.Keys) { $metrics[$key] = $live.metrics[$key] }
+    $report = [ordered]@{
+        schema_version = 1; rows = $Rows; rounds = $Rounds; seconds = $Seconds
+        metrics = $metrics; tests = $tests; joins = $joins.ToArray(); windows = $live.windows
+    }
+    if ($live.Contains('resources')) { $report.resources = $live.resources }
+    if ($RequireDelegated) {
+        $report.delegated = ConvertFrom-SharedLiveMeasurements $samplesByTest[$delegated] $Seconds -RequireResources:$RequireResources
+    }
+    return $report
+}
+
+function ConvertFrom-SharedLiveMeasurements([string[]]$Lines, [int]$Seconds, [switch]$RequireResources) {
+    $windows = [Collections.Generic.List[object]]::new()
+    $resources = [Collections.Generic.List[object]]::new()
+    $gauges = @('rss_bytes','private_bytes','threads','handles','calc_queued','calc_running','silent_snapshots')
+    $cumulative = @('calc_finished','calc_withdrawn','disposed_batches')
+    $prev = $null
+
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^SHARED_RESOURCE (.+)$') {
             $sample = Read-SharedPerformanceFields $Matches[1] (@('pairs') + $gauges + $cumulative) @()
             # One baseline before edits, then one sample directly following each window.
             if ($resources.Count -ne $windows.Count -or
@@ -94,7 +140,7 @@ function ConvertFrom-SharedPerformanceLog(
             }
             $sample.seconds = if ($prev) { $prev.seconds } else { 0 }
             $resources.Add([pscustomobject]$sample)
-        } elseif ($active -ceq $liveTest -and $line -cmatch '^SHARED_LIVE (.+)$') {
+        } elseif ($line -cmatch '^SHARED_LIVE (.+)$') {
             $window = Read-SharedPerformanceFields $Matches[1] @('pairs','frames','gt50','rss_mib','process_cpu_ms') @(
                 'seconds','p95_ms','peak_ms','switch_peak_ms','edit_peak_ms','converge_p95_ms'
             )
@@ -119,8 +165,6 @@ function ConvertFrom-SharedPerformanceLog(
             throw 'Malformed or misplaced shared performance measurement'
         }
     }
-    if (!$passed) { throw 'Missing passing shared performance test summary' }
-    if ($joins.Count -ne 4 * $Rounds) { throw 'Unexpected shared join sample count' }
     if (!$prev -or $prev.pairs -lt 6 -or $prev.seconds -lt $Seconds) { throw 'Incomplete shared live run' }
     # The log has no sequence numbers or explicit end marker. Only the last
     # window may be short. Scheduling delays can change the number of windows.
@@ -133,17 +177,7 @@ function ConvertFrom-SharedPerformanceLog(
         $start = $w.seconds
     }
 
-    $groups = [ordered]@{ full = 0; one = 1; bulk = [Math]::Min(100000, ($Rows -shr 1)); all = $Rows }
     $metrics = [ordered]@{}
-    foreach ($name in $groups.Keys) {
-        $samples = @($joins | Where-Object changed -eq $groups[$name])
-        if ($samples.Count -ne $Rounds -or @($samples.round | Sort-Object -Unique).Count -ne $Rounds) {
-            throw "Missing or repeated shared join round in group '$name'"
-        }
-        $metrics[$name + '_peak_ms'] = Get-SharedPerformanceMedian $samples.poll_peak
-        $metrics[$name + '_wall_ms'] = Get-SharedPerformanceMedian $samples.wall
-    }
-    $metrics.join_peak_ms = ($joins | Measure-Object poll_peak -Maximum).Maximum
     $metrics.frame_p95_ms = ($windows | Measure-Object p95_ms -Maximum).Maximum
     $metrics.converge_p95_ms = ($windows | Measure-Object converge_p95_ms -Maximum).Maximum
     $metrics.frame_peak_ms = $prev.peak_ms
@@ -153,10 +187,7 @@ function ConvertFrom-SharedPerformanceLog(
     $metrics.frames = [long]($windows | Measure-Object frames -Sum).Sum
     $metrics.gt50 = [long]($windows | Measure-Object gt50 -Sum).Sum
     $metrics.pairs = $prev.pairs
-    $report = [ordered]@{
-        schema_version = 1; rows = $Rows; rounds = $Rounds; seconds = $Seconds
-        metrics = $metrics; tests = $tests; joins = $joins.ToArray(); windows = $windows.ToArray()
-    }
+    $report = [ordered]@{ metrics = $metrics; windows = $windows.ToArray() }
     if ($RequireResources -or $resources.Count) {
         if ($resources.Count -ne $windows.Count + 1) { throw 'Incomplete process resource samples' }
         $summary = [ordered]@{}

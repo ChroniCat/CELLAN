@@ -26,7 +26,7 @@
 
 ## 开发机验证
 
-在 Windows PowerShell 的任务工作树根目录运行。依赖来自本地 Cargo 缓存。默认设置为每份 25 万行、两列，重复 5 轮加入场景并持续编辑 60 秒。
+在 Windows PowerShell 的任务工作树根目录运行。依赖来自本地 Cargo 缓存。默认设置为每份 25 万行、两列，重复 5 轮加入场景，内存编辑和共享原文件委托保存各持续编辑 60 秒。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1
@@ -38,11 +38,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1 -Rows 250000 -Rounds 5 -Seconds 14400
 ```
 
-脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对两个测试的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
+脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对四个测试（加入、内存编辑、共享原文件委托保存、本地未共享修改保护）的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
 
 ### 多人编辑时的自动保存对照
 
-默认性能脚本保留内存基准。要测真实自动保存，在工作树中另开一个 PowerShell 进程运行下面的命令。两组都由 `TestEnv` 创建并重新加载三份独立的本地文件，两个客户端在三个房间内双向编辑。第一组关闭自动保存，第二组让主持人对三个工作簿开启自动保存。
+默认性能脚本将内存编辑的指标保留在原有字段，将委托保存的指标、编辑窗口和可选资源采样单独写入 `delegated`，两组都检查帧耗时 P95 上限。要测真实自动保存，在工作树中另开一个 PowerShell 进程运行下面的命令。两组都由 `TestEnv` 创建并重新加载三份独立的本地文件，两个客户端在三个房间内双向编辑。第一组关闭自动保存，第二组让主持人对三个工作簿开启自动保存。
 
 ```powershell
 $env:CARGO_PROFILE_BENCH_LTO = 'off'
