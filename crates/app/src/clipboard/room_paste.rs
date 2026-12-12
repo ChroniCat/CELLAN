@@ -350,19 +350,18 @@ impl SheetApp {
         let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut() else {
             return;
         };
-        if matches!(q.state, State::Waiting) && ui.small_button("取消排队编辑").clicked() {
+        if matches!(q.state, State::Waiting) && crate::ui_kit::small_action(ui, "取消排队编辑").clicked() {
             self.doc.collab.shift_intro.conditional_queue.pop_front();
             return;
         }
         if let State::Conflict(reason) = &q.state {
-            if ui
-                .small_button("重试协作编辑")
+            if crate::ui_kit::small_action(ui, "重试协作编辑")
                 .on_hover_text(reason)
                 .clicked()
             {
                 q.state = State::Waiting;
             }
-            if ui.small_button("放弃此笔编辑").clicked() {
+            if crate::ui_kit::small_action(ui, "放弃此笔编辑").clicked() {
                 self.doc.collab.shift_intro.conditional_queue.pop_front();
             }
         }

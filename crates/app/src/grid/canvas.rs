@@ -755,14 +755,14 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        if ui.small_button("嵌入单元格").on_hover_text("转为单元格内嵌图片（随行排序筛选）").clicked() { pic_bar_act = Some((i, 7)); }
-                                        if ui.small_button("贴合单元格").on_hover_text("保持比例居中贴合当前单元格").clicked() { pic_bar_act = Some((i, 8)); }
-                                        if ui.small_button("旋转90°").clicked() { pic_bar_act = Some((i, 1)); }
-                                        if ui.small_button("裁剪").clicked() { pic_bar_act = Some((i, 2)); }
-                                        if ui.small_button("置顶").clicked() { pic_bar_act = Some((i, 3)); }
-                                        if ui.small_button("置底").clicked() { pic_bar_act = Some((i, 4)); }
-                                        if ui.small_button("复制").clicked() { pic_bar_act = Some((i, 5)); }
-                                        if ui.small_button("删除").clicked() { pic_bar_act = Some((i, 6)); }
+                                        if crate::ui_kit::small_action(ui, "嵌入单元格").on_hover_text("转为单元格内嵌图片（随行排序筛选）").clicked() { pic_bar_act = Some((i, 7)); }
+                                        if crate::ui_kit::small_action(ui, "贴合单元格").on_hover_text("保持比例居中贴合当前单元格").clicked() { pic_bar_act = Some((i, 8)); }
+                                        if crate::ui_kit::small_action(ui, "旋转90°").clicked() { pic_bar_act = Some((i, 1)); }
+                                        if crate::ui_kit::small_action(ui, "裁剪").clicked() { pic_bar_act = Some((i, 2)); }
+                                        if crate::ui_kit::small_action(ui, "置顶").clicked() { pic_bar_act = Some((i, 3)); }
+                                        if crate::ui_kit::small_action(ui, "置底").clicked() { pic_bar_act = Some((i, 4)); }
+                                        if crate::ui_kit::small_action(ui, "复制").clicked() { pic_bar_act = Some((i, 5)); }
+                                        if crate::ui_kit::small_action(ui, "删除").clicked() { pic_bar_act = Some((i, 6)); }
                                     });
                                 });
                         });
@@ -835,6 +835,8 @@ impl SheetApp {
                     );
                     let mut commit_now = false;
                     let mut cancel_now = false;
+                    let te_id = egui::Id::new(("shape_inline_te", edit_idx));
+                    let menu_was_open = crate::ui_kit::text_edit_context_menu_open(ctx, te_id);
                     let area = egui::Area::new(egui::Id::new("shape_inline_text_editor"))
                         .fixed_pos(edit_rect.min)
                         .order(egui::Order::Foreground)
@@ -851,21 +853,23 @@ impl SheetApp {
                                 .corner_radius(3.0)
                                 .inner_margin(egui::Margin::symmetric(4, 2))
                                 .show(ui, |ui| {
-                                    let te_id = egui::Id::new(("shape_inline_te", edit_idx));
-                                    let te = ui.add_sized(
-                                        edit_rect.size(),
-                                        egui::TextEdit::multiline(&mut draft_text)
-                                            .id(te_id)
-                                            .frame(false)
-                                            .font(FontId::proportional(
-                                                (tb_snap.size * 4.0 / 3.0 * view.zoom).clamp(9.0, 48.0),
-                                            ))
-                                            .text_color(Color32::from_rgb(
-                                                tb_snap.color[0],
-                                                tb_snap.color[1],
-                                                tb_snap.color[2],
-                                            )),
-                                    );
+                                    let te = crate::ui_kit::EditField::new(te_id)
+                                        .multiline(true)
+                                        .sized(edit_rect.size())
+                                        .show(ui, &mut draft_text, |edit| {
+                                            edit.frame(false)
+                                                .font(FontId::proportional(
+                                                    (tb_snap.size * 4.0 / 3.0 * view.zoom).clamp(9.0, 48.0),
+                                                ))
+                                                .text_color(Color32::from_rgb(
+                                                    tb_snap.color[0], tb_snap.color[1], tb_snap.color[2],
+                                                ))
+                                        });
+                                    if menu_was_open || crate::ui_kit::text_edit_context_menu_open(ctx, te_id)
+                                        || crate::ui_kit::text_edit_ime_busy(ctx, te_id)
+                                    {
+                                        return;
+                                    }
                                     if !te.has_focus() && !ctx.memory(|m| m.has_focus(te_id)) {
                                         te.request_focus();
                                     }
@@ -879,7 +883,7 @@ impl SheetApp {
                                     }
                                 });
                         });
-                    let clicked_outside = ctx.input(|i| {
+                    let clicked_outside = !menu_was_open && ctx.input(|i| {
                         i.pointer.primary_pressed()
                             && i.pointer
                                 .interact_pos()

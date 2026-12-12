@@ -220,26 +220,26 @@ impl EditState {
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (label, key) in [
                             ("加粗", egui::Key::B),
                             ("斜体", egui::Key::I),
                             ("下划线", egui::Key::U),
                         ] {
-                            if ui.button(label).clicked() {
+                            if crate::ui_kit::small_action(ui, label).clicked() {
                                 self.toggle_selection(selection.clone(), key);
                                 response.request_focus();
                             }
                         }
                         ui.menu_button("更多", |ui| {
-                            if ui.button("删除线").clicked() {
+                            if crate::ui_kit::popup_item(ui, "删除线", true, 0.0).clicked() {
                                 self.toggle_selection(selection.clone(), egui::Key::S);
                                 ui.close_menu();
                             }
                             for (label, align) in [("上标", 1), ("下标", 2), ("正常基线", 0)]
                             {
-                                if ui.button(label).clicked() {
+                                if crate::ui_kit::popup_item(ui, label, true, 0.0).clicked() {
                                     self.format_selection(selection.clone(), |r| {
                                         r.vert_align = align
                                     });
@@ -249,7 +249,7 @@ impl EditState {
                             ui.menu_button("字号", |ui| {
                                 for pt in [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72]
                                 {
-                                    if ui.button(pt.to_string()).clicked() {
+                                    if crate::ui_kit::popup_item(ui, &pt.to_string(), true, 0.0).clicked() {
                                         self.format_selection(selection.clone(), |r| {
                                             r.size = Some(pt as f32)
                                         });
@@ -257,7 +257,7 @@ impl EditState {
                                     }
                                 }
                             });
-                            if ui.button("清除所选文字格式").clicked() {
+                            if crate::ui_kit::popup_item(ui, "清除所选文字格式", true, 0.0).clicked() {
                                 self.format_selection(selection.clone(), |r| {
                                     *r = RichRun::plain(std::mem::take(&mut r.text))
                                 });

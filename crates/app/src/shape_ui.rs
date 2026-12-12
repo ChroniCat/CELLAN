@@ -351,8 +351,7 @@ pub(crate) fn draw_shapes_gallery(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                if ui
-                    .small_button(pick("直接插入文本框", "Insert Text Box"))
+                if ui_kit::small_action(ui, pick("直接插入文本框", "Insert Text Box"))
                     .clicked()
                 {
                     out = Some(ShapeGalleryOutcome::QuickInsertTextBox);
@@ -522,31 +521,31 @@ pub(crate) fn draw_shape_float_toolbar(
                                     .color(pal.accent),
                             );
                         } else if caps.supports_text
-                            && ui.small_button(pick("编辑文字", "Text")).clicked()
+                            && ui_kit::small_action(ui, pick("编辑文字", "Text")).clicked()
                         {
                             act = Some(ShapeQuickAction::EditText);
                         }
-                        let chg_resp = ui.small_button(pick("换形状 ▾", "Shape ▾"));
+                        let chg_resp = ui_kit::small_action(ui, pick("换形状 ▾", "Shape ▾"));
                         if chg_resp.clicked() {
                             act = Some(ShapeQuickAction::OpenChangeShapePicker(
                                 chg_resp.rect.left_bottom(),
                             ));
                         }
                         if caps.supports_rotation
-                            && ui.small_button(pick("旋转90°", "Rot 90°")).clicked()
+                            && ui_kit::small_action(ui, pick("旋转90°", "Rot 90°")).clicked()
                         {
                             act = Some(ShapeQuickAction::Rotate90Cw);
                         }
-                        if ui.small_button(pick("置顶", "Front")).clicked() {
+                        if ui_kit::small_action(ui, pick("置顶", "Front")).clicked() {
                             act = Some(ShapeQuickAction::BringToFront);
                         }
-                        if ui.small_button(pick("置底", "Back")).clicked() {
+                        if ui_kit::small_action(ui, pick("置底", "Back")).clicked() {
                             act = Some(ShapeQuickAction::SendToBack);
                         }
-                        if ui.small_button(pick("吸附网格", "Snap")).on_hover_text(pick("将对象边缘精确贴合到单元格网格线", "Snap edges to cell gridlines")).clicked() {
+                        if ui_kit::small_action(ui, pick("吸附网格", "Snap")).on_hover_text(pick("将对象边缘精确贴合到单元格网格线", "Snap edges to cell gridlines")).clicked() {
                             act = Some(ShapeQuickAction::SnapToGrid);
                         }
-                        if ui.small_button(pick("复制", "Dup")).clicked() {
+                        if ui_kit::small_action(ui, pick("复制", "Dup")).clicked() {
                             act = Some(ShapeQuickAction::Duplicate);
                         }
                         let fmt_lbl = if studio_open {
@@ -554,11 +553,10 @@ pub(crate) fn draw_shape_float_toolbar(
                         } else {
                             pick("设置格式", "Format")
                         };
-                        if ui.small_button(fmt_lbl).clicked() {
+                        if ui_kit::small_action(ui, fmt_lbl).clicked() {
                             act = Some(ShapeQuickAction::ToggleStudio);
                         }
-                        if ui
-                            .small_button(egui::RichText::new(pick("删除", "Del")).color(pal.err_fg))
+                        if ui_kit::small_action(ui, egui::RichText::new(pick("删除", "Del")).color(pal.err_fg))
                             .clicked()
                         {
                             act = Some(ShapeQuickAction::Delete);
@@ -685,46 +683,26 @@ pub(crate) fn draw_shape_studio_panel(
     }
 
     ui_kit::side_panel_card("shape_studio_panel", 296.0, 260.0..=380.0).show(ctx, |ui, _inner_w| {
-        // 顶部标题栏
-        ui.horizontal(|ui| {
-            let title = if multi_count > 1 {
-                if en {
-                    format!("Format Shapes ({multi_count})")
-                } else {
-                    format!("设置对象格式（已选 {multi_count} 项）")
-                }
-            } else {
-                pick("设置对象格式", "Format Shape").to_string()
-            };
-            ui.label(
-                egui::RichText::new(title)
-                    .size(13.5)
-                    .strong()
-                    .color(pal.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text(pick("关闭", "Close")).clicked() {
-                    out.close_requested = true;
-                }
-            });
-        });
+        let title = match (en, multi_count) {
+            (_, 0 | 1) => pick("设置对象格式", "Format Shape").to_owned(),
+            (true, n) => format!("Format Shapes ({n})"),
+            (false, n) => format!("设置对象格式（已选 {n} 项）"),
+        };
+        ui_kit::side_panel_header(
+            ui, crate::ui_icons::Icon::TextBoxDraw, pal.info_bg, pal.info_border(),
+            pal.brand_ink(), &title, None, |ui| {
+                out.close_requested = ui_kit::close_icon_button(ui, pick("关闭", "Close")).clicked();
+            },
+        );
         ui.add_space(4.0);
 
         // 页签：填充与线条 / 大小与变形（仅支持正文的形状显示「文本选项」，避免线条类暴露空壳页签）
-        ui.horizontal(|ui| {
-            let mut tabs = vec![
-                (0u8, pick("填充与线条", "Fill & Line")),
-                (1u8, pick("大小与变形", "Size & Shape")),
-            ];
-            if caps.supports_text {
-                tabs.push((2u8, pick("文本选项", "Text")));
-            }
-            for (idx, lbl) in tabs {
-                if ui.selectable_label(*active_tab == idx, lbl).clicked() {
-                    *active_tab = idx;
-                }
-            }
-        });
+        let tabs = [
+            pick("填充与线条", "Fill & Line"),
+            pick("大小与变形", "Size & Shape"),
+            pick("文本选项", "Text"),
+        ];
+        ui_kit::dialog_tabs(ui, active_tab, &tabs[..if caps.supports_text { 3 } else { 2 }]);
         ui.separator();
 
         egui::ScrollArea::vertical()
@@ -769,7 +747,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(pick("不透明度", "Opacity")).size(11.5).weak());
                                     let sl = ui.add(
-                                        egui::Slider::new(&mut opacity_pct, 5.0..=100.0)
+                                        ui_kit::VectorSlider::new(&mut opacity_pct, 5.0..=100.0).a11y_label(pick("不透明度", "Opacity"))
                                             .suffix("%")
                                             .fixed_decimals(0),
                                     );
@@ -778,7 +756,7 @@ pub(crate) fn draw_shape_studio_panel(
                                             ((opacity_pct / 100.0) * 255.0).round().clamp(1.0, 255.0) as u8;
                                         out.changed = true;
                                     }
-                                    if sl.drag_stopped() || sl.lost_focus() {
+                                    if ui_kit::slider_edit_finished(&sl) {
                                         out.commit_now = true;
                                     }
                                 });
@@ -807,7 +785,7 @@ pub(crate) fn draw_shape_studio_panel(
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(pick("粗细", "Width")).size(11.5).weak());
                                 let sl = ui.add(
-                                    egui::Slider::new(&mut tb.line_width_pt, 0.5..=8.0)
+                                    ui_kit::VectorSlider::new(&mut tb.line_width_pt, 0.5..=8.0).a11y_label(pick("粗细", "Width"))
                                         .step_by(0.25)
                                         .suffix(" pt")
                                         .fixed_decimals(2),
@@ -815,7 +793,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 if sl.changed() {
                                     out.changed = true;
                                 }
-                                if sl.drag_stopped() || sl.lost_focus() {
+                                if ui_kit::slider_edit_finished(&sl) {
                                     out.commit_now = true;
                                 }
                             });
@@ -823,7 +801,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 ui.label(egui::RichText::new(pick("虚线", "Dash")).size(11.5).weak());
                                 for d in ShapeLineDash::ALL {
                                     let lbl = if en { d.label_en() } else { d.label() };
-                                    if ui.selectable_label(tb.line_dash == d, lbl).clicked() {
+                                    if ui_kit::selectable_item(ui, tb.line_dash == d, lbl).clicked() {
                                         tb.line_dash = d;
                                         out.changed = true;
                                         out.commit_now = true;
@@ -831,46 +809,19 @@ pub(crate) fn draw_shape_studio_panel(
                                 }
                             });
                             if caps.supports_arrows {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(pick("起点箭头", "Start")).size(11.5).weak());
-                                    egui::ComboBox::from_id_salt("shape_head_arrow")
-                                        .selected_text(if en {
-                                            tb.head_arrow.label_en()
-                                        } else {
-                                            tb.head_arrow.label()
-                                        })
-                                        .width(124.0)
-                                        .show_ui(ui, |ui| {
-                                            for a in ShapeArrowEnd::ALL {
-                                                let lbl = if en { a.label_en() } else { a.label() };
-                                                if ui.selectable_label(tb.head_arrow == a, lbl).clicked() {
-                                                    tb.head_arrow = a;
-                                                    out.changed = true;
-                                                    out.commit_now = true;
-                                                }
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(pick("终点箭头", "End")).size(11.5).weak());
-                                    egui::ComboBox::from_id_salt("shape_tail_arrow")
-                                        .selected_text(if en {
-                                            tb.tail_arrow.label_en()
-                                        } else {
-                                            tb.tail_arrow.label()
-                                        })
-                                        .width(124.0)
-                                        .show_ui(ui, |ui| {
-                                            for a in ShapeArrowEnd::ALL {
-                                                let lbl = if en { a.label_en() } else { a.label() };
-                                                if ui.selectable_label(tb.tail_arrow == a, lbl).clicked() {
-                                                    tb.tail_arrow = a;
-                                                    out.changed = true;
-                                                    out.commit_now = true;
-                                                }
-                                            }
-                                        });
-                                });
+                                let options = ShapeArrowEnd::ALL.map(|a| (a, if en { a.label_en() } else { a.label() }));
+                                for (label, id, endpoint) in [
+                                    (pick("起点箭头", "Start"), "shape_head_arrow", &mut tb.head_arrow),
+                                    (pick("终点箭头", "End"), "shape_tail_arrow", &mut tb.tail_arrow),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(label).size(11.5).weak());
+                                        if ui_kit::combo_box(ui, id, endpoint, &options, 124.0) {
+                                            out.changed = true;
+                                            out.commit_now = true;
+                                        }
+                                    });
+                                }
                             }
                         }
 
@@ -944,19 +895,19 @@ pub(crate) fn draw_shape_studio_panel(
                         );
                         if caps.supports_rotation {
                             let sl = ui.add(
-                                egui::Slider::new(&mut tb.rot_deg, 0.0..=359.0)
+                                ui_kit::VectorSlider::new(&mut tb.rot_deg, 0.0..=359.0).a11y_label(pick("旋转角度", "Rotation"))
                                     .suffix("°")
                                     .fixed_decimals(0),
                             );
                             if sl.changed() {
                                 out.changed = true;
                             }
-                            if sl.drag_stopped() || sl.lost_focus() {
+                            if ui_kit::slider_edit_finished(&sl) {
                                 out.commit_now = true;
                             }
                             ui.horizontal(|ui| {
                                 for deg in [0.0f32, 90.0, 180.0, 270.0] {
-                                    if ui.small_button(format!("{:.0}°", deg)).clicked() {
+                                    if ui_kit::small_action(ui, format!("{:.0}°", deg)).clicked() {
                                         tb.rot_deg = deg;
                                         out.changed = true;
                                         out.commit_now = true;
@@ -965,13 +916,13 @@ pub(crate) fn draw_shape_studio_panel(
                             });
                         }
                         ui.horizontal(|ui| {
-                            if ui.small_button(pick("水平翻转", "Flip H")).clicked() {
+                            if ui_kit::small_action(ui, pick("水平翻转", "Flip H")).clicked() {
                                 out.action = Some(ShapeQuickAction::FlipH);
                             }
-                            if ui.small_button(pick("垂直翻转", "Flip V")).clicked() {
+                            if ui_kit::small_action(ui, pick("垂直翻转", "Flip V")).clicked() {
                                 out.action = Some(ShapeQuickAction::FlipV);
                             }
-                            if ui.small_button(pick("吸附网格", "Snap Grid")).clicked() {
+                            if ui_kit::small_action(ui, pick("吸附网格", "Snap Grid")).clicked() {
                                 out.action = Some(ShapeQuickAction::SnapToGrid);
                             }
                         });
@@ -990,7 +941,7 @@ pub(crate) fn draw_shape_studio_panel(
                             );
                             let mut v1 = tb.adj1.unwrap_or_else(|| def1.unwrap_or(min1));
                             let sl1 = ui.add(
-                                egui::Slider::new(&mut v1, min1..=max1)
+                                ui_kit::VectorSlider::new(&mut v1, min1..=max1)
                                     .text(pick("参数 1", "Adj 1"))
                                     .fixed_decimals(2),
                             );
@@ -998,7 +949,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 tb.adj1 = Some(v1);
                                 out.changed = true;
                             }
-                            if sl1.drag_stopped() || sl1.lost_focus() {
+                            if ui_kit::slider_edit_finished(&sl1) {
                                 out.commit_now = true;
                             }
                             if caps.supports_adj2
@@ -1006,7 +957,7 @@ pub(crate) fn draw_shape_studio_panel(
                             {
                                 let mut v2 = tb.adj2.unwrap_or_else(|| def2.unwrap_or(min2));
                                 let sl2 = ui.add(
-                                    egui::Slider::new(&mut v2, min2..=max2)
+                                    ui_kit::VectorSlider::new(&mut v2, min2..=max2)
                                         .text(pick("参数 2", "Adj 2"))
                                         .fixed_decimals(2),
                                 );
@@ -1014,11 +965,11 @@ pub(crate) fn draw_shape_studio_panel(
                                     tb.adj2 = Some(v2);
                                     out.changed = true;
                                 }
-                                if sl2.drag_stopped() || sl2.lost_focus() {
+                                if ui_kit::slider_edit_finished(&sl2) {
                                     out.commit_now = true;
                                 }
                             }
-                            if ui.small_button(pick("恢复默认形态", "Reset Geometry")).clicked() {
+                            if ui_kit::small_action(ui, pick("恢复默认形态", "Reset Geometry")).clicked() {
                                 out.action = Some(ShapeQuickAction::ResetAdj);
                             }
                         }
@@ -1032,16 +983,16 @@ pub(crate) fn draw_shape_studio_panel(
                                 .color(pal.text_weak),
                         );
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button(pick("置于顶层", "Front")).clicked() {
+                            if ui_kit::small_action(ui, pick("置于顶层", "Front")).clicked() {
                                 out.action = Some(ShapeQuickAction::BringToFront);
                             }
-                            if ui.small_button(pick("上移一层", "Forward")).clicked() {
+                            if ui_kit::small_action(ui, pick("上移一层", "Forward")).clicked() {
                                 out.action = Some(ShapeQuickAction::BringForward);
                             }
-                            if ui.small_button(pick("下移一层", "Backward")).clicked() {
+                            if ui_kit::small_action(ui, pick("下移一层", "Backward")).clicked() {
                                 out.action = Some(ShapeQuickAction::SendBackward);
                             }
-                            if ui.small_button(pick("置于底层", "Back")).clicked() {
+                            if ui_kit::small_action(ui, pick("置于底层", "Back")).clicked() {
                                 out.action = Some(ShapeQuickAction::SendToBack);
                             }
                         });
@@ -1076,17 +1027,17 @@ pub(crate) fn draw_shape_studio_panel(
                                 out.changed = true;
                                 out.commit_now = true;
                             }
-                            if ui.selectable_label(tb.bold, egui::RichText::new("B").strong()).clicked() {
+                            if ui_kit::selectable_item(ui, tb.bold, egui::RichText::new("B").strong()).clicked() {
                                 tb.bold = !tb.bold;
                                 out.changed = true;
                                 out.commit_now = true;
                             }
-                            if ui.selectable_label(tb.italic, egui::RichText::new("I").italics()).clicked() {
+                            if ui_kit::selectable_item(ui, tb.italic, egui::RichText::new("I").italics()).clicked() {
                                 tb.italic = !tb.italic;
                                 out.changed = true;
                                 out.commit_now = true;
                             }
-                            if ui.selectable_label(tb.underline, egui::RichText::new("U").underline()).clicked() {
+                            if ui_kit::selectable_item(ui, tb.underline, egui::RichText::new("U").underline()).clicked() {
                                 tb.underline = !tb.underline;
                                 out.changed = true;
                                 out.commit_now = true;
@@ -1103,7 +1054,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 (1, pick("中", "Center")),
                                 (2, pick("右", "Right")),
                             ] {
-                                if ui.selectable_label(tb.align == v, lbl).clicked() {
+                                if ui_kit::selectable_item(ui, tb.align == v, lbl).clicked() {
                                     tb.align = v;
                                     out.changed = true;
                                     out.commit_now = true;
@@ -1117,7 +1068,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 (1, pick("居中", "Mid")),
                                 (2, pick("底", "Bot")),
                             ] {
-                                if ui.selectable_label(tb.v_align == v, lbl).clicked() {
+                                if ui_kit::selectable_item(ui, tb.v_align == v, lbl).clicked() {
                                     tb.v_align = v;
                                     out.changed = true;
                                     out.commit_now = true;

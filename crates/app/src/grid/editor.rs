@@ -46,6 +46,10 @@ struct DvPopupHeightCache {
     height: f32,
 }
 
+fn dv_search_id() -> egui::Id {
+    egui::Id::new("dv_list_search")
+}
+
 /// 将数据验证 / 表格汇总行下拉触发按钮定位在活动格右侧外部（`cell.right() + 1.0`），
 /// 避免遮挡单元格右对齐数字或右下角填充柄；靠视口右缘时自动向内回退以保证完整可点。
 pub(super) fn outside_dropdown_button_rect(cell: Rect, clip: Rect) -> Option<Rect> {
@@ -172,8 +176,12 @@ impl SheetApp {
             self.ensure_recent_fns();
             let gid = egui::Id::new("grid_edit");
             let ime_active = self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx));
+            // 公式补全和方向键提交早于 TextEdit；菜单打开时先把按键留给菜单。
+            let menu_was_open = ui_kit::text_edit_context_menu_open(ctx, gid);
+            let editor_keys = !ime_active && !menu_was_open;
             let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
-                i.modifiers.alt && i.key_pressed(Key::Enter), i.modifiers.shift, i.modifiers.command, i.key_pressed(Key::F2),
+                editor_keys && i.modifiers.alt && i.key_pressed(Key::Enter),
+                i.modifiers.shift, i.modifiers.command, editor_keys && i.key_pressed(Key::F2),
             ));
             // F2 在「输入 ↔ 编辑」子模式间切换（Excel 同款）；排除刚由 F2 进入编辑的首帧，防止同帧被翻转回输入模式。
             let just_started = self.editing.as_ref().is_some_and(|ed| ed.focus_requested);
@@ -204,7 +212,7 @@ impl SheetApp {
             let mut pick = None;
             let mut help_dismissed_now = false;
             let tab_pressed_before_help = ctx.input(|i| i.key_pressed(Key::Tab));
-            if show_suggestions0 && !ime_active {
+            if show_suggestions0 && editor_keys {
                 if let (Some(h), Some(ed)) = (&help0, self.editing.as_mut()) {
                     match formula_help_keys_ext(ctx, h, &mut ed.complete_idx) {
                         FormulaHelpKeyOutcome::Accept(idx) => {
@@ -229,7 +237,7 @@ impl SheetApp {
             // - Enter（输入）模式：方向键直接提交当前单元格并朝该方向移动
             let mut arrow_point: Option<(i32, i32)> = None;
             let mut arrow_commit: Option<(i32, i32)> = None;
-            if !show_suggestions0 && !ime_active {
+            if !show_suggestions0 && editor_keys {
                 let arrow = ctx.input(|i| {
                     if i.key_pressed(Key::ArrowDown) {
                         Some((1i32, 0i32))
@@ -316,7 +324,7 @@ impl SheetApp {
             let mut clear_ac = false;
             let mut clear_pick = picked;
             let mut clear_pick_interaction = false;
-            let smart = if !picked && !ime_active {
+            let smart = if !picked && editor_keys {
                 if let Some(ed) = self.editing.as_mut() {
                     if ed.buf.starts_with('=') && ctx.memory(|m| m.has_focus(gid)) {
                         intercept_formula_smart_edit(ctx, gid, ed, ime_active)
@@ -481,29 +489,22 @@ impl SheetApp {
                     g
                 };
                 let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
-                let out = if multiline {
-                    egui::TextEdit::multiline(&mut buffer)
-                        .id(gid)
-                        .frame(false)
-                        .margin(egui::Margin::ZERO)
-                        .horizontal_align(edit_halign)
-                        .vertical_align(edit_valign)
-                        .desired_rows(1)
-                        .desired_width(text_rect.width())
-                        .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::ALT, Key::Enter)))
-                        .layouter(&mut layouter)
-                        .show(&mut child)
-                } else {
-                    egui::TextEdit::singleline(&mut buffer)
-                        .id(gid)
-                        .frame(false)
-                        .margin(egui::Margin::ZERO)
-                        .horizontal_align(edit_halign)
-                        .vertical_align(edit_valign)
-                        .desired_width(text_rect.width())
-                        .layouter(&mut layouter)
-                        .show(&mut child)
-                };
+                let out = ui_kit::EditField::new(gid)
+                    .multiline(multiline)
+                    .output(&mut child, &mut buffer, Some(&mut layouter), |edit| {
+                        let edit = edit.frame(false)
+                            .margin(egui::Margin::ZERO)
+                            .horizontal_align(edit_halign)
+                            .vertical_align(edit_valign)
+                            .desired_width(text_rect.width());
+                        if multiline {
+                            edit.desired_rows(1).return_key(Some(egui::KeyboardShortcut::new(
+                                egui::Modifiers::ALT, Key::Enter,
+                            )))
+                        } else {
+                            edit
+                        }
+                    });
                 rendered_editor_rect = rect.union(out.response.rect.expand2(Vec2::new(4.0, 2.0)));
                 ed.selection_format_ui(ctx, &out.response);
                 let bg_pressed = bg_resp.is_pointer_button_down_on()
@@ -574,12 +575,17 @@ impl SheetApp {
                     ed.caret = target;
                     ed.text_selection = None;
                 } else if !bg_interacted {
-                    if let Some(r) = out.cursor_range {
-                        ed.caret = r.primary.ccursor.index;
-                        let (lo, hi) = (
-                            r.primary.ccursor.index.min(r.secondary.ccursor.index),
-                            r.primary.ccursor.index.max(r.secondary.ccursor.index),
-                        );
+                    // 右键菜单在 TextEdit.show 后恢复选区或移动光标，输出快照仍是操作前的范围。
+                    let cursor = if menu_was_open || out.response.secondary_clicked() {
+                        egui::TextEdit::load_state(ctx, gid)
+                            .and_then(|st| st.cursor.char_range())
+                            .map(|r| (r.primary.index, r.secondary.index))
+                    } else {
+                        out.cursor_range.map(|r| (r.primary.ccursor.index, r.secondary.ccursor.index))
+                    };
+                    if let Some((caret, anchor)) = cursor {
+                        ed.caret = caret;
+                        let (lo, hi) = (caret.min(anchor), caret.max(anchor));
                         ed.text_selection = (lo < hi).then_some((lo, hi));
                     }
                 }
@@ -602,9 +608,12 @@ impl SheetApp {
                     if ed.mode == EditMode::Point {
                         ed.mode = EditMode::Enter;
                     }
-                    // 单行文本直接用最新 galley 宽度更新缓存；若新字符撑破当前浮层宽或首次出现换行，
-                    // 当帧二次 pass 立刻扩框，杜绝刚打出的字符被旧宽度裁切一帧。
-                    if !multiline && !ed.buf.contains('\n') {
+                    // 菜单剪切/粘贴可能晚于排版，不能把旧宽度缓存到新文本。仅动作帧重排一次。
+                    if menu_was_open && out.galley.text() != ed.buf {
+                        ed.cached_max_line_w.borrow_mut().take();
+                        ctx.request_discard("grid_edit_menu");
+                    } else if !multiline && !ed.buf.contains('\n') {
+                        // 普通单行键入复用最新 galley，宽度不足时当帧扩框。
                         let measured_w = out.galley.size().x;
                         *ed.cached_max_line_w.borrow_mut() =
                             Some((ed.buf.clone(), edit_font.size.to_bits(), measured_w));
@@ -686,7 +695,7 @@ impl SheetApp {
                     if !multiline {
                         ctx.request_discard("grid_edit_alt_enter");
                     }
-                } else if !ime_active && !picked && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                } else if editor_keys && !picked && ctx.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some(full) = ed.autocomplete_full.take() {
                         ed.buf = full;
                         ed.autocomplete_suffix = None;
@@ -703,9 +712,9 @@ impl SheetApp {
                     } else {
                         act = EditAct::Commit(Some((if shift { -1 } else { 1 }, 0)));
                     }
-                } else if !ime_active && !help_dismissed_now && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                } else if editor_keys && !help_dismissed_now && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     act = EditAct::Cancel;
-                } else if !ime_active && !picked && !ctrl && ctx.input(|i| i.key_pressed(Key::Tab)) {
+                } else if editor_keys && !picked && !ctrl && ctx.input(|i| i.key_pressed(Key::Tab)) {
                     if let Some(full) = ed.autocomplete_full.take() {
                         ed.buf = full;
                         ed.autocomplete_suffix = None;
@@ -1043,6 +1052,9 @@ impl SheetApp {
                 });
 
                 let mut replace_stale = false;
+                // 文本菜单是独立浮层，点击时可能位于序列面板外。要在绘制前记录，
+                // 因为菜单执行剪切/粘贴后会在松开鼠标的同一帧关闭。
+                let search_menu_was_open = ui_kit::text_edit_context_menu_open(ctx, dv_search_id());
                 let popup = egui::Area::new(egui::Id::new("dv_list"))
                     .fixed_pos(pos)
                     .order(egui::Order::Foreground)
@@ -1051,10 +1063,9 @@ impl SheetApp {
                             let pal = theme::palette();
                             ui.set_min_width(popup_w - 12.0);
                             ui.set_max_width(popup_w);
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut self.interaction.dv_query)
-                                    .hint_text("搜索序列项")
-                                    .desired_width(f32::INFINITY),
+                            let te = ui_kit::singleline_edit_with_id(
+                                ui, dv_search_id(), &mut self.interaction.dv_query,
+                                |edit| edit.desired_width(f32::INFINITY).hint_text("搜索序列项"),
                             );
                             if te.changed() {
                                 self.interaction.dv_hilite = 0;
@@ -1070,7 +1081,7 @@ impl SheetApp {
                             if stale && count > 0 {
                                 let index = self.interaction.dv_hilite.min(count - 1);
                                 let choice = self.dv_item_at(index).clone();
-                                if ui.button(format!("用「{choice}」替换失效项")).clicked() {
+                                if ui_kit::compact_button(ui, &format!("用「{choice}」替换失效项")).clicked() {
                                     picked = Some((index, choice));
                                     replace_stale = true;
                                 }
@@ -1222,7 +1233,7 @@ impl SheetApp {
                         close = !multi_select;
                     }
                 }
-                if !open_list && popup.response.clicked_elsewhere() {
+                if !open_list && !search_menu_was_open && popup.response.clicked_elsewhere() {
                     close = true;
                 }
                 if close {
@@ -1333,4 +1344,164 @@ impl SheetApp {
         )
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid_frame(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_keys(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            },
+        )
+    }
+
+    fn click_at(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        mut draw: impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    ) {
+        // 菜单关闭后经过重绘，egui 才会从命中测试中移除上一帧的浮层。
+        draw(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerButton {
+                pos, button, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+
+    fn menu_shortcut(menu: &egui::FullOutput, shortcut: &str) -> egui::Pos2 {
+        menu.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == shortcut => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("右键菜单应显示 {shortcut}"))
+    }
+
+    #[test]
+    fn grid_text_menu_syncs_cursor_and_width_without_committing_cell() {
+        let _env = crate::test_env::TestEnv::new("grid-text-menu");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let cell = (1, 2);
+        let id = egui::Id::new("grid_edit");
+        app.sel = cell;
+        app.sel_end = cell;
+        app.begin_edit(Some("x".into()));
+        let pasted = "收款明细-2026-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        crate::clipboard::set_test_clipboard(pasted);
+
+        let draw = |app: &mut SheetApp, events| {
+            let output = grid_frame(app, &ctx, events);
+            assert!(app.editing.is_some(), "菜单交互不得结束格内编辑");
+            assert_eq!((app.sel, app.sel_end), (cell, cell));
+            assert!(app.interaction.ctx_menu.is_none());
+            assert!(app.wb.sheet(0).get(cell.0, cell.1).is_none());
+            output
+        };
+        let editor_rect = || {
+            ctx.data(|d| d.get_temp::<Option<GridEditorRectCache>>(grid_editor_rect_cache_id()))
+                .flatten()
+                .expect("格内编辑器应保持可见")
+                .rect
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let initial = editor_rect();
+        let open_menu = |app: &mut SheetApp, action: &str| {
+            let pos = ctx.read_response(id).expect("格内输入框").rect.center();
+            click_at(pos, egui::PointerButton::Secondary, |events| draw(app, events));
+            assert!(ui_kit::text_edit_context_menu_open(&ctx, id), "右键 {pos:?} 打开菜单以执行 {action}");
+            draw(app, vec![])
+        };
+        let activate = |app: &mut SheetApp, shortcut: &str| {
+            let menu = open_menu(app, shortcut);
+            let pos = menu_shortcut(&menu, shortcut);
+            click_at(pos, egui::PointerButton::Primary, |events| draw(app, events));
+            assert!(!ui_kit::text_edit_context_menu_open(&ctx, id));
+            assert!(ctx.memory(|m| m.has_focus(id)));
+        };
+
+        open_menu(&mut app, "Escape");
+        for key in [Key::ArrowDown, Key::Enter, Key::Escape] {
+            draw(&mut app, [true, false].map(|pressed| egui::Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            }).to_vec());
+            assert_eq!(ui_kit::text_edit_context_menu_open(&ctx, id), key != Key::Escape);
+            assert_eq!(app.editing.as_ref().unwrap().buf, "x");
+        }
+
+        activate(&mut app, "Ctrl+A");
+        assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((0, 1)));
+        activate(&mut app, "Ctrl+V");
+        let ed = app.editing.as_ref().unwrap();
+        assert_eq!(ed.buf, pasted);
+        assert_eq!((ed.caret, ed.text_selection), (pasted.chars().count(), None));
+        draw(&mut app, vec![]);
+        assert!(editor_rect().width() > initial.width() + 60.0, "粘贴长串后编辑框需扩宽");
+
+        activate(&mut app, "Ctrl+A");
+        assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((0, pasted.chars().count())));
+        activate(&mut app, "Ctrl+X");
+        let ed = app.editing.as_ref().unwrap();
+        assert!(ed.buf.is_empty());
+        assert_eq!((ed.caret, ed.text_selection), (0, None));
+        draw(&mut app, vec![]);
+        assert!(editor_rect().width() <= initial.width() + 1.0, "剪切后编辑框需缩回原宽");
+        crate::clipboard::clear_test_clipboard();
+    }
+
+    #[test]
+    fn validation_search_menu_paste_keeps_dropdown_open_and_cell_unchanged() {
+        let _env = crate::test_env::TestEnv::new("dv-search-menu");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let cell = (1, 1);
+        app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(1, 1, 1, 1)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: "\"Apple,Banana,Apricot\"".into(),
+            ..Default::default()
+        });
+        app.sel = cell;
+        app.sel_end = cell;
+        app.dv_open_for_selection();
+        let history = app.undo.depth();
+        crate::clipboard::set_test_clipboard("ap\r\n");
+        let mut draw = |events| grid_frame(&mut app, &ctx, events);
+        draw(vec![]);
+        draw(vec![]);
+        let search = ctx.read_response(dv_search_id()).expect("搜索序列项").rect;
+        click_at(search.right_center() - Vec2::new(8.0, 0.0), egui::PointerButton::Secondary, &mut draw);
+        assert!(ui_kit::text_edit_context_menu_open(&ctx, dv_search_id()));
+        let paste = menu_shortcut(&draw(vec![]), "Ctrl+V");
+        let panel = ctx.memory(|m| m.area_rect(egui::Id::new("dv_list"))).unwrap();
+        assert!(!panel.contains(paste), "必须点在验证下拉框外，才能覆盖浮层关闭冲突");
+        click_at(paste, egui::PointerButton::Primary, &mut draw);
+        draw(vec![]);
+        assert!(!ui_kit::text_edit_context_menu_open(&ctx, dv_search_id()));
+        assert!(ctx.memory(|m| m.has_focus(dv_search_id())));
+        assert_eq!(app.interaction.dv_open, Some(cell));
+        assert_eq!(app.interaction.dv_query, "ap");
+        assert_eq!(app.dv_item_count(), 2);
+        assert_eq!((app.sel, app.sel_end), (cell, cell));
+        assert!(app.wb.sheet(0).get(cell.0, cell.1).is_none());
+        assert_eq!(app.undo.depth(), history);
+        crate::clipboard::clear_test_clipboard();
+    }
 }

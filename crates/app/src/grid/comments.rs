@@ -497,8 +497,10 @@ impl SheetApp {
                 } else {
                     (screen.height() * 0.48).clamp(200.0, 420.0).min(screen_body_cap)
                 };
+                // 浮签和引线属于工作表，不能覆盖查找栏等非模态前景窗口。
+                let callout_order = egui::Order::Middle;
                 let measure_p = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
+                    callout_order,
                     egui::Id::new("note_callout_leader_layer"),
                 ));
                 let body_g_initial = measure_p.layout(
@@ -577,7 +579,7 @@ impl SheetApp {
                 let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, card.mr1, card.mc1));
                 let area_first_frame = egui::AreaState::load(ctx, area_id).is_none();
                 let area_resp = egui::Area::new(area_id)
-                    .order(egui::Order::Foreground)
+                    .order(callout_order)
                     .fixed_pos(egui::pos2(bx, by))
                     .default_size(Vec2::new(box_w, est_box_h))
                     .constrain_to(screen.shrink(4.0))

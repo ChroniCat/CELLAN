@@ -62,42 +62,7 @@ fn compact_tristate_checkbox(
         Pos2::new(rect.left() + 8.0, rect.center().y),
         Vec2::splat(13.5),
     );
-    if checked || mixed {
-        ui.painter().rect_filled(cb, 3.0, pal.accent);
-        let st = Stroke::new(1.6_f32, Color32::WHITE);
-        if mixed && !checked {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.left() + 3.0, cb.center().y),
-                    Pos2::new(cb.right() - 3.0, cb.center().y),
-                ],
-                st,
-            );
-        } else {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.left() + 2.8, cb.center().y + 0.3),
-                    Pos2::new(cb.center().x - 0.8, cb.bottom() - 3.2),
-                ],
-                st,
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.center().x - 0.8, cb.bottom() - 3.2),
-                    Pos2::new(cb.right() - 2.6, cb.top() + 3.2),
-                ],
-                st,
-            );
-        }
-    } else {
-        ui.painter().rect(
-            cb,
-            3.0,
-            pal.card_bg,
-            Stroke::new(1.0_f32, pal.text_muted),
-            egui::StrokeKind::Inside,
-        );
-    }
+    ui_kit::paint_tristate_check(ui.painter(), cb, pal, checked, mixed && !checked);
     ui.painter().galley(
         Pos2::new(cb.right() + 6.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -160,42 +125,7 @@ fn pivot_checklist_row(
         Pos2::new(rect.left() + 11.0, rect.center().y),
         Vec2::splat(13.5),
     );
-    if checked || mixed {
-        ui.painter().rect_filled(cb, 3.0, pal.accent);
-        let st = Stroke::new(1.6_f32, Color32::WHITE);
-        if mixed && !checked {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.left() + 3.0, cb.center().y),
-                    Pos2::new(cb.right() - 3.0, cb.center().y),
-                ],
-                st,
-            );
-        } else {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.left() + 2.8, cb.center().y + 0.3),
-                    Pos2::new(cb.center().x - 0.8, cb.bottom() - 3.2),
-                ],
-                st,
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cb.center().x - 0.8, cb.bottom() - 3.2),
-                    Pos2::new(cb.right() - 2.6, cb.top() + 3.2),
-                ],
-                st,
-            );
-        }
-    } else {
-        ui.painter().rect(
-            cb,
-            3.0,
-            pal.card_bg,
-            Stroke::new(1.0_f32, pal.text_muted),
-            egui::StrokeKind::Inside,
-        );
-    }
+    ui_kit::paint_tristate_check(ui.painter(), cb, pal, checked, mixed && !checked);
 
     // Right side: either hover "仅此" pill OR muted count
     let mut text_right = rect.right() - 6.0;
@@ -279,19 +209,9 @@ fn draw_search_box(
                 ui.set_height(h - 6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !search.is_empty() {
-                        let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                        if xresp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().circle_filled(xr.center(), 7.0, pal.hover);
-                        }
-                        ui.painter().text(
-                            xr.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            FontId::proportional(13.0),
-                            if xresp.hovered() { pal.text } else { pal.text_weak },
-                        );
-                        if xresp.on_hover_text(pick("清空搜索", "Clear search")).clicked() {
+                        if ui_kit::close_icon_button_sized(
+                            ui, Vec2::splat(16.0), pick("清空搜索", "Clear search"),
+                        ).clicked() {
                             search.clear();
                         }
                     } else {
@@ -1090,8 +1010,7 @@ impl GridFilterField {
                         .color(pal.text_weak),
                 );
                 if vis_len > 0
-                    && ui
-                        .small_button(pick("反选", "Invert"))
+                    && ui_kit::small_action(ui, pick("反选", "Invert"))
                         .on_hover_text(pick("反选当前列表中的所有项目", "Invert selection of visible items"))
                         .clicked()
                 {
@@ -1103,7 +1022,7 @@ impl GridFilterField {
                     } else {
                         pick("展开", "Expand")
                     };
-                    if ui.small_button(exp_lbl).clicked() {
+                    if ui_kit::small_action(ui, exp_lbl).clicked() {
                         toggle_expand_all_clicked = true;
                     }
                 }
@@ -1467,8 +1386,7 @@ impl GridFilterField {
                         .color(pal.text_weak),
                 );
                 if matched_len > 0
-                    && ui
-                        .small_button(pick("反选", "Invert"))
+                    && ui_kit::small_action(ui, pick("反选", "Invert"))
                         .on_hover_text(pick(
                             "反选当前列表中的所有项目",
                             "Invert selection of visible items",
@@ -1479,8 +1397,7 @@ impl GridFilterField {
                 }
                 if searching
                     && matched_len > 0
-                    && ui
-                        .small_button(pick("仅选结果", "Matches Only"))
+                    && ui_kit::small_action(ui, pick("仅选结果", "Matches Only"))
                         .on_hover_text(pick(
                             "仅勾选当前搜索匹配到的项目，取消其余全部项目",
                             "Check only matching items and uncheck all others",
@@ -3744,6 +3661,81 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| walk(&s.shape, pred).filter(|r| s.clip_rect.contains(r.center())))
+    }
+
+    #[test]
+    fn rule_dialog_footer_routes_apply_cancel_clear_and_invalid_input() {
+        use sheetcore::model::DateSystem;
+        use sheetcore::pivot_field_filter::date::DateFilterKind;
+        let _env = TestEnv::new("pivot-rule-footer-clicks");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let click = |mut dialog: PivotRuleDialog, existing: bool, label: &str| {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut time = 0.0;
+            let mut frame = |events| {
+                time += 0.1;
+                let mut result = RuleDialogOutcome::KeepOpen;
+                let output = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    let action = draw_rule_dialog(
+                        ctx, &mut dialog, "部门", &[], &["金额".into()],
+                        Some(DateSystem::D1900), existing,
+                    );
+                    if !matches!(action, RuleDialogOutcome::KeepOpen) {
+                        result = action;
+                    }
+                });
+                (output, result)
+            };
+            let _ = frame(vec![]);
+            let _ = frame(vec![]);
+            let (out, _) = frame(vec![]);
+            let rect = |label: &str| locate_text_rect(&out, &|t| t == label);
+            let ok = rect("确定").expect("确认按钮应可见");
+            let cancel = rect("取消").expect("取消按钮应可见");
+            assert!(ok.right() < cancel.left());
+            let clear = rect("清除此筛选");
+            assert_eq!(clear.is_some(), existing);
+            if let Some(clear) = clear {
+                assert!(clear.right() < ok.left());
+            }
+            let pos = rect(label).unwrap().center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+            let _ = frame(vec![button(true)]);
+            frame(vec![button(false)]).1
+        };
+        let label = PivotRuleDialog::Label {
+            op: CmpOp::Eq, inverted: false, val1: "销售".into(), val2: String::new(),
+            focus_first: false,
+        };
+        let value = PivotRuleDialog::Value {
+            value_idx: 0, op: CmpOp::Gt, inverted: false, val1: "15".into(), val2: String::new(),
+            focus_first: false,
+        };
+        let top = |threshold: &str| PivotRuleDialog::TopN {
+            kind: TopNKind::Top, mode: TopNMode::Items, threshold: threshold.into(),
+            value_idx: 0, focus_first: false,
+        };
+        let date = PivotRuleDialog::Date {
+            kind: DateFilterKind::Equal, first: "2025-01-02".into(), last: String::new(),
+            focus_first: false,
+        };
+        assert!(matches!(click(label, false, "确定"), RuleDialogOutcome::ApplyLabel(p) if p.rule.val == "销售"));
+        assert!(matches!(click(value.clone(), true, "确定"), RuleDialogOutcome::ApplyValue(0, p) if p.rule.val == "15"));
+        assert!(matches!(click(top("4"), true, "确定"), RuleDialogOutcome::ApplyTopN(n) if n.threshold == 4.0));
+        assert!(matches!(click(date, true, "确定"), RuleDialogOutcome::ApplyDate(d) if d.kind == DateFilterKind::Equal));
+        assert!(matches!(click(value, true, "取消"), RuleDialogOutcome::Cancelled));
+        assert!(matches!(click(top("0"), true, "确定"), RuleDialogOutcome::KeepOpen));
+        assert!(matches!(click(top("0"), true, "清除此筛选"), RuleDialogOutcome::ClearRule));
     }
 
     fn sample_wps_months(ctx: &egui::Context) -> (SheetApp, u64) {

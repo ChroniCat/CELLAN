@@ -3279,6 +3279,46 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
 }
 
 #[test]
+fn find_dialog_stays_above_a_visible_comment_and_receives_the_click() {
+    use sheetcore::{model::CellRef, notes::Note};
+
+    let _env = crate::test_env::TestEnv::new("comment-find-overlap");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    let key = CellRef::new(0, 0);
+    let sid = app.wb.sheet(0).identity;
+    app.wb.sheet_mut(0).notes.insert(key, Note {
+        r: 0, c: 0, text: "Visible note".into(), author: "Reviewer".into(),
+    });
+    app.app.auto_show_selected_comment = true;
+    let render = |app: &mut SheetApp, events| wps_frame(app, &ctx, events, egui::Modifiers::NONE);
+    app.ribbon_action("FindOpen", &ctx);
+    for _ in 0..4 {
+        render(&mut app, vec![]);
+    }
+    let query = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(find_replace::FIND_INPUT_ID_KEY)))
+        .expect("查找框应已显示");
+    let field = ctx.read_response(query).unwrap();
+    let pos = field.rect.center();
+    let card = app.interaction.last_comment_callout_rects[0];
+    app.doc.comments.comment_card_offsets.insert((sid, key), pos - card.center());
+    for _ in 0..3 {
+        render(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    }
+    assert!(app.interaction.last_comment_callout_rects[0].contains(pos));
+    assert_eq!(ctx.layer_id_at(pos), Some(field.layer_id), "批注浮签不能挡住查找框");
+    ctx.memory_mut(|m| m.surrender_focus(query));
+    for pressed in [true, false] {
+        render(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    assert!(ctx.memory(|m| m.has_focus(query)));
+    assert!(app.find.open && app.dialogs.note.note_edit.is_none());
+    assert_eq!(app.wb.sheet(0).notes.get(&key).unwrap().text, "Visible note");
+}
+
+#[test]
 fn comment_callout_close_button_hides_display_without_deleting() {
     use sheetcore::model::CellRef;
     use sheetcore::notes::{new_ooxml_guid, Note, ThreadEntry, ThreadedComment};

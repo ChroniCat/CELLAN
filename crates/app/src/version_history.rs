@@ -49,71 +49,6 @@ fn format_snapshot_size(bytes: u64) -> String {
     }
 }
 
-fn compact_history_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    subtle: bool,
-    active: bool,
-) -> egui::Response {
-    let pal = crate::theme::palette();
-    let font = if active {
-        crate::ui_kit::medium_in(ui.ctx(), crate::ui_kit::T_BODY)
-    } else {
-        egui::FontId::proportional(crate::ui_kit::T_BODY)
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::Vec2::new((galley.size().x + 20.0).max(58.0), 26.0),
-        egui::Sense::click(),
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let hov_t = crate::ui_kit::anim_hover(ui.ctx(), resp.id.with("vh_btn"), resp.hovered());
-    let (fill, border, ink) = if active {
-        (
-            crate::ui_kit::lerp_color(pal.accent_tint, pal.hover, hov_t * 0.4),
-            pal.accent,
-            pal.accent,
-        )
-    } else if subtle {
-        (
-            if resp.is_pointer_button_down_on() {
-                pal.pressed
-            } else {
-                crate::ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hov_t)
-            },
-            crate::ui_kit::lerp_color(pal.chrome_separator(), pal.card_border, hov_t),
-            crate::ui_kit::lerp_color(pal.text_weak, pal.text, hov_t),
-        )
-    } else {
-        (
-            if resp.is_pointer_button_down_on() {
-                pal.pressed
-            } else {
-                crate::ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
-            },
-            crate::ui_kit::lerp_color(pal.card_border, pal.accent, hov_t * 0.7),
-            pal.text,
-        )
-    };
-    ui.painter().rect(
-        rect,
-        5.0,
-        fill,
-        egui::Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    let pos = egui::Align2::CENTER_CENTER
-        .anchor_size(rect.center(), galley.size())
-        .min;
-    ui.painter().galley_with_override_text_color(pos, galley, ink);
-    crate::ui_kit::focus_ring(ui, &resp, rect, 5.0);
-    resp
-}
-
 impl HistoryPanel {
     fn background(
         &mut self,
@@ -280,16 +215,7 @@ impl HistoryPanel {
         let count_pill = (!self.versions.is_empty()).then(|| format!("{} 版", self.versions.len()));
 
         crate::ui_kit::side_panel_card("workbook_version_history", 352.0, 286.0..=520.0)
-            .outer_margin(egui::Margin {
-                left: 6,
-                right: 8,
-                top: 6,
-                bottom: 6,
-            })
-            .inner_margin(egui::Margin::ZERO)
-            .fill(pal.surface_subtle())
-            .with_shadow(true)
-            .lock_height(true)
+            .with_header()
             .show(ctx, |ui, _inner_w| {
                 let panel_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -321,19 +247,10 @@ impl HistoryPanel {
                     },
                 );
 
-                let body_rect = egui::Rect::from_min_max(
-                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                let Some(mut body_ui) = crate::ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
                     return;
-                }
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                };
+                let body_rect = body_ui.max_rect();
 
                 egui::ScrollArea::vertical()
                     .id_salt("version_history_body_scroll")
@@ -444,7 +361,7 @@ impl HistoryPanel {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
                                                         let text_w =
-                                                            (ui.available_width() - 24.0).max(40.0);
+                                                            (ui.available_width() - 30.0).max(40.0);
                                                         ui.allocate_ui_with_layout(
                                                             egui::Vec2::new(text_w, 0.0),
                                                             egui::Layout::top_down(
@@ -468,33 +385,8 @@ impl HistoryPanel {
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                let (xr, xresp) =
-                                                                    ui.allocate_exact_size(
-                                                                        egui::Vec2::splat(18.0),
-                                                                        egui::Sense::click(),
-                                                                    );
-                                                                if xresp.hovered() {
-                                                                    ui.ctx().set_cursor_icon(
-                                                                        egui::CursorIcon::PointingHand,
-                                                                    );
-                                                                    ui.painter().rect_filled(
-                                                                        xr,
-                                                                        4.0,
-                                                                        msg_fg.gamma_multiply(0.14),
-                                                                    );
-                                                                }
-                                                                crate::ui_icons::draw_mono(
-                                                                    ui.painter(),
-                                                                    xr.shrink(2.0),
-                                                                    crate::ui_icons::Icon::Close,
-                                                                    msg_fg,
-                                                                );
-                                                                if xresp
-                                                                    .on_hover_text("关闭提示")
-                                                                    .clicked()
-                                                                {
-                                                                    dismiss_msg = true;
-                                                                }
+                                                        dismiss_msg = crate::ui_kit::close_icon_button(ui, "关闭提示")
+                                                            .clicked();
                                                             },
                                                         );
                                                     });
@@ -529,21 +421,11 @@ impl HistoryPanel {
                                                 pw,
                                                 "输入工作簿密码",
                                             );
-                                            let ime_composing = ctx.input(|i| {
-                                                i.events.iter().any(|e| {
-                                                    matches!(
-                                                        e,
-                                                        egui::Event::Ime(
-                                                            egui::ImeEvent::Preedit(s)
-                                                        ) if !s.is_empty()
-                                                    )
-                                                })
-                                            });
-                                            if compact_history_button(ui, "解密预览", false, true)
-                                                .clicked()
-                                                || (!ime_composing
-                                                    && r.lost_focus()
-                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                            let submitted = crate::ui_kit::text_edit_enter_submitted(ui, &r);
+                                            if (crate::ui_kit::compact_primary_button(ui, "解密预览").clicked()
+                                                || submitted)
+                                                && !close_panel
+                                                && !refresh
                                             {
                                                 preview = Some((
                                                     version.clone(),
@@ -718,11 +600,8 @@ impl HistoryPanel {
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                                        if compact_history_button(
-                                                            ui,
-                                                            "预览",
-                                                            false,
-                                                            is_previewing,
+                                                        if crate::ui_kit::compact_toggle_button(
+                                                            ui, "预览", is_previewing,
                                                         )
                                                         .clicked()
                                                         {
@@ -730,12 +609,7 @@ impl HistoryPanel {
                                                                 Some((version.clone(), None));
                                                             self.password = None;
                                                         }
-                                                        if compact_history_button(
-                                                            ui,
-                                                            "另存为",
-                                                            true,
-                                                            false,
-                                                        )
+                                                        if crate::ui_kit::compact_button(ui, "另存为")
                                                         .on_hover_text(
                                                             "将该历史快照另存为独立工作簿副本",
                                                         )
@@ -815,6 +689,9 @@ impl HistoryPanel {
                             });
                     });
             });
+        if close_panel {
+            return true;
+        }
         if refresh {
             let src = self.source.clone();
             let _ = self.begin_load(ctx, &src);
@@ -841,7 +718,7 @@ impl HistoryPanel {
                 });
             }
         }
-        close_panel
+        false
     }
 }
 

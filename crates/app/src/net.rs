@@ -12776,7 +12776,7 @@ fn join_session(
 }
 
 #[cfg(test)]
-pub(crate) use tests::host_for_test;
+pub(crate) use tests::{host_for_test, host_with_legacy_peer_for_test};
 
 #[cfg(test)]
 mod tests {
@@ -12834,6 +12834,20 @@ mod tests {
         let net = super::host_on(listener, site, name.into(), doc.into(), password.into())
             .expect("在已绑定 listener 上起宿主");
         (net, port)
+    }
+
+    /// 保持旧版成员在线，使主持人按实际协商结果使用兼容的结构操作。
+    pub(crate) struct LegacyPeerGuard {
+        _peer: thread_compat_tests::LegacyPeer,
+    }
+
+    pub(crate) fn host_with_legacy_peer_for_test() -> (Net, LegacyPeerGuard) {
+        let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
+        let (peer, welcome) = thread_compat_tests::LegacyPeer::handshake(port, 2, "", 0);
+        assert_eq!(welcome["t"], "Welcome", "{welcome}");
+        assert!(wait_for(&host, 5, |ev| matches!(ev, NetEvent::PeerJoined(2, ..))));
+        assert!(!host.supports_peer_eq_meta());
+        (host, LegacyPeerGuard { _peer: peer })
     }
 
     #[test]

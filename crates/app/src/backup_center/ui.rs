@@ -276,51 +276,6 @@ fn trigger_badge_colors(trigger: SnapshotTriggerKind, pal: ThemePalette) -> (Col
     }
 }
 
-/// 24pt 紧凑强调操作按钮（用于卡片内部主动作，不截获全局模态 Enter 键）。
-fn compact_accent_button(ui: &mut egui::Ui, label: &str) -> Response {
-    let pal = theme::palette();
-    let enabled = ui.is_enabled();
-    let fg = if enabled { pal.on_accent() } else { pal.text };
-    let resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
-            let w = &mut ui.visuals_mut().widgets;
-            w.inactive.weak_bg_fill = pal.accent;
-            w.inactive.bg_fill = pal.accent;
-            w.inactive.bg_stroke = Stroke::NONE;
-            w.hovered.weak_bg_fill = pal.accent_hover;
-            w.hovered.bg_fill = pal.accent_hover;
-            w.hovered.bg_stroke = Stroke::NONE;
-            w.active.weak_bg_fill = pal.accent_hover;
-            w.active.bg_fill = pal.accent_hover;
-            w.active.bg_stroke = Stroke::NONE;
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .font(ui_kit::medium_in(ui.ctx(), tokens::text::SMALL))
-                    .color(fg),
-            )
-            .corner_radius(5.0)
-            .min_size(Vec2::new(0.0, 24.0));
-            let btn = if enabled {
-                btn
-            } else {
-                btn.fill(pal.page_bg)
-                    .stroke(Stroke::new(tokens::stroke::HAIR, pal.card_border))
-            };
-            ui.add(btn)
-        })
-        .inner;
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            resp.rect.expand(1.5),
-            6.5,
-            Stroke::new(tokens::stroke::FOCUS, pal.accent),
-            egui::StrokeKind::Outside,
-        );
-    }
-    resp
-}
-
 // ============================================================================
 // 标签页 1：当前文档
 // ============================================================================
@@ -365,7 +320,7 @@ fn render_current_doc_tab(
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if compact_accent_button(ui, "查看全部备份").clicked() {
+                    if ui_kit::compact_primary_button(ui, "查看全部备份").clicked() {
                         ui_state.active_tab = BackupCenterTab::AllBackups;
                         ui_state.clear_on_tab_switch();
                         actions.push(BackupCenterAction::SelectTab(BackupCenterTab::AllBackups));
@@ -1276,7 +1231,7 @@ fn render_snapshot_detail_pane(
                     // 1. 新标签打开副本
                     let open_copy_resp = ui
                         .add_enabled_ui(!snap.corrupted, |ui| {
-                            compact_accent_button(ui, "新标签打开副本")
+                            ui_kit::compact_primary_button(ui, "新标签打开副本")
                         })
                         .inner
                         .on_hover_text("以未保存副本形式在新标签页打开此快照，不影响当前原文件")
@@ -1412,7 +1367,7 @@ fn render_snapshot_detail_pane(
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if compact_accent_button(ui, "确认恢复").clicked() {
+                                if ui_kit::compact_primary_button(ui, "确认恢复").clicked() {
                                     ui_state.confirm_restore_snap = None;
                                     actions.push(BackupCenterAction::RestoreToCurrentDoc {
                                         doc_id: snap.doc_id.clone(),
@@ -1567,7 +1522,7 @@ fn render_preview_section(
                         })
                         .inner;
                     let enter = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
-                    if enter || compact_accent_button(ui, "解密预览").clicked() {
+                    if enter || ui_kit::compact_primary_button(ui, "解密预览").clicked() {
                         let pw = std::mem::take(&mut ui_state.preview_password);
                         actions.push(BackupCenterAction::RequestPreview {
                             doc_id: snap.doc_id.clone(),
@@ -1991,7 +1946,7 @@ fn render_crash_draft_card(
                                 })
                                 .inner;
                             let enter = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
-                            if enter || compact_accent_button(ui, "确认恢复").clicked() {
+                            if enter || ui_kit::compact_primary_button(ui, "确认恢复").clicked() {
                                 let pw = std::mem::take(&mut ui_state.crash_password);
                                 ui_state.crash_password_token = None;
                                 actions.push(BackupCenterAction::RecoverCrashDraft {
@@ -2010,7 +1965,7 @@ fn render_crash_draft_card(
             // 操作按钮栏
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(tokens::space::M, tokens::space::XS);
-                if compact_accent_button(ui, "恢复为新标签").clicked() {
+                if ui_kit::compact_primary_button(ui, "恢复为新标签").clicked() {
                     ui_state.clear_confirmations();
                     if draft.is_encrypted {
                         if asking_pw && !ui_state.crash_password.is_empty() {
@@ -2472,7 +2427,7 @@ fn render_storage_stats_card(
                             .size(tokens::text::BODY)
                             .color(pal.warn_fg),
                         );
-                        if compact_accent_button(ui, "确认清理").clicked() {
+                        if ui_kit::compact_primary_button(ui, "确认清理").clicked() {
                             ui_state.confirm_cleanup_expired = false;
                             actions.push(BackupCenterAction::CleanupExpired);
                         }

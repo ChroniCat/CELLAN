@@ -823,20 +823,13 @@ impl Board {
             ui.horizontal(|ui| {
                 ui.strong(&p.stage);
                 if let Some((paused, requested)) = pause {
-                    if paused && ui.small_button("继续").clicked() {
+                    if paused && crate::ui_kit::small_action(ui, "继续").clicked() {
                         action = Some(Action::Continue);
                     }
                     if !paused
-                        && ui
-                            .add_enabled(
-                                !requested,
-                                egui::Button::new(if requested {
-                                    "本批后暂停"
-                                } else {
-                                    "暂停"
-                                })
-                                .small(),
-                            )
+                        && ui.add_enabled_ui(!requested, |ui| {
+                            crate::ui_kit::small_action(ui, if requested { "本批后暂停" } else { "暂停" })
+                        }).inner
                             .clicked()
                     {
                         action = Some(Action::Pause);
@@ -852,19 +845,11 @@ impl Board {
             } else {
                 format!(" · {} / 约 {} 批", p.batches, p.planned)
             };
-            ui.add(
-                egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32)
-                    .desired_width(ui.available_width())
-                    .desired_height(17.)
-                    .text(format!(
-                        "已运行 {} / {} {} · 剩余 {}{}",
-                        p.done,
-                        p.total,
-                        p.unit,
-                        p.total.saturating_sub(p.done),
-                        suffix
-                    )),
+            let progress = format!(
+                "已运行 {} / {} {} · 剩余 {}{}",
+                p.done, p.total, p.unit, p.total.saturating_sub(p.done), suffix
             );
+            crate::ui_kit::progress_bar(ui, p.done as f32 / p.total.max(1) as f32, &progress);
             if !p.detail.is_empty() {
                 ui.add(
                     egui::Label::new(
@@ -910,24 +895,21 @@ impl Board {
             }
             ui.horizontal(|ui| {
                 if self.discard {
-                    if ui.small_button("确认移除进度").clicked() {
+                    if crate::ui_kit::small_action(ui, "确认移除进度").clicked() {
                         action = Some(Action::Discard);
                     }
-                    if ui.small_button("返回").clicked() {
+                    if crate::ui_kit::small_action(ui, "返回").clicked() {
                         self.discard = false;
                     }
                 } else {
-                    if ui
-                        .add_enabled(
-                            !t.uncertain_export && self.digest.is_none(),
-                            egui::Button::new("核对并恢复…").small(),
-                        )
+                    if ui.add_enabled_ui(!t.uncertain_export && self.digest.is_none(), |ui| {
+                        crate::ui_kit::small_action(ui, "核对并恢复…")
+                    }).inner
                         .clicked()
                     {
                         action = Some(Action::Recover);
                     }
-                    if ui
-                        .small_button("移除进度…")
+                    if crate::ui_kit::small_action(ui, "移除进度…")
                         .on_hover_text("仅移除本机记录，保留工作簿和所有导出文件")
                         .clicked()
                     {

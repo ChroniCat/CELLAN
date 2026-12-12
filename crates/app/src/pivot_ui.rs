@@ -4434,16 +4434,7 @@ impl SheetApp {
 
         let default_w = if self.pivot_ui.sidebar_layout == 1 { 420.0 } else { 326.0 };
         ui_kit::side_panel_card("pivot_field_sidebar", default_w, 240.0..=560.0)
-            .outer_margin(egui::Margin {
-                left: 6,
-                right: 8,
-                top: 6,
-                bottom: 6,
-            })
-            .inner_margin(egui::Margin::ZERO)
-            .fill(pal.surface_subtle())
-            .with_shadow(true)
-            .lock_height(true)
+            .with_header()
             .show(ctx, |ui, _inner_w| {
                 // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
                 ui.style_mut().interaction.selectable_labels = false;
@@ -4725,17 +4716,8 @@ impl SheetApp {
                     ui_kit::clear_popup_dismiss_pass(ui.ctx(), layout_menu_pass);
                 }
 
-                let body_rect = Rect::from_min_max(
-                    Pos2::new(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() > 20.0 && body_rect.height() > 20.0 {
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                if let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) {
+                    let body_rect = body_ui.max_rect();
                 let inner_w = (body_rect.width() - 20.0).max(160.0);
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(10, 8))
@@ -4825,13 +4807,14 @@ impl SheetApp {
                                 ui.set_width(inner_w);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if !self.pivot_ui.field_search.is_empty()
-                                        && ui_kit::compact_button(ui, "×").clicked()
+                                        && ui_kit::close_icon_button(ui, crate::i18n::pick("清空搜索", "Clear search")).clicked()
                                     {
                                         self.pivot_ui.field_search.clear();
                                     }
                                     let edit_w = ui.available_width().max(60.0);
-                                    let _ = ui_kit::singleline_edit(
-                                        ui,
+                                    let edit_id = ui.make_persistent_id("pivot_field_search");
+                                    let _ = ui_kit::singleline_edit_with_id(
+                                        ui, edit_id,
                                         &mut self.pivot_ui.field_search,
                                         |te| {
                                             te.desired_width(edit_w)
@@ -5398,9 +5381,9 @@ impl SheetApp {
                                         *placement = Some((payload.clone(), zone, None));
                                     }
                                     if checked
-                                        && ui
-                                            .button(crate::i18n::pick("移除字段", "Remove Field"))
-                                            .clicked()
+                                        && ui_kit::popup_item(
+                                            ui, crate::i18n::pick("移除字段", "Remove Field"), true, 0.0,
+                                        ).clicked()
                                     {
                                         checked = false;
                                         toggle = true;
@@ -5526,22 +5509,16 @@ impl SheetApp {
                                     *open_calc_field = true;
                                 }
                                 lbl.context_menu(|ui| {
-                                    if ui
-                                        .button(crate::i18n::pick(
-                                            "编辑计算字段…",
-                                            "Edit Calculated Field…",
-                                        ))
-                                        .clicked()
+                                    if ui_kit::popup_item(
+                                        ui, crate::i18n::pick("编辑计算字段…", "Edit Calculated Field…"), true, 0.0,
+                                    ).clicked()
                                     {
                                         *open_calc_field = true;
                                         ui.close_menu();
                                     }
-                                    if ui
-                                        .button(crate::i18n::pick(
-                                            "删除计算字段",
-                                            "Delete Calculated Field",
-                                        ))
-                                        .clicked()
+                                    if ui_kit::popup_item(
+                                        ui, crate::i18n::pick("删除计算字段", "Delete Calculated Field"), true, 0.0,
+                                    ).clicked()
                                     {
                                         remove_cf = Some(ci);
                                         ui.close_menu();
@@ -6536,11 +6513,11 @@ impl SheetApp {
                                     if let Some(code) = picked_fmt {
                                         *fmt_draft = code;
                                     }
-                                    if ui
-                                        .selectable_label(
-                                            self.pivot_ui.val_fmt_picker_open,
-                                            crate::i18n::pick("数字格式…", "Number Format…"),
-                                        )
+                                    if ui_kit::selectable_item(
+                                        ui,
+                                        self.pivot_ui.val_fmt_picker_open,
+                                        crate::i18n::pick("数字格式…", "Number Format…"),
+                                    )
                                         .on_hover_text(crate::i18n::pick(
                                             "展开分类、小数位、千分位与货币符号可视化格式面板",
                                             "Show visual format builder for category, decimals, separators, and currency symbols",
@@ -6593,7 +6570,7 @@ impl SheetApp {
                                                 ("负红千分位", "Red Negatives", "#,##0.00;[Red]-#,##0.00"),
                                             ] {
                                                 let cat_lbl = if en { en_lbl } else { zh_lbl };
-                                                if ui.selectable_label(fmt_draft == code, cat_lbl).clicked() {
+                                                if ui_kit::selectable_item(ui, fmt_draft == code, cat_lbl).clicked() {
                                                     *fmt_draft = code.to_string();
                                                 }
                                             }
@@ -8616,9 +8593,8 @@ impl SheetApp {
                         .fixed_pos(ptr + Vec2::new(14.0, 16.0))
                         .interactable(false)
                         .show(ui.ctx(), |ui| {
-                            egui::Frame::popup(ui.style())
+                            ui_kit::popup_frame(ui.style())
                                 .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0_f32, pal.card_border))
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new(tip).size(11.0).color(pal.text));

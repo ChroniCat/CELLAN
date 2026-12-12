@@ -1570,7 +1570,7 @@ impl SheetApp {
                     egui::popup_below_widget(ui, id, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                         let selected = table.totals_fns.get((self.sel.1 - table.range.1) as usize).map(String::as_str).unwrap_or("none");
                         for &(name, label) in sheetcore::table::TOTALS_FN_OPTIONS {
-                            if ui.selectable_label(selected == name, label).clicked() {
+                            if crate::ui_kit::selectable_item(ui, selected == name, label).clicked() {
                                 self.set_table_totals_fn(name);
                                 ui.close_menu();
                             }

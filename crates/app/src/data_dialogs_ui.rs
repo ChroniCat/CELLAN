@@ -759,9 +759,7 @@ pub(crate) fn show_data_dialog(
                                                 level + 1
                                             )
                                         };
-                                        let button = ui
-                                            .add_sized([27., 25.], egui::Button::new("").selected(active))
-                                            .on_hover_text(tip);
+                                        let button = ui_kit::icon_option(ui, [27., 25.], active, &tip);
                                         icons::draw_icon(ui.painter(), button.rect, &mark);
                                         if button.clicked() {
                                             dlg.sort_icon = Some((set, level));

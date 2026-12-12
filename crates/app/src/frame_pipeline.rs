@@ -3015,35 +3015,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(10.0);
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .add_sized(
-                                [76.0, 24.0],
-                                egui::Button::new(
-                                    egui::RichText::new("暂不提示")
-                                        .size(12.0)
-                                        .color(fw_pal.text),
-                                )
-                                .fill(fw_pal.card_bg)
-                                .stroke(Stroke::new(1.0_f32, fw_pal.card_border))
-                                .corner_radius(5.0),
-                            )
-                            .clicked()
+                        if ui_kit::compact_button(ui, "暂不提示").clicked()
                         {
                             host.ctx_mut().doc.collab.fw_blocked_peer = None;
                         }
-                        if ui
-                            .add_sized(
-                                [124.0, 24.0],
-                                egui::Button::new(
-                                    egui::RichText::new("一键放行协作端口")
-                                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                                        .color(fw_pal.on_accent()),
-                                )
-                                .fill(fw_pal.accent)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(5.0),
-                            )
-                            .clicked()
+                        if ui_kit::compact_primary_button(ui, "一键放行协作端口").clicked()
                         {
                             host.open_firewall_port();
                         }
@@ -3174,18 +3150,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 );
                 let nb_resp = {
                     let st = host.ctx_mut();
-                    let mut resp = child.add_sized(
-                        Vec2::new(inner.width(), 20.0),
-                        egui::TextEdit::singleline(&mut st.editor.name_buf).frame(false),
-                    );
-                    ui_kit::text_edit_context_menu(
-                        &mut child,
-                        &mut resp,
-                        &mut st.editor.name_buf,
-                        false,
-                        false,
-                    );
-                    resp
+                    ui_kit::EditField::new(child.next_auto_id())
+                        .sized(Vec2::new(inner.width(), 20.0))
+                        .show(&mut child, &mut st.editor.name_buf, |edit| edit.frame(false))
                 };
                 // UI-24.2：名称框在 UIA 里要有名字（否则只念「编辑 A1」）
                 let _ = ui.ctx().accesskit_node_builder(nb_resp.id, |node| {
@@ -3201,14 +3168,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     sync_text_edit_cursor(ui.ctx(), nb_resp.id, (0, len));
                 }
                 if nb_resp.lost_focus() && !ui_kit::text_edit_context_menu_open(ui.ctx(), nb_resp.id) {
-                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     host.ctx_mut().editor.name_edit = false;
-                    if enter {
-                        // 名称框的回车已经用于定位；不能让同一个 Enter 再被
-                        // 网格 handle_keys 当成“下移一格”。
-                        ctx.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                        });
+                    if ui_kit::text_edit_enter_submitted(ui, &nb_resp) {
                         host.goto_name();
                     }
                 }
@@ -3681,11 +3642,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         // 编辑栏获得焦点：补齐 IME 组字态、Alt+Enter 换行、Tab 提交、Esc 分级关闭与方向键点选引用
                         host.ensure_recent_fns();
                         let fx_id = egui::Id::new("fx_edit");
+                        let menu_open = ui_kit::text_edit_context_menu_open(ui.ctx(), fx_id);
                         let ime_active = host
                             .ctx_mut()
                             .editing
                             .as_mut()
                             .is_some_and(|ed| ed.guard_ime_keys(ui.ctx()));
+                        let keys_blocked = ime_active || menu_open;
                         let (alt_enter, shift, ctrl) = ui.input(|i| {
                             (
                                 i.modifiers.alt && i.key_pressed(Key::Enter),
@@ -3717,7 +3680,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let mut pick = None;
                         let mut help_dismissed_now = false;
                         let tab_pressed_before_help = ui.ctx().input(|i| i.key_pressed(Key::Tab));
-                        if show_suggestions0 && !ime_active {
+                        if show_suggestions0 && !keys_blocked {
                             if let (Some(h), Some(ed)) = (&help0, host.ctx_mut().editing.as_mut()) {
                                 match formula_help_keys_ext(ui.ctx(), h, &mut ed.complete_idx) {
                                     FormulaHelpKeyOutcome::Accept(idx) => {
@@ -3750,7 +3713,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         }
                         // 公式编辑栏方向键点选引用（在 TextEdit 消费方向键前拦截）
                         let mut arrow_pointed = false;
-                        if !show_suggestions0 && !ime_active {
+                        if !show_suggestions0 && !keys_blocked {
                             let arrow = ui.ctx().input(|i| {
                                 if i.key_pressed(Key::ArrowDown) {
                                     Some((1i32, 0i32))
@@ -3794,7 +3757,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             }
                         }
                         // Alt+Enter：在光标处插入换行（经 RunBuffer 同步富文本边界）并自动展开多行编辑栏
-                        if alt_enter && !ime_active {
+                        if alt_enter && !keys_blocked {
                             let mut expanded_now = false;
                             {
                                 let st = host.ctx_mut();
@@ -3844,7 +3807,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             }
                             EditState::strip_ime_enabled_on_first_focus(ui.ctx(), fx_id);
                             // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
-                            let smart = if !picked && !ime_active {
+                            let smart = if !picked && !keys_blocked {
                                 if let Some(ed) = st.editing.as_mut() {
                                     if ed.buf.starts_with('=')
                                         && ui.ctx().memory(|m| m.has_focus(fx_id))
@@ -3942,7 +3905,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     };
                                 let mut buffer =
                                     rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
-                                let mut te = if use_multiline {
+                                let te = if use_multiline {
                                     let edit_wrap_w =
                                         fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w);
                                     let min_h = (ed_rect.height() - 4.0).max(20.0);
@@ -3952,37 +3915,25 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         .auto_shrink([false, false])
                                         .show(&mut child, |ui| {
                                             let avail_w = ui.available_width().max(40.0);
-                                            ui.add(
-                                                egui::TextEdit::multiline(&mut buffer)
-                                                    .id(fx_id)
-                                                    .frame(false)
-                                                    .desired_width(edit_wrap_w)
-                                                    .min_size(Vec2::new(avail_w, min_h))
-                                                    .desired_rows(3)
-                                                    .return_key(Some(egui::KeyboardShortcut::new(
-                                                        egui::Modifiers::ALT,
-                                                        Key::Enter,
-                                                    )))
-                                                    .layouter(&mut layouter),
-                                            )
+                                            ui_kit::multiline_edit_with_id_layouter_output(
+                                                ui, fx_id, &mut buffer, &mut layouter, |edit| {
+                                                    edit.frame(false)
+                                                        .desired_width(edit_wrap_w)
+                                                        .min_size(Vec2::new(avail_w, min_h))
+                                                        .desired_rows(3)
+                                                        .return_key(Some(egui::KeyboardShortcut::new(
+                                                            egui::Modifiers::ALT, Key::Enter,
+                                                        )))
+                                                },
+                                            ).response
                                         })
                                         .inner
                                 } else {
-                                    child.add_sized(
-                                        Vec2::new((ed_rect.width() - 8.0).max(40.0), 24.0),
-                                        egui::TextEdit::singleline(&mut buffer)
-                                            .id(fx_id)
-                                            .frame(false)
-                                            .layouter(&mut layouter),
-                                    )
+                                    ui_kit::EditField::new(fx_id)
+                                        .sized(Vec2::new((ed_rect.width() - 8.0).max(40.0), 24.0))
+                                        .output(&mut child, &mut buffer, Some(&mut layouter), |edit| edit.frame(false))
+                                        .response
                                 };
-                                ui_kit::text_edit_context_menu(
-                                    &mut child,
-                                    &mut te,
-                                    &mut buffer,
-                                    use_multiline,
-                                    false,
-                                );
                                 ed.selection_format_ui(ui.ctx(), &te);
                                 // UI-24.2：编辑栏在 UIA 里要有名字（值本身由 TextEdit 的 Value 给出）
                                 let _ = ui.ctx().accesskit_node_builder(te.id, |node| {
@@ -4060,13 +4011,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     ed.focus_requested = picked && tab_pressed_before_help;
                                 }
                                 // 锁定编辑栏输入框的 Tab/方向键/Esc 焦点，防止 egui 在 ↑↓ 选候选/选引用或 Tab 补全时夺走焦点！
-                                if te.has_focus() || ui.ctx().memory(|m| m.has_focus(fx_id)) {
+                                if !menu_open && (te.has_focus() || ui.ctx().memory(|m| m.has_focus(fx_id))) {
                                     ui.ctx().memory_mut(|m| {
                                         m.set_focus_lock_filter(fx_id, FORMULA_EDIT_LOCK_FILTER);
                                     });
                                 }
                                 // 编辑栏键控：仅在非 IME 组字态下响应 Enter / Tab / Escape，并立即消费按键防止同帧 handle_keys 二次触发
-                                if !alt_enter && !ime_active && (te.has_focus() || te.lost_focus())
+                                if !alt_enter && !keys_blocked && (te.has_focus() || te.lost_focus())
                                 {
                                     if !picked && ui.input(|i| i.key_pressed(Key::Enter)) {
                                         if ctrl && shift {
@@ -5075,11 +5026,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 copy_drafts = true;
                             }
                             btn.context_menu(|ui| {
-                                if ui.button("复制冲突草稿 (TSV)").clicked() {
+                                if ui_kit::popup_item(ui, "复制冲突草稿 (TSV)", true, 0.0).clicked() {
                                     copy_drafts = true;
                                     ui.close_menu();
                                 }
-                                if ui.button("清空冲突草稿").clicked() {
+                                if ui_kit::popup_item(ui, "清空冲突草稿", true, 0.0).clicked() {
                                     clear_drafts = true;
                                     ui.close_menu();
                                 }
@@ -5103,13 +5054,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             } else {
                                 status_pal.text
                             };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(txt).size(11.0).color(color),
-                                    )
-                                    .frame(false),
-                                )
+                            if ui_kit::inline_action(ui, egui::RichText::new(txt).size(11.0).color(color))
                                 .on_hover_text(crate::i18n::pick("点击按 F9 重算全部公式", "Click to recalculate all formulas (F9)"))
                                 .clicked()
                             {

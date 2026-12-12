@@ -2135,16 +2135,7 @@ impl SheetApp {
         };
 
         ui_kit::side_panel_card("wps_ai_panel", 376.0, 316.0..=520.0)
-            .outer_margin(egui::Margin {
-                left: 6,
-                right: 8,
-                top: 6,
-                bottom: 6,
-            })
-            .inner_margin(egui::Margin::ZERO)
-            .fill(pal.surface_subtle())
-            .with_shadow(true)
-            .lock_height(true)
+            .with_header()
             .show(ctx, |ui, _inner_w| {
                 let panel_rect = ui.max_rect();
                 self.ai.ai_panel_rect = Some(panel_rect);
@@ -2289,19 +2280,10 @@ impl SheetApp {
                 }
 
                 // 2. 卡片流画布主体区（微灰底布托起纯白卡片流与底部悬浮输入卡片）
-                let body_rect = Rect::from_min_max(
-                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
                     return;
-                }
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                };
+                let body_rect = body_ui.max_rect();
                 body_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 // 2.0 「新对话」防误触轻量确认条（仅在当前存在对话记录时拦截单次点击）

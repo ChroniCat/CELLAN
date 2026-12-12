@@ -248,59 +248,73 @@ fn render_join_error_alert(ui: &mut egui::Ui, pal: &theme::ThemePalette, msg: &s
         });
 }
 
-fn danger_button(ui: &mut egui::Ui, label: &str, solid: bool) -> egui::Response {
-    let pal = theme::palette();
-    let resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
-            let w = &mut ui.visuals_mut().widgets;
-            if solid {
-                let bg_idle = pal.err_fg;
-                let bg_hov = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.14);
-                let bg_act = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.24);
-                w.inactive.weak_bg_fill = bg_idle;
-                w.inactive.bg_fill = bg_idle;
-                w.inactive.bg_stroke = Stroke::NONE;
-                w.hovered.weak_bg_fill = bg_hov;
-                w.hovered.bg_fill = bg_hov;
-                w.hovered.bg_stroke = Stroke::NONE;
-                w.active.weak_bg_fill = bg_act;
-                w.active.bg_fill = bg_act;
-                w.active.bg_stroke = Stroke::NONE;
-                let btn = egui::Button::new(
-                    egui::RichText::new(label)
-                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                        .color(pal.on_err()),
-                )
-                .corner_radius(6.0)
-                .min_size(Vec2::new(96.0, 32.0));
-                ui.add(btn)
-            } else {
-                w.inactive.weak_bg_fill = pal.err_bg;
-                w.inactive.bg_fill = pal.err_bg;
-                w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.err_border());
-                w.hovered.weak_bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.12);
-                w.hovered.bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.12);
-                w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.err_fg);
-                w.active.weak_bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.22);
-                w.active.bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.22);
-                w.active.bg_stroke = Stroke::new(1.0_f32, pal.err_fg);
-                let btn = egui::Button::new(
-                    egui::RichText::new(label)
-                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                        .color(pal.err_fg),
-                )
-                .corner_radius(6.0)
-                .min_size(Vec2::new(84.0, 32.0));
-                ui.add(btn)
-            }
-        })
-        .inner;
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+struct JoinFieldsResponse {
+    changed: bool,
+    can_join: bool,
+    enter: bool,
+}
+
+impl JoinFieldsResponse {
+    fn join_button(&self, ui: &mut egui::Ui, label: &str) -> bool {
+        let button = ui
+            .add_enabled_ui(self.can_join, |ui| ui_kit::secondary_button(ui, label))
+            .inner
+            .on_disabled_hover_text(crate::i18n::pick(
+                "请先输入有效的共享链接或地址",
+                "Enter a valid share link or address first",
+            ));
+        button.enabled() && (button.clicked() || self.enter)
     }
-    ui_kit::focus_ring(ui, &resp, resp.rect, 6.0);
-    resp
+}
+
+/// 首页、未共享和已连接三种模式共用输入区。由上层决定加入当前窗口还是新标签。
+fn join_fields(
+    ui: &mut egui::Ui,
+    address: &mut String,
+    passcode: &mut String,
+) -> JoinFieldsResponse {
+    let tr = crate::i18n::pick;
+    let width = ui.available_width().max(200.0);
+    let addr = ui
+        .allocate_ui_with_layout(
+            Vec2::new(width, 34.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui_kit::text_input(
+                    ui,
+                    address,
+                    tr(
+                        "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                        "Paste share link or invite message (or IP:port)",
+                    ),
+                )
+            },
+        )
+        .inner;
+    let submit_addr = ui_kit::text_edit_enter_submitted(ui, &addr);
+    ui.add_space(5.0);
+    let code = ui
+        .allocate_ui_with_layout(
+            Vec2::new(width, 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui_kit::text_input(
+                    ui,
+                    passcode,
+                    tr(
+                        "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
+                        "Passcode (for manual IP:port; leave blank for share link)",
+                    ),
+                )
+            },
+        )
+        .inner;
+    let submit_code = ui_kit::text_edit_enter_submitted(ui, &code);
+    JoinFieldsResponse {
+        changed: addr.changed() || code.changed(),
+        can_join: ui.is_enabled() && !address.trim().is_empty(),
+        enter: submit_addr || submit_code,
+    }
 }
 
 /// 渲染「共享与局域网协作」/「加入局域网协作」窗口并返回待派发动作。
@@ -404,25 +418,26 @@ pub(crate) fn show(
                                         &mut draft,
                                         tr("输入协作显示名", "Enter display name"),
                                     );
-                                    ui_kit::autofocus(ui, &r);
                                     if r.changed() {
                                         err.clear();
                                     }
-                                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                        commit_name = true;
-                                    }
+                                    commit_name = ui_kit::text_edit_enter_submitted(ui, &r);
+                                    ui_kit::autofocus(ui, &r);
                                 },
                             );
-                            if ui.small_button(tr("保存", "Save")).clicked() {
+                            if ui_kit::small_action(ui, tr("保存", "Save")).clicked() {
                                 commit_name = true;
                             }
-                            if ui.small_button(tr("取消", "Cancel")).clicked()
+                            if ui_kit::small_action(ui, tr("取消", "Cancel")).clicked()
                                 || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
                             {
                                 cancel_name = true;
                             }
                         });
-                        if commit_name {
+                        if cancel_name {
+                            editing_name = false;
+                            err.clear();
+                        } else if commit_name {
                             let clean = crate::clean_user_name(&draft);
                             if clean.is_empty() {
                                 err = tr("显示名称不能为空", "Display name cannot be empty").into();
@@ -431,9 +446,6 @@ pub(crate) fn show(
                                 editing_name = false;
                                 err.clear();
                             }
-                        } else if cancel_name {
-                            editing_name = false;
-                            err.clear();
                         }
                         if !err.is_empty() {
                             ui.label(egui::RichText::new(&err).size(11.0).color(pal.err_fg));
@@ -461,22 +473,11 @@ pub(crate) fn show(
                             )
                             .on_hover_text(&state.my_name);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let edit_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(tr("修改", "Edit"))
-                                                .size(11.5)
-                                                .color(pal.info_fg),
-                                        )
-                                        .frame(false),
-                                    )
+                                let edit_btn = ui_kit::link_button(ui, tr("修改", "Edit"))
                                     .on_hover_text(tr(
                                         "就地修改你在协作会话与批注中的显示名称",
                                         "Edit your display name for collaboration and comments",
                                     ));
-                                if edit_btn.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
                                 if edit_btn.clicked() {
                                     ctx.data_mut(|d| {
                                         d.insert_temp(edit_name_open_id, true);
@@ -525,50 +526,12 @@ pub(crate) fn show(
                             .color(pal.text_weak),
                         );
                         ui.add_space(8.0);
-                        let w = ui.available_width().max(200.0);
-                        ui.add_enabled_ui(!state.home_joining, |ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(w, 34.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let r = ui_kit::text_input(
-                                        ui,
-                                        state.join_addr,
-                                        tr(
-                                            "粘贴共享链接或邀请消息（也可输入 IP:端口）",
-                                            "Paste share link or invite message (or IP:port)",
-                                        ),
-                                    );
-                                    if r.changed() {
-                                        clear_join_err = true;
-                                    }
-                                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                        do_join = true;
-                                    }
-                                },
-                            );
-                            ui.add_space(5.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(w, 32.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let pr = ui_kit::text_input(
-                                        ui,
-                                        state.join_password,
-                                        tr(
-                                            "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
-                                            "Passcode (for manual IP:port; leave blank for share link)",
-                                        ),
-                                    );
-                                    if pr.changed() {
-                                        clear_join_err = true;
-                                    }
-                                    if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                        do_join = true;
-                                    }
-                                },
-                            );
-                        });
+                        let fields = ui
+                            .add_enabled_ui(!state.home_joining, |ui| {
+                                join_fields(ui, state.join_addr, state.join_password)
+                            })
+                            .inner;
+                        clear_join_err = fields.changed;
                         ui.add_space(8.0);
                         if state.home_joining {
                             ui.horizontal(|ui| {
@@ -592,19 +555,7 @@ pub(crate) fn show(
                                 {
                                     do_paste_join = true;
                                 }
-                                let can_join = !state.join_addr.trim().is_empty();
-                                let join_resp = ui
-                                    .add_enabled_ui(can_join, |ui| {
-                                        ui_kit::secondary_button(ui, tr("加入", "Join"))
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text(tr(
-                                        "请先输入有效的共享链接或地址",
-                                        "Enter a valid share link or address first",
-                                    ));
-                                if join_resp.clicked() {
-                                    do_join = true;
-                                }
+                                do_join = fields.join_button(ui, tr("加入", "Join"));
                             });
                         }
                         if !state.join_err.is_empty() {
@@ -780,48 +731,8 @@ pub(crate) fn show(
                     .color(pal.text_weak),
                 );
                 ui.add_space(5.0);
-                let w = ui.available_width().max(200.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(w, 34.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let r = ui_kit::text_input(
-                            ui,
-                            state.join_addr,
-                            tr(
-                                "粘贴共享链接或邀请消息（也可输入 IP:端口）",
-                                "Paste share link or invite message (or IP:port)",
-                            ),
-                        );
-                        if r.changed() {
-                            clear_join_err = true;
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            do_join = true;
-                        }
-                    },
-                );
-                ui.add_space(5.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(w, 32.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let pr = ui_kit::text_input(
-                            ui,
-                            state.join_password,
-                            tr(
-                                "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
-                                "Passcode (for manual IP:port; leave blank for share link)",
-                            ),
-                        );
-                        if pr.changed() {
-                            clear_join_err = true;
-                        }
-                        if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            do_join = true;
-                        }
-                    },
-                );
+                let fields = join_fields(ui, state.join_addr, state.join_password);
+                clear_join_err = fields.changed;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui_kit::secondary_button(ui, tr("粘贴并加入", "Paste & Join"))
@@ -833,19 +744,7 @@ pub(crate) fn show(
                     {
                         do_paste_join = true;
                     }
-                    let can_join = !state.join_addr.trim().is_empty();
-                    let join_resp = ui
-                        .add_enabled_ui(can_join, |ui| {
-                            ui_kit::secondary_button(ui, tr("加入", "Join"))
-                        })
-                        .inner
-                        .on_disabled_hover_text(tr(
-                            "请先输入有效的共享链接或地址",
-                            "Enter a valid share link or address first",
-                        ));
-                    if join_resp.clicked() {
-                        do_join = true;
-                    }
+                    do_join = fields.join_button(ui, tr("加入", "Join"));
                 });
                 if !state.join_err.is_empty() {
                     ui.add_space(6.0);
@@ -1367,48 +1266,8 @@ pub(crate) fn show(
                         "Join Another Shared Workbook (Opens in New Tab)",
                     ),
                 );
-                let w = ui.available_width().max(200.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(w, 32.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let r = ui_kit::text_input(
-                            ui,
-                            state.join_addr,
-                            tr(
-                                "粘贴共享链接或邀请消息（也可输入 IP:端口）",
-                                "Paste share link or invite message (or IP:port)",
-                            ),
-                        );
-                        if r.changed() {
-                            clear_join_err = true;
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            do_join_new_tab = true;
-                        }
-                    },
-                );
-                ui.add_space(5.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(w, 30.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let pr = ui_kit::text_input(
-                            ui,
-                            state.join_password,
-                            tr(
-                                "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
-                                "Passcode (for manual IP:port; leave blank for share link)",
-                            ),
-                        );
-                        if pr.changed() {
-                            clear_join_err = true;
-                        }
-                        if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            do_join_new_tab = true;
-                        }
-                    },
-                );
+                let fields = join_fields(ui, state.join_addr, state.join_password);
+                clear_join_err = fields.changed;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui_kit::secondary_button(ui, tr("粘贴并在新标签加入", "Paste & Join New Tab"))
@@ -1420,19 +1279,7 @@ pub(crate) fn show(
                     {
                         do_paste_join_new_tab = true;
                     }
-                    let can_join = !state.join_addr.trim().is_empty();
-                    let join_resp = ui
-                        .add_enabled_ui(can_join, |ui| {
-                            ui_kit::secondary_button(ui, tr("在新标签加入", "Join in New Tab"))
-                        })
-                        .inner
-                        .on_disabled_hover_text(tr(
-                            "请先输入有效的共享链接或地址",
-                            "Enter a valid share link or address first",
-                        ));
-                    if join_resp.clicked() {
-                        do_join_new_tab = true;
-                    }
+                    do_join_new_tab = fields.join_button(ui, tr("在新标签加入", "Join in New Tab"));
                 });
                 if !state.join_err.is_empty() {
                     ui.add_space(6.0);
@@ -1459,7 +1306,7 @@ pub(crate) fn show(
                             if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
                             }
-                            if danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
+                            if ui_kit::danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
                             {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
                                 do_leave = true;
@@ -1473,7 +1320,7 @@ pub(crate) fn show(
                                 .color(pal.err_fg),
                             );
                         } else {
-                            if danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked() {
+                            if ui_kit::danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, true));
                             }
                             if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
@@ -1535,7 +1382,7 @@ pub(crate) fn show(
             }
         });
 
-    if let Some(new_name) = update_display_name {
+    if let Some(new_name) = update_display_name.filter(|_| open && !do_close) {
         actions.push(MembersUiAction::UpdateDisplayName(new_name));
     }
     if let Some(status) = copied_status {
@@ -1575,10 +1422,10 @@ pub(crate) fn show(
         }
         *state.open = false;
     }
-    if do_join {
+    if open && !do_paste_join && do_join {
         actions.push(MembersUiAction::JoinShared);
     }
-    if do_join_new_tab {
+    if open && !do_paste_join_new_tab && do_join_new_tab {
         actions.push(MembersUiAction::JoinSharedInNewTab);
     }
     if do_leave {
@@ -1606,6 +1453,90 @@ pub(crate) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_fields_enter_obeys_mode_address_and_pending_connection() {
+        let _env = crate::test_env::TestEnv::new("members-join-fields");
+        for (home, connected, pending, blank, focus_code) in [
+            (true, false, false, false, false),
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (true, false, true, false, true),
+            (false, true, false, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = MembersWindowCtx {
+                open: &mut true,
+                my_name: "Alice".into(),
+                join_addr: &mut "example.invalid:1234".to_string(),
+                join_password: &mut "test-code".to_string(),
+                room_password: &mut String::new(),
+                auto_share: &mut false,
+                has_file_path: true,
+                hosting: false,
+                connected,
+                show_home_join_card: home,
+                home_joining: false,
+                marked: false,
+                auto_net: false,
+                host_addr: None,
+                share_secret: String::new(),
+                current_doc_name: "fixture.xlsx".into(),
+                remote_doc_name: "fixture.xlsx".into(),
+                join_err: String::new(),
+                protocol_notice: None,
+                peers: Vec::new(),
+            };
+            let draw = |state: &mut MembersWindowCtx<'_>, events| {
+                let mut actions = Vec::new();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 1024.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| actions.extend(show(ctx, state)),
+                );
+                (output, actions)
+            };
+            let _ = draw(&mut state, vec![]);
+            let (output, _) = draw(&mut state, vec![]);
+            let target = if focus_code { "test-code" } else { "example.invalid:1234" };
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == target => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("应显示协作地址和口令输入框");
+            for pressed in [true, false] {
+                let _ = draw(&mut state, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(ctx.wants_keyboard_input());
+            // 聚焦后进入连接中或清空地址，键盘提交应遵守按钮的同一可用性。
+            state.home_joining = pending;
+            if blank {
+                *state.join_addr = "   ".into();
+            }
+            let enter = [true, false].map(|pressed| egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            });
+            let (_, actions) = draw(&mut state, enter.to_vec());
+            if pending || blank {
+                assert!(actions.is_empty(), "禁用的加入操作不应触发 {actions:?}");
+            } else {
+                let expected = if connected {
+                    MembersUiAction::JoinSharedInNewTab
+                } else {
+                    MembersUiAction::JoinShared
+                };
+                assert_eq!(actions, vec![expected]);
+                assert!(!ctx.input(|i| i.key_pressed(Key::Enter)));
+            }
+        }
+    }
 
     #[test]
     fn build_peer_rows_prefers_locked_cell_and_falls_back_to_cursor() {
