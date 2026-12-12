@@ -3146,8 +3146,24 @@ impl Drop for BasePackage {
 pub(crate) struct PackageSource {
     pub path: PathBuf,
     pub digest: [u8; 32],
+    // The shared original may have advanced while this client was a guest.
+    // Never label the retained bytes (used for rollback) with this digest.
+    pub delegated: Option<std::sync::Arc<DelegatedPackage>>,
     pub ooxml_template: bool,
     pub preserved: std::sync::Arc<BasePackage>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DelegatedPackage {
+    pub digest: [u8; 32],
+    pub sheets: std::collections::HashMap<u64, (String, crate::store::CellVersion)>,
+    pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+}
+
+impl PackageSource {
+    fn expected_digest(&self) -> [u8; 32] {
+        self.delegated.as_ref().map_or(self.digest, |d| d.digest)
+    }
 }
 
 /// A borrowed save advances the expected disk version. Only adopting its receipt
@@ -3189,7 +3205,7 @@ impl PackageRevision {
     }
 
     pub(crate) fn expected(&self, path: &std::path::Path) -> Option<[u8; 32]> {
-        self.snapshot(Some(path)).map(|source| source.digest)
+        self.snapshot(Some(path)).map(|source| source.expected_digest())
     }
 }
 
@@ -3432,12 +3448,37 @@ pub struct Workbook {
 }
 
 impl Workbook {
-    /// Digest captured by the package writer/loader for this exact path.
+    /// Expected digest from the loader, writer or an accepted shared save.
     /// Skip filesystem alias resolution on the UI thread. A missing or
     /// renamed source cannot serve as an incremental collaboration base.
     pub fn package_digest_for_current_path(&self) -> Option<[u8; 32]> {
         let source = self.package_revision.snapshot(None)?;
-        (self.path.as_ref() == Some(&source.path)).then_some(source.digest)
+        (self.path.as_ref() == Some(&source.path)).then_some(source.expected_digest())
+    }
+
+    /// Called only for a fully acknowledged save of the same shared original.
+    /// The writer will verify and retain the new bytes before using this base.
+    pub fn accept_shared_ooxml_revision(&mut self, revision: crate::sync::OoxmlSaveRevision) -> bool {
+        let mut guard = self.package_revision.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = guard.as_mut() else { return false };
+        if self.path.as_ref() != Some(&source.path)
+            || !source.ooxml_template
+            || self.document_signature_source.is_some()
+            || self.decrypted.is_some() || self.encryption.is_some() || self.office_source.is_some()
+            || self.load_incomplete || source.expected_digest() != revision.previous
+        {
+            return false;
+        }
+        // Names and cell versions belong to the acknowledged snapshot. They
+        // may change again (including a rename or undo) before the next save.
+        source.delegated = Some(std::sync::Arc::new(DelegatedPackage {
+            digest: revision.saved,
+            sheets: self.sheets.iter().map(|s| {
+                (s.identity, (s.name.clone(), s.cell_version().clone()))
+            }).collect(),
+            pivot_shifts: self.pivot_shifts.clone(),
+        }));
+        true
     }
 
     pub fn new_blank() -> Self {

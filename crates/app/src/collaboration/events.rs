@@ -3025,7 +3025,9 @@ impl SheetApp {
                         self.set_status_warn(msg);
                     }
                 }
-                net::NetEvent::Saved { room_id, acked_op_ts, clock, watermark_seq, biff8, ooxml_charts } => {
+                net::NetEvent::Saved {
+                    room_id, acked_op_ts, clock, watermark_seq, biff8, ooxml_charts, ooxml_revision,
+                } => {
                     // 后台标签可能尚在处理旧批次，而读取线程已切换到新房间的水位。
                     let Some(room) = self.net.as_ref().map(|n| n.save_receipt_room()) else { continue };
                     let current = room.lock().unwrap_or_else(|e| e.into_inner());
@@ -3041,12 +3043,26 @@ impl SheetApp {
                         biff8,
                         ooxml_charts,
                     );
-                    // Only an accepted receipt advances our base. Stale or partial
-                    // saves leave the local workbook dirty and its baseline intact.
-                    if dirty && !self.wb.dirty && self.is_shared_client_source()
-                        && let Some(n) = self.net.as_mut()
-                    {
-                        n.remember_saved_inputs(&self.wb);
+                    if self.is_shared_client_source() {
+                        // A save can finish while the guest has newer edits. Keep
+                        // its link, but authorize no write until a later receipt
+                        // actually covers the document. Never span rooms.
+                        if let Some(mut revision) = ooxml_revision {
+                            if let Some((room, pending)) = &self.doc.collab.pending_ooxml
+                                && *room == room_id && pending.saved == revision.previous
+                            {
+                                revision.previous = pending.previous;
+                            }
+                            if dirty && !self.wb.dirty {
+                                self.doc.collab.pending_ooxml = None;
+                                self.wb.accept_shared_ooxml_revision(revision);
+                            } else if self.wb.package_digest_for_current_path() == Some(revision.previous) {
+                                self.doc.collab.pending_ooxml = Some((room_id, revision));
+                            }
+                        }
+                        if dirty && !self.wb.dirty && let Some(n) = self.net.as_mut() {
+                            n.remember_saved_inputs(&self.wb);
+                        }
                     }
                 }
                 net::NetEvent::PeerAuditIdentity { site, author } => {

@@ -8,6 +8,119 @@ fn number(value: f64) -> Cell {
 }
 
 #[test]
+fn shared_save_restores_deleted_sheet_without_reusing_its_old_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.xlsx");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, number(17.0));
+    book.sheets.push(Sheet::new("Survivor"));
+    book.sheets[1].set(0, 0, number(29.0));
+    xlsx::save_atomic(&path, &book).unwrap();
+    let mut guest = xlsx::load(&path).unwrap();
+    let mut host = xlsx::load(&path).unwrap();
+    let previous = guest.package_digest_for_current_path().unwrap();
+    let restored = guest.sheets.remove(0);
+    host.sheets.remove(0);
+    let receipt = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    receipt.adopt_document(&mut host, &path, true);
+    let saved = host.package_digest_for_current_path().unwrap();
+    assert!(guest.accept_shared_ooxml_revision(sheetcore::sync::OoxmlSaveRevision {
+        previous, saved,
+    }));
+    guest.sheets.insert(0, restored);
+    xlsx::save_atomic_with_receipt(&path, &guest).unwrap();
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheets.len(), 2);
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(17.0));
+    assert_eq!(reopened.sheets[1].name, "Survivor");
+    assert_eq!(reopened.sheets[1].value(0, 0), Value::Number(29.0));
+}
+
+#[test]
+fn delegated_large_sheet_keeps_saved_freeze_after_rename_and_new_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.xlsx");
+    let mut book = Workbook::new_blank();
+    for row in 0..33_000 {
+        book.sheets[0].set(row, 0, number(row as f64));
+    }
+    xlsx::save_atomic(&path, &book).unwrap();
+    let mut guest = xlsx::load(&path).unwrap();
+    let mut host = xlsx::load(&path).unwrap();
+    let previous = guest.package_digest_for_current_path().unwrap();
+    for wb in [&mut host, &mut guest] {
+        wb.sheets[0].freeze = Some((1, 0));
+        wb.sheets[0].set(0, 0, number(7.0));
+    }
+    host.sheets[0].freeze_dirty = true;
+    let receipt = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+    receipt.adopt_document(&mut host, &path, true);
+    let saved = host.package_digest_for_current_path().unwrap();
+    assert!(guest.accept_shared_ooxml_revision(sheetcore::sync::OoxmlSaveRevision {
+        previous, saved,
+    }));
+    guest.sheets[0].name = "Revised".into();
+    guest.sheets[0].set(0, 0, number(0.0));
+    guest.sheets[0].set(32_999, 0, number(123.0));
+    for target in [dir.path().join("copy.xlsx"), path] {
+        xlsx::save_atomic_with_receipt(&target, &guest).unwrap();
+        let reopened = xlsx::load(&target).unwrap();
+        assert_eq!(reopened.sheets[0].name, "Revised");
+        assert_eq!(reopened.sheets[0].freeze, Some((1, 0)));
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(0.0));
+        assert_eq!(reopened.sheets[0].value(32_999, 0), Value::Number(123.0));
+    }
+}
+
+#[test]
+fn shared_save_chain_rejects_stale_receipts_and_external_replacement() {
+    use sheetcore::sync::OoxmlSaveRevision;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.xlsx");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, number(1.0));
+    xlsx::save_atomic(&path, &book).unwrap();
+    let mut guest = xlsx::load(&path).unwrap();
+    let mut host = xlsx::load(&path).unwrap();
+    let original = guest.package_digest_for_current_path().unwrap();
+    let mut previous = original;
+    for v in [2.0, 3.0] {
+        host.sheets[0].freeze = Some((1, 0));
+        host.sheets[0].freeze_dirty = true;
+        guest.sheets[0].freeze = Some((1, 0));
+        host.sheets[0].set(0, 0, number(v));
+        guest.sheets[0].set(0, 0, number(v));
+        let receipt = xlsx::save_atomic_with_receipt(&path, &host).unwrap();
+        receipt.adopt_document(&mut host, &path, true);
+        let saved = host.package_digest_for_current_path().unwrap();
+        let revision = OoxmlSaveRevision { previous, saved };
+        assert!(guest.accept_shared_ooxml_revision(revision));
+        assert!(!guest.accept_shared_ooxml_revision(revision));
+        assert_eq!(guest.package_digest_for_current_path(), Some(saved));
+        previous = saved;
+    }
+    let mut external = xlsx::load(&path).unwrap();
+    external.sheets[0].set(0, 1, number(99.0));
+    xlsx::save_atomic(&path, &external).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let saved = xlsx::load(&path).unwrap().package_digest_for_current_path().unwrap();
+    assert!(!guest.accept_shared_ooxml_revision(OoxmlSaveRevision { previous: original, saved }));
+    guest.sheets[0].set(0, 2, number(42.0));
+    let error = xlsx::save_atomic_with_receipt(&path, &guest).err().unwrap();
+    assert!(error.to_string().contains("其他进程"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(guest.sheets[0].value(0, 2), Value::Number(42.0));
+    let copy = dir.path().join("recovery.xlsx");
+    xlsx::save_atomic_with_receipt(&copy, &guest).unwrap();
+    let recovered = xlsx::load(&copy).unwrap();
+    assert_eq!(recovered.sheets[0].freeze, Some((1, 0)));
+    assert_eq!(recovered.sheets[0].value(0, 0), Value::Number(3.0));
+    assert_eq!(recovered.sheets[0].value(0, 1), Value::Empty);
+    assert_eq!(recovered.sheets[0].value(0, 2), Value::Number(42.0));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn stale_xlsx_save_retains_new_sheet_and_cells_and_allows_save_as() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.xlsx");

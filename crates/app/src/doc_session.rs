@@ -555,6 +555,8 @@ pub(crate) struct DocCollabState {
     /// 网盘/共享文件夹打开后静默自动开房或加入（默认开启，零配置）
     pub(crate) auto_share: bool,
     pub(crate) wb_base_hash: String,
+    /// Contiguous host saves not yet covering this guest's latest edit.
+    pub(crate) pending_ooxml: Option<(String, sheetcore::sync::OoxmlSaveRevision)>,
     /// 独立宿主后台心跳线程（切标签/最小化/模态系统对话框期间持续续期 `.lock`/`.elect` 与脑裂裁决）
     pub(crate) host_heartbeat: Option<HostHeartbeat>,
     /// 编辑租约（客户端看到的）
@@ -687,6 +689,7 @@ impl DocCollabState {
             room_password: String::new(),
             auto_share: default_auto_share(),
             wb_base_hash: String::new(),
+            pending_ooxml: None,
             host_heartbeat: None,
             locks: sheetcore::sync::LockTable::new(20_000),
             pending_edit: None,

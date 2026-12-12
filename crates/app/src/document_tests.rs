@@ -3,6 +3,9 @@
 #[path = "sharing_fixes_tests.rs"]
 mod sharing_fixes_tests;
 
+#[path = "fault_matrix_tests.rs"]
+mod fault_matrix_tests;
+
 use super::*;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};

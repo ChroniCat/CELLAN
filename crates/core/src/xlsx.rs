@@ -3810,6 +3810,68 @@ fn sync_save_file(file: &std::fs::File) -> Result<()> {
     save_step("sync-all", || file.sync_all().context("保存临时文件刷盘失败"))
 }
 
+fn rewrite_shared_sheet(sheet: &mut crate::Sheet) {
+    sheet.mark_all_dirty();
+    sheet.edited = true;
+    sheet.pictures_dirty = true;
+    sheet.textboxes_dirty = true;
+    sheet.foreign_anchors_dirty = true;
+    sheet.rich_dirty = true;
+    sheet.hyperlinks_dirty = true;
+    sheet.sparklines_dirty = true;
+}
+
+// Only the save worker reads the new base. Do not use package_receipt here:
+// live cells may already include edits made after the host's save.
+fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::PackageSource,
+    base: &crate::model::DelegatedPackage, in_place: bool) -> Result<()> {
+    let retained = std::fs::File::open(&source.path)
+        .context("无法读取共享原件，请重新打开或另存副本")
+        .and_then(|file| retain_package(&source.path, file));
+    if !in_place && !retained.as_ref().is_ok_and(|s| s.digest == base.digest) {
+        // An external replacement must never become the recovery copy's
+        // template. Replay even the metadata the host previously acknowledged.
+        let snapshot = wb.to_mut();
+        snapshot.names_dirty = true;
+        snapshot.protection_dirty = true;
+        for sheet in &mut snapshot.sheets {
+            rewrite_shared_sheet(sheet);
+        }
+        return Ok(());
+    }
+    let verified = retained?;
+    anyhow::ensure!(verified.digest == base.digest,
+        "原文件已被其他进程修改或移走，请重新打开或另存副本");
+    let retained = verified.preserved.ready_path().context("无法读取已保存的原件")?;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(retained)?)?;
+    let book = read_zip_text(&mut zip, "xl/workbook.xml")?;
+    let rels = read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?;
+    let targets = crate::patch::sheet_targets_xml(Some(&book), Some(&rels));
+    anyhow::ensure!(targets.len() == base.sheets.len()
+        && base.sheets.values().all(|(name, _)| targets.contains_key(name)),
+        "无法核对协作保存时的工作表，请重新打开原件");
+    let snapshot = wb.to_mut();
+    for sheet in &mut snapshot.sheets {
+        if let Some((name, version)) = base.sheets.get(&sheet.identity) {
+            sheet.source_part = Some(targets[name].clone());
+            sheet.saved_cells = Some(version.clone());
+            // Cached worksheet XML and style indices refer to the old package.
+            sheet.source_cells = None;
+        } else if sheet.source_part.is_some() {
+            // Undo can restore a sheet deleted before this receipt. Its old
+            // part may now belong to another sheet. Preserve its live identity.
+            sheet.source_part = None;
+            sheet.source_needs_dom_repair = false;
+            sheet.saved_cells = None;
+            sheet.source_cells = None;
+            rewrite_shared_sheet(sheet);
+        }
+    }
+    crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
+    snapshot.package_revision.set(Some(verified));
+    Ok(())
+}
+
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
     let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
         sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
@@ -3842,6 +3904,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         } else {
             crate::formula::normalize_displayed_inputs(wb.to_mut());
         }
+    }
+    if let Some(source) = wb.package_revision.snapshot(None)
+        && let Some(base) = &source.delegated
+        && wb.path.as_ref() == Some(&source.path)
+    {
+        bind_shared_package(wb, &source, base, same_file(path, &source.path))?;
     }
     let original_ooxml = wb.package_revision.snapshot(Some(path));
     if let Some(expected) = original_ooxml.as_ref().map(|source| source.digest) {
@@ -4317,6 +4385,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                         receipt.package_revision = Some(crate::model::PackageSource {
                             path: path.to_owned(),
                             digest,
+                            delegated: None,
                             ooxml_template,
                             preserved: crate::model::BasePackage::retained_temp(file),
                         });
@@ -4332,6 +4401,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                         receipt.package_revision = Some(crate::model::PackageSource {
                             path: path.to_owned(),
                             digest,
+                            delegated: None,
                             ooxml_template,
                             preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
                         });
@@ -4451,6 +4521,7 @@ fn retain_package_from_bytes_async(
     Ok(crate::model::PackageSource {
         path: path.to_owned(),
         digest,
+        delegated: None,
         ooxml_template,
         preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
     })
@@ -4473,7 +4544,7 @@ fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::m
     drop(output);
     let _kept = scratch.keep();
     Ok(crate::model::PackageSource {
-        path: path.to_owned(), digest: hash.finalize().into(), ooxml_template: true,
+        path: path.to_owned(), digest: hash.finalize().into(), delegated: None, ooxml_template: true,
         preserved: crate::model::BasePackage::retained_temp(file),
     })
 }
@@ -8785,6 +8856,7 @@ mod tests {
         loaded.package_revision.set(Some(crate::model::PackageSource {
             path: src_path.clone(),
             digest: expected_digest,
+            delegated: None,
             ooxml_template: true,
             preserved: bad_preserved,
         }));

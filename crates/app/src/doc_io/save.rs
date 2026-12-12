@@ -27,6 +27,13 @@ fn saved_base_hash(wb: &Workbook, biff: Option<&sheetcore::sync::Biff8SaveReceip
         .unwrap_or_default()
 }
 
+fn shared_revision(previous: Option<[u8; 32]>, wb: &Workbook) -> Option<sheetcore::sync::OoxmlSaveRevision> {
+    Some(sheetcore::sync::OoxmlSaveRevision {
+        previous: previous?,
+        saved: wb.package_digest_for_current_path()?,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn receive_host_save(host: &mut impl DocIoHost, clock: u64) {
     receive_host_save_with_watermark(host, clock, None);
@@ -1063,6 +1070,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         }
         let prev_path_for_backup = c.wb.path.clone();
         let uid_for_backup = *c.doc_uid;
+        let previous = saved_host.and_then(|_| c.wb.package_digest_for_current_path());
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
@@ -1116,6 +1124,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 biff8_receipt,
                                 ooxml_charts,
                                 Some(c.doc.collab.wb_base_hash.clone()),
+                                shared_revision(previous, c.wb),
                             );
                         }
                     }
@@ -1230,6 +1239,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             }
             let parked_prev_path = doc.core.wb.path.clone();
             let parked_uid = doc.core.doc_uid;
+            let previous = saved_host.and_then(|_| doc.core.wb.package_digest_for_current_path());
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 match result {
                     Ok((path, applied)) => {
@@ -1290,6 +1300,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     biff8_receipt,
                                     ooxml_charts,
                                     Some(doc.state.collab.wb_base_hash.clone()),
+                                    shared_revision(previous, &doc.core.wb),
                                 );
                             }
                         }

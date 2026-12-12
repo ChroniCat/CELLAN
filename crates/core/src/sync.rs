@@ -2145,6 +2145,14 @@ impl Biff8SaveReceipt {
     }
 }
 
+/// Whole-file SHA-256 digests bracketing an in-place OOXML save.
+/// Shared-file peers can advance only from the matching previous revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlSaveRevision {
+    pub previous: [u8; 32],
+    pub saved: [u8; 32],
+}
+
 /// Authoritative OOXML chart save receipt carried on `Msg::Saved` so peers adopt
 /// newly assigned `(part, drawing)` identities and purge committed `deleted_charts`
 /// without duplicating charts on failover or breaking post-save Undo/Redo.
@@ -2461,6 +2469,9 @@ pub enum Msg {
         /// 宿主保存 OOXML `.xlsx`/`.xlsm` 后为新建图表分配的 `(part, drawing)` 及已清理的 `deleted_charts`；非 OOXML、无图表变动或旧版宿主省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ooxml_charts: Option<OoxmlChartSaveReceipt>,
+        /// 原位保存 OOXML 前后的整文件摘要。无快照水位或旧版宿主省略。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ooxml_revision: Option<OoxmlSaveRevision>,
     },
     /// Gen 6 宿主拒绝访客的远程保存请求（例如宿主工作簿尚未命名或写盘失败），仅发给请求者以即时清除等待态。
     SaveRejected {
@@ -3163,10 +3174,13 @@ impl Msg {
                 watermark_seq,
                 biff8,
                 ooxml_charts,
+                ooxml_revision,
                 ..
             } => {
                 ts_ok(*clock)
                     && watermark_seq.is_none_or(ts_ok)
+                    && (ooxml_revision.is_none()
+                        || (biff8.is_none() && watermark_seq.is_some_and(|wm| wm > 0)))
                     && biff8.as_ref().is_none_or(Biff8SaveReceipt::is_valid)
                     && ooxml_charts
                         .as_ref()
@@ -6510,6 +6524,7 @@ mod tests {
             watermark_seq: Some(9),
             biff8: Some(receipt.clone()),
             ooxml_charts: None,
+            ooxml_revision: None,
         };
         assert!(msg.is_within_limits());
 
@@ -6519,7 +6534,8 @@ mod tests {
         assert!(!json.contains("\"ooxml_charts\""));
         let decoded: Msg = serde_json::from_str(&json).unwrap();
         match decoded {
-            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts } => {
+            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts, ooxml_revision } => {
+                assert_eq!(ooxml_revision, None);
                 assert_eq!(site, 1);
                 assert_eq!(clock, 42);
                 assert_eq!(watermark_seq, Some(9));
@@ -6540,7 +6556,8 @@ mod tests {
         // Legacy Saved without biff8/ooxml_charts deserializes cleanly, and plain Saved omits both.
         let legacy: Msg = serde_json::from_str(r#"{"t":"Saved","site":1,"clock":7}"#).unwrap();
         match legacy {
-            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts } => {
+            Msg::Saved { site, clock, watermark_seq, biff8, ooxml_charts, ooxml_revision } => {
+                assert_eq!(ooxml_revision, None);
                 assert_eq!((site, clock, watermark_seq, biff8, ooxml_charts), (1, 7, None, None, None));
             }
             other => panic!("expected legacy Saved, got {other:?}"),
@@ -6551,10 +6568,12 @@ mod tests {
             watermark_seq: Some(3),
             biff8: None,
             ooxml_charts: None,
+            ooxml_revision: None,
         };
         let plain_json = serde_json::to_string(&plain_saved).unwrap();
         assert!(!plain_json.contains("\"biff8\""));
         assert!(!plain_json.contains("\"ooxml_charts\""));
+        assert!(!plain_json.contains("\"ooxml_revision\""));
 
         // Invalid row op (count=0 or out-of-range row) rejected by is_within_limits.
         let bad_saved = Msg::Saved {
@@ -6567,6 +6586,7 @@ mod tests {
                 committed_row_ops: vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 0, count: 0 }],
             }),
             ooxml_charts: None,
+            ooxml_revision: None,
         };
         assert!(!bad_saved.is_within_limits());
 
@@ -6579,6 +6599,39 @@ mod tests {
         let mut diverged = Vec::new();
         assert!(!rebase_biff8_row_ops(&mut diverged, &[op1]));
         assert_eq!(diverged, vec![op1.invert()]);
+    }
+
+    #[test]
+    fn ooxml_save_revision_roundtrip_and_compat() {
+        let revision = OoxmlSaveRevision { previous: [0x11; 32], saved: [0x22; 32] };
+        let receipt = |watermark_seq, biff8| Msg::Saved {
+            site: 1,
+            clock: 42,
+            watermark_seq,
+            biff8,
+            ooxml_charts: None,
+            ooxml_revision: Some(revision),
+        };
+        let msg = receipt(Some(9), None);
+        assert!(msg.is_within_limits());
+        let json = serde_json::to_string(&msg).unwrap();
+        let decoded: Msg = serde_json::from_str(&json).unwrap();
+        for saved in [decoded, decode_msg_compact(&encode_msg_compact(&msg)).unwrap()] {
+            assert!(matches!(saved, Msg::Saved {
+                watermark_seq: Some(9), ooxml_revision: Some(r), ..
+            } if r == revision));
+        }
+        // Older receivers ignore the optional field and still get the saved watermark.
+        #[derive(Deserialize)]
+        struct LegacySaved { site: u32, clock: u64, watermark_seq: Option<u64> }
+        let old: LegacySaved = serde_json::from_str(&json).unwrap();
+        assert_eq!((old.site, old.clock, old.watermark_seq), (1, 42, Some(9)));
+        assert!(!receipt(None, None).is_within_limits());
+        assert!(!receipt(Some(0), None).is_within_limits());
+        let biff = Biff8SaveReceipt {
+            prev_source: None, new_source: [0x33; 32], committed_row_ops: Vec::new(),
+        };
+        assert!(!receipt(Some(9), Some(biff)).is_within_limits());
     }
 
     #[test]
@@ -6604,6 +6657,7 @@ mod tests {
             watermark_seq: Some(5),
             biff8: None,
             ooxml_charts: Some(receipt.clone()),
+            ooxml_revision: None,
         };
         assert!(msg.is_within_limits());
         let json = serde_json::to_string(&msg).unwrap();
@@ -6624,6 +6678,7 @@ mod tests {
             clock: 1,
             watermark_seq: None,
             biff8: None,
+            ooxml_revision: None,
             ooxml_charts: Some(OoxmlChartSaveReceipt {
                 assigned_parts: vec![(
                     String::new(),

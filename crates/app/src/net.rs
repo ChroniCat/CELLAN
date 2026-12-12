@@ -201,6 +201,7 @@ pub enum NetEvent {
         watermark_seq: Option<u64>,
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
+        ooxml_revision: Option<sheetcore::sync::OoxmlSaveRevision>,
     },
     /// 房间内有成员持有经过官方公钥校验的新版本可执行文件
     PeerUpdateOffer {
@@ -6746,6 +6747,7 @@ impl Net {
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
         digest: Option<String>,
+        ooxml_revision: Option<sheetcore::sync::OoxmlSaveRevision>,
     ) {
         if !self.hosting {
             return;
@@ -6853,12 +6855,17 @@ impl Net {
             clock
         };
         let watermark_seq = cursor.map(|(seq, _)| seq);
+        // Only the cursor captured with this save can bind its file revision.
+        let ooxml_revision = ooxml_revision.filter(|_| {
+            explicit_cursor && biff8.is_none() && watermark_seq.is_some_and(|wm| wm > 0)
+        });
         let msg = Msg::Saved {
             site: self.site,
             clock,
             watermark_seq,
             biff8,
             ooxml_charts,
+            ooxml_revision,
         };
         if let Some(roster) = &self.host_roster {
             queue_room_change(&self.cmd, roster, None, RoomChange::Message(msg));
@@ -6896,7 +6903,7 @@ impl Net {
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
     ) {
-        self.notify_saved_receipt_with_digest(clock, cursor, biff8, ooxml_charts, None);
+        self.notify_saved_receipt_with_digest(clock, cursor, biff8, ooxml_charts, None, None);
     }
 
     /// digest 仅可来自本次成功写盘的整文件 SHA-256（十六进制），仅用于宿主本地检查点。
@@ -6908,10 +6915,11 @@ impl Net {
         biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
         ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
         digest: Option<String>,
+        ooxml_revision: Option<sheetcore::sync::OoxmlSaveRevision>,
     ) {
         // A missing cursor here was captured before the disk write. Do not
         // infer one from a queue that may have drained during the save.
-        self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts, digest);
+        self.send_saved_receipt_impl(clock, cursor, true, biff8, ooxml_charts, digest, ooxml_revision);
     }
 
     pub fn broadcast_saved(&self, clock: u64) {
@@ -6936,7 +6944,7 @@ impl Net {
             }
         };
         if let Some(cur) = staged {
-            self.send_saved_receipt_impl(clock, cur, true, biff8, ooxml_charts, None);
+            self.send_saved_receipt_impl(clock, cur, true, biff8, ooxml_charts, None, None);
             return;
         }
         let cursor = {
@@ -6957,7 +6965,7 @@ impl Net {
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
         };
-        self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts, None);
+        self.send_saved_receipt_impl(clock, cursor, false, biff8, ooxml_charts, None, None);
     }
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
@@ -12515,10 +12523,10 @@ fn join_session(
                         Msg::LockRelease { site, sheet, row, col } => {
                             let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
                         }
-                        Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, .. } => {
+                        Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, ooxml_revision, .. } => {
                             let _ = evt_tx.send(NetEvent::Saved {
                                 acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire),
-                                room_id: conn_room_id.clone(), clock, watermark_seq, biff8, ooxml_charts,
+                                room_id: conn_room_id.clone(), clock, watermark_seq, biff8, ooxml_charts, ooxml_revision,
                             });
                         }
                         Msg::SaveRejected { reason } => {
@@ -15621,6 +15629,41 @@ mod integrity_tests {
     }
 
     #[test]
+    fn ooxml_revision_requires_explicit_snapshot_and_non_biff8_save() {
+        let _env = crate::test_env::TestEnv::new("ooxml-save-revision");
+        let (host, port) = host_for_test(1, "Host", "revision", "pw");
+        let addr = format!("127.0.0.1:{port}");
+        let guest = join(2, "Editor".into(), "revision".into(), &addr, "pw".into()).unwrap();
+        assert!(wait_event(&guest, 8000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        let next = || wait_event(&guest, 8000, |e| matches!(e, NetEvent::Saved { .. })).unwrap();
+        let revision = sheetcore::sync::OoxmlSaveRevision { previous: [11; 32], saved: [22; 32] };
+        let digest = hex::encode(revision.saved);
+        let cursor = host.note_save_snapshot(1).unwrap();
+        host.broadcast_op(super::tests::op(1, 42.0, 2, 1));
+        // The newer live edit must not move the revision's saved watermark forward.
+        host.notify_saved_receipt_with_digest(1, Some(cursor), None, None, Some(digest), Some(revision));
+        assert!(matches!(next(), NetEvent::Saved {
+            watermark_seq: Some(seq), ooxml_revision: Some(r), ..
+        } if seq == cursor.0 && r == revision));
+
+        // Physical chart metadata still travels without a cursor, but no revision or ACK.
+        let charts = sheetcore::sync::OoxmlChartSaveReceipt {
+            assigned_parts: Vec::new(), cleared_deleted: Vec::new(),
+        };
+        host.notify_saved_receipt_with_digest(2, None, None, Some(charts), None, Some(revision));
+        assert!(matches!(next(), NetEvent::Saved {
+            clock: 0, watermark_seq: None, ooxml_charts: Some(_), ooxml_revision: None, ..
+        }));
+        let biff = sheetcore::sync::Biff8SaveReceipt {
+            prev_source: None, new_source: [33; 32], committed_row_ops: Vec::new(),
+        };
+        let current = host.note_save_snapshot(2);
+        assert!(current.is_some());
+        host.notify_saved_receipt_with_digest(2, current, Some(biff), None, None, Some(revision));
+        assert!(matches!(next(), NetEvent::Saved { biff8: Some(_), ooxml_revision: None, .. }));
+    }
+
+    #[test]
     fn saved_digest_uses_exact_snapshot_cursor_without_rereading_file() {
         let _env = crate::test_env::TestEnv::new("save-checkpoint-digest");
         let (host, _) = host_for_test(1, "Host", "digest-doc", "pw");
@@ -15635,18 +15678,18 @@ mod integrity_tests {
         host.broadcast_op(super::tests::op(1, 42.0, 2, 1));
         let current = host.current_watermark_cursor().unwrap();
         assert!(current.0 > saved.0 && current.1 > saved.1);
-        host.notify_saved_receipt_with_digest(1, Some(saved), None, None, Some(digest.clone()));
+        host.notify_saved_receipt_with_digest(1, Some(saved), None, None, Some(digest.clone()), None);
         assert_eq!(checkpoint(&digest), Some(saved));
 
         // 快照时游标缺失，即使现在已追平也不能登记。BIFF8 仍以自身回执为准。
         let other = hex::encode(Sha256::digest(b"other-workbook"));
-        host.notify_saved_receipt_with_digest(2, None, None, None, Some(other.clone()));
+        host.notify_saved_receipt_with_digest(2, None, None, None, Some(other.clone()), None);
         assert_eq!(checkpoint(&other), None);
         let biff = sheetcore::sync::Biff8SaveReceipt {
             prev_source: None, new_source: [22; 32], committed_row_ops: Vec::new(),
         };
         let biff_hash = hex::encode(biff.new_source);
-        host.notify_saved_receipt_with_digest(2, Some(current), Some(biff), None, Some(other.clone()));
+        host.notify_saved_receipt_with_digest(2, Some(current), Some(biff), None, Some(other.clone()), None);
         assert_eq!(checkpoint(&biff_hash), Some(current));
         assert_eq!(checkpoint(&other), None);
     }
@@ -15668,7 +15711,7 @@ mod integrity_tests {
             pending.record_readback_checkpoint(old_gen, digest.clone(), old.0, old.1);
             assert_eq!(pending.find_checkpoint(&digest), None);
         }
-        host.notify_saved_receipt_with_digest(2, Some(new), None, None, Some(digest.clone()));
+        host.notify_saved_receipt_with_digest(2, Some(new), None, None, Some(digest.clone()), None);
         // 确定性模拟上次异步回读在新文件已落盘后才开始读，避免依赖线程时序。
         let mut wm = lock_unpoison(wm);
         wm.record_readback_checkpoint(old_gen, digest.clone(), old.0, old.1);
