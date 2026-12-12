@@ -312,7 +312,7 @@ fn check(wb: &sheetcore::Workbook, expected: [f64; 2], rows: u32) -> bool {
 // Same process as both loopback clients. Only run between edit rounds, never
 // inside draw(), switch_tab() or the interval timed for convergence.
 #[cfg(windows)]
-fn sample_resources(pairs: usize) -> std::io::Result<()> {
+pub(crate) fn process_resources() -> std::io::Result<ProcessResources> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
@@ -360,18 +360,36 @@ fn sample_resources(pairs: usize) -> std::io::Result<()> {
         }
         entry.cntThreads
     };
-    let jobs = crate::recalc_sched::workload();
-    println!(
-        "SHARED_RESOURCE pairs={pairs} rss_bytes={} private_bytes={} threads={threads} handles={handles} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}",
-        memory.WorkingSetSize, memory.PrivateUsage, jobs.queued, jobs.running,
-        jobs.finished, jobs.withdrawn, jobs.snapshots, jobs.disposed,
-    );
-    Ok(())
+    Ok(ProcessResources {
+        rss_bytes: memory.WorkingSetSize,
+        private_bytes: memory.PrivateUsage,
+        threads,
+        handles,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ProcessResources {
+    rss_bytes: usize,
+    private_bytes: usize,
+    threads: u32,
+    handles: u32,
 }
 
 #[cfg(not(windows))]
-fn sample_resources(_: usize) -> std::io::Result<()> {
+pub(crate) fn process_resources() -> std::io::Result<ProcessResources> {
     Err(std::io::Error::other("resource sampling requires Windows"))
+}
+
+fn sample_resources(pairs: usize) -> std::io::Result<()> {
+    let ProcessResources { rss_bytes, private_bytes, threads, handles } = process_resources()?;
+    let jobs = crate::recalc_sched::workload();
+    println!(
+        "SHARED_RESOURCE pairs={pairs} rss_bytes={} private_bytes={} threads={threads} handles={handles} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}",
+        rss_bytes, private_bytes, jobs.queued, jobs.running,
+        jobs.finished, jobs.withdrawn, jobs.snapshots, jobs.disposed,
+    );
+    Ok(())
 }
 
 #[test]

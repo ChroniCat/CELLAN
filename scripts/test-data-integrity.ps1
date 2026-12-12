@@ -14,7 +14,8 @@ try {
     }
     # Always exercise the small correctness fixture here. Timed workloads run separately.
     foreach ($key in @('CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
-                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES')) {
+                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES',
+                       'CELLAN_CYCLE_ROWS','CELLAN_CYCLE_COUNT')) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         # PowerShell 7 can bind $null to an empty string, which is not a valid integer setting.
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
@@ -334,6 +335,7 @@ try {
         "doc_io::tests::shared_path_csv_worker_guards_alias_before_export",
         "single_instance::tests::shared_path_handoff_and_candidate_scan_bound_filesystem_lookups",
         "pivot_ui::refresh_tests::parked_refresh_switches_before_completion_and_saves_only_the_original_report",
+        "grid_render_cache::workbook_cycle_tests::reopen_three_xlsx_releases_documents_after_each_cycle",
         "shared_perf_tests::three_shared_books_join_and_check_every_cell",
         "shared_perf_tests::two_editors_three_tabs_converge_and_reopen",
         "net::integrity_tests::host_save_cursor_waits_for_coalesced_writes_across_ui_frames",
