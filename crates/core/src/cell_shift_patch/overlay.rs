@@ -1643,6 +1643,18 @@ impl CellShiftOverlay {
                 }
             };
             let covered = if let Some(before) = prior {
+                let unchanged_or_covered = |key: CellRef| {
+                    let original = before.get_view(key.row, key.col)
+                        .filter(|v| !before.spilled.contains(&key) && !v.is_blank());
+                    let local = sheet.get_view(key.row, key.col)
+                        .filter(|v| !sheet.spilled.contains(&key) && !v.is_blank());
+                    let unchanged = match (original, local) {
+                        (Some(a), Some(b)) => a.same_input(&b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    unchanged || same_input(key)
+                };
                 // A changed cache isn't an edit. A changed declaration is an
                 // edit even when the formula text and cached value are equal.
                 sheet.dynamic_formula_declarations().symmetric_difference(before.dynamic_formula_declarations())
@@ -1650,28 +1662,23 @@ impl CellShiftOverlay {
                     // A cell created and then deleted can be blank in both the
                     // saved baseline and the live book while a lagging peer still has it.
                     && sheet.cleared.iter().filter(|k| !before.cleared.contains(k)).all(same_input)
-                    && sheet.changed_cells(before)
-                        .chain(before.changed_cells(sheet).filter(|k| sheet.get_view(k.row, k.col).is_none()))
-                        .chain(sheet.spilled.symmetric_difference(&before.spilled).copied())
-                        .all(|key| {
-                            let original = before.get_view(key.row, key.col)
-                                .filter(|v| !before.spilled.contains(&key) && !v.is_blank());
-                            let local = sheet.get_view(key.row, key.col)
-                                .filter(|v| !sheet.spilled.contains(&key) && !v.is_blank());
-                            let unchanged = match (original, local) {
-                                (Some(a), Some(b)) => a.same_input(&b),
-                                (None, None) => true,
-                                _ => false,
-                            };
-                            unchanged || same_input(key)
-                        })
+                    && sheet.spilled.symmetric_difference(&before.spilled).copied().all(unchanged_or_covered)
+                    && sheet.cells.all_input_changes(&before.cells, unchanged_or_covered)
             } else {
                 // No verified baseline. Check the sparse inputs in
                 // both directions since a missing local entry can mean a deletion.
                 sheet.dynamic_formula_declarations().len() == declared.len()
                     && sheet.dynamic_formula_declarations().iter().all(same_declaration)
-                    && sheet.iter_views().all(|(key, _)| same_input(key))
-                    && cells.is_none_or(|s| s.iter_views().all(|(key, _)| same_input(key)))
+                    && cells.map_or_else(
+                        || sheet.iter_views().all(|(key, _)| same_input(key)),
+                        |s| {
+                            // A literal and a computed spill result may have the
+                            // same stored value, but different input ownership.
+                            sheet.spilled.iter().copied().all(same_input)
+                                && remote.spilled.iter().all(|&(r, c)| same_input(CellRef::new(r, c)))
+                                && sheet.cells.all_input_changes(&s.cells, same_input)
+                        },
+                    )
             };
             if !covered || !remote.styles.covers_edits(wb, sheet, prior, &self.palette)
                 || (sheet.notes_dirty && !covers_entries(&sheet.notes, prior.map(|s| &*s.notes), &remote.notes))
@@ -3521,6 +3528,79 @@ mod pivot_overlay_tests {
     };
     use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
     use crate::textbox::TextBox;
+
+    #[test]
+    fn takeover_independent_pages_check_last_edit_and_deletion() {
+        // Rebuild the same sheet independently, as happens after loading a
+        // replacement snapshot. Identical content need not share any pages.
+        const N: u32 = 131_072;
+        let make = || {
+            let mut wb = Workbook::new_blank();
+            for row in 0..N {
+                wb.sheets[0].set(row, 0, Cell { value: Value::Number(row as f64), formula: None });
+            }
+            wb
+        };
+        let mut local = make();
+        let mut base = make();
+        base.sheets[0].identity = local.sheets[0].identity;
+        let mut successor = make();
+        let overlay = CellShiftOverlay::capture(&successor);
+        let check = |wb: &Workbook, incoming: &Workbook, saved: &[Sheet]| {
+            overlay.covers_pending_edits(wb, &incoming.sheets, saved)
+        };
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &base.sheets));
+        let independent = start.elapsed();
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &[]));
+        let no_base = start.elapsed();
+        let start = std::time::Instant::now();
+        assert!(check(&local, &successor, &local.sheets));
+        eprintln!("takeover {N} inputs: independent={independent:?}, no_base={no_base:?}, shared={:?}", start.elapsed());
+
+        let set = |wb: &mut Workbook, value| wb.sheets[0].set(N - 1, 0, Cell { value, formula: None });
+        set(&mut local, Value::Number(-1.0));
+        assert!(!check(&local, &successor, &base.sheets));
+        assert!(!check(&local, &successor, &[]));
+        set(&mut successor, Value::Number(-1.0));
+        assert!(check(&local, &successor, &base.sheets));
+        set(&mut local, Value::Empty);
+        assert!(!check(&local, &successor, &base.sheets));
+        assert!(!check(&local, &successor, &[]));
+        set(&mut successor, Value::Empty);
+        assert!(check(&local, &successor, &base.sheets));
+    }
+
+    #[test]
+    fn takeover_sparse_pages_keep_input_ownership_and_exact_numbers() {
+        let mut local = Workbook::new_blank();
+        let n = |v| Cell { value: Value::Number(v), formula: None };
+        local.sheets[0].set(255, 7, n(0.0));
+        local.sheets[0].set(256, 2, Cell { value: Value::Number(1.), formula: Some("=1".into()) });
+        let before = local.sheets.clone();
+        let mut remote = local.clone();
+        let check = |local: &Workbook, remote: &Workbook, saved: &[Sheet]| {
+            CellShiftOverlay::capture(remote).covers_pending_edits(local, &remote.sheets, saved)
+        };
+        local.sheets[0].set_formula_cache(256, 2, Value::Number(42.));
+        assert!(check(&local, &remote, &[]));
+        remote.sheets[0].set(256, 2, n(42.));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets = before.clone();
+        local.sheets[0].set(255, 7, n(-0.0));
+        assert!(!check(&local, &remote, &before));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets[0].set(255, 7, n(-0.0));
+        assert!(check(&local, &remote, &before));
+        remote.sheets[0].spilled.insert(CellRef::new(255, 7));
+        assert!(!check(&local, &remote, &[]));
+        remote.sheets = local.sheets.clone();
+        remote.sheets[0].set(1_048_575, 16_383, n(7.));
+        assert!(!check(&local, &remote, &[]));
+        assert!(check(&local, &remote, &before));
+        assert!(!check(&local, &remote, &remote.sheets));
+    }
 
     fn make_sales_wb() -> Workbook {
         let mut wb = Workbook::new_blank();

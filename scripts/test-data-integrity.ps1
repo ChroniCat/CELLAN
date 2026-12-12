@@ -146,6 +146,8 @@ try {
         "canvas_sync::tests::chart_edit_delete_undo_before_save_preserves_edited_title_on_xlsx_save",
         "cell_shift_patch::overlay::pivot_overlay_tests::invite_guest_save_as_persists_remote_host_charts_pictures_and_shapes",
         "cell_shift_patch::overlay::pivot_overlay_tests::overlay_captures_and_restores_full_pivot_models_and_legacy_fallback",
+        "cell_shift_patch::overlay::pivot_overlay_tests::takeover_independent_pages_check_last_edit_and_deletion",
+        "cell_shift_patch::overlay::pivot_overlay_tests::takeover_sparse_pages_keep_input_ownership_and_exact_numbers",
         "cell_shift_patch::conditional_paste::reorder::room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests",
         "sync::tests::gen6_sheet_filter_wire_roundtrip_compact_and_bounds_validation",
         "sync::tests::protocol_generation_negotiation_matrix_and_copy",

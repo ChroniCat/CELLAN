@@ -7817,6 +7817,49 @@ impl Store {
         })
     }
 
+    /// Visit the union once, including removed cells. Comparing the slabs
+    /// directly avoids two sparse lookups per cell after a full snapshot
+    /// has replaced the shared pages. Formula results are not authored input.
+    pub(crate) fn all_input_changes(&self, other: &Self, mut accept: impl FnMut(CellRef) -> bool) -> bool {
+        self.iter_pages().map(|(p, _)| p)
+            .chain(other.iter_pages().filter_map(|(p, _)| self.page(p).is_none().then_some(p)))
+            .all(|p| {
+                if self.same_page(other, p) { return true; }
+                PageCols::all_union_cols_in(
+                    self.page(p).map(|page| &page.cols),
+                    other.page(p).map(|page| &page.cols),
+                    0, u32::MAX,
+                    |col, a, b| {
+                        if let (Some(x), Some(y)) = (a, b) {
+                            if Arc::ptr_eq(x, y) { return true; }
+                            if let (ColSlab::Numbers(x), ColSlab::Numbers(y)) = (&**x, &**y)
+                                && x.present == y.present && x.values.len() == y.values.len()
+                                && x.values.iter().zip(&y.values).all(|(l, r)| l.to_bits() == r.to_bits())
+                            {
+                                return true;
+                            }
+                        }
+                        let left = a.map_or([0; 4], |s| s.row_mask());
+                        let right = b.map_or([0; 4], |s| s.row_mask());
+                        for word in 0..4 {
+                            let mut occupied = left[word] | right[word];
+                            while occupied != 0 {
+                                let row = word as u32 * 64 + occupied.trailing_zeros();
+                                occupied &= occupied - 1;
+                                if let (Some(x), Some(y)) = (a.and_then(|s| s.get_view(row)), b.and_then(|s| s.get_view(row)))
+                                    && x.same_input(&y)
+                                {
+                                    continue;
+                                }
+                                if !accept(CellRef::new(p * PAGE_ROWS + row, col)) { return false; }
+                            }
+                        }
+                        true
+                    },
+                )
+            })
+    }
+
     /// Occupied cells in this snapshot that differ from the other snapshot.
     pub(crate) fn changed_keys(&self, other: &Self) -> impl Iterator<Item = CellRef> {
         self.iter_pages()
