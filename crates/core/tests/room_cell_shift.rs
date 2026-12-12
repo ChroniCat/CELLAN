@@ -118,7 +118,12 @@ fn fixture() -> Workbook {
 #[test]
 fn room_shift_replays_all_metadata_styles_and_foreign_references_atomically() {
     let mut host = fixture();
-    let baseline = CellShiftOverlay::capture(&host);
+    assert_eq!(CellShiftOverlay::capture(&host).host_clean(), Some(true));
+    // Undo is itself a pending edit. Compare all metadata against the same
+    // workbook with an unsaved change, including the host_clean wire flag.
+    let mut after_undo = host.clone();
+    after_undo.dirty = true;
+    let baseline = CellShiftOverlay::capture(&after_undo);
     let op = CellShift::new((0, 1, 1, 1), Shift::Horizontal, true);
     let patch = CellShiftPatch::prepare(&host, 0, op).unwrap();
     let json = serde_json::to_string(&patch).unwrap();
@@ -182,6 +187,7 @@ fn room_shift_replays_all_metadata_styles_and_foreign_references_atomically() {
         .entries[0]
         .text = "original".into();
     assert!(patch.apply(&mut host, false));
+    assert!(host.dirty);
     assert_eq!(CellShiftOverlay::capture(&host), baseline);
     assert!(patch.apply(&mut host, true));
     assert_eq!(host.sources[0].at, (0, 2));
@@ -204,9 +210,18 @@ fn room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values
         .entries[0]
         .text = "late reply".into();
     let overlay = CellShiftOverlay::capture(&host);
-    let wire = serde_json::to_string(&overlay).unwrap();
-    assert!(!wire.contains("PRIVATE-HOST-PATH"));
-    let overlay: CellShiftOverlay = serde_json::from_str(&wire).unwrap();
+    let mut wire = serde_json::to_value(&overlay).unwrap();
+    let overlay: CellShiftOverlay = serde_json::from_value(wire.clone()).unwrap();
+    // Gen 6 includes full source definitions. Gen 5 only carries geometry.
+    // Check both forms, including where the host-specific path may appear.
+    assert!(overlay.has_gen6_metadata());
+    let fields = wire.as_object_mut().unwrap();
+    let definitions = fields.remove("full_sources").unwrap();
+    assert_eq!(definitions, serde_json::to_value(&host.sources).unwrap());
+    fields.remove("has_gen6_metadata");
+    assert!(!wire.to_string().contains("PRIVATE-HOST-PATH"));
+    let legacy: CellShiftOverlay = serde_json::from_value(wire).unwrap();
+    assert!(legacy.wire_valid() && !legacy.has_gen6_metadata());
     let mut joining = fixture();
     if let Kind::Csv { path, .. } = &mut joining.sources[0].kind {
         *path = "GUEST-PATH".into();
@@ -230,8 +245,10 @@ fn room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values
         matches!(&joining.sources[0].kind,Kind::Unbound(inner) if matches!(&**inner,Kind::Csv{path,..} if path=="GUEST-PATH"))
     );
     joining.sources.clear();
-    assert!(overlay.apply_to(&mut joining));
+    assert!(legacy.apply_to(&mut joining));
     assert!(joining.sources.is_empty());
+    assert!(overlay.apply_to(&mut joining));
+    assert_eq!(joining.sources, host.sources);
 }
 
 #[test]

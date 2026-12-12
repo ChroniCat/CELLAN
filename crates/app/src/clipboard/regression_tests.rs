@@ -1151,6 +1151,139 @@ fn sparse_and_dense_pastes_preserve_filtered_values_and_styles_with_one_undo() {
 }
 
 #[test]
+fn overlapping_drag_preserves_dynamic_dependents_and_record_history() {
+    use sheetcore::{CellRef, hyperlinks::Hyperlink, notes::Note};
+
+    let _env = TestEnv::new("drag-declared-dependents");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.wb.sheets.push(Sheet::new("Summary"));
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, number(12.0));
+    sh.set(1, 0, number(23.0));
+    sh.hyperlinks.insert((0, 0), Hyperlink {
+        target: "invoice-12.pdf".into(), external: true, ..Default::default()
+    });
+    sh.notes.insert(CellRef::new(0, 0), Note {
+        r: 0, c: 0, text: "reviewed".into(), author: "Finance".into()
+    });
+    sh.set_with_dynamic_declaration(0, 3, formula("=A1*2"), true);
+    app.wb.sheet_mut(1).set_with_dynamic_declaration(0, 3, formula("=Sheet1!A1*2"), true);
+    app.recalc_all_and_deps_adaptive();
+    let verify = |app: &SheetApp, row: u32| {
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(row, 0), Value::Number(12.0));
+        assert_eq!(sh.value(row + 1, 0), Value::Number(23.0));
+        assert_eq!(sh.hyperlinks[&(row, 0)].target, "invoice-12.pdf");
+        assert_eq!(sh.notes[&CellRef::new(row, 0)].text, "reviewed");
+        for (si, prefix) in [(0, ""), (1, "Sheet1!")] {
+            let sheet = app.wb.sheet(si);
+            let expected = format!("={prefix}A{}*2", row + 1);
+            assert_eq!(sheet.formula_of(0, 3), Some(expected.as_str()));
+            assert!(sheet.is_declared_dynamic_formula(0, 3), "sheet {si}, {expected}");
+            assert_eq!(sheet.value(0, 3), Value::Number(24.0));
+        }
+    };
+    verify(&app, 0);
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    assert!(app.move_selection_with_history(1, 0, true), "{}", app.status);
+    verify(&app, 1);
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.do_undo(false);
+    verify(&app, 0);
+    // A protected dependent must also roll back the preceding structural insertion.
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.wb.sheet_mut(1).protection = Some(sheetcore::protection::SheetProtection::default());
+    let before = (app.wb.dirty, app.doc_gen, app.undo.depth(), app.sel, app.sel_end);
+    app.shift_insert_by(3, 0);
+    verify(&app, 0);
+    assert_eq!((app.wb.dirty, app.doc_gen, app.undo.depth(), app.sel, app.sel_end), before);
+    app.wb.sheet_mut(1).protection = None;
+    app.do_undo(true);
+    verify(&app, 1);
+    app.do_undo(false);
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.shift_insert_by(3, 0);
+    verify(&app, 3);
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.do_undo(false);
+    verify(&app, 0);
+    app.do_undo(true);
+    verify(&app, 3);
+}
+
+#[test]
+fn cross_sheet_cut_keeps_whole_row_and_column_dependencies_on_source() {
+    let env = TestEnv::new("cut-axis-dependents");
+    for height in [1, 4097] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        let sh = app.wb.sheet_mut(0);
+        sh.name = "Sales Data".into();
+        sh.set(0, 0, number(17.0));
+        sh.set(3, 5, number(23.0));
+        sh.set(7, 1, formula("=SUM($A:$A)+SUM(4:4)+C8"));
+        sh.set(7, 2, number(3.0));
+        let dst = app.wb.sheet_mut(1);
+        dst.set(0, 0, number(100.0));
+        dst.set(3, 5, number(200.0));
+        app.recalc_all_and_deps_adaptive();
+        assert_eq!(app.wb.sheet(0).value(7, 1), Value::Number(43.0));
+        paste(&mut app, (7, 1, 7 + height - 1, 2), 1, (5, 4), true);
+        let verify = |wb: &sheetcore::Workbook| {
+            assert_eq!(wb.sheet(1).formula_of(5, 4),
+                Some("=SUM('Sales Data'!$A:$A)+SUM('Sales Data'!4:4)+F6"));
+            assert_eq!(wb.sheet(1).value(5, 4), Value::Number(43.0));
+            assert!(wb.sheet(0).get(7, 1).is_none());
+        };
+        verify(&app.wb);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).formula_of(7, 1), Some("=SUM($A:$A)+SUM(4:4)+C8"));
+        assert_eq!(app.wb.sheet(0).value(7, 1), Value::Number(43.0));
+        app.do_undo(true);
+        verify(&app.wb);
+        let path = env.path(&format!("cut-whole-axes-{height}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        verify(&sheetcore::xlsx::load(&path).unwrap());
+    }
+}
+
+#[test]
+fn moving_one_sheet_preserves_three_dimensional_reference_coordinates() {
+    let _env = TestEnv::new("move-three-dimensional-reference");
+    for drag in [false, true] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheet_mut(0).name = "Jan".into();
+        app.wb.sheets.push(Sheet::new("Mar"));
+        app.wb.sheets.push(Sheet::new("Summary"));
+        app.wb.sheet_mut(0).set(1, 1, number(10.0));
+        app.wb.sheet_mut(1).set(1, 1, number(7.0));
+        let original = "=SUM(Jan:Mar!B2)+Mar!B2";
+        let moved = "=SUM(Jan:Mar!B2)+Mar!C3";
+        app.wb.sheet_mut(2).set(0, 0, formula(original));
+        app.recalc_all_and_deps_adaptive();
+        app.switch_sheet_view(1);
+        if drag {
+            app.sel = (1, 1);
+            app.sel_end = app.sel;
+            assert!(app.move_selection_with_history(1, 1, true), "{}", app.status);
+        } else {
+            paste(&mut app, (1, 1, 1, 1), 1, (2, 2), true);
+        }
+        assert_eq!(app.wb.sheet(2).formula_of(0, 0), Some(moved));
+        assert_eq!(app.wb.sheet(2).value(0, 0), Value::Number(17.0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(2).formula_of(0, 0), Some(original));
+        assert_eq!(app.wb.sheet(2).value(0, 0), Value::Number(24.0));
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(2).formula_of(0, 0), Some(moved));
+        assert_eq!(app.wb.sheet(2).value(0, 0), Value::Number(17.0));
+    }
+}
+
+#[test]
 fn dense_and_sparse_cuts_follow_moved_cells_and_retain_outside_references() {
     let _env = TestEnv::new("sparse-cut-references");
     for (height, dest_sheet) in [(4096, 0), (4097, 0), (4097, 1)] {

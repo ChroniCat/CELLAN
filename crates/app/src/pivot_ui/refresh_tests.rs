@@ -892,6 +892,34 @@ fn pivot_rejected_bg_refresh_restores_linked_models_and_preserves_independent_ed
 }
 
 #[test]
+fn deferred_pivot_save_preserves_next_draft_and_writes_refreshed_results() {
+    let env = TestEnv::new("pivot-save-next-draft");
+    let mut app = two_reports_with_pending_source_growth(false);
+    let path = env.path("reports.xlsx");
+    app.wb.path = Some(path.clone());
+    app.refresh_pivots_modern(true);
+    assert!(app.pivot_ui.bg_rx.is_some());
+    app.save(false);
+    assert!(app.pivot_ui.save_after_refresh.is_some());
+    app.sel = (15, 7);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("777".into()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_pending_save() && std::time::Instant::now() < deadline {
+        app.poll_pivot_model_bg();
+        app.poll_save();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.has_pending_save(), "{}", app.status);
+    assert_eq!(app.editing.as_ref().map(|ed| ed.buf.as_str()), Some("777"));
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(1).value(2, 1), Value::Number(8300.));
+    assert_eq!(saved.sheet(1).value(2, 4), Value::Number(8300.));
+    assert_eq!(saved.sheet(app.sheet_idx).value(15, 7), Value::Empty);
+    assert_eq!(app.undo.depth(), (2, 0));
+}
+
+#[test]
 fn pivot_batch_refresh_all_large_reports_save_and_history() {
     let env = TestEnv::new("large-pivot-batch");
     let ctx = egui::Context::default();

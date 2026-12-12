@@ -653,6 +653,11 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_net(&mut self) {
+        use net::NetEvent;
+        let ends_snapshot = |e: &NetEvent| matches!(e,
+            NetEvent::SnapshotDone | NetEvent::Disconnected(_) | NetEvent::HostClosing { .. }
+            | NetEvent::Denied(_)
+        );
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
         // callers (notably the background paste coordinate guard) need a full
@@ -660,6 +665,13 @@ impl SheetApp {
         let prefetched = !raw_events.is_empty();
         if !prefetched && let Some(n) = self.net.as_ref() {
             receive_net_batch(n, &mut raw_events, None);
+        } else if matches!(raw_events.first(), Some(NetEvent::Welcome { .. } | NetEvent::Connected))
+            && !raw_events.iter().any(ends_snapshot)
+            && let Some(n) = self.net.as_ref()
+            && let Ok(next) = n.events.try_recv()
+        {
+            // 直接轮询时也要推进跨帧暂存的握手，不额外排空整条连接。
+            raw_events.push(next);
         }
         if raw_events.is_empty() {
             if !self.workspace.polling_parked_collab {
@@ -697,6 +709,29 @@ impl SheetApp {
                     prev.extend(more);
                 }
                 (_, other) => events.push(other),
+            }
+        }
+        // 主持人确认收件时，其他副本可能尚未应用该修改。核实完整快照前，不允许
+        // Welcome 清除当前工作簿。握手中断也沿用拒绝覆盖流程，保留原有历史和计算状态。
+        for (i, event) in events.iter().enumerate() {
+            let NetEvent::Welcome { room_id, .. } = event else { continue };
+            let prior = &self.doc.collab.shift_intro.room_id;
+            if prior.is_empty() || prior == room_id || !self.must_keep_guest_edits() {
+                continue;
+            }
+            let start = if i > 0 && matches!(events[i - 1], NetEvent::Connected) { i - 1 } else { i };
+            let intro = &events[i + 1..];
+            let Some(end) = intro.iter().position(ends_snapshot) else {
+                self.doc.collab.pending_bg_net_events = events.split_off(start);
+                break;
+            };
+            if !matches!(intro[end], NetEvent::SnapshotDone)
+                || !intro[..end].iter().any(|e| matches!(e, NetEvent::CellShiftOverlay { overlay, .. }
+                    if overlay.covers_pending_layout(&self.wb)))
+            {
+                events.truncate(start);
+                events.push(NetEvent::Denied(net::UNCONFIRMED_TAKEOVER.into()));
+                break;
             }
         }
         let mut events_iter = events.into_iter().peekable();
@@ -1497,7 +1532,7 @@ impl SheetApp {
                     self.clear_notice_tag("collab_lost");
                     self.status = "已连接".into();
                 }
-                net::NetEvent::Welcome { peers, delta_sync, clock } => {
+                net::NetEvent::Welcome { room_id: new_room, generation, peers, delta_sync, clock } => {
                     // Changing sites clears the old history. Keep it until the host and room are verified.
                     if let Some(peer) = self.doc.collab.peer.as_ref() {
                         self.undo.set_site(peer.site);
@@ -1516,11 +1551,6 @@ impl SheetApp {
                     self.dialogs.collab_chart_app.members_join_error = None;
                     let was_in_snapshot = self.doc.collab.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
-                    let new_room = self
-                        .net
-                        .as_ref()
-                        .map(|n| n.connected_room_id())
-                        .unwrap_or_default();
                     // 握手完成前发出去的光标会被丢掉；清一下，下一帧重发。
                     self.doc.collab.last_cursor = None;
                     self.doc.collab.locks = sheetcore::sync::LockTable::default();
@@ -1542,6 +1572,9 @@ impl SheetApp {
                         self.recover_unsent_guest_edits(&net.outbox_session_id(), &prev_coord);
                     }
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
+                    if let Some(n) = self.net.as_ref() {
+                        n.accept_snapshot_generation(generation);
+                    }
                     let wb_matched_epoch = self.workspace.polling_parked_collab
                         || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     self.doc.collab.shift_intro.begin_welcome(new_room);
@@ -1565,7 +1598,8 @@ impl SheetApp {
                     }
                     if let Some(peer) = self.doc.collab.peer.as_mut() {
                         peer.cells.clear();
-                        peer.clock = peer.clock.max(clock);
+                        // 新主持人从当前工作簿重新播种基线，旧房间尚未确认的单元格已按旧坐标暂存。
+                        peer.clock = if !same_room && !delta_sync { clock } else { peer.clock.max(clock) };
                     }
                     let me = self.doc.collab.peer.as_ref().map(|p| p.site).unwrap_or(0);
                     self.doc.collab.peers_list = peers
@@ -2742,7 +2776,13 @@ impl SheetApp {
                         self.set_status_warn(msg);
                     }
                 }
-                net::NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts } => {
+                net::NetEvent::Saved { room_id, clock, watermark_seq, biff8, ooxml_charts } => {
+                    // 后台标签可能尚在处理旧批次，而读取线程已切换到新房间的水位。
+                    let Some(room) = self.net.as_ref().map(|n| n.save_receipt_room()) else { continue };
+                    let current = room.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.doc.collab.shift_intro.room_id != room_id || *current != room_id {
+                        continue;
+                    }
                     doc_io::save::receive_host_save_with_receipts(
                         self,
                         clock,

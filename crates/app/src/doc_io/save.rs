@@ -433,6 +433,16 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
     if !host.finish_pending_edit() {
         return;
     }
+    save_committed(host, force_dialog, certificate);
+}
+
+/// Ctrl+S already finished the edit that was active at the time of the request.
+/// Recheck saving conditions on resume without committing a newer draft.
+pub(crate) fn save_committed<H: DocIoHost>(
+    host: &mut H,
+    force_dialog: bool,
+    certificate: Option<document_sign_ui::SignatureChoice>,
+) {
     if host.pivot_bg_running() {
         let uid = *host.io_mut().0.doc_uid;
         host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
@@ -514,7 +524,9 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         host.open_resign_dialog();
         return;
     }
-    if !force_dialog && host.io_ref().0.wb.path.is_some() && active_calculation_in_flight(host) {
+    if !force_dialog && certificate.is_none()
+        && host.io_ref().0.wb.path.is_some() && active_calculation_in_flight(host)
+    {
         // Saving now would recalculate the snapshot the worker is already calculating, and the
         // in-flight result could not be adopted until that duplicate finished.
         let (c, _) = host.io_mut();
@@ -569,7 +581,7 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         a.audit_keypair,
         c.doc.audit.rev.len(),
     );
-    *c.status = start_document_save_to(
+    let started = start_document_save_to(
         c.wb,
         c.tasks,
         c.doc.load.load_diag.as_ref(),
@@ -580,8 +592,14 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         deps_for_save,
         chosen,
         certificate,
-    )
-    .unwrap_or_else(|message| message);
+    );
+    // An explicit save can win the race with a previously deferred Ctrl+S. Its
+    // snapshot fulfils both requests. Never apply the old request to the next edit.
+    if started.is_ok() {
+        c.tasks.manual_save_queued = false;
+        c.tasks.save_after_recalc = false;
+    }
+    *c.status = started.unwrap_or_else(|message| message);
 }
 
 pub(crate) fn save_host(host: &impl DocIoHost) -> Option<(String, u64, Option<(u64, usize)>)> {
@@ -1405,7 +1423,19 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                             doc.core.tasks.manual_save_queued
                                 || doc.core.tasks.shared_autosave.unwrap_or(a.autosave)
                         }
-                        Some(_) => false,
+                        // A parked guest may finish its own requested save of a local copy.
+                        // A shared original still belongs to the host, including on reconnect.
+                        Some(_) => doc.core.tasks.manual_save_queued
+                            && doc.state.collab.joined_doc
+                            && !doc.state.collab.in_snapshot
+                            && !doc.state.collab.room_lost
+                            && !crate::collab_session::doc_shared_source_requires_host(
+                                doc.core.doc_uid,
+                                doc.core.wb.path.as_ref(),
+                                doc.core.net.as_ref(),
+                                &doc.core.tasks,
+                                &doc.state.collab,
+                            ),
                         None => doc.core.tasks.autosave_after_detach.unwrap_or(
                             doc.core.tasks.manual_save_queued
                                 || doc.core.tasks.shared_autosave.unwrap_or(a.autosave),
@@ -1680,7 +1710,7 @@ fn resume_save_after_calculation<H: DocIoHost>(host: &mut H) {
         return;
     }
     host.io_mut().0.tasks.save_after_recalc = false;
-    save(host, false);
+    save_committed(host, false, None);
 }
 
 pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {

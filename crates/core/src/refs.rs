@@ -1442,6 +1442,18 @@ fn relocate_cut_references(
             format!("{name}!")
         }
     };
+    let write_destination = |out: &mut Vec<u8>, qual: &mut Option<(String, usize)>| {
+        if !same_sheet || qualify {
+            if let Some((_, qstart)) = qual.take() {
+                out.truncate(qstart);
+            }
+            if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
+                out.extend_from_slice(fmt_qual(dst_sheet).as_bytes());
+            }
+        }
+    };
+    let full_rows = sc1 == 0 && sc2 == crate::sync::MAX_COLS - 1;
+    let full_cols = sr1 == 0 && sr2 == crate::sync::MAX_ROWS - 1;
 
     let b = formula.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(formula.len() + 16);
@@ -1467,8 +1479,11 @@ fn relocate_cut_references(
             qual = None;
             continue;
         }
-        if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i)
-            .or_else(|| report.and_then(|_| consume_3d_qualifier(b, i)))
+        // Jan:Mar!B2 is a 3D span. In Mar!B2:Mar!C3 the first qualifier
+        // has already been consumed, so B2:Mar! is not a sheet span.
+        if qual.is_none()
+            && let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i)
+                .or_else(|| consume_3d_qualifier(b, i))
         {
             out.extend_from_slice(&b[i..after_bang]);
             qual = Some(("\0EXT".into(), out.len()));
@@ -1542,6 +1557,50 @@ fn relocate_cut_references(
                 continue;
             }
         }
+        // A whole axis follows a cut only when every referenced cell moves together.
+        // Otherwise a formula changing sheets must keep reading the original sheet.
+        if (full_rows || full_cols || formula_moves && !same_sheet)
+            && (c == b'$' || c.is_ascii_alphanumeric())
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && let Some((end, mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }))) =
+                parse_ref_slot(b, i)
+        {
+            let ref_sheet = qual.as_ref().map_or(own_sheet, |(s, _)| s.as_str());
+            let moved = ref_sheet.eq_ignore_ascii_case(src_sheet) && match &mut axis {
+                SharedSlotKind::RowRange { r1, r2, .. }
+                    if full_rows && in_rect(*r1, 0) && in_rect(*r2, 0) && whole_range_moved(*r1, *r2) =>
+                {
+                    map_pt(*r1, 0).zip(map_pt(*r2, 0)).is_some_and(|((a, _), (b, _))| {
+                        if a.abs_diff(b) != r1.abs_diff(*r2) { return false; }
+                        (*r1, *r2) = (a, b);
+                        true
+                    })
+                }
+                SharedSlotKind::ColRange { c1, c2, .. }
+                    if full_cols && in_rect(0, *c1) && in_rect(0, *c2) && whole_range_moved(sr1, sr2) =>
+                {
+                    map_pt(0, *c1).zip(map_pt(0, *c2)).is_some_and(|((_, a), (_, b))| {
+                        (*c1, *c2) = (a, b);
+                        true
+                    })
+                }
+                _ => false,
+            };
+            if moved {
+                write_destination(&mut out, &mut qual);
+                let mut text = String::new();
+                SharedFormulaTemplate::emit_slot(&axis, 0, 0, &mut text);
+                out.extend_from_slice(text.as_bytes());
+            } else {
+                if formula_moves && !same_sheet && qual.is_none() {
+                    out.extend_from_slice(fmt_qual(src_sheet).as_bytes());
+                }
+                out.extend_from_slice(&b[i..end]);
+            }
+            i = end;
+            qual = None;
+            continue;
+        }
         if (c == b'$' || c.is_ascii_alphabetic())
             && (i == 0 || !is_ident_byte(b[i - 1]))
         {
@@ -1564,6 +1623,20 @@ fn relocate_cut_references(
                     // Check range A1:B2
                     if b.get(p) == Some(&b':') {
                         let mut q = p + 1;
+                        // Parse both endpoints as one range even when the second
+                        // repeats the sheet name. A partial cut must not split it.
+                        if qual.is_some()
+                            && let Some(end) = consume_sheet_atom(b, q)
+                            && b.get(end) == Some(&b'!')
+                        {
+                            let name = &formula[q..end];
+                            let name = name.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                                .map(|s| s.replace("''", "'"));
+                            if name.as_deref().unwrap_or(&formula[q..end]).eq_ignore_ascii_case(ref_sheet) {
+                                q = end + 1;
+                            }
+                        }
+                        let repeated_qualifier = &formula[p + 1..q];
                         let d3 = if b.get(q) == Some(&b'$') { q += 1; true } else { false };
                         let ls2 = q;
                         while q < b.len() && b[q].is_ascii_alphabetic() { q += 1; }
@@ -1628,17 +1701,17 @@ fn relocate_cut_references(
                                 }
                             }
                             if all_moved {
-                                if !same_sheet || qualify {
-                                    if let Some((_, qstart)) = qual.take() {
-                                        out.truncate(qstart);
-                                    }
-                                    if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
-                                        out.extend_from_slice(fmt_qual(dst_sheet).as_bytes());
-                                    }
-                                }
+                                write_destination(&mut out, &mut qual);
+                                let rhs = if repeated_qualifier.is_empty() || (same_sheet && !qualify) {
+                                    std::borrow::Cow::Borrowed(repeated_qualifier)
+                                } else if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
+                                    std::borrow::Cow::Owned(fmt_qual(dst_sheet))
+                                } else {
+                                    std::borrow::Cow::Borrowed("")
+                                };
                                 let txt = match (map_pt(r1, c1), map_pt(r2, c2)) {
                                     (Some((nr1, nc1)), Some((nr2, nc2))) => format!(
-                                        "{}{}{}{}:{}{}{}{}",
+                                        "{}{}{}{}:{rhs}{}{}{}{}",
                                         if d1 { "$" } else { "" }, col_label(nc1),
                                         if d2 { "$" } else { "" }, nr1 + 1,
                                         if d3 { "$" } else { "" }, col_label(nc2),
@@ -1663,14 +1736,7 @@ fn relocate_cut_references(
                         }
                     }
                     if targets_src && in_rect(r1, c1) {
-                        if !same_sheet || qualify {
-                            if let Some((_, qstart)) = qual.take() {
-                                out.truncate(qstart);
-                            }
-                            if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
-                                out.extend_from_slice(fmt_qual(dst_sheet).as_bytes());
-                            }
-                        }
+                        write_destination(&mut out, &mut qual);
                         let txt = match map_pt(r1, c1) {
                             Some((nr, nc)) => format!(
                                 "{}{}{}{}",
@@ -2330,6 +2396,56 @@ mod tests {
     }
     fn delete_col(at: u32, n: u32) -> Shift {
         Shift { axis: Axis::Col, delete: true, ..insert_row(at, n) }
+    }
+
+    #[test]
+    fn cut_repeated_sheet_endpoints_are_one_range_and_not_a_3d_span() {
+        let formula = "=SUM(Mar!B2:Mar!C3)+SUM(Jan:Mar!B2)";
+        assert_eq!(
+            relocate_moved_rect(formula, "Summary", "Mar", (1, 1, 2, 2), "Mar", 1, 1),
+            "=SUM(Mar!C3:Mar!D4)+SUM(Jan:Mar!B2)"
+        );
+        assert_eq!(
+            relocate_moved_rect(formula, "Summary", "Mar", (1, 1, 1, 1), "New", 1, 1),
+            formula
+        );
+        assert_eq!(
+            relocate_moved_rect(
+                "=SUM('O''Brien'!$B2:'O''Brien'!C$3)", "Summary", "O'Brien",
+                (1, 1, 2, 2), "New Tab", 1, 1,
+            ),
+            "=SUM('New Tab'!$C3:'New Tab'!D$4)"
+        );
+    }
+
+    #[test]
+    fn cut_whole_axes_follow_only_complete_moves_and_keep_other_qualifiers() {
+        let rows = (1, 0, 3, crate::sync::MAX_COLS - 1);
+        let cols = (0, 1, crate::sync::MAX_ROWS - 1, 3);
+        assert_eq!(
+            relocate_moved_rect("=SUM(Ledger!$4:2,Ledger!1:2,Other!3:4,3:3)",
+                "Summary", "Ledger", rows, "New Tab", 3, 0),
+            "=SUM('New Tab'!$7:5,Ledger!1:2,Other!3:4,3:3)"
+        );
+        assert_eq!(
+            relocate_moved_rect("=SUM(B:$D,A:B,$1:2,[1]Ledger!C:D)",
+                "Ledger", "Ledger", cols, "Ledger", 0, 2),
+            "=SUM(D:$F,A:B,$1:2,[1]Ledger!C:D)"
+        );
+        assert_eq!(
+            relocate_moved_rows(
+                "=SUM(A:$C,$1:4,'Other Tab'!B:C,Dest!1:2)+B2+Z9+LEN(\"A:A\")",
+                "O'Brien", "O'Brien", (1, 1, 4, 3), "Dest", 1, 1, None, true,
+            ),
+            "=SUM('O''Brien'!A:$C,'O''Brien'!$1:4,'Other Tab'!B:C,Dest!1:2)+C3+'O''Brien'!Z9+LEN(\"A:A\")"
+        );
+        assert_eq!(
+            relocate_moved_rect(
+                "=SUM(Jan:Mar!B2,'Jan 1':'Mar'!B2,'Jan:Mar'!B2,[1]Jan:Mar!B2)+Mar!B2",
+                "Summary", "Mar", (1, 1, 1, 1), "Dest", 1, 1,
+            ),
+            "=SUM(Jan:Mar!B2,'Jan 1':'Mar'!B2,'Jan:Mar'!B2,[1]Jan:Mar!B2)+Dest!C3"
+        );
     }
 
     #[test]

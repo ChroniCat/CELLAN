@@ -1767,7 +1767,7 @@ impl SheetApp {
             let Some(request) = self.pivot_ui.queued_refreshes.pop_front() else {
                 if let Some((document, dialog, cert)) = self.pivot_ui.save_after_refresh.take()
                     && document == self.doc_uid {
-                    self.save_with_certificate(dialog, cert);
+                    crate::doc_io::save::save_committed(self, dialog, cert);
                 }
                 break;
             };

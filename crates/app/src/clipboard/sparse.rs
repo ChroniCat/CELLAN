@@ -899,13 +899,7 @@ impl SheetApp {
             }
         }
 
-        for (sheet, row, col, formula) in rewrites {
-            if let Some(mut cell) = self.wb.sheet(sheet).get(row,col).map(|v| v.into_owned()) {
-                let declared = self.wb.sheet(sheet).is_declared_dynamic_formula(row,col);
-                cell.formula = Some(formula.into());
-                self.wb.sheet_mut(sheet).set_with_dynamic_declaration(row, col, cell, declared);
-            }
-        }
+        self.wb.apply_move_formula_rewrites(&rewrites);
         let names_changed = move_refs.replay(&mut self.wb, true);
         if copy_runs {
             plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);

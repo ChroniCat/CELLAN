@@ -971,6 +971,11 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
     }
     c.doc.calc.open_edited_keys.clear();
     c.doc.calc.open_edited_keys_overflow = false;
+    // Switching tabs cancels the active recalculation. Keep Ctrl+S on its original
+    // document so the normal parked save worker recalculates that workbook if needed.
+    if std::mem::take(&mut c.tasks.save_after_recalc) && c.wb.dirty {
+        c.tasks.manual_save_queued = true;
+    }
     c.doc.collab.clear_transient_on_park();
     if c.workspace
         .pending_home_join_doc

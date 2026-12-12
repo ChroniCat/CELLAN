@@ -843,7 +843,30 @@ impl Operation {
         }
     }
 
+    fn declared_header(&self, sheet: &Sheet, rect: Rect) -> bool {
+        matches!(self, Self::Rows { detect_header: true, .. })
+            && sort_filter::has_declared_sort_header(sheet, rect)
+    }
+
+    fn row_data_rect(&self, sheet: &Sheet, mut rect: Rect, declared_header: bool) -> Rect {
+        if matches!(self, Self::Rows { detect_header: true, .. }) {
+            // A declared header is a minimum. Merged groups may span several rows.
+            let skip = sort_filter::sort_header_rows(sheet, rect).max(u32::from(declared_header));
+            rect.0 = rect.0.saturating_add(skip);
+        }
+        rect
+    }
+
     fn plan(
+        &self,
+        sheet: &Sheet,
+        index: usize,
+        rect: Rect,
+    ) -> Result<data_tools::RowChanges, String> {
+        self.plan_data(sheet, index, self.row_data_rect(sheet, rect, false))
+    }
+
+    fn plan_data(
         &self,
         sheet: &Sheet,
         index: usize,
@@ -851,20 +874,8 @@ impl Operation {
     ) -> Result<data_tools::RowChanges, String> {
         let (r1, c1, r2, c2) = rect;
         match self {
-            Self::Rows { col, asc, detect_header } => {
-                let skip = if *detect_header {
-                    sort_filter::sort_header_rows(sheet, rect)
-                } else {
-                    0
-                };
-                sort_filter::plan_sort_axis(
-                    sheet,
-                    index,
-                    (r1.saturating_add(skip), c1, r2, c2),
-                    *col,
-                    *asc,
-                    false,
-                )
+            Self::Rows { col, asc, .. } => {
+                sort_filter::plan_sort_axis(sheet, index, rect, *col, *asc, false)
             }
             Self::Columns { row, asc } => {
                 sort_filter::validate_sort_region(sheet, rect)?;
@@ -932,6 +943,8 @@ pub(crate) struct Pending {
     target: super::sheet_edit_target::SheetEditTarget,
     gate: crate::bg_gate::CoordGate,
     rect: Rect,
+    declared_header: bool,
+    conditional_format_gen: Option<u64>,
     operation: std::sync::Arc<Operation>,
     rx: Receiver<Result<(Sheet, Sheet, PreparedChanges), String>>,
 }
@@ -1206,6 +1219,15 @@ impl SheetApp {
             }
             return;
         }
+        let declared_header = operation.declared_header(sheet, rect);
+        // A first rule can appear mid-sort, and existing rules can read other sheets.
+        let conditional_format_gen = match &operation {
+            Operation::Multi { keys, .. } if keys.iter().any(|key| matches!(key.mode,
+                data_tools::SortMode::FillColor(_) | data_tools::SortMode::FontColor(_)
+                    | data_tools::SortMode::Icon { .. }
+            )) => Some(self.doc_gen),
+            _ => None,
+        };
         let snapshot = sheet.reorder_snapshot();
         let index = self.sheet_idx;
         let focus = (index, self.sel.0, self.sel.1);
@@ -1216,15 +1238,10 @@ impl SheetApp {
         std::thread::spawn(move || {
             let result = (|| {
                 let mut prepared = snapshot.clone();
+                let rect = worker_op.row_data_rect(&snapshot, rect, declared_header);
                 let sort = match worker_op.as_ref() {
-                    Operation::Rows { col, asc, detect_header } => {
-                        let (r1,c1,r2,c2) = rect;
-                        let skip = if *detect_header {
-                            sort_filter::sort_header_rows(&snapshot, rect)
-                        } else {
-                            0
-                        };
-                        data_tools::CompactSort::plan(&snapshot,index,(r1.saturating_add(skip),c1,r2,c2),*col,*asc,false)?
+                    Operation::Rows { col, asc, .. } => {
+                        data_tools::CompactSort::plan(&snapshot, index, rect, *col, *asc, false)?
                     }
                     Operation::Columns { row, asc } => {
                         sort_filter::validate_sort_region(&snapshot,rect)?;
@@ -1233,8 +1250,11 @@ impl SheetApp {
                         data_tools::CompactSort::plan(&snapshot,index,(r1,c1 + u32::from(header),r2,c2),*row,*asc,true)?
                     }
                     Operation::Multi { keys, header, horizontal, styles, cf_book } => {
+                        // The lightweight reorder snapshot omits conditional formatting.
+                        // Read the rules and their formula inputs from the same captured book.
+                        let sort_sheet = cf_book.as_ref().map_or(&snapshot, |book| book.sheet(index));
                         match data_tools::plan_large_sort_multi_with_context(
-                            &snapshot,
+                            sort_sheet,
                             styles.as_deref(),
                             cf_book.as_deref(),
                             index,
@@ -1288,7 +1308,7 @@ impl SheetApp {
                         },
                     ));
                 }
-                let changes = worker_op.plan(&snapshot, index, rect)?;
+                let changes = worker_op.plan_data(&snapshot, index, rect)?;
                 changes.apply(&mut prepared);
                 Ok((snapshot, prepared, PreparedChanges::Cells(changes)))
             })();
@@ -1301,6 +1321,8 @@ impl SheetApp {
             target: super::sheet_edit_target::SheetEditTarget::current(self,self.sel),
             gate,
             rect,
+            declared_header,
+            conditional_format_gen,
             operation: op,
             rx,
         });
@@ -1334,27 +1356,29 @@ impl SheetApp {
             return;
         }
         let current = self.wb.sheet(pending.sheet);
-        let whole_snapshot_matches = current.matches_reorder_source(&source);
-        if !whole_snapshot_matches && !current.same_sort_region(&source, pending.rect) {
+        let whole_snapshot_matches = current.matches_reorder_source(&source)
+            && current.dynamic_formula_declarations() == source.dynamic_formula_declarations();
+        if pending.conditional_format_gen.is_some_and(|generation| generation != self.doc_gen)
+            || pending.operation.declared_header(current, pending.rect) != pending.declared_header
+            || (!whole_snapshot_matches && !current.same_sort_region(&source, pending.rect))
+        {
             self.status = "排序区域已变更，请重新执行数据操作".into();
             return;
         }
         let focus = (pending.sheet, pending.target.at.0, pending.target.at.1);
         if self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
             if !whole_snapshot_matches {
-                let (r1,c1,r2,c2) = pending.rect;
-                self.wb.sheet(pending.sheet).rebase_row_changes(&source, &mut prepared,
-                    |k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col));
+                self.wb.sheet(pending.sheet).rebase_reorder_changes(&source, &mut prepared, pending.rect);
             }
             match changes {
                 PreparedChanges::Room { count } => {
                     let mut draft = self.wb.clone();
-                    draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
+                    draft.take_reorder_changes(pending.sheet, &mut prepared);
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count);
                 }
                 PreparedChanges::Cells(changes) if self.net.is_some() || self.doc.collab.room_lost => {
                     let mut draft = self.wb.clone();
-                    draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
+                    draft.take_reorder_changes(pending.sheet, &mut prepared);
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count);
                 }
                 PreparedChanges::Cells(changes) => {
@@ -1374,7 +1398,7 @@ impl SheetApp {
                         std::thread::spawn(move || drop((source, prepared)));
                         return;
                     }
-                    self.wb.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
+                    self.wb.take_reorder_changes(pending.sheet, &mut prepared);
                     let recalc = {
                         let after = self.wb.sheet(pending.sheet);
                         let safe = !self.wb.precision_as_displayed
@@ -1439,6 +1463,9 @@ impl SheetApp {
 
     fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) {
         use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
+        if !self.room_move_preserves_declarations(&draft) {
+            return;
+        }
         let Some(patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
             matches!(operation, Operation::Dedup { .. })) else {
             self.status = "数据重排超出协作事务范围，未写入".into();
@@ -1473,17 +1500,24 @@ impl SheetApp {
         if !changes.deltas.is_empty() || !changes.notes.is_empty() {
             let sheet = self.wb.sheet_mut(focus.0);
             if let Some(prepared) = prepared {
-                sheet.take_row_changes(prepared);
+                sheet.take_reorder_changes(prepared);
             } else {
                 changes.apply(sheet);
             }
-            let mut recalc_keys: Vec<(usize, u32, u32)> = changes
-                .deltas
-                .iter()
-                .filter(|d| !d.before.same_input(&d.after) || d.before.value != d.after.value)
-                .map(|d| (d.sheet, d.row, d.col))
-                .collect();
-            let recalc = if recalc_keys.is_empty() {
+            let mut recalc_keys = Vec::new();
+            let mut declaration_changed = false;
+            for d in &changes.deltas {
+                if d.dynamic.is_some_and(|(before, after)| before != after) {
+                    declaration_changed = true;
+                    break;
+                }
+                if !d.before.same_input(&d.after) || d.before.value != d.after.value {
+                    recalc_keys.push((d.sheet, d.row, d.col));
+                }
+            }
+            let recalc = if declaration_changed {
+                sheetcore::tx::RecalcScope::Full
+            } else if recalc_keys.is_empty() {
                 sheetcore::tx::RecalcScope::None
             } else if !self.wb.precision_as_displayed
                 && recalc_keys.len() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS

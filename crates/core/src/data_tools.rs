@@ -1253,6 +1253,51 @@ fn apply_mixed_gather(
     apply_mixed_gather_inner(source, sheet_idx, region, order, horizontal, sheet, true)
 }
 
+// The columnar gather only moves cell storage. Move explicit array declarations
+// from the same immutable source and count only changes not already counted by
+// the cell/style gather. A permutation can move a declaration between two
+// identical formulas, or replace one declared formula with another.
+fn gather_dynamic_declarations(
+    source: &Sheet,
+    sheet: &mut Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+    order: &[u32],
+    horizontal: bool,
+) -> usize {
+    let mut anchors = source.dynamic_formula_declarations().iter()
+        .filter(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col))
+        .peekable();
+    if anchors.peek().is_none() { return 0; }
+    let first = if horizontal { c1 } else { r1 };
+    let mut inverse = vec![0; order.len()];
+    for (dst, &src) in order.iter().enumerate() {
+        inverse[(src - first) as usize] = first + dst as u32;
+    }
+    let mut extra = 0;
+    let mut update = |(r, c), declared| {
+        if cell_views_eq(source.get_view(r, c), sheet.get_view(r, c))
+            && source.style_of(r, c) == sheet.style_of(r, c)
+        {
+            extra += 1;
+        }
+        sheet.set_dynamic_formula_declaration(r, c, declared);
+    };
+    for k in anchors {
+        let line = if horizontal { k.col } else { k.row };
+        let i = (line - first) as usize;
+        let coords = |line| if horizontal { (k.row, line) } else { (line, k.col) };
+        let (sr, sc) = coords(order[i]);
+        let (dr, dc) = coords(inverse[i]);
+        if !source.is_declared_dynamic_formula(sr, sc) {
+            update((k.row, k.col), false);
+        }
+        if !source.is_declared_dynamic_formula(dr, dc) {
+            update((dr, dc), true);
+        }
+    }
+    extra
+}
+
 fn apply_mixed_gather_inner(
     source: &Sheet,
     sheet_idx: usize,
@@ -1287,7 +1332,7 @@ fn apply_mixed_gather_inner(
                 note_edit.apply_on_sheet(sheet, true);
             }
         }
-        return changed;
+        return changed + gather_dynamic_declarations(source, sheet, region, order, true);
     }
     let (cells, cleared) = sheet.cells_and_cleared_mut();
     let cell_changed = cells.gather_rows(
@@ -1438,7 +1483,8 @@ fn apply_mixed_gather_inner(
             note_edit.apply_on_sheet(sheet, true);
         }
     }
-    let total = cell_changed + style_only_changed;
+    let total = cell_changed + style_only_changed
+        + gather_dynamic_declarations(source, sheet, region, order, false);
     if total > 0 && !sheet.loading {
         sheet.edited = true;
     }
@@ -1490,7 +1536,7 @@ impl CompactSort {
     }
 
     /// Parallel columnar gather directly into `sheet` (no per-cell `CellDelta` / `sheet.set` loop).
-    /// Returns exact count of changed cells (value/formula OR style).
+    /// Returns exact count of changed cells (value, formula, declaration or style).
     pub fn apply_to_sheet(&self, sheet: &mut Sheet) -> usize {
         match self {
             Self::Numeric(n) => n.apply_to_sheet(sheet),
@@ -1889,6 +1935,15 @@ fn apply_horizontal_gather(
     total_changed
 }
 
+fn reorder_dynamic_flags(
+    sheet: &Sheet, dst: (u32, u32), src: Option<(u32, u32)>,
+) -> Option<(bool, bool)> {
+    if sheet.dynamic_formula_declarations().is_empty() { return None; }
+    let before = sheet.is_declared_dynamic_formula(dst.0, dst.1);
+    let after = src.is_some_and(|(r, c)| sheet.is_declared_dynamic_formula(r, c));
+    (before || after).then_some((before, after))
+}
+
 fn reorder_delta_cached(
     sheet: &Sheet,
     sheet_idx: usize,
@@ -1928,9 +1983,10 @@ fn reorder_delta_cached(
         after.formula = Some(f);
     }
     let before = before.map(|v| v.to_cell()).unwrap_or_default();
-    if before != after || before_style != after_style {
+    let dynamic = reorder_dynamic_flags(sheet, (row, col), src.map(coords));
+    if before != after || before_style != after_style || dynamic.is_some_and(|(a,b)| a != b) {
         return Some(CellDelta {
-            dynamic: None,
+            dynamic,
             sheet: sheet_idx,
             row,
             col,
@@ -1972,6 +2028,9 @@ impl RowChanges {
         for d in &self.deltas {
             if d.before != d.after {
                 sheet.set(d.row, d.col, d.after.clone());
+            }
+            if let Some((_, declared)) = d.dynamic {
+                sheet.set_dynamic_formula_declaration(d.row, d.col, declared);
             }
             if d.before_style != d.after_style {
                 sheet.set_style(d.row, d.col, d.after_style);
@@ -2110,9 +2169,10 @@ pub(crate) fn reorder_lines(
                             after.formula = Some(f);
                         }
                         let before_cell = before.map(|v| v.to_cell()).unwrap_or_default();
-                        if before_cell != after || before_style != after_style {
+                        let dynamic = reorder_dynamic_flags(sheet, (dst, col), src.map(|sr| (sr, col)));
+                        if before_cell != after || before_style != after_style || dynamic.is_some_and(|(a,b)| a != b) {
                             out.push(CellDelta {
-                                dynamic: None,
+                                dynamic,
                                 sheet: sheet_idx,
                                 row: dst,
                                 col,
@@ -3307,6 +3367,88 @@ pub fn text_to_columns(sheet: &mut Sheet, region: (u32, u32, u32, u32), delim: c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_moves_dynamic_declarations_even_when_formula_and_cache_match() {
+        let mut wb = crate::Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for (row, key) in [(0, 2.0), (1, 1.0)] {
+            sh.set(row, 0, Cell { value: Value::Number(key), formula: None });
+            // The two records differ only by the sort key and the formula declaration.
+            sh.set_with_dynamic_declaration(row, 1, Cell {
+                value: Value::Number(2.0), formula: Some("=1+1".into()),
+            }, row == 0);
+        }
+        let declarations = |sheet: &Sheet| {
+            [0, 1].map(|row| sheet.is_declared_dynamic_formula(row, 1))
+        };
+        let region = (0, 0, 1, 1);
+        let changes = crate::sort_filter::plan_sort_axis(sh, 0, region, 0, true, false).unwrap();
+        let mut gathered = sh.clone();
+        crate::sort_filter::sort_range(&mut gathered, 0, 0, 1, 1, 0, true).unwrap();
+        changes.apply(sh);
+        assert_eq!(sh.value(0, 0), Value::Number(1.0));
+        assert_eq!(gathered.value(0, 0), Value::Number(1.0));
+        assert_eq!([declarations(sh), declarations(&gathered)], [[false, true]; 2]);
+
+        let mut undo = crate::undo::UndoStack::new();
+        undo.push(crate::undo::Action {
+            label: "排序".into(),
+            deltas: changes.deltas,
+            focus: (0, 0, 0),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        });
+        undo.tag_sorted_cells(changes.permutation.unwrap());
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(declarations(wb.sheet(0)), [true, false]);
+        undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(declarations(wb.sheet(0)), [false, true]);
+    }
+
+    #[test]
+    fn horizontal_sort_preserves_distinct_declared_formulas_and_compact_history() {
+        let mut wb = crate::Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for (col, key, formula) in [(2, 2.0, "=1+1"), (3, 1.0, "=1+0")] {
+            sh.set(0, col, Cell { value: Value::Number(key), formula: None });
+            sh.set_with_dynamic_declaration(1, col, Cell {
+                value: Value::Number(key), formula: Some(formula.into()),
+            }, true);
+            sh.set_with_dynamic_declaration(2, col, Cell {
+                value: Value::Number(4.0), formula: Some("=2+2".into()),
+            }, col == 2);
+        }
+        let check = |sheet: &Sheet, sorted| {
+            let (a, b) = if sorted { (3, 2) } else { (2, 3) };
+            assert_eq!(sheet.formula_of(1, a), Some("=1+1"));
+            assert_eq!(sheet.formula_of(1, b), Some("=1+0"));
+            assert!(sheet.is_declared_dynamic_formula(1, a));
+            assert!(sheet.is_declared_dynamic_formula(1, b));
+            assert!(sheet.is_declared_dynamic_formula(2, a));
+            assert!(!sheet.is_declared_dynamic_formula(2, b));
+        };
+        let region = (0, 2, 2, 3);
+        let changes = crate::sort_filter::plan_sort_axis(sh, 0, region, 0, true, true).unwrap();
+        let mut normal = sh.clone();
+        changes.apply(&mut normal);
+        check(&normal, true);
+        let compact = CompactSort::plan_with_min_area(sh, 0, region, 0, true, true, 0).unwrap().unwrap();
+        assert_eq!(compact.deltas().count(), 6);
+        assert_eq!(compact.apply_to_sheet(sh), 6);
+        check(sh, true);
+        let mut undo = crate::undo::UndoStack::new();
+        undo.push_compact_sort("排序", compact, (0, 0, 2));
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        check(wb.sheet(0), false);
+        undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        check(wb.sheet(0), true);
+    }
 
     #[test]
     fn compact_mixed_sort_matches_formula_and_style_deltas_in_both_directions() {

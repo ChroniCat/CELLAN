@@ -1459,6 +1459,28 @@ impl CellShiftOverlay {
         self.format_version >= 1 && self.format_version <= CURRENT_OVERLAY_FORMAT_VERSION
     }
 
+    /// 旧主持人确认收件后，新主持人仍可能缺少最后一笔布局修改。
+    /// 只核对本地待保存的项目，允许新快照带来其他布局变化。
+    pub fn covers_pending_layout(&self, wb: &Workbook) -> bool {
+        self.is_full_state() && wb.sheets.iter().enumerate().all(|(index, sheet)| {
+            if !sheet.freeze_dirty && !sheet.layout_dirty && !sheet.page_dirty {
+                return true;
+            }
+            let Some(remote) = self.sheets.get(index).filter(|s| s.name == sheet.name) else {
+                return false;
+            };
+            let layout = &remote.layout;
+            (!sheet.freeze_dirty || layout.freeze == sheet.freeze)
+                && (!sheet.page_dirty || layout.page == sanitize_page_setup(&sheet.page))
+                && (!sheet.layout_dirty
+                    || (layout.rows == OverlayAxis::capture(&sheet.rows)
+                        && layout.cols == OverlayAxis::capture(&sheet.cols)
+                        && layout.hidden_rows == sheet.hidden_rows.intervals()
+                        && layout.hidden_rows_user == sheet.hidden_rows_user.intervals()
+                        && layout.hidden_cols == sheet.hidden_cols.intervals()))
+        })
+    }
+
     #[inline]
     pub fn has_cell_images(&self) -> bool {
         self.cell_images.as_ref().is_some_and(|images| !images.is_empty())

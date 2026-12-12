@@ -1838,12 +1838,23 @@ impl SheetApp {
         self.start_host_with_options(None, true);
     }
 
+    pub(crate) fn must_keep_guest_edits(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.hosting && n.must_keep_guest_edits(
+            self.wb.dirty && self.wb.sheets.iter().any(|s| s.freeze_dirty || s.layout_dirty || s.page_dirty),
+        ))
+    }
+
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
         if (self.net.is_none() && self.wb.dirty)
             || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some()
         {
+            return;
+        }
+        // 接任者可能使用另一地址。更换整个网络连接前同样要检查旧连接的未确认修改。
+        if self.must_keep_guest_edits() {
+            self.set_status_warn(net::UNCONFIRMED_TAKEOVER);
             return;
         }
         if let Some(reason) = info
@@ -2559,6 +2570,10 @@ impl SheetApp {
                         .split(',')
                         .any(|a| a.trim().eq_ignore_ascii_case(&addr))
             });
+        if reconnecting_guest && self.must_keep_guest_edits() {
+            self.set_status_warn(net::UNCONFIRMED_TAKEOVER);
+            return;
+        }
         let current_is_empty_blank = !self.workspace.has_open_workbook
             || (self.wb.path.is_none()
                 && !self.wb.dirty

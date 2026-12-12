@@ -1317,15 +1317,7 @@ impl SheetApp {
                 }
             }
         }
-        if !cut_rewrites.is_empty() {
-            for (s, rr, cc, nf) in &cut_rewrites {
-                if let Some(mut cell) = self.wb.sheet(*s).get(*rr, *cc).map(|c| c.into_owned()) {
-                    let declared = self.wb.sheet(*s).is_declared_dynamic_formula(*rr,*cc);
-                    cell.formula = Some(nf.as_str().into());
-                    self.wb.sheet_mut(*s).set_with_dynamic_declaration(*rr, *cc, cell, declared);
-                }
-            }
-        }
+        self.wb.apply_move_formula_rewrites(&cut_rewrites);
         let names_changed = move_refs.replay(&mut self.wb, true);
         if copy_runs {
             plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);

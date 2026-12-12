@@ -2677,6 +2677,8 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
     {
         let net = guest.net.as_ref().unwrap();
         net.inject_event_for_test(crate::net::NetEvent::Welcome {
+            room_id: net.connected_room_id(),
+            generation: 0,
             peers: vec![(1, "Host".into(), 1)],
             delta_sync: false,
             clock: 10,
@@ -2822,6 +2824,8 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         {
             let net = guest.net.as_ref().unwrap();
             net.inject_event_for_test(crate::net::NetEvent::Welcome {
+                room_id: net.connected_room_id(),
+                generation: 0,
                 peers: vec![(1, "Host".into(), 1)],
                 delta_sync: false,
                 clock: 10,
@@ -2953,6 +2957,8 @@ fn biff8_legacy_overlay_replays_each_structural_row_op_once() {
         guest.undo.set_site(2);
         let net = guest.net.as_ref().unwrap();
         net.inject_event_for_test(NetEvent::Welcome {
+            room_id: net.connected_room_id(),
+            generation: 0,
             peers: vec![(1, "Host".into(), 1)], delta_sync: false, clock: 10,
         });
         net.inject_event_for_test(NetEvent::StructuralHistory(history.clone()));
@@ -3750,6 +3756,8 @@ fn phase7_r1_aborted_snapshot_denied_or_disconnected_clears_struct_history() {
         {
             let net = guest.net.as_ref().unwrap();
             net.inject_event_for_test(crate::net::NetEvent::Welcome {
+                room_id: net.connected_room_id(),
+                generation: 0,
                 peers: vec![(1, "Host".into(), 1)],
                 delta_sync: false,
                 clock: 5,
