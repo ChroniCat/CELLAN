@@ -318,6 +318,54 @@ pub(crate) enum NoteScrollCmd {
     Match(usize),
 }
 
+/// 无堆分配的 128 位文本内容指纹（8 字节块加速 + 双独立哈希），用于批注布局/查找/排版缓存键。
+pub(crate) fn text_fingerprint_128(text: &str) -> (usize, u64, u64) {
+    let bytes = text.as_bytes();
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        h1 ^= w;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(13) ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    for &b in chunks.remainder() {
+        let v = u64::from(b);
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ v;
+        h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    (bytes.len(), h1, h2)
+}
+
+/// 批注正文多行输入框 `Arc<Galley>` 记忆化缓存条目。
+pub(crate) struct CachedNoteGalley {
+    pub(crate) text_sig: (usize, u64, u64),
+    pub(crate) wrap_width_bits: u32,
+    pub(crate) font_size_bits: u32,
+    pub(crate) color: [u8; 4],
+    pub(crate) pixels_per_point_bits: u32,
+    pub(crate) font_atlas: crate::grid_render_cache::FontAtlasId,
+    pub(crate) sys_fonts_gen: u64,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
+}
+
+/// 批注窗口布局缓存键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoteLayoutCacheKey {
+    text_sig: (usize, u64, u64),
+    screen_bits: (u32, u32, u32, u32),
+    expanded: bool,
+    find_open: bool,
+    phrases_manage_open: bool,
+    has_thread: bool,
+    anchor_bits: Option<(u32, u32)>,
+    en: bool,
+}
+
 /// 批注便签编辑器的阅读辅助状态（大窗切换、批注内查找、一键回顶/到底）
 #[derive(Default)]
 pub(crate) struct NoteEditorUiState {
@@ -327,6 +375,21 @@ pub(crate) struct NoteEditorUiState {
     pub(crate) find_idx: usize,
     pub(crate) find_focus_requested: bool,
     pub(crate) scroll_cmd: Option<NoteScrollCmd>,
+    find_cache_valid: bool,
+    find_cache_text_sig: (usize, u64, u64),
+    find_cache_query: String,
+    find_cache_matches: Vec<(usize, usize)>,
+    layout_cache_key: Option<NoteLayoutCacheKey>,
+    layout_cache_val: Option<crate::note_editor_dialog::NoteWindowLayout>,
+    pub(crate) cached_galley: Option<CachedNoteGalley>,
+    pub(crate) thread_heights_key: Option<(usize, u32, u32, usize, u32)>,
+    pub(crate) thread_entry_heights: Vec<f32>,
+    #[cfg(test)]
+    pub(crate) find_cache_builds: u64,
+    #[cfg(test)]
+    pub(crate) layout_cache_builds: u64,
+    #[cfg(test)]
+    pub(crate) galley_cache_hits: u64,
 }
 
 impl NoteEditorUiState {
@@ -337,6 +400,94 @@ impl NoteEditorUiState {
         self.find_idx = 0;
         self.find_focus_requested = false;
         self.scroll_cmd = None;
+        self.clear_find_cache();
+        self.layout_cache_key = None;
+        self.layout_cache_val = None;
+        self.cached_galley = None;
+        self.thread_heights_key = None;
+        self.thread_entry_heights.clear();
+    }
+
+    pub(crate) fn clear_find_cache(&mut self) {
+        self.find_cache_valid = false;
+        self.find_cache_text_sig = (0, 0, 0);
+        self.find_cache_query.clear();
+        self.find_cache_matches.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cached_window_layout(
+        &mut self,
+        screen: Rect,
+        text: &str,
+        expanded: bool,
+        find_open: bool,
+        phrases_manage_open: bool,
+        has_thread: bool,
+        anchor: Option<Pos2>,
+    ) -> crate::note_editor_dialog::NoteWindowLayout {
+        let key = NoteLayoutCacheKey {
+            text_sig: text_fingerprint_128(text),
+            screen_bits: (
+                screen.min.x.to_bits(),
+                screen.min.y.to_bits(),
+                screen.max.x.to_bits(),
+                screen.max.y.to_bits(),
+            ),
+            expanded,
+            find_open,
+            phrases_manage_open,
+            has_thread,
+            anchor_bits: anchor.map(|p| (p.x.to_bits(), p.y.to_bits())),
+            en: crate::i18n::is_en(),
+        };
+        if self.layout_cache_key == Some(key)
+            && let Some(cached) = self.layout_cache_val
+        {
+            return cached;
+        }
+        let layout = crate::note_editor_dialog::compute_note_window_layout(
+            screen,
+            text,
+            expanded,
+            find_open,
+            phrases_manage_open,
+            has_thread,
+            anchor,
+        );
+        self.layout_cache_key = Some(key);
+        self.layout_cache_val = Some(layout);
+        #[cfg(test)]
+        {
+            self.layout_cache_builds = self.layout_cache_builds.saturating_add(1);
+        }
+        layout
+    }
+
+    pub(crate) fn cached_find_matches(&mut self, text: &str) -> &[(usize, usize)] {
+        if self.find_query.trim().is_empty() || text.is_empty() {
+            if !self.find_cache_matches.is_empty() {
+                self.find_cache_matches.clear();
+            }
+            self.find_cache_valid = false;
+            return &[];
+        }
+        let text_sig = text_fingerprint_128(text);
+        if !self.find_cache_valid
+            || self.find_cache_query != self.find_query
+            || self.find_cache_text_sig != text_sig
+        {
+            self.find_cache_matches = find_comment_matches(text, &self.find_query);
+            self.find_cache_text_sig = text_sig;
+            self.find_cache_query.clear();
+            self.find_cache_query.push_str(&self.find_query);
+            self.find_cache_valid = true;
+            #[cfg(test)]
+            {
+                self.find_cache_builds = self.find_cache_builds.saturating_add(1);
+            }
+        }
+        &self.find_cache_matches
     }
 }
 
@@ -350,7 +501,12 @@ pub(crate) fn find_comment_matches(text: &str, query: &str) -> Vec<(usize, usize
     if q_chars.is_empty() {
         return Vec::new();
     }
-    let mut lowered: Vec<(char, usize)> = Vec::with_capacity(text.len());
+    let est_chars = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    let mut lowered: Vec<(char, usize)> = Vec::with_capacity(est_chars);
     for (ci, ch) in text.chars().enumerate() {
         for lch in ch.to_lowercase() {
             lowered.push((lch, ci));
@@ -373,6 +529,7 @@ pub(crate) fn find_comment_matches(text: &str, query: &str) -> Vec<(usize, usize
 }
 
 /// 侧边栏单条批注超过阈值时默认折叠预览，避免一条几十行的批注霸占整个侧栏视口
+#[cfg(test)]
 pub(crate) fn comment_needs_collapse(text: &str) -> bool {
     text.split('\n').count() > 6 || text.chars().count() > 220
 }
@@ -465,12 +622,73 @@ pub(crate) struct CommentListItem {
     pub(crate) col: u32,
     pub(crate) cell_addr: String,
     pub(crate) cell_value: String,
+    pub(crate) cell_value_snip: String,
     pub(crate) is_thread: bool,
     pub(crate) resolved: bool,
     pub(crate) author: String,
     pub(crate) text: String,
     pub(crate) reply_count: usize,
     pub(crate) entries: Vec<ThreadEntry>,
+    pub(crate) line_count: usize,
+    pub(crate) needs_collapse: bool,
+    pub(crate) needs_expanded_scroll: bool,
+    pub(crate) collapsed_preview: String,
+    pub(crate) base_height_collapsed: f32,
+    pub(crate) base_height_expanded: f32,
+}
+
+impl CommentListItem {
+    fn precompute_display_fields(
+        cell_value: &str,
+        text: &str,
+    ) -> (String, usize, bool, bool, String, f32, f32) {
+        let cell_value_snip = if cell_value.is_empty() {
+            String::new()
+        } else {
+            cell_value.chars().take(36).collect()
+        };
+        let mut line_count = 1usize;
+        let mut char_count = 0usize;
+        let mut cur_line_chars = 0usize;
+        let mut est_lines_raw = 0.0f32;
+        if !text.is_empty() {
+            for ch in text.chars() {
+                char_count += 1;
+                if ch == '\n' {
+                    est_lines_raw += (cur_line_chars as f32 / 24.0).ceil().max(1.0);
+                    cur_line_chars = 0;
+                    line_count += 1;
+                } else {
+                    cur_line_chars += 1;
+                }
+            }
+            est_lines_raw += (cur_line_chars as f32 / 24.0).ceil().max(1.0);
+        } else {
+            est_lines_raw = 1.0;
+        }
+        let needs_collapse = line_count > 6 || char_count > 220;
+        let needs_expanded_scroll = needs_collapse && (line_count > 16 || char_count > 550);
+        let collapsed_preview = if needs_collapse {
+            collapsed_comment_preview(text)
+        } else {
+            String::new()
+        };
+        let extra_val = if cell_value.is_empty() { 0.0 } else { 18.0 };
+        let extra_toggle = if needs_collapse { 20.0 } else { 0.0 };
+        let base_height_collapsed =
+            66.0 + extra_val + extra_toggle + est_lines_raw.clamp(1.0, 6.0) * 16.5;
+        let base_height_expanded =
+            66.0 + extra_val + extra_toggle + est_lines_raw.clamp(1.0, 14.0) * 16.5;
+        (
+            cell_value_snip,
+            line_count,
+            needs_collapse,
+            needs_expanded_scroll,
+            collapsed_preview,
+            base_height_collapsed,
+            base_height_expanded,
+        )
+    }
 }
 
 /// ISO-8601 UTC 时间戳（用于线程回复与批注元数据）
@@ -669,6 +887,16 @@ impl SheetApp {
                     .unwrap_or_default();
                 let cell_addr = cell_name(r, c);
                 if let Some(tc) = sh.threads.get(&key) {
+                    let text = tc.summary_text();
+                    let (
+                        cell_value_snip,
+                        line_count,
+                        needs_collapse,
+                        needs_expanded_scroll,
+                        collapsed_preview,
+                        base_height_collapsed,
+                        base_height_expanded,
+                    ) = CommentListItem::precompute_display_fields(&cell_value, &text);
                     items.push(CommentListItem {
                         sheet_idx: si,
                         sheet_name: sh.name.clone(),
@@ -676,14 +904,30 @@ impl SheetApp {
                         col: c,
                         cell_addr,
                         cell_value,
+                        cell_value_snip,
                         is_thread: true,
                         resolved: tc.resolved,
                         author: tc.root_author().to_string(),
-                        text: tc.summary_text(),
+                        text,
                         reply_count: tc.entries.len(),
                         entries: tc.entries.clone(),
+                        line_count,
+                        needs_collapse,
+                        needs_expanded_scroll,
+                        collapsed_preview,
+                        base_height_collapsed,
+                        base_height_expanded,
                     });
                 } else if let Some(n) = sh.notes.get(&key) {
+                    let (
+                        cell_value_snip,
+                        line_count,
+                        needs_collapse,
+                        needs_expanded_scroll,
+                        collapsed_preview,
+                        base_height_collapsed,
+                        base_height_expanded,
+                    ) = CommentListItem::precompute_display_fields(&cell_value, &n.text);
                     items.push(CommentListItem {
                         sheet_idx: si,
                         sheet_name: sh.name.clone(),
@@ -691,12 +935,19 @@ impl SheetApp {
                         col: c,
                         cell_addr,
                         cell_value,
+                        cell_value_snip,
                         is_thread: false,
                         resolved: false,
                         author: n.author.clone(),
                         text: n.text.clone(),
                         reply_count: 0,
                         entries: Vec::new(),
+                        line_count,
+                        needs_collapse,
+                        needs_expanded_scroll,
+                        collapsed_preview,
+                        base_height_collapsed,
+                        base_height_expanded,
                     });
                 }
             }
@@ -1380,6 +1631,7 @@ impl SheetApp {
                         total_deleted += 1;
                         self.doc.comments.pinned_comments.remove(&(sid, key));
                         self.doc.comments.comment_card_offsets.remove(&(sid, key));
+                        self.doc.comments.hidden_in_show_all.remove(&(sid, key));
                         if let Some(old_n) = rm_n {
                             note_diffs.push(((r, c), Some(old_n), None));
                         }
@@ -1970,18 +2222,19 @@ impl SheetApp {
             self.comments_panel.author_filter.clear();
             cache.filter_valid = false;
         }
-        let q_trim = self.comments_panel.query.trim().to_string();
-        let filter_sig = (
-            self.comments_panel.status_filter,
-            self.comments_panel.author_filter.clone(),
-            q_trim,
-        );
-        if !cache.filter_valid || cache.filter_sig != filter_sig {
-            let q_low = filter_sig.2.to_lowercase();
+        let q_trim = self.comments_panel.query.trim();
+        let filter_changed = !cache.filter_valid
+            || cache.filter_sig.0 != self.comments_panel.status_filter
+            || cache.filter_sig.1 != self.comments_panel.author_filter
+            || cache.filter_sig.2 != q_trim;
+        if filter_changed {
+            let status_filter = self.comments_panel.status_filter;
+            let author_filter = self.comments_panel.author_filter.as_str();
+            let q_low = q_trim.to_lowercase();
             let mut filtered_indices = Vec::new();
             let mut has_unresolved = false;
             for (idx, item) in cache.all_items.iter().enumerate() {
-                match filter_sig.0 {
+                match status_filter {
                     CommentStatusFilter::All => {}
                     CommentStatusFilter::Open => {
                         if item.is_thread && item.resolved {
@@ -2004,7 +2257,7 @@ impl SheetApp {
                         }
                     }
                 }
-                if !filter_sig.1.is_empty() && item.author.trim() != filter_sig.1 {
+                if !author_filter.is_empty() && item.author.trim() != author_filter {
                     continue;
                 }
                 if !q_low.is_empty() && !cache.haystacks[idx].contains(&q_low) {
@@ -2019,26 +2272,25 @@ impl SheetApp {
                 .iter()
                 .map(|&idx| {
                     let it = &cache.all_items[idx];
-                    let collapsed = comment_needs_collapse(&it.text)
+                    if it.needs_collapse
                         && !self
                             .comments_panel
                             .expanded_cards
-                            .contains(&(it.sheet_idx, it.row, it.col));
-                    let max_lines = if collapsed { 6.0 } else { 14.0 };
-                    let est_lines = it
-                        .text
-                        .lines()
-                        .map(|l| (l.chars().count() as f32 / 24.0).ceil().max(1.0))
-                        .sum::<f32>()
-                        .clamp(1.0, max_lines);
-                    let extra_val = if it.cell_value.is_empty() { 0.0 } else { 18.0 };
-                    let extra_toggle = if comment_needs_collapse(&it.text) { 20.0 } else { 0.0 };
-                    66.0 + extra_val + extra_toggle + est_lines * 16.5
+                            .contains(&(it.sheet_idx, it.row, it.col))
+                    {
+                        it.base_height_collapsed
+                    } else {
+                        it.base_height_expanded
+                    }
                 })
                 .collect();
             cache.filtered_indices = filtered_indices;
             cache.has_unresolved = has_unresolved;
-            cache.filter_sig = filter_sig;
+            cache.filter_sig.0 = status_filter;
+            cache.filter_sig.1.clear();
+            cache.filter_sig.1.push_str(author_filter);
+            cache.filter_sig.2.clear();
+            cache.filter_sig.2.push_str(q_trim);
             cache.filter_valid = true;
         }
         let total_count = cache.all_items.len();
@@ -2353,8 +2605,9 @@ impl SheetApp {
                                     }
                                     let margin = egui::Margin::symmetric(8, 3);
                                     let shape = ui.painter().add(egui::Shape::Noop);
-                                    let mut q_resp = ui_kit::singleline_edit(
+                                    let mut q_resp = ui_kit::singleline_edit_with_id(
                                         ui,
+                                        egui::Id::new("comments_panel_search_query"),
                                         &mut self.comments_panel.query,
                                         |te| {
                                             te.frame(false)
@@ -2374,6 +2627,9 @@ impl SheetApp {
                                                 )
                                         },
                                     );
+                                    if q_resp.changed() {
+                                        ctx.request_repaint();
+                                    }
                                     q_resp.rect += margin;
                                     let focused = q_resp.has_focus();
                                     let hov_t = ui_kit::anim_hover(
@@ -2649,14 +2905,12 @@ impl SheetApp {
                                 );
                             });
 
-                            if !item.cell_value.is_empty() {
-                                let val_snip: String =
-                                    item.cell_value.chars().take(36).collect();
+                            if !item.cell_value_snip.is_empty() {
                                 ui.label(
                                     egui::RichText::new(if en {
-                                        format!("Value: {val_snip}")
+                                        format!("Value: {}", item.cell_value_snip)
                                     } else {
-                                        format!("格值: {val_snip}")
+                                        format!("格值: {}", item.cell_value_snip)
                                     })
                                     .size(11.0)
                                     .color(pal.text_weak),
@@ -2665,10 +2919,10 @@ impl SheetApp {
 
                             // 正文（支持选中复制，双击跳转定位；超长批注默认 6 行折叠，展开后支持独立滚动条）
                             let card_key = (item.sheet_idx, item.row, item.col);
-                            let long_body = comment_needs_collapse(&item.text);
+                            let long_body = item.needs_collapse;
                             let expanded = !long_body
                                 || self.comments_panel.expanded_cards.contains(&card_key);
-                            let line_count = item.text.split('\n').count().max(1);
+                            let line_count = item.line_count;
                             let mut render_body = |ui: &mut egui::Ui, txt: &str| {
                                 let body_resp = ui.add(
                                     egui::Label::new(
@@ -2686,11 +2940,8 @@ impl SheetApp {
                                 }
                             };
                             if !expanded {
-                                let preview = collapsed_comment_preview(&item.text);
-                                render_body(ui, &preview);
-                            } else if long_body
-                                && (line_count > 16 || item.text.chars().count() > 550)
-                            {
+                                render_body(ui, &item.collapsed_preview);
+                            } else if item.needs_expanded_scroll {
                                 ui.scope(|ui| {
                                     let orig_widgets = ui.visuals().widgets.clone();
                                     ui_kit::style_list_scrollbar(ui);
@@ -2876,8 +3127,15 @@ impl SheetApp {
                                                 filter_chip(ui, tr("发送", "Send"), true).clicked();
                                             let r_margin = egui::Margin::symmetric(8, 3);
                                             let r_shape = ui.painter().add(egui::Shape::Noop);
-                                            let mut r_resp = ui_kit::singleline_edit(
+                                            let reply_edit_id = egui::Id::new((
+                                                "comments_panel_reply_draft",
+                                                item.sheet_idx,
+                                                item.row,
+                                                item.col,
+                                            ));
+                                            let mut r_resp = ui_kit::singleline_edit_with_id(
                                                 ui,
+                                                reply_edit_id,
                                                 &mut self.comments_panel.reply_draft,
                                                 |te| {
                                                     te.frame(false)
@@ -2972,7 +3230,7 @@ impl SheetApp {
                 body_ui.scope(|ui| {
                     let orig_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
-                    if filtered_len <= 60 {
+                    if filtered_len == 0 {
                         egui::ScrollArea::vertical()
                             .id_salt("comments_sidebar_scroll")
                             .max_height(scroll_h)
@@ -2986,33 +3244,27 @@ impl SheetApp {
                                     .inner_margin(egui::Margin::symmetric(10, 8))
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 8.0;
-                                        if filtered_len == 0 {
-                                            ui_kit::state_view(
-                                                ui,
-                                                ui_kit::StateKind::Empty,
-                                                Icon::Comment,
-                                                if total_count == 0 {
-                                                    tr("暂无批注", "No Comments Yet")
-                                                } else {
-                                                    tr("没有匹配的批注", "No Matching Comments")
-                                                },
-                                                if total_count == 0 {
-                                                    tr(
-                                                        "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注",
-                                                        "Press Shift+F2 or click + New above to add a comment",
-                                                    )
-                                                } else {
-                                                    tr(
-                                                        "尝试清空搜索关键字或切换状态/作者筛选",
-                                                        "Try clearing the search query or changing filters",
-                                                    )
-                                                },
-                                            );
-                                            return;
-                                        }
-                                        for &idx in &cache.filtered_indices {
-                                            draw_card(ui, &cache.all_items[idx]);
-                                        }
+                                        ui_kit::state_view(
+                                            ui,
+                                            ui_kit::StateKind::Empty,
+                                            Icon::Comment,
+                                            if total_count == 0 {
+                                                tr("暂无批注", "No Comments Yet")
+                                            } else {
+                                                tr("没有匹配的批注", "No Matching Comments")
+                                            },
+                                            if total_count == 0 {
+                                                tr(
+                                                    "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注",
+                                                    "Press Shift+F2 or click + New above to add a comment",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "尝试清空搜索关键字或切换状态/作者筛选",
+                                                    "Try clearing the search query or changing filters",
+                                                )
+                                            },
+                                        );
                                     });
                             });
                     } else {
@@ -3030,8 +3282,8 @@ impl SheetApp {
                                     .show(ui, |ui| {
                                         let gap = 8.0f32;
                                         ui.spacing_mut().item_spacing.y = gap;
-                                        let vis_lo = (viewport.min.y - 260.0).max(0.0);
-                                        let vis_hi = viewport.max.y + 260.0;
+                                        let vis_lo = (viewport.min.y - 160.0).max(0.0);
+                                        let vis_hi = viewport.max.y + 160.0;
                                         let mut y = 8.0f32;
                                         let mut first = filtered_len;
                                         for pos in 0..filtered_len {
@@ -3049,7 +3301,13 @@ impl SheetApp {
                                         let mut pos = first;
                                         while pos < filtered_len && y <= vis_hi {
                                             let idx = cache.filtered_indices[pos];
-                                            let actual_h = draw_card(ui, &cache.all_items[idx]);
+                                            let item = &cache.all_items[idx];
+                                            let actual_h = ui
+                                                .push_id(
+                                                    ("comment_card", item.sheet_idx, item.row, item.col),
+                                                    |ui| draw_card(ui, item),
+                                                )
+                                                .inner;
                                             cache.card_heights[pos] = actual_h;
                                             y += actual_h + gap;
                                             pos += 1;
@@ -3083,6 +3341,9 @@ impl SheetApp {
                     self.sel_end = (r, c);
                     self.doc.view.extra_sel.clear();
                     self.ensure_visible();
+                    let sid = self.wb.sheet(self.sheet_idx).identity;
+                    let (ar, ac) = self.note_anchor(r, c);
+                    self.reveal_comment_display(sid, CellRef::new(ar, ac));
                 }
                 PanelAction::Edit(si, r, c) => {
                     if si != self.sheet_idx {

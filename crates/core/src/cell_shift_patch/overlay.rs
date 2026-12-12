@@ -46,7 +46,7 @@ fn is_zero_crop(v: &[f32; 4]) -> bool {
     v.iter().all(|x| *x == 0.0)
 }
 
-fn valid_excel_label(s: &str) -> bool {
+pub(crate) fn valid_excel_label(s: &str) -> bool {
     s.len() <= MAX_EXCEL_LABEL_BYTES && s.chars().count() <= MAX_EXCEL_LABEL_CHARS
 }
 
@@ -100,7 +100,7 @@ fn valid_intervals(intervals: &[(u32, u32)], limit: u32) -> bool {
     true
 }
 
-fn valid_page_setup(p: &PageSetup) -> bool {
+pub(crate) fn valid_page_setup(p: &PageSetup) -> bool {
     let max_text = crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES;
     p.margins
         .iter()
@@ -120,6 +120,8 @@ fn valid_page_setup(p: &PageSetup) -> bool {
             .is_none_or(|(a, b)| a <= b && b < crate::sync::MAX_ROWS)
         && p.title_cols
             .is_none_or(|(a, b)| a <= b && b < crate::sync::MAX_COLS)
+        && p.row_breaks.len() <= 65_536
+        && p.col_breaks.len() <= crate::sync::MAX_COLS as usize
         && p.row_breaks.iter().all(|&r| r < crate::sync::MAX_ROWS)
         && p.col_breaks.iter().all(|&c| c < crate::sync::MAX_COLS)
 }
@@ -178,7 +180,7 @@ fn sanitize_page_setup(src: &PageSetup) -> PageSetup {
     p
 }
 
-pub(super) fn valid_table(t: &Table) -> bool {
+pub(crate) fn valid_table(t: &Table) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     let max_cols = crate::sync::MAX_COLS as usize;
     valid_rect(&t.range)
@@ -197,7 +199,7 @@ pub(super) fn valid_table(t: &Table) -> bool {
         })
 }
 
-fn valid_sheet_protection(p: &SheetProtection) -> bool {
+pub(crate) fn valid_sheet_protection(p: &SheetProtection) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     p.algorithm.len() <= max_short
         && p.hash.len() <= max_short
@@ -205,12 +207,22 @@ fn valid_sheet_protection(p: &SheetProtection) -> bool {
         && p.spin <= 10_000_000
 }
 
-fn valid_protected_range(pr: &ProtectedRange) -> bool {
+pub(crate) fn valid_workbook_protection(p: &crate::protection::WorkbookProtection) -> bool {
+    let max_short = crate::sync::MAX_SHORT_TEXT;
+    p.algorithm.len() <= max_short
+        && p.hash.len() <= max_short
+        && p.salt.len() <= max_short
+        && p.spin <= 10_000_000
+}
+
+pub(crate) fn valid_protected_range(pr: &ProtectedRange) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     valid_excel_label(&pr.title)
+        && pr.security_descriptor.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
         && pr.algorithm.len() <= max_short
         && pr.hash.len() <= max_short
         && pr.salt.len() <= max_short
+        && pr.spin <= 10_000_000
         && pr.sqref.iter().all(valid_rect)
 }
 
@@ -317,6 +329,12 @@ struct OverlayLayout {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     col_levels: Vec<(u32, u8)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    outline_summary_below: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outline_summary_right: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outline_symbols: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     freeze: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "is_default_page")]
     page: PageSetup,
@@ -336,6 +354,9 @@ impl Default for OverlayLayout {
             hidden_cols: Vec::new(),
             row_levels: Vec::new(),
             col_levels: Vec::new(),
+            outline_summary_below: None,
+            outline_summary_right: None,
+            outline_symbols: None,
             freeze: None,
             page: PageSetup::default(),
             pictures: Vec::new(),
@@ -353,6 +374,9 @@ impl OverlayLayout {
             && self.hidden_cols.is_empty()
             && self.row_levels.is_empty()
             && self.col_levels.is_empty()
+            && self.outline_summary_below.is_none()
+            && self.outline_summary_right.is_none()
+            && self.outline_symbols.is_none()
             && self.freeze.is_none()
             && is_default_page(&self.page)
             && self.pictures.is_empty()
@@ -448,6 +472,9 @@ impl OverlayLayout {
                 .collect(),
             row_levels,
             col_levels,
+            outline_summary_below: (!sh.outline_summary_below).then_some(false),
+            outline_summary_right: (!sh.outline_summary_right).then_some(false),
+            outline_symbols: (!sh.outline_symbols).then_some(false),
             freeze: sh
                 .freeze
                 .filter(|&(r, c)| r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS),
@@ -457,7 +484,7 @@ impl OverlayLayout {
         }
     }
 
-    fn apply(&self, sh: &mut Sheet, apply_legacy_canvas_geo: bool) -> bool {
+    fn apply(&self, sh: &mut Sheet, apply_legacy_canvas_geo: bool, has_gen6_metadata: bool) -> bool {
         let mut changed = false;
         let mut layout_changed = false;
         let desired_rows = self.rows.to_axis();
@@ -499,6 +526,25 @@ impl OverlayLayout {
         if layout_changed {
             sh.layout_dirty = true;
             changed = true;
+        }
+        let apply_outline_pr = has_gen6_metadata
+            || self.outline_summary_below.is_some()
+            || self.outline_summary_right.is_some()
+            || self.outline_symbols.is_some();
+        if apply_outline_pr {
+            let below = self.outline_summary_below.unwrap_or(true);
+            let right = self.outline_summary_right.unwrap_or(true);
+            let symbols = self.outline_symbols.unwrap_or(true);
+            if sh.outline_summary_below != below
+                || sh.outline_summary_right != right
+                || sh.outline_symbols != symbols
+            {
+                sh.outline_summary_below = below;
+                sh.outline_summary_right = right;
+                sh.outline_symbols = symbols;
+                sh.outline_pr_dirty = true;
+                changed = true;
+            }
         }
         if sh.freeze != self.freeze {
             sh.freeze = self.freeze;
@@ -703,26 +749,26 @@ impl OverlayFilter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct OverlayScenario {
-    name: String,
+pub struct OverlayScenario {
+    pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    comment: String,
+    pub comment: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    cells: Vec<((u32, u32), String)>,
+    pub cells: Vec<((u32, u32), String)>,
     #[serde(default)]
-    hidden: bool,
+    pub hidden: bool,
     #[serde(default)]
-    locked: bool,
+    pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    user: Option<String>,
+    pub user: Option<String>,
     #[serde(default)]
-    explicit_count: bool,
+    pub explicit_count: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    input_properties: Vec<((u32, u32), Vec<(String, String)>)>,
+    pub input_properties: Vec<((u32, u32), Vec<(String, String)>)>,
 }
 
 impl OverlayScenario {
-    fn capture(sc: &crate::scenarios::Scenario) -> Self {
+    pub fn capture(sc: &crate::scenarios::Scenario) -> Self {
         Self {
             name: sc.name.clone(),
             comment: sc.comment.clone(),
@@ -735,13 +781,13 @@ impl OverlayScenario {
         }
     }
 
-    fn item_count(&self) -> usize {
+    pub fn item_count(&self) -> usize {
         1usize
             .saturating_add(self.cells.len())
             .saturating_add(self.input_properties.iter().map(|(_, p)| 1 + p.len()).sum())
     }
 
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         let max_short = crate::sync::MAX_SHORT_TEXT;
         let max_text = crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES;
         self.name.len() <= max_short
@@ -759,7 +805,7 @@ impl OverlayScenario {
             })
     }
 
-    fn to_scenario(&self) -> crate::scenarios::Scenario {
+    pub fn to_scenario(&self) -> crate::scenarios::Scenario {
         crate::scenarios::Scenario::from_portable(
             self.name.clone(),
             self.comment.clone(),
@@ -1170,6 +1216,37 @@ pub struct CellShiftOverlay {
     /// 旧版 Gen 4 宿主省略此字段时为 `false`，回退旧版局部几何同步路径。
     #[serde(default, skip_serializing_if = "is_false")]
     has_canvas_objects: bool,
+    /// Gen 6+ 宿主是否权威携带扩展元数据（工作簿保护、写保留策略、大纲摘要设置、缺省视图重置）；
+    /// 旧版 Gen 5 宿主省略此字段时为 `false`，不得将缺失字段误判为清除本地状态。
+    #[serde(default, skip_serializing_if = "is_false")]
+    has_gen6_metadata: bool,
+    /// 工作簿级结构/窗口保护（`<workbookProtection>`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wb_protection: Option<crate::protection::WorkbookProtection>,
+    /// 工作簿写保留策略（`<fileSharing>`，不含本地 `authorized` 授权标记）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_sharing: Option<crate::file_sharing::FileSharing>,
+    /// 宿主当前是否设置了工作簿打开密码（仅布尔态，严禁在快照中传递明文密码）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_open_password: Option<bool>,
+    /// 宿主当前打开的源文件是否携带文档数字签名（仅布尔提示，不伪造本地 `document_signature_source`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_document_signature: Option<bool>,
+    /// Gen 6+ 宿主权威外部工作簿链接集合（空时省略，借助 `has_gen6_metadata` 区分空列表与旧版 Gen 5 宿主）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_links: Option<Vec<crate::xlinks::ExternalBook>>,
+    /// Gen 6+ 宿主因外部链接超预算或非法而有意省略 `external_links` 时置 true，防止覆盖磁盘副本已有 `wb.links`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    external_links_omitted: bool,
+    /// Gen 6+ 宿主是否曾断开外部工作簿链接（决定写回 `.xlsx` 时清理旧外部链接部件）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    links_removed: bool,
+    /// Gen 6+ 宿主权威外部数据源完整定义（`wb.sources`，空时省略；旧版 `sources` 保留供 Gen 5 互操作）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    full_sources: Vec<crate::external::Source>,
+    /// Gen 6+ 宿主因 `wb.sources` 超预算或含非法项而有意省略 `full_sources` 时置 true，防止覆盖磁盘副本已有 `wb.sources`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    full_sources_omitted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1312,6 +1389,45 @@ fn entries<K: Point, V: Clone>(map: &HashMap<K, V>) -> Vec<((u32, u32), V)> {
     out
 }
 
+fn merge_overlay_full_sources(
+    local: &[crate::external::Source],
+    remote: &[crate::external::Source],
+    adopt_sheets: bool,
+) -> Vec<crate::external::Source> {
+    if adopt_sheets {
+        return remote.to_vec();
+    }
+    let mut out = Vec::with_capacity(remote.len());
+    for r in remote {
+        if let Some(l) = local.iter().find(|s| s.name == r.name) {
+            let local_csv_path = match &l.kind {
+                Kind::Csv { path, .. } => Some(path.as_str()),
+                Kind::Unbound(inner) => match inner.as_ref() {
+                    Kind::Csv { path, .. } => Some(path.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let mut merged = r.clone();
+            if let Some(lpath) = local_csv_path {
+                match &mut merged.kind {
+                    Kind::Csv { path, .. } => *path = lpath.to_owned(),
+                    Kind::Unbound(inner) => {
+                        if let Kind::Csv { path, .. } = inner.as_mut() {
+                            *path = lpath.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(merged);
+        } else {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 fn replace_entries<K: Point, V: PartialEq + Clone>(
     map: &mut HashMap<K, V>,
     items: &[((u32, u32), V)],
@@ -1362,6 +1478,26 @@ impl CellShiftOverlay {
 
     pub fn host_clean(&self) -> Option<bool> {
         self.host_clean
+    }
+
+    pub fn has_gen6_metadata(&self) -> bool {
+        self.has_gen6_metadata
+    }
+
+    pub fn wb_protection(&self) -> Option<&crate::protection::WorkbookProtection> {
+        self.wb_protection.as_ref()
+    }
+
+    pub fn file_sharing(&self) -> Option<&crate::file_sharing::FileSharing> {
+        self.file_sharing.as_ref()
+    }
+
+    pub fn has_open_password(&self) -> Option<bool> {
+        self.has_open_password
+    }
+
+    pub fn has_document_signature(&self) -> Option<bool> {
+        self.has_document_signature
     }
 
     pub fn chart_ref_count(&self) -> usize {
@@ -1484,7 +1620,9 @@ impl CellShiftOverlay {
             .saturating_add(self.pivots_removed_parts.len())
             .saturating_add(self.pivot_calc_fields.len())
             .saturating_add(self.pivot_shifts.len())
-            .saturating_add(self.biff8_row_ops.len());
+            .saturating_add(self.biff8_row_ops.len())
+            .saturating_add(self.external_links.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.full_sources.len());
 
         let sheet_count = self.sheets.len();
         sheet_count <= crate::sync::MAX_SHEET_INDEX
@@ -1617,6 +1755,29 @@ impl CellShiftOverlay {
                 .biff8_row_ops
                 .iter()
                 .all(|op| op.is_valid_for_sheets(sheet_count))
+            && self
+                .wb_protection
+                .as_ref()
+                .is_none_or(valid_workbook_protection)
+            && self
+                .file_sharing
+                .as_ref()
+                .is_none_or(crate::file_sharing::FileSharing::is_valid)
+            && (!self.external_links_omitted || self.external_links.is_none())
+            && self.external_links.as_deref().is_none_or(|links| {
+                crate::peer_meta::valid_external_links_list(links)
+                    && crate::peer_meta::external_links_cache_budget_ok(links.iter())
+            })
+            && (!self.full_sources_omitted || self.full_sources.is_empty())
+            && crate::peer_meta::valid_external_sources_list(&self.full_sources)
+    }
+
+    pub fn external_links_omitted(&self) -> bool {
+        self.external_links_omitted
+    }
+
+    pub fn full_sources_omitted(&self) -> bool {
+        self.full_sources_omitted
     }
 
     pub fn capture(wb: &Workbook) -> Self {
@@ -1626,6 +1787,22 @@ impl CellShiftOverlay {
         let mut total_pic_b64 = 0usize;
         let mut skipped_pictures = 0u32;
         let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
+        let (external_links, external_links_omitted) = if wb.links.is_empty() {
+            (None, false)
+        } else if crate::peer_meta::valid_external_links_list(&wb.links)
+            && crate::peer_meta::external_links_cache_budget_ok(wb.links.iter())
+        {
+            (Some(wb.links.clone()), false)
+        } else {
+            (None, true)
+        };
+        let (full_sources, full_sources_omitted) = if wb.sources.is_empty() {
+            (Vec::new(), false)
+        } else if crate::peer_meta::valid_external_sources_list(&wb.sources) {
+            (wb.sources.clone(), false)
+        } else {
+            (Vec::new(), true)
+        };
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
             cell_images: Some(crate::cell_images::used_assets(wb)),
@@ -1845,6 +2022,24 @@ impl CellShiftOverlay {
             },
             host_clean: Some(!wb.dirty),
             has_canvas_objects: true,
+            has_gen6_metadata: true,
+            wb_protection: wb
+                .protection
+                .as_ref()
+                .filter(|p| valid_workbook_protection(p))
+                .cloned(),
+            file_sharing: wb
+                .file_sharing
+                .as_ref()
+                .filter(|f| f.is_valid())
+                .cloned(),
+            has_open_password: Some(wb.encryption.is_some()),
+            has_document_signature: Some(wb.document_signature_source.is_some()),
+            external_links,
+            external_links_omitted,
+            links_removed: wb.links_removed,
+            full_sources,
+            full_sources_omitted,
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2313,7 +2508,7 @@ impl CellShiftOverlay {
         }
         for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
             let mut sheet_changed = false;
-            if src.tab_color.is_some() || adopt_sheets {
+            if src.tab_color.is_some() || adopt_sheets || self.has_gen6_metadata {
                 if dst.tab_color != src.tab_color {
                     dst.tab_color = src.tab_color;
                     dst.tab_color_dirty = true;
@@ -2326,7 +2521,7 @@ impl CellShiftOverlay {
                     dst.view_dirty = true;
                     sheet_changed = true;
                 }
-            } else if adopt_sheets && !dst.show_gridlines {
+            } else if (adopt_sheets || self.has_gen6_metadata) && !dst.show_gridlines {
                 dst.show_gridlines = true;
                 dst.view_dirty = true;
                 sheet_changed = true;
@@ -2337,7 +2532,7 @@ impl CellShiftOverlay {
                     dst.view_dirty = true;
                     sheet_changed = true;
                 }
-            } else if adopt_sheets && !dst.show_headings {
+            } else if (adopt_sheets || self.has_gen6_metadata) && !dst.show_headings {
                 dst.show_headings = true;
                 dst.view_dirty = true;
                 sheet_changed = true;
@@ -2672,6 +2867,50 @@ impl CellShiftOverlay {
             wb.calc_max_change = max_chg;
             changed = true;
         }
+        if self.has_gen6_metadata || self.wb_protection.is_some() {
+            if wb.protection != self.wb_protection {
+                wb.protection.clone_from(&self.wb_protection);
+                wb.protection_dirty = true;
+                changed = true;
+            }
+        }
+        if self.has_gen6_metadata || self.file_sharing.is_some() {
+            let same = match (&wb.file_sharing, &self.file_sharing) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_policy(b),
+                _ => false,
+            };
+            if !same {
+                wb.file_sharing.clone_from(&self.file_sharing);
+                wb.protection_dirty = true;
+                changed = true;
+            }
+        }
+        if self.has_open_password == Some(false) && wb.encryption.is_some() {
+            wb.encryption = None;
+            changed = true;
+        }
+        if self.has_gen6_metadata {
+            if !self.external_links_omitted {
+                let desired_links = self.external_links.as_deref().unwrap_or(&[]);
+                if wb.links.as_slice() != desired_links {
+                    wb.links = desired_links.to_vec();
+                    changed = true;
+                }
+                if wb.links_removed != self.links_removed {
+                    wb.links_removed = self.links_removed;
+                    changed = true;
+                }
+            }
+            if !self.full_sources_omitted {
+                let merged_sources =
+                    merge_overlay_full_sources(&wb.sources, &self.full_sources, adopt_sheets);
+                if wb.sources != merged_sources {
+                    wb.sources = merged_sources;
+                    changed = true;
+                }
+            }
+        }
         if !adopt_sheets
             && wb.biff8_source.is_some()
             && let Some(host_biff8_source) = self.biff8_source
@@ -2970,7 +3209,11 @@ impl CellShiftOverlay {
             P::LayoutAndPage => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
                     if full || !overlay.layout.is_default() {
-                        changed |= overlay.layout.apply(sh, !self.has_canvas_objects);
+                        changed |= overlay.layout.apply(
+                            sh,
+                            !self.has_canvas_objects,
+                            self.has_gen6_metadata,
+                        );
                     }
                 }
             }

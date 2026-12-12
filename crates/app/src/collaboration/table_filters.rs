@@ -165,6 +165,203 @@ impl SheetApp {
             _ => {}
         }
     }
+
+    /// Record only the acknowledged Gen 6 peer-equality metadata field(s) so delegated save
+    /// receipt coverage reflects synced changes without masking unrelated local dirty state.
+    pub(crate) fn mark_peer_eq_meta_synced(
+        &mut self,
+        sheet: usize,
+        kind: &SheetMetaKind,
+        layout_ok_before: bool,
+    ) {
+        let doc_uid = self.doc_uid;
+        match kind {
+            SheetMetaKind::Freeze(_) => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .freeze = Some(sh.freeze);
+                }
+            }
+            SheetMetaKind::PageSetup { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .page = Some(sh.page.clone());
+                }
+            }
+            SheetMetaKind::Outline { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    let key = (doc_uid, sh.identity);
+                    if sh.outline_pr_dirty {
+                        self.doc
+                            .collab
+                            .synced_structural_meta
+                            .entry(key)
+                            .or_default()
+                            .outline_pr = Some((
+                            sh.outline_summary_below,
+                            sh.outline_summary_right,
+                            sh.outline_symbols,
+                        ));
+                    }
+                    if sh.layout_dirty {
+                        self.mark_sheet_layout_synced(sheet, layout_ok_before);
+                    }
+                }
+            }
+            SheetMetaKind::Sparklines { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .sparklines = Some(sh.sparklines.clone());
+                }
+            }
+            SheetMetaKind::TabColor { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .tab_color = Some(sh.tab_color);
+                }
+            }
+            SheetMetaKind::Scenarios { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .scenarios = Some(sheetcore::sync::ScenarioState::capture(sh));
+                }
+            }
+            SheetMetaKind::IgnoredErrors(_) => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .ignored_errors = Some(sh.ignored_errors.clone());
+                }
+            }
+            SheetMetaKind::SheetView { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .sheet_view = Some((sh.show_gridlines, sh.show_headings));
+                }
+            }
+            SheetMetaKind::SheetProtection { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    let entry = self
+                        .doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default();
+                    if sh.protect_dirty {
+                        entry.protection = Some(sh.protection.clone());
+                    }
+                    if sh.protected_ranges_dirty {
+                        entry.protected_ranges = Some(sh.protected_ranges.clone());
+                    }
+                }
+            }
+            SheetMetaKind::WorkbookProtection { .. } => {
+                self.doc.collab.synced_wb_protection =
+                    Some((doc_uid, self.wb.protection.clone()));
+            }
+            SheetMetaKind::ClearOpenPassword { .. } => {
+                if self.wb.encryption.is_none() {
+                    self.doc.collab.synced_open_password_cleared = Some(doc_uid);
+                }
+            }
+            SheetMetaKind::CalcSettings { .. } => {
+                self.doc.collab.synced_calc_settings =
+                    Some((doc_uid, self.wb.capture_calc_settings()));
+            }
+            SheetMetaKind::ExternalLinks { .. } => {
+                let (links, removed) = self.wb.capture_external_links();
+                self.doc.collab.synced_external_links = Some((doc_uid, links, removed));
+            }
+            SheetMetaKind::ExternalSources { .. } => {
+                self.doc.collab.synced_external_sources =
+                    Some((doc_uid, self.wb.capture_external_sources()));
+            }
+            SheetMetaKind::LegacyArrays { .. } => {
+                if let Some(sh) = self.wb.sheets.get(sheet) {
+                    self.doc
+                        .collab
+                        .synced_structural_meta
+                        .entry((doc_uid, sh.identity))
+                        .or_default()
+                        .arrays = Some(sh.arrays.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Host arbitration for Gen 6 peer-equality metadata requests: enforces online Gen 6 room
+    /// support, CAS, password verification, and `ProtOp` rules before publishing redacted frames.
+    pub(crate) fn accept_peer_eq_meta_request(
+        &mut self,
+        site: u32,
+        conn: u64,
+        revision: usize,
+        sheet: usize,
+        kind: SheetMetaKind,
+    ) {
+        let Some(net) = self.net.as_ref().filter(|net| net.hosting) else {
+            return;
+        };
+        let author = Some((site, conn, revision));
+        if !net.supports_peer_eq_meta() || self.wb.sheet_meta_admission(sheet, &kind).is_err() {
+            let correction = if matches!(kind, SheetMetaKind::ClearOpenPassword { .. })
+                && self.wb.encryption.is_none()
+            {
+                Some(SheetMetaKind::ClearOpenPassword {
+                    password: String::new(),
+                })
+            } else {
+                self.wb.capture_meta_correction(sheet, &kind)
+            };
+            net.publish_peer_eq_meta(sheet, author, correction, false, false);
+            return;
+        }
+        let include_sender = matches!(kind, SheetMetaKind::ClearOpenPassword { .. });
+        let redacted = kind.redacted();
+        if net.publish_peer_eq_meta(
+            sheet,
+            author,
+            Some(redacted.clone()),
+            true,
+            include_sender,
+        ) {
+            self.apply_remote_sheet_meta(
+                sheet,
+                redacted,
+                false,
+                true,
+                self.only_shared_cell_edits(),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

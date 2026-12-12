@@ -99,6 +99,23 @@ impl SheetApp {
                     });
                 }
             }
+            "OpenBackupCenter" => {
+                st.checked = self.app.backup_center.open;
+            }
+            "BackupNow" => {
+                st.enabled = !self.app.backup_center.is_busy()
+                    && !self.tasks.has_io()
+                    && !self.workspace.show_start;
+                if !st.enabled {
+                    st.tip = Some(
+                        crate::i18n::pick(
+                            "正在执行备份或文档读写任务，请稍候",
+                            "Backup or file task in progress, please wait",
+                        )
+                        .into(),
+                    );
+                }
+            }
             "Font" => {
                 st.text = Some(if cur.font.is_empty() {
                     "默认".to_string()
@@ -169,7 +186,8 @@ impl SheetApp {
                 } else {
                     let (ar, ac) = self.note_anchor(self.sel.0, self.sel.1);
                     let key = sheetcore::model::CellRef::new(ar, ac);
-                    st.checked = self.app.show_all_comments
+                    st.checked = (self.app.show_all_comments
+                        && !self.doc.comments.hidden_in_show_all.contains(&(sh.identity, key)))
                         || self.doc.comments.pinned_comments.contains(&(sh.identity, key));
                     st.tip = Some(if st.checked {
                         "当前批注已固定显示：再点一次取消固定".into()
@@ -773,6 +791,8 @@ impl SheetApp {
             "FileOpen" => self.open(),
             "FileSave" => self.save(false),
             "FileSaveAs" => self.save(true),
+            "OpenBackupCenter" => self.open_backup_center(None),
+            "BackupNow" => self.trigger_manual_backup_now(String::new()),
             "PrintPreview" => {
                 self.dialogs.page_setup.preview_page = 0;
                 self.dialogs.page_setup.print_preview = true;
@@ -1291,14 +1311,25 @@ impl SheetApp {
             "CalculateNow" => self.recalc_all_async(),
             "CalculateSheet" => self.recalc_sheet_async(self.sheet_idx),
             "CalcAuto" => {
-                self.doc.calc.manual_calc = false;
-                self.wb.calc_manual = false;
-                self.wb.calc_pending = false;
-                self.wb.calc_pending_sheets.clear();
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.recalc_all_async();
-                self.status = "计算选项：自动".into();
+                let before = self.wb.capture_calc_settings();
+                let mut after = before.clone();
+                after.calc_manual = false;
+                if self
+                    .commit_peer_eq_meta(
+                        0,
+                        "切换自动重算",
+                        sheetcore::sync::SheetMetaKind::CalcSettings {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.doc.calc.manual_calc = false;
+                    self.wb.calc_pending = false;
+                    self.wb.calc_pending_sheets.clear();
+                    self.status = "计算选项：自动".into();
+                }
             }
             "CalcManual" => {
                 self.cancel_silent_recalc();
@@ -1306,11 +1337,23 @@ impl SheetApp {
                     self.wb.calc_pending = true;
                     self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
                 }
-                self.doc.calc.manual_calc = true;
-                self.wb.calc_manual = true;
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.status = "计算选项：手动（按 F9 或“开始计算”重算）".into();
+                let before = self.wb.capture_calc_settings();
+                let mut after = before.clone();
+                after.calc_manual = true;
+                if self
+                    .commit_peer_eq_meta(
+                        0,
+                        "切换手动重算",
+                        sheetcore::sync::SheetMetaKind::CalcSettings {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.doc.calc.manual_calc = true;
+                    self.status = "计算选项：手动（按 F9 或“开始计算”重算）".into();
+                }
             }
             "OpenOptions" => {
                 self.dialogs.collab_chart_app.options_dlg_tab = 0;
@@ -1746,6 +1789,11 @@ impl SheetApp {
             "ShowComment" => self.note_show(),
             "ShowAllComments" => {
                 self.app.show_all_comments = !self.app.show_all_comments;
+                self.doc.comments.hidden_in_show_all.clear();
+                if self.app.show_all_comments {
+                    self.interaction.dismissed_selected_comment = None;
+                    self.interaction.dismissed_hover_comment = None;
+                }
                 self.status = if self.app.show_all_comments {
                     "已显示当前工作表的全部批注".into()
                 } else {
@@ -1764,18 +1812,30 @@ impl SheetApp {
 
             // ---------------------------------------------------- 视图
             "ShowGridlines" => {
-                self.doc.view.show_gridlines = !self.doc.view.show_gridlines;
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_gridlines = self.doc.view.show_gridlines;
-                sh.view_dirty = true;
-                self.wb.dirty = true;
+                let si = self.sheet_idx;
+                let next_grid = !self.doc.view.show_gridlines;
+                let head = self.wb.sheet(si).show_headings;
+                let _ = self.commit_peer_eq_meta(
+                    si,
+                    "切换网格线",
+                    sheetcore::sync::SheetMetaKind::SheetView {
+                        show_gridlines: next_grid,
+                        show_headings: head,
+                    },
+                );
             }
             "ShowHeadings" => {
-                self.doc.view.show_headings = !self.doc.view.show_headings;
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_headings = self.doc.view.show_headings;
-                sh.view_dirty = true;
-                self.wb.dirty = true;
+                let si = self.sheet_idx;
+                let grid = self.wb.sheet(si).show_gridlines;
+                let next_head = !self.doc.view.show_headings;
+                let _ = self.commit_peer_eq_meta(
+                    si,
+                    "切换行列标题",
+                    sheetcore::sync::SheetMetaKind::SheetView {
+                        show_gridlines: grid,
+                        show_headings: next_head,
+                    },
+                );
             }
             "ShowFormulaBar" => self.app.show_formula_bar = !self.app.show_formula_bar,
             "TextSpill" => self.app.text_spill = !self.app.text_spill,
@@ -1791,22 +1851,28 @@ impl SheetApp {
             "ZoomIn" => self.set_zoom(self.doc.view.zoom + 0.1),
             "ZoomOut" => self.set_zoom(self.doc.view.zoom - 0.1),
             "FreezeTopRow" => {
-                self.doc.view.split_panes = None;
-                self.doc.view.split_scroll = egui::Vec2::ZERO;
-                let on = self.wb.sheet(self.sheet_idx).freeze == Some((1, 0));
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.freeze = if on { None } else { Some((1, 0)) };
-                sh.freeze_dirty = true;
-                self.wb.dirty = true;
+                let si = self.sheet_idx;
+                let on = self.wb.sheet(si).freeze == Some((1, 0));
+                let target = if on { None } else { Some((1, 0)) };
+                if self
+                    .commit_peer_eq_meta(si, "冻结首行", sheetcore::sync::SheetMetaKind::Freeze(target))
+                    .is_ok()
+                {
+                    self.doc.view.split_panes = None;
+                    self.doc.view.split_scroll = egui::Vec2::ZERO;
+                }
             }
             "FreezeFirstColumn" => {
-                self.doc.view.split_panes = None;
-                self.doc.view.split_scroll = egui::Vec2::ZERO;
-                let on = self.wb.sheet(self.sheet_idx).freeze == Some((0, 1));
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.freeze = if on { None } else { Some((0, 1)) };
-                sh.freeze_dirty = true;
-                self.wb.dirty = true;
+                let si = self.sheet_idx;
+                let on = self.wb.sheet(si).freeze == Some((0, 1));
+                let target = if on { None } else { Some((0, 1)) };
+                if self
+                    .commit_peer_eq_meta(si, "冻结首列", sheetcore::sync::SheetMetaKind::Freeze(target))
+                    .is_ok()
+                {
+                    self.doc.view.split_panes = None;
+                    self.doc.view.split_scroll = egui::Vec2::ZERO;
+                }
             }
             "ViewNew" => {
                 self.dialogs.cell_sheet.view_new = Some(format!("视图 {}", self.doc.analysis.views.len() + 1));
@@ -1830,18 +1896,21 @@ impl SheetApp {
             "UnhideSheet" => self.dialogs.cell_sheet.unhide_open = true,
             "FreezePanes" => {
                 // 冻结当前单元格上方的行与左侧的列（和 Excel 的「冻结窗格」一致，与拆分互斥）
-                self.doc.view.split_panes = None;
-                self.doc.view.split_scroll = egui::Vec2::ZERO;
+                let si = self.sheet_idx;
                 let (r, c) = self.sel;
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.freeze = if r == 0 && c == 0 { None } else { Some((r, c)) };
-                sh.freeze_dirty = true;
-                self.wb.dirty = true;
-                self.status = if r == 0 && c == 0 {
-                    "已取消冻结".into()
-                } else {
-                    format!("冻结在 {}：上方 {} 行、左侧 {} 列", cell_name(r, c), r, c)
-                };
+                let target = if r == 0 && c == 0 { None } else { Some((r, c)) };
+                if self
+                    .commit_peer_eq_meta(si, "冻结窗格", sheetcore::sync::SheetMetaKind::Freeze(target))
+                    .is_ok()
+                {
+                    self.doc.view.split_panes = None;
+                    self.doc.view.split_scroll = egui::Vec2::ZERO;
+                    self.status = if r == 0 && c == 0 {
+                        "已取消冻结".into()
+                    } else {
+                        format!("冻结在 {}：上方 {} 行、左侧 {} 列", cell_name(r, c), r, c)
+                    };
+                }
             }
             // UI-30：旧「页面布局」菜单里的并排比较，搬到视图页签的窗口组
             "CompareBooks" => self.open_compare(),
@@ -1854,10 +1923,12 @@ impl SheetApp {
                 };
             }
             "Unfreeze" => {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.freeze = None;
-                sh.freeze_dirty = true;
-                self.wb.dirty = true;
+                let si = self.sheet_idx;
+                let _ = self.commit_peer_eq_meta(
+                    si,
+                    "取消冻结窗格",
+                    sheetcore::sync::SheetMetaKind::Freeze(None),
+                );
             }
             "PrintAreaSet" => {
                 let (r1, c1, mut r2, mut c2) = self.sel_rect();
@@ -1870,87 +1941,130 @@ impl SheetApp {
                         c2 = c1;
                     }
                 }
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.page.print_area = Some((r1, c1, r2, c2));
-                sh.page_dirty = true;
-                self.wb.dirty = true;
-                self.status = format!(
-                    "打印区域设为 {}-{}",
-                    cell_name(r1, c1),
-                    cell_name(r2, c2)
-                );
+                let si = self.sheet_idx;
+                if let Some(before) = self.wb.capture_page_setup(si) {
+                    let mut after = before.clone();
+                    after.print_area = Some((r1, c1, r2, c2));
+                    if self
+                        .commit_peer_eq_meta(
+                            si,
+                            "设置打印区域",
+                            sheetcore::sync::SheetMetaKind::PageSetup {
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.status = format!(
+                            "打印区域设为 {}-{}",
+                            cell_name(r1, c1),
+                            cell_name(r2, c2)
+                        );
+                    }
+                }
             }
             "PrintAreaClear" => {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.page.print_area = None;
-                sh.page_dirty = true;
-                self.wb.dirty = true;
-                self.status = "已取消打印区域".into();
+                let si = self.sheet_idx;
+                if let Some(before) = self.wb.capture_page_setup(si) {
+                    let mut after = before.clone();
+                    after.print_area = None;
+                    if self
+                        .commit_peer_eq_meta(
+                            si,
+                            "取消打印区域",
+                            sheetcore::sync::SheetMetaKind::PageSetup {
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.status = "已取消打印区域".into();
+                    }
+                }
             }
             "PageBreakInsert" => {
-                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                if self.edit_blocked() {
                     return;
                 }
                 // Excel：在活动格左上方同时插入水平+垂直分页符
                 let (r, c) = self.sel;
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                if r > 0 && !sh.page.row_breaks.contains(&r) {
-                    sh.page.row_breaks.push(r);
-                    sh.page.row_breaks.sort_unstable();
-                    sh.page.row_breaks.dedup();
-                }
-                if c > 0 && !sh.page.col_breaks.contains(&c) {
-                    sh.page.col_breaks.push(c);
-                    sh.page.col_breaks.sort_unstable();
-                    sh.page.col_breaks.dedup();
-                }
-                sh.page_dirty = true;
-                self.wb.dirty = true;
-                if self.net.is_some() {
-                    self.set_status_warn(format!(
-                        "已在第 {} 行、第 {} 列前插入分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
-                        r + 1,
-                        c + 1
-                    ));
-                } else {
-                    self.status = format!("已在第 {} 行、第 {} 列前插入分页符", r + 1, c + 1);
+                let si = self.sheet_idx;
+                if let Some(before) = self.wb.capture_page_setup(si) {
+                    let mut after = before.clone();
+                    if r > 0 && !after.row_breaks.contains(&r) {
+                        after.row_breaks.push(r);
+                        after.row_breaks.sort_unstable();
+                        after.row_breaks.dedup();
+                    }
+                    if c > 0 && !after.col_breaks.contains(&c) {
+                        after.col_breaks.push(c);
+                        after.col_breaks.sort_unstable();
+                        after.col_breaks.dedup();
+                    }
+                    if self
+                        .commit_peer_eq_meta(
+                            si,
+                            "插入分页符",
+                            sheetcore::sync::SheetMetaKind::PageSetup {
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.status = format!("已在第 {} 行、第 {} 列前插入分页符", r + 1, c + 1);
+                    }
                 }
             }
             "PageBreakRemove" => {
-                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                if self.edit_blocked() {
                     return;
                 }
                 let (r, c) = self.sel;
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.page.row_breaks.retain(|x| *x != r);
-                sh.page.col_breaks.retain(|x| *x != c);
-                sh.page_dirty = true;
-                self.wb.dirty = true;
-                if self.net.is_some() {
-                    self.set_status_warn(format!(
-                        "已删除第 {} 行、第 {} 列的分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
-                        r + 1,
-                        c + 1
-                    ));
-                } else {
-                    self.status = format!("已删除第 {} 行、第 {} 列的分页符", r + 1, c + 1);
+                let si = self.sheet_idx;
+                if let Some(before) = self.wb.capture_page_setup(si) {
+                    let mut after = before.clone();
+                    after.row_breaks.retain(|x| *x != r);
+                    after.col_breaks.retain(|x| *x != c);
+                    if self
+                        .commit_peer_eq_meta(
+                            si,
+                            "删除分页符",
+                            sheetcore::sync::SheetMetaKind::PageSetup {
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.status = format!("已删除第 {} 行、第 {} 列的分页符", r + 1, c + 1);
+                    }
                 }
             }
             "PageBreakResetAll" => {
-                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                if self.edit_blocked() {
                     return;
                 }
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.page.row_breaks.clear();
-                sh.page.col_breaks.clear();
-                sh.page_dirty = true;
-                self.wb.dirty = true;
-                if self.net.is_some() {
-                    self.set_status_warn(
-                        "已重置当前工作表的所有手动分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
-                    );
-                } else {
-                    self.status = "已重置当前工作表的所有手动分页符".into();
+                let si = self.sheet_idx;
+                if let Some(before) = self.wb.capture_page_setup(si) {
+                    let mut after = before.clone();
+                    after.row_breaks.clear();
+                    after.col_breaks.clear();
+                    if self
+                        .commit_peer_eq_meta(
+                            si,
+                            "重置所有分页符",
+                            sheetcore::sync::SheetMetaKind::PageSetup {
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.status = "已重置当前工作表的所有手动分页符".into();
+                    }
                 }
             }
             "ZoomToSelection" => {
@@ -2015,19 +2129,18 @@ impl SheetApp {
             }
             "TableToRange" => {
                 if let Some(t) = self.table_at_sel() {
-                    let changed =
-                        sheetcore::table::convert_table_to_range(&mut self.wb, &t.name);
-                    if changed {
-                        self.wb.dirty = true;
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    let si = self.sheet_idx;
+                    if let Ok(true) = self.execute_table_intent(
+                        sheetcore::table_sync::TableIntent::ConvertToRange {
+                            sheet: si,
+                            table_name: t.name,
+                        },
+                    ) {
                         self.chrome.ribbon_tab = 1;
-                        // 公式文本已从结构化引用改成 A1，必须让依赖图与缓存值跟上；
-                        // 否则转换后的单元格仍显示旧缓存。
-                        self.recalc_all_async();
                         self.status = "已转换为普通区域".into();
-                    } else {
-                        self.status = "没有可转换的表格".into();
                     }
+                } else {
+                    self.status = "没有可转换的表格".into();
                 }
             }
             "TableFillCalculated" => self.fill_table_calculated_column(),

@@ -84,13 +84,21 @@ pub(crate) struct PreStructSheetCoverage {
     visibility_ok: bool,
     tab_color_ok: bool,
     protect_ok: bool,
+    protected_ranges_ok: bool,
+    scenarios_ok: bool,
+    view_ok: bool,
     outline_pr_ok: bool,
+    arrays_ok: bool,
 }
 
 pub(crate) struct PreStructCoverage {
     was_shared_only: bool,
     was_names_covered: bool,
     was_pivots_covered: bool,
+    was_wb_protection_covered: bool,
+    was_encryption_covered: bool,
+    was_links_covered: bool,
+    was_sources_covered: bool,
     sheets: Vec<PreStructSheetCoverage>,
 }
 
@@ -112,6 +120,24 @@ impl SheetApp {
                 && wb.pivots_removed_parts.is_empty()
                 && wb.pivot_calc_fields.is_empty()
                 && wb.pivot_shifts.is_empty());
+        let was_wb_protection_covered = !wb.protection_dirty
+            || collab
+                .synced_wb_protection
+                .as_ref()
+                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+        let was_encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
+            == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
+            || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
+        let was_links_covered = match collab.synced_external_links.as_ref() {
+            Some((uid, links, removed)) => {
+                *uid == doc_uid && *links == wb.links && *removed == wb.links_removed
+            }
+            None => !wb.links.iter().any(|l| l.refreshed) && !wb.links_removed,
+        };
+        let was_sources_covered = match collab.synced_external_sources.as_ref() {
+            Some((uid, sources)) => *uid == doc_uid && *sources == wb.sources,
+            None => true,
+        };
         let sheets = wb
             .sheets
             .iter()
@@ -149,8 +175,14 @@ impl SheetApp {
                         || sm.is_some_and(|m| m.covers_tab_color(sh)),
                     protect_ok: !sh.protect_dirty
                         || sm.is_some_and(|m| m.covers_protection(sh)),
+                    protected_ranges_ok: !sh.protected_ranges_dirty
+                        || sm.is_some_and(|m| m.covers_protected_ranges(sh)),
+                    scenarios_ok: !sh.scenarios_dirty
+                        || sm.is_some_and(|m| m.covers_scenarios(sh)),
+                    view_ok: !sh.view_dirty || sm.is_some_and(|m| m.covers_sheet_view(sh)),
                     outline_pr_ok: !sh.outline_pr_dirty
                         || sm.is_some_and(|m| m.covers_outline_pr(sh)),
+                    arrays_ok: sm.is_none_or(|m| m.covers_arrays(sh)),
                 }
             })
             .collect();
@@ -158,6 +190,10 @@ impl SheetApp {
             was_shared_only: self.only_shared_cell_edits(),
             was_names_covered,
             was_pivots_covered,
+            was_wb_protection_covered,
+            was_encryption_covered,
+            was_links_covered,
+            was_sources_covered,
             sheets,
         }
     }
@@ -186,6 +222,28 @@ impl SheetApp {
                 self.wb.hidden_names.clone(),
             ));
         }
+        if pre.was_wb_protection_covered && self.wb.protection_dirty {
+            self.doc.collab.synced_wb_protection =
+                Some((doc_uid, self.wb.protection.clone()));
+        }
+        if pre.was_encryption_covered
+            && self.wb.encryption.is_none()
+            && self.wb.source_encryption.is_some()
+        {
+            self.doc.collab.synced_open_password_cleared = Some(doc_uid);
+        }
+        if pre.was_links_covered
+            && (self.doc.collab.synced_external_links.is_some()
+                || self.wb.links.iter().any(|l| l.refreshed)
+                || self.wb.links_removed)
+        {
+            let (links, removed) = self.wb.capture_external_links();
+            self.doc.collab.synced_external_links = Some((doc_uid, links, removed));
+        }
+        if pre.was_sources_covered && self.doc.collab.synced_external_sources.is_some() {
+            self.doc.collab.synced_external_sources =
+                Some((doc_uid, self.wb.capture_external_sources()));
+        }
         if pre.was_pivots_covered {
             let pd = sheetcore::pivot_sync::pivots_digest(&self.wb);
             self.doc.collab.shift_intro.synced_pivots_digest = Some(pd);
@@ -213,7 +271,11 @@ impl SheetApp {
                 visibility_ok: true,
                 tab_color_ok: true,
                 protect_ok: true,
+                protected_ranges_ok: true,
+                scenarios_ok: true,
+                view_ok: true,
                 outline_pr_ok: true,
+                arrays_ok: true,
             };
             let pre_sh = match pre.sheets.iter().find(|s| s.identity == id) {
                 Some(found) => found,
@@ -256,7 +318,18 @@ impl SheetApp {
                 || (pre_sh.visibility_ok && sh.hidden_dirty)
                 || (pre_sh.tab_color_ok && sh.tab_color_dirty)
                 || (pre_sh.protect_ok && sh.protect_dirty)
-                || (pre_sh.outline_pr_ok && sh.outline_pr_dirty);
+                || (pre_sh.protected_ranges_ok && sh.protected_ranges_dirty)
+                || (pre_sh.scenarios_ok && sh.scenarios_dirty)
+                || (pre_sh.view_ok && sh.view_dirty)
+                || (pre_sh.outline_pr_ok && sh.outline_pr_dirty)
+                || (pre_sh.arrays_ok
+                    && (self
+                        .doc
+                        .collab
+                        .synced_structural_meta
+                        .get(&key)
+                        .is_some_and(|m| m.arrays.is_some())
+                        || !sh.arrays.is_empty()));
             if need_sm {
                 let entry = self
                     .doc
@@ -303,12 +376,24 @@ impl SheetApp {
                 if pre_sh.protect_ok && sh.protect_dirty {
                     entry.protection = Some(sh.protection.clone());
                 }
+                if pre_sh.protected_ranges_ok && sh.protected_ranges_dirty {
+                    entry.protected_ranges = Some(sh.protected_ranges.clone());
+                }
+                if pre_sh.scenarios_ok && sh.scenarios_dirty {
+                    entry.scenarios = Some(sheetcore::sync::ScenarioState::capture(sh));
+                }
+                if pre_sh.view_ok && sh.view_dirty {
+                    entry.sheet_view = Some((sh.show_gridlines, sh.show_headings));
+                }
                 if pre_sh.outline_pr_ok && sh.outline_pr_dirty {
                     entry.outline_pr = Some((
                         sh.outline_summary_below,
                         sh.outline_summary_right,
                         sh.outline_symbols,
                     ));
+                }
+                if pre_sh.arrays_ok && (entry.arrays.is_some() || !sh.arrays.is_empty()) {
+                    entry.arrays = Some(sh.arrays.clone());
                 }
             }
         }
@@ -483,6 +568,88 @@ impl SheetApp {
                 });
             }
         }
+        self.drain_completed_transfer_moves();
+    }
+
+    /// Submit a cross-workbook `SheetTabOp::Insert` into a collaborating parked tab without
+    /// mutating the target workbook before host confirmation; stores `pending_move` on the
+    /// target tab's `DocCollabState` so source sheet deletion on Move only happens after confirm.
+    pub(crate) fn submit_parked_tab_sheet_transfer(
+        &mut self,
+        target_doc: usize,
+        patch: sheetcore::tx::SheetTabPatch,
+        pending: crate::doc_session::PendingCrossTabSheetMove,
+    ) -> Result<(), String> {
+        let Some(res) = self.with_parked_doc_shielded(target_doc, |app| {
+            let label = patch.label().to_owned();
+            let tx_id = app.submit_room_sheet_tab_ops_tracked(patch.ops, Some(&label))?;
+            let mut tracked = pending;
+            tracked.tx_id = tx_id;
+            app.doc.collab.pending_transfer_move = Some(tracked);
+            Ok(())
+        }) else {
+            return Err("目标工作簿标签页已不可用".into());
+        };
+        res
+    }
+
+    /// Reconcile any confirmed or rejected cross-tab sheet transfers across active & parked tabs.
+    pub(crate) fn drain_completed_transfer_moves(&mut self) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
+        let mut completed = Vec::new();
+        let mut rejected = Vec::new();
+        if let Some(done) = self.doc.collab.completed_transfer_move.take() {
+            completed.push(done);
+        }
+        if let Some(rej) = self.doc.collab.transfer_move_rejected.take() {
+            rejected.push(rej);
+        }
+        for tab in &mut self.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                if let Some(done) = doc.state.collab.completed_transfer_move.take() {
+                    completed.push(done);
+                }
+                if let Some(rej) = doc.state.collab.transfer_move_rejected.take() {
+                    rejected.push(rej);
+                }
+            }
+        }
+        for (action_label, reason) in rejected {
+            self.set_status_warn(format!("{action_label}失败：{reason}（原工作表已保留）"));
+        }
+        for done in completed {
+            let verb = if done.copy { "复制" } else { "移动" };
+            if !done.copy {
+                if self.doc_uid == done.src_doc_uid {
+                    if let Some(pos) = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.identity == done.src_sheet_identity)
+                        && self.wb.sheets.len() > 1
+                    {
+                        crate::structural_ops::delete_sheet_immediate(self, pos);
+                    }
+                } else if let Some(src_tab) = self.workspace.tabs.iter().position(|t| {
+                    matches!(t, TabSlot::Parked(d) if d.core.doc_uid == done.src_doc_uid)
+                }) {
+                    let src_id = done.src_sheet_identity;
+                    let _ = self.with_parked_doc_shielded(src_tab, |app| {
+                        if let Some(pos) = app.wb.sheets.iter().position(|s| s.identity == src_id)
+                            && app.wb.sheets.len() > 1
+                        {
+                            crate::structural_ops::delete_sheet_immediate(app, pos);
+                        }
+                    });
+                }
+            }
+            self.set_status_info(format!(
+                "已将「{}」{verb}到「{}」",
+                done.placed_name, done.dst_title
+            ));
+        }
     }
 
     pub(crate) fn poll_net(&mut self) {
@@ -649,6 +816,9 @@ impl SheetApp {
                             *patch,
                             sheetcore::tx::RoomTxPatch::AxisPermute(_)
                                 | sheetcore::tx::RoomTxPatch::CellShift(_)
+                                | sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)
+                                | sheetcore::tx::RoomTxPatch::AxisStructural(_)
+                                | sheetcore::tx::RoomTxPatch::Subtotal(_)
                         ) || matches!(
                             &*patch,
                             sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
@@ -788,6 +958,16 @@ impl SheetApp {
                     if !self.workspace.polling_parked_collab {
                         self.ai_structural_reply(None, Some(&reason));
                         self.reject_ai_room_sheet(&reason);
+                    }
+                    if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+                        let verb = if pending.copy { "复制" } else { "移动" };
+                        self.doc.collab.transfer_move_rejected = Some((
+                            format!(
+                                "{verb}工作表「{}」到「{}」",
+                                pending.placed_name, pending.dst_title
+                            ),
+                            reason.clone(),
+                        ));
                     }
                     self.doc.collab.shift_intro.sheet_ai_undo = None;
                     self.reject_queued_paste(&reason);
@@ -1725,6 +1905,20 @@ impl SheetApp {
                     }
                     self.retire_struct_history();
                     self.doc.collab.shift_intro.baseline_struct_rev = 0;
+                    {
+                        let (links, removed) = self.wb.capture_external_links();
+                        self.doc.collab.synced_external_links = Some((self.doc_uid, links, removed));
+                        self.doc.collab.synced_external_sources =
+                            Some((self.doc_uid, self.wb.capture_external_sources()));
+                        for sh in &self.wb.sheets {
+                            self.doc
+                                .collab
+                                .synced_structural_meta
+                                .entry((self.doc_uid, sh.identity))
+                                .or_default()
+                                .arrays = Some(sh.arrays.clone());
+                        }
+                    }
                     self.doc.collab.urgent_failover = false;
                     self.doc.collab.failover_retry_at = None;
                     if self.workspace.polling_parked_collab {
@@ -1810,11 +2004,36 @@ impl SheetApp {
                         if let Some(net) = &self.net {
                             net.finish_structure();
                         }
-                        self.finish_room_tx_history(
-                            id,
-                            phase,
-                            std::sync::Arc::new(patch.to_tx_patch()),
-                        );
+                        if matches!(phase, sheetcore::sync::CellShiftPhase::Forward)
+                            && matches!(*patch, sheetcore::tx::RoomTxPatch::SheetTab(_))
+                            && self
+                                .doc
+                                .collab
+                                .pending_transfer_move
+                                .as_ref()
+                                .is_some_and(|p| p.tx_id == id)
+                        {
+                            self.doc.collab.completed_transfer_move =
+                                self.doc.collab.pending_transfer_move.take();
+                        }
+                        if matches!(*patch, sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)) {
+                            self.undo.clear();
+                        } else {
+                            self.finish_room_tx_history(
+                                id,
+                                phase,
+                                std::sync::Arc::new(patch.to_tx_patch()),
+                            );
+                        }
+                    } else if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+                        let verb = if pending.copy { "复制" } else { "移动" };
+                        self.doc.collab.transfer_move_rejected = Some((
+                            format!(
+                                "{verb}工作表「{}」到「{}」",
+                                pending.placed_name, pending.dst_title
+                            ),
+                            "重连后宿主未确认该工作表写入".into(),
+                        ));
                     }
                     if self.doc.collab.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
                         // Offline pivot edits (including potential sheet insertions) must replay
@@ -1934,6 +2153,7 @@ impl SheetApp {
                 net::NetEvent::PeerLeft(site) => {
                     self.doc.collab.peers_list.retain(|(s, _, _)| *s != site);
                     self.doc.collab.remote.remove(&site);
+                    self.doc.collab.peer_range_grants.retain(|&(s, _), _| s != site);
                     let held: Vec<(usize, u32, u32)> = self
                         .doc.collab.locks
                         .iter()
@@ -1987,7 +2207,7 @@ impl SheetApp {
                                 .protection
                                 .as_ref()
                                 .is_some_and(|p| p.sheet)
-                            && self.cell_locked_on(op.sheet, op.row, op.col)
+                            && self.cell_locked_for_site(op.site, op.sheet, op.row, op.col)
                         {
                             let entry = rejected_protected.entry(key).or_insert(0);
                             *entry = (*entry).max(op.ts);
@@ -2108,6 +2328,10 @@ impl SheetApp {
                     self.accept_table_filter_request(site, conn, revision, sheet, kind);
                     let _ = done.send(());
                 }
+                net::NetEvent::PeerEqMetaRequest { site, conn, revision, sheet, kind, done } => {
+                    self.accept_peer_eq_meta_request(site, conn, revision, sheet, kind);
+                    let _ = done.send(());
+                }
                 net::NetEvent::SheetMeta { site, sheet, kind, snapshot } => {
                     if site == 0 && !snapshot && kind.is_host_arbitrated_filter() {
                         self.status = match &kind {
@@ -2116,6 +2340,8 @@ impl SheetApp {
                             }
                             _ => "工作表筛选已变化或受限，已恢复主持人的筛选状态".into(),
                         };
+                    } else if site == 0 && !snapshot && kind.is_host_arbitrated_meta() {
+                        self.set_status_warn("该工作表或工作簿设置已变化或受限，已恢复主持人最新状态");
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();
@@ -2133,6 +2359,16 @@ impl SheetApp {
                         _ => unreachable!(),
                     };
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
+                    if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+                        let verb = if pending.copy { "复制" } else { "移动" };
+                        self.doc.collab.transfer_move_rejected = Some((
+                            format!(
+                                "{verb}工作表「{}」到「{}」",
+                                pending.placed_name, pending.dst_title
+                            ),
+                            msg.clone(),
+                        ));
+                    }
                     if let Some(site) = closing_site {
                         eprintln!("[net] host #{site} closing: {msg}");
                     } else {
@@ -2320,8 +2556,19 @@ impl SheetApp {
                         self.revert_pending_home_join(Some(err_msg));
                     }
                 }
-                net::NetEvent::SaveRequested { .. } => {
-                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
+                net::NetEvent::SaveRequested { site, name } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_none() {
+                        if let Some(net) = self.net.as_ref() {
+                            net.reject_save_request(
+                                site,
+                                "主持人的共享工作簿尚未保存过，请先由主持人执行一次保存，或点击「另存为」保存本地副本"
+                                    .into(),
+                            );
+                        }
+                        self.set_status_warn(format!(
+                            "{name} 请求保存，但当前共享工作簿尚未命名保存，请按 Ctrl+S 先保存一次"
+                        ));
+                    } else if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
                         if self.wb.dirty
                             && self.tasks.saving.is_none()
                             && self.tasks.open_rx.is_none()
@@ -2369,6 +2616,9 @@ impl SheetApp {
                                     }
                                 }
                                 Err(msg) => {
+                                    if let Some(net) = self.net.as_ref() {
+                                        net.reject_save_request(site, format!("主持人保存失败：{msg}"));
+                                    }
                                     self.status = msg;
                                 }
                             }
@@ -2386,6 +2636,110 @@ impl SheetApp {
                                 net.notify_saved_receipt_with_biff8(clk, cur, biff8_receipt);
                             }
                         }
+                    }
+                }
+                net::NetEvent::SaveRejected { reason } => {
+                    self.doc.collab.delegated_save_pending = None;
+                    self.set_status_warn(reason);
+                }
+                net::NetEvent::AuditModeRequested { site, name, strict } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) {
+                        match self.handle_guest_audit_mode_request(&name, strict) {
+                            Ok(log) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.publish_audit_sync(&log);
+                                }
+                            }
+                            Err(reason) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reject_audit_mode_request(site, reason);
+                                }
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::AuditModeRejected { reason } => {
+                    self.set_status_warn(reason);
+                }
+                net::NetEvent::RangeUnlockRequested {
+                    site,
+                    sheet,
+                    title,
+                    password,
+                } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) {
+                        let res = self.wb.verify_protected_range_unlock(sheet, &title, &password);
+                        match res {
+                            Ok(pr) => {
+                                if let Some(identity) =
+                                    self.wb.sheets.get(sheet).map(|sh| sh.identity)
+                                {
+                                    let entry = self
+                                        .doc
+                                        .collab
+                                        .peer_range_grants
+                                        .entry((site, identity))
+                                        .or_default();
+                                    if !entry.iter().any(|g| g == &pr) {
+                                        entry.push(pr);
+                                    }
+                                }
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reply_range_unlock(
+                                        site,
+                                        sheet,
+                                        title,
+                                        true,
+                                        String::new(),
+                                    );
+                                }
+                            }
+                            Err(reason) => {
+                                if let Some(net) = self.net.as_ref() {
+                                    net.reply_range_unlock(
+                                        site,
+                                        sheet,
+                                        title,
+                                        false,
+                                        reason.into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::RangeUnlockResult {
+                    sheet,
+                    title,
+                    granted,
+                    reason,
+                } => {
+                    if granted {
+                        if let Some((identity, pr)) = self.wb.sheets.get(sheet).and_then(|sh| {
+                            sh.protected_ranges
+                                .iter()
+                                .find(|r| r.title == title)
+                                .cloned()
+                                .map(|pr| (sh.identity, pr))
+                        }) {
+                            let exists = self.doc.analysis.range_grants.iter().any(|(d, sid, g)| {
+                                *d == self.doc_uid && *sid == identity && g == &pr
+                            });
+                            if !exists {
+                                self.doc
+                                    .analysis
+                                    .range_grants
+                                    .push((self.doc_uid, identity, pr));
+                            }
+                        }
+                        self.status = format!("已允许编辑区域「{title}」");
+                    } else {
+                        let msg = if reason.is_empty() {
+                            format!("解锁受保护区域「{title}」未获主持人通过")
+                        } else {
+                            reason
+                        };
+                        self.set_status_warn(msg);
                     }
                 }
                 net::NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts } => {
@@ -2522,6 +2876,9 @@ impl SheetApp {
                 }
                 net::NetEvent::Error(msg) => self.status = msg,
             }
+        }
+        if !self.workspace.polling_parked_collab {
+            self.drain_completed_transfer_moves();
         }
         if !prefetched && !self.workspace.polling_parked_collab {
             self.poll_parked_collab_tabs(None);
@@ -2896,17 +3253,34 @@ mod ux_safety_collab_tests {
         assert!(host.wb.sheet(0).charts.is_empty());
         assert!(guest.wb.sheet(0).charts.is_empty());
 
-        // Blank row delete during collab does not claim Ctrl+Z (use fresh rows 10..=12 with row 11 empty)
+        // Gen 6 collab: deleting a single blank row routes through reversible RoomTxPatch::AxisStructural
+        // (host & guest equal, Ctrl+Z undoable across the room).
         host.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(1.0), formula: None });
         host.wb.sheet_mut(0).set(12, 0, Cell { value: Value::Number(2.0), formula: None });
+        host.broadcast_cells(&[(0, 10, 0), (0, 12, 0)]);
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if guest.wb.sheet(0).value(12, 0) == Value::Number(2.0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         host.sel = (10, 0);
         host.sel_end = (12, 0);
         host.delete_empty_rows_in_sel();
-        assert!(
-            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
-            "协作中删空行不应误称可 Ctrl+Z 撤销: {}",
-            host.status
-        );
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).value(11, 0) == Value::Number(2.0)
+                && guest.wb.sheet(0).value(11, 0) == Value::Number(2.0)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.wb.sheet(0).value(11, 0), Value::Number(2.0));
+        assert_eq!(guest.wb.sheet(0).value(11, 0), Value::Number(2.0));
 
         guest.leave_session();
         host.leave_session();

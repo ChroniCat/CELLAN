@@ -572,6 +572,7 @@ impl SheetApp {
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
+        doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
         doc.state.collab.host_closed_gracefully = false;
@@ -614,6 +615,7 @@ impl SheetApp {
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
+        doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
         doc.state.collab.host_closed_gracefully = false;
@@ -704,6 +706,16 @@ impl SheetApp {
         timeout: Duration,
     ) -> SessionExitReport {
         self.doc.collab.pending_exit_reason = None;
+        if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
+            let verb = if pending.copy { "复制" } else { "移动" };
+            self.doc.collab.transfer_move_rejected = Some((
+                format!(
+                    "{verb}工作表「{}」到「{}」",
+                    pending.placed_name, pending.dst_title
+                ),
+                "目标协作会话已退出".into(),
+            ));
+        }
         self.cancel_pending_host_start();
         if self.net.is_none() && self.doc.collab.host_heartbeat.is_none() {
             let _ = self.doc.collab.outbox.clear();
@@ -725,6 +737,7 @@ impl SheetApp {
                 self.discard_room_peer();
                 self.doc.collab.remote.clear();
                 self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
                 self.doc.collab.locks = sheetcore::sync::LockTable::default();
                 self.doc.collab.pending_edit = None;
                 self.doc.collab.my_lock = None;
@@ -784,6 +797,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -867,6 +881,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -951,6 +966,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -1411,6 +1427,7 @@ impl SheetApp {
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
+        self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
         self.doc.collab.my_lock = None;
@@ -2861,6 +2878,10 @@ mod collab_outbox_session_tests {
         let rows = COLLAB_OUTBOX_FRAME_BUDGET as u32 + 1;
         run_large_replace_leaving_outbox_pending(&mut host, &mut guest, rows, "moved");
         host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        until(&mut host, &mut guest, |h, _| {
+            !h.net.as_ref().unwrap().pending_structure()
+                && h.wb.sheet(0).value(rows, 2) == Value::Text("moved".into())
+        });
         assert_eq!(host.wb.sheet(0).value(rows, 2), Value::Text("moved".into()), "{}", host.status);
         host.drain_collab_outbox_all();
         until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(1, 0) == Value::Number(2.));

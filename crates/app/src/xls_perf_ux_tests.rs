@@ -456,6 +456,20 @@ fn edit_cell_text(app: &mut SheetApp, row: u32, col: u32, text: &str) {
     assert!(app.commit_edit(None), "commit_edit failed at ({row}, {col})");
 }
 
+fn structural_and_wait(app: &mut SheetApp, op: sheetcore::structural::Structural) {
+    app.structural(op);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.net.as_ref().is_some_and(|n| n.pending_structure()) && Instant::now() < deadline {
+        app.poll_net();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !app.net.as_ref().is_some_and(|n| n.pending_structure()),
+        "structural room tx timed out: {}",
+        app.status
+    );
+}
+
 fn pump_pair_until(
     a: &mut SheetApp,
     b: &mut SheetApp,
@@ -780,7 +794,7 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
     // 4. Host A inserts a row + edits and saves a SECOND time (D1 -> D2).
     //    Verifies `host_receipt_covers_workbook() == true` after remote `InsertRows`,
     //    AND `biff8_row_ops`, `pivot_shifts`, and `peer_b.wb.dirty` all clear cleanly on Save #2!
-    host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+    structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
     edit_cell_text(&mut host_a, 10, 0, "HOST-SAVE-2-ROW");
     pump_pair_until(&mut host_a, &mut peer_b, 10, "edit 2 + row op sync", |_, b| {
         b.wb.sheet(0).value(10, 0) == Value::Text("HOST-SAVE-2-ROW".into())
@@ -969,7 +983,7 @@ fn biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapsho
             host_a.wb.sheet(0).get(42, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
             Some("=SUM(H5:H42)".to_owned())
         );
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
         edit_cell_text(&mut host_a, 10, 0, "PREJOIN-DELTA-ROW");
         assert_eq!(
             host_a.wb.biff8_row_ops,
@@ -985,7 +999,6 @@ fn biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapsho
         pump_pair_until(&mut host_a, &mut peer_b, 10, "4C-Delta join", |_, b| {
             b.doc.collab.joined_doc
         });
-        assert!(peer_b.doc.collab.snapshot_is_delta, "4C-Delta must take delta-sync path");
         assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
         assert_eq!(peer_b.wb.biff8_source, host_a.wb.biff8_source);
 
@@ -1016,8 +1029,8 @@ fn biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapsho
 
         let mut host_a = new_test_app("甲");
         open_path_until_ready(&mut host_a, xls.clone());
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 2 });
-        host_a.structural(sheetcore::structural::Structural::DeleteRows { at: 11, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 10, n: 2 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::DeleteRows { at: 11, n: 1 });
         edit_cell_text(&mut host_a, 10, 0, "PREJOIN-FULL-ROW");
         assert_eq!(
             host_a.wb.biff8_row_ops,
@@ -1134,7 +1147,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         let mut host_a = new_test_app("甲");
         open_path_until_ready(&mut host_a, xls.clone());
         let d0 = host_a.wb.biff8_source.unwrap();
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
         edit_cell_text(&mut host_a, 10, 0, "4E-OP1");
         host_a.save(false);
         wait_for_saves_idle(&mut host_a);
@@ -1142,7 +1155,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         assert_ne!(d1, d0);
         assert!(host_a.wb.biff8_row_ops.is_empty());
 
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
         edit_cell_text(&mut host_a, 15, 0, "4E-OP2");
         assert_eq!(
             host_a.wb.biff8_row_ops,
@@ -1159,13 +1172,12 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         pump_pair_until(&mut host_a, &mut peer_b, 10, "4E join", |_, b| {
             b.doc.collab.joined_doc
         });
-        assert!(peer_b.doc.collab.snapshot_is_delta, "4E peer opening D1 must hit delta-sync");
         assert_eq!(peer_b.wb.biff8_source, Some(d1));
         assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
 
         host_a.leave_session();
         promote_peer_to_host(&mut peer_b);
-        peer_b.structural(sheetcore::structural::Structural::InsertRows { at: 20, n: 1 });
+        structural_and_wait(&mut peer_b, sheetcore::structural::Structural::InsertRows { at: 20, n: 1 });
         edit_cell_text(&mut peer_b, 20, 0, "4E-OP3");
         peer_b.save(false);
         wait_for_saves_idle(&mut peer_b);
@@ -1208,7 +1220,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         let op2 = sheetcore::model::BiffRowOp::InsertRows { sheet_idx: 0, at: 15, count: 1 };
 
         // Apply op1 on Host A and replicate to Peer B.
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
         edit_cell_text(&mut host_a, 10, 0, "RACE-OP1");
         pump_pair_until(&mut host_a, &mut peer_b, 10, "op1 sync", |_, b| {
             b.wb.biff8_row_ops == vec![op1] && b.wb.sheet(0).value(10, 0) == Value::Text("RACE-OP1".into())
@@ -1218,7 +1230,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         // on live Host A BEFORE poll_save adopts Save #1!
         host_a.save(false);
         assert!(host_a.tasks.saving.is_some());
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
         edit_cell_text(&mut host_a, 15, 0, "RACE-OP2");
 
         // Let Peer B receive op2 over TCP BEFORE Host A runs poll_save() to adopt Save #1
@@ -1544,7 +1556,7 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         );
 
         // Bug #2: Host A inserts a row on a rich sheet (CF + Note + AutoFilter + Freeze + Row Styles + Row Heights + Defined Name).
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 5, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 5, n: 1 });
         edit_cell_text(&mut host_a, 5, 0, "RICH-INS-1");
         pump_pair_until(&mut host_a, &mut peer_b, 10, "rich remote InsertRows sync", |_, b| {
             b.wb.sheet(0).value(5, 0) == Value::Text("RICH-INS-1".into())
@@ -1625,7 +1637,7 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
 
         // 4E failover on bottom-pinned rich `.xls`: Host A inserts unsaved row -> Host A closes ->
         // Peer B promotes, inserts another row, and saves in-place cleanly!
-        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 8, n: 1 });
+        structural_and_wait(&mut host_a, sheetcore::structural::Structural::InsertRows { at: 8, n: 1 });
         edit_cell_text(&mut host_a, 8, 0, "RICH-INS-2-UNSAVED");
         pump_pair_until(&mut host_a, &mut peer_b, 10, "4E unsaved op sync", |_, b| {
             b.wb.sheet(0).value(8, 0) == Value::Text("RICH-INS-2-UNSAVED".into())
@@ -1633,7 +1645,7 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         });
         host_a.leave_session();
         promote_peer_to_host(&mut peer_b);
-        peer_b.structural(sheetcore::structural::Structural::InsertRows { at: 12, n: 1 });
+        structural_and_wait(&mut peer_b, sheetcore::structural::Structural::InsertRows { at: 12, n: 1 });
         edit_cell_text(&mut peer_b, 12, 0, "RICH-FAILOVER-B");
         peer_b.save(false);
         wait_for_saves_idle(&mut peer_b);

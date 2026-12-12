@@ -674,7 +674,7 @@ impl SheetApp {
             }
             SheetMetaKind::Hyperlink { row, col, target, .. }
                 if (target.is_some() && !prot.can(ProtOp::InsertHyperlinks))
-                    || self.cell_locked_on(sheet, *row, *col) =>
+                    || self.cell_locked_for_site(site, sheet, *row, *col) =>
             {
                 let (r, c) = (*row, *col);
                 let (cur_target, cur_tooltip) = self
@@ -735,6 +735,18 @@ impl SheetApp {
         shared_cells_only: bool,
     ) {
         if self.reject_protected_remote_sheet_meta(site, sheet, &kind, snapshot, hosting) {
+            return;
+        }
+        if hosting
+            && !snapshot
+            && matches!(kind, sheetcore::sync::SheetMetaKind::Freeze(_))
+            && self.net.as_ref().is_some_and(|n| site != n.site)
+            && self.wb.protection.as_ref().is_some_and(|p| p.lock_windows)
+        {
+            if let Some(cur) = self.wb.sheets.get(sheet).map(|sh| sh.freeze) {
+                self.send_ordered_sheet_meta(sheet, sheetcore::sync::SheetMetaKind::Freeze(cur));
+            }
+            self.set_status_warn("已拦截访客对受保护工作簿窗口冻结窗格的修改并通知回滚");
             return;
         }
         let is_vis_change = matches!(
@@ -833,6 +845,13 @@ impl SheetApp {
                     sh.freeze = f;
                     sh.freeze_dirty = true;
                     changed = true;
+                }
+                if changed {
+                    self.mark_peer_eq_meta_synced(
+                        sheet,
+                        &SheetMetaKind::Freeze(f),
+                        layout_ok_before,
+                    );
                 }
             }
             SheetMetaKind::Note { row, col, text, author } => {
@@ -1064,6 +1083,73 @@ impl SheetApp {
                     }
                 }
             },
+            kind @ (SheetMetaKind::PageSetup { .. }
+            | SheetMetaKind::Outline { .. }
+            | SheetMetaKind::Sparklines { .. }
+            | SheetMetaKind::TabColor { .. }
+            | SheetMetaKind::Scenarios { .. }
+            | SheetMetaKind::IgnoredErrors(_)
+            | SheetMetaKind::SheetView { .. }
+            | SheetMetaKind::SheetProtection { .. }
+            | SheetMetaKind::WorkbookProtection { .. }
+            | SheetMetaKind::ClearOpenPassword { .. }
+            | SheetMetaKind::CalcSettings { .. }
+            | SheetMetaKind::ExternalLinks { .. }
+            | SheetMetaKind::ExternalSources { .. }
+            | SheetMetaKind::LegacyArrays { .. }) => {
+                let (meta_changed, needs_recalc) = self.wb.apply_remote_peer_eq_meta(sheet, &kind);
+                if matches!(kind, SheetMetaKind::SheetProtection { .. }) {
+                    if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
+                        self.doc
+                            .analysis
+                            .range_grants
+                            .retain(|(doc, sid, _)| (*doc, *sid) != (self.doc_uid, identity));
+                        self.doc
+                            .collab
+                            .peer_range_grants
+                            .retain(|&(_, sid), _| sid != identity);
+                    }
+                }
+                if let SheetMetaKind::SheetView {
+                    show_gridlines,
+                    show_headings,
+                } = &kind
+                {
+                    if sheet == self.sheet_idx {
+                        self.doc.view.show_gridlines = *show_gridlines;
+                        self.doc.view.show_headings = *show_headings;
+                    }
+                }
+                if let SheetMetaKind::CalcSettings { after, .. } = &kind {
+                    self.doc.calc.manual_calc = after.calc_manual;
+                }
+                if matches!(kind, SheetMetaKind::Outline { .. })
+                    && self.wb.sheets.get(sheet).is_some_and(|sh| sh.layout_dirty)
+                {
+                    layout_synced = true;
+                }
+                self.mark_peer_eq_meta_synced(sheet, &kind, layout_ok_before);
+                if meta_changed {
+                    if needs_recalc && !snapshot {
+                        if layout_synced {
+                            self.mark_sheet_layout_synced(sheet, layout_ok_before);
+                        }
+                        self.finish_post_mutation_effects(
+                            &sheetcore::tx::RecalcScope::Full,
+                            true,
+                            true,
+                            false,
+                            None,
+                        );
+                        if !hosting && shared_cells_only {
+                            self.doc.collab.shared_cell_generation =
+                                Some((self.doc_uid, self.doc_gen));
+                        }
+                        return;
+                    }
+                    changed = true;
+                }
+            }
         }
         if changed {
             if layout_synced {

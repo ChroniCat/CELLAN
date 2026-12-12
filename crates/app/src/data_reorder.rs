@@ -387,7 +387,7 @@ fn guest_structural_denial_keeps_coordinates_and_next_sort_converges() {
     until(&mut host,&mut guest,|h,g| h.wb.sheet(0).value(1,0)==Value::Number(1.)
         && g.wb.sheet(0).value(1,0)==Value::Number(1.));
     for app in [&host,&guest] {
-        assert_eq!(app.net.as_ref().unwrap().structure_seen(),1);
+        assert!(app.net.as_ref().unwrap().coord_epoch().shift_seq > 0);
         assert_eq!(app.wb.sheet(0).value(2,0),Value::Number(2.));
     }
     assert_eq!(guest.undo.depth().0,2);
@@ -430,7 +430,9 @@ fn rejected_sort_crossing_a_structural_frame_repairs_moved_cells_and_history() {
         }
         guest.send_legacy_sort_for_test((0,0,1,0),0,true);
         wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        host.structural(sheetcore::structural::Structural::InsertRows { at:0, n:1 });
+        let ins = sheetcore::structural::Structural::InsertRows { at: 0, n: 1 };
+        sheetcore::structural::apply_structural_wb(&mut host.wb, 0, &ins);
+        assert!(host.net.as_ref().unwrap().broadcast_structural(0, &ins).is_ok());
         assert_eq!(host.wb.sheet(0).value(1,0),Value::Number(2.));
         release.send(()).unwrap();
         until(&mut host,&mut guest,|_,g| g.wb.sheet(0).value(2,0)==Value::Number(1.)

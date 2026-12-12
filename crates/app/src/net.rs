@@ -153,6 +153,16 @@ pub enum NetEvent {
         kind: sheetcore::sync::SheetMetaKind,
         done: Sender<()>,
     },
+    /// Gen 6 peer-equality metadata requests are arbitrated by the host UI against its
+    /// live workbook (CAS, password verification, `ProtOp` checks) in exact room order.
+    PeerEqMetaRequest {
+        site: u32,
+        conn: u64,
+        revision: usize,
+        sheet: usize,
+        kind: sheetcore::sync::SheetMetaKind,
+        done: Sender<()>,
+    },
     /// 自己申请编辑被拒绝
     LockDeny { holder: u32, holder_name: String, sheet: usize, row: u32, col: u32 },
     /// 自己发起的写入/格式/合并因他人持有活跃租约被宿主驳回
@@ -171,6 +181,8 @@ pub enum NetEvent {
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
     /// 协作者请求宿主将权威状态写回原文件
     SaveRequested { site: u32, name: String },
+    /// 宿主拒绝协作者的远程保存请求（如宿主尚未保存过文件或写盘失败）
+    SaveRejected { reason: String },
     /// 宿主已完成原文件保存，通知在线成员清除脏状态
     Saved {
         clock: u64,
@@ -212,6 +224,30 @@ pub enum NetEvent {
         doc_id: String,
         head_seq: u64,
         payload_b64: String,
+    },
+    /// Gen 6 访客请求宿主开启编辑审计或升级严格防篡改模式
+    AuditModeRequested {
+        site: u32,
+        name: String,
+        strict: bool,
+    },
+    /// Gen 6 宿主拒绝访客的编辑审计模式变更请求
+    AuditModeRejected {
+        reason: String,
+    },
+    /// Gen 6 访客请求宿主校验并解锁受密码保护的允许编辑区域
+    RangeUnlockRequested {
+        site: u32,
+        sheet: usize,
+        title: String,
+        password: String,
+    },
+    /// Gen 6 宿主回复访客的受保护区域密码解锁结果
+    RangeUnlockResult {
+        sheet: usize,
+        title: String,
+        granted: bool,
+        reason: String,
     },
     /// 宿主主动优雅退出共享房间（此前已撤下共享目录占用卡与选主卡）；
     /// 客户端收到后立即停止对已退出旧宿主的退避重连，且不再紧随发送重复的 `Disconnected`。
@@ -1908,6 +1944,143 @@ impl HostWatermark {
         self.log_floor_seq = seq;
         self.op_log.clear();
         self.style_log.clear();
+        seq
+    }
+
+    fn shift_delete_row_intervals(
+        &mut self,
+        sheet: usize,
+        steps_rev: &[sheetcore::structural::Structural],
+    ) -> u64 {
+        self.cached_axis = None;
+        for op in steps_rev {
+            shift_seq_map(&mut self.op_seqs, sheet, op);
+            shift_seq_map(&mut self.style_seqs, sheet, op);
+            if let sheetcore::structural::Structural::DeleteRows { at, n } = *op {
+                if self.axis_rows.contains_key(&sheet) {
+                    if let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet) {
+                        let moved: Vec<_> = rm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(r, v)| (r >= at.saturating_add(n)).then_some((r - n, v)))
+                            .collect();
+                        rm.extend(moved);
+                    }
+                }
+            }
+            if !self.merges.is_empty() {
+                let merges = Arc::make_mut(&mut self.merges);
+                let mut next = Vec::with_capacity(merges.len());
+                for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
+                    if msh == sheet {
+                        if let Some((nr1, nc1, nr2, nc2)) =
+                            shift_structural_merge_rect((r1, c1, r2, c2), op)
+                        {
+                            next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                        }
+                    } else {
+                        next.push((seq, msh, r1, c1, r2, c2, on));
+                    }
+                }
+                *merges = next;
+            }
+        }
+        let seq = self.bump();
+        self.log_floor_seq = seq;
+        self.meta_floor_seq = self.meta_floor_seq.max(seq);
+        self.op_log.clear();
+        self.style_log.clear();
+        Arc::make_mut(&mut self.checkpoints).clear();
+        seq
+    }
+
+    fn shift_structural_steps(
+        &mut self,
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+    ) {
+        use sheetcore::structural::Structural as S;
+        self.cached_axis = None;
+        for op in steps {
+            shift_seq_map(&mut self.op_seqs, sheet, op);
+            shift_seq_map(&mut self.style_seqs, sheet, op);
+            match *op {
+                S::InsertRows { at, n } => {
+                    if self.axis_rows.contains_key(&sheet)
+                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = rm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(r, v)| {
+                                let nr = r.checked_add(n)?;
+                                (nr < sheetcore::sync::MAX_ROWS).then_some((nr, v))
+                            })
+                            .collect();
+                        rm.extend(moved);
+                    }
+                }
+                S::DeleteRows { at, n } => {
+                    if self.axis_rows.contains_key(&sheet)
+                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = rm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(r, v)| (r >= at.saturating_add(n)).then_some((r - n, v)))
+                            .collect();
+                        rm.extend(moved);
+                    }
+                }
+                S::InsertCols { at, n } => {
+                    if self.axis_cols.contains_key(&sheet)
+                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = cm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(c, v)| {
+                                let nc = c.checked_add(n)?;
+                                (nc < sheetcore::sync::MAX_COLS).then_some((nc, v))
+                            })
+                            .collect();
+                        cm.extend(moved);
+                    }
+                }
+                S::DeleteCols { at, n } => {
+                    if self.axis_cols.contains_key(&sheet)
+                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
+                    {
+                        let moved: Vec<_> = cm
+                            .extract_if(at.., |_, _| true)
+                            .filter_map(|(c, v)| (c >= at.saturating_add(n)).then_some((c - n, v)))
+                            .collect();
+                        cm.extend(moved);
+                    }
+                }
+            }
+            if !self.merges.is_empty() {
+                let merges = Arc::make_mut(&mut self.merges);
+                let mut next = Vec::with_capacity(merges.len());
+                for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
+                    if msh == sheet {
+                        if let Some((nr1, nc1, nr2, nc2)) =
+                            shift_structural_merge_rect((r1, c1, r2, c2), op)
+                        {
+                            next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                        }
+                    } else {
+                        next.push((seq, msh, r1, c1, r2, c2, on));
+                    }
+                }
+                *merges = next;
+            }
+        }
+    }
+
+    fn finalize_structural_barrier(&mut self) -> u64 {
+        let seq = self.bump();
+        self.log_floor_seq = seq;
+        self.meta_floor_seq = self.meta_floor_seq.max(seq);
+        self.op_log.clear();
+        self.style_log.clear();
+        Arc::make_mut(&mut self.checkpoints).clear();
         seq
     }
 
@@ -5739,12 +5912,33 @@ impl Net {
     pub fn protocol_negotiation(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
         *lock_unpoison(&self.protocol_negotiation)
     }
+    /// Gen 6 peer-equality metadata and guest-initiated workbook features. A host
+    /// requires every online member to understand them; a guest requires the host to.
+    pub(crate) fn supports_peer_eq_meta(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_peer_eq_meta())
+            })
+        } else {
+            self.supports_room_tx()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META
+                })
+        }
+    }
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
         lock_unpoison(&self.protocol_upgrade_notice).clone()
     }
     #[cfg(test)]
     pub(crate) fn peer_protocol_gen(&self) -> Option<u16> {
         self.protocol_negotiation().map(|n| n.peer_gen())
+    }
+    #[cfg(test)]
+    pub(crate) fn set_protocol_negotiation_for_test(
+        &self,
+        neg: Option<sheetcore::sync::ProtocolNegotiation>,
+    ) {
+        *lock_unpoison(&self.protocol_negotiation) = neg;
     }
     pub(crate) fn force_full_snapshot_on_reconnect(&self) {
         self.force_full.store(true, Ordering::Release);
@@ -6074,7 +6268,151 @@ impl Net {
         }
     }
 
-    /// 获取宿主当前权威房间水位 `(wm_seq, struct_rev)`（无未保存改动时直接回执用）。
+    /// Gen 6 访客请求宿主开启编辑审计（`strict == false`）或升级严格防篡改模式（`strict == true`）。
+    pub fn request_audit_mode(&self, strict: bool) -> bool {
+        if self.hosting || !self.is_live() || !self.supports_peer_eq_meta() {
+            return false;
+        }
+        let msg = Msg::AuditModeReq {
+            site: self.site,
+            strict,
+        };
+        serde_json::to_string(&msg)
+            .ok()
+            .is_some_and(|s| self.cmd.send(Cmd::Broadcast(s)).is_ok())
+    }
+
+    /// Gen 6 宿主单播拒绝指定访客的远程保存请求（仅向支持 Gen 6 的成员发送）。
+    pub fn reject_save_request(&self, site: u32, reason: String) {
+        let Some(host) = self.shift_host.as_ref() else {
+            return;
+        };
+        let msg = Msg::SaveRejected { reason };
+        if !msg.is_within_limits() {
+            return;
+        }
+        let roster = lock_unpoison(&host.roster);
+        let target = roster.peers.get(&site).and_then(|(conn, tx, _)| {
+            roster
+                .peer_has_cap(site, *conn, |c| c.supports_peer_eq_meta())
+                .then(|| tx.clone())
+        });
+        drop(roster);
+        if let Some(peer) = target {
+            let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+        }
+    }
+
+    /// Gen 6 宿主单播拒绝指定访客的审计模式变更请求（仅向支持 Gen 6 的成员发送）。
+    pub fn reject_audit_mode_request(&self, site: u32, reason: String) {
+        let Some(host) = self.shift_host.as_ref() else {
+            return;
+        };
+        let msg = Msg::AuditModeRejected { reason };
+        if !msg.is_within_limits() {
+            return;
+        }
+        let roster = lock_unpoison(&host.roster);
+        let target = roster.peers.get(&site).and_then(|(conn, tx, _)| {
+            roster
+                .peer_has_cap(site, *conn, |c| c.supports_peer_eq_meta())
+                .then(|| tx.clone())
+        });
+        drop(roster);
+        if let Some(peer) = target {
+            let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+        }
+    }
+
+    /// Gen 6 访客向宿主发起受保护区域密码解锁请求（宿主校验后按成员隔离授信）。
+    pub(crate) fn request_range_unlock(
+        &self,
+        sheet: usize,
+        title: String,
+        password: String,
+    ) -> bool {
+        if self.hosting || !self.supports_peer_eq_meta() || !self.is_live() {
+            return false;
+        }
+        let msg = Msg::RangeUnlockReq {
+            site: self.site,
+            sheet,
+            title,
+            password,
+        };
+        if !msg.is_within_limits() {
+            return false;
+        }
+        let Ok(s) = serde_json::to_string(&msg) else {
+            return false;
+        };
+        self.cmd.send(Cmd::Broadcast(s)).is_ok()
+    }
+
+    /// Gen 6 宿主单播回复指定访客的受保护区域密码解锁结果（仅向支持 Gen 6 的成员发送）。
+    pub(crate) fn reply_range_unlock(
+        &self,
+        site: u32,
+        sheet: usize,
+        title: String,
+        granted: bool,
+        reason: String,
+    ) {
+        let Some(host) = self.shift_host.as_ref() else {
+            return;
+        };
+        let msg = Msg::RangeUnlockResult {
+            sheet,
+            title,
+            granted,
+            reason,
+        };
+        if !msg.is_within_limits() {
+            return;
+        }
+        let roster = lock_unpoison(&host.roster);
+        let target = roster.peers.get(&site).and_then(|(conn, tx, _)| {
+            roster
+                .peer_has_cap(site, *conn, |c| c.supports_peer_eq_meta())
+                .then(|| tx.clone())
+        });
+        drop(roster);
+        if let Some(peer) = target {
+            let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+        }
+    }
+
+    /// Preflight wire-size and Gen 6 capability check matching `broadcast_sheet_meta` so callers
+    /// can refuse oversize/unsendable Gen 6 metadata BEFORE mutating local state or marking synced.
+    pub(crate) fn can_send_peer_eq_meta(
+        &self,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+    ) -> bool {
+        if !kind.valid(sheet) {
+            return false;
+        }
+        if kind.is_peer_eq_meta() {
+            if !self.supports_peer_eq_meta() || !self.is_live() {
+                return false;
+            }
+            if !serde_json::to_vec(kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024) {
+                return false;
+            }
+            if !self.hosting {
+                let msg = Msg::SheetMetaOp {
+                    site: self.site,
+                    sheet,
+                    ts: 0,
+                    kind: kind.clone(),
+                };
+                if !serde_json::to_string(&msg).is_ok_and(|s| s.len() <= MAX_PLAIN_LINE) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     pub fn current_watermark_cursor(&self) -> Option<(u64, usize)> {
         if !self.hosting {
             return None;
@@ -6192,6 +6530,30 @@ impl Net {
         let head_seq = log.head_seq();
         if let Some(slot) = &self.host_audit_sync {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((doc_id.clone(), head_seq, payload_b64.clone()));
+        }
+        let msg = Msg::AuditSync {
+            doc_id,
+            head_seq,
+            payload_b64,
+        };
+        if let Ok(s) = serde_json::to_string(&msg) {
+            let _ = self.cmd.send(Cmd::Broadcast(s));
+        }
+    }
+
+    /// 宿主发布已签发的防篡改审计日志给全体在线成员（新入房成员亦自动补发）。
+    pub(crate) fn publish_audit_sync(&self, log: &sheetcore::audit::AuditLog) {
+        if !self.hosting {
+            return;
+        }
+        let Ok(payload_b64) = log.encode_base64() else {
+            return;
+        };
+        let doc_id = log.doc_id.clone();
+        let head_seq = log.head_seq();
+        if let Some(slot) = &self.host_audit_sync {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((doc_id.clone(), head_seq, payload_b64.clone()));
         }
         let msg = Msg::AuditSync {
             doc_id,
@@ -6796,6 +7158,71 @@ impl Net {
         true
     }
 
+    /// Host publication path for Gen 6 peer-equality metadata (`PageSetup`, `Outline`,
+    /// `Sparklines`, `TabColor`, `Scenarios`, `IgnoredErrors`, `SheetView`,
+    /// `SheetProtection`, `WorkbookProtection`, `ClearOpenPassword`, `CalcSettings`).
+    /// Keeps frames out of the generic metadata log and gates online rooms against Gen 5 peers.
+    pub(crate) fn publish_peer_eq_meta(
+        &self,
+        sheet: usize,
+        author: Option<(u32, u64, usize)>,
+        kind: Option<sheetcore::sync::SheetMetaKind>,
+        accepted: bool,
+        include_sender: bool,
+    ) -> bool {
+        let Some(host) = self.shift_host.as_ref() else { return false };
+        let _order = lock_unpoison(&host.order);
+        let revision = lock_unpoison(&host.structs).len();
+        let roster = lock_unpoison(&host.roster);
+        if let Some((site, conn, expected_rev)) = author {
+            if !roster.peer_has_cap(site, conn, |c| c.supports_peer_eq_meta()) {
+                return false;
+            }
+            let Some(peer) = roster.sender_of(site) else { return false };
+            if revision != expected_rev || host.needs_ack(site, conn) {
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                return false;
+            }
+            if !accepted {
+                drop(roster);
+                let seq = lock_unpoison(&host.wm).bump();
+                if let Some(kind) = kind {
+                    let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() };
+                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+                } else {
+                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                }
+                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                return false;
+            }
+            if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
+                drop(roster);
+                let seq = lock_unpoison(&host.wm).bump();
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                return false;
+            }
+        } else if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
+            return false;
+        }
+        let Some(kind) = kind else { return false };
+        let site = author.map_or(self.site, |(site, ..)| site);
+        let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
+            ((include_sender || id != site)
+                && roster.peer_has_cap(id, *conn, |c| c.supports_peer_eq_meta()))
+                .then(|| tx.clone())
+        }).collect();
+        drop(roster);
+        host.note_peer_eq_meta_sync();
+        let seq = lock_unpoison(&host.wm).bump();
+        if !peers.is_empty() {
+            let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind: kind.redacted() };
+            let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+        }
+        emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+        true
+    }
+
     /// 广播工作表高频非单元格元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/工作表标签）。
     /// 返回 `true` 表示载荷合法并已提交发送队列；超限或非法载荷返回 `false`（调用方不得误标为已同步）。
     pub fn broadcast_sheet_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
@@ -6821,6 +7248,21 @@ impl Net {
             if self.hosting {
                 return self.publish_sheet_filter(sheet, None, Some(kind), true);
             }
+        }
+        if kind.is_peer_eq_meta() {
+            if !self.supports_peer_eq_meta() || !self.is_live() || !kind.valid(sheet)
+                || !serde_json::to_vec(&kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024)
+            {
+                return false;
+            }
+            if self.hosting {
+                return self.publish_peer_eq_meta(sheet, None, Some(kind.redacted()), true, false);
+            }
+            let msg = Msg::SheetMetaOp { site: self.site, sheet, ts: 0, kind };
+            let Ok(line) = serde_json::to_string(&msg) else { return false };
+            if line.len() > MAX_PLAIN_LINE { return false; }
+            self.note_local_watermark_edit();
+            return self.cmd.send(Cmd::Broadcast(line)).is_ok();
         }
         if matches!(kind, sheetcore::sync::SheetMetaKind::ThreadChange { .. }) && !self.supports_thread_changes() {
             let _ = self.evt_tx.send(NetEvent::Error("请先升级协作宿主，当前操作包含需保护的批注会话更改".into()));
@@ -9646,6 +10088,30 @@ fn host_initialized(
                                     }
                                     continue;
                                 }
+                                if kind.is_host_arbitrated_meta() {
+                                    let allowed = lock_unpoison(&roster)
+                                        .peer_has_cap(conn_site, hello_conn_id, |c| c.supports_peer_eq_meta());
+                                    if !allowed {
+                                        continue;
+                                    }
+                                    let revision = lock_unpoison(&structs).len();
+                                    let (done, wait) = channel();
+                                    if evt_tx.send(NetEvent::PeerEqMetaRequest {
+                                        site: conn_site,
+                                        conn: hello_conn_id,
+                                        revision,
+                                        sheet,
+                                        kind,
+                                        done,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                    drop(_order);
+                                    if wait.recv_timeout(Duration::from_secs(12)).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let (kind, include_sender) =
                                     match apply_host_thread_meta(&host_threads, sheet, kind, true) {
                                         Ok(pair) => pair,
@@ -10025,6 +10491,50 @@ fn host_initialized(
                                         changes_digest,
                                         pubkey_hex,
                                         sig_hex,
+                                    });
+                                }
+                            }
+                            Msg::AuditModeReq { site: req_site, strict } => {
+                                let Some(conn_site) = hello_site else { break };
+                                if req_site != conn_site {
+                                    continue;
+                                }
+                                let (allowed, who) = {
+                                    let r = lock_unpoison(&roster);
+                                    (
+                                        r.peer_has_cap(conn_site, hello_conn_id, |c| c.supports_peer_eq_meta()),
+                                        r.name_of(conn_site),
+                                    )
+                                };
+                                if allowed {
+                                    let _ = evt_tx.send(NetEvent::AuditModeRequested {
+                                        site: conn_site,
+                                        name: who,
+                                        strict,
+                                    });
+                                }
+                            }
+                            Msg::RangeUnlockReq {
+                                site: req_site,
+                                sheet,
+                                title,
+                                password,
+                            } => {
+                                let Some(conn_site) = hello_site else { break };
+                                if req_site != conn_site {
+                                    continue;
+                                }
+                                let allowed = lock_unpoison(&roster).peer_has_cap(
+                                    conn_site,
+                                    hello_conn_id,
+                                    |c| c.supports_peer_eq_meta(),
+                                );
+                                if allowed {
+                                    let _ = evt_tx.send(NetEvent::RangeUnlockRequested {
+                                        site: conn_site,
+                                        sheet,
+                                        title,
+                                        password,
                                     });
                                 }
                             }
@@ -11583,8 +12093,14 @@ fn join_session(
                                 room_tx_seq = seq;
                                 last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                                 min_saved_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
-                                if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_))
-                                    || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
+                                if matches!(
+                                    *patch,
+                                    RoomTxPatch::AxisPermute(_)
+                                        | RoomTxPatch::CellShift(_)
+                                        | RoomTxPatch::DeleteRowIntervals(_)
+                                        | RoomTxPatch::AxisStructural(_)
+                                        | RoomTxPatch::Subtotal(_)
+                                ) || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
                                 {
                                     shift_seq = shift_seq.max(seq);
                                 }
@@ -11716,7 +12232,8 @@ fn join_session(
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
-                            let correction = msite == 0 && kind.is_host_arbitrated_filter();
+                            let correction = msite == 0
+                                && (kind.is_host_arbitrated_filter() || kind.is_host_arbitrated_meta());
                             if !in_initial_snapshot && !correction
                                 && msite != site
                                 && min_saved_wm_for_reader.load(Ordering::Acquire)
@@ -11787,6 +12304,25 @@ fn join_session(
                         }
                         Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, .. } => {
                             let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq, biff8, ooxml_charts });
+                        }
+                        Msg::SaveRejected { reason } => {
+                            let _ = evt_tx.send(NetEvent::SaveRejected { reason });
+                        }
+                        Msg::AuditModeRejected { reason } => {
+                            let _ = evt_tx.send(NetEvent::AuditModeRejected { reason });
+                        }
+                        Msg::RangeUnlockResult {
+                            sheet,
+                            title,
+                            granted,
+                            reason,
+                        } => {
+                            let _ = evt_tx.send(NetEvent::RangeUnlockResult {
+                                sheet,
+                                title,
+                                granted,
+                                reason,
+                            });
                         }
                         Msg::CursorMsg(c) => {
                             let _ = evt_tx.send_cursor(NetEvent::Cursor(c));

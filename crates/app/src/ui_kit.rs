@@ -3120,6 +3120,42 @@ pub fn text_edit_context_menu_open(ctx: &egui::Context, id: egui::Id) -> bool {
     })
 }
 
+/// 当前是否有任意 `ui_kit` 文本右键编辑菜单处于打开状态。
+pub fn any_text_edit_context_menu_open(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<Option<TextCtxMenuState>>(egui::Id::new(TEXT_CTX_MENU_KEY))
+            .flatten()
+            .is_some_and(|st| pass <= st.last_seen_pass.saturating_add(2))
+    })
+}
+
+/// 主动关闭当前打开的文本右键编辑菜单（避免跨窗口/跨单元格切换时残留）。
+pub fn close_text_edit_context_menu(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(TEXT_CTX_MENU_KEY), None::<TextCtxMenuState>);
+    });
+}
+
+/// 清理指定 `TextEdit` 的持久化与临时交互状态（撤销栈、光标选区、IME 组字态与右键选区缓存），
+/// 防止弹窗按单元格切换或连续翻页时跨格泄漏撤销历史或堆叠内存。
+pub fn clear_text_edit_widget_state(ctx: &egui::Context, id: egui::Id) {
+    let ime_key = id.with("ui_kit_text_edit_ime");
+    let sel_key = id.with("ui_kit_text_ctx_last_sel");
+    let ctx_key = egui::Id::new(TEXT_CTX_MENU_KEY);
+    ctx.data_mut(|d| {
+        d.remove::<egui::text_edit::TextEditState>(id);
+        d.remove_temp::<TextEditImeState>(ime_key);
+        d.remove_temp::<Option<(usize, usize)>>(sel_key);
+        if d.get_temp::<Option<TextCtxMenuState>>(ctx_key)
+            .flatten()
+            .is_some_and(|st| st.owner == id)
+        {
+            d.insert_temp(ctx_key, None::<TextCtxMenuState>);
+        }
+    });
+}
+
 fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
     if multiline {
         raw.replace("\r\n", "\n").replace('\r', "\n")
@@ -3204,21 +3240,61 @@ pub fn text_edit_context_menu(
     let ctx = ui.ctx().clone();
     let key = egui::Id::new(TEXT_CTX_MENU_KEY);
     let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
-    let pass = ctx.cumulative_pass_nr();
-    let char_len = buf.as_str().chars().count();
+    let (active_menu_owner, prev_sel_raw) = ctx.data(|d| {
+        (
+            d.get_temp::<Option<TextCtxMenuState>>(key)
+                .flatten()
+                .map(|s| s.owner),
+            d.get_temp::<Option<(usize, usize)>>(sel_cache_key)
+                .flatten(),
+        )
+    });
+    let menu_open_for_self = active_menu_owner == Some(response.id);
+    let hovered = response.hovered();
+    let secondary_clicked = response.secondary_clicked();
+    let has_focus = response.has_focus();
 
-    let cur_range = egui::TextEdit::load_state(&ctx, response.id)
+    // 快路径：未聚焦、未悬停、未右键点击且本控件未打开右键菜单时直接跳过；
+    // 若先前残留非空选区缓存（无论通过何种焦点转移路径失焦），立即清零避免后续直接右键复活过期选区。
+    if !has_focus && !hovered && !secondary_clicked && !menu_open_for_self {
+        if prev_sel_raw.is_some() {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, None::<(usize, usize)>));
+        }
+        return;
+    }
+
+    let secondary_pressed_here = hovered && ctx.input(|i| i.pointer.secondary_pressed());
+
+    // 失焦悬停且无右键交互/菜单时同样清空残留选区缓存，避免悬停后直接右键复活旧选区。
+    if !has_focus && !secondary_pressed_here && !secondary_clicked && !menu_open_for_self {
+        if prev_sel_raw.is_some() {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, None::<(usize, usize)>));
+        }
+        return;
+    }
+
+    let cur_range_raw = egui::TextEdit::load_state(&ctx, response.id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| {
-            let lo = r.primary.index.min(r.secondary.index).min(char_len);
-            let hi = r.primary.index.max(r.secondary.index).min(char_len);
+            let lo = r.primary.index.min(r.secondary.index);
+            let hi = r.primary.index.max(r.secondary.index);
             (lo, hi)
         });
-    let secondary_pressed_here =
-        response.hovered() && ctx.input(|i| i.pointer.secondary_pressed());
-    let prev_sel = ctx
-        .data(|d| d.get_temp::<Option<(usize, usize)>>(sel_cache_key).flatten())
-        .map(|(lo, hi)| (lo.min(char_len), hi.min(char_len)));
+
+    // 打字/悬停常规热路径（无右键交互且右键菜单未打开）：延迟 O(N) `chars().count()`，
+    // 仅在非空选区状态变化时写入 `sel_cache_key`，常态打字零 `ctx.data_mut` 写锁。
+    if !secondary_pressed_here && !secondary_clicked && !menu_open_for_self {
+        let next_cached = cur_range_raw.filter(|&(lo, hi)| lo < hi);
+        if next_cached != prev_sel_raw {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, next_cached));
+        }
+        return;
+    }
+
+    let pass = ctx.cumulative_pass_nr();
+    let char_len = buf.as_str().chars().count();
+    let cur_range = cur_range_raw.map(|(lo, hi)| (lo.min(char_len), hi.min(char_len)));
+    let prev_sel = prev_sel_raw.map(|(lo, hi)| (lo.min(char_len), hi.min(char_len)));
     // egui 0.31 TextCursorState::pointer_interaction 在任意按键按下（含右键）时会把现有选区折叠成单光标；
     // 右键按下瞬间立即恢复上一帧非空选区，确保「全选/拖选 → 右键复制/剪切/覆盖粘贴」选区不丢失。
     let effective_range = if secondary_pressed_here
@@ -3229,12 +3305,15 @@ pub fn text_edit_context_menu(
         Some((lo, hi))
     } else {
         if !secondary_pressed_here {
-            ctx.data_mut(|d| d.insert_temp(sel_cache_key, cur_range));
+            let next_cached = cur_range.filter(|&(lo, hi)| lo < hi);
+            if next_cached != prev_sel_raw {
+                ctx.data_mut(|d| d.insert_temp(sel_cache_key, next_cached));
+            }
         }
         cur_range
     };
 
-    if response.secondary_clicked() {
+    if secondary_clicked {
         let saved_range = effective_range.or(prev_sel);
         let pos = ctx
             .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
@@ -3294,7 +3373,7 @@ pub fn text_edit_context_menu(
 
     let mut action: Option<TextCtxAction> = None;
     let tr = crate::i18n::pick;
-    let area_id = egui::Id::new("ui_kit_text_edit_ctx_area");
+    let area_id = egui::Id::new("ui_kit_text_edit_ctx_area").with(response.id);
     let need_sizing_discard = egui::AreaState::load(&ctx, area_id).is_none();
     let area = egui::Area::new(area_id)
         .order(egui::Order::Tooltip)
@@ -3426,7 +3505,7 @@ pub fn text_edit_context_menu(
 }
 
 /// 供 `ui_kit` 输入框统一复用的中文 IME 组字状态缓存（按 widget `Id` 隔离）。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TextEditImeState {
     composing: bool,
     busy_pass: Option<u64>,
@@ -3450,7 +3529,8 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
     let key = id.with("ui_kit_text_edit_ime");
     let pass = ctx.cumulative_pass_nr();
     let had_focus = ctx.memory(|m| m.has_focus(id));
-    let mut state = ctx.data(|d| d.get_temp::<TextEditImeState>(key).unwrap_or_default());
+    let prev_state = ctx.data(|d| d.get_temp::<TextEditImeState>(key).unwrap_or_default());
+    let mut state = prev_state;
     if !had_focus {
         if state.composing {
             state.composing = false;
@@ -3540,7 +3620,9 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
             });
         });
     }
-    ctx.data_mut(|d| d.insert_temp(key, state));
+    if state != prev_state {
+        ctx.data_mut(|d| d.insert_temp(key, state));
+    }
     ime_busy
 }
 
@@ -3566,7 +3648,16 @@ pub fn singleline_edit<T: egui::TextBuffer>(
     buf: &mut T,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> Response {
-    let edit_id = ui.next_auto_id();
+    singleline_edit_with_id(ui, ui.next_auto_id(), buf, configure)
+}
+
+/// 固定焦点 ID 的统一单行输入框（按实际 `edit_id` 安装中文 IME 组字守卫与 Fluent 右键菜单）。
+pub fn singleline_edit_with_id<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
     guard_text_edit_ime(ui, edit_id);
     let mut response = ui.add(configure(egui::TextEdit::singleline(buf).id(edit_id)));
     text_edit_context_menu(ui, &mut response, buf, false, false);
@@ -3604,10 +3695,38 @@ pub fn multiline_edit_with_id<T: egui::TextBuffer>(
     buf: &mut T,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> Response {
+    multiline_edit_with_id_output(ui, edit_id, buf, configure).response
+}
+
+/// 固定焦点 ID 的多行输入框，返回完整 [`egui::text_edit::TextEditOutput`]（含 `galley` 与 `galley_pos`），
+/// 供调用方复用排版结果执行查找高亮或滚动定位，避免重复克隆文本和重算布局。
+pub fn multiline_edit_with_id_output<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> egui::text_edit::TextEditOutput {
     guard_text_edit_ime(ui, edit_id);
-    let mut response = ui.add(configure(egui::TextEdit::multiline(buf).id(edit_id)));
-    text_edit_context_menu(ui, &mut response, buf, true, false);
-    response
+    let mut output = configure(egui::TextEdit::multiline(buf).id(edit_id)).show(ui);
+    text_edit_context_menu(ui, &mut output.response, buf, true, false);
+    output
+}
+
+/// 固定焦点 ID 且支持自定义缓存 `layouter` 的多行输入框，返回完整 [`egui::text_edit::TextEditOutput`]，
+/// 用于长批注等高频打字场景在未变更帧复用缓存 `Arc<Galley>`，跳过重复克隆文本与 `LayoutJob` 哈希。
+pub fn multiline_edit_with_id_layouter_output<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    buf: &mut T,
+    layouter: &mut dyn FnMut(&egui::Ui, &str, f32) -> std::sync::Arc<egui::Galley>,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> egui::text_edit::TextEditOutput {
+    guard_text_edit_ime(ui, edit_id);
+    let mut output = configure(egui::TextEdit::multiline(buf).id(edit_id))
+        .layouter(layouter)
+        .show(ui);
+    text_edit_context_menu(ui, &mut output.response, buf, true, false);
+    output
 }
 
 /// 便捷多行输入框：指定宽度、行数与占位提示（自带右键编辑菜单 + 中文 IME 守卫）。
@@ -8575,6 +8694,64 @@ mod state_tests {
             );
         }
         assert!(multi.contains("A\nB"), "多行框粘贴应保留换行：{multi:?}");
+
+        // 4) 失焦后必须清空非空选区缓存：随后直接右键未聚焦框不得复活过期选区
+        s1 = "abcdef".into();
+        ctx.memory_mut(|m| m.request_focus(id1));
+        set_text_edit_cursor(&ctx, id1, 4, 0);
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        // 切焦到 s2 使 s1 失焦
+        ctx.memory_mut(|m| m.request_focus(id2));
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        s1 = "hello".into();
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(rect1.center()),
+                    egui::Event::PointerButton {
+                        pos: rect1.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+        }
+        let resurrected = egui::TextEdit::load_state(&ctx, id1)
+            .and_then(|s| s.cursor.char_range())
+            .is_some_and(|r| r.primary.index != r.secondary.index);
+        assert!(
+            !resurrected,
+            "失焦后直接右键未聚焦输入框不得复活先前残留的非空选区"
+        );
         crate::clipboard::clear_test_clipboard();
     }
 

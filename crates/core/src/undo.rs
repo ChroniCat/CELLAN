@@ -983,6 +983,9 @@ pub struct MetaEdit {
         Vec<(String, Option<usize>, String)>,
         Vec<(String, Option<usize>, String)>,
     )>,
+    /// Gen 6 peer-equality reversible metadata edits (`PageSetup`, `Outline`, `Sparklines`,
+    /// `TabColor`, `Scenarios`, `IgnoredErrors`, `CalcSettings`).
+    pub kinds: Vec<crate::sync::SheetMetaKind>,
 }
 
 impl MetaEdit {
@@ -1037,6 +1040,28 @@ impl MetaEdit {
         true
     }
 
+    fn kinds_match(&self, wb: &Workbook, redo: bool) -> bool {
+        for k in &self.kinds {
+            let step = if redo {
+                k.clone()
+            } else {
+                let Some(inv) = k.inverted() else {
+                    continue;
+                };
+                inv
+            };
+            let target_sheet = if step.is_workbook_level() {
+                0
+            } else {
+                self.sheet
+            };
+            if wb.sheet_meta_admission(target_sheet, &step).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.page_breaks.is_none() && self.col_widths.is_empty()
             && self.row_heights.is_empty()
@@ -1054,6 +1079,7 @@ impl MetaEdit {
             && self.hyperlinks.is_empty()
             && self.sparklines.is_none()
             && self.names.is_none()
+            && self.kinds.is_empty()
     }
 
     pub(crate) fn apply_with_guard(
@@ -1075,9 +1101,20 @@ impl MetaEdit {
             return (syncs, rich_touched, rich_skipped, 0);
         };
         if let Some((horizontal, before, after)) = &self.page_breaks {
+            let before_page = Box::new(sh.page.clone());
             let target = if *horizontal { &mut sh.page.row_breaks } else { &mut sh.page.col_breaks };
             target.clone_from(if redo { after } else { before });
             sh.page_dirty = true;
+            let after_page = Box::new(sh.page.clone());
+            if before_page != after_page {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::PageSetup {
+                        before: before_page,
+                        after: after_page,
+                    },
+                ));
+            }
         }
         if !self.col_widths.is_empty() {
             let def = sh.cols.default_size();
@@ -1202,6 +1239,7 @@ impl MetaEdit {
             self.notes.retain(|(pos, _, _)| !conflicted.contains(pos));
         }
         if !self.ignored_errors.is_empty() {
+            let mut items = Vec::with_capacity(self.ignored_errors.len());
             for &(pos, before, after) in &self.ignored_errors {
                 let ig = if redo { after } else { before };
                 if ig {
@@ -1209,8 +1247,11 @@ impl MetaEdit {
                 } else {
                     sh.ignored_errors.remove(&pos);
                 }
+                items.push((pos.0, pos.1, ig));
             }
+            sh.ignored_errors_dirty = true;
             sh.bump_display_style_revision();
+            syncs.push((self.sheet, SheetMetaKind::IgnoredErrors(items)));
         }
         if let Some((before, after)) = &self.cf {
             sh.cf = if redo { after.clone() } else { before.clone() };
@@ -1282,10 +1323,21 @@ impl MetaEdit {
             sh.bump_display_style_revision();
         }
         if let Some((rb, ra, cb, ca)) = &self.outline {
+            let before_state = Box::new(crate::sync::OutlineState::capture(sh));
             sh.row_levels = if redo { ra.clone() } else { rb.clone() };
             sh.col_levels = if redo { ca.clone() } else { cb.clone() };
             sh.layout_dirty = true;
             sh.bump_display_style_revision();
+            let after_state = Box::new(crate::sync::OutlineState::capture(sh));
+            if before_state != after_state {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::Outline {
+                        before: before_state,
+                        after: after_state,
+                    },
+                ));
+            }
         }
         if !self.rich.is_empty() {
             let mut any_rich_applied = false;
@@ -1363,9 +1415,103 @@ impl MetaEdit {
             sh.bump_display_style_revision();
         }
         if let Some((before, after)) = &self.sparklines {
-            sh.sparklines = if redo { after.clone() } else { before.clone() };
+            let before_canon = crate::peer_meta::canonical_sparklines(&sh.sparklines);
+            let next_canon = crate::peer_meta::canonical_sparklines(if redo { after } else { before });
+            sh.sparklines = next_canon.clone();
             sh.sparklines_dirty = true;
             sh.bump_display_style_revision();
+            if before_canon != next_canon {
+                syncs.push((
+                    self.sheet,
+                    SheetMetaKind::Sparklines {
+                        before: before_canon,
+                        after: next_canon,
+                    },
+                ));
+            }
+        }
+        for k in &self.kinds {
+            let step = if redo {
+                k.clone()
+            } else {
+                let Some(inv) = k.inverted() else {
+                    continue;
+                };
+                inv
+            };
+            match &step {
+                SheetMetaKind::PageSetup { after, .. } => {
+                    sh.page = (**after).clone();
+                    sh.page_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Outline { after, .. } => {
+                    let prev = crate::sync::OutlineState::capture(sh);
+                    let next = after.canonical();
+                    if prev.row_levels != next.row_levels || prev.col_levels != next.col_levels {
+                        sh.row_levels = next.row_levels.iter().copied().collect();
+                        sh.col_levels = next.col_levels.iter().copied().collect();
+                        sh.layout_dirty = true;
+                    }
+                    if prev.summary_below != next.summary_below
+                        || prev.summary_right != next.summary_right
+                        || prev.symbols != next.symbols
+                    {
+                        sh.outline_summary_below = next.summary_below;
+                        sh.outline_summary_right = next.summary_right;
+                        sh.outline_symbols = next.symbols;
+                        sh.outline_pr_dirty = true;
+                    }
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Sparklines { after, .. } => {
+                    sh.sparklines = crate::peer_meta::canonical_sparklines(after);
+                    sh.sparklines_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::TabColor { after, .. } => {
+                    sh.tab_color = *after;
+                    sh.tab_color_dirty = true;
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::Scenarios { after, .. } => {
+                    sh.scenarios = after
+                        .scenarios
+                        .iter()
+                        .map(crate::cell_shift_patch::PortableScenario::to_scenario)
+                        .collect();
+                    sh.scenario_settings.current = after.current;
+                    sh.scenario_settings.show = after.show;
+                    sh.scenario_settings.sqref.clone_from(&after.sqref);
+                    sh.scenarios_dirty = true;
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::IgnoredErrors(items) => {
+                    for &(r, c, ig) in items {
+                        if ig {
+                            sh.ignored_errors.insert((r, c));
+                        } else {
+                            sh.ignored_errors.remove(&(r, c));
+                        }
+                    }
+                    sh.ignored_errors_dirty = true;
+                    sh.bump_display_style_revision();
+                    syncs.push((self.sheet, step));
+                }
+                SheetMetaKind::CalcSettings { .. }
+                | SheetMetaKind::ExternalSources { .. } => {
+                    // Applied at workbook level in `undo_workbook`/`redo_workbook`.
+                    syncs.push((0, step));
+                }
+                SheetMetaKind::LegacyArrays { after, .. } => {
+                    crate::peer_meta::install_legacy_arrays_on_sheet(sh, after);
+                    syncs.push((self.sheet, step));
+                }
+                _ => {}
+            }
         }
         (syncs, rich_touched, rich_skipped, conflicted.len())
     }
@@ -2885,6 +3031,47 @@ impl TxAction {
                         style_only: false,
                     },
                     true,
+                ))
+            }
+            TxDelta::Table { patch, sheet_ids } => {
+                if sheet_ids
+                    .iter()
+                    .any(|&(idx, id)| wb.sheets.get(idx).is_none_or(|s| s.identity != id))
+                    || !patch.matches(wb, redo)
+                    || patch.check_protection_and_conflicts(wb, redo).is_err()
+                {
+                    return None;
+                }
+                let deltas = patch.apply_committed_with_deltas(wb, redo, true)?;
+                let mut touched = Vec::with_capacity(deltas.len());
+                let mut style_changes = Vec::new();
+                for d in &deltas {
+                    touched.push((d.sheet, d.row, d.col));
+                    if d.before_style != d.after_style {
+                        style_changes.push((d.sheet, d.row, d.col));
+                    }
+                }
+                let total_touched = touched.len();
+                let needs_recalc = patch.needs_recalc();
+                let any_input = patch.cells().iter().any(|c| c.changes_input());
+                let style_only = !needs_recalc && !any_input && patch.rich.is_empty();
+                Some((
+                    Applied {
+                        touched,
+                        style_changes,
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched,
+                        recalc_journal: None,
+                        style_only,
+                    },
+                    needs_recalc,
                 ))
             }
             TxDelta::SparseShift { .. }
@@ -6207,6 +6394,7 @@ impl UndoStack {
                     + edit.ignored_errors.len() * 12
                     + edit.rich.len() * 64
                     + edit.hyperlinks.len() * 96
+                    + edit.kinds.len() * 256
             }
             TxDelta::Chart(edit) => {
                 let b_bytes: usize = edit.charts_before.iter().map(chart_heap_bytes).sum();
@@ -6263,6 +6451,11 @@ impl UndoStack {
                     std::mem::size_of::<(String, Option<usize>, String)>() + n.len() + f.len()
                 })
                 .sum(),
+            TxDelta::Table { patch, .. } => {
+                let mut bytes = CountBytes(0);
+                let _ = serde_json::to_writer(&mut bytes, &**patch);
+                bytes.0
+            }
         }
     }
 
@@ -6866,6 +7059,18 @@ impl UndoStack {
             crate::tx::TxPatch::CanvasObjects(p) => p
                 .embed_cell_coord()
                 .unwrap_or((p.target_sheet(), 0, 0)),
+            crate::tx::TxPatch::Table(p) => (p.target_sheet(), p.affected_range.0, p.affected_range.1),
+            crate::tx::TxPatch::DeleteRowIntervals(p) => (p.target_sheet(), p.min_start_row(), 0),
+            crate::tx::TxPatch::AxisStructural(p) => match p.op() {
+                crate::structural::Structural::InsertRows { at, .. }
+                | crate::structural::Structural::DeleteRows { at, .. } => (p.target_sheet(), *at, 0),
+                crate::structural::Structural::InsertCols { at, .. }
+                | crate::structural::Structural::DeleteCols { at, .. } => (p.target_sheet(), 0, *at),
+            },
+            crate::tx::TxPatch::Subtotal(p) => {
+                let r = p.intent.region();
+                (p.target_sheet(), r.0, r.1)
+            }
         };
         self.push_tx_delta(
             label,
@@ -6917,9 +7122,18 @@ impl UndoStack {
                     ..
                 }
             )) if (!offline || !*ownership_conflict)
-                && if matches!(&**patch, crate::tx::TxPatch::SheetTab(_)) {
+                && if matches!(
+                    &**patch,
+                    crate::tx::TxPatch::SheetTab(_) | crate::tx::TxPatch::DeleteRowIntervals(_)
+                ) {
                     patch.matches(wb, redo)
-                } else if matches!(&**patch, crate::tx::TxPatch::CanvasObjects(_)) {
+                } else if matches!(
+                    &**patch,
+                    crate::tx::TxPatch::CanvasObjects(_)
+                        | crate::tx::TxPatch::Table(_)
+                        | crate::tx::TxPatch::AxisStructural(_)
+                        | crate::tx::TxPatch::Subtotal(_)
+                ) {
                     sheet_ids
                         .iter()
                         .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
@@ -6958,6 +7172,31 @@ impl UndoStack {
                         .cells
                         .get(&coord)
                         .is_some_and(|op| op.site != site);
+                } else if let Some(tb) = patch.as_table() {
+                    let site = action.by_site;
+                    *ownership_conflict = tb.cells().iter().any(|c| {
+                        peer.cells
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_some_and(|op| op.site != site)
+                    });
+                } else if let Some(ax) = patch.as_axis_structural() {
+                    let site = action.by_site;
+                    *ownership_conflict = ax.affected_band_cells_for_undo_lww().iter().any(|coord| {
+                        peer.cells
+                            .get(coord)
+                            .is_some_and(|op| op.site != site)
+                    }) || peer.cells.iter().any(|(&(s, r, c), op)| {
+                        ax.in_inserted_slice(s, r, c) && op.site != site
+                    });
+                } else if let Some(sub) = patch.as_subtotal() {
+                    let site = action.by_site;
+                    *ownership_conflict = sub.written_cells.iter().filter(|c| c.changes_input).any(|c| {
+                        peer.cells
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_some_and(|op| op.site != site)
+                    }) || peer.cells.iter().any(|(&(s, r, _), op)| {
+                        sub.in_inserted_rows(s, r) && op.site != site
+                    });
                 }
             }
         }
@@ -7295,6 +7534,51 @@ impl UndoStack {
             if edit.is_sheet_filter_edit())
     }
 
+    pub fn next_changes_peer_eq_meta(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        matches!(
+            next,
+            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
+                if !edit.kinds.is_empty()
+                    || edit.page_breaks.is_some()
+                    || !edit.ignored_errors.is_empty()
+                    || edit.outline.is_some()
+                    || edit.sparklines.is_some()
+        )
+    }
+
+    pub fn next_changes_gen6_meta(&self, redo: bool) -> bool {
+        self.next_changes_sheet_filter(redo) || self.next_changes_peer_eq_meta(redo)
+    }
+
+    fn apply_workbook_meta_syncs(&mut self, wb: &mut Workbook) {
+        let mut calc_needs_recalc = false;
+        for (_, kind) in &self.last_meta_sync {
+            match kind {
+                crate::sync::SheetMetaKind::CalcSettings { before, after } => {
+                    if wb.install_calc_settings(after)
+                        && wb.meta_kind_needs_recalc(&crate::sync::SheetMetaKind::CalcSettings {
+                            before: before.clone(),
+                            after: after.clone(),
+                        })
+                    {
+                        calc_needs_recalc = true;
+                    }
+                }
+                crate::sync::SheetMetaKind::ExternalSources { after, .. } => {
+                    if wb.sources != *after {
+                        wb.sources.clone_from(after);
+                    }
+                }
+                crate::sync::SheetMetaKind::LegacyArrays { .. } => {
+                    calc_needs_recalc |= !wb.calc_manual;
+                }
+                _ => {}
+            }
+        }
+        self.last_needs_recalc |= calc_needs_recalc;
+    }
+
     pub fn next_changes_conditional_formats(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
@@ -7344,10 +7628,30 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.done.last(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::DefinedNames { .. }, .. }))
+            Some(Entry::Tx(
+                _,
+                TxAction {
+                    delta: crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. },
+                    ..
+                }
+            ))
         ) {
             if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
+                self.done.last()
+            {
+                let blank = Cell::default();
+                for c in patch.cells() {
+                    let sh = wb.sheets.get(c.sheet)?;
+                    let live = sh.authored_input(c.row, c.col);
+                    let cur = live.as_deref().unwrap_or(&blank);
+                    if !guard(c.sheet, c.row, c.col, cur) {
+                        return None;
+                    }
+                }
             }
             let Some(Entry::Tx(_, action)) = self.done.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
@@ -7366,6 +7670,9 @@ impl UndoStack {
                 {
                     return None;
                 }
+                if !edit.kinds.is_empty() && !edit.kinds_match(wb, false) {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((before_names, _)) = &edit.names {
                         wb.names = before_names.clone();
@@ -7380,16 +7687,35 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, false, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.undo(&mut wb.sheets, guard)?;
+            self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();
             }
             if let Some(entry) = self.undone.last_mut().filter(|e| e.id() == entry_id) {
+                let before_sources = wb.sources.clone();
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, false);
                     entry.stamp().replay_image(wb, false);
                 } else {
                     entry.stamp_mut().link_source = None;
+                }
+                if let Some(sizes) = &result.refresh_sizes {
+                    for (name, rows, cols) in sizes {
+                        if let Some(src) = wb.sources.iter_mut().find(|s| &s.name == name) {
+                            src.rows = *rows;
+                            src.cols = *cols;
+                        }
+                    }
+                }
+                if wb.sources != before_sources {
+                    self.last_meta_sync.push((
+                        0,
+                        crate::sync::SheetMetaKind::ExternalSources {
+                            before: before_sources,
+                            after: wb.sources.clone(),
+                        },
+                    ));
                 }
                 if !result.merge_conflict && let Some(refs) = &mut entry.stamp_mut().move_refs {
                     self.last_needs_recalc |= refs.replay(wb, false);
@@ -7420,10 +7746,30 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.undone.last(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::DefinedNames { .. }, .. }))
+            Some(Entry::Tx(
+                _,
+                TxAction {
+                    delta: crate::tx::TxDelta::DefinedNames { .. }
+                        | crate::tx::TxDelta::Table { .. },
+                    ..
+                }
+            ))
         ) {
             if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
+            }
+            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
+                self.undone.last()
+            {
+                let blank = Cell::default();
+                for c in patch.cells() {
+                    let sh = wb.sheets.get(c.sheet)?;
+                    let live = sh.authored_input(c.row, c.col);
+                    let cur = live.as_deref().unwrap_or(&blank);
+                    if !guard(c.sheet, c.row, c.col, cur) {
+                        return None;
+                    }
+                }
             }
             let Some(Entry::Tx(_, action)) = self.undone.last_mut() else { unreachable!() };
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
@@ -7442,6 +7788,9 @@ impl UndoStack {
                 {
                     return None;
                 }
+                if !edit.kinds.is_empty() && !edit.kinds_match(wb, true) {
+                    return None;
+                }
                 if action.by_site == 0 || self.site == 0 || action.by_site == self.site {
                     if let Some((_, after_names)) = &edit.names {
                         wb.names = after_names.clone();
@@ -7456,16 +7805,35 @@ impl UndoStack {
                 || !entry.image_replay_matches(wb, true, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.redo(&mut wb.sheets, guard)?;
+            self.apply_workbook_meta_syncs(wb);
             self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();
             }
             if let Some(entry) = self.done.last_mut().filter(|e| e.id() == entry_id) {
+                let before_sources = wb.sources.clone();
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, true);
                     entry.stamp().replay_image(wb, true);
                 } else {
                     entry.stamp_mut().link_source = None;
+                }
+                if let Some(sizes) = &result.refresh_sizes {
+                    for (name, rows, cols) in sizes {
+                        if let Some(src) = wb.sources.iter_mut().find(|s| &s.name == name) {
+                            src.rows = *rows;
+                            src.cols = *cols;
+                        }
+                    }
+                }
+                if wb.sources != before_sources {
+                    self.last_meta_sync.push((
+                        0,
+                        crate::sync::SheetMetaKind::ExternalSources {
+                            before: before_sources,
+                            after: wb.sources.clone(),
+                        },
+                    ));
                 }
                 if !result.merge_conflict && let Some(refs) = &mut entry.stamp_mut().move_refs {
                     self.last_needs_recalc |= refs.replay(wb, true);
@@ -7504,7 +7872,8 @@ impl UndoStack {
                     _,
                     TxAction {
                         delta: crate::tx::TxDelta::RoomPatch { .. }
-                            | crate::tx::TxDelta::DefinedNames { .. },
+                            | crate::tx::TxDelta::DefinedNames { .. }
+                            | crate::tx::TxDelta::Table { .. },
                         ..
                     }
                 ))
@@ -7696,9 +8065,24 @@ impl UndoStack {
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        if let Some(arr) = &arrays {
+        let array_sync = if let Some(arr) = &arrays {
+            let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, false, &mut touched);
-        }
+            before.and_then(|b| {
+                let after = sheets.get(arr.sheet)?.arrays.clone();
+                (crate::peer_meta::canonical_legacy_arrays(&b)
+                    != crate::peer_meta::canonical_legacy_arrays(&after))
+                .then_some((
+                    arr.sheet,
+                    crate::sync::SheetMetaKind::LegacyArrays {
+                        before: crate::peer_meta::canonical_legacy_arrays(&b),
+                        after: crate::peer_meta::canonical_legacy_arrays(&after),
+                    },
+                ))
+            })
+        } else {
+            None
+        };
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -7724,6 +8108,10 @@ impl UndoStack {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
             }
+        }
+        if let Some(sync) = array_sync {
+            self.last_meta_sync.push(sync);
+            self.last_needs_recalc = true;
         }
         if skipped != 0 {
             let mut i = 0;
@@ -7773,7 +8161,8 @@ impl UndoStack {
                     _,
                     TxAction {
                         delta: crate::tx::TxDelta::RoomPatch { .. }
-                            | crate::tx::TxDelta::DefinedNames { .. },
+                            | crate::tx::TxDelta::DefinedNames { .. }
+                            | crate::tx::TxDelta::Table { .. },
                         ..
                     }
                 ))
@@ -7964,9 +8353,24 @@ impl UndoStack {
         if touched_spilled && !touched.is_empty() {
             self.last_needs_recalc = true;
         }
-        if let Some(arr) = &arrays {
+        let array_sync = if let Some(arr) = &arrays {
+            let before = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, true, &mut touched);
-        }
+            before.and_then(|b| {
+                let after = sheets.get(arr.sheet)?.arrays.clone();
+                (crate::peer_meta::canonical_legacy_arrays(&b)
+                    != crate::peer_meta::canonical_legacy_arrays(&after))
+                .then_some((
+                    arr.sheet,
+                    crate::sync::SheetMetaKind::LegacyArrays {
+                        before: crate::peer_meta::canonical_legacy_arrays(&b),
+                        after: crate::peer_meta::canonical_legacy_arrays(&after),
+                    },
+                ))
+            })
+        } else {
+            None
+        };
         skipped = excluded.len();
         if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
             if let Some(p) = action.pictures.clone() {
@@ -7992,6 +8396,10 @@ impl UndoStack {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);
             }
+        }
+        if let Some(sync) = array_sync {
+            self.last_meta_sync.push(sync);
+            self.last_needs_recalc = true;
         }
         if skipped != 0 {
             let mut i = 0;

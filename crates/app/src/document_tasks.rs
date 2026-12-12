@@ -1218,6 +1218,10 @@ impl DocumentTasks {
         self.has_pending_calculation(false)
     }
 
+    pub(crate) fn has_io(&self) -> bool {
+        self.saving.is_some() || self.open_rx.is_some() || self.csv_export.is_some()
+    }
+
     pub(crate) fn has_pending_calculation(&self, deps_pending: bool) -> bool {
         deps_pending || self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
@@ -1640,6 +1644,38 @@ impl DocumentTasks {
                 })();
                 if let Err(error) = initial {
                     let _ = history_tx.send(format!("保存前的本地版本历史提示：{error:#}"));
+                }
+            }
+            let backup_root_for_presave = crate::backup_center::storage_root().filter(|root| {
+                root.parent().is_some_and(|dir| {
+                    crate::ui_prefs::UiPrefs::load_from(&dir.join("ui.ini")).backup_on_save
+                })
+            });
+            if let Some(vault_root) = &backup_root_for_presave {
+                if target.try_exists().unwrap_or(false) {
+                    if let Ok(vault) = sheetcore::backup::vault::Vault::open(vault_root.clone()) {
+                        let norm = sheetcore::backup::vault::normalize_doc_path(&target);
+                        let title = target
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "工作簿".into());
+                        let ext = target
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase());
+                        let _ = vault.capture_file(sheetcore::backup::vault::CaptureFileRequest {
+                            source_path: target.clone(),
+                            doc_key: sheetcore::backup::vault::DocKey::Path(norm),
+                            title,
+                            original_path: Some(target.clone()),
+                            ext,
+                            trigger: sheetcore::backup::vault::BackupTrigger::PreSave,
+                            note: String::new(),
+                            is_unsigned_draft: false,
+                            load_incomplete: false,
+                            sheet_names: Vec::new(),
+                        });
+                    }
                 }
             }
             let write_started = Instant::now();

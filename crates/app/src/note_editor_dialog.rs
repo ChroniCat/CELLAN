@@ -43,7 +43,7 @@ const BUILTIN_COMMENT_PHRASES_EN: &[&str] = &[
     "Done",
 ];
 
-/// 根据批注文本长度、展开/查找/常用语/线程状态与锚点计算不撑爆视口的初始窗口布局。
+/// 根据批注文本长度、展开/查找/常用语/线程状态与锚点计算不撑爆视口的初始窗口布局（单遍扫描）。
 pub(crate) fn compute_note_window_layout(
     screen: Rect,
     text: &str,
@@ -54,13 +54,6 @@ pub(crate) fn compute_note_window_layout(
     anchor: Option<Pos2>,
 ) -> NoteWindowLayout {
     let en = crate::i18n::is_en();
-    let line_count = if text.is_empty() {
-        0
-    } else {
-        text.split('\n').count()
-    };
-    let char_count = text.chars().count();
-    let is_long_note = line_count > 8 || char_count > 260;
     let max_w = (screen.width() - 24.0).max(320.0);
     let max_h = (screen.height() - 48.0).max(260.0);
     let (base_exp, base_long, base_short, base_min) = if en {
@@ -68,14 +61,55 @@ pub(crate) fn compute_note_window_layout(
     } else {
         (520.0_f32, 440.0_f32, 380.0_f32, 360.0_f32)
     };
-    let init_w = if expanded {
-        base_exp.min(max_w - 28.0)
-    } else if is_long_note {
-        base_long.min(max_w - 28.0)
+    let floor_w = base_min.min(max_w);
+    let w_exp = base_exp.min(max_w - 28.0).max(floor_w);
+    let w_long = base_long.min(max_w - 28.0).max(floor_w);
+    let w_short = base_short.min(max_w - 28.0).max(floor_w);
+    let cpl_a = if expanded {
+        ((w_exp - 36.0) / 11.5).max(18.0)
     } else {
-        base_short.min(max_w - 28.0)
-    }
-    .max(base_min.min(max_w));
+        ((w_short - 36.0) / 11.5).max(18.0)
+    };
+    let cpl_b = ((w_long - 36.0) / 11.5).max(18.0);
+
+    let (line_count, char_count, est_vis_a, est_vis_b) = if text.is_empty() {
+        (0usize, 0usize, 5.0f32, 5.0f32)
+    } else {
+        let mut lines = 1usize;
+        let mut chars = 0usize;
+        let mut cur_line_chars = 0usize;
+        let mut vis_a = 0.0f32;
+        let mut vis_b = 0.0f32;
+        for ch in text.chars() {
+            chars += 1;
+            if ch == '\n' {
+                let lc = cur_line_chars as f32;
+                vis_a += (lc / cpl_a).ceil().max(1.0);
+                if !expanded {
+                    vis_b += (lc / cpl_b).ceil().max(1.0);
+                }
+                cur_line_chars = 0;
+                lines += 1;
+            } else {
+                cur_line_chars += 1;
+            }
+        }
+        let lc = cur_line_chars as f32;
+        vis_a += (lc / cpl_a).ceil().max(1.0);
+        if !expanded {
+            vis_b += (lc / cpl_b).ceil().max(1.0);
+        }
+        (lines, chars, vis_a.max(5.0), vis_b.max(5.0))
+    };
+
+    let is_long_note = line_count > 8 || char_count > 260;
+    let init_w = if expanded {
+        w_exp
+    } else if is_long_note {
+        w_long
+    } else {
+        w_short
+    };
     let show_meta_bar = line_count > 1 || find_open || is_long_note;
     let chrome_overhead = 64.0
         + 26.0
@@ -91,15 +125,19 @@ pub(crate) fn compute_note_window_layout(
     } else {
         hard_editor_cap.min(320.0)
     };
-    let chars_per_line = ((init_w - 36.0) / 11.5).max(18.0);
-    let est_vis_lines = text
-        .split('\n')
-        .map(|l| (l.chars().count() as f32 / chars_per_line).ceil().max(1.0))
-        .sum::<f32>()
-        .max(5.0);
+    let est_vis_lines = if expanded || !is_long_note {
+        est_vis_a
+    } else {
+        est_vis_b
+    };
     let est_text_h = est_vis_lines * 16.5 + 14.0;
     let editor_needs_scroll = est_text_h > editor_max_h - 4.0;
-    let est_h = (est_text_h.clamp(92.0, editor_max_h) + chrome_overhead).min(max_h);
+    let editor_box_h = if is_long_note || expanded {
+        editor_max_h
+    } else {
+        editor_max_h.min(136.0)
+    };
+    let est_h = (editor_box_h + chrome_overhead).min(max_h);
     let est_outer_w = (init_w + 28.0).min(max_w);
 
     // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
@@ -224,10 +262,45 @@ pub(crate) enum NoteDialogAction {
         apply: bool,
         step_dir: Option<bool>,
     },
-    KeepOpen {
-        text: String,
-    },
+    KeepOpen,
     Cancel,
+}
+
+/// 便签式批注编辑器窗口的持久化 ID（按工作表与锚点单元格作用域隔离）。
+pub(crate) fn note_editor_window_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    egui::Id::new(("note_sticky_editor", sheet_idx, row, col))
+}
+
+/// 便签式批注正文多行输入框 ID（派生自 `win_id`，杜绝跨窗 AccessKit 重挂与跨格撤销泄漏）。
+pub(crate) fn note_editor_text_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_text")
+}
+
+/// 便签式批注线程回复输入框 ID（派生自 `win_id`）。
+pub(crate) fn note_editor_reply_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_reply")
+}
+
+/// 便签式批注内查找输入框 ID（派生自 `win_id`）。
+pub(crate) fn note_editor_find_id(sheet_idx: usize, row: u32, col: u32) -> egui::Id {
+    note_editor_window_id(sheet_idx, row, col).with("note_dialog_find")
+}
+
+/// 清理指定单元格批注弹窗内所有 `TextEdit` 的持久化/临时状态，避免翻页堆叠内存或跨格残留撤销/IME/右键菜单。
+pub(crate) fn clear_note_editor_widget_state(
+    ctx: &egui::Context,
+    sheet_idx: usize,
+    row: u32,
+    col: u32,
+) {
+    for id in [
+        note_editor_text_id(sheet_idx, row, col),
+        note_editor_reply_id(sheet_idx, row, col),
+        note_editor_find_id(sheet_idx, row, col),
+    ] {
+        ui_kit::clear_text_edit_widget_state(ctx, id);
+    }
+    ui_kit::close_text_edit_context_menu(ctx);
 }
 
 /// 渲染就地便签式批注与线程编辑器窗口，返回待执行动作（渲染期零工作簿写入）。
@@ -259,13 +332,13 @@ pub(crate) fn show_note_dialog(
     } else {
         format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
     };
-    let te_id = egui::Id::new("note_dialog_text");
-    let reply_id = egui::Id::new("note_dialog_reply");
-    let find_id = egui::Id::new("note_dialog_find");
-    let win_id = egui::Id::new(("note_sticky_editor", target_sheet, r, c));
+    let win_id = note_editor_window_id(target_sheet, r, c);
+    let te_id = note_editor_text_id(target_sheet, r, c);
+    let reply_id = note_editor_reply_id(target_sheet, r, c);
+    let find_id = note_editor_find_id(target_sheet, r, c);
 
     let screen = ctx.screen_rect();
-    let layout = compute_note_window_layout(
+    let layout = ui_ctx.note_editor_ui.cached_window_layout(
         screen,
         ui_ctx.text,
         ui_ctx.note_editor_ui.expanded,
@@ -294,6 +367,7 @@ pub(crate) fn show_note_dialog(
     );
     let win_resp = egui::Window::new(&title)
         .id(win_id)
+        .fade_in(false)
         .collapsible(false)
         .resizable(true)
         .default_pos(layout.default_pos)
@@ -325,11 +399,14 @@ pub(crate) fn show_note_dialog(
                 ui_ctx.note_editor_ui.find_open = true;
                 ui_ctx.note_editor_ui.find_focus_requested = true;
             }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if !ui_kit::any_text_edit_context_menu_open(ui.ctx())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
                 if ui_ctx.note_editor_ui.find_open {
                     ui_ctx.note_editor_ui.find_open = false;
                     ui_ctx.note_editor_ui.find_query.clear();
                     ui_ctx.note_editor_ui.find_idx = 0;
+                    ui_ctx.note_editor_ui.clear_find_cache();
                     ui.ctx().memory_mut(|m| m.request_focus(te_id));
                 } else {
                     cancel = true;
@@ -449,23 +526,25 @@ pub(crate) fn show_note_dialog(
 
             // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
             let mut scroll_cmd = ui_ctx.note_editor_ui.scroll_cmd.take();
+            let mut meta_slot: Option<(egui::layers::ShapeIdx, Rect, egui::Painter)> = None;
             if layout.show_meta_bar {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        egui::RichText::new(if en {
-                            let l_unit = if layout.line_count == 1 { "line" } else { "lines" };
-                            let c_unit = if layout.char_count == 1 { "char" } else { "chars" };
-                            format!(
-                                "{} {l_unit} · {} {c_unit}",
-                                layout.line_count, layout.char_count
-                            )
-                        } else {
-                            format!("共 {} 行 · {} 字", layout.line_count, layout.char_count)
-                        })
-                        .size(ui_kit::T_SMALL)
-                        .color(surf.header_fg),
-                    );
+                    // 固定最小宽度并预留 Shape::Noop 槽位，待正文 TextEdit 消费完本帧输入后同帧回填最新行/字数，
+                    // 既消除 `repaint_on_widget_change` 0ms 重绘，也避免 IME/连打导致计数滞后 1 帧。
+                    let base_meta_w = if en { 152.0_f32 } else { 136.0_f32 };
+                    let meta_w = if layout.line_count < 100_000 && layout.char_count < 1_000_000 {
+                        base_meta_w
+                    } else {
+                        base_meta_w + 48.0
+                    };
+                    let (meta_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(meta_w, 18.0), egui::Sense::hover());
+                    meta_slot = Some((
+                        ui.painter().add(egui::Shape::Noop),
+                        meta_rect,
+                        ui.painter().clone(),
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let exp_lbl = if ui_ctx.note_editor_ui.expanded {
@@ -508,6 +587,7 @@ pub(crate) fn show_note_dialog(
                             } else {
                                 ui_ctx.note_editor_ui.find_query.clear();
                                 ui_ctx.note_editor_ui.find_idx = 0;
+                                ui_ctx.note_editor_ui.clear_find_cache();
                             }
                         }
                         if layout.editor_needs_scroll || layout.line_count > 10 {
@@ -537,14 +617,13 @@ pub(crate) fn show_note_dialog(
                 });
             }
 
-            // 批注内快速查找条（按需展开，不占默认空间）
-            let find_matches = if ui_ctx.note_editor_ui.find_open {
-                let mut matches = comments_panel::find_comment_matches(
-                    ui_ctx.text,
-                    &ui_ctx.note_editor_ui.find_query,
-                );
-                if !matches.is_empty() {
-                    ui_ctx.note_editor_ui.find_idx %= matches.len();
+            // 批注内快速查找条（按需展开，不占默认空间；文本/关键词未变化时复用缓存结果）
+            let mut pre_find_match_count = 0usize;
+            if ui_ctx.note_editor_ui.find_open {
+                let mut match_count = ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
+                pre_find_match_count = match_count;
+                if match_count > 0 {
+                    ui_ctx.note_editor_ui.find_idx %= match_count;
                 } else {
                     ui_ctx.note_editor_ui.find_idx = 0;
                 }
@@ -558,7 +637,7 @@ pub(crate) fn show_note_dialog(
                         {
                             close_find = true;
                         }
-                        ui.add_enabled_ui(!matches.is_empty(), |ui| {
+                        ui.add_enabled_ui(match_count > 0, |ui| {
                             if ui_kit::compact_button(ui, tr("下一处", "Next"))
                                 .on_hover_text(tr(
                                     "跳转到下一处匹配 (Enter)",
@@ -579,12 +658,28 @@ pub(crate) fn show_note_dialog(
                             }
                         });
                         if !ui_ctx.note_editor_ui.find_query.trim().is_empty() {
-                            let badge = if matches.is_empty() {
+                            let badge = if match_count == 0 {
                                 "0/0".to_string()
                             } else {
-                                format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, matches.len())
+                                format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, match_count)
                             };
-                            ui.label(egui::RichText::new(badge).size(11.0).color(pal.text_weak));
+                            let bgal = ui.painter().layout_no_wrap(
+                                badge,
+                                egui::FontId::proportional(11.0),
+                                pal.text_weak,
+                            );
+                            let bw = if bgal.size().x <= 36.0 {
+                                36.0
+                            } else {
+                                (bgal.size().x / 16.0).ceil() * 16.0
+                            };
+                            let (brect, _) =
+                                ui.allocate_exact_size(Vec2::new(bw, 18.0), egui::Sense::hover());
+                            let bpos = egui::pos2(
+                                brect.right() - bgal.size().x,
+                                brect.center().y - bgal.size().y * 0.5,
+                            );
+                            ui.painter().galley(bpos, bgal, pal.text_weak);
                         }
                         let f_resp = note_singleline_box(
                             ui,
@@ -601,17 +696,18 @@ pub(crate) fn show_note_dialog(
                             ui_ctx.note_editor_ui.find_focus_requested = false;
                         }
                         if f_resp.changed() {
-                            matches = comments_panel::find_comment_matches(
-                                ui_ctx.text,
-                                &ui_ctx.note_editor_ui.find_query,
-                            );
+                            match_count =
+                                ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text).len();
+                            pre_find_match_count = match_count;
                             ui_ctx.note_editor_ui.find_idx = 0;
-                            if !matches.is_empty() {
+                            if match_count > 0 {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
                             }
+                            ui.ctx().request_repaint();
                         }
                         let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), f_resp.id);
                         let enter_in_find = !ime_busy
+                            && !ui_kit::text_edit_context_menu_open(ui.ctx(), f_resp.id)
                             && (f_resp.lost_focus() || f_resp.has_focus())
                             && ui.input(|i| {
                                 i.key_pressed(egui::Key::Enter)
@@ -629,24 +725,22 @@ pub(crate) fn show_note_dialog(
                     ui_ctx.note_editor_ui.find_open = false;
                     ui_ctx.note_editor_ui.find_query.clear();
                     ui_ctx.note_editor_ui.find_idx = 0;
-                    matches.clear();
+                    ui_ctx.note_editor_ui.clear_find_cache();
+                    ui.ctx().request_repaint();
                 } else if let Some(dir) = step_find
-                    && !matches.is_empty()
+                    && match_count > 0
                 {
-                    let len = matches.len();
                     ui_ctx.note_editor_ui.find_idx = if dir < 0 {
-                        (ui_ctx.note_editor_ui.find_idx + len - 1) % len
+                        (ui_ctx.note_editor_ui.find_idx + match_count - 1) % match_count
                     } else {
-                        (ui_ctx.note_editor_ui.find_idx + 1) % len
+                        (ui_ctx.note_editor_ui.find_idx + 1) % match_count
                     };
                     scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
                         ui_ctx.note_editor_ui.find_idx,
                     ));
+                    ui.ctx().request_repaint();
                 }
-                matches
-            } else {
-                Vec::new()
-            };
+            }
 
             // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
             let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
@@ -656,6 +750,7 @@ pub(crate) fn show_note_dialog(
             } else {
                 Stroke::new(1.0_f32, border_col)
             };
+            let mut post_find_match_count = pre_find_match_count;
             let out_resp = egui::Frame::NONE
                 .fill(box_fill)
                 .stroke(box_stroke)
@@ -667,92 +762,120 @@ pub(crate) fn show_note_dialog(
                         ui_kit::style_list_scrollbar(ui);
                         let scroll_id =
                             egui::Id::new(("note_dialog_text_scroll", target_sheet, r, c));
+                        let editor_h = if layout.is_long_note || ui_ctx.note_editor_ui.expanded {
+                            layout.editor_max_h
+                        } else {
+                            layout.editor_max_h.min(136.0)
+                        };
                         let mut sa = egui::ScrollArea::vertical()
                             .id_salt(scroll_id)
-                            .max_height(layout.editor_max_h)
-                            .auto_shrink([false, true])
-                            .scroll_bar_visibility(if layout.editor_needs_scroll {
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                            } else {
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                            });
+                            .animated(false)
+                            .min_scrolled_height(editor_h)
+                            .max_height(editor_h)
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            );
                         if matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Top)) {
                             sa = sa.vertical_scroll_offset(0.0);
                         }
                         sa.show(ui, |ui| {
                             ui.visuals_mut().widgets = orig_widgets;
-                            let resp = ui_kit::multiline_edit_with_id(ui, te_id, ui_ctx.text, |te| {
-                                te.frame(false)
-                                    .margin(egui::Margin::ZERO)
-                                    .font(egui::FontId::proportional(ui_kit::T_BODY))
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY)
-                                    .text_color(pal.text)
-                                    .hint_text(
-                                        egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
-                                            .color(pal.text_weak),
-                                    )
-                            });
-
-                            let need_galley = !find_matches.is_empty()
-                                || matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Match(_)));
-                            let galley_info = need_galley.then(|| {
-                                let g = ui.fonts(|f| {
-                                    f.layout(
-                                        ui_ctx.text.clone(),
-                                        egui::FontId::proportional(ui_kit::T_BODY),
-                                        pal.text,
-                                        resp.rect.width().max(16.0),
-                                    )
-                                });
-                                (resp.rect.min, g)
-                            });
-
-                            // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
-                            if let Some((galley_pos, ref galley)) = galley_info
-                                && !find_matches.is_empty()
-                            {
-                                let painter = ui.painter();
-                                let active_idx =
-                                    ui_ctx.note_editor_ui.find_idx.min(find_matches.len() - 1);
-                                for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
-                                    let col = if pal.theme == crate::theme::AppTheme::HighContrast {
-                                        if mi == active_idx {
-                                            pal.accent.gamma_multiply(0.55)
-                                        } else {
-                                            pal.accent.gamma_multiply(0.30)
+                            let te_out = {
+                                let text_color = pal.text;
+                                let color_key = text_color.to_array();
+                                let font_size_bits = ui_kit::T_BODY.to_bits();
+                                let font_atlas_now =
+                                    crate::grid_render_cache::FontAtlasId::current(ui.ctx());
+                                let sys_fonts_gen_now = crate::system_fonts::generation();
+                                let cached_galley = &mut ui_ctx.note_editor_ui.cached_galley;
+                                #[cfg(test)]
+                                let galley_hits = &mut ui_ctx.note_editor_ui.galley_cache_hits;
+                                let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                    let text_sig = comments_panel::text_fingerprint_128(text);
+                                    let w_bits = wrap_width.to_bits();
+                                    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                                    if let Some(entry) = cached_galley.as_ref()
+                                        && entry.text_sig == text_sig
+                                        && entry.wrap_width_bits == w_bits
+                                        && entry.font_size_bits == font_size_bits
+                                        && entry.color == color_key
+                                        && entry.pixels_per_point_bits == ppp_bits
+                                        && entry.font_atlas == font_atlas_now
+                                        && entry.sys_fonts_gen == sys_fonts_gen_now
+                                    {
+                                        #[cfg(test)]
+                                        {
+                                            *galley_hits = galley_hits.saturating_add(1);
                                         }
-                                    } else if mi == active_idx {
-                                        Color32::from_rgba_unmultiplied(245, 158, 11, 138)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(250, 204, 21, 82)
-                                    };
-                                    let p_start =
-                                        galley.pos_from_ccursor(egui::text::CCursor::new(cs));
-                                    let p_end =
-                                        galley.pos_from_ccursor(egui::text::CCursor::new(ce));
-                                    if (p_start.min.y - p_end.min.y).abs() < 1.0 {
-                                        let r_hi = Rect::from_min_max(
-                                            galley_pos + p_start.min.to_vec2(),
-                                            galley_pos + p_end.max.to_vec2(),
-                                        );
-                                        painter.rect_filled(r_hi, 2.0, col);
-                                    } else {
-                                        let r1 = Rect::from_min_max(
-                                            galley_pos + p_start.min.to_vec2(),
-                                            egui::pos2(
-                                                galley_pos.x + galley.size().x,
-                                                galley_pos.y + p_start.max.y,
-                                            ),
-                                        );
-                                        let r2 = Rect::from_min_max(
-                                            egui::pos2(galley_pos.x, galley_pos.y + p_end.min.y),
-                                            galley_pos + p_end.max.to_vec2(),
-                                        );
-                                        painter.rect_filled(r1, 2.0, col);
-                                        painter.rect_filled(r2, 2.0, col);
+                                        return std::sync::Arc::clone(&entry.galley);
                                     }
-                                }
+                                    let job = egui::text::LayoutJob::simple(
+                                        text.to_owned(),
+                                        egui::FontId::proportional(ui_kit::T_BODY),
+                                        text_color,
+                                        wrap_width,
+                                    );
+                                    let g = ui.fonts(|f| f.layout_job(job));
+                                    *cached_galley = Some(comments_panel::CachedNoteGalley {
+                                        text_sig,
+                                        wrap_width_bits: w_bits,
+                                        font_size_bits,
+                                        color: color_key,
+                                        pixels_per_point_bits: ppp_bits,
+                                        font_atlas: font_atlas_now.clone(),
+                                        sys_fonts_gen: sys_fonts_gen_now,
+                                        galley: std::sync::Arc::clone(&g),
+                                    });
+                                    g
+                                };
+                                ui_kit::multiline_edit_with_id_layouter_output(
+                                    ui,
+                                    te_id,
+                                    ui_ctx.text,
+                                    &mut layouter,
+                                    |te| {
+                                        te.frame(false)
+                                            .margin(egui::Margin::ZERO)
+                                            .font(egui::FontId::proportional(ui_kit::T_BODY))
+                                            .desired_rows(5)
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(pal.text)
+                                            .hint_text(
+                                                egui::RichText::new(tr(
+                                                    "输入批注内容…",
+                                                    "Enter comment…",
+                                                ))
+                                                .color(pal.text_weak),
+                                            )
+                                    },
+                                )
+                            };
+                            let resp = te_out.response;
+                            let galley_pos = te_out.galley_pos;
+                            let galley = &te_out.galley;
+
+                            let find_idx = ui_ctx.note_editor_ui.find_idx;
+                            let find_matches: &[(usize, usize)] =
+                                if ui_ctx.note_editor_ui.find_open {
+                                    ui_ctx.note_editor_ui.cached_find_matches(ui_ctx.text)
+                                } else {
+                                    &[]
+                                };
+                            post_find_match_count = find_matches.len();
+
+                            // 批注内查找高亮叠加绘制：按 `ui.clip_rect()` 裁剪并以 O(rows + M) 单遍前向扫描替代逐项 `pos_from_ccursor`
+                            if !find_matches.is_empty() {
+                                let active_idx = find_idx.min(find_matches.len() - 1);
+                                paint_visible_find_highlights(
+                                    ui.painter(),
+                                    galley,
+                                    galley_pos,
+                                    ui.clip_rect(),
+                                    find_matches,
+                                    active_idx,
+                                    pal,
+                                );
                             }
 
                             // 响应回底或查找定位滚动指令
@@ -766,9 +889,7 @@ pub(crate) fn show_note_dialog(
                                     ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
                                 }
                                 Some(comments_panel::NoteScrollCmd::Match(mi)) => {
-                                    if let Some((galley_pos, ref galley)) = galley_info
-                                        && let Some(&(cs, _)) = find_matches.get(mi)
-                                    {
+                                    if let Some(&(cs, _)) = find_matches.get(mi) {
                                         let p =
                                             galley.pos_from_ccursor(egui::text::CCursor::new(cs));
                                         let target_rect = Rect::from_min_max(
@@ -788,6 +909,68 @@ pub(crate) fn show_note_dialog(
                     .inner
                 })
                 .inner;
+
+            // 同帧刷新阅读辅助条的行/字数统计（零额外重绘），并在结构性阈值或查找匹配数翻转时补发 1 帧重绘
+            let post_layout = if out_resp.changed() {
+                ui_ctx.note_editor_ui.cached_window_layout(
+                    screen,
+                    ui_ctx.text,
+                    ui_ctx.note_editor_ui.expanded,
+                    ui_ctx.note_editor_ui.find_open,
+                    ui_ctx.comments_panel.phrases_manage_open,
+                    ui_ctx.thread_snap.is_some(),
+                    ui_ctx.note_edit_anchor,
+                )
+            } else {
+                layout
+            };
+            if let Some((slot_idx, meta_rect, meta_painter)) = meta_slot {
+                let meta_txt = if en {
+                    let l_unit = if post_layout.line_count == 1 {
+                        "line"
+                    } else {
+                        "lines"
+                    };
+                    let c_unit = if post_layout.char_count == 1 {
+                        "char"
+                    } else {
+                        "chars"
+                    };
+                    format!(
+                        "{} {l_unit} · {} {c_unit}",
+                        post_layout.line_count, post_layout.char_count
+                    )
+                } else {
+                    format!(
+                        "共 {} 行 · {} 字",
+                        post_layout.line_count, post_layout.char_count
+                    )
+                };
+                let meta_gal = meta_painter.layout_no_wrap(
+                    meta_txt,
+                    egui::FontId::proportional(ui_kit::T_SMALL),
+                    surf.header_fg,
+                );
+                let meta_pos = egui::pos2(
+                    meta_rect.left(),
+                    meta_rect.center().y - meta_gal.size().y * 0.5,
+                );
+                meta_painter.set(
+                    slot_idx,
+                    egui::Shape::galley(meta_pos, meta_gal, surf.header_fg),
+                );
+            }
+            if out_resp.changed() {
+                let layout_struct_changed = post_layout.show_meta_bar != layout.show_meta_bar
+                    || post_layout.is_long_note != layout.is_long_note
+                    || post_layout.editor_needs_scroll != layout.editor_needs_scroll
+                    || (post_layout.line_count > 10) != (layout.line_count > 10);
+                let find_badge_changed = ui_ctx.note_editor_ui.find_open
+                    && post_find_match_count != pre_find_match_count;
+                if layout_struct_changed || find_badge_changed {
+                    ui.ctx().request_repaint();
+                }
+            }
 
             // 快捷时间戳与高频审阅常用语芯片条
             ui.add_space(4.0);
@@ -821,8 +1004,7 @@ pub(crate) fn show_note_dialog(
                         inserted_snippet = true;
                     }
                 }
-                let custom_copy = ui_ctx.comments_panel.custom_phrases.clone();
-                for phrase in &custom_copy {
+                for phrase in &ui_ctx.comments_panel.custom_phrases {
                     if note_phrase_chip(ui, phrase.as_str(), false, "", pal).clicked() {
                         comments_panel::append_comment_snippet(ui_ctx.text, phrase);
                         inserted_snippet = true;
@@ -949,44 +1131,114 @@ pub(crate) fn show_note_dialog(
                     ui.scope(|ui| {
                         let orig_widgets = ui.visuals().widgets.clone();
                         ui_kit::style_list_scrollbar(ui);
+                        let avail_w = ui.available_width().max(120.0);
+                        let h_key = (
+                            target_sheet,
+                            r,
+                            c,
+                            tc.entries.len(),
+                            (avail_w / 16.0).round() as u32,
+                        );
+                        if ui_ctx.note_editor_ui.thread_heights_key != Some(h_key)
+                            || ui_ctx.note_editor_ui.thread_entry_heights.len() != tc.entries.len()
+                        {
+                            let cpl = ((avail_w - 28.0) / 11.0).max(16.0);
+                            ui_ctx.note_editor_ui.thread_entry_heights = tc
+                                .entries
+                                .iter()
+                                .map(|entry| {
+                                    let lines: f32 = entry
+                                        .text
+                                        .split('\n')
+                                        .map(|l| (l.chars().count() as f32 / cpl).ceil().max(1.0))
+                                        .sum();
+                                    (24.0 + lines * 16.0 + 3.0).max(36.0)
+                                })
+                                .collect();
+                            ui_ctx.note_editor_ui.thread_heights_key = Some(h_key);
+                        }
+                        let entry_heights = &mut ui_ctx.note_editor_ui.thread_entry_heights;
                         egui::ScrollArea::vertical()
                             .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
+                            .animated(false)
                             .max_height(130.0)
                             .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                            .show_viewport(ui, |ui, viewport| {
                                 ui.visuals_mut().widgets = orig_widgets;
-                                for entry in &tc.entries {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let who = if entry.author.trim().is_empty() {
-                                            "CELLAN"
-                                        } else {
-                                            entry.author.as_str()
-                                        };
-                                        comments_panel::author_avatar_widget(ui, who, 16.0, pal);
-                                        let hdr = if entry.timestamp.is_empty() {
-                                            entry.author.clone()
-                                        } else {
-                                            format!("{} · {}", entry.author, entry.timestamp)
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(hdr)
-                                                .size(11.0)
-                                                .color(pal.text_weak),
-                                        );
-                                    });
-                                    ui.indent(("thread_entry_body", entry.id.as_str()), |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&entry.text)
-                                                    .size(12.0)
-                                                    .color(pal.text),
-                                            )
-                                            .selectable(true)
-                                            .wrap(),
-                                        );
-                                    });
-                                    ui.add_space(3.0);
+                                let total = tc.entries.len();
+                                let vis_lo = (viewport.min.y - 60.0).max(0.0);
+                                let vis_hi = viewport.max.y + 60.0;
+                                let mut y = 0.0f32;
+                                let mut first = total;
+                                for ei in 0..total {
+                                    let h = entry_heights[ei];
+                                    if y + h >= vis_lo {
+                                        first = ei;
+                                        break;
+                                    }
+                                    y += h;
+                                }
+                                if y > 0.0 {
+                                    ui.add_space(y);
+                                }
+                                let mut ei = first;
+                                while ei < total && y <= vis_hi {
+                                    let entry = &tc.entries[ei];
+                                    let y0 = ui.cursor().top();
+                                    ui.push_id(
+                                        ("thread_entry_row", ei, entry.id.as_str()),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                let who = if entry.author.trim().is_empty() {
+                                                    "CELLAN"
+                                                } else {
+                                                    entry.author.as_str()
+                                                };
+                                                comments_panel::author_avatar_widget(
+                                                    ui, who, 16.0, pal,
+                                                );
+                                                let hdr = if entry.timestamp.is_empty() {
+                                                    entry.author.clone()
+                                                } else {
+                                                    format!(
+                                                        "{} · {}",
+                                                        entry.author, entry.timestamp
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(hdr)
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                );
+                                            });
+                                            ui.indent(
+                                                ("thread_entry_body", ei, entry.id.as_str()),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&entry.text)
+                                                                .size(12.0)
+                                                                .color(pal.text),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            ui.add_space(3.0);
+                                        },
+                                    );
+                                    let actual_h = (ui.cursor().top() - y0).max(24.0);
+                                    entry_heights[ei] = actual_h;
+                                    y += actual_h;
+                                    ei += 1;
+                                }
+                                if ei < total {
+                                    let rem_h: f32 = entry_heights[ei..].iter().sum();
+                                    if rem_h > 0.0 {
+                                        ui.add_space(rem_h);
+                                    }
                                 }
                             });
                     });
@@ -1138,16 +1390,86 @@ pub(crate) fn show_note_dialog(
             step_dir,
         });
     } else if !cancel && open {
-        actions.push(NoteDialogAction::KeepOpen {
-            text: ui_ctx.text.clone(),
-        });
+        actions.push(NoteDialogAction::KeepOpen);
     } else {
         actions.push(NoteDialogAction::Cancel);
     }
     actions
 }
 
-/// Fluent 风格紧凑单行输入框（走 `ui_kit::singleline_edit`，自带右键菜单与中文 IME 守卫）。
+/// 在 `clip_rect` 可见行范围内以 O(rows + M) 单遍前向扫描绘制批注查找高亮矩形。
+fn paint_visible_find_highlights(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_pos: Pos2,
+    clip_rect: Rect,
+    find_matches: &[(usize, usize)],
+    active_idx: usize,
+    pal: crate::theme::ThemePalette,
+) {
+    let vis_min_y = clip_rect.min.y - galley_pos.y;
+    let vis_max_y = clip_rect.max.y - galley_pos.y;
+    let active_col = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.accent.gamma_multiply(0.55)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 158, 11, 138)
+    };
+    let passive_col = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.accent.gamma_multiply(0.30)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 204, 21, 82)
+    };
+
+    let mut row_start = 0usize;
+    let mut mi: Option<usize> = None;
+    for row in &galley.rows {
+        let row_excl = row.char_count_excluding_newline();
+        let row_incl = row.char_count_including_newline();
+        if row.min_y() > vis_max_y {
+            break;
+        }
+        if row.max_y() < vis_min_y {
+            row_start += row_incl;
+            continue;
+        }
+        let row_end = row_start + row_excl;
+        let next_row_start = row_start + row_incl;
+        let mut idx = match mi {
+            Some(prev) => {
+                let mut cur = prev;
+                while cur < find_matches.len() && find_matches[cur].1 <= row_start {
+                    cur += 1;
+                }
+                cur
+            }
+            None => find_matches.partition_point(|&(_, ce)| ce <= row_start),
+        };
+        let mut next_mi = idx;
+        while idx < find_matches.len() && find_matches[idx].0 < row_end {
+            let (cs, ce) = find_matches[idx];
+            let col_lo = cs.saturating_sub(row_start).min(row_excl);
+            let col_hi = ce.saturating_sub(row_start).min(row_excl);
+            if col_lo < col_hi {
+                let x0 = galley_pos.x + row.x_offset(col_lo);
+                let x1 = galley_pos.x + row.x_offset(col_hi);
+                let r_hi = Rect::from_min_max(
+                    egui::pos2(x0, galley_pos.y + row.min_y()),
+                    egui::pos2(x1, galley_pos.y + row.max_y()),
+                );
+                let col = if idx == active_idx { active_col } else { passive_col };
+                painter.rect_filled(r_hi, 2.0, col);
+            }
+            if ce <= next_row_start && next_mi == idx {
+                next_mi = idx + 1;
+            }
+            idx += 1;
+        }
+        mi = Some(next_mi);
+        row_start = next_row_start;
+    }
+}
+
+/// Fluent 风格紧凑单行输入框（走 `ui_kit::singleline_edit_with_id`，确保显式 ID 与中文 IME 守卫一致）。
 fn note_singleline_box(
     ui: &mut egui::Ui,
     explicit_id: Option<egui::Id>,
@@ -1157,12 +1479,8 @@ fn note_singleline_box(
 ) -> egui::Response {
     let margin = egui::Margin::symmetric(8, 3);
     let shape = ui.painter().add(egui::Shape::Noop);
-    let mut resp = ui_kit::singleline_edit(ui, buf, |te| {
-        let te = if let Some(id) = explicit_id {
-            te.id(id)
-        } else {
-            te
-        };
+    let edit_id = explicit_id.unwrap_or_else(|| ui.next_auto_id());
+    let mut resp = ui_kit::singleline_edit_with_id(ui, edit_id, buf, |te| {
         te.frame(false)
             .margin(margin)
             .min_size(Vec2::new(0.0, 26.0))
@@ -1405,6 +1723,7 @@ fn default_author_name(my_name: &str) -> String {
 }
 
 /// 按顺序派发 [`show_note_dialog`] 返回的动作（含回复、删除、保存、翻页与取消）。
+/// 稳态 [`NoteDialogAction::KeepOpen`] 由调用方按所有权零克隆回填草稿文本。
 pub(crate) fn apply_note_dialog_actions(
     host: &mut impl NoteDialogHost,
     egui_ctx: Option<&egui::Context>,
@@ -1669,6 +1988,7 @@ pub(crate) fn apply_note_dialog_actions(
                     }
                 }
                 if let Some(ctx) = egui_ctx {
+                    clear_note_editor_widget_state(ctx, target_sheet, r, c);
                     ctx.request_repaint();
                 }
                 return;
@@ -1807,6 +2127,8 @@ pub(crate) fn apply_note_dialog_actions(
                                     sheet.threads.insert(key, tc.clone());
                                     sheet.threads_dirty = true;
                                 }
+                                // 须保持刷新 display_style_revision：批注查找导航（find_navigation::in_comments）
+                                // 与批注角标渲染缓存均依赖该版本号感知批注正文或存在性变更。
                                 sheet.bump_display_style_revision();
                             }
                             if changed_thread {
@@ -1851,6 +2173,9 @@ pub(crate) fn apply_note_dialog_actions(
                         }
                     }
                 }
+                if let Some(ctx) = egui_ctx {
+                    clear_note_editor_widget_state(ctx, target_sheet, r, c);
+                }
                 if let Some(forward) = step_dir {
                     let on_same_sheet = host.ctx_mut().sheet_idx == target_sheet;
                     if on_same_sheet {
@@ -1871,9 +2196,7 @@ pub(crate) fn apply_note_dialog_actions(
                     ctx.request_repaint();
                 }
             }
-            NoteDialogAction::KeepOpen { text } => {
-                *host.ctx_mut().note_edit = Some((r, c, text));
-            }
+            NoteDialogAction::KeepOpen => {}
             NoteDialogAction::Cancel => {
                 let ctx = host.ctx_mut();
                 *ctx.note_focus_requested = false;
@@ -1881,6 +2204,7 @@ pub(crate) fn apply_note_dialog_actions(
                 *ctx.note_edit_anchor = None;
                 ctx.note_editor_ui.reset();
                 if let Some(egui_ctx) = egui_ctx {
+                    clear_note_editor_widget_state(egui_ctx, target_sheet, r, c);
                     egui_ctx.request_repaint();
                 }
             }

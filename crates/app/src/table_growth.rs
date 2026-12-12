@@ -300,18 +300,6 @@ impl TableGrowth {
 }
 
 impl SheetApp {
-    pub(super) fn record_table_edit(
-        &mut self,
-        label: &str,
-        deltas: Vec<sheetcore::undo::CellDelta>,
-        rich: Vec<sheetcore::tx::CellRichDelta>,
-        before: Table,
-        after: Table,
-        filter: bool,
-    ) {
-        self.record_table_edit_with_dv(label, deltas, rich, before, after, filter, None);
-    }
-
     fn record_table_edit_with_dv(
         &mut self,
         label: &str,

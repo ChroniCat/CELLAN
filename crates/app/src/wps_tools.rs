@@ -101,10 +101,16 @@ impl SheetApp {
                 r = 8;
                 c = 4;
             }
-            if self.wb.sheet(self.sheet_idx).freeze.is_some() {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.freeze = None;
-                sh.freeze_dirty = true;
+            if self.wb.sheet(self.sheet_idx).freeze.is_some()
+                && self
+                    .commit_peer_eq_meta(
+                        self.sheet_idx,
+                        "取消冻结窗格",
+                        sheetcore::sync::SheetMetaKind::Freeze(None),
+                    )
+                    .is_err()
+            {
+                return;
             }
             self.doc.view.split_panes = Some((r, c));
             self.doc.view.split_scroll = egui::Vec2::ZERO;

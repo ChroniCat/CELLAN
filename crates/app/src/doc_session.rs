@@ -399,7 +399,11 @@ pub(crate) struct SharedStructuralMetadata {
     pub(crate) visibility: Option<sheetcore::model::SheetVisibility>,
     pub(crate) tab_color: Option<Option<[u8; 3]>>,
     pub(crate) protection: Option<Option<sheetcore::protection::SheetProtection>>,
+    pub(crate) protected_ranges: Option<Vec<sheetcore::protection::ProtectedRange>>,
+    pub(crate) scenarios: Option<sheetcore::sync::ScenarioState>,
+    pub(crate) sheet_view: Option<(bool, bool)>,
     pub(crate) outline_pr: Option<(bool, bool, bool)>,
+    pub(crate) arrays: Option<Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>>,
 }
 
 impl SharedStructuralMetadata {
@@ -467,6 +471,29 @@ impl SharedStructuralMetadata {
         !sh.protect_dirty || self.protection.as_ref().is_some_and(|p| *p == sh.protection)
     }
 
+    pub(crate) fn covers_protected_ranges(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.protected_ranges_dirty
+            || self
+                .protected_ranges
+                .as_ref()
+                .is_some_and(|r| *r == sh.protected_ranges)
+    }
+
+    pub(crate) fn covers_scenarios(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.scenarios_dirty
+            || self
+                .scenarios
+                .as_ref()
+                .is_some_and(|s| *s == sheetcore::sync::ScenarioState::capture(sh))
+    }
+
+    pub(crate) fn covers_sheet_view(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.view_dirty
+            || self
+                .sheet_view
+                .is_some_and(|v| v == (sh.show_gridlines, sh.show_headings))
+    }
+
     pub(crate) fn covers_outline_pr(&self, sh: &sheetcore::Sheet) -> bool {
         !sh.outline_pr_dirty
             || self.outline_pr.is_some_and(|o| {
@@ -477,6 +504,35 @@ impl SharedStructuralMetadata {
                 )
             })
     }
+
+    pub(crate) fn covers_arrays(&self, sh: &sheetcore::Sheet) -> bool {
+        let Some(synced) = self.arrays.as_ref() else {
+            return true;
+        };
+        if synced.len() != sh.arrays.len() {
+            return false;
+        }
+        if *synced == sh.arrays {
+            return true;
+        }
+        let mut a = synced.clone();
+        let mut b = sh.arrays.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
+    }
+}
+
+/// 待确认的跨工作簿（后台协作标签页）移动/复制工作表事务状态，挂在目标标签页的 `DocCollabState` 下，
+/// 确保目标房间确认前绝不删除来源表（零丢数、零新增 `SheetApp` 顶层字段）。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCrossTabSheetMove {
+    pub(crate) tx_id: u64,
+    pub(crate) src_doc_uid: u64,
+    pub(crate) src_sheet_identity: u64,
+    pub(crate) placed_name: String,
+    pub(crate) dst_title: String,
+    pub(crate) copy: bool,
 }
 
 /// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（51 字段）。
@@ -544,7 +600,7 @@ pub(crate) struct DocCollabState {
     /// Latest document generation reached exclusively through replicated cell edits.
     pub(crate) shared_cell_generation: Option<(u64, u64)>,
     /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
-    pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64)>,
+    pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64, u64)>,
     pub(crate) synced_record_metadata: HashMap<(u64, u64), data_reorder::SharedRecordMetadata>,
     pub(crate) synced_tables: HashMap<
         (u64, u64),
@@ -562,6 +618,19 @@ pub(crate) struct DocCollabState {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
+    pub(crate) synced_wb_protection: Option<(u64, Option<sheetcore::protection::WorkbookProtection>)>,
+    pub(crate) synced_calc_settings: Option<(u64, sheetcore::sync::CalcSettings)>,
+    pub(crate) synced_open_password_cleared: Option<u64>,
+    pub(crate) synced_external_links: Option<(u64, Vec<sheetcore::xlinks::ExternalBook>, bool)>,
+    pub(crate) synced_external_sources: Option<(u64, Vec<sheetcore::external::Source>)>,
+    /// 跨工作簿移入/复制到本协作标签页的在途请求（目标确认后才消费并删除源表）
+    pub(crate) pending_transfer_move: Option<PendingCrossTabSheetMove>,
+    /// 已获目标房间确认、待工作区收口（如删除来源表与提示状态）的跨标签转移记录
+    pub(crate) completed_transfer_move: Option<PendingCrossTabSheetMove>,
+    /// 目标协作房间拒绝或断线取消跨标签转移时的告警信息 `(动作描述, 拒绝原因)`
+    pub(crate) transfer_move_rejected: Option<(String, String)>,
+    /// 宿主为在线访客登记的每成员受保护区域密码解锁授权：`(site, sheet_identity) -> Vec<ProtectedRange>`。
+    pub(crate) peer_range_grants: HashMap<(u32, u64), Vec<sheetcore::protection::ProtectedRange>>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
@@ -647,6 +716,15 @@ impl DocCollabState {
             synced_cf: HashMap::new(),
             synced_structural_meta: HashMap::new(),
             synced_names: None,
+            synced_wb_protection: None,
+            synced_calc_settings: None,
+            synced_open_password_cleared: None,
+            synced_external_links: None,
+            synced_external_sources: None,
+            pending_transfer_move: None,
+            completed_transfer_move: None,
+            transfer_move_rejected: None,
+            peer_range_grants: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
             rejoin_style_baseline: None,
@@ -810,13 +888,16 @@ impl DocLoadState {
     }
 }
 
-/// 单文档批注固定与卡片拖拽位置状态（2 字段）。
+/// 单文档批注固定、隐藏与卡片拖拽位置状态（3 字段）。
 #[derive(Default)]
 pub(crate) struct DocCommentState {
     /// 单格固定显示（常驻）的批注集合：`(sheet.identity, anchor CellRef)`
     pub(crate) pinned_comments: HashSet<(u64, sheetcore::model::CellRef)>,
     /// 用户手动拖拽过的批注便签偏移量：`(sheet.identity, anchor CellRef) -> 相对默认锚点偏移`
     pub(crate) comment_card_offsets: HashMap<(u64, sheetcore::model::CellRef), egui::Vec2>,
+    /// 「显示全部批注」模式下用户通过卡片右上角 `×` 手动关闭显示的批注集合；
+    /// 关闭「显示全部批注」或重新显式显示/固定对应批注时自动清除。
+    pub(crate) hidden_in_show_all: HashSet<(u64, sheetcore::model::CellRef)>,
 }
 
 /// 单文档自定义视图、公式追踪、圈释校验、跳转栈、导入源与区域解锁授权（10 字段）。

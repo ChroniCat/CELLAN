@@ -5610,7 +5610,13 @@ impl SheetApp {
     // ========================================================================
 
     pub(crate) fn apply_table_theme(&mut self, theme: &str) {
-        if self.table_at_sel().is_none() {
+        if self.waiting_for_shared_snapshot() {
+            return;
+        }
+        let existing = self.table_at_sel();
+        let (table_name, range) = if let Some(t) = existing {
+            (Some(t.name), t.range)
+        } else {
             let (r1, c1, r2, c2) = self.sel_rect();
             if r1 == r2 && c1 == c2 {
                 let reg = sheetcore::sort_filter::current_region(
@@ -5623,12 +5629,12 @@ impl SheetApp {
                     self.sel_end = (reg.2, reg.3);
                 }
             }
-            self.make_table();
-        }
-        let Some(t) = self.table_at_sel() else {
-            return;
+            let raw = self.sel_rect();
+            let rect = self
+                .clamp_rect_to_used(raw)
+                .unwrap_or((raw.0, raw.1, raw.2.min(raw.0 + 1), raw.3.min(raw.1 + 1)));
+            (None, rect)
         };
-        let (r1, c1, r2, c2) = t.range;
         let (style_name, style_label) = match theme {
             "TableThemeGreen" => ("TableStyleMedium7", crate::i18n::pick("中度清新绿", "Medium Green")),
             "TableThemeOrange" => ("TableStyleMedium3", crate::i18n::pick("中度活力橙", "Medium Orange")),
@@ -5637,63 +5643,21 @@ impl SheetApp {
             "TableThemeForest" => ("TableStyleDark4", crate::i18n::pick("深色森林绿", "Dark Forest Green")),
             _ => ("TableStyleMedium2", crate::i18n::pick("中度商务蓝", "Medium Blue")),
         };
-        let (hdr_fill, hdr_fg, stripe_even, stripe_odd, border_col) =
-            sheetcore::table::table_style_palette(style_name);
+        let si = self.sheet_idx;
+        if let Ok(true) =
+            self.execute_table_intent(sheetcore::table_sync::TableIntent::ApplyTheme {
+                sheet: si,
+                table_name,
+                range,
+                style_name: style_name.to_string(),
+            })
         {
-            let si = self.sheet_idx;
-            let before_tables = self.wb.sheet(si).tables.clone();
-            if let Some(tb) = self.wb.sheet_mut(si).tables.iter_mut().find(|x| x.name == t.name) {
-                tb.style_name = style_name.to_string();
-            }
-            self.wb.sheet_mut(si).tables_dirty = true;
-            self.wb.sheet_mut(si).bump_display_style_revision();
-            let after_tables = self.wb.sheet(si).tables.clone();
-            if before_tables != after_tables {
-                self.commit_meta_tx(
-                    "套用表格样式",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        tables: Some((before_tables, after_tables)),
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
-        }
-        let prev_sel = (self.sel, self.sel_end);
-        self.sel = (r1, c1);
-        self.sel_end = (r2, c2);
-        self.apply_style_xy(move |s, r, _c| {
-            let b = sheetcore::style::Border {
-                style: 1,
-                color: border_col,
-            };
-            s.border[BorderSide::Top.idx()] = b;
-            s.border[BorderSide::Bottom.idx()] = b;
-            if r == r1 {
-                s.bold = true;
-                s.fill = Some(hdr_fill);
-                s.color = hdr_fg;
+            self.status = if crate::i18n::is_en() {
+                format!("Applied table style ({style_label})")
             } else {
-                s.bold = false;
-                s.color = [0, 0, 0];
-                s.fill = if (r - r1) % 2 == 1 {
-                    stripe_odd
-                } else {
-                    stripe_even
-                };
-            }
-        });
-        self.sel = prev_sel.0;
-        self.sel_end = prev_sel.1;
-        self.status = if crate::i18n::is_en() {
-            format!("Applied table style ({style_label})")
-        } else {
-            format!("已套用表格样式（{style_label}）")
-        };
+                format!("已套用表格样式（{style_label}）")
+            };
+        }
     }
 
     pub(crate) fn apply_wps_cell_style(&mut self, id: &str) {
@@ -6275,57 +6239,22 @@ impl SheetApp {
                 return;
             }
         }
-        if let Some(net) = &self.net {
-            if !net.hosting {
-                self.status = "协作访客暂不支持一次删除多段不连续空行，请分区域删除".into();
-                return;
-            }
-            for &(lo, hi) in intervals.iter().rev() {
-                self.structural(sheetcore::structural::Structural::DeleteRows {
-                    at: lo,
-                    n: hi - lo + 1,
-                });
-            }
-            self.set_status_info(format!(
-                "已删除 {total_deleted} 个空行（协作期间不支持结构撤销）"
-            ));
-            return;
-        }
-        let first_lo = intervals[0].0;
-        let summary_op = sheetcore::structural::Structural::DeleteRows {
-            at: first_lo,
-            n: total_deleted,
-        };
-        let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &summary_op);
         let pivots_before = self.wb.pivots.len();
-        crate::apply_delete_row_intervals_wb(&mut self.wb, idx, &intervals);
-        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
-        let after = before.capture_after(&self.wb);
         let label = format!("删除 {total_deleted} 个空行");
-        let effects = sheetcore::tx::TxEffects {
-            recalc: sheetcore::tx::RecalcScope::Full,
-            invalidate_deps: true,
-            invalidate_render_caches: true,
-            coord_changed: true,
-            structural: true,
-            detached_sources: false,
-            revision_deltas: Default::default(),
-            touched_sheets: vec![idx],
-            new_focus: None,
-        };
-        self.commit_structure_tx(
-            label,
-            (idx, self.sel.0, self.sel.1),
-            before,
-            after,
-            effects,
-        );
-        self.shift_collab_coordinates(idx, &summary_op);
-        self.status = format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）");
-        if removed_pivots > 0 {
-            self.status.push_str(&format!(
-                "；已移除 {removed_pivots} 个源区域被删除的透视表定义"
-            ));
+        match self.execute_delete_row_intervals(idx, intervals, label) {
+            Ok(true) => {
+                let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
+                self.status = format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）");
+                if removed_pivots > 0 {
+                    self.status.push_str(&format!(
+                        "；已移除 {removed_pivots} 个源区域被删除的透视表定义"
+                    ));
+                }
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                self.status = msg;
+            }
         }
     }
 

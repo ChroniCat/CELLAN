@@ -127,13 +127,35 @@ pub(crate) fn doc_title_with_remote(
         .unwrap_or_else(|| if en { "Untitled".into() } else { "未命名".into() })
 }
 
-/// 单个工作表布局修订四元组（用于校验委托保存是否已同步）。
-pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
+fn outline_levels_digest(sh: &sheetcore::model::Sheet) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut rows: Vec<(u32, u8)> = sh.row_levels.iter().map(|(&r, &l)| (r, l)).collect();
+    rows.sort_unstable_by_key(|&(r, _)| r);
+    mix(&mut h, rows.len() as u64);
+    for (r, l) in rows {
+        mix(&mut h, ((r as u64) << 8) | (l as u64));
+    }
+    let mut cols: Vec<(u32, u8)> = sh.col_levels.iter().map(|(&c, &l)| (c, l)).collect();
+    cols.sort_unstable_by_key(|&(c, _)| c);
+    mix(&mut h, cols.len() as u64);
+    for (c, l) in cols {
+        mix(&mut h, ((c as u64) << 8) | (l as u64) | (1u64 << 48));
+    }
+    h
+}
+
+/// 单个工作表布局修订五元组（列宽/行高/用户隐藏行/隐藏列/分级大纲层级摘要，用于校验委托保存是否已同步）。
+pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
     (
         sh.cols.revision(),
         sh.rows.revision(),
         sh.hidden_rows_user.revision(),
         sh.hidden_cols.revision(),
+        outline_levels_digest(sh),
     )
 }
 
@@ -206,14 +228,33 @@ pub(crate) fn doc_host_receipt_covers_workbook(
             .is_some_and(|(uid, names, hidden)| {
                 *uid == doc_uid && *names == wb.names && *hidden == wb.hidden_names
             });
+    let wb_protection_covered = !wb.protection_dirty
+        || collab
+            .synced_wb_protection
+            .as_ref()
+            .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+    let encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
+        == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
+        || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
+    let links_covered = match collab.synced_external_links.as_ref() {
+        Some((uid, links, removed)) => {
+            *uid == doc_uid && *links == wb.links && *removed == wb.links_removed
+        }
+        None => !wb.links.iter().any(|l| l.refreshed) && !wb.links_removed,
+    };
+    let sources_covered = match collab.synced_external_sources.as_ref() {
+        Some((uid, sources)) => *uid == doc_uid && *sources == wb.sources,
+        None => true,
+    };
     !wb.dirty
         || (doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
             && names_covered
             && pivots_covered
+            && wb_protection_covered
             && wb.chart_edits.is_empty()
-            && !wb.links.iter().any(|l| l.refreshed)
-            && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
-                == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
+            && links_covered
+            && sources_covered
+            && encryption_covered
             && !wb.sheets.iter().any(|sh| {
                 let layout_synced = collab
                     .synced_layout_revs
@@ -265,8 +306,15 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || struct_meta.is_some_and(|m| m.covers_tab_color(sh));
                 let protection_synced = !sh.protect_dirty
                     || struct_meta.is_some_and(|m| m.covers_protection(sh));
+                let protected_ranges_synced = !sh.protected_ranges_dirty
+                    || struct_meta.is_some_and(|m| m.covers_protected_ranges(sh));
+                let scenarios_synced = !sh.scenarios_dirty
+                    || struct_meta.is_some_and(|m| m.covers_scenarios(sh));
+                let sheet_view_synced = !sh.view_dirty
+                    || struct_meta.is_some_and(|m| m.covers_sheet_view(sh));
                 let outline_pr_synced = !sh.outline_pr_dirty
                     || struct_meta.is_some_and(|m| m.covers_outline_pr(sh));
+                let arrays_synced = struct_meta.is_none_or(|m| m.covers_arrays(sh));
                 !page_synced
                     || !pictures_synced
                     || !col_styles_synced
@@ -275,13 +323,16 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                     || !dv_synced
                     || !freeze_synced
                     || (sh.layout_dirty && !layout_synced)
-                    || sh.scenarios_dirty
+                    || !scenarios_synced
                     || !ignored_errors_synced
                     || !outline_pr_synced
+                    || !arrays_synced
                     || !tables_synced
                     || !charts_synced
                     || !tab_color_synced
                     || !protection_synced
+                    || !protected_ranges_synced
+                    || !sheet_view_synced
                     || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
                         && !collab
                             .synced_record_metadata

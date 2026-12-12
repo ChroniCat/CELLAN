@@ -1,0 +1,1328 @@
+//! CELLAN 本地备份中心（Local Incremental Backup Center）运行时控制器。
+//!
+//! 职责：
+//! - 封装独立后台工作线程与备份目录缓存状态（零顶层应用结构体字段堆叠，零 `SheetApp` 反向耦合）；
+//! - 协调定时增量备份调度（覆盖活动与后台挂起标签页，含已保存与未命名工作簿，带指纹去重与交互让路防抖）；
+//! - 协调手动备份、保存后入库、未命名转保存谱系迁移（`rekey_untitled`）、恢复前强制保护快照与异常退出草稿统一管理；
+//! - 向纯视图层 [`ui::show_backup_center`] 提供只读 [`BackupCenterView`]，并把宿主级副作用以 [`BackupHostEffect`] 返回给调用方执行。
+
+pub mod types;
+pub mod ui;
+pub(crate) mod worker;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use sheetcore::Workbook;
+use sheetcore::backup::timeline;
+use sheetcore::backup::vault::{
+    BackupTrigger, CaptureWorkbookRequest, DocKey, RetentionPolicy, doc_id_for_path,
+    doc_id_for_untitled, normalize_doc_path, workbook_fingerprint,
+};
+
+use crate::recovery::RecoveryEntry;
+use crate::ui_prefs::UiPrefs;
+
+use types::{
+    BackupCenterAction, BackupCenterTab, BackupCenterUiState, BackupCenterView, BackupDocItem,
+    BackupSettingsView, BackupSnapshotItem, CrashDraftItem, PreviewGridData, VaultUsageView,
+};
+use worker::{
+    BackupWorker, BackupWorkerCmd, BackupWorkerResult, LoadSnapError, RestorePayload,
+    format_unix_ms_hhmm, format_unix_secs_local, map_usage_view,
+};
+
+/// 本地增量备份库根目录（`%LOCALAPPDATA%\CELLAN\backups`）。
+/// 测试环境下强制校验 `TestEnv` 隔离目录，严禁污染本机真实数据目录。
+pub fn storage_root() -> Option<PathBuf> {
+    let profile = crate::debug_flags::app_dir();
+    #[cfg(test)]
+    if !profile.starts_with(crate::test_env::run_root()) {
+        return None;
+    }
+    Some(profile.join("backups"))
+}
+
+/// 根据工作簿路径与 `doc_uid` 计算统一的备份文档键与 `doc_id`。
+pub(crate) fn doc_key_and_id(doc_uid: u64, path: Option<&Path>) -> (DocKey, String) {
+    match path {
+        Some(p) => {
+            let norm = normalize_doc_path(p);
+            let id = doc_id_for_path(p);
+            (DocKey::Path(norm), id)
+        }
+        None => {
+            let key_s = doc_uid.to_string();
+            let id = doc_id_for_untitled(&key_s);
+            (DocKey::Untitled(key_s), id)
+        }
+    }
+}
+
+/// 从 `UiPrefs` 构造 `RetentionPolicy`。
+pub(crate) fn retention_policy_from_prefs(prefs: &UiPrefs) -> RetentionPolicy {
+    RetentionPolicy {
+        max_versions_per_doc: prefs.backup_max_versions.clamp(5, 500) as usize,
+        max_age_days: prefs.backup_retain_days.min(3650),
+        max_total_bytes: u64::from(prefs.backup_max_mb.clamp(128, 10_240)) * 1024 * 1024,
+    }
+}
+
+/// 从 `UiPrefs` 构造设置页只读视图。
+pub(crate) fn settings_view_from_prefs(prefs: &UiPrefs) -> BackupSettingsView {
+    BackupSettingsView {
+        enabled: prefs.backup_enabled,
+        interval_secs: u64::from(prefs.backup_interval_secs.clamp(60, 3600)),
+        on_save: prefs.backup_on_save,
+        max_mb: prefs.backup_max_mb.clamp(128, 10_240),
+        max_versions_per_doc: prefs.backup_max_versions.clamp(5, 500) as usize,
+        retain_days: prefs.backup_retain_days.min(3650),
+        autorecover_enabled: prefs.autorecover,
+        autorecover_secs: u64::from(prefs.autorecover_secs.clamp(10, 600)),
+    }
+}
+
+/// 将用户修改的设置回写至 `UiPrefs`。
+pub(crate) fn apply_settings_to_prefs(prefs: &mut UiPrefs, view: &BackupSettingsView) {
+    prefs.backup_enabled = view.enabled;
+    prefs.backup_interval_secs = (view.interval_secs as u32).clamp(60, 3600);
+    prefs.backup_on_save = view.on_save;
+    prefs.backup_max_mb = view.max_mb.clamp(128, 10_240);
+    prefs.backup_max_versions = (view.max_versions_per_doc as u32).clamp(5, 500);
+    prefs.backup_retain_days = view.retain_days.min(3650);
+    prefs.autorecover = view.autorecover_enabled;
+    prefs.autorecover_secs = (view.autorecover_secs as u32).clamp(10, 600);
+}
+
+/// 定时增量备份的只读标签页输入描述（不持有可变应用或工作簿引用）。
+pub(crate) struct TimedBackupCandidate<'a> {
+    pub(crate) doc_uid: u64,
+    pub(crate) title: String,
+    pub(crate) wb: &'a Workbook,
+    pub(crate) opening_or_saving: bool,
+}
+
+/// 渲染帧传给 `BackupCenterState` 的当前活动文档窄只读信息。
+pub(crate) struct ActiveDocContext<'a> {
+    pub(crate) has_active_doc: bool,
+    pub(crate) doc_uid: u64,
+    pub(crate) title: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) is_collab: bool,
+    pub(crate) is_busy: bool,
+    pub(crate) crash_orphans: &'a [RecoveryEntry],
+    pub(crate) prefs: &'a UiPrefs,
+}
+
+/// 运行时轮询或动作处理后需要宿主执行的显式副作用（严禁在 `backup_center` 内直接修改宿主状态）。
+pub(crate) enum BackupHostEffect {
+    StatusMessage(String),
+    SavePrefs(BackupSettingsView),
+    OpenNewTab {
+        title: String,
+        #[allow(dead_code)]
+        snap_id: String,
+        book: Box<Workbook>,
+    },
+    RestoreReloadOnDisk {
+        doc_uid: u64,
+        path: PathBuf,
+        #[allow(dead_code)]
+        pre_restore_snap_id: String,
+        password: Option<String>,
+    },
+    RestoreReplaceInMemory {
+        doc_uid: u64,
+        book: Box<Workbook>,
+        #[allow(dead_code)]
+        pre_restore_snap_id: String,
+    },
+    RecoverCrashDraft {
+        token: String,
+        password: Option<String>,
+    },
+    DeleteCrashDraft {
+        token: String,
+    },
+    ClearAllCrashDrafts,
+    RequestManualBackup {
+        note: String,
+    },
+    RequestRestoreCurrent {
+        doc_id: String,
+        snap_id: String,
+        password: Option<String>,
+    },
+    RequestExportSnapshot {
+        doc_id: String,
+        snap_id: String,
+        is_legacy_clv: bool,
+        suggested_name: String,
+    },
+    RequestExportCrashDraft {
+        token: String,
+        suggested_name: String,
+    },
+    OpenBackupFolder(PathBuf),
+}
+
+/// 本地备份中心运行时状态（托管在 `AppRuntimeState` 内，零顶层 `SheetApp` 字段）。
+pub(crate) struct BackupCenterState {
+    pub(crate) open: bool,
+    pub(crate) ui_state: BackupCenterUiState,
+    worker: Option<BackupWorker>,
+    worker_root: Option<PathBuf>,
+    pending_jobs: usize,
+    last_timed_tick: Instant,
+    /// 各文档上次已成功入库的工作簿指纹（空闲跳过避免无效写入）。
+    last_captured_fp: HashMap<u64, u64>,
+    /// 正在后台写入增量快照的文档集合（防止并发重复排队）。
+    inflight_capture_uids: HashSet<u64>,
+    /// 最近一次备份成功的时间标签（`HH:MM`，用于状态栏徽章）。
+    pub(crate) last_backup_hhmm: Option<String>,
+    pub(crate) last_backup_error: Option<String>,
+    /// 缓存的备份库文档与快照列表。
+    docs: Vec<BackupDocItem>,
+    current_doc_id_cached: Option<String>,
+    current_doc_snapshots: Vec<BackupSnapshotItem>,
+    current_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
+    selected_doc_snapshots: Vec<BackupSnapshotItem>,
+    selected_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
+    preview: Option<PreviewGridData>,
+    usage: VaultUsageView,
+    status_message: Option<(String, bool)>,
+    needs_refresh: bool,
+    /// 仅限定于当前已解锁快照 `(doc_id, snap_id, password)` 的临时解密凭证（切换快照/文档或关窗即清）。
+    unlocked_password: Option<(String, String, String)>,
+    /// 正在请求预览时携带的待验证密码 `(doc_id, snap_id, password)`。
+    pending_preview_password: Option<(String, String, String)>,
+    /// 最近一次异常退出草稿恢复是否由「本地备份中心」触发（便于密码错误时回到备份中心而非旧侧栏）。
+    pending_crash_restore: bool,
+    /// 供异步任务在主循环未传 `ctx` 时仍可唤醒 UI 线程的缓存上下文。
+    last_wake_ctx: Option<egui::Context>,
+}
+
+impl Default for BackupCenterState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            ui_state: BackupCenterUiState::default(),
+            worker: None,
+            worker_root: None,
+            pending_jobs: 0,
+            last_timed_tick: Instant::now(),
+            last_captured_fp: HashMap::new(),
+            inflight_capture_uids: HashSet::new(),
+            last_backup_hhmm: None,
+            last_backup_error: None,
+            docs: Vec::new(),
+            current_doc_id_cached: None,
+            current_doc_snapshots: Vec::new(),
+            current_legacy_map: HashMap::new(),
+            selected_doc_snapshots: Vec::new(),
+            selected_legacy_map: HashMap::new(),
+            preview: None,
+            usage: VaultUsageView::default(),
+            status_message: None,
+            needs_refresh: false,
+            unlocked_password: None,
+            pending_preview_password: None,
+            pending_crash_restore: false,
+            last_wake_ctx: None,
+        }
+    }
+}
+
+impl BackupCenterState {
+    #[inline]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.pending_jobs > 0 || !self.inflight_capture_uids.is_empty()
+    }
+
+    /// 打开本地备份中心窗口，并按需切换到指定标签页与刷新目录。
+    pub(crate) fn open_window(
+        &mut self,
+        tab: Option<BackupCenterTab>,
+        has_active_doc: bool,
+        crash_orphan_count: usize,
+    ) {
+        self.open = true;
+        self.ui_state.clear_confirmations();
+        self.status_message = None;
+        if let Some(t) = tab {
+            self.ui_state.active_tab = t;
+        } else if crash_orphan_count > 0 && !has_active_doc {
+            self.ui_state.active_tab = BackupCenterTab::CrashRecovery;
+        } else if !has_active_doc {
+            self.ui_state.active_tab = BackupCenterTab::AllBackups;
+        } else {
+            self.ui_state.active_tab = BackupCenterTab::CurrentDoc;
+        }
+        self.needs_refresh = true;
+    }
+
+    pub(crate) fn close_window(&mut self) {
+        self.open = false;
+        self.ui_state.reset_transient();
+        self.clear_unlocked_passwords();
+    }
+
+    pub(crate) fn clear_unlocked_passwords(&mut self) {
+        self.unlocked_password = None;
+        self.pending_preview_password = None;
+    }
+
+    pub(crate) fn cached_password_for(&self, doc_id: &str, snap_id: &str) -> Option<String> {
+        self.unlocked_password
+            .as_ref()
+            .filter(|(d, s, _)| d == doc_id && s == snap_id)
+            .map(|(_, _, pw)| pw.clone())
+    }
+
+    pub(crate) fn set_pending_crash_restore(&mut self, active: bool) {
+        self.pending_crash_restore = active;
+    }
+
+    pub(crate) fn take_pending_crash_restore(&mut self) -> bool {
+        std::mem::take(&mut self.pending_crash_restore)
+    }
+
+    /// 加密异常恢复草稿需要密码或密码错误时，重新打开备份中心「异常恢复」页并定位至内联密码框。
+    pub(crate) fn reopen_crash_password_prompt(&mut self, token: String, reason: String) {
+        self.open = true;
+        self.ui_state.active_tab = BackupCenterTab::CrashRecovery;
+        self.ui_state.crash_password_token = Some(token);
+        self.ui_state.crash_password.clear();
+        let msg = if reason.is_empty() {
+            "此异常恢复草稿受密码保护，请输入打开密码".to_string()
+        } else {
+            reason
+        };
+        self.set_feedback(msg, true);
+    }
+
+    pub(crate) fn reopen_crash_error(&mut self, msg: String) {
+        self.open = true;
+        self.ui_state.active_tab = BackupCenterTab::CrashRecovery;
+        self.set_feedback(msg, true);
+    }
+
+    pub(crate) fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error));
+    }
+
+    pub(crate) fn mark_needs_refresh(&mut self) {
+        self.needs_refresh = true;
+    }
+
+    /// 供测试加速定时增量触发窗口。
+    #[cfg(test)]
+    pub(crate) fn rewind_timed_tick_for_test(&mut self, ago: Duration) {
+        self.last_timed_tick = Instant::now() - ago;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_job_count_for_test(&self) -> usize {
+        self.pending_jobs
+    }
+
+    /// 确保后台线程已按当前 `storage_root()` 启动（切换测试目录时自动重建，并始终绑定 `egui::Context` 唤醒句柄）。
+    fn ensure_worker(&mut self, ctx: Option<&egui::Context>) -> Option<&BackupWorker> {
+        if let Some(c) = ctx {
+            self.last_wake_ctx = Some(c.clone());
+        }
+        let root = storage_root()?;
+        if self.worker_root.as_deref() != Some(root.as_path()) {
+            let wake = ctx.cloned().or_else(|| self.last_wake_ctx.clone());
+            self.worker = Some(BackupWorker::spawn(root.clone(), wake));
+            self.worker_root = Some(root);
+        } else if let (Some(worker), Some(c)) = (self.worker.as_ref(), ctx.or(self.last_wake_ctx.as_ref())) {
+            worker.bind_wake(c);
+        }
+        self.worker.as_ref()
+    }
+
+    fn dispatch(&mut self, ctx: Option<&egui::Context>, cmd: BackupWorkerCmd) -> bool {
+        let Some(worker) = self.ensure_worker(ctx) else {
+            return false;
+        };
+        if worker.send(cmd) {
+            self.pending_jobs = self.pending_jobs.saturating_add(1);
+            true
+        } else {
+            self.worker = None;
+            self.worker_root = None;
+            self.set_feedback("本地备份后台线程已断开，请重试", true);
+            false
+        }
+    }
+
+    /// 触发一次完整的备份库目录与快照刷新。
+    pub(crate) fn trigger_refresh(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        active_doc_id: Option<String>,
+        active_path: Option<PathBuf>,
+        prefs: &UiPrefs,
+    ) {
+        self.needs_refresh = false;
+        if self.current_doc_id_cached != active_doc_id {
+            self.clear_unlocked_passwords();
+            self.current_doc_id_cached = active_doc_id.clone();
+        }
+        let selected_doc_id = self.ui_state.selected_doc_id.clone();
+        let policy = retention_policy_from_prefs(prefs);
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::RefreshCatalog {
+                active_doc_id,
+                active_path,
+                selected_doc_id,
+                policy,
+            },
+        );
+    }
+
+    /// 手动立即备份当前工作簿（即使内容与上次一致，也显式创建手动检查点，但内容块 100% 复用）。
+    pub(crate) fn trigger_manual_backup(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        doc_uid: u64,
+        title: String,
+        wb: &Workbook,
+        note: String,
+        prefs: &UiPrefs,
+    ) -> bool {
+        let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
+        let fp = workbook_fingerprint(wb);
+        let ext = wb
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+        let req = CaptureWorkbookRequest {
+            doc_key,
+            title,
+            original_path: wb.path.clone(),
+            ext,
+            trigger: BackupTrigger::Manual,
+            note,
+        };
+        let policy = Some(retention_policy_from_prefs(prefs));
+        self.inflight_capture_uids.insert(doc_uid);
+        let ok = self.dispatch(
+            ctx,
+            BackupWorkerCmd::CaptureWorkbook {
+                doc_uid,
+                fingerprint: fp,
+                book: Box::new(wb.clone()),
+                req,
+                policy,
+                manual: true,
+            },
+        );
+        if !ok {
+            self.inflight_capture_uids.remove(&doc_uid);
+        }
+        ok
+    }
+
+    /// 文档保存成功回调：未命名文档首次保存自动迁移谱系（`rekey_untitled`），并按设置记录保存后快照。
+    pub(crate) fn on_doc_saved(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        doc_uid: u64,
+        old_path: Option<PathBuf>,
+        new_path: PathBuf,
+        prefs: &UiPrefs,
+    ) {
+        if !prefs.backup_on_save && old_path.is_some() {
+            return;
+        }
+        let title = new_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "工作簿".into());
+        let policy = retention_policy_from_prefs(prefs);
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::RekeyAndCaptureSaved {
+                untitled_uid: doc_uid,
+                old_path,
+                new_path,
+                title,
+                capture_on_save: prefs.backup_on_save,
+                policy,
+            },
+        );
+    }
+
+    /// 启动「恢复至当前文档」后台流程（先强制生成恢复前保护快照，失败立即中止）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_restore_to_current(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        current_doc_uid: u64,
+        current_title: String,
+        current_wb: &Workbook,
+        target_doc_id: String,
+        target_snap_id: String,
+        password: Option<String>,
+    ) -> bool {
+        let (current_doc_key, _) = doc_key_and_id(current_doc_uid, current_wb.path.as_deref());
+        self.set_feedback("正在创建恢复前保护快照并校验历史版本…", false);
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::RestoreToCurrentDoc {
+                current_doc_uid,
+                current_doc_key,
+                current_title,
+                current_path: current_wb.path.clone(),
+                current_book: Box::new(current_wb.clone()),
+                target_doc_id,
+                target_snap_id,
+                password,
+            },
+        )
+    }
+
+    /// 启动快照导出至目标路径。
+    pub(crate) fn dispatch_export_snapshot(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        doc_id: String,
+        snap_id: String,
+        is_legacy_clv: bool,
+        dest: PathBuf,
+    ) -> bool {
+        let legacy = if is_legacy_clv {
+            self.find_legacy_version(&snap_id).map(|(_, v)| v)
+        } else {
+            None
+        };
+        if is_legacy_clv && legacy.is_none() {
+            self.set_feedback("未找到对应的旧版历史版本，请刷新后重试", true);
+            return false;
+        }
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::ExportSnapshot {
+                doc_id,
+                snap_id,
+                dest,
+                legacy,
+            },
+        )
+    }
+
+    /// 启动异常退出草稿另存为副本。
+    pub(crate) fn dispatch_export_crash_draft(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        entry: &RecoveryEntry,
+        dest: PathBuf,
+    ) -> bool {
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::ExportCrashDraft {
+                source_path: entry.snapshot_path(),
+                dest,
+            },
+        )
+    }
+
+    /// 每帧定时增量备份调度（覆盖活动与挂起标签页，带指纹去重与交互让路防抖）。
+    pub(crate) fn tick_timed_backups(
+        &mut self,
+        ctx: &egui::Context,
+        prefs: &UiPrefs,
+        has_open_workbook: bool,
+        typing_active: bool,
+        user_busy: bool,
+        candidates: &[TimedBackupCandidate<'_>],
+    ) {
+        if !prefs.backup_enabled || !has_open_workbook {
+            return;
+        }
+        if storage_root().is_none() {
+            return;
+        }
+        let mut eligible: Vec<(&TimedBackupCandidate<'_>, u64)> = Vec::new();
+        let mut total_cells: usize = 0;
+        let mut any_io = false;
+        for cand in candidates {
+            any_io |= cand.opening_or_saving;
+            if cand.opening_or_saving || self.inflight_capture_uids.contains(&cand.doc_uid) {
+                continue;
+            }
+            // 未保存空白新表无任何内容时不制造噪音备份
+            let has_content = cand.wb.path.is_some()
+                || cand.wb.dirty
+                || cand
+                    .wb
+                    .sheets
+                    .iter()
+                    .any(|sh| sh.used_bounds().is_some());
+            if !has_content {
+                continue;
+            }
+            let fp = workbook_fingerprint(cand.wb);
+            if self.last_captured_fp.get(&cand.doc_uid).copied() == Some(fp) {
+                continue;
+            }
+            total_cells = total_cells.saturating_add(
+                cand.wb.sheets.iter().map(|s| s.len()).sum::<usize>(),
+            );
+            eligible.push((cand, fp));
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        let mut interval =
+            Duration::from_secs(u64::from(prefs.backup_interval_secs.clamp(60, 3600)));
+        if total_cells >= 100_000 {
+            interval = interval.max(Duration::from_secs(300));
+        }
+        let elapsed = self.last_timed_tick.elapsed();
+        let remaining = interval.saturating_sub(elapsed);
+        if !remaining.is_zero() {
+            ctx.request_repaint_after(remaining.min(Duration::from_secs(60)));
+            return;
+        }
+        let max_defer = interval.saturating_add(Duration::from_secs(60));
+        let hard_max_defer = max_defer.saturating_add(Duration::from_secs(30));
+        let busy_now = user_busy || (total_cells >= 50_000 && any_io);
+        if (busy_now && elapsed < max_defer) || (typing_active && elapsed < hard_max_defer) {
+            ctx.request_repaint_after(Duration::from_millis(1500));
+            return;
+        }
+        self.last_timed_tick = Instant::now();
+        let policy = Some(retention_policy_from_prefs(prefs));
+        for (cand, fp) in eligible {
+            let (doc_key, _) = doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
+            let ext = cand
+                .wb
+                .path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|e| matches!(e.as_str(), "xlsx" | "xlsm"));
+            let req = CaptureWorkbookRequest {
+                doc_key,
+                title: cand.title.clone(),
+                original_path: cand.wb.path.clone(),
+                ext,
+                trigger: BackupTrigger::TimedIncremental,
+                note: String::new(),
+            };
+            self.inflight_capture_uids.insert(cand.doc_uid);
+            let sent = self.dispatch(
+                Some(ctx),
+                BackupWorkerCmd::CaptureWorkbook {
+                    doc_uid: cand.doc_uid,
+                    fingerprint: fp,
+                    book: Box::new(cand.wb.clone()),
+                    req,
+                    policy: policy.clone(),
+                    manual: false,
+                },
+            );
+            if !sent {
+                self.inflight_capture_uids.remove(&cand.doc_uid);
+                break;
+            }
+        }
+    }
+
+    /// 轮询后台线程结果，更新内部缓存并返回宿主副作用。
+    pub(crate) fn poll_worker(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        active_doc_id: Option<String>,
+        active_path: Option<PathBuf>,
+        prefs: &UiPrefs,
+    ) -> Vec<BackupHostEffect> {
+        if let Some(c) = ctx {
+            self.last_wake_ctx = Some(c.clone());
+            if let Some(w) = self.worker.as_ref() {
+                w.bind_wake(c);
+            }
+        }
+        let mut effects = Vec::new();
+        let results = match self.worker.as_ref() {
+            Some(w) => w.drain_results(),
+            None => Vec::new(),
+        };
+        let mut should_refresh = false;
+        for res in results {
+            self.pending_jobs = self.pending_jobs.saturating_sub(1);
+            match res {
+                BackupWorkerResult::CapturedWorkbook {
+                    doc_uid,
+                    fingerprint,
+                    manual,
+                    outcome,
+                } => {
+                    self.inflight_capture_uids.remove(&doc_uid);
+                    match outcome {
+                        Ok(out) => {
+                            self.last_captured_fp.insert(doc_uid, fingerprint);
+                            self.last_backup_error = None;
+                            let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
+                            if !hhmm.is_empty() {
+                                self.last_backup_hhmm = Some(hhmm);
+                            }
+                            if manual {
+                                let added = types::format_bytes(out.meta().added_bytes);
+                                let msg = format!("已创建手动备份快照（新增存储 {added}）");
+                                self.set_feedback(msg.clone(), false);
+                                effects.push(BackupHostEffect::StatusMessage(msg));
+                            }
+                            if self.open {
+                                should_refresh = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.last_backup_error = Some(err.clone());
+                            if manual {
+                                let msg = format!("手动备份失败：{err}");
+                                self.set_feedback(msg.clone(), true);
+                                effects.push(BackupHostEffect::StatusMessage(msg));
+                            }
+                        }
+                    }
+                }
+                BackupWorkerResult::SavedDocCaptured {
+                    rekeyed_doc_id,
+                    outcome,
+                } => match outcome {
+                    Ok(Some(out)) => {
+                        self.last_backup_error = None;
+                        let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
+                        if !hhmm.is_empty() {
+                            self.last_backup_hhmm = Some(hhmm);
+                        }
+                        if rekeyed_doc_id.is_some() || self.open {
+                            should_refresh = true;
+                        }
+                    }
+                    Ok(None) => {
+                        if rekeyed_doc_id.is_some() && self.open {
+                            should_refresh = true;
+                        }
+                    }
+                    Err(err) => {
+                        self.last_backup_error = Some(err);
+                    }
+                },
+                BackupWorkerResult::CatalogLoaded {
+                    docs,
+                    current_doc_id,
+                    current_snaps,
+                    current_legacy,
+                    selected_doc_id,
+                    selected_snaps,
+                    selected_legacy,
+                    usage,
+                    error,
+                } => {
+                    self.docs = docs;
+                    self.current_doc_id_cached = current_doc_id;
+                    self.current_doc_snapshots = current_snaps;
+                    self.current_legacy_map = current_legacy
+                        .into_iter()
+                        .map(|(id, p, v)| (id, (p, v)))
+                        .collect();
+                    self.ui_state.selected_doc_id = selected_doc_id;
+                    self.selected_doc_snapshots = selected_snaps;
+                    self.selected_legacy_map = selected_legacy
+                        .into_iter()
+                        .map(|(id, p, v)| (id, (p, v)))
+                        .collect();
+                    self.usage = usage;
+                    if let Some(err) = error {
+                        self.set_feedback(err, true);
+                    }
+                }
+                BackupWorkerResult::DocSnapshotsLoaded {
+                    doc_id,
+                    snaps,
+                    legacy,
+                    error,
+                } => {
+                    if self.ui_state.selected_doc_id.as_deref() == Some(doc_id.as_str()) {
+                        self.selected_doc_snapshots = snaps;
+                        self.selected_legacy_map = legacy
+                            .into_iter()
+                            .map(|(id, p, v)| (id, (p, v)))
+                            .collect();
+                    }
+                    if let Some(err) = error {
+                        self.set_feedback(err, true);
+                    }
+                }
+                BackupWorkerResult::PreviewLoaded(data) => {
+                    if !data.needs_password && data.error.is_none() {
+                        if let Some((d, s, pw)) = self.pending_preview_password.take() {
+                            if d == data.doc_id && s == data.snap_id {
+                                self.unlocked_password = Some((d, s, pw));
+                            }
+                        }
+                    } else {
+                        self.pending_preview_password = None;
+                        if data.needs_password {
+                            self.unlocked_password = None;
+                        }
+                    }
+                    self.preview = Some(data);
+                }
+                BackupWorkerResult::OpenAsNewTabReady {
+                    doc_id,
+                    snap_id,
+                    title,
+                    result,
+                } => match result {
+                    Ok(book) => {
+                        self.close_window();
+                        effects.push(BackupHostEffect::OpenNewTab {
+                            title,
+                            snap_id,
+                            book,
+                        });
+                    }
+                    Err(LoadSnapError::NeedsPassword) => {
+                        self.unlocked_password = None;
+                        self.ui_state.selected_snap_key = Some((doc_id.clone(), snap_id.clone()));
+                        self.preview = Some(PreviewGridData {
+                            doc_id,
+                            snap_id,
+                            needs_password: true,
+                            ..Default::default()
+                        });
+                        self.set_feedback("此备份快照受密码保护，请在右侧预览区输入打开密码后重试", true);
+                    }
+                    Err(LoadSnapError::WrongPassword(err)) => {
+                        self.unlocked_password = None;
+                        self.ui_state.selected_snap_key = Some((doc_id.clone(), snap_id.clone()));
+                        self.preview = Some(PreviewGridData {
+                            doc_id,
+                            snap_id,
+                            needs_password: true,
+                            error: Some(err.clone()),
+                            ..Default::default()
+                        });
+                        self.set_feedback(err, true);
+                    }
+                    Err(LoadSnapError::Other(err)) => {
+                        self.set_feedback(err.clone(), true);
+                        effects.push(BackupHostEffect::StatusMessage(err));
+                    }
+                },
+                BackupWorkerResult::RestoreToCurrentReady {
+                    doc_id,
+                    snap_id,
+                    result,
+                } => match result {
+                    Ok(RestorePayload::ReloadOnDisk {
+                        doc_uid,
+                        path,
+                        pre_restore_snap_id,
+                        password,
+                    }) => {
+                        self.close_window();
+                        effects.push(BackupHostEffect::RestoreReloadOnDisk {
+                            doc_uid,
+                            path,
+                            pre_restore_snap_id,
+                            password,
+                        });
+                    }
+                    Ok(RestorePayload::ReplaceInMemory {
+                        doc_uid,
+                        book,
+                        pre_restore_snap_id,
+                    }) => {
+                        self.close_window();
+                        effects.push(BackupHostEffect::RestoreReplaceInMemory {
+                            doc_uid,
+                            book,
+                            pre_restore_snap_id,
+                        });
+                    }
+                    Err(LoadSnapError::NeedsPassword) => {
+                        self.unlocked_password = None;
+                        self.ui_state.selected_snap_key = Some((doc_id.clone(), snap_id.clone()));
+                        self.preview = Some(PreviewGridData {
+                            doc_id,
+                            snap_id,
+                            needs_password: true,
+                            ..Default::default()
+                        });
+                        self.set_feedback("此备份快照受密码保护，请在右侧预览区输入打开密码后再恢复", true);
+                    }
+                    Err(LoadSnapError::WrongPassword(err)) => {
+                        self.unlocked_password = None;
+                        self.ui_state.selected_snap_key = Some((doc_id.clone(), snap_id.clone()));
+                        self.preview = Some(PreviewGridData {
+                            doc_id,
+                            snap_id,
+                            needs_password: true,
+                            error: Some(err.clone()),
+                            ..Default::default()
+                        });
+                        self.set_feedback(err, true);
+                    }
+                    Err(LoadSnapError::Other(err)) => {
+                        self.set_feedback(err.clone(), true);
+                        effects.push(BackupHostEffect::StatusMessage(err));
+                    }
+                },
+                BackupWorkerResult::ExportDone { dest, result } => match result {
+                    Ok(()) => {
+                        let msg = format!("备份副本已另存至 {}", dest.display());
+                        self.set_feedback(msg.clone(), false);
+                        effects.push(BackupHostEffect::StatusMessage(msg));
+                    }
+                    Err(err) => {
+                        let msg = format!("导出备份副本失败：{err}");
+                        self.set_feedback(msg.clone(), true);
+                        effects.push(BackupHostEffect::StatusMessage(msg));
+                    }
+                },
+                BackupWorkerResult::PinUpdated { result } => match result {
+                    Ok(meta) => {
+                        let msg = if meta.pinned {
+                            "已收藏该快照，自动清理将永久保留"
+                        } else {
+                            "已取消收藏保护"
+                        };
+                        self.set_feedback(msg, false);
+                        should_refresh = true;
+                    }
+                    Err(err) => {
+                        self.set_feedback(err, true);
+                    }
+                },
+                BackupWorkerResult::Deleted {
+                    doc_id,
+                    snap_id,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        if self.ui_state.selected_snap_key
+                            == Some((doc_id.clone(), snap_id.clone()))
+                        {
+                            self.ui_state.selected_snap_key = None;
+                            self.preview = None;
+                        }
+                        self.set_feedback("已删除指定快照并回收无用数据块", false);
+                        should_refresh = true;
+                    }
+                    Err(err) => {
+                        self.set_feedback(err, true);
+                    }
+                },
+                BackupWorkerResult::CleanupDone { result } => match result {
+                    Ok(rep) => {
+                        let freed = types::format_bytes(rep.gc.freed_bytes);
+                        let mut msg = format!(
+                            "已清理 {} 条过期快照，释放存储空间 {freed}",
+                            rep.deleted_snapshots
+                        );
+                        if rep.pinned_exceeds_quota {
+                            msg.push_str("（提示：已收藏快照体积超出空间配额上限）");
+                        }
+                        self.set_feedback(msg.clone(), false);
+                        effects.push(BackupHostEffect::StatusMessage(msg));
+                        should_refresh = true;
+                    }
+                    Err(err) => {
+                        self.set_feedback(format!("清理过期快照失败：{err}"), true);
+                    }
+                },
+                BackupWorkerResult::VerifyRebuildDone { result } => match result {
+                    Ok((stats, checked, corrupted)) => {
+                        let backup_dir_display = storage_root()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let policy = retention_policy_from_prefs(prefs);
+                        self.usage =
+                            map_usage_view(&stats, policy.max_total_bytes, backup_dir_display);
+                        let msg = if corrupted == 0 {
+                            format!("校验完成：全部 {checked} 条快照完整，已重建本地目录索引")
+                        } else {
+                            format!(
+                                "校验完成：共检查 {checked} 条快照，发现 {corrupted} 条数据异常，已重建索引"
+                            )
+                        };
+                        self.set_feedback(msg.clone(), corrupted > 0);
+                        effects.push(BackupHostEffect::StatusMessage(msg));
+                        should_refresh = true;
+                    }
+                    Err(err) => {
+                        self.set_feedback(format!("校验并重建索引失败：{err}"), true);
+                    }
+                },
+                BackupWorkerResult::WorkerPanicked {
+                    capture_doc_uid,
+                    message,
+                } => {
+                    if let Some(uid) = capture_doc_uid {
+                        self.inflight_capture_uids.remove(&uid);
+                    }
+                    self.last_backup_error = Some(message.clone());
+                    self.set_feedback(message.clone(), true);
+                    effects.push(BackupHostEffect::StatusMessage(message));
+                }
+            }
+        }
+        if self.open && (self.needs_refresh || should_refresh) {
+            self.trigger_refresh(ctx, active_doc_id, active_path, prefs);
+        }
+        effects
+    }
+
+    /// 渲染本地备份中心弹窗，并把用户的界面操作转为后台任务或宿主副作用。
+    pub(crate) fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        active: &ActiveDocContext<'_>,
+    ) -> Vec<BackupHostEffect> {
+        if !self.open {
+            return Vec::new();
+        }
+        let active_doc_id = active
+            .has_active_doc
+            .then(|| doc_key_and_id(active.doc_uid, active.path.as_deref()).1);
+        if self.needs_refresh || self.current_doc_id_cached != active_doc_id {
+            self.trigger_refresh(
+                Some(ctx),
+                active_doc_id.clone(),
+                active.path.clone(),
+                active.prefs,
+            );
+        }
+
+        let view = self.build_view(active, active_doc_id.clone());
+        let actions = ui::show_backup_center(ctx, &view, &mut self.ui_state);
+        self.handle_ui_actions(ctx, active, active_doc_id, actions)
+    }
+
+    fn build_view(
+        &self,
+        active: &ActiveDocContext<'_>,
+        active_doc_id: Option<String>,
+    ) -> BackupCenterView {
+        let crash_drafts: Vec<CrashDraftItem> = active
+            .crash_orphans
+            .iter()
+            .map(|e| {
+                let p = e.snapshot_path();
+                let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let is_encrypted = p.is_file() && sheetcore::crypto::needs_password(&p);
+                CrashDraftItem {
+                    token: e.token.clone(),
+                    title: e.title.clone(),
+                    original_path: e.original_path.clone(),
+                    saved_time_label: format_unix_secs_local(e.saved_unix_secs),
+                    saved_unix_secs: e.saved_unix_secs,
+                    size_bytes,
+                    is_encrypted,
+                }
+            })
+            .collect();
+
+        let mut usage = self.usage.clone();
+        if usage.backup_dir_display.is_empty() {
+            usage.backup_dir_display = storage_root()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+        }
+        usage.quota_bytes = u64::from(active.prefs.backup_max_mb.clamp(128, 10_240)) * 1024 * 1024;
+
+        BackupCenterView {
+            open: self.open,
+            has_active_doc: active.has_active_doc,
+            active_doc_id,
+            active_doc_title: active.title.clone(),
+            active_doc_is_collab: active.is_collab,
+            active_doc_busy: active.is_busy,
+            backup_in_progress: self.is_busy(),
+            status_message: self.status_message.clone(),
+            docs: self.docs.clone(),
+            current_doc_snapshots: self.current_doc_snapshots.clone(),
+            selected_doc_snapshots: self.selected_doc_snapshots.clone(),
+            crash_drafts,
+            preview: self.preview.clone(),
+            usage,
+            settings: settings_view_from_prefs(active.prefs),
+        }
+    }
+
+    fn handle_ui_actions(
+        &mut self,
+        ctx: &egui::Context,
+        active: &ActiveDocContext<'_>,
+        active_doc_id: Option<String>,
+        actions: Vec<BackupCenterAction>,
+    ) -> Vec<BackupHostEffect> {
+        self.last_wake_ctx = Some(ctx.clone());
+        if let Some(w) = self.worker.as_ref() {
+            w.bind_wake(ctx);
+        }
+        let mut effects = Vec::new();
+        for action in actions {
+            match action {
+                BackupCenterAction::Close => {
+                    self.close_window();
+                }
+                BackupCenterAction::SelectTab(tab) => {
+                    self.ui_state.active_tab = tab;
+                    self.ui_state.clear_confirmations();
+                }
+                BackupCenterAction::SelectDoc(doc_id) => {
+                    self.ui_state.selected_doc_id = Some(doc_id.clone());
+                    self.ui_state.selected_snap_key = None;
+                    self.ui_state.clear_confirmations();
+                    self.clear_unlocked_passwords();
+                    self.preview = None;
+                    let orig = self
+                        .docs
+                        .iter()
+                        .find(|d| d.doc_id == doc_id)
+                        .and_then(|d| d.original_path.as_deref())
+                        .map(PathBuf::from);
+                    self.dispatch(
+                        Some(ctx),
+                        BackupWorkerCmd::LoadDocSnapshots {
+                            doc_id,
+                            original_path: orig,
+                        },
+                    );
+                }
+                BackupCenterAction::RequestPreview {
+                    doc_id,
+                    snap_id,
+                    password,
+                } => {
+                    let effective_pw = match password.filter(|p| !p.is_empty()) {
+                        Some(pw) => {
+                            self.pending_preview_password =
+                                Some((doc_id.clone(), snap_id.clone(), pw.clone()));
+                            Some(pw)
+                        }
+                        None => {
+                            if self
+                                .unlocked_password
+                                .as_ref()
+                                .is_some_and(|(d, s, _)| d != &doc_id || s != &snap_id)
+                            {
+                                self.clear_unlocked_passwords();
+                            }
+                            self.cached_password_for(&doc_id, &snap_id)
+                        }
+                    };
+                    let legacy = self.find_legacy_version(&snap_id);
+                    self.preview = Some(PreviewGridData {
+                        doc_id: doc_id.clone(),
+                        snap_id: snap_id.clone(),
+                        loading: true,
+                        ..Default::default()
+                    });
+                    self.dispatch(
+                        Some(ctx),
+                        BackupWorkerCmd::PreviewSnapshot {
+                            doc_id,
+                            snap_id,
+                            password: effective_pw,
+                            legacy,
+                        },
+                    );
+                }
+                BackupCenterAction::ManualBackup { note } => {
+                    effects.push(BackupHostEffect::RequestManualBackup { note });
+                }
+                BackupCenterAction::OpenAsNewTab {
+                    doc_id,
+                    snap_id,
+                    is_legacy_clv,
+                    legacy_path: _,
+                } => {
+                    let snap = self.find_snapshot_item(&doc_id, &snap_id);
+                    let title = snap
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| "历史快照副本".into());
+                    let pw = (!self.ui_state.preview_password.is_empty())
+                        .then(|| self.ui_state.preview_password.clone())
+                        .or_else(|| self.cached_password_for(&doc_id, &snap_id));
+                    let legacy = is_legacy_clv
+                        .then(|| self.find_legacy_version(&snap_id))
+                        .flatten();
+                    self.dispatch(
+                        Some(ctx),
+                        BackupWorkerCmd::OpenAsNewTab {
+                            doc_id,
+                            snap_id,
+                            title,
+                            password: pw,
+                            legacy,
+                        },
+                    );
+                }
+                BackupCenterAction::RestoreToCurrentDoc { doc_id, snap_id } => {
+                    let pw = (!self.ui_state.preview_password.is_empty())
+                        .then(|| self.ui_state.preview_password.clone())
+                        .or_else(|| self.cached_password_for(&doc_id, &snap_id));
+                    effects.push(BackupHostEffect::RequestRestoreCurrent {
+                        doc_id,
+                        snap_id,
+                        password: pw,
+                    });
+                }
+                BackupCenterAction::ExportSnapshot {
+                    doc_id,
+                    snap_id,
+                    is_legacy_clv,
+                    legacy_path: _,
+                } => {
+                    let (stem, ext) = self
+                        .find_snapshot_item(&doc_id, &snap_id)
+                        .map(|s| {
+                            let st = Path::new(&s.title)
+                                .file_stem()
+                                .and_then(|v| v.to_str())
+                                .unwrap_or("工作簿")
+                                .to_owned();
+                            let ex = if s.ext.is_empty() {
+                                "xlsx".to_owned()
+                            } else {
+                                s.ext.clone()
+                            };
+                            (st, ex)
+                        })
+                        .unwrap_or_else(|| ("工作簿".into(), "xlsx".into()));
+                    effects.push(BackupHostEffect::RequestExportSnapshot {
+                        doc_id,
+                        snap_id,
+                        is_legacy_clv,
+                        suggested_name: format!("{stem}-历史备份.{ext}"),
+                    });
+                }
+                BackupCenterAction::SetPinned {
+                    doc_id,
+                    snap_id,
+                    pinned,
+                } => {
+                    self.dispatch(
+                        Some(ctx),
+                        BackupWorkerCmd::SetPinned {
+                            doc_id,
+                            snap_id,
+                            pinned,
+                        },
+                    );
+                }
+                BackupCenterAction::DeleteSnapshot { doc_id, snap_id } => {
+                    self.dispatch(Some(ctx), BackupWorkerCmd::DeleteSnapshot { doc_id, snap_id });
+                }
+                BackupCenterAction::RecoverCrashDraft { token, password } => {
+                    effects.push(BackupHostEffect::RecoverCrashDraft { token, password });
+                }
+                BackupCenterAction::ExportCrashDraft { token } => {
+                    let suggested = active
+                        .crash_orphans
+                        .iter()
+                        .find(|e| e.token == token)
+                        .map(|e| {
+                            let stem = Path::new(&e.title)
+                                .file_stem()
+                                .and_then(|v| v.to_str())
+                                .unwrap_or("恢复草稿");
+                            let ext = if e.ext.is_empty() { "xlsx" } else { &e.ext };
+                            format!("{stem}-异常恢复.{ext}")
+                        })
+                        .unwrap_or_else(|| "异常恢复副本.xlsx".into());
+                    effects.push(BackupHostEffect::RequestExportCrashDraft {
+                        token,
+                        suggested_name: suggested,
+                    });
+                }
+                BackupCenterAction::DeleteCrashDraft { token } => {
+                    effects.push(BackupHostEffect::DeleteCrashDraft { token });
+                }
+                BackupCenterAction::ClearAllCrashDrafts => {
+                    effects.push(BackupHostEffect::ClearAllCrashDrafts);
+                }
+                BackupCenterAction::UpdateSettings(new_settings) => {
+                    effects.push(BackupHostEffect::SavePrefs(new_settings));
+                }
+                BackupCenterAction::CleanupExpired => {
+                    let policy = retention_policy_from_prefs(active.prefs);
+                    self.dispatch(Some(ctx), BackupWorkerCmd::CleanupExpired { policy });
+                }
+                BackupCenterAction::VerifyAndRebuildCatalog => {
+                    self.dispatch(Some(ctx), BackupWorkerCmd::VerifyAndRebuildCatalog);
+                }
+                BackupCenterAction::OpenBackupFolder => {
+                    if let Some(root) = storage_root() {
+                        let _ = std::fs::create_dir_all(&root);
+                        effects.push(BackupHostEffect::OpenBackupFolder(root));
+                    }
+                }
+                BackupCenterAction::Refresh => {
+                    self.trigger_refresh(
+                        Some(ctx),
+                        active_doc_id.clone(),
+                        active.path.clone(),
+                        active.prefs,
+                    );
+                }
+            }
+        }
+        effects
+    }
+
+    fn find_snapshot_item(&self, doc_id: &str, snap_id: &str) -> Option<&BackupSnapshotItem> {
+        self.current_doc_snapshots
+            .iter()
+            .chain(self.selected_doc_snapshots.iter())
+            .find(|s| s.doc_id == doc_id && s.snap_id == snap_id)
+    }
+
+    fn find_legacy_version(&self, snap_id: &str) -> Option<(PathBuf, timeline::Version)> {
+        self.current_legacy_map
+            .get(snap_id)
+            .or_else(|| self.selected_legacy_map.get(snap_id))
+            .cloned()
+    }
+}
+
+/// 在系统文件管理器中打开本地备份目录（测试环境下不做外部进程拉起）。
+pub(crate) fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let _ = path;
+        return Ok(());
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开资源管理器：{e}"))
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}

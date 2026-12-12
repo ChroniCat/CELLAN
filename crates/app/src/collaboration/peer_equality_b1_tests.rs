@@ -1,0 +1,1419 @@
+//! Comprehensive multi-peer TCP room tests for Batch 1 of CELLAN Full Peer Equality
+//! (Host == Guest) in Protocol Gen 6 (`PROTOCOL_GEN_CURRENT = 6`, `MIN_SUPPORTED = 5`):
+//! - AI equal access (`set_conditional_format`, `set_validation`, stale host warning removal)
+//! - Forecast & Scenario Summary sheet creation via `RoomTxPatch::SheetTab` + structure lock
+//! - Freeze Panes, Page Setup, Manual Page Breaks, Outline Grouping & Settings + undo/redo + `.xlsx` roundtrip
+//! - Sheet Protection, Protected Ranges (unlock in collab + forged password rejection), Workbook Protection & ClearOpenPassword
+//! - Sparklines, TabColor, Scenarios, IgnoredErrors, SheetView (zoom strictly local non-dirty), CalcSettings + delegated save coverage
+//! - Guest Edit Audit opt-in / strict tamper upgrade over TCP (`Msg::AuditModeReq` -> `AuditSync` / `AuditModeRejected`)
+//! - Invite-code guest remote host save (`Msg::SaveReq` -> `Msg::Saved` / `Msg::SaveRejected`)
+//! - Gen 6 <-> Gen 5 interop gating and late Gen 5 upgrade guidance.
+
+use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::json;
+use sheetcore::model::{Cell, Value, Workbook};
+use sheetcore::protection::{ProtectedRange, SheetProtection, WorkbookProtection};
+use sheetcore::sync::{CalcSettings, OutlineState, Peer, ScenarioState, SheetMetaKind};
+
+use crate::{SheetApp, ctx_menu_ops, net, small_dialogs, structural_ops};
+
+fn cell_text(s: &str) -> Cell {
+    Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    }
+}
+
+fn cell_num(n: f64) -> Cell {
+    Cell {
+        value: Value::Number(n),
+        formula: None,
+    }
+}
+
+fn cell_formula(f: &str) -> Cell {
+    Cell {
+        value: Value::Empty,
+        formula: Some(f.into()),
+    }
+}
+
+fn make_app(wb: Workbook, name: &str) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.my_name = name.into();
+    app.wb = wb;
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.recalc_all_and_deps_adaptive();
+    app
+}
+
+fn poll_until(
+    peers: &mut [&mut SheetApp],
+    timeout_ms: u64,
+    label: &str,
+    pred: impl Fn(&[&mut SheetApp]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        for p in peers.iter_mut() {
+            p.poll_net();
+            p.poll_audit_async();
+            crate::doc_io::save::poll_save(*p);
+        }
+        if pred(peers) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {label}; statuses={:?}",
+            peers.iter().map(|p| p.status.as_str()).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+fn connect_room(
+    wb: Workbook,
+    doc_title: &str,
+    guest_shared_path: Option<std::path::PathBuf>,
+) -> (SheetApp, SheetApp, u16) {
+    let mut host = make_app(wb, "Host");
+    let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b1pw");
+    let mut host_peer = Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+    host.undo.begin_host_history(1);
+
+    let guest_wb = if let Some(p) = guest_shared_path.as_ref().filter(|p| p.exists()) {
+        sheetcore::xlsx::load(p).unwrap_or_else(|_| Workbook::new_blank())
+    } else {
+        Workbook::new_blank()
+    };
+    let mut guest = make_app(guest_wb, "Guest");
+    if let Some(p) = guest_shared_path {
+        guest.wb.path = Some(p.clone());
+        guest.doc.collab.shared_client_source = Some((guest.doc_uid, p));
+    }
+    guest.net = Some(
+        net::join(
+            2,
+            "Guest".into(),
+            doc_title.into(),
+            &format!("127.0.0.1:{port}"),
+            "b1pw".into(),
+        )
+        .expect("guest join"),
+    );
+    guest.doc.collab.peer = Some(Peer::new(2));
+    guest.doc.collab.in_snapshot = true;
+    guest.undo.set_site(2);
+
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins room and completes initial snapshot",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    (host, guest, port)
+}
+
+#[test]
+fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
+    let _env = crate::test_env::TestEnv::new("b1-ai-cf-dv");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(10.0));
+    wb.sheets[0].set(1, 0, cell_num(200.0));
+    wb.dirty = false;
+    let (mut host, mut guest, _port) = connect_room(wb, "ai-eq.xlsx", None);
+
+    // 1. Host preview no longer emits stale host-only metadata warning.
+    let (preview_label, _) = host
+        .stage_ai_workbook_command(&crate::ai_agent::ToolCallSpec {
+            name: "set_conditional_format".into(),
+            arguments: json!({
+                "sheet": "Sheet1",
+                "range": "A1:A2",
+                "operation": "data_bar"
+            }),
+        })
+        .expect("host stage set_conditional_format");
+    assert!(
+        !preview_label.contains("保存在主持人文档中"),
+        "stale host-only warning should be removed: {preview_label}"
+    );
+
+    // 2. Guest can execute AI `set_conditional_format` and it converges live on host!
+    let (_msg, res_cf) = guest.ai_workbook_command(
+        "set_conditional_format",
+        &json!({
+            "sheet": "Sheet1",
+            "range": "A1:A2",
+            "operation": "data_bar"
+        }),
+    );
+    assert_eq!(res_cf["ok"], true, "guest AI CF failed: {res_cf}");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest AI set_conditional_format converges on host",
+        |p| {
+            !p[0].wb.sheet(0).cf.blocks.is_empty()
+                && p[0].wb.sheet(0).cf == p[1].wb.sheet(0).cf
+        },
+    );
+
+    // 3. Guest can execute AI `set_validation` and it converges live on host!
+    let (_msg, res_dv) = guest.ai_workbook_command(
+        "set_validation",
+        &json!({
+            "sheet": "Sheet1",
+            "range": "B1:B3",
+            "kind": "list",
+            "items": ["高", "中", "低"]
+        }),
+    );
+    assert_eq!(res_dv["ok"], true, "guest AI DV failed: {res_dv}");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest AI set_validation converges on host",
+        |p| {
+            p[0].wb.sheet(0).dv.len() == 1
+                && p[0].wb.sheet(0).dv == p[1].wb.sheet(0).dv
+        },
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_lock() {
+    let _env = crate::test_env::TestEnv::new("b1-forecast-scen-tab");
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, cell_text("Period"));
+        sh.set(0, 1, cell_text("Value"));
+        for i in 1..=6u32 {
+            sh.set(i, 0, cell_num(i as f64));
+            sh.set(i, 1, cell_num((i * 10) as f64));
+        }
+        sh.set(0, 2, cell_formula("=B2*2"));
+    }
+    sheetcore::formula::recalc_all(&mut wb);
+    wb.dirty = false;
+    let (mut host, mut guest, _port) = connect_room(wb, "forecast.xlsx", None);
+
+    // 1. Guest runs Forecast Sheet -> routes via SheetTabIntent::Append, converges on host & guest!
+    guest.forecast_run("A1:B7", 3).expect("guest forecast_run");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest forecast sheet converges on host & guest",
+        |p| {
+            p[0].wb.sheets.len() == 2
+                && p[1].wb.sheets.len() == 2
+                && p[0].wb.sheets[1].name == "预测"
+                && p[1].wb.sheets[1].name == "预测"
+                && p[0].wb.sheets[1].value(1, 1) == Value::Number(10.0)
+        },
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest forecast undo removes sheet on both peers",
+        |p| p[0].wb.sheets.len() == 1 && p[1].wb.sheets.len() == 1,
+    );
+
+    // 2. Guest adds a scenario (Gen 6 synced!) and builds Scenario Summary via SheetTabIntent::Append!
+    let sc = sheetcore::scenarios::capture(guest.wb.sheet(0), "乐观", "", (1, 1, 1, 1)).unwrap();
+    let before_sc = guest.wb.capture_scenario_state(0).unwrap();
+    let after_sc = ScenarioState::from_parts(&[sc], &guest.wb.sheet(0).scenario_settings);
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "添加方案",
+            SheetMetaKind::Scenarios {
+                before: Box::new(before_sc),
+                after: Box::new(after_sc),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "scenario syncs to host before summary",
+        |p| p[0].wb.sheet(0).scenarios.len() == 1,
+    );
+    let summary_name = small_dialogs::what_if_formula::build_scenario_summary(&mut guest, "C1")
+        .expect("guest build_scenario_summary");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "scenario summary sheet syncs to host & guest",
+        |p| {
+            p[0].wb.sheets.len() == 2
+                && p[1].wb.sheets.len() == 2
+                && p[0].wb.sheets[1].name == summary_name
+                && p[1].wb.sheets[1].name == summary_name
+        },
+    );
+
+    // 3. Locking workbook structure blocks both forecast_run and build_scenario_summary cleanly.
+    let lock_wb = WorkbookProtection::new_with_password("s", true, false);
+    host.commit_peer_eq_meta(
+        0,
+        "保护工作簿结构",
+        SheetMetaKind::WorkbookProtection {
+            before: None,
+            after: Some(Box::new(lock_wb)),
+            password: None,
+        },
+    )
+    .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "wb lock_structure syncs to guest",
+        |p| {
+            p[1].wb
+                .protection
+                .as_ref()
+                .is_some_and(|wp| wp.lock_structure)
+        },
+    );
+    guest.switch_sheet_view(0);
+    assert!(guest.forecast_run("A1:B7", 2).is_err());
+    assert!(small_dialogs::what_if_formula::build_scenario_summary(&mut guest, "C1").is_err());
+    assert_eq!(host.wb.sheets.len(), 2);
+    assert_eq!(guest.wb.sheets.len(), 2);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_freeze_page_setup_breaks_and_outline_guest_host_sync_undo_roundtrip() {
+    let env = crate::test_env::TestEnv::new("b1-freeze-page-outline");
+    let path = env.path("meta-roundtrip.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_text("Item"));
+    wb.sheets[0].set(1, 0, cell_num(10.0));
+    wb.sheets[0].set(2, 0, cell_num(20.0));
+    wb.sheets[0].set(3, 0, cell_formula("=SUM(A2:A3)"));
+    sheetcore::formula::recalc_all(&mut wb);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+
+    let (mut host, mut guest, port) = connect_room(loaded, "meta-roundtrip.xlsx", Some(path.clone()));
+    host.wb.path = Some(path.clone());
+    let ctx = egui::Context::default();
+
+    // 1. Guest FreezePanes syncs live to host!
+    guest.sel = (2, 1);
+    guest.sel_end = (2, 1);
+    guest.ribbon_action("FreezePanes", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest FreezePanes syncs to host",
+        |p| p[0].wb.sheet(0).freeze == Some((2, 1)) && p[1].wb.sheet(0).freeze == Some((2, 1)),
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "host receipt must cover protection & open-password clear: dirty={}, only_shared={}, doc_gen={}, shared_gen={:?}, wb_prot_dirty={}, synced_wb_prot={:?}, enc={:?}, src_enc={:?}, cleared={:?}, prot_dirty={}, pr_dirty={}, sm={:?}",
+        guest.wb.dirty,
+        guest.only_shared_cell_edits(),
+        guest.doc_gen,
+        guest.doc.collab.shared_cell_generation,
+        guest.wb.protection_dirty,
+        guest.doc.collab.synced_wb_protection.is_some(),
+        guest.wb.encryption.is_some(),
+        guest.wb.source_encryption.is_some(),
+        guest.doc.collab.synced_open_password_cleared,
+        guest.wb.sheet(0).protect_dirty,
+        guest.wb.sheet(0).protected_ranges_dirty,
+        guest
+            .doc
+            .collab
+            .synced_structural_meta
+            .get(&(guest.doc_uid, guest.wb.sheet(0).identity)),
+    );
+
+    // 2. Guest PageSetup + PrintArea + PageBreakInsert + move_page_break + undo/redo!
+    guest.sel = (0, 0);
+    guest.sel_end = (3, 0);
+    guest.ribbon_action("PrintAreaSet", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest PrintAreaSet syncs to host",
+        |p| p[0].wb.sheet(0).page.print_area == Some((0, 0, 3, 0)),
+    );
+    guest.sel = (3, 2);
+    guest.sel_end = (3, 2);
+    guest.ribbon_action("PageBreakInsert", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest PageBreakInsert syncs to host",
+        |p| {
+            p[0].wb.sheet(0).page.row_breaks == vec![3]
+                && p[0].wb.sheet(0).page.col_breaks == vec![2]
+        },
+    );
+    guest.move_page_break(true, 3, 5);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest move_page_break syncs to host",
+        |p| p[0].wb.sheet(0).page.row_breaks == vec![5],
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest page break undo syncs to host",
+        |p| p[0].wb.sheet(0).page.row_breaks == vec![3],
+    );
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest page break redo syncs to host",
+        |p| p[0].wb.sheet(0).page.row_breaks == vec![5],
+    );
+
+    // 3. Guest Outline grouping (auto_outline, group_rows, outline settings) + undo/redo!
+    structural_ops::auto_outline(&mut guest);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest auto_outline syncs to host",
+        |p| {
+            p[0].wb.sheet(0).row_levels.get(&1) == Some(&1)
+                && p[0].wb.sheet(0).row_levels.get(&2) == Some(&1)
+        },
+    );
+    let before_out = guest.wb.capture_outline_state(0).unwrap();
+    let mut after_out = before_out.clone();
+    after_out.summary_below = false;
+    after_out.symbols = false;
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "分级显示设置",
+            SheetMetaKind::Outline {
+                before: Box::new(before_out),
+                after: Box::new(after_out),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest outline settings sync to host",
+        |p| !p[0].wb.sheet(0).outline_summary_below && !p[0].wb.sheet(0).outline_symbols,
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "host receipt must cover protection & open-password clear: dirty={}, only_shared={}, doc_gen={}, shared_gen={:?}, wb_prot_dirty={}, synced_wb_prot={:?}, enc={:?}, src_enc={:?}, cleared={:?}, prot_dirty={}, pr_dirty={}, sm={:?}",
+        guest.wb.dirty,
+        guest.only_shared_cell_edits(),
+        guest.doc_gen,
+        guest.doc.collab.shared_cell_generation,
+        guest.wb.protection_dirty,
+        guest.doc.collab.synced_wb_protection.is_some(),
+        guest.wb.encryption.is_some(),
+        guest.wb.source_encryption.is_some(),
+        guest.doc.collab.synced_open_password_cleared,
+        guest.wb.sheet(0).protect_dirty,
+        guest.wb.sheet(0).protected_ranges_dirty,
+        guest
+            .doc
+            .collab
+            .synced_structural_meta
+            .get(&(guest.doc_uid, guest.wb.sheet(0).identity)),
+    );
+
+    // 4. Late joiner receives freeze + page setup + outline levels + outline settings via overlay!
+    let mut late = make_app(Workbook::new_blank(), "Late");
+    late.net = Some(
+        net::join(
+            3,
+            "Late".into(),
+            "meta-roundtrip.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "b1pw".into(),
+        )
+        .unwrap(),
+    );
+    late.doc.collab.peer = Some(Peer::new(3));
+    late.doc.collab.in_snapshot = true;
+    poll_until(
+        &mut [&mut host, &mut guest, &mut late],
+        8000,
+        "late joiner converges on freeze/page/outline",
+        |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
+    );
+    assert_eq!(late.wb.sheet(0).freeze, Some((2, 1)));
+    assert_eq!(late.wb.sheet(0).page.print_area, Some((0, 0, 3, 0)));
+    assert_eq!(late.wb.sheet(0).page.row_breaks, vec![5]);
+    assert_eq!(late.wb.sheet(0).row_levels.get(&1), Some(&1));
+    assert!(!late.wb.sheet(0).outline_summary_below);
+    assert!(!late.wb.sheet(0).outline_symbols);
+    late.leave_session();
+
+    // 5. Host saves & .xlsx roundtrip preserves all metadata + guest delegated receipt clears dirty!
+    host.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host save clears guest dirty flags",
+        |p| !p[0].wb.dirty && p[0].tasks.saving.is_none() && !p[1].wb.dirty,
+    );
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).freeze, Some((2, 1)));
+    assert_eq!(reopened.sheet(0).page.print_area, Some((0, 0, 3, 0)));
+    assert_eq!(reopened.sheet(0).page.row_breaks, vec![5]);
+    assert_eq!(reopened.sheet(0).row_levels.get(&1), Some(&1));
+    assert!(!reopened.sheet(0).outline_summary_below);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_protection_ranges_wb_protection_clear_open_password_and_security() {
+    let env = crate::test_env::TestEnv::new("b1-protection-security");
+    let path = env.path("sec.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(1.0));
+    let enc = sheetcore::crypto::EncryptionSettings::new("open123");
+    wb.encryption = Some(enc.clone());
+    wb.source_encryption = Some(enc.clone());
+    wb.dirty = false;
+
+    let (mut host, mut guest, _port) = connect_room(wb, "sec.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+    guest.wb.encryption = Some(enc.clone());
+    guest.wb.source_encryption = Some(enc);
+
+    // 1. Guest protects sheet with password + password-protected range "AreaA"!
+    let prot = SheetProtection::new_with_password("s3cr3t");
+    let range = ProtectedRange::new("AreaA", vec![(0, 0, 1, 0)], "rng1");
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "保护工作表",
+            SheetMetaKind::SheetProtection {
+                before: None,
+                after: Some(Box::new(prot.clone())),
+                before_ranges: Vec::new(),
+                after_ranges: vec![range.clone()],
+                password: None,
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest SheetProtection & ProtectedRange sync to host",
+        |p| {
+            p[0].wb.sheet(0).protection.as_ref() == Some(&prot)
+                && p[0].wb.sheet(0).protected_ranges == vec![range.clone()]
+        },
+    );
+
+    // 2. A4-app: End-to-end TCP unlock for password-protected range "AreaA" (A1:A2):
+    //    - wrong-password RangeUnlockReq is rejected by host;
+    //    - valid RangeUnlockReq grants per-peer host authorization;
+    //    - guest cell edit inside A1:A2 converges live on BOTH host & guest;
+    //    - guest cell edit outside A1:A2 (C1) is rejected & reverted by host!
+    let sh_id = guest.wb.sheet(0).identity;
+    assert!(!guest.range_edit_allowed(sh_id, &range));
+    assert!(guest.request_protected_range_unlock(0, "AreaA", "BAD-PW").is_err());
+    assert!(
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .request_range_unlock(0, "AreaA".into(), "FORGED-PW".into())
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host rejects wrong-password RangeUnlockReq",
+        |p| p[1].status.contains("不正确") || p[1].status.contains("拒绝"),
+    );
+    assert!(!guest.range_edit_allowed(sh_id, &range));
+    assert!(host.doc.collab.peer_range_grants.is_empty());
+
+    assert_eq!(
+        guest
+            .request_protected_range_unlock(0, "AreaA", "rng1")
+            .expect("guest requests AreaA unlock"),
+        false
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host verifies RangeUnlockReq and grants guest per-peer AreaA access",
+        |p| {
+            p[1].range_edit_allowed(sh_id, &range)
+                && !p[0].doc.collab.peer_range_grants.is_empty()
+        },
+    );
+    // Guest edits cell A1 (0, 0) inside unlocked AreaA via real UI edit flow -> converges on host & guest!
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("777".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest acquires edit lock on unlocked AreaA cell A1",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(guest.commit_edit(None));
+    guest.drain_collab_outbox_all();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest edit inside unlocked AreaA converges on host",
+        |p| {
+            p[0].wb.sheet(0).value(0, 0) == Value::Number(777.0)
+                && p[1].wb.sheet(0).value(0, 0) == Value::Number(777.0)
+        },
+    );
+    // Guest attempts forged write to locked cell C1 (0, 2) outside AreaA -> host rejects & reverts!
+    let forged_op = guest
+        .doc
+        .collab
+        .peer
+        .as_mut()
+        .unwrap()
+        .local_set(0, 0, 2, &cell_num(999.0));
+    guest.wb.sheets[0].set(0, 2, cell_num(999.0));
+    guest.net.as_ref().unwrap().broadcast_ops(vec![forged_op]);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host rejects and reverts guest write outside unlocked AreaA",
+        |p| {
+            p[0].wb.sheet(0).value(0, 2) == Value::Empty
+                && p[1].wb.sheet(0).value(0, 2) == Value::Empty
+                && p[0].status.contains("拦截")
+        },
+    );
+
+    // 3. SECURITY: Forged guest SheetProtection unprotect with WRONG password MUST be rejected by host!
+    let forged = SheetMetaKind::SheetProtection {
+        before: Some(Box::new(prot.clone())),
+        after: None,
+        before_ranges: vec![range.clone()],
+        after_ranges: vec![range.clone()],
+        password: Some("WRONG-PW".into()),
+    };
+    assert!(guest.net.as_ref().unwrap().broadcast_sheet_meta(0, forged));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host rejects forged unprotect and notifies guest",
+        |p| p[1].status.contains("恢复主持人"),
+    );
+    assert_eq!(
+        host.wb.sheet(0).protection.as_ref(),
+        Some(&prot),
+        "host protection MUST remain intact after forged wrong-password unprotect"
+    );
+    assert_eq!(guest.wb.sheet(0).protection.as_ref(), Some(&prot));
+
+    // 4. Legitimate guest unprotect with CORRECT password succeeds, syncs, and clears stale range_grants!
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "撤销工作表保护",
+            SheetMetaKind::SheetProtection {
+                before: Some(Box::new(prot.clone())),
+                after: None,
+                before_ranges: vec![range.clone()],
+                after_ranges: vec![range.clone()],
+                password: Some("s3cr3t".into()),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "legitimate guest unprotect syncs to host",
+        |p| p[0].wb.sheet(0).protection.is_none() && p[1].wb.sheet(0).protection.is_none(),
+    );
+    assert!(
+        guest.doc.analysis.range_grants.is_empty(),
+        "stale range_grants must be cleared when protection changes"
+    );
+    assert!(
+        host.doc.collab.peer_range_grants.is_empty(),
+        "host peer_range_grants must be cleared when sheet protection changes"
+    );
+
+    // 5. WorkbookProtection set & unset with password verification!
+    let wb_prot = WorkbookProtection::new_with_password("wbpw", true, false);
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "保护工作簿结构",
+            SheetMetaKind::WorkbookProtection {
+                before: None,
+                after: Some(Box::new(wb_prot.clone())),
+                password: None,
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest WorkbookProtection syncs to host",
+        |p| p[0].wb.protection.as_ref() == Some(&wb_prot),
+    );
+    assert!(
+        guest
+            .commit_peer_eq_meta(
+                0,
+                "撤销工作簿保护",
+                SheetMetaKind::WorkbookProtection {
+                    before: Some(Box::new(wb_prot.clone())),
+                    after: None,
+                    password: Some("bad".into()),
+                },
+            )
+            .is_err()
+    );
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "撤销工作簿保护",
+            SheetMetaKind::WorkbookProtection {
+                before: Some(Box::new(wb_prot)),
+                after: None,
+                password: Some("wbpw".into()),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest WorkbookProtection removal syncs to host",
+        |p| p[0].wb.protection.is_none() && p[1].wb.protection.is_none(),
+    );
+
+    // 6. A6 ClearOpenPassword: forged wrong password fails & does not leave guest stuck silently;
+    //    correct password clears both host & guest; stale repeat echoes redacted clear without disconnect!
+    guest.status = "已向主持人发送取消打开密码请求…".into();
+    assert!(
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .broadcast_sheet_meta(0, SheetMetaKind::ClearOpenPassword { password: "nope".into() })
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "forged ClearOpenPassword triggers host resync feedback and guest recovers cleanly",
+        |p| {
+            p[0].wb.encryption.is_some()
+                && p[1].status != "已向主持人发送取消打开密码请求…"
+                && p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].net.as_ref().is_some_and(|n| n.is_live())
+        },
+    );
+    assert!(
+        host.wb.encryption.is_some(),
+        "forged ClearOpenPassword must NOT clear host encryption"
+    );
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "取消打开密码",
+            SheetMetaKind::ClearOpenPassword {
+                password: "open123".into(),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "legitimate ClearOpenPassword clears encryption on host & guest",
+        |p| p[0].wb.encryption.is_none() && p[1].wb.encryption.is_none(),
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "host receipt must cover protection & open-password clear: dirty={}, only_shared={}, doc_gen={}, shared_gen={:?}, wb_prot_dirty={}, synced_wb_prot={:?}, enc={:?}, src_enc={:?}, cleared={:?}, prot_dirty={}, pr_dirty={}, sm={:?}",
+        guest.wb.dirty,
+        guest.only_shared_cell_edits(),
+        guest.doc_gen,
+        guest.doc.collab.shared_cell_generation,
+        guest.wb.protection_dirty,
+        guest.doc.collab.synced_wb_protection.is_some(),
+        guest.wb.encryption.is_some(),
+        guest.wb.source_encryption.is_some(),
+        guest.doc.collab.synced_open_password_cleared,
+        guest.wb.sheet(0).protect_dirty,
+        guest.wb.sheet(0).protected_ranges_dirty,
+        guest
+            .doc
+            .collab
+            .synced_structural_meta
+            .get(&(guest.doc_uid, guest.wb.sheet(0).identity)),
+    );
+    // Stale ClearOpenPassword when host encryption is already None echoes redacted clear cleanly!
+    guest.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("stale"));
+    assert!(
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .broadcast_sheet_meta(0, SheetMetaKind::ClearOpenPassword { password: "stale".into() })
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "stale ClearOpenPassword converges guest to cleared without disconnect",
+        |p| p[1].wb.encryption.is_none(),
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_sparklines_tab_color_scenarios_ignored_errors_view_zoom_and_calc_settings() {
+    let env = crate::test_env::TestEnv::new("b1-remaining-meta");
+    let path = env.path("all-meta.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(10.0));
+    wb.sheets[0].set(0, 1, cell_num(20.0));
+    wb.sheets[0].set(0, 2, cell_num(30.0));
+    wb.sheets[0].set(1, 0, cell_formula("=A1+B1"));
+    sheetcore::formula::recalc_all(&mut wb);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+
+    let (mut host, mut guest, _port) = connect_room(loaded, "all-meta.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+    let ctx = egui::Context::default();
+
+    // 1. Zoom stays strictly local and NEVER dirties wb.dirty or sh.view_dirty!
+    assert!(!guest.wb.dirty && !guest.wb.sheet(0).view_dirty);
+    guest.set_zoom(1.5);
+    assert_eq!(guest.wb.sheet(0).zoom_scale, 150);
+    assert!(!guest.wb.dirty, "local zoom must NOT dirty wb.dirty");
+    assert!(!guest.wb.sheet(0).view_dirty, "local zoom must NOT set view_dirty");
+    assert_eq!(host.wb.sheet(0).zoom_scale, 100);
+
+    // 2. SheetView (`ShowGridlines` / `ShowHeadings`) syncs live!
+    guest.ribbon_action("ShowGridlines", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest ShowGridlines syncs to host",
+        |p| !p[0].wb.sheet(0).show_gridlines && !p[0].doc.view.show_gridlines,
+    );
+    guest.ribbon_action("ShowHeadings", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest ShowHeadings syncs to host",
+        |p| !p[0].wb.sheet(0).show_headings && !p[0].doc.view.show_headings,
+    );
+
+    // 3. Sparklines sync live + undo/redo!
+    let sp = sheetcore::sparkline::Sparkline {
+        r: 2,
+        c: 0,
+        rect: (0, 0, 0, 2),
+        ..Default::default()
+    };
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "创建迷你图",
+            SheetMetaKind::Sparklines {
+                before: Vec::new(),
+                after: vec![sp.clone()],
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Sparklines sync to host",
+        |p| p[0].wb.sheet(0).sparklines == vec![sp.clone()],
+    );
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Sparklines undo syncs to host",
+        |p| p[0].wb.sheet(0).sparklines.is_empty(),
+    );
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Sparklines redo syncs to host",
+        |p| p[0].wb.sheet(0).sparklines == vec![sp.clone()],
+    );
+
+    // 4. TabColor via ctx_menu_ops syncs live!
+    ctx_menu_ops::run_ctx_menu_action(&mut guest, ctx_menu_ops::CtxAct::TabColor(Some([12, 140, 80])), 0, &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest TabColor syncs to host",
+        |p| p[0].wb.sheet(0).tab_color == Some([12, 140, 80]),
+    );
+
+    // 5. Scenarios sync live & keep host_receipt_covers_workbook true!
+    let sc = sheetcore::scenarios::capture(guest.wb.sheet(0), "基准", "", (0, 0, 0, 1)).unwrap();
+    let before_sc = guest.wb.capture_scenario_state(0).unwrap();
+    let after_sc = ScenarioState::from_parts(&[sc], &guest.wb.sheet(0).scenario_settings);
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "保存方案",
+            SheetMetaKind::Scenarios {
+                before: Box::new(before_sc),
+                after: Box::new(after_sc),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Scenarios sync to host",
+        |p| p[0].wb.sheet(0).scenarios.len() == 1 && p[0].wb.sheet(0).scenarios[0].name == "基准",
+    );
+
+    // 6. IgnoredErrors sync live!
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "忽略错误",
+            SheetMetaKind::IgnoredErrors(vec![(1, 0, true)]),
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest IgnoredErrors sync to host",
+        |p| p[0].wb.sheet(0).ignored_errors.contains(&(1, 0)),
+    );
+
+    // 7. WorkbookCalcSettings (`CalcManual` / `CalcAuto` / `CalcSettings`) sync live!
+    guest.ribbon_action("CalcManual", &ctx);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest CalcManual syncs to host",
+        |p| p[0].wb.calc_manual && p[0].doc.calc.manual_calc,
+    );
+    let before_calc = guest.wb.capture_calc_settings();
+    let after_calc = CalcSettings {
+        calc_manual: false,
+        calc_iterate: true,
+        calc_max_iterations: 200,
+        calc_max_change: 0.0005,
+        precision_as_displayed: true,
+        date_1904: true,
+    };
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "更改计算设置",
+            SheetMetaKind::CalcSettings {
+                before: Box::new(before_calc),
+                after: Box::new(after_calc.clone()),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest CalcSettings sync to host",
+        |p| p[0].wb.capture_calc_settings() == after_calc && !p[0].doc.calc.manual_calc,
+    );
+
+    // 8. Delegated save coverage holds across ALL newly synced metadata and clears all dirty flags!
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "guest host_receipt_covers_workbook MUST be true after syncing all Batch 1 metadata"
+    );
+    host.save(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host save clears all dirty flags on guest",
+        |p| !p[0].wb.dirty && p[0].tasks.saving.is_none() && !p[1].wb.dirty,
+    );
+    let gsh = guest.wb.sheet(0);
+    assert!(
+        !gsh.sparklines_dirty
+            && !gsh.tab_color_dirty
+            && !gsh.scenarios_dirty
+            && !gsh.ignored_errors_dirty
+            && !gsh.view_dirty
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_guest_audit_opt_in_and_strict_upgrade_over_tcp() {
+    let env = crate::test_env::TestEnv::new("b1-guest-audit");
+    let path = env.path("audit.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(42.0));
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+
+    let (mut host, mut guest, _port) = connect_room(loaded, "audit.xlsx", None);
+    host.wb.path = Some(path);
+    assert!(host.wb.audit.log.is_none() && guest.wb.audit.log.is_none());
+
+    // 1. Guest requests normal edit audit -> host enables & broadcasts AuditSync -> guest converges!
+    guest.opt_in_audit_for_current_workbook(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        10_000,
+        "guest audit opt-in converges on host & guest via AuditSync",
+        |p| {
+            p[0].wb.audit.log.as_ref().is_some_and(|l| !l.is_strict_tamper_alert())
+                && p[1].wb.audit.log.as_ref().is_some_and(|l| !l.is_strict_tamper_alert())
+        },
+    );
+
+    // 2. Guest requests strict upgrade -> host signs strict commit & broadcasts AuditSync -> guest converges!
+    guest.upgrade_audit_to_strict_for_current_workbook();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        10_000,
+        "guest strict audit upgrade converges on host & guest via AuditSync",
+        |p| {
+            p[0].wb.audit.log.as_ref().is_some_and(|l| l.is_strict_tamper_alert())
+                && p[1].wb.audit.log.as_ref().is_some_and(|l| l.is_strict_tamper_alert())
+        },
+    );
+    guest.leave_session();
+    host.leave_session();
+
+    // 3. Host rejects guest audit request on unsupported .xls format with AuditModeRejected.
+    let mut xls_wb = Workbook::new_blank();
+    xls_wb.path = Some(env.path("legacy.xls"));
+    let (mut host2, mut guest2, _port2) = connect_room(xls_wb, "legacy.xls", None);
+    guest2.opt_in_audit_for_current_workbook(false);
+    poll_until(
+        &mut [&mut host2, &mut guest2],
+        8000,
+        "host rejects .xls audit opt-in via AuditModeRejected",
+        |p| p[1].status.contains(".xlsx") || p[1].status.contains("不支持"),
+    );
+    assert!(host2.wb.audit.log.is_none() && guest2.wb.audit.log.is_none());
+    guest2.leave_session();
+    host2.leave_session();
+}
+
+#[test]
+fn b1_invite_code_guest_request_host_save_saved_and_untitled() {
+    let env = crate::test_env::TestEnv::new("b1-invite-save-req");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(10.0));
+    wb.dirty = false;
+
+    // 1. Untitled/unsaved host workbook: invite-code guest request_host_save receives clear SaveRejected!
+    let (mut host, mut guest, _port) = connect_room(wb, "未命名", None);
+    assert!(host.wb.path.is_none() && guest.wb.path.is_none());
+    assert!(!guest.shared_source_requires_host(), "invite guest retains local Save As");
+    assert!(guest.request_host_save());
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "untitled host rejects guest SaveReq with clear status",
+        |p| {
+            p[1].doc.collab.delegated_save_pending.is_none()
+                && p[1].status.contains("尚未保存")
+        },
+    );
+
+    // 2. Host saves to disk path; guest edits cell and clicks Request Host Save -> host saves & guest receives Saved!
+    let host_path = env.path("shared-host.xlsx");
+    sheetcore::xlsx::save_atomic(&host_path, &host.wb).unwrap();
+    host.wb.path = Some(host_path.clone());
+
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("999".into()));
+    assert!(guest.commit_edit(None));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest cell edit reaches host",
+        |p| p[0].wb.sheet(0).value(0, 1) == Value::Number(999.0),
+    );
+    assert!(guest.wb.dirty);
+    assert!(guest.request_host_save());
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host saves workbook and guest clears dirty on Saved receipt",
+        |p| {
+            !p[0].wb.dirty
+                && p[0].tasks.saving.is_none()
+                && !p[1].wb.dirty
+                && p[1].doc.collab.delegated_save_pending.is_none()
+                && p[1].status.contains("主持人已保存")
+        },
+    );
+    let reopened = sheetcore::xlsx::load(&host_path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(999.0));
+
+    // 3. If guest has an unsynced local edit, request_host_save refuses cleanly and keeps wb.dirty = true!
+    guest.wb.sheet_mut(0).tables_dirty = true;
+    guest.wb.dirty = true;
+    assert!(!guest.host_receipt_covers_workbook());
+    assert!(!guest.request_host_save());
+    assert!(guest.wb.dirty);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
+    let _env = crate::test_env::TestEnv::new("b1-gen6-gen5-interop");
+    let mut wb = Workbook::new_blank();
+    wb.dirty = false;
+    let (mut host, mut guest6, port) = connect_room(wb, "interop.xlsx", None);
+
+    let handshake_gen5 = move |site: u32| -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive("b1pw", &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        let gen5 = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+        let hello = json!({
+            "t": "Hello", "site": site, "name": format!("Gen5Peer{site}"), "doc": "interop.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g5-{site}"),
+            "protocol_gen": gen5,
+            "min_protocol_gen": gen5 - 1,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let resp: serde_json::Value =
+            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+        (stream, sess, resp)
+    };
+
+    let wait_hs = |host: &mut SheetApp,
+                   guest6: &mut SheetApp,
+                   jh: std::thread::JoinHandle<(std::net::TcpStream, sheetcore::wire::Session, serde_json::Value)>| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !jh.is_finished() {
+            host.poll_net();
+            guest6.poll_net();
+            assert!(Instant::now() < deadline, "handshake timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        jh.join().unwrap()
+    };
+
+    // 1. Gen 5 peer joins cleanly before any Gen 6 peer-eq metadata commits.
+    let (gen5_stream, _gen5_sess, welcome) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake_gen5(3)));
+    assert_eq!(welcome["t"], "Welcome", "Gen 5 peer should join: {welcome}");
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "host sees Gen 5 peer online and gates peer_eq_meta",
+        |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
+    );
+
+    // 2. While Gen 5 peer is online:
+    //    - Host cannot commit Gen 6 TabColor (blocked cleanly with upgrade guidance);
+    //    - Guest's Gen 6 TabColor is rolled back by host!
+    //    - Gen 5 Freeze STILL succeeds!
+    let host_err = host
+        .commit_peer_eq_meta(
+            0,
+            "标签颜色",
+            SheetMetaKind::TabColor {
+                before: None,
+                after: Some([200, 10, 10]),
+            },
+        )
+        .unwrap_err();
+    assert!(host_err.contains("升级"), "expected upgrade guidance: {host_err}");
+    guest6
+        .commit_peer_eq_meta(
+            0,
+            "标签颜色",
+            SheetMetaKind::TabColor {
+                before: None,
+                after: Some([10, 200, 10]),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "host rolls back guest TabColor while Gen 5 peer online",
+        |p| p[0].wb.sheet(0).tab_color.is_none() && p[1].wb.sheet(0).tab_color.is_none(),
+    );
+    host.commit_peer_eq_meta(0, "冻结", SheetMetaKind::Freeze(Some((1, 0))))
+        .expect("Gen 5 Freeze must remain allowed with Gen 5 peer online");
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "Freeze syncs even with Gen 5 peer online",
+        |p| p[1].wb.sheet(0).freeze == Some((1, 0)),
+    );
+
+    // 3. Gen 5 peer leaves -> Gen 6 peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
+    drop(gen5_stream);
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "host re-enables peer_eq_meta after Gen 5 peer leaves",
+        |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
+    );
+    let before_out = OutlineState::capture(guest6.wb.sheet(0));
+    let mut after_out = before_out.clone();
+    after_out.row_levels.push((1, 1));
+    guest6
+        .commit_peer_eq_meta(
+            0,
+            "组合行",
+            SheetMetaKind::Outline {
+                before: Box::new(before_out),
+                after: Box::new(after_out),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "guest Outline commits after Gen 5 peer leaves",
+        |p| p[0].wb.sheet(0).row_levels.get(&1) == Some(&1),
+    );
+
+    // 4. Late/rejoining Gen 5 peer is now cleanly denied with upgrade guidance!
+    let (_late_s, _late_sess, denied) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake_gen5(4)));
+    assert_eq!(denied["t"], "Denied", "late Gen 5 peer must be denied: {denied}");
+    assert!(
+        denied["reason"].as_str().unwrap_or("").contains("升级"),
+        "expected upgrade guidance for late Gen 5 peer: {denied}"
+    );
+
+    guest6.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta() {
+    let env = crate::test_env::TestEnv::new("b1-audit-a2-a3-a5");
+    let path = env.path("audit-guards.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, cell_num(42.0));
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let (mut host, mut guest, _port) = connect_room(loaded, "audit-guards.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+
+    // 1. A2: Oversize/unsendable Gen 6 meta MUST fail BEFORE local mutation, undo push, or dirtying!
+    let depth_before = guest.undo.depth();
+    let page_before = guest.wb.sheet(0).page.clone();
+    let mut oversize_page = page_before.clone();
+    oversize_page.header = "H".repeat(sheetcore::sync::MAX_THREAD_ENTRY_TEXT_BYTES + 1);
+    let err = guest
+        .commit_peer_eq_meta(
+            0,
+            "超大页眉",
+            SheetMetaKind::PageSetup {
+                before: Box::new(page_before.clone()),
+                after: Box::new(oversize_page),
+            },
+        )
+        .expect_err("oversize PageSetup must be rejected before mutating");
+    assert!(err.contains("上限") || err.contains("限制") || err.contains("取消"), "{err}");
+    assert_eq!(guest.wb.sheet(0).page, page_before);
+    assert!(!guest.wb.sheet(0).page_dirty);
+    assert!(!guest.wb.dirty);
+    assert_eq!(guest.undo.depth(), depth_before);
+    assert!(guest.host_receipt_covers_workbook());
+
+    // 2. A3: Synced Outline edit MUST NOT mask a prior unsynced local layout_dirty change!
+    guest.wb.sheets[0].cols.set(0, 222.0);
+    guest.wb.sheets[0].layout_dirty = true;
+    guest.wb.dirty = true;
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "unsynced local col-width must make host_receipt_covers_workbook false"
+    );
+    let before_out = OutlineState::capture(guest.wb.sheet(0));
+    let mut after_out = before_out.clone();
+    after_out.row_levels.push((2, 1));
+    guest
+        .commit_peer_eq_meta(
+            0,
+            "组合行",
+            SheetMetaKind::Outline {
+                before: Box::new(before_out),
+                after: Box::new(after_out),
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest Outline syncs to host",
+        |p| p[0].wb.sheet(0).row_levels.get(&2) == Some(&1),
+    );
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "Outline sync must NEVER overwrite synced_layout_revs and mask prior unsynced col-width!"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+
+    // 3. A5: CollabOutbox sheet-tab insert/delete/reorder MUST keep workbook-level metas pinned at sheet 0!
+    let mut outbox = crate::collab_outbox::CollabOutbox::new();
+    let blank_wb = Workbook::new_blank();
+    let calc_before = Box::new(CalcSettings::capture(&blank_wb));
+    let mut calc_after = CalcSettings::capture(&blank_wb);
+    calc_after.calc_manual = true;
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::CalcSettings {
+            before: calc_before,
+            after: Box::new(calc_after),
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::WorkbookProtection {
+            before: None,
+            after: None,
+            password: None,
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::ClearOpenPassword {
+            password: "pw".into(),
+        },
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "s1",
+        0,
+        SheetMetaKind::TabColor {
+            before: None,
+            after: Some([10, 20, 30]),
+        },
+    );
+    let pre = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+    let pre_after_ins = vec![
+        "Inserted".to_string(),
+        "Sheet1".to_string(),
+        "Sheet2".to_string(),
+    ];
+    let ins_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre.clone(),
+        after_sheets: pre_after_ins.clone(),
+        ops: vec![sheetcore::tx::SheetTabOp::Insert {
+            index: 0,
+            sheet: Box::new(sheetcore::room_tx::PortableNewSheet::blank("Inserted")),
+        }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre, &ins_patch, true);
+    let del_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre_after_ins.clone(),
+        after_sheets: pre.clone(),
+        ops: vec![sheetcore::tx::SheetTabOp::Delete {
+            index: 0,
+            name: "Inserted".into(),
+        }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre_after_ins, &del_patch, true);
+    let reorder_patch = sheetcore::tx::SheetTabPatch {
+        base_sheets: pre.clone(),
+        after_sheets: vec!["Sheet2".to_string(), "Sheet1".to_string()],
+        ops: vec![sheetcore::tx::SheetTabOp::Move { from: 0, to: 1 }],
+    };
+    outbox.remap_sheet_tab(1, "s1", &pre, &reorder_patch, true);
+
+    let mut drained = Vec::new();
+    outbox.drain_matching(1, "s1", None, |payload| {
+        if let crate::collab_outbox::OutboxPayload::SheetMeta { sheet, kind } = payload {
+            drained.push((sheet, kind));
+        }
+        Ok(())
+    });
+    assert_eq!(drained.len(), 4, "no workbook-level meta may be deleted on sheet 0 delete");
+    assert_eq!(drained[0].0, 0, "CalcSettings must remain pinned at sheet 0");
+    assert_eq!(drained[1].0, 0, "WorkbookProtection must remain pinned at sheet 0");
+    assert_eq!(drained[2].0, 0, "ClearOpenPassword must remain pinned at sheet 0");
+    assert_eq!(drained[3].0, 1, "sheet-level TabColor must still remap with sheet Move 0 -> 1");
+}

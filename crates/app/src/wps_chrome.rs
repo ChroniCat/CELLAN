@@ -340,6 +340,8 @@ enum FileMenuAction {
     PruneRecent,
     Save,
     SaveAs,
+    BackupCenter,
+    BackupNow,
     PrintPreview,
     ExportPdf,
     ExportCleanCopy,
@@ -1112,7 +1114,7 @@ impl SheetApp {
         let mut sub_anchor_y = pos.y + 42.0;
 
         let has_resign = self.wb.document_signature_source.is_some();
-        let item_count = if has_resign { 20usize } else { 19usize };
+        let item_count = if has_resign { 23usize } else { 22usize };
         let (k_down, k_up, k_right, k_left, k_enter) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
@@ -1263,6 +1265,22 @@ impl SheetApp {
                         }
                         let r_sa = row(ui, Icon::SaveAs, crate::i18n::pick("另存为…", "Save As…"), "F12", false, false);
                         emit(&r_sa, cur_i, FileMenuAction::SaveAs);
+                        cur_i += 1;
+                        let orphan_cnt = self.app.recovery_orphans.len();
+                        let bc_lbl = if orphan_cnt > 0 {
+                            if crate::i18n::is_en() {
+                                format!("Backup Center ({orphan_cnt} to recover)…")
+                            } else {
+                                format!("本地备份中心（待恢复 {orphan_cnt}）…")
+                            }
+                        } else {
+                            crate::i18n::pick("本地备份中心…", "Backup Center…").to_string()
+                        };
+                        let r_bc = row(ui, Icon::Revision, &bc_lbl, "", false, false);
+                        emit(&r_bc, cur_i, FileMenuAction::BackupCenter);
+                        cur_i += 1;
+                        let r_bn = row(ui, Icon::Save, crate::i18n::pick("立即备份", "Back Up Now"), "", false, false);
+                        emit(&r_bn, cur_i, FileMenuAction::BackupNow);
                         cur_i += 1;
 
                         menu_sep_line(ui);
@@ -1523,6 +1541,8 @@ impl SheetApp {
                 }
                 FileMenuAction::Save => self.save(false),
                 FileMenuAction::SaveAs => self.save(true),
+                FileMenuAction::BackupCenter => self.open_backup_center(None),
+                FileMenuAction::BackupNow => self.trigger_manual_backup_now(String::new()),
                 FileMenuAction::PrintPreview => {
                     self.dialogs.page_setup.preview_page = 0;
                     self.dialogs.page_setup.print_preview = true;
@@ -1945,7 +1965,7 @@ impl SheetApp {
                     });
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
                     let can_drag = !vis_items.is_empty()
-                        && !self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                        && !self.can_switch_target_for_formula_ref()
                         && self.editor.wiz_pick.is_none();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
                         (
@@ -2894,7 +2914,7 @@ impl SheetApp {
                                 }
                                 if resp.clicked() {
                                     let (ctrl, shift) = ui.input(|ip| (ip.modifiers.command, ip.modifiers.shift));
-                                    if (!ctrl && !shift) || self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
+                                    if (!ctrl && !shift) || self.can_switch_target_for_formula_ref() {
                                         self.activate_sheet_tab(i);
                                     } else if !self.finish_pending_edit() {
                                         continue;

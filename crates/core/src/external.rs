@@ -9,7 +9,7 @@
 
 use crate::model::{Cell, Sheet, Value};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// 本地 CSV/TSV：路径、分隔符、首行是否表头
     Csv { path: String, delim: char, header: bool },
@@ -20,7 +20,7 @@ pub enum Kind {
 }
 
 /// CSV 的持久化配置：编码与“按文本保留”的列（00123、18 位账号）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CsvOpts {
     /// None = 自动（BOM → UTF-8 → GB18030）
     pub encoding: Option<crate::csv::Encoding>,
@@ -36,7 +36,7 @@ impl Default for CsvOpts {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub name: String,
     pub kind: Kind,

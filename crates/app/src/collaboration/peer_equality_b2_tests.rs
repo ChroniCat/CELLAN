@@ -1,0 +1,1317 @@
+//! Comprehensive multi-peer TCP room tests for Batch 2 of CELLAN Full Peer Equality
+//! (Host == Guest) in Protocol Gen 6 (`PROTOCOL_GEN_CURRENT = 6`, `MIN_SUPPORTED = 5`):
+//! - Full Collaborative Excel Tables (`RoomTxPatch::Table`):
+//!   - `make_table` (host + guest equal, concurrent non-overlapping `Table{n}` canonicalization)
+//!   - `apply_table_theme` (atomic create+theme+cell styles & re-theme + Undo/Redo + `.xlsx` roundtrip)
+//!   - `toggle_totals_row` & `set_table_totals_fn` (atomic enable+set-fn when totals OFF)
+//!   - `rename_table_column` via header edit (atomic header + `columns` + cross-sheet structured refs + `header_row == false` guard)
+//!   - `TableToRange` via ribbon action (atomic structured-ref expansion across sheets + table removal + Undo/Redo)
+//!   - Protection / active lease fencing / LWW undo ownership guard / `synced_tables` delegated-save coverage
+//! - Batched Multi-Interval Discontiguous Row Delete (`RoomTxPatch::DeleteRowIntervals`):
+//!   - AutoFilter visible-row multi-interval delete (`delete_rows_range`) for Guest == Host
+//!   - Multi-interval blank row delete (`delete_blank_rows`) for Guest == Host
+//!   - Active lease fencing, `ProtOp::DeleteRows`, `coord_ack_seq`, delegated-save coverage
+//!   - `CollabOutbox` multi-interval coordinate rebasing & offline 1-step Undo/Redo
+//! - Gen 6 <-> Gen 5 interop gating & late Gen 5 denial + late Gen 6 overlay catch-up
+//! - Final zero-host-only functional restriction sweep.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::json;
+use sheetcore::model::{Cell, Sheet, Value, Workbook};
+use sheetcore::protection::SheetProtection;
+use sheetcore::sync::{Op, Peer, SheetMetaKind};
+
+use crate::{SheetApp, net};
+
+fn cell_text(s: &str) -> Cell {
+    Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    }
+}
+
+fn cell_num(n: f64) -> Cell {
+    Cell {
+        value: Value::Number(n),
+        formula: None,
+    }
+}
+
+fn cell_formula(f: &str) -> Cell {
+    Cell {
+        value: Value::Empty,
+        formula: Some(f.into()),
+    }
+}
+
+fn make_app(wb: Workbook, name: &str) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.my_name = name.into();
+    app.wb = wb;
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.recalc_all_and_deps_adaptive();
+    app
+}
+
+fn poll_until(
+    peers: &mut [&mut SheetApp],
+    timeout_ms: u64,
+    label: &str,
+    pred: impl Fn(&[&mut SheetApp]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        for p in peers.iter_mut() {
+            p.poll_net();
+            p.poll_audit_async();
+            crate::doc_io::save::poll_save(*p);
+        }
+        if pred(peers) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {label}; statuses={:?}",
+            peers.iter().map(|p| p.status.as_str()).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+fn connect_room(
+    wb: Workbook,
+    doc_title: &str,
+    guest_shared_path: Option<std::path::PathBuf>,
+) -> (SheetApp, SheetApp, u16) {
+    let mut host = make_app(wb, "Host");
+    let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b2pw");
+    let mut host_peer = Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+    host.undo.begin_host_history(1);
+
+    let guest_wb = if let Some(p) = guest_shared_path.as_ref().filter(|p| p.exists()) {
+        sheetcore::xlsx::load(p).unwrap_or_else(|_| Workbook::new_blank())
+    } else {
+        Workbook::new_blank()
+    };
+    let mut guest = make_app(guest_wb, "Guest");
+    if let Some(p) = guest_shared_path {
+        guest.wb.path = Some(p.clone());
+        guest.doc.collab.shared_client_source = Some((guest.doc_uid, p));
+    }
+    guest.net = Some(
+        net::join(
+            2,
+            "Guest".into(),
+            doc_title.into(),
+            &format!("127.0.0.1:{port}"),
+            "b2pw".into(),
+        )
+        .expect("guest join"),
+    );
+    guest.doc.collab.peer = Some(Peer::new(2));
+    guest.doc.collab.in_snapshot = true;
+    guest.undo.set_site(2);
+
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins room and completes initial snapshot",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    (host, guest, port)
+}
+
+fn handshake_gen5(
+    port: u16,
+    doc_title: &str,
+    site: u32,
+) -> (std::net::TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut w = stream.try_clone().unwrap();
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let mut ch_line = String::new();
+    r.read_line(&mut ch_line).unwrap();
+    let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+    let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+    let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+    let rk = sheetcore::wire::RoomKey::derive("b2pw", &room_salt);
+    let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+    let gen5 = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+    let hello = json!({
+        "t": "Hello", "site": site, "name": format!("Gen5Peer{site}"), "doc": doc_title,
+        "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("g5-b2-{site}"),
+        "protocol_gen": gen5,
+        "min_protocol_gen": gen5 - 1,
+        "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+        "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+        "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+        "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+        "binary_v3": false, "compact_v3": false
+    });
+    let mut sealed = sess.seal(&hello.to_string());
+    sealed.push('\n');
+    w.write_all(sealed.as_bytes()).unwrap();
+    w.flush().unwrap();
+    let mut resp_line = String::new();
+    r.read_line(&mut resp_line).unwrap();
+    let resp: serde_json::Value =
+        serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+    (stream, sess, resp)
+}
+
+#[test]
+fn b2_guest_and_host_table_create_concurrent_canonicalize_theme_and_undo_redo() {
+    let env = crate::test_env::TestEnv::new("b2-table-create-theme");
+    let path = env.path("tables-theme.xlsx");
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // Region 1: A1:B3 (guest create)
+        sh.set(0, 0, cell_text("项目"));
+        sh.set(0, 1, cell_text("金额"));
+        sh.set(1, 0, cell_text("差旅"));
+        sh.set(1, 1, cell_num(100.0));
+        sh.set(2, 0, cell_text("餐饮"));
+        sh.set(2, 1, cell_num(200.0));
+        // Region 2: D1:E3 (host concurrent create)
+        sh.set(0, 3, cell_text("部门"));
+        sh.set(0, 4, cell_text("预算"));
+        sh.set(1, 3, cell_text("财务"));
+        sh.set(1, 4, cell_num(500.0));
+        sh.set(2, 3, cell_text("法务"));
+        sh.set(2, 4, cell_num(300.0));
+        // Region 3: G1:H3 (guest concurrent create)
+        sh.set(0, 6, cell_text("城市"));
+        sh.set(0, 7, cell_text("人数"));
+        sh.set(1, 6, cell_text("上海"));
+        sh.set(1, 7, cell_num(12.0));
+        sh.set(2, 6, cell_text("北京"));
+        sh.set(2, 7, cell_num(18.0));
+        // Region 4: J1:K3 (guest atomic apply_table_theme on non-table range)
+        sh.set(0, 9, cell_text("季度"));
+        sh.set(0, 10, cell_text("收入"));
+        sh.set(1, 9, cell_text("Q1"));
+        sh.set(1, 10, cell_num(1000.0));
+        sh.set(2, 9, cell_text("Q2"));
+        sh.set(2, 10, cell_num(1500.0));
+    }
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let (mut host, mut guest, _port) =
+        connect_room(loaded, "tables-theme.xlsx", Some(path.clone()));
+    host.wb.path = Some(path.clone());
+
+    // 1. Guest creates Table1 at A1:B3 -> syncs to Host & preserves delegated save coverage.
+    guest.sel = (0, 0);
+    guest.sel_end = (2, 1);
+    guest.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest make_table syncs Table1 to both peers",
+        |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
+    );
+    assert_eq!(host.wb.sheet(0).tables, guest.wb.sheet(0).tables);
+    assert_eq!(host.wb.sheet(0).tables[0].name, "Table1");
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "delegated save must cover RoomTxPatch::Table create"
+    );
+
+    // 2. Concurrent non-overlapping creates: Host creates Table2 at D1:E3 and commits it
+    //    BEFORE Guest polls Host's broadcast, so Guest's stale local state ALSO proposes Table2
+    //    at G1:H3 -> host canonical_forward rebases Guest's Table2 -> Table3 without collision!
+    host.sel = (0, 3);
+    host.sel_end = (2, 4);
+    host.make_table();
+    poll_until(
+        &mut [&mut host],
+        6000,
+        "host commits Table2 before guest sees it",
+        |p| p[0].wb.sheet(0).tables.len() == 2,
+    );
+    assert_eq!(
+        guest.wb.sheet(0).tables.len(),
+        1,
+        "guest still sees stale Table1-only view and will propose colliding name Table2"
+    );
+    guest.sel = (0, 6);
+    guest.sel_end = (2, 7);
+    guest.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host canonicalizes guest's stale Table2 -> Table3 and both peers converge on 3 tables",
+        |p| p[0].wb.sheet(0).tables.len() == 3 && p[1].wb.sheet(0).tables.len() == 3,
+    );
+    assert_eq!(host.wb.sheet(0).tables, guest.wb.sheet(0).tables);
+    let names: std::collections::HashSet<&str> = host
+        .wb
+        .sheet(0)
+        .tables
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 3, "table names must be unique: {names:?}");
+
+    // 3. Guest apply_table_theme on non-table J1:K3 -> ONE atomic create + theme + cell styles!
+    guest.sel = (0, 9);
+    guest.sel_end = (0, 9);
+    guest.apply_table_theme("TableThemeGreen");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest apply_table_theme atomically creates + themes J1:K3",
+        |p| p[0].wb.sheet(0).tables.len() == 4 && p[1].wb.sheet(0).tables.len() == 4,
+    );
+    assert_eq!(host.wb.sheet(0).tables, guest.wb.sheet(0).tables);
+    let green_tb = host.wb.sheet(0).tables.last().unwrap();
+    assert_eq!(green_tb.style_name, "TableStyleMedium7");
+    assert_eq!(green_tb.range, (0, 9, 2, 10));
+    let host_hdr_st = host.wb.styles.get(host.wb.sheet(0).style_of(0, 9));
+    let guest_hdr_st = guest.wb.styles.get(guest.wb.sheet(0).style_of(0, 9));
+    assert!(host_hdr_st.bold && host_hdr_st.fill.is_some());
+    assert_eq!(host_hdr_st, guest_hdr_st);
+
+    // 4. Guest 1-step Undo removes J1:K3 table + restores header style on BOTH peers; Redo restores!
+    guest.do_undo(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undo removes atomic themed table on both peers",
+        |p| p[0].wb.sheet(0).tables.len() == 3 && p[1].wb.sheet(0).tables.len() == 3,
+    );
+    assert!(!host.wb.styles.get(host.wb.sheet(0).style_of(0, 9)).bold);
+
+    guest.do_undo(true);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest redo restores atomic themed table on both peers",
+        |p| p[0].wb.sheet(0).tables.len() == 4 && p[1].wb.sheet(0).tables.len() == 4,
+    );
+    assert_eq!(
+        host.wb.sheet(0).tables[3].style_name,
+        "TableStyleMedium7"
+    );
+    assert!(host.wb.styles.get(host.wb.sheet(0).style_of(0, 9)).bold);
+
+    // 5. Guest re-themes existing Table1 to TableThemeNavy -> syncs + persists across .xlsx roundtrip.
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.apply_table_theme("TableThemeNavy");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest re-theme Table1 to TableStyleMedium9",
+        |p| {
+            p[0].wb.sheet(0).tables[0].style_name == "TableStyleMedium9"
+                && p[1].wb.sheet(0).tables[0].style_name == "TableStyleMedium9"
+        },
+    );
+    assert!(guest.host_receipt_covers_workbook());
+
+    let out_xlsx = env.path("tables-roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&out_xlsx, &host.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&out_xlsx).unwrap();
+    assert_eq!(reopened.sheet(0).tables.len(), 4);
+    assert_eq!(reopened.sheet(0).tables[0].style_name, "TableStyleMedium9");
+    assert_eq!(reopened.sheet(0).tables[3].style_name, "TableStyleMedium7");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b2_table_totals_row_totals_fn_rename_column_convert_to_range_cross_sheet_and_undo() {
+    let env = crate::test_env::TestEnv::new("b2-table-design-lifecycle");
+    let path = env.path("table-lifecycle.xlsx");
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, cell_text("Item"));
+        sh.set(0, 1, cell_text("Amount"));
+        sh.set(1, 0, cell_text("A"));
+        sh.set(1, 1, cell_num(10.0));
+        sh.set(2, 0, cell_text("B"));
+        sh.set(2, 1, cell_num(25.0));
+        // Headerless table at D1:E2 to verify header_row == false guard on cell edit
+        sh.set(0, 3, cell_text("Raw1"));
+        sh.set(0, 4, cell_num(1.0));
+        sh.set(1, 3, cell_text("Raw2"));
+        sh.set(1, 4, cell_num(2.0));
+        sh.tables.push(sheetcore::table::Table {
+            column_ids: vec![1, 2],
+            name: "NoHdr".into(),
+            display: "NoHdr".into(),
+            range: (0, 3, 1, 4),
+            columns: vec!["Col1".into(), "Col2".into()],
+            header_row: false,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: Default::default(),
+            filter: None,
+        });
+    }
+    let mut sh2 = Sheet::new("Summary");
+    sh2.set(0, 0, cell_formula("=SUM(Table1[Amount])"));
+    wb.sheets.push(sh2);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let (mut host, mut guest, _port) =
+        connect_room(loaded, "table-lifecycle.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+
+    // 1. Guest creates Table1 at A1:B3.
+    guest.sel = (0, 0);
+    guest.sel_end = (2, 1);
+    guest.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "Table1 created and Summary formula evaluates to 35",
+        |p| {
+            p[0].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[1].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[0].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+                && p[1].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+        },
+    );
+
+    // 2. Guest calls set_table_totals_fn("average") directly while totals_row == false
+    //    -> ONE atomic RoomTxPatch::Table enables totals row AND sets average (=17.5)!
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    guest.set_table_totals_fn("average");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "set_table_totals_fn atomically enables totals row + average on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| t.totals_row && t.range.2 == 3)
+                && p[1].wb.sheet(0).value(3, 1) == Value::Number(17.5)
+                && p[0].wb.sheet(0).value(3, 1) == Value::Number(17.5)
+        },
+    );
+    assert_eq!(host.wb.sheet(0).value(3, 0), Value::Text("总计".into()));
+    assert_eq!(
+        host.wb.sheet(0).formula_of(3, 1),
+        Some("=SUBTOTAL(101,B2:B3)")
+    );
+    // Verify LWW cell-op peer clock recorded under guest site (2).
+    assert_eq!(
+        host.doc
+            .collab
+            .peer
+            .as_ref()
+            .and_then(|p| p.cells.get(&(0, 3, 1)))
+            .map(|op| op.site),
+        Some(2),
+        "LWW peer watermark must attribute totals cell to guest site 2"
+    );
+
+    // 3. Guest toggles totals row OFF -> Undo restores -> Redo removes.
+    guest.toggle_totals_row("Table1");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "toggle_totals_row OFF syncs to both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| !t.totals_row && t.range.2 == 2)
+                && p[0].wb.sheet(0).get(3, 1).is_none()
+                && p[1].wb.sheet(0).get(3, 1).is_none()
+        },
+    );
+    guest.do_undo(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "undo restores totals row on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| t.totals_row)
+                && p[0].wb.sheet(0).value(3, 1) == Value::Number(17.5)
+        },
+    );
+    guest.do_undo(true);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "redo removes totals row on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| !t.totals_row)
+                && p[1].wb.sheet(0).get(3, 1).is_none()
+        },
+    );
+
+    // 4. Guest edits header cell B1 ("Amount" -> "Revenue") via real begin_edit + commit_edit
+    //    -> atomic RoomTxPatch::Table renames column AND rewrites Summary!A1 across sheets!
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("Revenue".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest acquires edit lock on B1",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(guest.commit_edit(None));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "header edit atomically renames Table1 column + Summary!A1 on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| t.columns == vec!["Item", "Revenue"])
+                && p[0].wb.sheet(1).formula_of(0, 0) == Some("=SUM(Table1[Revenue])")
+                && p[1].wb.sheet(1).formula_of(0, 0) == Some("=SUM(Table1[Revenue])")
+                && p[0].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+        },
+    );
+    // 1-step Undo restores "Amount" + Summary!A1 = "=SUM(Table1[Amount])" on both peers; Redo restores "Revenue".
+    guest.do_undo(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "undo reverts column rename + cross-sheet formula on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| t.columns == vec!["Item", "Amount"])
+                && p[0].wb.sheet(1).formula_of(0, 0) == Some("=SUM(Table1[Amount])")
+                && p[0].wb.sheet(0).value(0, 1) == Value::Text("Amount".into())
+        },
+    );
+    guest.do_undo(true);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "redo reapplies column rename + cross-sheet formula on both peers",
+        |p| {
+            p[0].wb
+                .sheet(0)
+                .tables
+                .iter()
+                .find(|t| t.name == "Table1")
+                .is_some_and(|t| t.columns == vec!["Item", "Revenue"])
+                && p[0].wb.sheet(1).formula_of(0, 0) == Some("=SUM(Table1[Revenue])")
+        },
+    );
+
+    // 5. Headerless table guard: editing D1 of NoHdr (header_row == false) must NOT rename Col1!
+    guest.sel = (0, 3);
+    guest.sel_end = (0, 3);
+    guest.begin_edit(Some("EditedData".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest acquires edit lock on D1",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(guest.commit_edit(None));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "normal edit on headerless table row 0 syncs cell value without renaming column",
+        |p| p[0].wb.sheet(0).value(0, 3) == Value::Text("EditedData".into()),
+    );
+    assert_eq!(
+        host.wb
+            .sheet(0)
+            .tables
+            .iter()
+            .find(|t| t.name == "NoHdr")
+            .unwrap()
+            .columns,
+        vec!["Col1", "Col2"]
+    );
+
+    // 6. Guest runs Ribbon "TableToRange" -> removes Table1 & expands Summary!A1 to A1 ref on both peers,
+    //    then Undo restores Table1 + structured ref, then Redo converts again!
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.ribbon_action("TableToRange", &egui::Context::default());
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "TableToRange removes Table1 and expands Summary!A1 on both peers",
+        |p| {
+            !p[0].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && !p[1].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[0]
+                    .wb
+                    .sheet(1)
+                    .formula_of(0, 0)
+                    .is_some_and(|f| !f.contains('['))
+                && p[0].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+                && p[1].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+        },
+    );
+    guest.do_undo(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "undo restores Table1 + structured ref on both peers",
+        |p| {
+            p[0].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[1].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[0].wb.sheet(1).formula_of(0, 0) == Some("=SUM(Table1[Revenue])")
+        },
+    );
+    guest.do_undo(true);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "redo converts Table1 back to normal range on both peers",
+        |p| {
+            !p[0].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && !p[1].wb.sheet(0).tables.iter().any(|t| t.name == "Table1")
+                && p[0].wb.sheet(1).value(0, 0) == Value::Number(35.0)
+        },
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "delegated save coverage must remain valid after full table lifecycle"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn b2_table_protection_leases_conflict_rejection_and_lww_undo_guard() {
+    let _env = crate::test_env::TestEnv::new("b2-table-guards");
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, cell_text("K"));
+        sh.set(0, 1, cell_text("V"));
+        sh.set(1, 0, cell_text("X"));
+        sh.set(1, 1, cell_num(40.0));
+        sh.set(2, 0, cell_text("Y"));
+        sh.set(2, 1, cell_num(60.0));
+    }
+    let (mut host, mut guest, _port) = connect_room(wb, "table-guards.xlsx", None);
+
+    // 1. Active lease fencing: host edits B2 inside A1:B3 -> guest make_table rejected cleanly!
+    host.sel = (1, 1);
+    host.sel_end = (1, 1);
+    host.begin_edit(None);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees host lock on B2",
+        |p| p[1].doc.collab.locks.is_locked_by_other(0, 1, 1, 2),
+    );
+    guest.sel = (0, 0);
+    guest.sel_end = (2, 1);
+    guest.make_table();
+    assert!(
+        guest.status.contains("正由其他成员编辑") || guest.status.contains("正在编辑"),
+        "active lease must block guest make_table: {}",
+        guest.status
+    );
+    assert!(host.wb.sheet(0).tables.is_empty());
+    assert!(guest.wb.sheet(0).tables.is_empty());
+
+    // Host cancels edit -> guest make_table now succeeds!
+    host.cancel_edit();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees host lock released",
+        |p| !p[1].doc.collab.locks.is_locked_by_other(0, 1, 1, 2),
+    );
+    guest.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest make_table succeeds after lease release",
+        |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
+    );
+
+    // 2. Audit A2: renaming header cell B1 to duplicate column name "K" must be rejected
+    //    without mutating B1 or desyncing Table.columns!
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("K".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest acquires edit lock on B1 for duplicate column check",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(
+        !guest.commit_edit(None),
+        "duplicate table column header edit must be rejected"
+    );
+    assert!(
+        guest.status.contains("重复") || guest.status.contains("无效"),
+        "expected duplicate column error: {}",
+        guest.status
+    );
+    guest.cancel_edit();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest lock on B1 released after rejected duplicate rename",
+        |p| !p[0].doc.collab.locks.is_locked_by_other(0, 0, 1, 1),
+    );
+    assert_eq!(host.wb.sheet(0).value(0, 1), Value::Text("V".into()));
+    assert_eq!(guest.wb.sheet(0).value(0, 1), Value::Text("V".into()));
+    assert_eq!(host.wb.sheet(0).tables[0].columns, vec!["K", "V"]);
+
+    // 3. LWW undo guard: guest adds totals row (writes B4), host overwrites B4 -> guest Undo rejected!
+    guest.toggle_totals_row("Table1");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "totals row synced to both peers",
+        |p| p[0].wb.sheet(0).value(3, 1) == Value::Number(100.0),
+    );
+    host.sel = (3, 1);
+    host.sel_end = (3, 1);
+    host.begin_edit(Some("999".into()));
+    assert!(host.commit_edit(None));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host overwrite of B4 reaches guest",
+        |p| p[1].wb.sheet(0).value(3, 1) == Value::Number(999.0),
+    );
+    guest.do_undo(false);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest undo rejected by LWW ownership guard",
+        |p| {
+            p[1].status.contains("已由其他成员")
+                || p[1].status.contains("已保留历史记录")
+        },
+    );
+    assert_eq!(host.wb.sheet(0).value(3, 1), Value::Number(999.0));
+    assert!(host.wb.sheet(0).tables[0].totals_row);
+
+    // 4. Sheet protection (FormatCells denied) rejects guest TableToRange!
+    host.commit_peer_eq_meta(
+        0,
+        "保护工作表",
+        SheetMetaKind::SheetProtection {
+            before: None,
+            after: Some(Box::new(SheetProtection::default())),
+            before_ranges: Vec::new(),
+            after_ranges: Vec::new(),
+            password: None,
+        },
+    )
+    .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives sheet protection",
+        |p| p[1].wb.sheet(0).protection.is_some(),
+    );
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.ribbon_action("TableToRange", &egui::Context::default());
+    assert!(
+        guest.status.contains("保护"),
+        "protected sheet must deny TableToRange: {}",
+        guest.status
+    );
+    assert_eq!(host.wb.sheet(0).tables.len(), 1);
+
+    // 5. Audit A1: after leaving room, offline replay of RoomTxPatch::Table MUST still enforce
+    //    protection & conflict checks (not bypass them via apply_committed!).
+    //    First unprotect & let guest apply a clean theme so top of undo is RoomTxPatch::Table.
+    host.commit_peer_eq_meta(
+        0,
+        "撤销工作表保护",
+        SheetMetaKind::SheetProtection {
+            before: Some(Box::new(SheetProtection::default())),
+            after: None,
+            before_ranges: Vec::new(),
+            after_ranges: Vec::new(),
+            password: None,
+        },
+    )
+    .unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees sheet unprotected",
+        |p| p[1].wb.sheet(0).protection.is_none(),
+    );
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.apply_table_theme("TableThemeOrange");
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest TableThemeOrange synced",
+        |p| p[1].wb.sheet(0).tables[0].style_name == "TableStyleMedium3",
+    );
+    guest.leave_session();
+    host.leave_session();
+    // Protect guest's offline copy: offline undo of RoomTxPatch::Table MUST be denied!
+    guest.wb.sheets[0].protection = Some(SheetProtection::default());
+    guest.do_undo(false);
+    assert!(
+        guest.status.contains("保护"),
+        "offline replay of RoomTxPatch::Table must enforce protection: {}",
+        guest.status
+    );
+    assert_eq!(guest.wb.sheet(0).tables[0].style_name, "TableStyleMedium3");
+    // Unprotect -> offline replay succeeds cleanly!
+    guest.wb.sheets[0].protection = None;
+    guest.do_undo(false);
+    assert_eq!(guest.wb.sheet(0).tables[0].style_name, "TableStyleMedium2");
+}
+
+#[test]
+fn b2_guest_and_host_multi_interval_row_delete_filter_blank_outbox_and_leases() {
+    let env = crate::test_env::TestEnv::new("b2-delete-row-intervals");
+    let path = env.path("multi-row-del.xlsx");
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // Rows 0..=7 with values 10..=80; rows 2 and 5 are filter-hidden.
+        for r in 0..8u32 {
+            sh.set(r, 0, cell_num(((r + 1) * 10) as f64));
+        }
+        sh.hidden_rows.insert(2);
+        sh.hidden_rows.insert(5);
+    }
+    let mut sh2 = Sheet::new("Calc");
+    sh2.set(0, 0, cell_formula("=SUM(Sheet1!A1:A8)"));
+    sh2.set(1, 0, cell_formula("=Sheet1!A8"));
+    wb.sheets.push(sh2);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+
+    // 1. Offline 1-step Undo/Redo via WorkbookTx for filtered delete_rows_range!
+    {
+        let mut offline = make_app(sheetcore::xlsx::load(&path).unwrap(), "Offline");
+        offline.wb.sheets[0].hidden_rows.insert(2);
+        offline.wb.sheets[0].hidden_rows.insert(5);
+        offline.delete_rows_range(1, 6);
+        // Surviving rows: 0(10), 2(30, hidden), 5(60, hidden), 7(80) -> rows 0..=3!
+        assert_eq!(offline.wb.sheet(0).value(0, 0), Value::Number(10.0));
+        assert_eq!(offline.wb.sheet(0).value(1, 0), Value::Number(30.0));
+        assert_eq!(offline.wb.sheet(0).value(2, 0), Value::Number(60.0));
+        assert_eq!(offline.wb.sheet(0).value(3, 0), Value::Number(80.0));
+        assert!(offline.wb.sheet(0).get(4, 0).is_none());
+        assert_eq!(offline.wb.sheet(1).value(1, 0), Value::Number(80.0));
+        // 1-step Undo restores all 8 rows!
+        offline.do_undo(false);
+        assert_eq!(offline.wb.sheet(0).value(7, 0), Value::Number(80.0));
+        assert_eq!(offline.wb.sheet(0).value(1, 0), Value::Number(20.0));
+        offline.do_undo(true);
+        assert_eq!(offline.wb.sheet(0).value(3, 0), Value::Number(80.0));
+    }
+
+    // 2. Real TCP Guest multi-interval filtered delete_rows_range + lease fencing + delegated save!
+    let mut live_wb = sheetcore::xlsx::load(&path).unwrap();
+    live_wb.sheets[0].hidden_rows.insert(2);
+    live_wb.sheets[0].hidden_rows.insert(5);
+    let (mut host, mut guest, _port) =
+        connect_room(live_wb, "multi-row-del.xlsx", Some(path.clone()));
+    host.wb.path = Some(path);
+    // Sync filter hidden rows cleanly on guest (snapshot overlay carries them)
+    assert!(guest.wb.sheet(0).hidden_rows.contains(&2));
+    assert!(guest.wb.sheet(0).hidden_rows.contains(&5));
+
+    // Active lease fencing: host holds edit lease on row 7 (below min_start_row=1) -> guest rejected!
+    host.sel = (7, 0);
+    host.sel_end = (7, 0);
+    host.begin_edit(None);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees host lock on A8",
+        |p| p[1].doc.collab.locks.is_locked_by_other(0, 7, 0, 2),
+    );
+    guest.delete_rows_range(1, 6);
+    assert!(
+        guest.status.contains("正在编辑"),
+        "active lease below min_start_row must block guest multi-interval delete: {}",
+        guest.status
+    );
+    assert_eq!(host.wb.sheet(0).value(7, 0), Value::Number(80.0));
+
+    host.cancel_edit();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest sees host lock released on A8",
+        |p| !p[1].doc.collab.locks.is_locked_by_other(0, 7, 0, 2),
+    );
+
+    // Now guest deletes visible intervals [(1,1),(3,4),(6,6)] in ONE atomic RoomTxPatch!
+    guest.delete_rows_range(1, 6);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest multi-interval filtered row delete commits on both peers",
+        |p| {
+            p[0].wb.sheet(0).value(3, 0) == Value::Number(80.0)
+                && p[1].wb.sheet(0).value(3, 0) == Value::Number(80.0)
+                && p[0].wb.sheet(0).get(4, 0).is_none()
+                && p[1].wb.sheet(0).get(4, 0).is_none()
+        },
+    );
+    for peer in [&host, &guest] {
+        assert_eq!(peer.wb.sheet(0).value(0, 0), Value::Number(10.0));
+        assert_eq!(peer.wb.sheet(0).value(1, 0), Value::Number(30.0));
+        assert_eq!(peer.wb.sheet(0).value(2, 0), Value::Number(60.0));
+        assert_eq!(peer.wb.sheet(0).value(3, 0), Value::Number(80.0));
+        assert_eq!(peer.wb.sheet(1).value(1, 0), Value::Number(80.0));
+        assert_eq!(peer.wb.sheet(1).value(0, 0), Value::Number(180.0));
+    }
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "delegated save must cover RoomTxPatch::DeleteRowIntervals"
+    );
+
+    // Post-coord-ack editing must continue working cleanly on both peers!
+    guest.sel = (3, 1);
+    guest.sel_end = (3, 1);
+    guest.begin_edit(Some("777".into()));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest acquires post-delete lock on B4",
+        |p| p[1].editing.is_some(),
+    );
+    assert!(guest.commit_edit(None));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "post-delete guest edit syncs to host after coord_ack_seq",
+        |p| p[0].wb.sheet(0).value(3, 1) == Value::Number(777.0),
+    );
+    guest.leave_session();
+    host.leave_session();
+
+    // 3. Real TCP Guest multi-interval delete_blank_rows + ProtOp::DeleteRows protection check!
+    let mut blank_wb = Workbook::new_blank();
+    {
+        let sh = &mut blank_wb.sheets[0];
+        sh.set(0, 0, cell_text("R0"));
+        // rows 1..=2 blank
+        sh.set(3, 0, cell_text("R3"));
+        sh.set(4, 0, cell_text("R4"));
+        // row 5 blank
+        sh.set(6, 0, cell_text("R6"));
+    }
+    let (mut host2, mut guest2, _port2) = connect_room(blank_wb, "blank-rows.xlsx", None);
+    // Protected sheet denies guest multi-interval delete_blank_rows!
+    host2
+        .commit_peer_eq_meta(
+            0,
+            "保护工作表",
+            SheetMetaKind::SheetProtection {
+                before: None,
+                after: Some(Box::new(SheetProtection::default())),
+                before_ranges: Vec::new(),
+                after_ranges: Vec::new(),
+                password: None,
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host2, &mut guest2],
+        6000,
+        "guest2 sees protection",
+        |p| p[1].wb.sheet(0).protection.is_some(),
+    );
+    guest2.sel = (0, 0);
+    guest2.sel_end = (0, 0);
+    guest2.delete_empty_rows_in_sel();
+    assert!(
+        guest2.status.contains("保护"),
+        "protected sheet must deny delete_empty_rows_in_sel: {}",
+        guest2.status
+    );
+    assert_eq!(host2.wb.sheet(0).value(6, 0), Value::Text("R6".into()));
+
+    // Unprotect -> guest delete_empty_rows_in_sel removes [(1,2),(5,5)] atomically on BOTH peers!
+    host2
+        .commit_peer_eq_meta(
+            0,
+            "撤销工作表保护",
+            SheetMetaKind::SheetProtection {
+                before: Some(Box::new(SheetProtection::default())),
+                after: None,
+                before_ranges: Vec::new(),
+                after_ranges: Vec::new(),
+                password: None,
+            },
+        )
+        .unwrap();
+    poll_until(
+        &mut [&mut host2, &mut guest2],
+        6000,
+        "guest2 sees unprotected sheet",
+        |p| p[1].wb.sheet(0).protection.is_none(),
+    );
+    guest2.sel = (0, 0);
+    guest2.sel_end = (0, 0);
+    guest2.delete_empty_rows_in_sel();
+    poll_until(
+        &mut [&mut host2, &mut guest2],
+        8000,
+        "guest delete_blank_rows removes [(1,2),(5,5)] on both peers",
+        |p| {
+            p[0].wb.sheet(0).value(3, 0) == Value::Text("R6".into())
+                && p[1].wb.sheet(0).value(3, 0) == Value::Text("R6".into())
+                && p[0].wb.sheet(0).get(4, 0).is_none()
+        },
+    );
+    assert_eq!(host2.wb.sheet(0).value(0, 0), Value::Text("R0".into()));
+    assert_eq!(host2.wb.sheet(0).value(1, 0), Value::Text("R3".into()));
+    assert_eq!(host2.wb.sheet(0).value(2, 0), Value::Text("R4".into()));
+    assert_eq!(host2.wb.sheet(0).value(3, 0), Value::Text("R6".into()));
+    guest2.leave_session();
+    host2.leave_session();
+
+    // 4. CollabOutbox multi-interval rebasing matches exact bottom-to-top semantics (no summary_op collapse).
+    let mut outbox = crate::collab_outbox::CollabOutbox::new();
+    let names = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+    outbox.enqueue_cells(
+        1,
+        "sess",
+        vec![
+            Arc::new(Op {
+                site: 2,
+                sheet: 0,
+                row: 1, // deleted by (1,2)
+                col: 0,
+                ts: 10,
+                value: (&Value::Number(1.0)).into(),
+                formula: None,
+            }),
+            Arc::new(Op {
+                site: 2,
+                sheet: 0,
+                row: 3, // survives -> row 1! (summary_op (1,3) would wrongly delete row 3!)
+                col: 0,
+                ts: 11,
+                value: (&Value::Number(3.0)).into(),
+                formula: None,
+            }),
+            Arc::new(Op {
+                site: 2,
+                sheet: 0,
+                row: 6, // survives -> row 3!
+                col: 0,
+                ts: 12,
+                value: (&Value::Number(6.0)).into(),
+                formula: None,
+            }),
+            Arc::new(Op {
+                site: 2,
+                sheet: 1,
+                row: 0,
+                col: 0,
+                ts: 13,
+                value: (&Value::Empty).into(),
+                formula: Some("=Sheet1!A4+Sheet1!A7".into()),
+            }),
+        ],
+    );
+    outbox.enqueue_sheet_meta(
+        1,
+        "sess",
+        0,
+        SheetMetaKind::RowHeights(vec![(1, 20.0), (3, 25.0), (5, 30.0), (6, 35.0)]),
+    );
+    outbox.shift_delete_row_intervals(1, "sess", &names, 0, &[(1, 2), (5, 5)], false);
+    let mut dispatched = Vec::new();
+    outbox.drain_matching(1, "sess", None, |payload| {
+        dispatched.push(payload);
+        Ok(())
+    });
+    assert_eq!(dispatched.len(), 2);
+    match &dispatched[0] {
+        crate::collab_outbox::OutboxPayload::Cells(ops) => {
+            assert_eq!(ops.len(), 3, "row 1 dropped; rows 3, 6 & Sheet2 formula survive");
+            assert_eq!((ops[0].sheet, ops[0].row, ops[0].col), (0, 1, 0));
+            assert_eq!((ops[1].sheet, ops[1].row, ops[1].col), (0, 3, 0));
+            assert_eq!(ops[2].formula.as_deref(), Some("=Sheet1!A2+Sheet1!A4"));
+        }
+        other => panic!("expected Cells payload, got {other:?}"),
+    }
+    match &dispatched[1] {
+        crate::collab_outbox::OutboxPayload::SheetMeta {
+            sheet: 0,
+            kind: SheetMetaKind::RowHeights(items),
+        } => {
+            assert_eq!(items, &vec![(1, 25.0), (3, 35.0)]);
+        }
+        other => panic!("expected RowHeights meta payload, got {other:?}"),
+    }
+}
+
+#[test]
+fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join() {
+    let _env = crate::test_env::TestEnv::new("b2-gen6-gen5-interop");
+
+    let wait_hs = |host: &mut SheetApp,
+                   guest6: &mut SheetApp,
+                   jh: std::thread::JoinHandle<(
+                       std::net::TcpStream,
+                       sheetcore::wire::Session,
+                       serde_json::Value,
+                   )>| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !jh.is_finished() {
+            host.poll_net();
+            guest6.poll_net();
+            assert!(Instant::now() < deadline, "handshake timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        jh.join().unwrap()
+    };
+
+    // Room 1: Table gating while Gen 5 peer online -> succeeds after leave -> late Gen 5 denied!
+    let mut wb1 = Workbook::new_blank();
+    {
+        let sh = &mut wb1.sheets[0];
+        sh.set(0, 0, cell_text("A"));
+        sh.set(0, 1, cell_text("B"));
+        sh.set(1, 0, cell_num(1.0));
+        sh.set(1, 1, cell_num(2.0));
+        // Blank rows at 2..=3 and 5..=5 for multi-interval delete check
+        sh.set(4, 0, cell_text("Mid"));
+        sh.set(6, 0, cell_text("End"));
+    }
+    let (mut host, mut guest6, port1) = connect_room(wb1, "b2-interop-1.xlsx", None);
+
+    let (gen5_s, _sess, welcome) = wait_hs(
+        &mut host,
+        &mut guest6,
+        std::thread::spawn(move || handshake_gen5(port1, "b2-interop-1.xlsx", 3)),
+    );
+    assert_eq!(welcome["t"], "Welcome", "Gen 5 peer joins cleanly: {welcome}");
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "host disables peer_eq_meta while Gen 5 peer online",
+        |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
+    );
+
+    // While Gen 5 peer is online: both Table AND DeleteRowIntervals are cleanly gated!
+    host.sel = (0, 0);
+    host.sel_end = (1, 1);
+    host.make_table();
+    assert!(
+        host.status.contains("升级"),
+        "expected Gen 5 upgrade guidance on host make_table: {}",
+        host.status
+    );
+    assert!(host.wb.sheet(0).tables.is_empty());
+
+    guest6.sel = (0, 0);
+    guest6.sel_end = (1, 1);
+    guest6.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "guest make_table rejected while Gen 5 peer online",
+        |p| p[1].status.contains("升级"),
+    );
+    assert!(host.wb.sheet(0).tables.is_empty());
+    assert!(guest6.wb.sheet(0).tables.is_empty());
+
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.delete_empty_rows_in_sel();
+    assert!(
+        host.status.contains("升级"),
+        "expected Gen 5 upgrade guidance on host multi-interval delete: {}",
+        host.status
+    );
+    assert_eq!(host.wb.sheet(0).value(6, 0), Value::Text("End".into()));
+
+    // Gen 5 peer leaves -> Table commits & latches used_table_tx -> late Gen 5 denied!
+    drop(gen5_s);
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        6000,
+        "host re-enables Gen 6 after Gen 5 peer leaves",
+        |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
+    );
+    guest6.sel = (0, 0);
+    guest6.sel_end = (1, 1);
+    guest6.make_table();
+    poll_until(
+        &mut [&mut host, &mut guest6],
+        8000,
+        "guest make_table commits after Gen 5 peer leaves",
+        |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
+    );
+    let (_late_s, _late_sess, denied1) = wait_hs(
+        &mut host,
+        &mut guest6,
+        std::thread::spawn(move || handshake_gen5(port1, "b2-interop-1.xlsx", 4)),
+    );
+    assert_eq!(denied1["t"], "Denied", "late Gen 5 must be denied after Table tx: {denied1}");
+    assert!(
+        denied1["reason"].as_str().unwrap_or("").contains("升级"),
+        "expected upgrade message: {denied1}"
+    );
+    guest6.leave_session();
+    host.leave_session();
+
+    // Room 2: DeleteRowIntervals latches used_delete_row_intervals_tx -> late Gen 5 denied,
+    //         while late Gen 6 peer joins with exact overlay state!
+    let mut wb2 = Workbook::new_blank();
+    {
+        let sh = &mut wb2.sheets[0];
+        sh.set(0, 0, cell_text("Top"));
+        sh.set(3, 0, cell_text("Mid"));
+        sh.set(5, 0, cell_text("Bot"));
+    }
+    let (mut host2, mut guest2, port2) = connect_room(wb2, "b2-interop-2.xlsx", None);
+    guest2.sel = (0, 0);
+    guest2.sel_end = (0, 0);
+    guest2.delete_empty_rows_in_sel();
+    poll_until(
+        &mut [&mut host2, &mut guest2],
+        8000,
+        "guest2 multi-interval delete commits on Room 2",
+        |p| {
+            p[0].wb.sheet(0).value(2, 0) == Value::Text("Bot".into())
+                && p[1].wb.sheet(0).value(2, 0) == Value::Text("Bot".into())
+        },
+    );
+    let (_late_s2, _late_sess2, denied2) = wait_hs(
+        &mut host2,
+        &mut guest2,
+        std::thread::spawn(move || handshake_gen5(port2, "b2-interop-2.xlsx", 5)),
+    );
+    assert_eq!(
+        denied2["t"], "Denied",
+        "late Gen 5 must be denied after DeleteRowIntervals tx: {denied2}"
+    );
+    assert!(
+        denied2["reason"].as_str().unwrap_or("").contains("升级"),
+        "expected upgrade message: {denied2}"
+    );
+
+    // Late Gen 6 peer joins and catches up via fresh overlay!
+    let mut late6 = make_app(Workbook::new_blank(), "LateGen6");
+    late6.net = Some(
+        net::join(
+            6,
+            "LateGen6".into(),
+            "b2-interop-2.xlsx".into(),
+            &format!("127.0.0.1:{port2}"),
+            "b2pw".into(),
+        )
+        .expect("late Gen 6 join"),
+    );
+    late6.doc.collab.peer = Some(Peer::new(6));
+    late6.doc.collab.in_snapshot = true;
+    late6.undo.set_site(6);
+    poll_until(
+        &mut [&mut host2, &mut guest2, &mut late6],
+        8000,
+        "late Gen 6 peer receives exact post-delete state",
+        |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
+    );
+    assert_eq!(late6.wb.sheet(0).value(0, 0), Value::Text("Top".into()));
+    assert_eq!(late6.wb.sheet(0).value(1, 0), Value::Text("Mid".into()));
+    assert_eq!(late6.wb.sheet(0).value(2, 0), Value::Text("Bot".into()));
+    assert!(late6.wb.sheet(0).get(3, 0).is_none());
+
+    late6.leave_session();
+    guest2.leave_session();
+    host2.leave_session();
+}
+
+#[test]
+fn b2_zero_host_only_functional_edit_restrictions_sweep() {
+    // 1. Protocol & overlay version invariants remain pinned in Gen 6 release train.
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 6);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 5);
+    assert_eq!(
+        sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION,
+        1
+    );
+
+    // 2. Verify zero remaining functional guest-only spreadsheet edit blocks in production code.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let structural_src =
+        std::fs::read_to_string(manifest_dir.join("src/structural_ops.rs")).unwrap();
+    let wps_menus_src = std::fs::read_to_string(manifest_dir.join("src/wps_menus.rs")).unwrap();
+
+    assert!(
+        !structural_src.contains("block_unsynced_guest_edit"),
+        "structural_ops.rs must have zero block_unsynced_guest_edit calls"
+    );
+    assert!(
+        !structural_src.contains("协作访客暂不支持"),
+        "structural_ops.rs must have zero guest-only edit restriction messages"
+    );
+    assert!(
+        !wps_menus_src.contains("协作访客暂不支持"),
+        "wps_menus.rs must have zero guest-only edit restriction messages"
+    );
+}

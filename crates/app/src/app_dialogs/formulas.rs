@@ -1019,6 +1019,8 @@ impl SheetApp {
                         return;
                     };
                     let link_idx = self.wb.links[i].index;
+                    let before_links = self.wb.capture_external_links();
+                    let was_shared = self.only_shared_cell_edits();
                     {
                         let l = &mut self.wb.links[i];
                         l.target = target;
@@ -1031,6 +1033,7 @@ impl SheetApp {
                     self.app.xlink_tab_uids.remove(&(uid, link_idx));
                     self.app.xlink_resolved.insert((uid, link_idx), Some(p));
                     self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
+                    self.sync_external_links_meta(before_links, was_shared);
                     self.app.xlink_bg_rx = None;
                     // A missing or empty replacement source must not leave formulas
                     // displaying values from the old workbook.
@@ -1076,6 +1079,8 @@ impl SheetApp {
                         (*si, sheetcore::undo::capture(self.wb.sheet(*si), *si, coords))
                     })
                     .collect();
+                let before_links = self.wb.capture_external_links();
+                let was_shared = self.only_shared_cell_edits();
                 let converted = sheetcore::xlinks::break_link(&mut self.wb, i);
                 let mut deltas = Vec::new();
                 let mut broadcast_keys = Vec::new();
@@ -1128,6 +1133,7 @@ impl SheetApp {
                 self.doc.calc.deps_built = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.sync_external_links_meta(before_links, was_shared);
                 self.status = if en {
                     format!("Broke link to {name} and converted {converted} formula(s) to values")
                 } else {

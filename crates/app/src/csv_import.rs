@@ -1036,6 +1036,8 @@ impl SheetApp {
         }
         live.take_row_changes(&mut update.result);
         let prior = self.undo.top_undo_id();
+        let before_sources = self.wb.capture_external_sources();
+        let was_shared_only = self.only_shared_cell_edits();
         let mut registered_link = None;
         if linking {
             let mut source = update.sources.pop().expect("successful link has one source");
@@ -1063,6 +1065,7 @@ impl SheetApp {
             self.undo.record_link_registration(prior, (idx, source.at.0, source.at.1), source);
         }
         self.broadcast_cells(&update.broadcast);
+        self.sync_external_sources_meta(before_sources, was_shared_only);
         if update.changed != 0 {
             self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();

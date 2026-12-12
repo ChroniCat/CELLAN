@@ -524,6 +524,10 @@ impl SheetApp {
     fn local_tx_delivery_state(&self) -> TxDeliveryState {
         if self.doc.collab.shift_intro.applying_room_sheet_tab
             || self.doc.collab.shift_intro.applying_room_canvas_objects
+            || self.doc.collab.shift_intro.applying_room_table
+            || self.doc.collab.shift_intro.applying_room_delete_row_intervals
+            || self.doc.collab.shift_intro.applying_room_axis_structural
+            || self.doc.collab.shift_intro.applying_room_subtotal
         {
             TxDeliveryState::RemoteApplied
         } else if self.net.as_ref().is_some_and(|n| n.hosting) {
@@ -751,6 +755,205 @@ impl SheetApp {
             },
         )
         .entry_id
+    }
+
+    /// Unified M6-clean local commit + Gen 6 collaborative sync entry for peer-equality
+    /// worksheet and workbook metadata (`Freeze`, `PageSetup`, `Outline`, `Sparklines`,
+    /// `TabColor`, `Scenarios`, `IgnoredErrors`, `SheetView`, `SheetProtection`,
+    /// `WorkbookProtection`, `ClearOpenPassword`, `CalcSettings`).
+    pub(crate) fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: impl Into<String>,
+        kind: SheetMetaKind,
+    ) -> Result<bool, String> {
+        let is_guest = self.is_collab_guest();
+        if let Some(net) = self.net.as_ref() {
+            if kind.requires_gen6_sync() {
+                if self.doc.collab.room_lost
+                    || !net.is_live()
+                    || (!net.hosting && !self.doc.collab.joined_doc)
+                {
+                    let msg = "协作连接尚未就绪或已中断，暂无法同步此设置".to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+                if !net.supports_peer_eq_meta() {
+                    let msg = "当前协作房间存在旧版客户端，暂不支持实时同步此设置，请升级客户端后再试"
+                        .to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+            }
+            if !net.can_send_peer_eq_meta(sheet, &kind) {
+                let msg = "该工作表或工作簿设置超出协作同步单帧限制或连接不可用，已取消修改"
+                    .to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+        }
+        if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
+            self.set_status_warn(err);
+            return Err(err.to_owned());
+        }
+        if matches!(kind, SheetMetaKind::ClearOpenPassword { .. }) && is_guest {
+            if !self.send_ordered_sheet_meta(0, kind) {
+                let msg = "发送取消打开密码请求失败，请检查协作连接".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            self.status = "已向主持人发送取消打开密码请求…".into();
+            return Ok(true);
+        }
+        let was_shared_only = self.only_shared_cell_edits();
+        let layout_ok_before = self
+            .wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh));
+        let needs_recalc = self.wb.meta_kind_needs_recalc(&kind);
+        let Some(edit) = self.wb.apply_local_sheet_meta(sheet, &kind) else {
+            return Ok(false);
+        };
+        if matches!(kind, SheetMetaKind::SheetProtection { .. }) {
+            if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
+                self.doc
+                    .analysis
+                    .range_grants
+                    .retain(|(doc, sid, _)| (*doc, *sid) != (self.doc_uid, identity));
+                self.doc
+                    .collab
+                    .peer_range_grants
+                    .retain(|&(_, sid), _| sid != identity);
+            }
+        }
+        if let SheetMetaKind::SheetView {
+            show_gridlines,
+            show_headings,
+        } = &kind
+        {
+            if sheet == self.sheet_idx {
+                self.doc.view.show_gridlines = *show_gridlines;
+                self.doc.view.show_headings = *show_headings;
+            }
+        }
+        if let SheetMetaKind::CalcSettings { after, .. } = &kind {
+            self.doc.calc.manual_calc = after.calc_manual;
+        }
+        let focus = (
+            sheet.min(self.wb.sheets.len().saturating_sub(1)),
+            self.sel.0,
+            self.sel.1,
+        );
+        let recalc = if needs_recalc {
+            RecalcScope::Full
+        } else {
+            RecalcScope::None
+        };
+        let _ = self.commit_meta_tx(label, focus, edit, recalc, true, vec![(sheet, kind.clone())]);
+        if self.net.is_some() {
+            self.mark_peer_eq_meta_synced(sheet, &kind, layout_ok_before);
+            if was_shared_only {
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Broadcast and record delegated-save coverage for a Gen 6 peer-equality metadata delta
+    /// already applied locally to `self.wb` (external links, CSV sources, legacy CSE arrays).
+    pub(crate) fn sync_gen6_meta_after_local_change(
+        &mut self,
+        sheet: usize,
+        kind: SheetMetaKind,
+        was_shared_only: bool,
+    ) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            return false;
+        };
+        if self.doc.collab.room_lost
+            || !net.is_live()
+            || (!net.hosting && !self.doc.collab.joined_doc)
+            || !net.supports_peer_eq_meta()
+            || !net.can_send_peer_eq_meta(sheet, &kind)
+        {
+            return false;
+        }
+        let sent = self.send_ordered_sheet_meta(sheet, kind.clone());
+        if sent {
+            self.mark_peer_eq_meta_synced(sheet, &kind, true);
+            if was_shared_only {
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+        sent
+    }
+
+    pub(crate) fn sync_external_links_meta(
+        &mut self,
+        before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        was_shared_only: bool,
+    ) -> bool {
+        let (after, removed_after) = self.wb.capture_external_links();
+        if before.0 == after && before.1 == removed_after {
+            return false;
+        }
+        self.sync_gen6_meta_after_local_change(
+            0,
+            SheetMetaKind::ExternalLinks {
+                before: before.0,
+                after,
+                removed_before: before.1,
+                removed_after,
+            },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn sync_external_sources_meta(
+        &mut self,
+        before: Vec<sheetcore::external::Source>,
+        was_shared_only: bool,
+    ) -> bool {
+        let after = self.wb.capture_external_sources();
+        if before == after {
+            return false;
+        }
+        self.sync_gen6_meta_after_local_change(
+            0,
+            SheetMetaKind::ExternalSources { before, after },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn sync_legacy_arrays_meta(
+        &mut self,
+        sheet: usize,
+        before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        was_shared_only: bool,
+    ) -> bool {
+        let Some(after) = self.wb.capture_legacy_arrays_canonical(sheet) else {
+            return false;
+        };
+        if before == after {
+            return true;
+        }
+        self.sync_gen6_meta_after_local_change(
+            sheet,
+            SheetMetaKind::LegacyArrays { before, after },
+            was_shared_only,
+        )
+    }
+
+    pub(crate) fn external_links_covered_for_collab(&self) -> bool {
+        match self.doc.collab.synced_external_links.as_ref() {
+            Some((uid, links, removed)) => {
+                *uid == self.doc_uid
+                    && *links == self.wb.links
+                    && *removed == self.wb.links_removed
+            }
+            None => !self.wb.links.iter().any(|l| l.refreshed) && !self.wb.links_removed,
+        }
     }
 
     /// Commit a pre-applied rich-text cell batch as a unified `Entry::Tx(TxDelta::CellBatch)`
@@ -1643,8 +1846,9 @@ impl SheetApp {
         styles: sheetcore::style::StyleTable,
         widths: &std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, f32>>,
     ) -> Result<Option<u64>, String> {
-        if !self.net.as_ref().is_some_and(|net| net.hosting && net.is_live())
-            || self.doc.collab.room_lost || !self.doc.collab.shift_intro.conditional_queue.is_empty()
+        if !self.net.as_ref().is_some_and(|net| {
+            net.is_live() && (net.hosting || net.supports_peer_eq_meta())
+        }) || self.doc.collab.room_lost || !self.doc.collab.shift_intro.conditional_queue.is_empty()
         {
             return Err("请等待协作连接和之前的编辑确认后再插入图片".into());
         }

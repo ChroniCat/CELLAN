@@ -455,40 +455,40 @@ impl SheetApp {
     }
 
     pub(super) fn move_page_break(&mut self, horizontal: bool, old: u32, new: u32) {
-        if new == old || self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+        if new == old || self.edit_blocked() {
             return;
         }
         let si = self.sheet_idx;
-        let sh = self.wb.sheet_mut(si);
-        let breaks = if horizontal {
-            &mut sh.page.row_breaks
-        } else {
-            &mut sh.page.col_breaks
+        let Some(before) = self.wb.capture_page_setup(si) else {
+            return;
         };
-        let before = breaks.clone();
+        let mut after = before.clone();
+        let breaks = if horizontal {
+            &mut after.row_breaks
+        } else {
+            &mut after.col_breaks
+        };
         breaks.retain(|&n| n != old);
         breaks.push(new);
         breaks.sort_unstable();
         breaks.dedup();
-        let edit = sheetcore::undo::MetaEdit {
-            sheet: si,
-            page_breaks: Some((horizontal, before, breaks.clone())),
-            ..Default::default()
-        };
-        sh.page_dirty = true;
-        self.commit_meta_tx(
-            "移动分页符",
-            (si, self.sel.0, self.sel.1),
-            edit,
-            sheetcore::tx::RecalcScope::None,
-            true,
-            vec![],
-        );
-        self.status = format!(
-            "已移动分页符至第 {} {}前",
-            new + 1,
-            if horizontal { "行" } else { "列" }
-        );
+        if self
+            .commit_peer_eq_meta(
+                si,
+                "移动分页符",
+                sheetcore::sync::SheetMetaKind::PageSetup {
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+            )
+            .unwrap_or(false)
+        {
+            self.status = format!(
+                "已移动分页符至第 {} {}前",
+                new + 1,
+                if horizontal { "行" } else { "列" }
+            );
+        }
     }
 }
 
@@ -620,10 +620,7 @@ impl SheetApp {
         if !tiles.iter().any(|(i, _)| *i == panes.active) {
             panes.active = 3;
         }
-        let picking_formula = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let picking_formula = self.can_mouse_pick_formula_ref(false);
         if !self.chrome.dialog_modal
             && !self.chrome.palette_open
             && !self.chrome.file_menu_open

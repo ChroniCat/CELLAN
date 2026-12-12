@@ -2,11 +2,12 @@ use crate::protection::WorkbookProtection;
 
 /// Write reservation is distinct from package encryption and sheet protection.
 /// The authorization belongs to this open workbook and is never serialized.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileSharing {
     pub read_only_recommended: bool,
     pub user_name: String,
     pub(crate) verifier: WorkbookProtection,
+    #[serde(skip)]
     authorized: bool,
 }
 
@@ -34,6 +35,22 @@ impl FileSharing {
         }
         self.authorized = true;
         true
+    }
+
+    /// Compare only the persistent OOXML policy fields (ignoring local per-session `authorized`).
+    pub fn same_policy(&self, other: &Self) -> bool {
+        self.read_only_recommended == other.read_only_recommended
+            && self.user_name == other.user_name
+            && self.verifier == other.verifier
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let max_short = crate::sync::MAX_SHORT_TEXT;
+        self.user_name.len() <= max_short
+            && self.verifier.algorithm.len() <= max_short
+            && self.verifier.hash.len() <= max_short
+            && self.verifier.salt.len() <= max_short
+            && self.verifier.spin <= 10_000_000
     }
 
     pub(crate) fn parse(xml: &str) -> Option<Self> {

@@ -104,6 +104,12 @@ pub(crate) trait CellSheetHost {
         rule: Option<sheetcore::dv::DataValidation>,
     ) -> bool;
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool;
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String>;
 }
 
 // ============================================================================
@@ -1251,31 +1257,45 @@ pub(crate) fn outline_settings_window<H: CellSheetHost>(host: &mut H, egui_ctx: 
         host.clear_outline();
     }
     if changed {
-        let ctx = host.ctx_mut();
-        {
-            let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-            sh.outline_summary_below = below;
-            sh.outline_summary_right = right;
-            sh.outline_symbols = symbols;
-            sh.outline_pr_dirty = true;
-        }
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        *ctx.status = if en {
-            format!(
-                "Outline: summary {} / {} / symbols {}",
-                if below { "below" } else { "above" },
-                if right { "right" } else { "left" },
-                if symbols { "shown" } else { "hidden" }
-            )
-        } else {
-            format!(
-                "分级显示：明细{}方 / 明细{}侧 / 符号{}",
-                if below { "下" } else { "上" },
-                if right { "右" } else { "左" },
-                if symbols { "显示" } else { "隐藏" }
-            )
+        let (si, before, after) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            let Some(before) = ctx.wb.capture_outline_state(si) else {
+                return;
+            };
+            let mut after = before.clone();
+            after.summary_below = below;
+            after.summary_right = right;
+            after.symbols = symbols;
+            (si, before, after)
         };
+        if host
+            .commit_peer_eq_meta(
+                si,
+                tr("分级显示设置", "Outline Settings"),
+                sheetcore::sync::SheetMetaKind::Outline {
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+            )
+            .is_ok()
+        {
+            *host.ctx_mut().status = if en {
+                format!(
+                    "Outline: summary {} / {} / symbols {}",
+                    if below { "below" } else { "above" },
+                    if right { "right" } else { "left" },
+                    if symbols { "shown" } else { "hidden" }
+                )
+            } else {
+                format!(
+                    "分级显示：明细{}方 / 明细{}侧 / 符号{}",
+                    if below { "下" } else { "上" },
+                    if right { "右" } else { "左" },
+                    if symbols { "显示" } else { "隐藏" }
+                )
+            };
+        }
     }
     if !open {
         host.ctx_mut().formula_dlg.outline_set_dlg = false;
@@ -2305,21 +2325,27 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
     if target != cur_si && !host.switch_sheet_view(target) {
         return;
     }
-    {
+    let si = {
         let ctx = host.ctx_mut();
         ctx.view.zoom = v.zoom.clamp(0.1, 4.0);
         let si = *ctx.sheet_idx;
-        ctx.wb.sheet_mut(si).freeze = v.freeze;
-        ctx.wb.sheet_mut(si).freeze_dirty = true;
+        let pct = (ctx.view.zoom * 100.0).round().clamp(10.0, 400.0) as u16;
+        ctx.wb.set_sheet_zoom_local(si, pct);
         *ctx.sel = v.sel;
         *ctx.sel_end = v.sel;
         ctx.analysis.view_active = Some(idx);
-        *ctx.status = if crate::i18n::is_en() {
-            format!("Switched to sheet view \"{}\"", v.name)
-        } else {
-            format!("已切换到工作表视图「{}」", v.name)
-        };
-    }
+        si
+    };
+    let _ = host.commit_peer_eq_meta(
+        si,
+        crate::i18n::pick("切换视图冻结窗格", "Apply view freeze panes"),
+        sheetcore::sync::SheetMetaKind::Freeze(v.freeze),
+    );
+    *host.ctx_mut().status = if crate::i18n::is_en() {
+        format!("Switched to sheet view \"{}\"", v.name)
+    } else {
+        format!("已切换到工作表视图「{}」", v.name)
+    };
     host.ensure_visible();
 }
 

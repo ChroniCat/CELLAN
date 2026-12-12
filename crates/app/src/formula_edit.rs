@@ -839,6 +839,64 @@ pub(crate) fn formula_expects_ref_at_caret(buf: &str, caret: usize) -> bool {
     )
 }
 
+/// 判断公式字符串在 `caret`（字符下标）右侧是否允许紧跟新插入的单元格引用，
+/// 避免光标偶然落在 `=IF(A1>0,|SUM(...),0)` 逗号后、标识符前时拼出 `D5SUM(...)` 这类语法错误。
+pub(crate) fn formula_allows_ref_before_suffix(buf: &str, caret: usize) -> bool {
+    let bpos = byte_index_of_char(buf, caret);
+    if is_inside_string_literal(buf, bpos) {
+        return false;
+    }
+    let rest = buf[bpos..].trim_start();
+    match rest.chars().next() {
+        None => true,
+        Some(')' | ',' | ';' | '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ':' | '%') => {
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// 判断编辑公式时鼠标点击单元格或行列标是否应插入/替换引用（对齐 Excel 行为）：
+/// - 处于本轮点选引用态（`pick_span` 有效且光标仍在引用末尾）时允许继续点选替换/扩选/Ctrl+追加；
+/// - 存在有效文本选区（非 Ctrl 点击）时，仅当选区位于合法引用槽位（起点 `s > 0` 左侧期待引用且终点右侧允许接引用）才替换；
+/// - 否则仅当光标左侧期待引用且右侧允许接引用时才点选引用；其余情况（如完整公式末尾、数字/文本/右括号后、字符串内或紧邻既有标识符前）
+///   一律提交编辑并把焦点与选区转移至被点击单元格。
+pub(crate) fn formula_accepts_mouse_ref_pick(
+    buf: &str,
+    caret: usize,
+    text_selection: Option<(usize, usize)>,
+    pick_span: Option<(usize, usize)>,
+    ctrl: bool,
+) -> bool {
+    if !buf.starts_with('=') {
+        return false;
+    }
+    let char_len = buf.chars().count();
+    let caret = caret.min(char_len);
+
+    if let Some((s, e)) = (!ctrl)
+        .then_some(text_selection)
+        .flatten()
+        .filter(|&(s, e)| s < e && e <= char_len && (caret == s || caret == e))
+    {
+        let s_byte = byte_index_of_char(buf, s);
+        let e_byte = byte_index_of_char(buf, e);
+        return s > 0
+            && !is_inside_string_literal(buf, s_byte)
+            && !is_inside_string_literal(buf, e_byte);
+    }
+
+    if let Some((s, e)) = pick_span
+        && s < e
+        && e <= char_len
+        && caret == e
+    {
+        return true;
+    }
+
+    formula_expects_ref_at_caret(buf, caret) && formula_allows_ref_before_suffix(buf, caret)
+}
+
 /// 扫描从 `open`（`(` 字节偏移）开始的函数参数列表，返回 `(args, close_paren_byte_opt)`；
 /// 正确跳过 `"..."`、`'...'`、`{...}` 与 `[...]` 内部的逗号与括号。
 fn split_call_args_from_open(s: &str, open: usize) -> (Vec<String>, Option<usize>) {
@@ -1202,5 +1260,38 @@ mod tests {
             formula_help_keys_ext(&ctx, &help, &mut sel),
             FormulaHelpKeyOutcome::Dismissed
         );
+    }
+
+    #[test]
+    fn formula_mouse_ref_pick_matches_excel_caret_and_selection_rules() {
+        // 合法引用槽位：等号/运算符/左括号/逗号后，且右侧允许接引用
+        assert!(formula_accepts_mouse_ref_pick("=", 1, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=SUM(", 5, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=SUM()", 5, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=A1+", 4, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=IF(A1>0,)", 9, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=SUM(,B1)", 5, None, None, false));
+        assert!(formula_accepts_mouse_ref_pick("=+B1", 1, None, None, false));
+
+        // 完整公式末尾、数字/文本/右括号/标识符后、或光标紧邻既有标识符前：必须提交并转焦点
+        assert!(!formula_accepts_mouse_ref_pick("=SUM(A1:A10)", 12, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=A1+B1", 6, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=A1+100", 7, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=IF(A1>0,SUM(B1:B3),0)", 9, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=SUM(A1:A10)", 5, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=IF(A1=\"a=\",1,0)", 10, None, None, false));
+        assert!(!formula_accepts_mouse_ref_pick("plain", 5, None, None, false));
+
+        // 活跃点选态（pick_span 有效且光标在其末尾）：允许继续点击替换、Shift+点扩选、Ctrl+点追加
+        assert!(formula_accepts_mouse_ref_pick("=SUM(A1)", 7, None, Some((5, 7)), false));
+        assert!(formula_accepts_mouse_ref_pick("=SUM(A1)", 7, None, Some((5, 7)), true));
+        // 光标已移离 pick_span 末尾则不再视为活跃点选态
+        assert!(!formula_accepts_mouse_ref_pick("=SUM(A1)", 8, None, Some((5, 7)), false));
+
+        // 文本选区：选中括号内引用 A1:B4 可点选替换；Ctrl+A 全选整条公式 (0..len) 必须转焦点而非毁掉公式
+        assert!(formula_accepts_mouse_ref_pick("=SUM(A1:B4)", 10, Some((5, 10)), None, false));
+        assert!(formula_accepts_mouse_ref_pick("=SUM(A1:B4)", 5, Some((5, 10)), None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=SUM(A1:B4)", 11, Some((0, 11)), None, false));
+        assert!(!formula_accepts_mouse_ref_pick("=IF(A1=\"abc\",1,0)", 11, Some((8, 11)), None, false));
     }
 }

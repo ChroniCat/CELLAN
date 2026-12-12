@@ -175,6 +175,7 @@ pub(crate) enum MembersUiAction {
     JoinSharedInNewTab,
     OpenNewWindow,
     LeaveSession,
+    RequestHostSave,
     OpenFirewallPort,
     CheckUpdate,
     JumpToCell { sheet_idx: usize, row: u32, col: u32 },
@@ -322,6 +323,7 @@ pub(crate) fn show(
     let mut do_paste_join_new_tab = false;
     let mut do_new_window = false;
     let mut do_leave = false;
+    let mut do_request_host_save = false;
     let mut do_fw = false;
     let mut do_check_update = false;
     let mut toggle_dir_share: Option<bool> = None;
@@ -1494,6 +1496,18 @@ pub(crate) fn show(
                             }
                         }
                     } else {
+                        if ui_kit::secondary_button(
+                            ui,
+                            tr("请求主持人保存", "Request Host Save"),
+                        )
+                        .on_hover_text(tr(
+                            "请求主持人将当前协作内容保存到其原文件（按 Ctrl+S 仍可另存本地副本）",
+                            "Request the host to save the shared workbook (Ctrl+S still saves a local copy)",
+                        ))
+                        .clicked()
+                        {
+                            do_request_host_save = true;
+                        }
                         if ui_kit::secondary_button(ui, tr("断开协作", "Leave Session")).clicked()
                         {
                             do_leave = true;
@@ -1569,6 +1583,9 @@ pub(crate) fn show(
     }
     if do_leave {
         actions.push(MembersUiAction::LeaveSession);
+    }
+    if do_request_host_save {
+        actions.push(MembersUiAction::RequestHostSave);
     }
     if do_fw {
         actions.push(MembersUiAction::OpenFirewallPort);

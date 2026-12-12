@@ -180,6 +180,173 @@ pub enum SheetTabSync {
     Visibility { name: String, hidden: bool, very_hidden: bool },
 }
 
+/// Portable worksheet outline state (row/col grouping levels + summary/symbol settings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_levels: Vec<(u32, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_levels: Vec<(u32, u8)>,
+    pub summary_below: bool,
+    pub summary_right: bool,
+    pub symbols: bool,
+}
+
+impl Default for OutlineState {
+    fn default() -> Self {
+        Self {
+            row_levels: Vec::new(),
+            col_levels: Vec::new(),
+            summary_below: true,
+            summary_right: true,
+            symbols: true,
+        }
+    }
+}
+
+impl OutlineState {
+    pub fn capture(sh: &Sheet) -> Self {
+        let mut row_levels: Vec<(u32, u8)> = sh
+            .row_levels
+            .iter()
+            .filter(|&(&r, &lv)| r < MAX_ROWS && lv > 0 && lv <= 7)
+            .map(|(&r, &lv)| (r, lv))
+            .collect();
+        row_levels.sort_unstable_by_key(|&(r, _)| r);
+        let mut col_levels: Vec<(u32, u8)> = sh
+            .col_levels
+            .iter()
+            .filter(|&(&c, &lv)| c < MAX_COLS && lv > 0 && lv <= 7)
+            .map(|(&c, &lv)| (c, lv))
+            .collect();
+        col_levels.sort_unstable_by_key(|&(c, _)| c);
+        Self {
+            row_levels,
+            col_levels,
+            summary_below: sh.outline_summary_below,
+            summary_right: sh.outline_summary_right,
+            symbols: sh.outline_symbols,
+        }
+    }
+
+    pub fn canonical(&self) -> Self {
+        let mut rows: BTreeMap<u32, u8> = BTreeMap::new();
+        for &(r, lv) in &self.row_levels {
+            if r < MAX_ROWS && lv > 0 && lv <= 7 {
+                rows.insert(r, lv);
+            }
+        }
+        let mut cols: BTreeMap<u32, u8> = BTreeMap::new();
+        for &(c, lv) in &self.col_levels {
+            if c < MAX_COLS && lv > 0 && lv <= 7 {
+                cols.insert(c, lv);
+            }
+        }
+        Self {
+            row_levels: rows.into_iter().collect(),
+            col_levels: cols.into_iter().collect(),
+            summary_below: self.summary_below,
+            summary_right: self.summary_right,
+            symbols: self.symbols,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.row_levels.len() <= 100_000
+            && self.col_levels.len() <= MAX_COLS as usize
+            && self.row_levels.iter().all(|&(r, lv)| r < MAX_ROWS && lv <= 7)
+            && self.col_levels.iter().all(|&(c, lv)| c < MAX_COLS && lv <= 7)
+    }
+}
+
+/// Portable worksheet scenario manager state (`scenarios` + `scenario_settings`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenarios: Vec<crate::cell_shift_patch::PortableScenario>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqref: Option<String>,
+}
+
+impl ScenarioState {
+    pub fn capture(sh: &Sheet) -> Self {
+        Self::from_parts(&sh.scenarios, &sh.scenario_settings)
+    }
+
+    pub fn from_parts(
+        scenarios: &[crate::scenarios::Scenario],
+        settings: &crate::scenarios::ScenarioSettings,
+    ) -> Self {
+        Self {
+            scenarios: scenarios
+                .iter()
+                .map(crate::cell_shift_patch::PortableScenario::capture)
+                .collect(),
+            current: settings.current,
+            show: settings.show,
+            sqref: settings.sqref.clone(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.scenarios.len() <= 1_024
+            && self
+                .scenarios
+                .iter()
+                .map(crate::cell_shift_patch::PortableScenario::item_count)
+                .fold(0usize, usize::saturating_add)
+                <= MAX_BATCH_ITEMS
+            && self
+                .scenarios
+                .iter()
+                .all(crate::cell_shift_patch::PortableScenario::valid)
+            && self.current.is_none_or(|i| i < 10_000)
+            && self.show.is_none_or(|i| i < 10_000)
+            && self
+                .sqref
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+    }
+}
+
+/// Portable workbook-level calculation & date-system settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalcSettings {
+    pub calc_manual: bool,
+    pub calc_iterate: bool,
+    pub calc_max_iterations: u32,
+    pub calc_max_change: f64,
+    pub precision_as_displayed: bool,
+    pub date_1904: bool,
+}
+
+impl CalcSettings {
+    pub fn capture(wb: &crate::model::Workbook) -> Self {
+        Self {
+            calc_manual: wb.calc_manual,
+            calc_iterate: wb.calc_iterate,
+            calc_max_iterations: wb.calc_max_iterations,
+            calc_max_change: if wb.calc_max_change == 0.0 {
+                0.0
+            } else {
+                wb.calc_max_change
+            },
+            precision_as_displayed: wb.precision_as_displayed,
+            date_1904: wb.date_system == crate::model::DateSystem::D1904,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        (1..=10_000).contains(&self.calc_max_iterations)
+            && self.calc_max_change.is_finite()
+            && self.calc_max_change >= 0.0
+    }
+}
+
 /// 高频非单元格元数据同步载荷（避免访客修改列宽/隐藏/批注/筛选/CF/DV/标签后被锁死保存）
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum SheetMetaKind {
@@ -262,6 +429,98 @@ pub enum SheetMetaKind {
         before_note: Option<crate::notes::Note>,
         legacy_note: Option<crate::notes::Note>,
     },
+    /// Gen 6 CAS worksheet page setup (margins, orientation, print area, headers/footers, watermark, manual page breaks).
+    PageSetup {
+        before: Box<crate::page::PageSetup>,
+        after: Box<crate::page::PageSetup>,
+    },
+    /// Gen 6 CAS worksheet outline grouping levels and summary/symbol settings.
+    Outline {
+        before: Box<OutlineState>,
+        after: Box<OutlineState>,
+    },
+    /// Gen 6 CAS worksheet sparklines (canonical `(c, r)` order).
+    Sparklines {
+        before: Vec<crate::sparkline::Sparkline>,
+        after: Vec<crate::sparkline::Sparkline>,
+    },
+    /// Gen 6 CAS worksheet tab color.
+    TabColor {
+        before: Option<[u8; 3]>,
+        after: Option<[u8; 3]>,
+    },
+    /// Gen 6 CAS worksheet Scenario Manager state.
+    Scenarios {
+        before: Box<ScenarioState>,
+        after: Box<ScenarioState>,
+    },
+    /// Gen 6 per-cell ignored-error delta `(row, col, ignored)`.
+    IgnoredErrors(Vec<(u32, u32, bool)>),
+    /// Gen 6 shared worksheet view flags (`zoom_scale` stays strictly local and never crosses the wire).
+    SheetView {
+        show_gridlines: bool,
+        show_headings: bool,
+    },
+    /// Gen 6 host-arbitrated CAS worksheet protection & allowed-edit ranges.
+    /// `password` is validated on the host and stripped via `redacted()` before relaying to peers.
+    SheetProtection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<crate::protection::SheetProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Box<crate::protection::SheetProtection>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before_ranges: Vec<crate::protection::ProtectedRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after_ranges: Vec<crate::protection::ProtectedRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    /// Gen 6 host-arbitrated CAS workbook structure/window protection (`sheet == 0`).
+    /// `password` is validated on the host and stripped via `redacted()` before relaying to peers.
+    WorkbookProtection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<crate::protection::WorkbookProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Box<crate::protection::WorkbookProtection>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    /// Gen 6 host-arbitrated request to clear the workbook open password (`sheet == 0`).
+    /// `password` is verified against `wb.encryption.password` on the host and stripped via `redacted()` before relay.
+    ClearOpenPassword {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        password: String,
+    },
+    /// Gen 6 CAS workbook calculation & date-system settings (`sheet == 0`).
+    CalcSettings {
+        before: Box<CalcSettings>,
+        after: Box<CalcSettings>,
+    },
+    /// Gen 6 CAS workbook external links & removal state (`sheet == 0`).
+    ExternalLinks {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<crate::xlinks::ExternalBook>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<crate::xlinks::ExternalBook>,
+        #[serde(default)]
+        removed_before: bool,
+        #[serde(default)]
+        removed_after: bool,
+    },
+    /// Gen 6 CAS workbook external CSV / internal data sources (`sheet == 0`).
+    ExternalSources {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<crate::external::Source>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<crate::external::Source>,
+    },
+    /// Gen 6 CAS legacy CSE array formula region registry (`sh.arrays`).
+    LegacyArrays {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
+    },
 }
 
 /// A canonical snapshot and its surrounding encrypted JSON envelope must fit in one wire frame.
@@ -330,6 +589,125 @@ impl SheetMetaKind {
     #[inline]
     pub fn is_host_arbitrated_filter(&self) -> bool {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
+    }
+
+    /// True for all Gen 6 peer-equality metadata variants (`PageSetup` through `LegacyArrays`).
+    #[inline]
+    pub fn is_peer_eq_meta(&self) -> bool {
+        matches!(
+            self,
+            Self::PageSetup { .. }
+                | Self::Outline { .. }
+                | Self::Sparklines { .. }
+                | Self::TabColor { .. }
+                | Self::Scenarios { .. }
+                | Self::IgnoredErrors(_)
+                | Self::SheetView { .. }
+                | Self::SheetProtection { .. }
+                | Self::WorkbookProtection { .. }
+                | Self::ClearOpenPassword { .. }
+                | Self::CalcSettings { .. }
+                | Self::ExternalLinks { .. }
+                | Self::ExternalSources { .. }
+                | Self::LegacyArrays { .. }
+        )
+    }
+
+    /// True for Gen 6 metadata variants arbitrated on the host (kept out of generic `meta_log`
+    /// so Gen 5 peers never choke on them and host enforces CAS, `ProtOp`, and password rules).
+    #[inline]
+    pub fn is_host_arbitrated_meta(&self) -> bool {
+        self.is_peer_eq_meta()
+    }
+
+    /// True for any `SheetMetaKind` variant introduced in Gen 6 (`SheetFilter` + peer-equality meta).
+    #[inline]
+    pub fn requires_gen6_sync(&self) -> bool {
+        matches!(self, Self::SheetFilter { .. }) || self.is_peer_eq_meta()
+    }
+
+    /// True for workbook-scoped variants that require `sheet == 0`.
+    #[inline]
+    pub fn is_workbook_level(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkbookProtection { .. }
+                | Self::ClearOpenPassword { .. }
+                | Self::CalcSettings { .. }
+                | Self::ExternalLinks { .. }
+                | Self::ExternalSources { .. }
+        )
+    }
+
+    /// Strip plaintext passwords before broadcasting a host-approved protection frame or storing history.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::SheetProtection {
+                before,
+                after,
+                before_ranges,
+                after_ranges,
+                ..
+            } => Self::SheetProtection {
+                before: before.clone(),
+                after: after.clone(),
+                before_ranges: before_ranges.clone(),
+                after_ranges: after_ranges.clone(),
+                password: None,
+            },
+            Self::WorkbookProtection { before, after, .. } => Self::WorkbookProtection {
+                before: before.clone(),
+                after: after.clone(),
+                password: None,
+            },
+            Self::ClearOpenPassword { .. } => Self::ClearOpenPassword {
+                password: String::new(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Swap `before` and `after` (or flip booleans) for undo replay of reversible Gen 6 metadata edits.
+    /// Returns `None` for non-undoable or non-invertible variants (protection, clear open password, LWW view/freeze).
+    pub fn inverted(&self) -> Option<Self> {
+        match self {
+            Self::PageSetup { before, after } => Some(Self::PageSetup {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::Outline { before, after } => Some(Self::Outline {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::Sparklines { before, after } => Some(Self::Sparklines {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::TabColor { before, after } => Some(Self::TabColor {
+                before: *after,
+                after: *before,
+            }),
+            Self::Scenarios { before, after } => Some(Self::Scenarios {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::IgnoredErrors(items) => Some(Self::IgnoredErrors(
+                items.iter().map(|&(r, c, v)| (r, c, !v)).collect(),
+            )),
+            Self::CalcSettings { before, after } => Some(Self::CalcSettings {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::ExternalSources { before, after } => Some(Self::ExternalSources {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            Self::LegacyArrays { before, after } => Some(Self::LegacyArrays {
+                before: after.clone(),
+                after: before.clone(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn valid(&self, sheet: usize) -> bool {
@@ -431,6 +809,90 @@ impl SheetMetaKind {
                 SheetTabSync::Move { from, to } => *from < MAX_SHEET_INDEX && *to < MAX_SHEET_INDEX,
                 SheetTabSync::Visibility { name, .. } => name.len() <= 256,
             },
+            SheetMetaKind::PageSetup { before, after } => {
+                crate::cell_shift_patch::valid_page_setup(before)
+                    && crate::cell_shift_patch::valid_page_setup(after)
+            }
+            SheetMetaKind::Outline { before, after } => before.valid() && after.valid(),
+            SheetMetaKind::Sparklines { before, after } => {
+                before.len() <= 10_000
+                    && after.len() <= 10_000
+                    && before
+                        .iter()
+                        .chain(after)
+                        .all(crate::cell_shift_patch::valid_sparkline)
+            }
+            SheetMetaKind::TabColor { .. } => true,
+            SheetMetaKind::Scenarios { before, after } => before.valid() && after.valid(),
+            SheetMetaKind::IgnoredErrors(v) => {
+                v.len() <= 100_000
+                    && v.iter().all(|&(r, c, _)| cell_in_bounds(sheet, r, c))
+            }
+            SheetMetaKind::SheetView { .. } => true,
+            SheetMetaKind::SheetProtection {
+                before,
+                after,
+                before_ranges,
+                after_ranges,
+                password,
+            } => {
+                before
+                    .as_deref()
+                    .is_none_or(crate::cell_shift_patch::valid_sheet_protection)
+                    && after
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_sheet_protection)
+                    && before_ranges.len() <= 1_024
+                    && after_ranges.len() <= 1_024
+                    && before_ranges
+                        .iter()
+                        .chain(after_ranges)
+                        .all(crate::cell_shift_patch::valid_protected_range)
+                    && before_ranges
+                        .iter()
+                        .chain(after_ranges)
+                        .map(|r| r.sqref.len())
+                        .fold(0usize, usize::saturating_add)
+                        <= 10_000
+                    && password.as_ref().is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            }
+            SheetMetaKind::WorkbookProtection {
+                before,
+                after,
+                password,
+            } => {
+                sheet == 0
+                    && before
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_workbook_protection)
+                    && after
+                        .as_deref()
+                        .is_none_or(crate::cell_shift_patch::valid_workbook_protection)
+                    && password.as_ref().is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            }
+            SheetMetaKind::ClearOpenPassword { password } => {
+                sheet == 0 && password.len() <= MAX_SHORT_TEXT
+            }
+            SheetMetaKind::CalcSettings { before, after } => {
+                sheet == 0 && before.valid() && after.valid()
+            }
+            SheetMetaKind::ExternalLinks { before, after, .. } => {
+                sheet == 0
+                    && crate::peer_meta::valid_external_links_list(before)
+                    && crate::peer_meta::valid_external_links_list(after)
+                    && crate::peer_meta::external_links_cache_budget_ok(
+                        before.iter().chain(after.iter()),
+                    )
+            }
+            SheetMetaKind::ExternalSources { before, after } => {
+                sheet == 0
+                    && crate::peer_meta::valid_external_sources_list(before)
+                    && crate::peer_meta::valid_external_sources_list(after)
+            }
+            SheetMetaKind::LegacyArrays { before, after } => {
+                crate::peer_meta::valid_legacy_arrays_list(before, false)
+                    && crate::peer_meta::valid_legacy_arrays_list(after, true)
+            }
         }
     }
 }
@@ -758,6 +1220,46 @@ impl LockTable {
         }
     }
 
+    /// 检查批量删除不连续行区间是否会删除或平移其他站点正持有的活跃编辑租约（任何 `row >= min_start_row` 均冲突）
+    pub fn conflicts_delete_row_intervals(
+        &self,
+        sheet: usize,
+        intervals: &[(u32, u32)],
+        site: u32,
+        now_ms: u64,
+    ) -> Option<((u32, u32), &Holder)> {
+        let min_row = intervals.iter().map(|&(lo, _)| lo).min()?;
+        self.map
+            .iter()
+            .find(|((sh, r, _), h)| {
+                *sh == sheet
+                    && *r >= min_row
+                    && h.site != site
+                    && now_ms.saturating_sub(h.at_ms) < self.ttl_ms
+            })
+            .map(|((_, r, c), h)| ((*r, *c), h))
+    }
+
+    /// 批量删除不连续行区间后单遍同步平移租约表坐标；被删行上的租约一并移除
+    pub fn shift_delete_row_intervals(&mut self, sheet: usize, intervals: &[(u32, u32)]) {
+        if self.map.is_empty() {
+            return;
+        }
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let old = std::mem::take(&mut self.map);
+        for ((sh, r, c), h) in old {
+            if sh == sheet {
+                if let Some(nr) = del.map(r) {
+                    self.map.insert((sh, nr, c), h);
+                }
+            } else {
+                self.map.insert((sh, r, c), h);
+            }
+        }
+    }
+
     /// 工作表插入后同步平移租约表中的表索引
     pub fn shift_sheets_insert(&mut self, at: usize, count: usize) {
         if count == 0 || self.map.is_empty() {
@@ -1051,6 +1553,9 @@ pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
 
 /// 引入全员工作表自动筛选与原地高级筛选同步（`SheetMetaKind::SheetFilter`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
+
+/// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
+pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1578,6 +2083,11 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_peer_eq_meta(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_PEER_EQ_META
+    }
+
+    #[inline]
     pub const fn uses_compact_v3(&self) -> bool {
         self.binary_v3 && self.compact_v3
     }
@@ -1940,6 +2450,10 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ooxml_charts: Option<OoxmlChartSaveReceipt>,
     },
+    /// Gen 6 宿主拒绝访客的远程保存请求（例如宿主工作簿尚未命名或写盘失败），仅发给请求者以即时清除等待态。
+    SaveRejected {
+        reason: String,
+    },
     /// 协作成员宣告自己持有经过官方公钥签名的新版可执行文件（供房间内旧版成员无感接力更新）
     UpdateAnnounce {
         site: u32,
@@ -1994,6 +2508,31 @@ pub enum Msg {
         doc_id: String,
         head_seq: u64,
         payload_b64: String,
+    },
+    /// Gen 6 访客请求宿主开启编辑审计（`strict == false`）或开启/升级严格防篡改审计（`strict == true`）。
+    /// 宿主校验状态并生效后通过 `AuditSync` 向全员同步。
+    AuditModeReq {
+        site: u32,
+        strict: bool,
+    },
+    /// Gen 6 宿主拒绝访客的审计模式变更请求（如非 `.xlsx` 文件、文档处于高危异常状态等），仅发给请求者。
+    AuditModeRejected {
+        reason: String,
+    },
+    /// Gen 6 访客向宿主请求解锁受密码保护的可编辑区域（宿主校验密码后按站点记录授权并回执 `RangeUnlockResult`）。
+    RangeUnlockReq {
+        site: u32,
+        sheet: usize,
+        title: String,
+        password: String,
+    },
+    /// Gen 6 宿主回执访客的受保护区域解锁结果（仅发给请求者）。
+    RangeUnlockResult {
+        sheet: usize,
+        title: String,
+        granted: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
     },
     Bye { site: u32 },
     /// 宿主主动优雅关闭房间前的退场通知（向后兼容：旧版客户端在 `got_welcome` 后自动跳过未知消息，
@@ -2109,6 +2648,8 @@ pub const MAX_THREAD_ENTRY_TEXT_BYTES: usize = 64 * 1024;
 /// 单条批注线程 ID / 时间戳允许的最大字节数
 pub const MAX_THREAD_ENTRY_ID_BYTES: usize = 64;
 pub const MAX_THREAD_TIMESTAMP_BYTES: usize = 64;
+/// 单条 `RoomTxPatch` / 大型元数据 JSON 载荷的安全上限（严格低于 `MAX_PLAIN_LINE - 1024`）。
+pub const MAX_ROOM_TX_WIRE_JSON_BYTES: usize = 48 * 1024 * 1024 - 2048;
 
 #[inline]
 pub fn thread_entry_valid(e: &crate::notes::ThreadEntry) -> bool {
@@ -2414,6 +2955,11 @@ impl Msg {
             Msg::HostClosing { .. } => {
                 return Err("访客不能发送主持人退场通知");
             }
+            Msg::SaveRejected { .. }
+            | Msg::AuditModeRejected { .. }
+            | Msg::RangeUnlockResult { .. } => {
+                return Err("访客不能发送主持人权威回执");
+            }
             Msg::Op(op) => op.ts <= limit,
             Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
             // 排序最多连续分配 MAX_SORT_CELLS 个时间戳，预留一次完整排序和后续编辑的空间。
@@ -2537,18 +3083,26 @@ impl Msg {
             Msg::RoomTxRequest { id, revision, patch, .. } => {
                 *id > 0 && *revision <= MAX_LOGICAL_TS as usize && patch.wire_valid()
             }
-            Msg::RoomTxCommitted { id, first_ts, seq, patch, .. } => {
+            Msg::RoomTxCommitted { id, phase, first_ts, seq, patch, .. } => {
                 *id > 0
                     && ts_ok(*seq)
                     && first_ts
-                        .checked_add(patch.cell_op_count() as u64)
+                        .checked_add(
+                            patch.cell_op_count_for_phase(*phase != CellShiftPhase::Undo) as u64,
+                        )
                         .is_some_and(ts_ok)
                     && patch.wire_valid()
             }
             Msg::RoomTxRejected { reason, .. } => reason.len() <= MAX_SHORT_TEXT,
             Msg::RoomTxAck { seq, .. } => ts_ok(*seq),
-            Msg::RoomTxReceipt { id, first_ts, seq, patch, .. } => {
-                *id > 0 && ts_ok(*seq) && first_ts.checked_add(patch.cell_op_count() as u64).is_some_and(ts_ok)
+            Msg::RoomTxReceipt { id, phase, first_ts, seq, patch, .. } => {
+                *id > 0
+                    && ts_ok(*seq)
+                    && first_ts
+                        .checked_add(
+                            patch.cell_op_count_for_phase(*phase != CellShiftPhase::Undo) as u64,
+                        )
+                        .is_some_and(ts_ok)
                     && patch.wire_valid()
             }
             Msg::PivotSyncRequest { id, revision, patch, .. } => {
@@ -2676,6 +3230,31 @@ impl Msg {
                 payload_b64,
                 ..
             } => doc_id.len() <= 64 && payload_b64.len() <= 1024 * 1024,
+            Msg::AuditModeReq { .. } => true,
+            Msg::SaveRejected { reason } | Msg::AuditModeRejected { reason } => {
+                reason.len() <= MAX_SHORT_TEXT
+            }
+            Msg::RangeUnlockReq {
+                sheet,
+                title,
+                password,
+                ..
+            } => {
+                *sheet < MAX_SHEET_INDEX
+                    && !title.is_empty()
+                    && title.len() <= MAX_SHORT_TEXT
+                    && password.len() <= MAX_SHORT_TEXT
+            }
+            Msg::RangeUnlockResult {
+                sheet,
+                title,
+                reason,
+                ..
+            } => {
+                *sheet < MAX_SHEET_INDEX
+                    && title.len() <= MAX_SHORT_TEXT
+                    && reason.len() <= MAX_SHORT_TEXT
+            }
             Msg::HostClosing { session, .. } => session.len() <= MAX_SHORT_TEXT,
             Msg::Challenge { .. }
             | Msg::ChallengeSalt { .. }
@@ -3691,6 +4270,41 @@ impl BaselineBook {
         }
     }
 
+    /// 单遍批量删除不连续行区间（闭区间 `(lo, hi)`），同步平移目标表单元格/行样式并改写全工作簿公式。
+    pub fn delete_row_intervals(&mut self, target_sheet: usize, intervals: &[(u32, u32)]) {
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let Some(target_name) = self.sheets.get(target_sheet).map(|s| s.name.clone()) else {
+            return;
+        };
+        let min_row = del.min_at();
+        if let Some(sh) = self.sheets.get_mut(target_sheet) {
+            sh.remap_cell_axis(true, min_row, |r| del.map(r));
+            let moved: Vec<_> = sh
+                .row_styles
+                .extract_if(|&r, _| r >= min_row)
+                .filter_map(|(r, id)| del.map(r).map(|nr| (nr, id)))
+                .collect();
+            sh.row_styles.extend(moved);
+        }
+        let biff8 = self.biff8;
+        for sh in &mut self.sheets {
+            let own_name = sh.name.clone();
+            let changes: Vec<_> = sh
+                .formula_cells()
+                .filter_map(|(key, cell)| {
+                    let f = cell.formula.as_deref()?;
+                    let rewritten = del.rewrite_formula_for_source(f, &own_name, &target_name, biff8);
+                    (rewritten != f).then_some((key, rewritten))
+                })
+                .collect();
+            for (key, rewritten) in changes {
+                sh.set_formula_in_place(key.row, key.col, rewritten.into());
+            }
+        }
+    }
+
     pub fn insert_sheets(&mut self, at: usize, count: usize) {
         if count == 0 || at > self.sheets.len() {
             return;
@@ -3852,6 +4466,50 @@ pub fn shift_coord_set(
                 let Some(next) = row.checked_add(1) else { break };
                 start = next;
             }
+        }
+    }
+    coords.extend(moved);
+}
+
+/// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
+pub fn shift_cell_map_delete_rows<V>(
+    cells: &mut BTreeMap<(usize, u32, u32), V>,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+    mut relocate: impl FnMut(&mut V, u32, u32),
+) {
+    let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+        return;
+    };
+    let min_row = del.min_at();
+    let mut moved = Vec::new();
+    for ((_, r, c), mut value) in
+        cells.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_, _| true)
+    {
+        if let Some(row) = del.map(r) {
+            relocate(&mut value, row, c);
+            moved.push(((sheet, row, c), value));
+        }
+    }
+    cells.extend(moved);
+}
+
+/// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
+pub fn shift_coord_set_delete_rows(
+    coords: &mut BTreeSet<(usize, u32, u32)>,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+) {
+    let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+        return;
+    };
+    let min_row = del.min_at();
+    let mut moved = Vec::new();
+    for (_, r, c) in
+        coords.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_| true)
+    {
+        if let Some(row) = del.map(r) {
+            moved.push((sheet, row, c));
         }
     }
     coords.extend(moved);
@@ -4156,6 +4814,33 @@ impl CellOps {
                 if let Some(formula) = cell.permuted_formula(names, target_sheet, axis, from, n, at)
                 {
                     Arc::make_mut(cell).formula = Some(Arc::from(formula));
+                }
+            }
+        }
+    }
+
+    /// 仅对实际含公式的覆盖单元格执行单遍多区间删行公式引用改写
+    pub fn rewrite_formulas_delete_row_intervals(
+        &mut self,
+        names: &[String],
+        target_sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) {
+        let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
+            return;
+        };
+        let Some(target_name) = names.get(target_sheet) else {
+            return;
+        };
+        for &key in &self.formula_keys {
+            if let Some(cell) = self.overlay.get_mut(&key)
+                && let Some(own_name) = names.get(cell.sheet)
+                && let Some(f) = cell.formula.as_deref()
+            {
+                let rewritten = del.rewrite_formula_for_source(f, own_name, target_name, biff8);
+                if rewritten != f {
+                    Arc::make_mut(cell).formula = Some(Arc::from(rewritten));
                 }
             }
         }
@@ -4471,6 +5156,39 @@ impl Op {
         );
         (rewritten != formula).then_some(rewritten)
     }
+
+    pub fn delete_row_intervals_formula_for_source(
+        &self,
+        names: &[String],
+        target_sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) -> Option<String> {
+        let del = crate::structural::RowDeleteMap::from_intervals(intervals)?;
+        let formula = self.formula.as_deref()?;
+        let target_name = names.get(target_sheet)?;
+        let own_name = names.get(self.sheet)?;
+        let rewritten = del.rewrite_formula_for_source(formula, own_name, target_name, biff8);
+        (rewritten != formula).then_some(rewritten)
+    }
+}
+
+pub fn delete_row_intervals_cell_ops(cells: &mut CellOps, sheet: usize, intervals: &[(u32, u32)]) {
+    if intervals.is_empty() {
+        return;
+    }
+    shift_cell_map_delete_rows(&mut cells.overlay, sheet, intervals, |op, row, col| {
+        let cell = Arc::make_mut(op);
+        cell.row = row;
+        cell.col = col;
+    });
+    shift_coord_set_delete_rows(&mut cells.formula_keys, sheet, intervals);
+    if cells.baseline.is_some() {
+        shift_coord_set_delete_rows(&mut cells.removed_baseline, sheet, intervals);
+        if let Some(base) = &mut cells.baseline {
+            base.delete_row_intervals(sheet, intervals);
+        }
+    }
 }
 
 pub fn shift_cell_ops(cells: &mut CellOps, sheet: usize, op: &crate::structural::Structural) {
@@ -4654,6 +5372,32 @@ impl Peer {
         permute_cell_ops(&mut self.cells, sheet, axis, from, n, at);
         self.cells
             .rewrite_formulas_axis_permute(names, sheet, axis, from, n, at);
+    }
+
+    /// 批量删除不连续行区间后单遍平移副本坐标并改写全工作簿公式引用（与逆序逐段删除完全等价）。
+    pub fn delete_row_intervals_with_formulas(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        intervals: &[(u32, u32)],
+    ) {
+        let biff8 = self.cells.baseline().is_some_and(|b| b.biff8);
+        self.delete_row_intervals_for_source(names, sheet, intervals, biff8);
+    }
+
+    pub fn delete_row_intervals_for_source(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) {
+        if intervals.is_empty() {
+            return;
+        }
+        delete_row_intervals_cell_ops(&mut self.cells, sheet, intervals);
+        self.cells
+            .rewrite_formulas_delete_row_intervals(names, sheet, intervals, biff8);
     }
 
     /// 工作表插入后同步平移副本状态中的所有表索引

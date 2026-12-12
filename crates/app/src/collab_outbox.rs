@@ -174,9 +174,30 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
             (*a, *b) = range;
             true
         }
-        // Table and worksheet filters are conditional requests. Their original
-        // criteria/range are part of the host's compare-and-set check, not movable.
-        TableFilter { .. } | SheetFilter { .. } | SheetTab(_) | Freeze(None) | AutoFilter { range: None } => true,
+        IgnoredErrors(items) => {
+            items.retain_mut(|(row, col, _)| map(if rows { row } else { col }));
+            !items.is_empty()
+        }
+        // Table/worksheet filters and Gen 6 CAS/non-coordinate peer-equality metadata
+        // are host-arbitrated or worksheet-level and do not shift by local coordinates.
+        TableFilter { .. }
+        | SheetFilter { .. }
+        | SheetTab(_)
+        | Freeze(None)
+        | AutoFilter { range: None }
+        | PageSetup { .. }
+        | Outline { .. }
+        | Sparklines { .. }
+        | TabColor { .. }
+        | Scenarios { .. }
+        | SheetView { .. }
+        | SheetProtection { .. }
+        | WorkbookProtection { .. }
+        | ClearOpenPassword { .. }
+        | CalcSettings { .. }
+        | ExternalLinks { .. }
+        | ExternalSources { .. }
+        | LegacyArrays { .. } => true,
     }
 }
 
@@ -549,6 +570,49 @@ impl CollabOutbox {
         );
     }
 
+    /// Rebase queued unsubmitted cell/style/merge/meta chunks across a committed
+    /// multi-interval discontiguous row deletion (applied bottom-to-top so indices
+    /// match exact `RowDeleteMap` / reverse-order structural semantics).
+    pub(crate) fn shift_delete_row_intervals(
+        &mut self,
+        doc_uid: u64,
+        session: &str,
+        names: &[String],
+        sheet: usize,
+        intervals: &[(u32, u32)],
+        biff8: bool,
+    ) {
+        if self.chunks.is_empty() || intervals.is_empty() {
+            return;
+        }
+        for &(lo, hi) in intervals.iter().rev() {
+            let op = sheetcore::structural::Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            };
+            self.shift_structural(doc_uid, session, names, sheet, &op, biff8);
+        }
+    }
+
+    /// Rebase queued unsubmitted cell/style/merge/meta chunks across an ordered
+    /// sequence of structural steps (used by reversible Gen 6 `AxisStructural` and `Subtotal`).
+    pub(crate) fn shift_structural_steps(
+        &mut self,
+        doc_uid: u64,
+        session: &str,
+        names: &[String],
+        sheet: usize,
+        steps: &[sheetcore::structural::Structural],
+        biff8: bool,
+    ) {
+        if self.chunks.is_empty() || steps.is_empty() {
+            return;
+        }
+        for op in steps {
+            self.shift_structural(doc_uid, session, names, sheet, op, biff8);
+        }
+    }
+
     pub(crate) fn rebase_coordinates(
         &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
     ) {
@@ -583,10 +647,13 @@ impl CollabOutbox {
                             }
                         }
                     }
-                    OutboxPayload::Styles { sheet, .. }
-                    | OutboxPayload::Merge { sheet, .. }
-                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                    OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                         if *sheet >= at {
+                            *sheet += 1;
+                        }
+                    }
+                    OutboxPayload::SheetMeta { sheet, kind } => {
+                        if !kind.is_workbook_level() && *sheet >= at {
                             *sheet += 1;
                         }
                     }
@@ -618,10 +685,20 @@ impl CollabOutbox {
                             });
                             !ops.is_empty()
                         }
-                        OutboxPayload::Styles { sheet, .. }
-                        | OutboxPayload::Merge { sheet, .. }
-                        | OutboxPayload::SheetMeta { sheet, .. } => {
+                        OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                             if *sheet == at {
+                                false
+                            } else {
+                                if *sheet > at {
+                                    *sheet -= 1;
+                                }
+                                true
+                            }
+                        }
+                        OutboxPayload::SheetMeta { sheet, kind } => {
+                            if kind.is_workbook_level() {
+                                true
+                            } else if *sheet == at {
                                 false
                             } else {
                                 if *sheet > at {
@@ -662,10 +739,13 @@ impl CollabOutbox {
                             }
                         }
                     }
-                    OutboxPayload::Styles { sheet, .. }
-                    | OutboxPayload::Merge { sheet, .. }
-                    | OutboxPayload::SheetMeta { sheet, .. } => {
+                    OutboxPayload::Styles { sheet, .. } | OutboxPayload::Merge { sheet, .. } => {
                         *sheet = map(*sheet);
+                    }
+                    OutboxPayload::SheetMeta { sheet, kind } => {
+                        if !kind.is_workbook_level() {
+                            *sheet = map(*sheet);
+                        }
                     }
                 }
             }

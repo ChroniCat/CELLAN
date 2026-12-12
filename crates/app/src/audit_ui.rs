@@ -1098,8 +1098,24 @@ impl SheetApp {
             }
             return;
         }
-        if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作主持人开启编辑审计".into();
+        if let Some(net) = self.net.as_ref().filter(|n| !n.hosting) {
+            if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
+                self.set_status_warn("请等待协作连接就绪后再开启编辑审计");
+                return;
+            }
+            if !net.supports_peer_eq_meta() {
+                self.set_status_warn("当前协作主持人版本较旧，请升级客户端后再由访客开启编辑审计");
+                return;
+            }
+            if net.request_audit_mode(strict) {
+                self.status = if strict {
+                    "已向主持人请求开启严格防篡改审计…".into()
+                } else {
+                    "已向主持人请求开启编辑审计…".into()
+                };
+            } else {
+                self.set_status_warn("发送开启编辑审计请求失败，请检查协作连接");
+            }
             return;
         }
         if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
@@ -1150,8 +1166,20 @@ impl SheetApp {
             self.status = "当前工作簿已是严格防篡改模式".into();
             return;
         }
-        if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作主持人升级严格防篡改模式".into();
+        if let Some(net) = self.net.as_ref().filter(|n| !n.hosting) {
+            if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
+                self.set_status_warn("请等待协作连接就绪后再升级严格防篡改模式");
+                return;
+            }
+            if !net.supports_peer_eq_meta() {
+                self.set_status_warn("当前协作主持人版本较旧，请升级客户端后再升级严格防篡改模式");
+                return;
+            }
+            if net.request_audit_mode(true) {
+                self.status = "已向主持人请求升级为严格防篡改模式…".into();
+            } else {
+                self.set_status_warn("发送升级严格防篡改请求失败，请检查协作连接");
+            }
             return;
         }
         if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
@@ -1167,6 +1195,112 @@ impl SheetApp {
             None,
         );
         self.status = "已标记升级为「严格防篡改模式」，按 Ctrl+S 保存后密码学锁定生效".into();
+    }
+
+    /// 宿主响应 Gen 6 协作访客发来的开启编辑审计或升级严格防篡改请求，
+    /// 校验后签发审计基线/升级提交并返回最新 `AuditLog` 由协作传输层全员发布。
+    pub(crate) fn handle_guest_audit_mode_request(
+        &mut self,
+        name: &str,
+        strict: bool,
+    ) -> Result<Arc<AuditLog>, String> {
+        if let Some(existing) = self.wb.audit.log.clone() {
+            if !strict || existing.is_strict_tamper_alert() {
+                return Ok(existing);
+            }
+            if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
+                return Err("当前文档存在高危异常或已待升级，无法升级严格防篡改模式".into());
+            }
+            let kp = self.ensure_audit_keypair()?;
+            let author = audit_store::current_author(&self.app.my_name, &kp);
+            let mut upgraded = (*existing).clone();
+            upgraded.set_strict_tamper_alert();
+            let delta = sheetcore::audit::PendingAuditDelta::default();
+            let action = format!("升级严格防篡改（{name}请求）");
+            upgraded
+                .append_commit(
+                    &self.wb,
+                    author,
+                    &kp,
+                    &action,
+                    &delta,
+                    &[],
+                    None,
+                    sheetcore::revision::now_ms(),
+                )
+                .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
+            let arc = Arc::new(upgraded);
+            for sh in self.wb.sheets.iter_mut() {
+                sh.audit_sheet_idx = arc.resolve_sheet_slot_by_name(&sh.name);
+            }
+            self.wb.audit.log = Some(arc.clone());
+            self.doc.audit.audit_state.pending_upgrade_strict = false;
+            self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+            self.doc.audit.audit_state.verification =
+                Some(arc.verify_against_workbook(&self.wb));
+            self.finish_post_mutation_effects(
+                &sheetcore::tx::RecalcScope::None,
+                false,
+                false,
+                false,
+                None,
+            );
+            self.status = format!("已应协作成员「{name}」请求升级为严格防篡改模式");
+            return Ok(arc);
+        }
+        if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+            return Err(
+                "当前文件格式不支持内嵌审计记录，请先由主持人另存为 .xlsx 后再开启".into(),
+            );
+        }
+        if !self.doc.audit.audit_state.can_opt_in(&self.wb) {
+            return Err("当前文档存在防篡改高危异常或审计损坏，无法直接开启审计".into());
+        }
+        let kp = self.ensure_audit_keypair()?;
+        let author = audit_store::current_author(&self.app.my_name, &kp);
+        let log = AuditLog::enable_with_policy(
+            &self.wb,
+            author,
+            &kp,
+            sheetcore::revision::now_ms(),
+            strict,
+        )
+        .map_err(|e| format!("开启防篡改审计失败：{e:#}"))?;
+        let arc = Arc::new(log);
+        for sh in self.wb.sheets.iter_mut() {
+            sh.audit_sheet_idx = arc.resolve_sheet_slot_by_name(&sh.name);
+        }
+        self.wb.audit.log = Some(arc.clone());
+        self.wb.audit.stripped_marker = None;
+        self.wb.audit.parse_error = None;
+        self.wb.audit.strip_on_save = false;
+        self.doc.audit.audit_state.opt_in_enable = false;
+        self.doc.audit.audit_state.auto_enable_disabled = false;
+        self.doc.audit.audit_state.pending_strict_tamper_alert = false;
+        self.doc.audit.audit_state.pending_upgrade_strict = false;
+        self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+        self.doc.audit.audit_state.dirty_cell_authors.clear();
+        self.doc.audit.audit_state.dirty_merge_authors.clear();
+        self.doc.audit.audit_state.dirty_bulk_ops.clear();
+        self.doc.audit.audit_state.redo_bulk_ops.clear();
+        self.doc.audit.audit_state.pending_structural_ops.clear();
+        self.doc.audit.audit_state.redo_structural_ops.clear();
+        self.doc.audit.audit_state.pending_external_gap = None;
+        self.doc.audit.audit_state.verification =
+            Some(arc.verify_against_workbook(&self.wb));
+        self.finish_post_mutation_effects(
+            &sheetcore::tx::RecalcScope::None,
+            false,
+            false,
+            false,
+            None,
+        );
+        self.status = if strict {
+            format!("已应协作成员「{name}」请求开启严格防篡改审计")
+        } else {
+            format!("已应协作成员「{name}」请求开启编辑审计记录")
+        };
+        Ok(arc)
     }
 
     /// 为当前工作簿显式写入创世提交 #1（供单测使用，默认普通审计模式）
@@ -2693,7 +2827,10 @@ impl SheetApp {
     /// Backstage「文件 → 信息」中的编辑审计与防篡改状态卡片
     pub(crate) fn draw_backstage_audit_section(&mut self, ui: &mut egui::Ui, close: &mut bool) {
         let pal = crate::theme::palette();
-        let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
+        let is_guest = self
+            .net
+            .as_ref()
+            .is_some_and(|n| !n.hosting && (!n.supports_peer_eq_meta() || self.doc.collab.room_lost));
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
@@ -2871,7 +3008,10 @@ impl SheetApp {
         revert: &mut Option<usize>,
     ) {
         let pal = crate::theme::palette();
-        let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
+        let is_guest = self
+            .net
+            .as_ref()
+            .is_some_and(|n| !n.hosting && (!n.supports_peer_eq_meta() || self.doc.collab.room_lost));
         let mut do_export_csv = false;
         let mut do_export_clean = false;
         let mut do_export_archive = false;
@@ -3972,7 +4112,9 @@ impl SheetApp {
                             do_close = true;
                         }
                     } else if self.doc.audit.audit_state.can_opt_in(&self.wb)
-                        && !self.net.as_ref().is_some_and(|n| !n.hosting)
+                        && !self.net.as_ref().is_some_and(|n| {
+                            !n.hosting && (!n.supports_peer_eq_meta() || self.doc.collab.room_lost)
+                        })
                     {
                         ui.label(if en {
                             "Edit audit is not yet enabled for this workbook (disabled by default for compatibility with WPS / Excel). Click below to enable and save as .xlsx to track cell authors and edit history."

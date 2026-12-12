@@ -50,8 +50,7 @@ pub(crate) use recalc_sched::{
 #[cfg(test)]
 pub(crate) use recalc_sched::bulk_edit_touches_spill_or_array_footprint;
 pub(crate) use structural_ops::{
-    OutlineGroups, apply_delete_row_intervals_wb, axis_has_zero_in_range,
-    visible_row_intervals_in_range,
+    OutlineGroups, axis_has_zero_in_range, visible_row_intervals_in_range,
 };
 mod validation;
 mod find_navigation;
@@ -64,7 +63,8 @@ use formula_edit::{
     FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens, apply_formula_pick,
     auto_close_formula_parens, clear_formula_help_rect, draw_formula_help, fn_arg_labels_for,
     fn_arg_names, fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
-    formula_arg_char_span, formula_expects_ref_at_caret, formula_help_at_with_recent,
+    formula_accepts_mouse_ref_pick, formula_arg_char_span, formula_expects_ref_at_caret,
+    formula_help_at_with_recent,
     formula_help_keys_ext, formula_layout_job_with_caret, formula_signature, function_desc,
     help_url, intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
     pointer_over_formula_help, sync_text_edit_cursor,
@@ -211,6 +211,7 @@ mod session_lock;
 mod single_instance;
 mod recovery;
 mod version_history;
+mod backup_center;
 mod theme;
 mod win_chrome;
 
@@ -602,10 +603,10 @@ pub(crate) struct EditState {
             Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
         >,
     >,
-    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, Arc<Galley>)`。
+    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, fx_expanded, Arc<Galley>)`。
     cached_fx_preview_galley: std::rc::Rc<
         std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
+            Option<(String, Option<usize>, [u8; 4], u32, u32, bool, std::sync::Arc<egui::Galley>)>,
         >,
     >,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
@@ -1339,6 +1340,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
     }
 
     fn ctx_mut(&mut self) -> structural_ops::StructuralOpsCtx<'_> {
+        let editing_starts_with_eq = self.can_switch_target_for_formula_ref();
         structural_ops::StructuralOpsCtx {
             wb: &mut self.wb,
             undo: &mut self.undo,
@@ -1355,7 +1357,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             collab: &mut self.doc.collab,
             status: &mut self.status,
             is_editing: self.editing.is_some(),
-            editing_starts_with_eq: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
+            editing_starts_with_eq,
             wiz_pick_active: self.editor.wiz_pick.is_some(),
             tabs: &mut self.workspace.tabs,
             active_tab: self.workspace.active_tab,
@@ -1438,14 +1440,6 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool {
         SheetApp::write_preflight(self, keys, what)
-    }
-
-    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, what)
-    }
-
-    fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
-        SheetApp::block_unsynced_guest_edit(self, what)
     }
 
     fn finish_pending_edit(&mut self) -> bool {
@@ -1599,17 +1593,6 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::commit_meta_tx(self, label, focus, edit, recalc, invalidate_render_caches, sync_kinds)
     }
 
-    fn commit_structure_tx(
-        &mut self,
-        label: String,
-        focus: (usize, u32, u32),
-        before: sheetcore::undo::StructureSnapshot,
-        after: sheetcore::undo::StructureSnapshot,
-        effects: sheetcore::tx::TxEffects,
-    ) -> u64 {
-        SheetApp::commit_structure_tx(self, label, focus, before, after, effects)
-    }
-
     fn finish_post_mutation_effects(
         &mut self,
         recalc: &sheetcore::tx::RecalcScope,
@@ -1628,16 +1611,20 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         );
     }
 
-    fn record_table_edit(
+    fn execute_table_intent(
         &mut self,
-        label: &str,
-        deltas: Vec<sheetcore::undo::CellDelta>,
-        rich: Vec<sheetcore::tx::CellRichDelta>,
-        before: sheetcore::table::Table,
-        after: sheetcore::table::Table,
-        filter: bool,
-    ) {
-        SheetApp::record_table_edit(self, label, deltas, rich, before, after, filter);
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<bool, String> {
+        SheetApp::execute_table_intent(self, intent)
+    }
+
+    fn execute_delete_row_intervals(
+        &mut self,
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+        label: String,
+    ) -> Result<bool, String> {
+        SheetApp::execute_delete_row_intervals(self, sheet, intervals, label)
     }
 
     fn replay_local_image_in_room(&mut self) -> Option<bool> {
@@ -1752,6 +1739,24 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::open_data_dlg_with_col(self, tab, preferred_col);
     }
 
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+
+    fn mark_peer_eq_meta_synced(
+        &mut self,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+        layout_ok_before: bool,
+    ) {
+        SheetApp::mark_peer_eq_meta_synced(self, sheet, kind, layout_ok_before);
+    }
+
     fn prepare_cloned_sheet_objects(
         &self,
         wb: &Workbook,
@@ -1775,6 +1780,27 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
         self.load_sheet_view(0);
         self.recalc_all_and_deps_adaptive();
+    }
+
+    fn try_request_room_axis_structural(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> Result<bool, String> {
+        SheetApp::try_request_room_axis_structural(self, sheet, op)
+    }
+
+    fn submit_parked_tab_sheet_transfer(
+        &mut self,
+        target_doc: usize,
+        patch: sheetcore::tx::SheetTabPatch,
+        pending: crate::doc_session::PendingCrossTabSheetMove,
+    ) -> Result<(), String> {
+        SheetApp::submit_parked_tab_sheet_transfer(self, target_doc, patch, pending)
+    }
+
+    fn lock_now(&self) -> u64 {
+        SheetApp::lock_now(self)
     }
 }
 
@@ -2555,6 +2581,7 @@ impl SheetApp {
                 recovery_pw: None,
                 recovery_open: None,
                 version_history: Default::default(),
+                backup_center: Default::default(),
                 xlink_last_check: None,
                 xlink_stamps: std::collections::HashMap::new(),
                 xlink_resolved: std::collections::HashMap::new(),
@@ -2586,6 +2613,7 @@ impl SheetApp {
                 cse_pending: false,
                 fx_expanded: false,
                 fx_bar_height: 82.0,
+                fx_bar_height_manual: false,
                 name_box_w: 108.0,
                 name_buf: String::new(),
                 name_edit: false,
@@ -2673,6 +2701,8 @@ impl SheetApp {
                 dv_query: String::new(),
                 dv_hilite: 0,
                 note_hover_hold: None,
+                dismissed_selected_comment: None,
+                dismissed_hover_comment: None,
                 last_comment_callout_rects: Vec::new(),
                 callout_scroll_cmds: std::collections::HashMap::new(),
                 last_view: Vec2::new(800.0, 600.0),
@@ -3008,12 +3038,16 @@ impl SheetApp {
             if !orphans.is_empty() {
                 let count = orphans.len();
                 app.app.recovery_orphans = orphans;
-                app.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                app.app.backup_center.open_window(
+                    Some(backup_center::types::BackupCenterTab::CrashRecovery),
+                    app.workspace.has_open_workbook,
+                    count,
+                );
                 app.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
                     detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。".into(),
-                    actions: vec![("查看恢复文件".into(), NoticeAction::OpenRecovery)],
+                    actions: vec![("打开备份中心".into(), NoticeAction::OpenRecovery)],
                     tag: Some("recovery"),
                     target_doc_uid: None,
                 });
@@ -3250,13 +3284,8 @@ impl SheetApp {
         false
     }
 
-    fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
-        (
-            sh.cols.revision(),
-            sh.rows.revision(),
-            sh.hidden_rows_user.revision(),
-            sh.hidden_cols.revision(),
-        )
+    fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
+        collab_session::sheet_layout_revs(sh)
     }
 
     fn sheet_layout_is_synced(&self, sh: &sheetcore::model::Sheet) -> bool {
@@ -3313,6 +3342,7 @@ impl SheetApp {
     fn receive_host_save_with_watermark(&mut self, clock: u64, watermark_seq: Option<u64>) { doc_io::save::receive_host_save_with_watermark(self, clock, watermark_seq); }
     fn format_save_error_detail(wb: &Workbook, error: String) -> String { doc_io::save::format_save_error_detail(wb, error) }
     fn save(&mut self, force_dialog: bool) { doc_io::save::save(self, force_dialog); }
+    pub(crate) fn request_host_save(&mut self) -> bool { doc_io::save::request_host_save(self) }
     fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) { doc_io::save::save_with_certificate(self, force_dialog, certificate); }
     fn save_host(&self) -> Option<(String, u64, Option<(u64, usize)>)> { doc_io::save::save_host(self) }
     fn check_save_host(path: &std::path::Path, my_session: Option<&str>) -> Option<String> { doc_io::save::check_save_host(path, my_session) }
@@ -3354,6 +3384,531 @@ impl SheetApp {
     fn commit_edit_before_close(&mut self, ctx: &egui::Context) { doc_io::save::commit_edit_before_close(self, ctx); }
     fn pause_close(&mut self, uid: u64, error: Option<String>) { doc_io::save::pause_close(self, uid, error); }
     fn tab_close_confirm_dialog(&mut self, ctx: &egui::Context) { doc_io::dialogs::tab_close_confirm_dialog(self, ctx); }
+
+    /// 打开本地备份中心弹窗并同步扫描异常退出草稿（自动退场旧异常恢复侧栏避免重复窗口）。
+    pub(crate) fn open_backup_center(&mut self, tab: Option<backup_center::types::BackupCenterTab>) {
+        if self.is_non_ai_sidebar_open(app_state::RightSidebarSlot::Recovery) {
+            self.close_non_ai_sidebar(
+                app_state::RightSidebarSlot::Recovery,
+                app_state::CloseReason::Preempted,
+            );
+        }
+        self.app.recovery_orphans = recovery::scan_orphaned_entries();
+        self.app.backup_center.open_window(
+            tab,
+            self.workspace.has_open_workbook,
+            self.app.recovery_orphans.len(),
+        );
+    }
+
+    /// 立即为当前工作簿创建一条手动本地增量快照。
+    pub(crate) fn trigger_manual_backup_now(&mut self, note: String) {
+        if !self.workspace.has_open_workbook {
+            let msg = "当前没有已打开的工作簿，无法创建手动备份".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.tasks.has_io() {
+            let msg = "当前文档正在读写中，请稍后再手动备份".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        let title = self.tab_title(self.workspace.active_tab);
+        if self.app.backup_center.trigger_manual_backup(
+            None,
+            self.doc_uid,
+            title,
+            &self.wb,
+            note,
+            &self.app.prefs,
+        ) {
+            self.status = "正在创建本地增量备份快照…".into();
+        } else {
+            let msg = "无法初始化本地备份目录，请检查应用数据目录权限".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+        }
+    }
+
+    /// 文档保存成功后自动衔接未命名备份谱系并按策略记录保存后快照。
+    pub(crate) fn on_backup_doc_saved(
+        &mut self,
+        doc_uid: u64,
+        old_path: Option<PathBuf>,
+        new_path: PathBuf,
+    ) {
+        self.app.backup_center.on_doc_saved(
+            None,
+            doc_uid,
+            old_path,
+            new_path,
+            &self.app.prefs,
+        );
+    }
+
+    /// 每帧定时增量备份调度与后台备份结果轮询。
+    pub(crate) fn tick_backup_center(&mut self, ctx: &egui::Context) {
+        let typing_active = self.editing.is_some()
+            || self
+                .app
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        let user_busy = typing_active
+            || self
+                .app
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+            || self
+                .tasks
+                .last_edit
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+            || self.doc.calc.bg_recalc_rx.is_some()
+            || self.pivot_ui.bg_rx.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+            || self.interaction.col_drag.is_some()
+            || self.interaction.row_drag.is_some()
+            || self.interaction.fill_drag.is_some()
+            || self.interaction.chart_drag.is_some()
+            || self.interaction.pic_drag.is_some();
+
+        if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
+            let active_title = self.tab_title(self.workspace.active_tab);
+            let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
+            candidates.push(backup_center::TimedBackupCandidate {
+                doc_uid: self.doc_uid,
+                title: active_title,
+                wb: &self.wb,
+                opening_or_saving: self.tasks.has_io(),
+            });
+            for tab in &self.workspace.tabs {
+                if let TabSlot::Parked(doc) = tab {
+                    candidates.push(backup_center::TimedBackupCandidate {
+                        doc_uid: doc.core.doc_uid,
+                        title: doc.title.clone(),
+                        wb: &doc.core.wb,
+                        opening_or_saving: doc.core.tasks.has_io(),
+                    });
+                }
+            }
+            self.app.backup_center.tick_timed_backups(
+                ctx,
+                &self.app.prefs,
+                self.workspace.has_open_workbook,
+                typing_active,
+                user_busy,
+                &candidates,
+            );
+        }
+
+        let active_doc_id = self
+            .workspace
+            .has_open_workbook
+            .then(|| backup_center::doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1);
+        let active_path = self.wb.path.clone();
+        let effects = self.app.backup_center.poll_worker(
+            Some(ctx),
+            active_doc_id,
+            active_path,
+            &self.app.prefs,
+        );
+        if !effects.is_empty() {
+            self.apply_backup_host_effects(ctx, effects);
+        }
+    }
+
+    /// 渲染本地备份中心模态窗口并派发用户动作。
+    pub(crate) fn draw_backup_center(&mut self, ctx: &egui::Context) {
+        if !self.app.backup_center.open {
+            return;
+        }
+        let title = if self.workspace.has_open_workbook {
+            self.tab_title(self.workspace.active_tab)
+        } else {
+            String::new()
+        };
+        let active = backup_center::ActiveDocContext {
+            has_active_doc: self.workspace.has_open_workbook,
+            doc_uid: self.doc_uid,
+            title,
+            path: self.wb.path.clone(),
+            is_collab: self.net.is_some(),
+            is_busy: self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some(),
+            crash_orphans: &self.app.recovery_orphans,
+            prefs: &self.app.prefs,
+        };
+        let effects = self.app.backup_center.show_window(ctx, &active);
+        if !effects.is_empty() {
+            self.apply_backup_host_effects(ctx, effects);
+        }
+        if self.app.backup_center.open {
+            self.chrome.dialog_modal = true;
+        }
+    }
+
+    /// 底部状态栏本地备份状态徽章（点击直达本地备份中心对应标签页）。
+    pub(crate) fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette();
+        let en = i18n::is_en();
+        let orphan_cnt = self.app.recovery_orphans.len();
+        let busy = self.app.backup_center.is_busy();
+        let (label, fg, bg, target_tab, tip) = if orphan_cnt > 0 {
+            let lbl = if en {
+                format!("Recover {orphan_cnt}")
+            } else {
+                format!("待恢复 {orphan_cnt} 份")
+            };
+            let tip = i18n::pick(
+                "检测到异常退出恢复草稿 · 点击打开本地备份中心「异常恢复」",
+                "Crash recovery drafts available · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.warn_fg,
+                pal.warn_bg,
+                backup_center::types::BackupCenterTab::CrashRecovery,
+                tip,
+            )
+        } else if busy {
+            let lbl = i18n::pick("正在备份…", "Backing up…").to_string();
+            let tip = i18n::pick(
+                "后台正在写入本地增量备份快照 · 点击打开本地备份中心",
+                "Capturing local incremental snapshot · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.accent,
+                pal.accent_tint,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        } else if let Some(hhmm) = self.app.backup_center.last_backup_hhmm.as_deref() {
+            let lbl = if en {
+                format!("Backed up {hhmm}")
+            } else {
+                format!("已备份 {hhmm}")
+            };
+            let tip = i18n::pick(
+                "本地增量备份已就绪 · 点击打开本地备份中心",
+                "Local incremental backup ready · Click to open Backup Center",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.text_weak,
+                pal.hover,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        } else {
+            let lbl = i18n::pick("备份中心", "Backup").to_string();
+            let tip = i18n::pick(
+                "打开本地备份中心（历史快照、异常恢复与备份策略）",
+                "Open Local Backup Center (snapshots, crash recovery & settings)",
+            )
+            .to_string();
+            (
+                lbl,
+                pal.text_weak,
+                Color32::TRANSPARENT,
+                backup_center::types::BackupCenterTab::CurrentDoc,
+                tip,
+            )
+        };
+
+        ui.add_space(4.0);
+        let font = FontId::proportional(11.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font, Color32::PLACEHOLDER);
+        let pill_w = (galley.size().x + 28.0).max(66.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 19.0), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if resp.hovered() {
+            if bg == Color32::TRANSPARENT {
+                pal.hover
+            } else {
+                ui_kit::lerp_color(bg, pal.accent_tint, 0.35)
+            }
+        } else {
+            bg
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 9.5, fill);
+        }
+        ui_icons::draw_mono(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(rect.left() + 10.5, rect.center().y), Vec2::splat(11.5)),
+            ui_icons::Icon::Revision,
+            fg,
+        );
+        let text_pos = Align2::LEFT_CENTER
+            .anchor_size(egui::pos2(rect.left() + 20.0, rect.center().y), galley.size())
+            .min;
+        ui.painter()
+            .galley_with_override_text_color(text_pos, galley, fg);
+        ui_kit::a11y_name(&resp, &label, true, Some(self.app.backup_center.open));
+        ui_kit::focus_ring(ui, &resp, rect, 9.5);
+        if resp.on_hover_text(tip).clicked() {
+            self.open_backup_center(Some(target_tab));
+        }
+    }
+
+    /// 执行本地备份中心发回的宿主级副作用（保持备份中心模块对 `SheetApp` 零耦合）。
+    fn apply_backup_host_effects(
+        &mut self,
+        ctx: &egui::Context,
+        effects: Vec<backup_center::BackupHostEffect>,
+    ) {
+        use backup_center::BackupHostEffect;
+        for effect in effects {
+            match effect {
+                BackupHostEffect::StatusMessage(msg) => {
+                    self.status = msg;
+                }
+                BackupHostEffect::SavePrefs(new_settings) => {
+                    backup_center::apply_settings_to_prefs(&mut self.app.prefs, &new_settings);
+                    self.app.prefs.save();
+                    self.app.backup_center.set_feedback("备份设置已保存", false);
+                    ctx.request_repaint();
+                }
+                BackupHostEffect::OpenNewTab {
+                    title,
+                    snap_id: _,
+                    book,
+                } => {
+                    let banner = NoticeBanner {
+                        level: NoticeLevel::Info,
+                        title: format!("已在新标签打开历史备份副本「{title}」"),
+                        detail: "当前为脱离原路径的独立副本，查看或编辑后可点击「另存为」保存到正式路径。".into(),
+                        actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                        tag: Some("backup_copy"),
+                        target_doc_uid: None,
+                    };
+                    doc_io::tabs::open_detached_workbook_in_new_tab(
+                        self,
+                        *book,
+                        format!("已打开历史备份副本：{title}"),
+                        Some(banner),
+                    );
+                }
+                BackupHostEffect::RestoreReloadOnDisk {
+                    doc_uid,
+                    path,
+                    pre_restore_snap_id: _,
+                    password,
+                } => {
+                    recovery::remove_for_doc(doc_uid);
+                    if self.doc_uid == doc_uid {
+                        if let Some(pw) = password {
+                            self.detach_session_for_navigation();
+                            self.doc.collab.room_password.clear();
+                            self.doc.collab.collab_ui_cache = None;
+                            self.doc.collab.collab_ui_probe_rx = None;
+                            self.doc.collab.collab_ui_probe_path = None;
+                            self.workspace.has_open_workbook = true;
+                            self.workspace.show_start = false;
+                            self.app.recent_cache = None;
+                            doc_io::open::open_path_with_password_inner(self, path, pw, true);
+                        } else {
+                            self.open_path(path);
+                        }
+                        self.set_notice(NoticeBanner {
+                            level: NoticeLevel::Info,
+                            title: "已恢复至选定的历史快照".into(),
+                            detail: "恢复前已自动在本地备份中心保存一份「恢复前保护」快照，可随时回退。".into(),
+                            actions: Vec::new(),
+                            tag: Some("backup_restored"),
+                            target_doc_uid: None,
+                        });
+                    } else {
+                        self.status = "历史快照已写回磁盘（恢复前保护快照已保存）".into();
+                    }
+                    self.app.backup_center.mark_needs_refresh();
+                }
+                BackupHostEffect::RestoreReplaceInMemory {
+                    doc_uid,
+                    book,
+                    pre_restore_snap_id: _,
+                } => {
+                    recovery::remove_for_doc(doc_uid);
+                    if self.doc_uid == doc_uid {
+                        let banner = NoticeBanner {
+                            level: NoticeLevel::Info,
+                            title: "已恢复至选定的历史快照".into(),
+                            detail: "恢复前已自动在本地备份中心保存一份「恢复前保护」快照，可随时回退。".into(),
+                            actions: Vec::new(),
+                            tag: Some("backup_restored"),
+                            target_doc_uid: Some(doc_uid),
+                        };
+                        doc_io::tabs::replace_active_workbook_with_restored(
+                            self,
+                            *book,
+                            "已恢复至历史快照（已自动保存恢复前保护快照）".into(),
+                            Some(banner),
+                        );
+                        self.finish_post_mutation_effects(
+                            &sheetcore::tx::RecalcScope::Full,
+                            false,
+                            true,
+                            true,
+                            None,
+                        );
+                    }
+                    self.app.backup_center.mark_needs_refresh();
+                }
+                BackupHostEffect::RecoverCrashDraft { token, password } => {
+                    if self.app.recovery_open.is_some() {
+                        self.app.backup_center.set_feedback("正在加载另一份恢复草稿，请稍候", true);
+                        continue;
+                    }
+                    let Some(entry) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .find(|e| e.token == token)
+                        .cloned()
+                    else {
+                        self.app.backup_center.set_feedback("未找到对应的恢复草稿，可能已被清理", true);
+                        continue;
+                    };
+                    match recovery::PendingRestore::start(entry, password, ctx.clone()) {
+                        Ok(pending) => {
+                            self.app.recovery_open = Some(pending);
+                            self.app.backup_center.set_pending_crash_restore(true);
+                            self.app.backup_center.close_window();
+                            self.status = "正在加载异常恢复草稿…".into();
+                        }
+                        Err(err) => {
+                            self.app.backup_center.set_feedback(
+                                format!("无法启动异常恢复线程：{err}"),
+                                true,
+                            );
+                        }
+                    }
+                }
+                BackupHostEffect::DeleteCrashDraft { token } => {
+                    if let Some(pos) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .position(|e| e.token == token)
+                    {
+                        let entry = self.app.recovery_orphans.remove(pos);
+                        recovery::remove_entry(&entry);
+                        if self.app.recovery_orphans.is_empty() {
+                            self.clear_notice_tag("recovery");
+                        }
+                        self.app.backup_center.set_feedback("已删除指定的异常退出草稿", false);
+                    }
+                }
+                BackupHostEffect::ClearAllCrashDrafts => {
+                    for entry in self.app.recovery_orphans.drain(..) {
+                        recovery::remove_entry(&entry);
+                    }
+                    self.clear_notice_tag("recovery");
+                    self.app.backup_center.set_feedback("已清空全部异常退出草稿", false);
+                }
+                BackupHostEffect::RequestManualBackup { note } => {
+                    self.trigger_manual_backup_now(note);
+                }
+                BackupHostEffect::RequestRestoreCurrent {
+                    doc_id,
+                    snap_id,
+                    password,
+                } => {
+                    if !self.workspace.has_open_workbook {
+                        self.app.backup_center.set_feedback("当前没有已打开的工作簿可恢复", true);
+                        continue;
+                    }
+                    if self.net.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前处于局域网协作会话，禁止直接覆盖恢复；请先退出协作或改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前文档正在执行保存、打开或透视表刷新任务，请稍后再恢复",
+                            true,
+                        );
+                        continue;
+                    }
+                    if !self.finish_pending_edit() {
+                        self.app.backup_center.set_feedback("请先完成或取消当前单元格编辑后再恢复", true);
+                        continue;
+                    }
+                    let title = self.tab_title(self.workspace.active_tab);
+                    let effective_pw = password
+                        .or_else(|| self.wb.encryption.as_ref().map(|e| e.password.clone()));
+                    self.app.backup_center.dispatch_restore_to_current(
+                        Some(ctx),
+                        self.doc_uid,
+                        title,
+                        &self.wb,
+                        doc_id,
+                        snap_id,
+                        effective_pw,
+                    );
+                }
+                BackupHostEffect::RequestExportSnapshot {
+                    doc_id,
+                    snap_id,
+                    is_legacy_clv,
+                    suggested_name,
+                } => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(&suggested_name)
+                        .save_file()
+                    {
+                        self.app.backup_center.dispatch_export_snapshot(
+                            Some(ctx),
+                            doc_id,
+                            snap_id,
+                            is_legacy_clv,
+                            dest,
+                        );
+                    }
+                }
+                BackupHostEffect::RequestExportCrashDraft {
+                    token,
+                    suggested_name,
+                } => {
+                    let Some(entry) = self
+                        .app
+                        .recovery_orphans
+                        .iter()
+                        .find(|e| e.token == token)
+                        .cloned()
+                    else {
+                        self.app.backup_center.set_feedback("未找到对应的异常恢复草稿", true);
+                        continue;
+                    };
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(&suggested_name)
+                        .save_file()
+                    {
+                        self.app.backup_center.dispatch_export_crash_draft(
+                            Some(ctx),
+                            &entry,
+                            dest,
+                        );
+                    }
+                }
+                BackupHostEffect::OpenBackupFolder(root) => {
+                    if let Err(err) = backup_center::open_folder_in_explorer(&root) {
+                        self.app.backup_center.set_feedback(err, true);
+                    }
+                }
+            }
+        }
+    }
 
     fn poll_bg_panic(&mut self) {
         if let Ok(mut slot) = BG_PANIC_NOTICE.lock() {
@@ -3639,7 +4194,7 @@ impl SheetApp {
                     }
                 }
                 NoticeAction::OpenRecovery => {
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                 }
                 NoticeAction::RestartForUpdate => {
                     if doc_io::tabs::can_manual_restart_after_update(self) {
@@ -3868,8 +4423,94 @@ impl SheetApp {
     }
 
     fn range_edit_allowed(&self, identity:u64, pr:&sheetcore::protection::ProtectedRange) -> bool {
-        !pr.has_password() || (self.net.is_none() && !self.doc.collab.room_lost &&
-            self.doc.analysis.range_grants.iter().any(|(doc,sheet,grant)| *doc==self.doc_uid && *sheet==identity && grant==pr))
+        !pr.has_password()
+            || self.doc.analysis.range_grants.iter().any(|(doc, sheet, grant)| {
+                *doc == self.doc_uid && *sheet == identity && grant == pr
+            })
+    }
+
+    pub(crate) fn range_edit_allowed_for_site(
+        &self,
+        site: u32,
+        identity: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool {
+        if !pr.has_password() {
+            return true;
+        }
+        if self.net.as_ref().is_some_and(|n| n.site == site) {
+            return self.range_edit_allowed(identity, pr);
+        }
+        self.doc
+            .collab
+            .peer_range_grants
+            .get(&(site, identity))
+            .is_some_and(|grants| grants.iter().any(|g| g == pr))
+    }
+
+    pub(crate) fn cell_locked_for_site(&self, site: u32, sheet: usize, r: u32, c: u32) -> bool {
+        let sh = self.wb.sheet(sheet);
+        if sh
+            .protected_ranges
+            .iter()
+            .any(|pr| pr.contains(r, c) && self.range_edit_allowed_for_site(site, sh.identity, pr))
+        {
+            return false;
+        }
+        let sid = sh.style_of(r, c);
+        self.wb.styles.get(sid).locked
+    }
+
+    /// 请求解锁受密码保护的允许编辑区域：单机或主持人直接本地校验授信；
+    /// Gen 6 协作访客经主持人远端校验并登记每成员授权，确保后续跨网单元格编辑也被宿主放行。
+    pub(crate) fn request_protected_range_unlock(
+        &mut self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<bool, String> {
+        let pr = self
+            .wb
+            .verify_protected_range_unlock(sheet, title, password)
+            .map_err(|e| e.to_owned())?;
+        if self.is_collab_guest() {
+            let Some(net) = self.net.as_ref() else {
+                return Err("协作连接尚未就绪".into());
+            };
+            if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
+                let msg = "协作连接尚未就绪或已中断，暂无法向主持人申请解锁区域".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.supports_peer_eq_meta() {
+                let msg = "当前协作房间存在旧版客户端，暂不支持协作解锁受密码保护区域，请升级后再试".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.request_range_unlock(sheet, title.to_owned(), password.to_owned()) {
+                let msg = "发送区域解锁请求失败，请检查协作连接".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            self.status = format!("已向主持人申请解锁区域「{title}」…");
+            return Ok(false);
+        }
+        if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
+            let exists = self
+                .doc
+                .analysis
+                .range_grants
+                .iter()
+                .any(|(d, sid, g)| *d == self.doc_uid && *sid == identity && g == &pr);
+            if !exists {
+                self.doc
+                    .analysis
+                    .range_grants
+                    .push((self.doc_uid, identity, pr));
+            }
+        }
+        self.status = format!("已允许编辑区域「{title}」");
+        Ok(true)
     }
 
     fn local_has_any_locked(&self, sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
@@ -4026,9 +4667,6 @@ impl SheetApp {
     }
 
     pub(crate) fn open_protect_sheet_dialog(&mut self) {
-        if self.block_unsynced_guest_edit("保护工作表") {
-            return;
-        }
         let lock_wb = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
         let sh=self.wb.sheet(self.sheet_idx);
         self.dialogs.security.protect_dlg = Some(ProtectDlg {
@@ -5607,6 +6245,9 @@ impl SheetApp {
                 members_ui::MembersUiAction::LeaveSession => {
                     self.leave_session();
                 }
+                members_ui::MembersUiAction::RequestHostSave => {
+                    self.request_host_save();
+                }
                 members_ui::MembersUiAction::OpenFirewallPort => {
                     self.open_firewall_port();
                 }
@@ -6876,17 +7517,42 @@ impl SheetApp {
         )
     }
 
+    /// 当前编辑状态是否处于可接受鼠标点选单元格/行列标引用的合法槽位（对齐 Excel 规则）。
+    pub(crate) fn can_mouse_pick_formula_ref(&self, ctrl: bool) -> bool {
+        if self.editor.wiz_pick.is_some() {
+            return false;
+        }
+        let Some(ed) = self.editing.as_ref() else {
+            return false;
+        };
+        formula_accepts_mouse_ref_pick(
+            &ed.buf,
+            ed.caret,
+            ed.text_selection,
+            self.editor.pick_span,
+            ctrl,
+        )
+    }
+
+    /// 切换工作表或工作簿标签时是否保持跨表/跨簿取引用模式（完整公式末尾切表应先提交再切换）。
+    pub(crate) fn can_switch_target_for_formula_ref(&self) -> bool {
+        self.can_mouse_pick_formula_ref(false)
+            || (self.editor.wiz_pick.is_none()
+                && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                && !self.is_on_edit_origin())
+    }
+
     /// UI-11.6：公式编辑中切工作表只换视图、不提交（Excel 里点另一张表页是接着取引用）。
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
         if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) { return false; }
         if idx == self.sheet_idx {
             return true;
         }
-        let formula_edit = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let formula_edit = self.can_switch_target_for_formula_ref();
         if !formula_edit {
+            if !self.finish_pending_edit() {
+                return false;
+            }
             return self.switch_sheet_view(idx);
         }
         self.editor.edit_doc_uid.get_or_insert(self.doc_uid);
@@ -7243,10 +7909,26 @@ impl SheetApp {
         structural_ops::axis_step_visible(axis, from, max_idx, forward)
     }
 
-    /// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
+    /// 当前视口实际可见的数据行数（跳过隐藏行、扣除冻结行与列大纲表头；含底部部分可见行）。
     fn visible_page_rows(&self) -> u32 {
         let (_, rows) = self.view_axes();
-        structural_ops::visible_page_rows(&rows, self.interaction.last_view.y, self.doc.view.scroll.y)
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (fy, _) = structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+        let col_gutter_h = if self.doc.view.show_headings && sh.outline_symbols && !sh.col_levels.is_empty() {
+            let outline = structural_ops::OutlineGroups::from_sheet(sh);
+            grid::OutlineMetrics::from_sheet(true, true, &outline).col_gutter_h
+        } else {
+            0.0
+        };
+        let head_h = structural_ops::effective_header_height(self.doc.view.show_headings, col_gutter_h);
+        structural_ops::visible_body_page_rows(
+            &rows,
+            self.interaction.last_view.y,
+            head_h,
+            rows.pos(fy),
+            fy,
+            self.doc.view.scroll.y,
+        )
     }
 
     /// 下一个可见行/列，跳过隐藏（尺寸为 0）的行/列。
@@ -7259,9 +7941,21 @@ impl SheetApp {
     /// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
     fn visible_page_bounds(&self) -> (u32, u32) {
         let (_, rows) = self.view_axes();
-        structural_ops::visible_page_bounds(
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (fy, _) = structural_ops::effective_freeze_panes(self.doc.view.view_mode, sh.freeze);
+        let col_gutter_h = if self.doc.view.show_headings && sh.outline_symbols && !sh.col_levels.is_empty() {
+            let outline = structural_ops::OutlineGroups::from_sheet(sh);
+            grid::OutlineMetrics::from_sheet(true, true, &outline).col_gutter_h
+        } else {
+            0.0
+        };
+        let head_h = structural_ops::effective_header_height(self.doc.view.show_headings, col_gutter_h);
+        structural_ops::visible_body_page_bounds(
             &rows,
             self.interaction.last_view.y,
+            head_h,
+            rows.pos(fy),
+            fy,
             self.doc.view.scroll.y,
             self.sel.0,
         )
@@ -9709,6 +10403,7 @@ impl SheetApp {
                 }
                 self.doc.comments.pinned_comments.remove(&(sheet_id, *k));
                 self.doc.comments.comment_card_offsets.remove(&(sheet_id, *k));
+                self.doc.comments.hidden_in_show_all.remove(&(sheet_id, *k));
             }
             if !note_diffs.is_empty() {
                 sh.notes_dirty = true;
@@ -9901,6 +10596,72 @@ impl SheetApp {
         keys
     }
 
+    /// O(1) 判断当前工作表是否包含至少 2 个不同单元格的批注/线程会话。
+    pub(crate) fn sheet_has_multiple_comments(&self, sheet_idx: usize) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        if sh.notes.len() >= 2 || sh.threads.len() >= 2 {
+            return true;
+        }
+        match (sh.notes.keys().next(), sh.threads.keys().next()) {
+            (Some(nk), Some(tk)) => nk != tk,
+            _ => false,
+        }
+    }
+
+    /// O(1) 判断当前工作表是否存在除 `(row, col)` 之外的其他批注/线程（驱动便签弹窗“上一条/下一条”显隐）。
+    pub(crate) fn sheet_has_other_comment(&self, sheet_idx: usize, row: u32, col: u32) -> bool {
+        if self.sheet_has_multiple_comments(sheet_idx) {
+            return true;
+        }
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        let cur = sheetcore::model::CellRef::new(row, col);
+        sh.notes.keys().chain(sh.threads.keys()).any(|&k| k != cur)
+    }
+
+    /// O(M) 时间 / O(1) 空间单趟扫描，按 `(row, col)` 字典序定位当前单元格的前驱或后继批注（首尾环绕）。
+    pub(crate) fn sheet_next_comment_key(
+        &self,
+        sheet_idx: usize,
+        cur: (u32, u32),
+        forward: bool,
+    ) -> Option<(u32, u32)> {
+        let sh = self.wb.sheets.get(sheet_idx)?;
+        let iter = sh
+            .notes
+            .keys()
+            .chain(sh.threads.keys())
+            .map(|k| (k.row, k.col));
+        if forward {
+            let mut min_all: Option<(u32, u32)> = None;
+            let mut min_after: Option<(u32, u32)> = None;
+            for pos in iter {
+                if min_all.is_none_or(|m| pos < m) {
+                    min_all = Some(pos);
+                }
+                if pos > cur && min_after.is_none_or(|m| pos < m) {
+                    min_after = Some(pos);
+                }
+            }
+            min_after.or(min_all)
+        } else {
+            let mut max_all: Option<(u32, u32)> = None;
+            let mut max_before: Option<(u32, u32)> = None;
+            for pos in iter {
+                if max_all.is_none_or(|m| pos > m) {
+                    max_all = Some(pos);
+                }
+                if pos < cur && max_before.is_none_or(|m| pos > m) {
+                    max_before = Some(pos);
+                }
+            }
+            max_before.or(max_all)
+        }
+    }
+
     /// 切换指定单元格批注的单格固定常显状态
     pub(crate) fn toggle_pin_comment(&mut self, sheet_idx: usize, r: u32, c: u32) -> bool {
         let Some(sh) = self.wb.sheets.get(sheet_idx) else {
@@ -9917,6 +10678,7 @@ impl SheetApp {
             false
         } else {
             self.doc.comments.pinned_comments.insert((sid, key));
+            self.reveal_comment_display(sid, key);
             self.status = format!("已固定显示批注 {}", cell_name(ar, ac));
             true
         }
@@ -9962,6 +10724,8 @@ impl SheetApp {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, key);
         let sh = self.wb.sheet(self.sheet_idx);
         let cur = sh
             .threads
@@ -9969,6 +10733,17 @@ impl SheetApp {
             .and_then(|tc| tc.entries.first().map(|e| e.text.clone()))
             .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
             .unwrap_or_default();
+        if let Some(ctx) = ctx {
+            if let Some((prev_r, prev_c, _)) = self.dialogs.note.note_edit {
+                note_editor_dialog::clear_note_editor_widget_state(
+                    ctx,
+                    self.dialogs.note.note_edit_sheet,
+                    prev_r,
+                    prev_c,
+                );
+            }
+            note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
+        }
         self.dialogs.note.note_edit = Some((r, c, cur));
         self.dialogs.note.note_edit_sheet = self.sheet_idx;
         self.dialogs.note.note_edit_anchor = anchor;
@@ -9980,29 +10755,18 @@ impl SheetApp {
         }
     }
 
-    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注）
+    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，单趟 O(M) 零分配）
     fn note_step(&mut self, forward: bool) {
-        let keys = self.sheet_comment_keys(self.sheet_idx);
-        if keys.is_empty() {
+        let cur = self.note_anchor(self.sel.0, self.sel.1);
+        let Some(target) = self.sheet_next_comment_key(self.sheet_idx, cur, forward) else {
             self.status = "当前表没有批注".into();
             return;
-        }
-        let cur = self.note_anchor(self.sel.0, self.sel.1);
-        let target = if forward {
-            keys.iter()
-                .find(|k| **k > cur)
-                .copied()
-                .unwrap_or(keys[0])
-        } else {
-            keys.iter()
-                .rev()
-                .find(|k| **k < cur)
-                .copied()
-                .unwrap_or(*keys.last().unwrap())
         };
         self.sel = target;
         self.sel_end = target;
         self.ensure_visible();
+        let sid = self.wb.sheet(self.sheet_idx).identity;
+        self.reveal_comment_display(sid, sheetcore::model::CellRef::new(target.0, target.1));
         self.status = format!("批注 {}", cell_name(target.0, target.1));
     }
 
@@ -10018,26 +10782,43 @@ impl SheetApp {
             sh.notes.contains_key(&key) || sh.threads.contains_key(&key)
         };
         if has_cur {
+            let sid = self.wb.sheet(si).identity;
             if self.app.show_all_comments {
-                self.app.show_all_comments = false;
-                let sid = self.wb.sheet(si).identity;
-                self.doc.comments.pinned_comments.remove(&(sid, key));
-                self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                if self.doc.comments.hidden_in_show_all.remove(&(sid, key)) {
+                    self.reveal_comment_display(sid, key);
+                    self.status = format!("已显示批注 {}", cell_name(r, c));
+                } else {
+                    self.app.show_all_comments = false;
+                    self.doc.comments.hidden_in_show_all.clear();
+                    self.doc.comments.pinned_comments.remove(&(sid, key));
+                    self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
+                }
             } else {
                 self.toggle_pin_comment(si, r, c);
             }
         } else {
-            let keys = self.sheet_comment_keys(si);
-            if keys.is_empty() {
+            let first = self
+                .wb
+                .sheets
+                .get(si)
+                .and_then(|sh| {
+                    sh.notes
+                        .keys()
+                        .chain(sh.threads.keys())
+                        .map(|k| (k.row, k.col))
+                        .min()
+                });
+            let Some(t) = first else {
                 self.status = "当前表没有批注".into();
                 return;
-            }
-            let t = keys[0];
+            };
             self.sel = t;
             self.sel_end = t;
             self.ensure_visible();
             let sid = self.wb.sheet(si).identity;
-            self.doc.comments.pinned_comments.insert((sid, sheetcore::model::CellRef::new(t.0, t.1)));
+            let first_key = sheetcore::model::CellRef::new(t.0, t.1);
+            self.doc.comments.pinned_comments.insert((sid, first_key));
+            self.reveal_comment_display(sid, first_key);
             self.status = format!("已定位并固定显示批注 {}", cell_name(t.0, t.1));
         }
     }
@@ -10056,6 +10837,9 @@ impl SheetApp {
         season_len: usize,
         confidence_pct: u8,
     ) -> Result<String, String> {
+        if !self.can_change_sheets() {
+            return Err(self.status.clone());
+        }
         let Some(raw_rect) = Self::parse_rect(range) else {
             return Err(format!("区域「{range}」看不懂，写成 A1:B13 或 A1:A13"));
         };
@@ -10186,20 +10970,31 @@ impl SheetApp {
             sh.set(r, 7, Cell { value: Value::Text((*k2).into()), formula: None });
             sh.set(r, 8, Cell { value: Value::Number(*v), formula: None });
         }
-        self.wb.sheets.push(sh);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let idx = self.wb.sheets.len() - 1;
-        self.switch_sheet_view(idx);
-        self.sel = (0, 0);
-        self.sel_end = (0, 0);
-        self.status = format!(
-            "已生成 ETS 预测表「{name}」：季节周期={}，RMSE={:.4}，R²={:.3}，外推 {} 期（{pct_lbl}% 置信区间）",
-            ets.season_len,
-            ets.rmse,
-            ets.r2,
-            periods
+        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let was_collab = self.net.is_some();
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
         );
+        self.execute_local_tx(intent, Some("生成预测工作表".into()), prev_focus)
+            .map_err(|_| {
+                if !was_collab {
+                    self.status = "无法创建预测工作表".into();
+                }
+                self.status.clone()
+            })?;
+        if !was_collab {
+            let idx = self.wb.sheets.len().saturating_sub(1);
+            self.switch_sheet_view(idx);
+            self.sel = (0, 0);
+            self.sel_end = (0, 0);
+            self.status = format!(
+                "已生成 ETS 预测表「{name}」：季节周期={}，RMSE={:.4}，R²={:.3}，外推 {} 期（{pct_lbl}% 置信区间）",
+                ets.season_len,
+                ets.rmse,
+                ets.r2,
+                periods
+            );
+        }
         Ok(self.status.clone())
     }
 
@@ -10252,54 +11047,41 @@ impl SheetApp {
         if cols.is_empty() {
             return Err("至少填一个汇总列".into());
         }
-        if self.net.is_some() {
-            return Err("分类汇总会插入多行并更新全簿引用。请先断开协作再执行。".into());
-        }
         if self.rect_overlaps_any_pivot(self.sheet_idx, rect) {
             return Err("不能在数据透视表区域内执行分类汇总".into());
         }
         if !self.write_preflight_op(&[], "分类汇总", sheetcore::protection::ProtOp::InsertRows) {
             return Err(self.status.clone());
         }
-        let idx = self.sheet_idx;
-        let earliest = sheetcore::structural::Structural::InsertRows { at: rect.0 + 1, n: 1 };
-        let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &earliest);
-        let rep = sheetcore::subtotal::try_subtotal_workbook_opts(
-            &mut self.wb,
-            idx,
-            rect,
+        let intent = sheetcore::room_tx::SubtotalIntent::Apply {
+            sheet: self.sheet_idx,
+            region: rect,
             key_col,
-            &cols,
-            f,
+            value_cols: cols,
+            func: f,
             opts,
-        )
-        .map_err(|e| {
-            self.status = e.into();
-            e.to_string()
-        })?;
-        if rep.groups == 0 {
-            return Err("选区内没有可分组的行".into());
-        }
-        sheetcore::formula::recalc_all(&mut self.wb);
-        self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
-        self.doc.calc.deps_built = true;
-        let after = before.capture_after(&self.wb);
-        let effects = sheetcore::tx::TxEffects {
-            invalidate_render_caches: true,
-            coord_changed: true,
-            structural: true,
-            touched_sheets: vec![idx],
-            ..Default::default()
         };
-        self.commit_structure_tx(
-            "分类汇总",
-            (idx, self.sel.0, self.sel.1),
-            before,
-            after,
-            effects,
-        );
-        self.status = format!("分类汇总：{} 组，插了 {} 行（{}）", rep.groups, rep.rows, f.label());
-        Ok(self.status.clone())
+        self.execute_subtotal_intent(intent)
+    }
+
+    pub(crate) fn subtotal_remove(&mut self, range: &str) -> Result<String, String> {
+        let Some(raw_rect) = Self::parse_rect(range) else {
+            return Err(format!("区域「{range}」看不懂"));
+        };
+        let Some(rect) = self.clamp_rect_to_used(raw_rect) else {
+            return Err("选区内没有可移除的分类汇总行".into());
+        };
+        if self.rect_overlaps_any_pivot(self.sheet_idx, rect) {
+            return Err("不能在数据透视表区域内移除分类汇总".into());
+        }
+        if !self.write_preflight_op(&[], "移除分类汇总", sheetcore::protection::ProtOp::DeleteRows) {
+            return Err(self.status.clone());
+        }
+        let intent = sheetcore::room_tx::SubtotalIntent::Remove {
+            sheet: self.sheet_idx,
+            region: rect,
+        };
+        self.execute_subtotal_intent(intent)
     }
 
     fn flash_local_owner(&self, r: u32, c: u32) -> bool {
@@ -11087,14 +11869,22 @@ impl SheetApp {
                     self.dialogs.collab_chart_app.options_dlg_open = true;
                     close = true;
                 }
+                backstage_ui::BackstageAction::OpenBackupCenter => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CurrentDoc));
+                    close = true;
+                }
+                backstage_ui::BackstageAction::BackupNow => {
+                    self.trigger_manual_backup_now(String::new());
+                    close = true;
+                }
                 backstage_ui::BackstageAction::OpenVersionHistory => {
                     if let Some(path) = self.wb.path.clone() {
                         self.open_version_history_sidebar(ctx, &path);
                     }
                 }
                 backstage_ui::BackstageAction::OpenRecovery => {
-                    self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
+                    close = true;
                 }
                 backstage_ui::BackstageAction::SaveAs => self.save(true),
                 backstage_ui::BackstageAction::ExportPdf => self.export_pdf_dialog(),
@@ -11105,9 +11895,24 @@ impl SheetApp {
                     self.register_file_association(true);
                 }
                 backstage_ui::BackstageAction::ClearOpenPassword => {
-                    self.wb.encryption = None;
-                    self.wb.dirty = true;
-                    self.status = "已取消打开密码，保存后生效".into();
+                    let password = self
+                        .wb
+                        .encryption
+                        .as_ref()
+                        .map(|e| e.password.clone())
+                        .unwrap_or_default();
+                    let was_guest = self.is_collab_guest();
+                    if self
+                        .commit_peer_eq_meta(
+                            0,
+                            "取消打开密码",
+                            sheetcore::sync::SheetMetaKind::ClearOpenPassword { password },
+                        )
+                        .unwrap_or(false)
+                        && !was_guest
+                    {
+                        self.status = "已取消打开密码，保存后生效".into();
+                    }
                 }
                 backstage_ui::BackstageAction::OpenEncryptDialog => {
                     self.dialogs.security.enc_dlg =
@@ -11157,6 +11962,7 @@ impl SheetApp {
         if !self.dialogs.collab_chart_app.options_dlg_open {
             return;
         }
+        let before_calc = self.wb.capture_calc_settings();
         let actions = {
             let mut octx = backstage_ui::OptionsCtx {
                 open: &mut self.dialogs.collab_chart_app.options_dlg_open,
@@ -11186,12 +11992,20 @@ impl SheetApp {
                     self.doc_gen = self.doc_gen.wrapping_add(1);
                 }
                 backstage_ui::OptionsAction::CalcSettingsChanged => {
-                    self.finish_post_mutation_effects(
-                        &sheetcore::tx::RecalcScope::None,
-                        true,
-                        false,
-                        false,
-                        None,
+                    let after_calc = self.wb.capture_calc_settings();
+                    let restore = sheetcore::sync::SheetMetaKind::CalcSettings {
+                        before: Box::new(after_calc.clone()),
+                        after: Box::new(before_calc.clone()),
+                    };
+                    let _ = self.wb.apply_remote_peer_eq_meta(0, &restore);
+                    self.doc.calc.manual_calc = before_calc.calc_manual;
+                    let _ = self.commit_peer_eq_meta(
+                        0,
+                        "更改计算设置",
+                        sheetcore::sync::SheetMetaKind::CalcSettings {
+                            before: Box::new(before_calc.clone()),
+                            after: Box::new(after_calc),
+                        },
                     );
                 }
                 backstage_ui::OptionsAction::RecalcAll => self.recalc_all_async(),
@@ -11199,9 +12013,11 @@ impl SheetApp {
                 backstage_ui::OptionsAction::RegisterFileAssoc => {
                     self.register_file_association(true);
                 }
+                backstage_ui::OptionsAction::OpenBackupCenter => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::Settings));
+                }
                 backstage_ui::OptionsAction::OpenRecovery => {
-                    self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                 }
                 backstage_ui::OptionsAction::OpenVersionHistory => {
                     if let Some(path) = self.wb.path.clone() {
@@ -11576,32 +12392,7 @@ impl SheetApp {
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
         let key = sheetcore::model::CellRef::new(r, c);
-        let (thread_snap, existing_author, has_existing) = {
-            let sh = self.wb.sheet(target_sheet);
-            let tc = sh.threads.get(&key).cloned();
-            let author = tc
-                .as_ref()
-                .map(|t| t.root_author().to_string())
-                .filter(|a| !a.is_empty())
-                .or_else(|| {
-                    sh.notes
-                        .get(&key)
-                        .map(|n| n.author.clone())
-                        .filter(|a| !a.is_empty())
-                })
-                .unwrap_or_else(|| {
-                    if self.app.my_name.trim().is_empty() {
-                        "CELLAN".to_string()
-                    } else {
-                        self.app.my_name.trim().to_string()
-                    }
-                });
-            let exists = tc.is_some() || sh.notes.contains_key(&key);
-            (tc, author, exists)
-        };
-        let all_comment_keys = self.sheet_comment_keys(target_sheet);
-        let has_nav = !all_comment_keys.is_empty()
-            && (all_comment_keys.len() > 1 || !all_comment_keys.contains(&(r, c)));
+        let has_nav = self.sheet_has_other_comment(target_sheet, r, c);
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
         let target = note_editor_dialog::NoteDialogTarget {
@@ -11609,26 +12400,51 @@ impl SheetApp {
             row: r,
             col: c,
         };
-        let actions = note_editor_dialog::show_note_dialog(
-            ctx,
-            &mut note_editor_dialog::NoteDialogUiCtx {
-                target,
-                text: &mut text,
-                thread_snap: thread_snap.as_ref(),
-                existing_author: &existing_author,
-                has_existing,
-                has_nav,
-                default_author_for_stamp: &default_author_for_stamp,
-                note_focus_requested: &mut self.dialogs.note.note_focus_requested,
-                note_edit_anchor: self.dialogs.note.note_edit_anchor,
-                note_editor_ui: &mut self.dialogs.note.note_editor_ui,
-                note_reply_buf: &mut self.dialogs.note.note_reply_buf,
-                comments_panel: &mut self.comments_panel,
-                show_all_comments: &mut self.app.show_all_comments,
-                auto_show_selected_comment: &mut self.app.auto_show_selected_comment,
-            },
-        );
+        let actions = {
+            let sh = self.wb.sheet(target_sheet);
+            let thread_snap = sh.threads.get(&key);
+            let fallback_author = {
+                let trimmed = self.app.my_name.trim();
+                if trimmed.is_empty() { "CELLAN" } else { trimmed }
+            };
+            let existing_author = thread_snap
+                .map(|t| t.root_author())
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    sh.notes
+                        .get(&key)
+                        .map(|n| n.author.as_str())
+                        .filter(|a| !a.is_empty())
+                })
+                .unwrap_or(fallback_author);
+            let has_existing = thread_snap.is_some() || sh.notes.contains_key(&key);
+            note_editor_dialog::show_note_dialog(
+                ctx,
+                &mut note_editor_dialog::NoteDialogUiCtx {
+                    target,
+                    text: &mut text,
+                    thread_snap,
+                    existing_author,
+                    has_existing,
+                    has_nav,
+                    default_author_for_stamp: &default_author_for_stamp,
+                    note_focus_requested: &mut self.dialogs.note.note_focus_requested,
+                    note_edit_anchor: self.dialogs.note.note_edit_anchor,
+                    note_editor_ui: &mut self.dialogs.note.note_editor_ui,
+                    note_reply_buf: &mut self.dialogs.note.note_reply_buf,
+                    comments_panel: &mut self.comments_panel,
+                    show_all_comments: &mut self.app.show_all_comments,
+                    auto_show_selected_comment: &mut self.app.auto_show_selected_comment,
+                },
+            )
+        };
+        let keep_open = actions
+            .iter()
+            .any(|a| matches!(a, note_editor_dialog::NoteDialogAction::KeepOpen));
         note_editor_dialog::apply_note_dialog_actions(self, Some(ctx), target, actions);
+        if keep_open {
+            self.dialogs.note.note_edit = Some((r, c, text));
+        }
     }
     /// 画一个单元格：底色、条件格式、文字、边框、批注标记。
     /// 冻结窗格要复用它，所以单独拎出来。
@@ -12295,10 +13111,20 @@ impl SheetApp {
     }
 
     fn set_page<F: Fn(&mut sheetcore::page::PageSetup)>(&mut self, f: F) {
-        let sheet = self.wb.sheet_mut(self.sheet_idx);
-        f(&mut sheet.page);
-        sheet.page_dirty = true;
-        self.wb.dirty = true;
+        let si = self.sheet_idx;
+        let Some(before) = self.wb.capture_page_setup(si) else {
+            return;
+        };
+        let mut after = before.clone();
+        f(&mut after);
+        let _ = self.commit_peer_eq_meta(
+            si,
+            "页面设置",
+            sheetcore::sync::SheetMetaKind::PageSetup {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        );
     }
 
 
@@ -12586,15 +13412,6 @@ impl SheetApp {
         structural_ops::selection_is_columns(self)
     }
 
-    fn record_outline_undo(
-        &mut self,
-        label: &str,
-        before_rows: std::collections::HashMap<u32, u8>,
-        before_cols: std::collections::HashMap<u32, u8>,
-    ) {
-        structural_ops::record_outline_undo(self, label, before_rows, before_cols);
-    }
-
     /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
     fn auto_outline(&mut self) {
         structural_ops::auto_outline(self);
@@ -12747,10 +13564,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                 has_open_workbook: self.workspace.has_open_workbook,
                 modal_blocking_escape: self.chrome.dialog_modal
                     || ui_kit::is_dialog_blocking(ui.ctx())
+                    || self.app.backup_center.open
                     || self.dialogs.collab_chart_app.options_dlg_open
                     || self.dialogs.collab_chart_app.about_open
                     || self.dialogs.collab_chart_app.help_open
                     || self.dialogs.collab_chart_app.profile_open,
+                crash_draft_count: self.app.recovery_orphans.len(),
                 home_query: &mut self.app.home_query,
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
@@ -12765,6 +13584,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                 home_page::HomePageAction::OpenOptions => {
                     self.dialogs.collab_chart_app.options_dlg_tab = 0;
                     self.dialogs.collab_chart_app.options_dlg_open = true;
+                }
+                home_page::HomePageAction::OpenBackupCenter => {
+                    self.open_backup_center(None);
                 }
                 home_page::HomePageAction::TogglePin(p) => {
                     recent::toggle_pin(&p);
@@ -13914,6 +14736,7 @@ impl SheetApp {
     fn has_any_non_grid_overlay(&self) -> bool {
         self.workspace.show_start
             || self.app.backstage
+            || self.app.backup_center.open
             || self.chrome.dialog_modal
             || self.dialogs.page_setup.print_preview
             || self.chrome.palette_open
@@ -14545,6 +15368,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context) { SheetApp::set_zoom_interactive(self, zoom, ctx); }
     fn toggle_spotlight(&mut self) { SheetApp::toggle_spotlight(self); }
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_audit_status_pill(self, ui); }
+    fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_backup_status_pill(self, ui); }
+    fn tick_backup_center(&mut self, ctx: &egui::Context) { SheetApp::tick_backup_center(self, ctx); }
+    fn draw_backup_center(&mut self, ctx: &egui::Context) { SheetApp::draw_backup_center(self, ctx); }
     fn is_biff8_compat_inplace_open(&self, diag: &sheetcore::xlsx::LoadDiag) -> bool {
         SheetApp::is_biff8_compat_inplace_open(&self.wb, diag)
     }
@@ -15142,6 +15968,14 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
         SheetApp::set_sheet_name(self, idx, name)
     }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
 }
 
 impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
@@ -15205,9 +16039,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
-    fn finish_sheet_change(&mut self) {
-        SheetApp::finish_sheet_change(self);
-    }
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
     }
@@ -15221,6 +16052,47 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         focus: (usize, u32, u32),
     ) -> Result<bool, sheetcore::tx::TxError> {
         SheetApp::submit_defined_name_intent(self, intent, label, focus)
+    }
+    fn can_change_sheets(&mut self) -> bool {
+        SheetApp::can_change_sheets(self)
+    }
+    fn append_sheet_tab(
+        &mut self,
+        sheet: sheetcore::model::Sheet,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        let was_collab = self.net.is_some();
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet },
+        );
+        self.execute_local_tx(intent, Some(label.to_owned()), focus)
+            .map_err(|_| {
+                if !was_collab {
+                    self.status = crate::i18n::pick("新建工作表失败", "Failed to create sheet").into();
+                }
+                self.status.clone()
+            })?;
+        Ok(!was_collab)
+    }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+    fn sync_legacy_arrays_meta(
+        &mut self,
+        sheet: usize,
+        before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        was_shared_only: bool,
+    ) {
+        let _ = SheetApp::sync_legacy_arrays_meta(self, sheet, before, was_shared_only);
     }
 }
 
@@ -15244,8 +16116,6 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
             last_edit: &mut self.tasks.last_edit,
             range_grants: &mut self.doc.analysis.range_grants,
             rev: &self.doc.audit.rev,
-            has_net: self.net.is_some(),
-            room_lost: self.doc.collab.room_lost,
         }
     }
     fn sel_rect(&self) -> (u32, u32, u32, u32) {
@@ -15274,25 +16144,6 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
         SheetApp::txn_end(self, label, before);
-    }
-    fn commit_meta_tx(
-        &mut self,
-        label: &str,
-        anchor: (usize, u32, u32),
-        edit: sheetcore::undo::MetaEdit,
-        recalc: sheetcore::tx::RecalcScope,
-        clear_grid_press: bool,
-        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-    ) {
-        SheetApp::commit_meta_tx(
-            self,
-            label,
-            anchor,
-            edit,
-            recalc,
-            clear_grid_press,
-            broadcast_keys,
-        );
     }
     fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
         let _ = self.enqueue_collab_styles(sheet, items);
@@ -15326,6 +16177,22 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn reload_revisions(&mut self) {
         SheetApp::reload_revisions(self);
+    }
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+    fn request_protected_range_unlock(
+        &mut self,
+        sheet: usize,
+        title: &str,
+        password: &str,
+    ) -> Result<bool, String> {
+        SheetApp::request_protected_range_unlock(self, sheet, title, password)
     }
 }
 
@@ -16547,8 +17414,9 @@ impl doc_io::DocIoHost for SheetApp {
     }
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
+    fn is_note_editing(&self) -> bool { self.dialogs.note.note_edit.is_some() }
     fn editing_is_formula(&self) -> bool {
-        self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+        self.can_switch_target_for_formula_ref()
     }
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool) {
         if let Some(ed) = self.editing.as_mut() {
@@ -16727,6 +17595,16 @@ impl doc_io::DocIoHost for SheetApp {
     fn commit_link_cache_change(&mut self) {
         self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, true, false, None);
     }
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+    fn sync_external_links_meta(
+        &mut self,
+        before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        was_shared_only: bool,
+    ) {
+        let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
+    }
     fn forget_image_links(&mut self, doc_uid: u64) { self.caches.image_links.forget(doc_uid); }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
 
@@ -16799,6 +17677,9 @@ impl doc_io::DocIoHost for SheetApp {
     fn release_lock(&mut self) { SheetApp::release_lock(self); }
     fn open_resign_dialog(&mut self) { SheetApp::open_resign_dialog(self); }
     fn poll_history_warnings(&mut self) { SheetApp::poll_history_warnings(self); }
+    fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf) {
+        SheetApp::on_backup_doc_saved(self, doc_uid, old_path, new_path);
+    }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }
 
@@ -17472,7 +18353,6 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             wb: &mut self.wb,
             sheet_idx: self.sheet_idx,
             sel: self.sel,
-            doc_gen: &mut self.doc_gen,
             status: &mut self.status,
             cell_sheet: &mut self.dialogs.cell_sheet,
             audit_blame_popup: &mut self.dialogs.review.audit_blame_popup,
@@ -17486,6 +18366,15 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
 
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
+    }
+
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String> {
+        SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
     }
 
     fn exec_op(&mut self, op: ctx_menu_ops::CtxHostOp, ctx: &egui::Context) {

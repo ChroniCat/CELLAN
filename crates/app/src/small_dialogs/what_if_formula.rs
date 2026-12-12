@@ -52,7 +52,6 @@ pub(crate) trait WhatIfFormulaHost {
     fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>);
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
-    fn finish_sheet_change(&mut self);
     fn ensure_visible(&mut self);
     fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool;
     fn submit_defined_name_intent(
@@ -61,6 +60,29 @@ pub(crate) trait WhatIfFormulaHost {
         label: &str,
         focus: (usize, u32, u32),
     ) -> Result<bool, sheetcore::tx::TxError>;
+    fn can_change_sheets(&mut self) -> bool;
+    fn append_sheet_tab(
+        &mut self,
+        sheet: sheetcore::model::Sheet,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String>;
+    fn commit_peer_eq_meta(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> Result<bool, String>;
+    fn only_shared_cell_edits(&self) -> bool {
+        false
+    }
+    fn sync_legacy_arrays_meta(
+        &mut self,
+        _sheet: usize,
+        _before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
+        _was_shared_only: bool,
+    ) {
+    }
 }
 
 /// 解析 `"A1"` / `"$B$2"` 形式的单元格地址。
@@ -795,59 +817,93 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         return;
     }
     if do_add {
-        let ctx = host.ctx_mut();
-        let rect = parse_rect(&ctx.what_if.scen_range);
-        match (rect, ctx.what_if.scen_name.trim().is_empty()) {
-            (Some(r), false) => {
-                let name = ctx.what_if.scen_name.trim().to_string();
-                let comment = ctx.what_if.scen_comment.trim().to_string();
-                let sc = match sheetcore::scenarios::capture(
-                    ctx.wb.sheet(*ctx.sheet_idx),
-                    &name,
-                    &comment,
-                    r,
-                ) {
-                    Ok(sc) => sc,
-                    Err(err) => {
-                        ctx.what_if.scen_msg = translate_scenario_capture_err(err.to_string());
+        let planned = {
+            let ctx = host.ctx_mut();
+            let rect = parse_rect(&ctx.what_if.scen_range);
+            match (rect, ctx.what_if.scen_name.trim().is_empty()) {
+                (Some(r), false) => {
+                    let name = ctx.what_if.scen_name.trim().to_string();
+                    let comment = ctx.what_if.scen_comment.trim().to_string();
+                    let si = *ctx.sheet_idx;
+                    let sc = match sheetcore::scenarios::capture(
+                        ctx.wb.sheet(si),
+                        &name,
+                        &comment,
+                        r,
+                    ) {
+                        Ok(sc) => sc,
+                        Err(err) => {
+                            ctx.what_if.scen_msg = translate_scenario_capture_err(err.to_string());
+                            return;
+                        }
+                    };
+                    let n = sc.cells.len();
+                    let Some(before) = ctx.wb.capture_scenario_state(si) else {
                         return;
-                    }
-                };
-                let n = sc.cells.len();
-                {
-                    let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-                    if let Some(existing) = sh.scenarios.iter_mut().find(|x| x.name == name) {
+                    };
+                    let sh = ctx.wb.sheet(si);
+                    let mut next_list = sh.scenarios.clone();
+                    let next_settings = sh.scenario_settings.clone();
+                    let mut mutated = false;
+                    if let Some(existing) = next_list.iter_mut().find(|x| x.name == name) {
                         if existing.comment != sc.comment || existing.cells != sc.cells {
                             existing.replace_inputs(sc);
-                            sh.scenarios_dirty = true;
-                            ctx.wb.dirty = true;
+                            mutated = true;
                         }
                     } else {
-                        sh.scenarios.push(sc);
-                        sh.scenarios_dirty = true;
-                        ctx.wb.dirty = true;
+                        next_list.push(sc);
+                        mutated = true;
                     }
+                    let after = sheetcore::sync::ScenarioState::from_parts(
+                        &next_list,
+                        &next_settings,
+                    );
+                    Some((si, name, n, mutated, before, after))
                 }
-                ctx.what_if.scen_msg = if en {
-                    format!("Saved scenario \"{name}\" ({n} cells)")
-                } else {
-                    format!("已保存方案「{name}」（{n} 个单元格）")
-                };
-                *ctx.status = if en {
-                    format!("Scenario \"{name}\" saved")
-                } else {
-                    format!("方案「{name}」已保存")
-                };
+                (None, _) => {
+                    ctx.what_if.scen_msg = tr(
+                        "可变单元格引用无效（示例：A1:C3）",
+                        "Invalid changing cells reference (e.g. A1:C3)",
+                    )
+                    .into();
+                    None
+                }
+                (_, true) => {
+                    ctx.what_if.scen_msg = tr("名称不能为空", "Scenario name cannot be empty").into();
+                    None
+                }
             }
-            (None, _) => {
-                ctx.what_if.scen_msg = tr(
-                    "可变单元格引用无效（示例：A1:C3）",
-                    "Invalid changing cells reference (e.g. A1:C3)",
+        };
+        if let Some((si, name, n, mutated, before, after)) = planned {
+            let res = if mutated {
+                host.commit_peer_eq_meta(
+                    si,
+                    tr("保存方案", "Save scenario"),
+                    sheetcore::sync::SheetMetaKind::Scenarios {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
                 )
-                .into();
-            }
-            (_, true) => {
-                ctx.what_if.scen_msg = tr("名称不能为空", "Scenario name cannot be empty").into()
+            } else {
+                Ok(false)
+            };
+            match res {
+                Ok(_) => {
+                    let ctx = host.ctx_mut();
+                    ctx.what_if.scen_msg = if en {
+                        format!("Saved scenario \"{name}\" ({n} cells)")
+                    } else {
+                        format!("已保存方案「{name}」（{n} 个单元格）")
+                    };
+                    *ctx.status = if en {
+                        format!("Scenario \"{name}\" saved")
+                    } else {
+                        format!("方案「{name}」已保存")
+                    };
+                }
+                Err(e) => {
+                    host.ctx_mut().what_if.scen_msg = e;
+                }
             }
         }
     }
@@ -857,27 +913,50 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         }
     }
     if do_del {
-        let ctx = host.ctx_mut();
-        if let Some(i) = ctx.what_if.scen_sel {
-            let removed = {
-                let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+        let planned = {
+            let ctx = host.ctx_mut();
+            if let Some(i) = ctx.what_if.scen_sel {
+                let si = *ctx.sheet_idx;
+                let sh = ctx.wb.sheet(si);
                 if i < sh.scenarios.len() {
-                    let n = sh.scenarios.remove(i).name;
-                    sh.scenario_settings.removed(i, sh.scenarios.len());
-                    sh.scenarios_dirty = true;
-                    Some(n)
+                    let before = ctx.wb.capture_scenario_state(si);
+                    let mut next_list = sh.scenarios.clone();
+                    let mut next_settings = sh.scenario_settings.clone();
+                    let n = next_list.remove(i).name;
+                    next_settings.removed(i, next_list.len());
+                    let after = sheetcore::sync::ScenarioState::from_parts(
+                        &next_list,
+                        &next_settings,
+                    );
+                    before.map(|b| (si, n, b, after))
                 } else {
                     None
                 }
-            };
-            if let Some(n) = removed {
-                ctx.wb.dirty = true;
-                ctx.what_if.scen_sel = None;
-                ctx.what_if.scen_msg = if en {
-                    format!("Deleted scenario \"{n}\"")
-                } else {
-                    format!("已删除方案「{n}」")
-                };
+            } else {
+                None
+            }
+        };
+        if let Some((si, n, before, after)) = planned {
+            match host.commit_peer_eq_meta(
+                si,
+                tr("删除方案", "Delete scenario"),
+                sheetcore::sync::SheetMetaKind::Scenarios {
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+            ) {
+                Ok(_) => {
+                    let ctx = host.ctx_mut();
+                    ctx.what_if.scen_sel = None;
+                    ctx.what_if.scen_msg = if en {
+                        format!("Deleted scenario \"{n}\"")
+                    } else {
+                        format!("已删除方案「{n}」")
+                    };
+                }
+                Err(e) => {
+                    host.ctx_mut().what_if.scen_msg = e;
+                }
             }
         }
     }
@@ -886,16 +965,24 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         match build_scenario_summary(host, &res) {
             Ok(name) => {
                 let ctx = host.ctx_mut();
-                ctx.what_if.scen_msg = if en {
+                ctx.what_if.scen_msg = if ctx.has_net {
+                    if en {
+                        format!("Submitted summary sheet \"{name}\"")
+                    } else {
+                        format!("已提交生成摘要表「{name}」")
+                    }
+                } else if en {
                     format!("Generated summary in \"{name}\"")
                 } else {
                     format!("已在「{name}」里生成摘要")
                 };
-                *ctx.status = if en {
-                    format!("Scenario summary created: {name}")
-                } else {
-                    format!("方案摘要已生成：{name}")
-                };
+                if !ctx.has_net {
+                    *ctx.status = if en {
+                        format!("Scenario summary created: {name}")
+                    } else {
+                        format!("方案摘要已生成：{name}")
+                    };
+                }
             }
             Err(e) => host.ctx_mut().what_if.scen_msg = e,
         }
@@ -971,9 +1058,13 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
 ) -> Result<String, String> {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let (idx, base) = {
+    if !host.can_change_sheets() {
+        return Err(host.ctx_mut().status.clone());
+    }
+    let (sh, base, focus) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
+        let focus = (si, ctx.sel.0, ctx.sel.1);
         let list = &ctx.wb.sheet(si).scenarios;
         if list.is_empty() {
             return Err(tr("请先添加至少一个方案", "No scenarios yet. Add a scenario first.").into());
@@ -1089,22 +1180,20 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
                 put(&mut sh, row, keys.len() as u32 + j as u32 + 1, v.clone());
             }
         }
-        let idx = ctx.wb.sheets.len();
-        if !sheetcore::sheet_ops::insert_sheet(ctx.wb, idx, sh) {
-            return Err(tr("新建摘要表失败", "Failed to create summary sheet").into());
-        }
-        (idx, base)
+        (sh, base, focus)
     };
-    host.switch_sheet_view(idx);
-    {
+    let applied_locally = host.append_sheet_tab(
+        sh,
+        tr("生成方案摘要", "Create Scenario Summary"),
+        focus,
+    )?;
+    if applied_locally {
+        let idx = host.ctx_mut().wb.sheets.len().saturating_sub(1);
+        host.switch_sheet_view(idx);
         let ctx = host.ctx_mut();
         *ctx.sel = (0, 0);
         *ctx.sel_end = (0, 0);
     }
-    host.finish_sheet_change();
-    let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
     Ok(base)
 }
 
@@ -1188,11 +1277,13 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
     if !host.write_preflight(&out_keys, tr("创建模拟运算表", "Create Data Table")) {
         return Err(host.ctx_mut().status.clone());
     }
-    let (done, new_deps, should_broadcast) = {
+    let was_shared_only = host.only_shared_cell_edits();
+    let (done, new_deps, should_broadcast, before_arrays_canonical) = {
         let ctx = host.ctx_mut();
         let (or1, oc1, or2, oc2) = out_rect;
         let before_cells = sheetcore::undo::capture(ctx.wb.sheet(si), si, &out_keys);
         let before_arrays = ctx.wb.sheet(si).arrays.clone();
+        let before_arrays_canonical = ctx.wb.capture_legacy_arrays_canonical(si);
         let mut done = 0usize;
         let f_arc: Arc<str> = table_formula.into();
         {
@@ -1242,13 +1333,16 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         let should_broadcast = ctx.has_net || ctx.room_lost;
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        (done, new_deps, should_broadcast)
+        (done, new_deps, should_broadcast, before_arrays_canonical)
     };
     host.set_deps(new_deps);
     if should_broadcast {
         let broadcast_keys: Vec<(usize, u32, u32)> =
             out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
         host.broadcast_cells(&broadcast_keys);
+        if let Some(before_arr) = before_arrays_canonical {
+            host.sync_legacy_arrays_meta(si, before_arr, was_shared_only);
+        }
     }
     let label = match mode {
         "two" => tr("双变量动态模拟运算表", "Two-variable dynamic data table"),
@@ -2437,7 +2531,6 @@ mod tests {
             self.sheet_idx = idx;
             true
         }
-        fn finish_sheet_change(&mut self) {}
         fn ensure_visible(&mut self) {}
         fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool {
             !name.is_empty() && !refers.is_empty()
@@ -2449,6 +2542,38 @@ mod tests {
             _focus: (usize, u32, u32),
         ) -> Result<bool, sheetcore::tx::TxError> {
             Ok(true)
+        }
+        fn can_change_sheets(&mut self) -> bool {
+            true
+        }
+        fn append_sheet_tab(
+            &mut self,
+            sheet: sheetcore::model::Sheet,
+            _label: &str,
+            _focus: (usize, u32, u32),
+        ) -> Result<bool, String> {
+            let idx = self.wb.sheets.len();
+            if !sheetcore::sheet_ops::insert_sheet(&mut self.wb, idx, sheet) {
+                return Err("新建摘要表失败".into());
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok(true)
+        }
+        fn commit_peer_eq_meta(
+            &mut self,
+            sheet: usize,
+            _label: &str,
+            kind: sheetcore::sync::SheetMetaKind,
+        ) -> Result<bool, String> {
+            self.wb
+                .sheet_meta_admission(sheet, &kind)
+                .map_err(|e| e.to_owned())?;
+            let changed = self.wb.apply_local_sheet_meta(sheet, &kind).is_some();
+            if changed {
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+            }
+            Ok(changed)
         }
     }
 

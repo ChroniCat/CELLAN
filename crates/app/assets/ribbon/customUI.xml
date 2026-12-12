@@ -19,6 +19,10 @@
           <button id="FileSave" label="保存" size="large" imageMso="Save" onAction="FileSave"/>
           <button id="FileSaveAs" label="另存为" size="large" imageMso="SaveAs" onAction="FileSaveAs"/>
         </group>
+        <group id="GroupBackup" label="备份">
+          <button id="OpenBackupCenter" label="备份中心" size="large" imageMso="Revision" screentip="打开本地备份中心：查看历史快照、异常恢复与备份策略" onAction="OpenBackupCenter"/>
+          <button id="BackupNow" label="立即备份" size="large" imageMso="Save" screentip="立即为当前工作簿创建一条本地增量快照" onAction="BackupNow"/>
+        </group>
         <group id="GroupPrint" label="打印">
           <button id="FilePrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
           <box boxStyle="vertical">

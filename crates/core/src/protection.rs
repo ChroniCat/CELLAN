@@ -212,6 +212,13 @@ impl SheetProtection {
         self.perms.get(op)
     }
 
+    pub fn has_password(&self) -> bool {
+        !self.algorithm.is_empty()
+            || !self.hash.is_empty()
+            || !self.salt.is_empty()
+            || self.legacy.is_some()
+    }
+
     pub fn verify(&self, pw: &str) -> bool {
         verify_attributes(pw, &self.algorithm, &self.hash, &self.salt, self.spin, self.legacy)
     }
@@ -356,7 +363,7 @@ pub fn parse_tag(tag: &str) -> Option<SheetProtection> {
 }
 
 /// 工作簿结构保护（`xl/workbook.xml` 的 `<workbookProtection .../>`）
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkbookProtection {
     pub algorithm: String,
     pub hash: String,

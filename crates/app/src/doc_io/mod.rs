@@ -111,6 +111,7 @@ pub(crate) trait DocIoHost {
 
     // Lightweight state queries
     fn is_editing(&self) -> bool;
+    fn is_note_editing(&self) -> bool { false }
     fn editing_is_formula(&self) -> bool;
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
     fn ai_is_busy(&self) -> bool;
@@ -173,6 +174,12 @@ pub(crate) trait DocIoHost {
     fn csv_dlg_is_valid(&self, dlg: &CsvDlg) -> bool;
     fn invalidate_cf_stats(&mut self);
     fn commit_link_cache_change(&mut self);
+    fn only_shared_cell_edits(&self) -> bool { false }
+    fn sync_external_links_meta(
+        &mut self,
+        _before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        _was_shared_only: bool,
+    ) {}
     fn forget_image_links(&mut self, doc_uid: u64);
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 
@@ -232,6 +239,7 @@ pub(crate) trait DocIoHost {
     fn release_lock(&mut self);
     fn open_resign_dialog(&mut self);
     fn poll_history_warnings(&mut self);
+    fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf);
     fn poll_reorder(&mut self);
     fn set_workbook_open_password(&mut self, password: String);
 
@@ -278,13 +286,8 @@ pub(crate) trait DocIoHost {
     );
 }
 
-pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
-    (
-        sh.cols.revision(),
-        sh.rows.revision(),
-        sh.hidden_rows_user.revision(),
-        sh.hidden_cols.revision(),
-    )
+pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
+    crate::collab_session::sheet_layout_revs(sh)
 }
 
 #[cfg(test)]
@@ -579,6 +582,7 @@ mod tests {
         fn release_lock(&mut self) {}
         fn open_resign_dialog(&mut self) {}
         fn poll_history_warnings(&mut self) {}
+        fn on_backup_doc_saved(&mut self, _: u64, _: Option<PathBuf>, _: PathBuf) {}
         fn poll_reorder(&mut self) {}
         fn set_workbook_open_password(&mut self, password: String) { self.last_password_set = Some(password); }
         fn finish_pending_edit(&mut self) -> bool { true }

@@ -192,6 +192,42 @@ pub(crate) fn is_clean_grid_typing_surface(
         && !ctx.memory(|m| m.any_popup_open())
 }
 
+/// 判断当对话框/侧边栏内某个可编辑 `TextEdit` 处于稳态焦点时，帧尾是否可安全清空已消费事件。
+///
+/// 始终保留 `Key::Tab`、`Key::Escape` 及 `Command`/`Ctrl`/`Alt` 组合快捷键，
+/// 确保对话框焦点遍历与快捷键（如 `Ctrl+Enter`/`Ctrl+;`/`Ctrl+F`/`Alt+↑↓`/`Esc`）行为完全不变；
+/// 仅在多行批注正文编辑框等已锁定上下方向键的控件内清空 `ArrowUp`/`ArrowDown`/`Enter`（按下态），
+/// 单行对话框/AI 输入框/查找框内保留 `Key::Enter`（按下态）以免阻断提交动作。
+pub(crate) fn should_drain_focused_text_edit_event(
+    ev: &egui::Event,
+    allow_vertical_arrows: bool,
+) -> bool {
+    match ev {
+        egui::Event::Text(_) | egui::Event::Ime(_) => true,
+        egui::Event::Key { pressed: false, .. } => true,
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            if modifiers.command || modifiers.ctrl || modifiers.alt {
+                return false;
+            }
+            if matches!(key, Key::Tab | Key::Escape) {
+                return false;
+            }
+            if !allow_vertical_arrows
+                && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 计算单帧模态对话框门禁布尔初值（不含随后 `ui_kit::is_dialog_blocking(ctx)` 汇总项）。
 pub(crate) fn compute_base_dialog_modal(
     dialogs: &DialogsState,
@@ -416,6 +452,9 @@ pub(crate) trait FramePipelineHost {
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context);
     fn toggle_spotlight(&mut self);
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui);
+    fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui);
+    fn tick_backup_center(&mut self, ctx: &egui::Context);
+    fn draw_backup_center(&mut self, ctx: &egui::Context);
     fn is_biff8_compat_inplace_open(&self, diag: &sheetcore::xlsx::LoadDiag) -> bool;
     fn conflict_drafts_button_label(&self) -> String;
     fn copy_cancelled_offline_drafts_to_clipboard(&mut self);
@@ -481,6 +520,8 @@ pub(crate) fn run_frame(
 
     // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
     let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
+    let chrome_key_before_ui = host.center_chrome_key();
+    let focused_before_ui = ctx.memory(|m| m.focused());
     // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
     update_phase2_floating_dialogs_and_popups(host, ctx);
     // 阶段 3：缩放手势、标题栏、功能区与编辑栏
@@ -497,6 +538,13 @@ pub(crate) fn run_frame(
         cpu_usage,
         frame_start,
         clean_typing_surface_before,
+    );
+    drain_consumed_typing_events(
+        host,
+        ctx,
+        clean_typing_surface_before,
+        chrome_key_before_ui,
+        focused_before_ui,
     );
 }
 
@@ -1177,7 +1225,9 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
     let frame_start = Instant::now();
     {
         let st = host.ctx_mut();
-        let editing_now = st.editing.is_some();
+        let editing_now = st.editing.is_some()
+            || st.dialogs.note.note_edit.is_some()
+            || ctx.wants_keyboard_input();
         let has_typing_input = ctx.input(|i| {
             i.events.iter().any(|ev| match ev {
                 egui::Event::Text(t) => !t.is_empty(),
@@ -2073,6 +2123,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         }
     }
     host.run_phase1_async_polls(ctx);
+    host.tick_backup_center(ctx);
     {
         let r = host.ctx();
         // 有 dump 待写时也要保持刷新，否则窗口静止就永远等不到那一帧
@@ -2090,7 +2141,12 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                         || doc.core.tasks.busy
             )
         });
-        if r.tasks.busy || r.tasks.saving.is_some() || r.tasks.csv_export.is_some() || parked_busy {
+        if r.tasks.busy
+            || r.tasks.saving.is_some()
+            || r.tasks.csv_export.is_some()
+            || parked_busy
+            || r.app.backup_center.is_busy()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -2144,11 +2200,160 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
     };
     host.run_phase2_pivot_dialogs(ctx, show_slicers);
     host.run_phase2_tool_and_overlay_dialogs(ctx);
+    host.draw_backup_center(ctx);
 }
 
 // ============================================================================
 // 5. Phase 3: Top Chrome, Ribbon, Firewall Banner & Formula Bar
 // ============================================================================
+
+const FX_IDLE_FONT_SIZE: f32 = 13.0;
+const FX_EXPANDED_MIN_H: f32 = 60.0;
+const FX_EXPANDED_MAX_H_CAP: f32 = 520.0;
+const FX_EXPANDED_VERT_PAD: f32 = 20.0;
+
+fn fx_expanded_max_height(avail_h: f32) -> f32 {
+    (avail_h * 0.55)
+        .clamp(220.0, FX_EXPANDED_MAX_H_CAP)
+        .min((avail_h - 140.0).max(82.0))
+        .max(FX_EXPANDED_MIN_H)
+}
+
+fn fx_ed_rect_width(panel_w: f32, nb_w: f32) -> f32 {
+    // 名称框起于 left+8（宽 nb_w），分隔条 +7，fx_left +7，ed_rect 起于 fx_left+88、止于 right-28
+    (panel_w - nb_w - 138.0).max(40.0)
+}
+
+fn fx_expanded_wrap_width(ed_rect_w: f32, scroll_alloc_w: f32) -> f32 {
+    let inner_w = (ed_rect_w - 8.0).max(40.0);
+    (inner_w - scroll_alloc_w - 8.0).max(40.0)
+}
+
+fn resolve_formula_bar_idle_text(
+    host: &mut impl FramePipelineHost,
+    r: u32,
+    c: u32,
+) -> std::sync::Arc<str> {
+    let (fb_key, cached) = {
+        let rd = host.ctx();
+        let sh = rd.wb.sheet(rd.sheet_idx);
+        let fb_key = grid_render_cache::FormulaBarKey {
+            sheet_id: sh.identity,
+            row: r,
+            col: c,
+            doc_gen: rd.doc_gen,
+            wb_epoch: rd.workspace.wb_epoch,
+            cells: sh.cell_version().clone(),
+            style_rev: sh.display_style_revision(),
+            protected: sh.protection.is_some(),
+        };
+        let hit = match &rd.caches.normal_page_breaks.formula_bar {
+            Some((k, text)) if *k == fb_key => Some(text.clone()),
+            _ => None,
+        };
+        (fb_key, hit)
+    };
+    match cached {
+        Some(text) => text,
+        None => {
+            let fx_hidden = {
+                let rd = host.ctx();
+                let sh = rd.wb.sheet(rd.sheet_idx);
+                // 受保护表上「隐藏公式」的格子：公式栏与编辑框都不给看
+                sh.protection.is_some() && rd.wb.styles.get(sh.style_of(r, c)).hidden
+            };
+            let s = if fx_hidden {
+                String::new()
+            } else {
+                host.format_cell_edit_text(r, c)
+            };
+            let arc: std::sync::Arc<str> = s.into();
+            host.ctx_mut().caches.normal_page_breaks.formula_bar = Some((fb_key, arc.clone()));
+            arc
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedFxIdleGalley {
+    text: std::sync::Arc<str>,
+    color: [u8; 4],
+    wrap_w_bits: u32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+fn layout_fx_idle_expanded_galley(
+    ctx: &egui::Context,
+    text: &std::sync::Arc<str>,
+    color: Color32,
+    wrap_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let wrap_w = wrap_width.max(40.0);
+    let color_key = color.to_array();
+    let wrap_w_bits = wrap_w.to_bits();
+    let cache_id = egui::Id::new("fx_idle_expanded_galley_cache");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<CachedFxIdleGalley>(cache_id))
+        && hit.color == color_key
+        && hit.wrap_w_bits == wrap_w_bits
+        && (std::sync::Arc::ptr_eq(&hit.text, text) || hit.text.as_ref() == text.as_ref())
+    {
+        return hit.galley;
+    }
+    let mut job = egui::text::LayoutJob::simple(
+        text.as_ref().to_owned(),
+        FontId::proportional(FX_IDLE_FONT_SIZE),
+        color,
+        wrap_w,
+    );
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = None;
+    let galley = ctx.fonts(|f| f.layout_job(job));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedFxIdleGalley {
+                text: text.clone(),
+                color: color_key,
+                wrap_w_bits,
+                galley: galley.clone(),
+            },
+        );
+    });
+    galley
+}
+
+fn measure_fx_edit_wrapped_height(
+    ctx: &egui::Context,
+    ed: &EditState,
+    text_color: Color32,
+    wrap_width: f32,
+) -> f32 {
+    let wrap_w = wrap_width.max(40.0);
+    let font = egui::TextStyle::Body.resolve(&ctx.style());
+    let f_bits = font.size.to_bits();
+    let w_bits = wrap_w.to_bits();
+    if let Some((ref c_txt, _, _, cf, cw, ref g)) = *ed.cached_galley.borrow()
+        && cf == f_bits
+        && cw == w_bits
+        && c_txt == &ed.buf
+    {
+        return g.size().y;
+    }
+    let mut job = rich_edit::text_job(&ed.rich, &ed.buf, None, font, text_color);
+    job.wrap.max_width = wrap_w;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = None;
+    ctx.fonts(|f| f.layout_job(job)).size().y
+}
+
+fn fx_auto_card_height(content_h: f32, base_expanded_h: f32, max_fx_h: f32) -> f32 {
+    (content_h + FX_EXPANDED_VERT_PAD)
+        .ceil()
+        .max(base_expanded_h)
+        .clamp(FX_EXPANDED_MIN_H, max_fx_h)
+}
 
 /// 帧阶段 3：Ctrl+滚轮缩放、无边框标题栏、功能区、防火墙提示与编辑栏。
 pub(crate) fn update_phase3_top_chrome_and_formula_bar(
@@ -2803,12 +3008,35 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     };
     if show_fx {
         let fx_pal = theme::palette();
-        let fx_card_h = if host.ctx().editor.fx_expanded {
-            host.ctx().editor.fx_bar_height.clamp(60.0, 220.0)
+        let (r_sel, c_sel) = host.ctx().sel;
+        let nb_w = host.ctx().editor.name_box_w.clamp(72.0, 260.0);
+        let avail_rect = ctx.available_rect();
+        let max_fx_h = fx_expanded_max_height(avail_rect.height());
+        let scroll_alloc_w = ctx.style().spacing.scroll.allocated_width();
+        let fx_wrap_w = fx_expanded_wrap_width(fx_ed_rect_width(avail_rect.width(), nb_w), scroll_alloc_w);
+        let idle_cur = if host.ctx().editing.is_none() {
+            Some(resolve_formula_bar_idle_text(host, r_sel, c_sel))
+        } else {
+            None
+        };
+        let fx_expanded_now = host.ctx().editor.fx_expanded;
+        let fx_base_expanded_h = host.ctx().editor.fx_bar_height.clamp(FX_EXPANDED_MIN_H, max_fx_h);
+        let fx_card_h = if fx_expanded_now {
+            if host.ctx().editor.fx_bar_height_manual {
+                fx_base_expanded_h
+            } else {
+                let content_h = if let Some(ed) = host.ctx().editing.as_ref() {
+                    measure_fx_edit_wrapped_height(ctx, ed, fx_pal.text, fx_wrap_w)
+                } else if let Some(ref cur) = idle_cur {
+                    layout_fx_idle_expanded_galley(ctx, cur, fx_pal.text, fx_wrap_w).size().y
+                } else {
+                    0.0
+                };
+                fx_auto_card_height(content_h, fx_base_expanded_h, max_fx_h)
+            }
         } else {
             ui_kit::FX_H
         };
-        let nb_w = host.ctx().editor.name_box_w.clamp(72.0, 260.0);
         egui::TopBottomPanel::top("formula")
             .show_separator_line(false)
             .exact_height(fx_card_h)
@@ -3178,6 +3406,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 if cresp.on_hover_text(expand_tip).clicked() {
                     let st = host.ctx_mut();
                     st.editor.fx_expanded = !st.editor.fx_expanded;
+                    st.editor.fx_bar_height_manual = false;
+                    if let Some(ed) = st.editing.as_mut() {
+                        ed.focus_requested = true;
+                    }
+                    ctx.request_discard("fx_expand_toggle");
                 }
 
                 // 输入行（若当前格被其他用户锁定编辑，切换为醒目的只读禁用状态并显示锁定者 ID）
@@ -3210,16 +3443,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         Stroke::new(1.0_f32, fx_pal.warn_fg.gamma_multiply(0.6)),
                         egui::StrokeKind::Inside,
                     );
-                    let fx_hidden = {
-                        let rd = host.ctx();
-                        let sh = rd.wb.sheet(rd.sheet_idx);
-                        sh.protection.is_some() && rd.wb.styles.get(sh.style_of(r, c)).hidden
-                    };
-                    let cur = if fx_hidden {
-                        String::new()
-                    } else {
-                        host.format_cell_edit_text(r, c)
-                    };
+                    let cur = idle_cur
+                        .clone()
+                        .unwrap_or_else(|| resolve_formula_bar_idle_text(host, r, c));
                     let badge_txt = format!("{holder} 正在编辑 · 此格已锁定禁用");
                     let bg = painter.layout_no_wrap(
                         badge_txt.clone(),
@@ -3227,28 +3453,45 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         fx_pal.warn_fg,
                     );
                     let pill_w = bg.size().x + 28.0;
+                    let pill_top = if fx_expanded {
+                        ed_rect.top() + 3.0
+                    } else {
+                        ed_rect.center().y - 10.5
+                    };
                     let pill_rect = Rect::from_min_size(
                         egui::pos2(
                             (ed_rect.right() - pill_w - 6.0).max(ed_rect.left() + 6.0),
-                            ed_rect.center().y - 10.5,
+                            pill_top,
                         ),
                         Vec2::new(pill_w, 21.0),
                     );
                     let val_clip = Rect::from_min_max(
-                        egui::pos2(ed_rect.left() + 8.0, ed_rect.top()),
+                        egui::pos2(ed_rect.left() + 8.0, ed_rect.top() + 2.0),
                         egui::pos2(
                             (pill_rect.left() - 8.0).max(ed_rect.left() + 8.0),
-                            ed_rect.bottom(),
+                            ed_rect.bottom() - 2.0,
                         ),
                     );
                     if val_clip.width() > 8.0 {
-                        painter.with_clip_rect(val_clip).text(
-                            egui::pos2(val_clip.left(), ed_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &cur,
-                            FontId::proportional(13.0),
-                            fx_pal.text_weak,
-                        );
+                        if fx_expanded {
+                            let galley = layout_fx_idle_expanded_galley(
+                                ui.ctx(),
+                                &cur,
+                                fx_pal.text_weak,
+                                val_clip.width(),
+                            );
+                            painter
+                                .with_clip_rect(val_clip)
+                                .galley(val_clip.min, galley, fx_pal.text_weak);
+                        } else {
+                            painter.with_clip_rect(val_clip).text(
+                                egui::pos2(val_clip.left(), ed_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                cur.as_ref(),
+                                FontId::proportional(FX_IDLE_FONT_SIZE),
+                                fx_pal.text_weak,
+                            );
+                        }
                     }
                     painter.rect(
                         pill_rect,
@@ -3287,7 +3530,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let _ = ui.ctx().accesskit_node_builder(lresp.id, |node| {
                         node.set_role(egui::accesskit::Role::TextInput);
                         node.set_label(format!("编辑栏（已锁定：{holder} 正在编辑）"));
-                        node.set_value(cur);
+                        node.set_value(cur.as_ref().to_string());
                     });
                 } else {
                     // 整条输入行都可点：Excel 里点编辑栏空白处就进入编辑，
@@ -3298,6 +3541,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         // 不要在 TextEdit 还没画出来的这一帧 request_focus("fx_edit")：
                         // accesskit 会把「已聚焦但不在节点表里的 id」当成致命错误。
                         // 下一帧 TextEdit 绘制时会自己 request_focus（见 ed.spot == FormulaBar 分支）。
+                        ctx.request_discard("fx_row_click_focus");
                     }
                     let ed_spot = host.ctx().editing.as_ref().map(|ed| ed.spot);
                     if ed_spot == Some(EditSpot::Grid) {
@@ -3320,7 +3564,6 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             if let Some(ed) = host.ctx_mut().editing.as_mut() {
                                 let target_caret = click_pos
                                     .map(|p| {
-                                        let max_w = ed_rect.width().max(1.0);
                                         let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
                                         let mut job = formula_layout_job_with_caret(
                                             &ed.buf,
@@ -3328,15 +3571,28 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             font.clone(),
                                             fx_pal.text,
                                         );
-                                        job.wrap.max_width = max_w;
-                                        job.wrap.max_rows = 1;
-                                        job.wrap.break_anywhere = true;
-                                        job.wrap.overflow_character = Some('…');
+                                        let origin = if fx_expanded {
+                                            job.wrap.max_width = fx_expanded_wrap_width(
+                                                ed_rect.width(),
+                                                scroll_alloc_w,
+                                            );
+                                            job.wrap.max_rows = usize::MAX;
+                                            job.wrap.break_anywhere = false;
+                                            job.wrap.overflow_character = None;
+                                            egui::pos2(ed_rect.left() + 8.0, ed_rect.top() + 3.0)
+                                        } else {
+                                            job.wrap.max_width = ed_rect.width().max(1.0);
+                                            job.wrap.max_rows = 1;
+                                            job.wrap.break_anywhere = true;
+                                            job.wrap.overflow_character = Some('…');
+                                            egui::pos2(ed_rect.left(), ed_rect.center().y)
+                                        };
                                         let galley = ui.ctx().fonts(|f| f.layout_job(job));
-                                        let origin = egui::pos2(
-                                            ed_rect.left(),
-                                            ed_rect.center().y - galley.size().y * 0.5,
-                                        );
+                                        let origin = if fx_expanded {
+                                            origin
+                                        } else {
+                                            egui::pos2(origin.x, origin.y - galley.size().y * 0.5)
+                                        };
                                         galley
                                             .cursor_from_pos(p - origin)
                                             .ccursor
@@ -3472,6 +3728,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         }
                         // Alt+Enter：在光标处插入换行（经 RunBuffer 同步富文本边界）并自动展开多行编辑栏
                         if alt_enter && !ime_active {
+                            let mut expanded_now = false;
                             {
                                 let st = host.ctx_mut();
                                 if let Some(ed) = st.editing.as_mut() {
@@ -3483,13 +3740,20 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         ed.caret += 1;
                                         ed.caret_override = Some(ed.caret);
                                         ed.alt_frame = pass;
-                                        st.editor.fx_expanded = true;
+                                        if !st.editor.fx_expanded {
+                                            st.editor.fx_expanded = true;
+                                            st.editor.fx_bar_height_manual = false;
+                                            expanded_now = true;
+                                        }
                                     }
                                 }
                             }
                             ui.ctx().input_mut(|i| {
                                 i.consume_key(egui::Modifiers::ALT, Key::Enter);
                             });
+                            if expanded_now {
+                                ctx.request_discard("fx_alt_enter_expand");
+                            }
                         }
                         let mut clear_pick = picked;
                         let mut clear_pick_interaction = false;
@@ -3573,7 +3837,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     |ui: &egui::Ui, text: &str, wrap_width: f32| {
                                         let font = egui::TextStyle::Body.resolve(ui.style());
                                         let f_bits = font.size.to_bits();
-                                        let w_bits = wrap_width.to_bits();
+                                        let effective_wrap_w =
+                                            if use_multiline { wrap_width } else { f32::INFINITY };
+                                        let w_bits = effective_wrap_w.to_bits();
                                         let caret_key =
                                             text.starts_with('=').then_some(layout_caret);
                                         if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) =
@@ -3595,7 +3861,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             font,
                                             normal_color,
                                         );
-                                        job.wrap.max_width = wrap_width;
+                                        job.wrap.max_width = effective_wrap_w;
                                         let g = ui.fonts(|f| f.layout_job(job));
                                         *ed_cache_galley.borrow_mut() = Some((
                                             text.to_owned(),
@@ -3610,19 +3876,21 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 let mut buffer =
                                     rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
                                 let mut te = if use_multiline {
+                                    let edit_wrap_w =
+                                        fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w);
+                                    let min_h = (ed_rect.height() - 4.0).max(20.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("fx_multiline_scroll")
                                         .max_height((ed_rect.height() - 2.0).max(20.0))
                                         .auto_shrink([false, false])
                                         .show(&mut child, |ui| {
-                                            ui.add_sized(
-                                                Vec2::new(
-                                                    ui.available_width().max(40.0),
-                                                    (ed_rect.height() - 4.0).max(20.0),
-                                                ),
+                                            let avail_w = ui.available_width().max(40.0);
+                                            ui.add(
                                                 egui::TextEdit::multiline(&mut buffer)
                                                     .id(fx_id)
                                                     .frame(false)
+                                                    .desired_width(edit_wrap_w)
+                                                    .min_size(Vec2::new(avail_w, min_h))
                                                     .desired_rows(3)
                                                     .return_key(Some(egui::KeyboardShortcut::new(
                                                         egui::Modifiers::ALT,
@@ -3659,6 +3927,22 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     ed.dv_error = None;
                                     if ed.mode == EditMode::Point {
                                         ed.mode = EditMode::Enter;
+                                    }
+                                    if st.editor.fx_expanded && !st.editor.fx_bar_height_manual {
+                                        let next_content_h = measure_fx_edit_wrapped_height(
+                                            ui.ctx(),
+                                            ed,
+                                            normal_color,
+                                            fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w),
+                                        );
+                                        let next_h = fx_auto_card_height(
+                                            next_content_h,
+                                            fx_base_expanded_h,
+                                            max_fx_h,
+                                        );
+                                        if (next_h - fx_card_h).abs() > 0.5 {
+                                            ui.ctx().request_discard("fx_edit_auto_height");
+                                        }
                                     }
                                 }
                                 if te.clicked()
@@ -3908,73 +4192,95 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             ensure_editor_focus_locked(ui.ctx(), fx_id);
                         }
                     } else {
-                        let (fb_key, cached) = {
-                            let rd = host.ctx();
-                            let sh = rd.wb.sheet(rd.sheet_idx);
-                            let fb_key = grid_render_cache::FormulaBarKey {
-                                sheet_id: sh.identity,
-                                row: r,
-                                col: c,
-                                doc_gen: rd.doc_gen,
-                                wb_epoch: rd.workspace.wb_epoch,
-                                cells: sh.cell_version().clone(),
-                                style_rev: sh.display_style_revision(),
-                                protected: sh.protection.is_some(),
-                            };
-                            let hit = match &rd.caches.normal_page_breaks.formula_bar {
-                                Some((k, text)) if *k == fb_key => Some(text.clone()),
-                                _ => None,
-                            };
-                            (fb_key, hit)
-                        };
-                        let cur: std::sync::Arc<str> = match cached {
-                            Some(text) => text,
-                            None => {
-                                let fx_hidden = {
-                                    let rd = host.ctx();
-                                    let sh = rd.wb.sheet(rd.sheet_idx);
-                                    // 受保护表上「隐藏公式」的格子：公式栏与编辑框都不给看
-                                    sh.protection.is_some()
-                                        && rd.wb.styles.get(sh.style_of(r, c)).hidden
-                                };
-                                let s = if fx_hidden {
-                                    String::new()
-                                } else {
-                                    host.format_cell_edit_text(r, c)
-                                };
-                                let arc: std::sync::Arc<str> = s.into();
-                                host.ctx_mut().caches.normal_page_breaks.formula_bar =
-                                    Some((fb_key, arc.clone()));
-                                arc
-                            }
-                        };
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(ed_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
+                        let cur = idle_cur
+                            .clone()
+                            .unwrap_or_else(|| resolve_formula_bar_idle_text(host, r, c));
                         let fx_a11y = cur.clone();
-                        let resp = child
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new(cur.as_ref())
-                                        .family(egui::FontFamily::Proportional)
-                                        .size(13.0),
+                        if fx_expanded {
+                            let inner_rect = ed_rect.shrink2(Vec2::new(4.0, 1.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            let (doc_uid, sheet_idx) = {
+                                let rd = host.ctx();
+                                (rd.doc_uid, rd.sheet_idx)
+                            };
+                            let wrap_w = fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w);
+                            let (resp, text_pos, galley_for_click) = egui::ScrollArea::vertical()
+                                .id_salt(("fx_idle_scroll", doc_uid, sheet_idx, r, c))
+                                .max_height((ed_rect.height() - 2.0).max(20.0))
+                                .auto_shrink([false, false])
+                                .drag_to_scroll(false)
+                                .show(&mut child, |ui| {
+                                    let avail_w = ui.available_width().max(40.0);
+                                    let galley = layout_fx_idle_expanded_galley(
+                                        ui.ctx(),
+                                        &cur,
+                                        fx_pal.text,
+                                        wrap_w,
+                                    );
+                                    let alloc_h = (galley.size().y + 4.0)
+                                        .max((ed_rect.height() - 4.0).max(20.0));
+                                    let (box_rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(avail_w, alloc_h),
+                                        Sense::click(),
+                                    );
+                                    let text_pos =
+                                        egui::pos2(box_rect.left() + 4.0, box_rect.top() + 2.0);
+                                    ui.painter().galley(text_pos, galley.clone(), fx_pal.text);
+                                    (resp, text_pos, galley)
+                                })
+                                .inner;
+                            let _ = ui.ctx().accesskit_node_builder(resp.id, move |node| {
+                                node.set_role(egui::accesskit::Role::TextInput);
+                                node.set_label("编辑栏".to_string());
+                                node.set_value(fx_a11y.as_ref().to_string());
+                            });
+                            if resp.clicked() {
+                                let click_caret = resp.interact_pointer_pos().map(|p| {
+                                    galley_for_click.cursor_from_pos(p - text_pos).ccursor.index
+                                });
+                                host.focus_edit(EditSpot::FormulaBar);
+                                if let (Some(idx), Some(ed)) =
+                                    (click_caret, host.ctx_mut().editing.as_mut())
+                                    && ed.buf == cur.as_ref()
+                                {
+                                    let clamped = idx.min(ed.buf.chars().count());
+                                    ed.caret = clamped;
+                                    ed.caret_override = Some(clamped);
+                                }
+                                ctx.request_discard("fx_label_click_focus");
+                            }
+                        } else {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(ed_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            let resp = child
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(cur.as_ref())
+                                            .family(egui::FontFamily::Proportional)
+                                            .size(FX_IDLE_FONT_SIZE),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
                                 )
-                                .truncate()
-                                .sense(Sense::click()),
-                            )
-                            .interact(Sense::click());
-                        // UI-24.2/QA-05.1：编辑栏空闲时也要在 UIA 里是 Edit（Excel 就是这样），
-                        // 只读实现是 Label，所以显式给 TextInput 角色 + 值（惰性闭包，无读屏器零分配）。
-                        let _ = ui.ctx().accesskit_node_builder(resp.id, move |node| {
-                            node.set_role(egui::accesskit::Role::TextInput);
-                            node.set_label("编辑栏".to_string());
-                            node.set_value(fx_a11y.as_ref().to_string());
-                        });
-                        if resp.clicked() {
-                            host.focus_edit(EditSpot::FormulaBar);
-                            ctx.request_discard("fx_label_click_focus");
+                                .interact(Sense::click());
+                            // UI-24.2/QA-05.1：编辑栏空闲时也要在 UIA 里是 Edit（Excel 就是这样），
+                            // 只读实现是 Label，所以显式给 TextInput 角色 + 值（惰性闭包，无读屏器零分配）。
+                            let _ = ui.ctx().accesskit_node_builder(resp.id, move |node| {
+                                node.set_role(egui::accesskit::Role::TextInput);
+                                node.set_label("编辑栏".to_string());
+                                node.set_value(fx_a11y.as_ref().to_string());
+                            });
+                            if resp.clicked() {
+                                host.focus_edit(EditSpot::FormulaBar);
+                                ctx.request_discard("fx_label_click_focus");
+                            }
                         }
                     }
                 }
@@ -4017,7 +4323,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     // Excel 的 fx 打开插入函数向导；不在这里直接抢编辑栏焦点。
                     host.open_fn_wizard();
                 }
-                // 编辑栏底部可拖动调高热区（34..=220px）
+                // 编辑栏底部可拖动调高热区（34..=max_fx_h）
                 let fx_resize_rect = Rect::from_min_max(
                     egui::pos2(rect.left(), rect.bottom() - 3.5),
                     egui::pos2(rect.right(), rect.bottom() + 1.5),
@@ -4033,18 +4339,29 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     );
                 }
                 if fx_rs.dragged() {
+                    let target_h = fx_rs
+                        .interact_pointer_pos()
+                        .or_else(|| ui.ctx().pointer_latest_pos())
+                        .map(|p| p.y - rect.top())
+                        .unwrap_or(fx_card_h + fx_rs.drag_delta().y);
+                    let next = target_h.clamp(ui_kit::FX_H, max_fx_h);
                     let st = host.ctx_mut();
-                    let base = if st.editor.fx_expanded {
-                        st.editor.fx_bar_height
-                    } else {
-                        ui_kit::FX_H
-                    };
-                    let next = (base + fx_rs.drag_delta().y).clamp(ui_kit::FX_H, 220.0);
-                    if next <= ui_kit::FX_H + 8.0 {
+                    let changed = if next <= ui_kit::FX_H + 8.0 {
+                        let c = st.editor.fx_expanded || st.editor.fx_bar_height_manual;
                         st.editor.fx_expanded = false;
+                        st.editor.fx_bar_height_manual = false;
+                        c
                     } else {
+                        let c = !st.editor.fx_expanded
+                            || !st.editor.fx_bar_height_manual
+                            || (st.editor.fx_bar_height - next).abs() > 0.5;
                         st.editor.fx_expanded = true;
                         st.editor.fx_bar_height = next;
+                        st.editor.fx_bar_height_manual = true;
+                        c
+                    };
+                    if changed {
+                        ctx.request_discard("fx_bar_resize");
                     }
                 }
                 ui.allocate_rect(rect, Sense::hover());
@@ -4432,6 +4749,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         host.toggle_spotlight();
                     }
                     host.draw_audit_status_pill(ui);
+                    host.draw_backup_status_pill(ui);
                     let links_len = host.ctx().wb.links.len();
                     if links_len > 0 {
                         ui.add_space(8.0);
@@ -5169,38 +5487,62 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
             .as_ref()
             .filter(|ed| ed.spot == EditSpot::Grid)
     {
+        let fx_expanded = host.ctx().editor.fx_expanded;
+        let scroll_alloc_w = ctx.style().spacing.scroll.allocated_width();
         let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
         let color_key = text_color.to_array();
         let f_bits = font.size.to_bits();
-        let max_w = ed_rect.width().max(1.0);
+        let max_w = if fx_expanded {
+            fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w)
+        } else {
+            ed_rect.width().max(1.0)
+        };
         let w_bits = max_w.to_bits();
         let galley = {
             let hit = ed
                 .cached_fx_preview_galley
                 .borrow()
                 .as_ref()
-                .filter(|(t, cc, ccol, cf, cw, _)| {
+                .filter(|(t, cc, ccol, cf, cw, exp, _)| {
                     *cc == caret_key
                         && *ccol == color_key
                         && *cf == f_bits
                         && *cw == w_bits
+                        && *exp == fx_expanded
                         && t == &ed.buf
                 })
-                .map(|(_, _, _, _, _, g)| g.clone());
+                .map(|(_, _, _, _, _, _, g)| g.clone());
             hit.unwrap_or_else(|| {
                 let mut job =
                     formula_layout_job_with_caret(&ed.buf, caret_key, font, text_color);
                 job.wrap.max_width = max_w;
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                job.wrap.overflow_character = Some('…');
+                if fx_expanded {
+                    job.wrap.max_rows = usize::MAX;
+                    job.wrap.break_anywhere = false;
+                    job.wrap.overflow_character = None;
+                } else {
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    job.wrap.overflow_character = Some('…');
+                }
                 let g = ctx.fonts(|f| f.layout_job(job));
-                *ed.cached_fx_preview_galley.borrow_mut() =
-                    Some((ed.buf.clone(), caret_key, color_key, f_bits, w_bits, g.clone()));
+                *ed.cached_fx_preview_galley.borrow_mut() = Some((
+                    ed.buf.clone(),
+                    caret_key,
+                    color_key,
+                    f_bits,
+                    w_bits,
+                    fx_expanded,
+                    g.clone(),
+                ));
                 g
             })
         };
-        let pos = egui::pos2(ed_rect.left(), ed_rect.center().y - galley.size().y * 0.5);
+        let pos = if fx_expanded {
+            egui::pos2(ed_rect.left() + 8.0, ed_rect.top() + 3.0)
+        } else {
+            egui::pos2(ed_rect.left(), ed_rect.center().y - galley.size().y * 0.5)
+        };
         ctx.layer_painter(layer_id)
             .with_clip_rect(ed_rect)
             .galley(pos, galley, text_color);
@@ -5262,6 +5604,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     frame_start: Instant,
     clean_typing_surface_before: bool,
 ) {
+    let _ = clean_typing_surface_before;
     // 自截图：等界面稳定两帧再抓，避免抓到第一帧的半成品
     {
         let st = host.ctx_mut();
@@ -5731,15 +6074,25 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             ctx.request_repaint();
         }
     }
-    // 仅在纯净网格 / 格内编辑 / 编辑栏打字热路径上清空已消费的 Key/Text/Ime 事件：
-    // 1. 消除 egui 0.31 `wants_repaint_after()` 因事件非空引发的 3 帧/KeyDown + 3 帧/KeyUp = 6 帧 VSync 级联重绘风暴；
-    // 2. 避免 egui-winit 在 `ime_rect_px` 未变化时每键重复触发 Win32 `ImmSetCompositionWindow`/`ImmSetCandidateWindow`；
-    // 3. 若本帧存在任意对话框/浮窗/侧边栏/菜单/KeyTips，或刚被快捷键切开，或焦点位于名称框/功能区/对话框控件，
-    //    则保留键盘事件，确保 `Memory::end_pass` 的 Tab/Shift+Tab/方向键焦点遍历与浮窗交互完全正常。
-    let focused_grid_or_editor = ctx.memory(|m| {
-        m.focused().is_none_or(|id| {
-            id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
-        })
+}
+
+/// 帧尾清理已消费的打字事件，消除 egui 0.31 `wants_repaint_after()` 的 6 帧 VSync 级联重绘风暴
+/// 并避免 egui-winit 在 `ime_rect_px` 未变化时每键重复调用 Win32 IMM32 API：
+/// 1. 纯净网格 / 格内编辑 / 编辑栏热路径：保留原逻辑，整批清空 Key/Text/Ime；
+/// 2. 批注弹窗 / 侧边栏 / 对话框内可编辑 `TextEdit` 稳态打字路径：
+///    仅在焦点未切换、无弹窗/右键菜单、且本帧 `center_chrome_key`（含 `overlay_fp`）未变化、
+///    且 `output.ime.is_some()` 证实可编辑 `TextEdit` 已处理本帧输入时，选择性清空已消费的打字事件，
+///    同时保留 `Tab`/`Escape`/`Command`/`Ctrl`/`Alt` 等焦点遍历与快捷键事件。
+fn drain_consumed_typing_events(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    clean_typing_surface_before: bool,
+    chrome_key_before_ui: CenterChromeKey,
+    focused_before_ui: Option<egui::Id>,
+) {
+    let focused_after_ui = ctx.memory(|m| m.focused());
+    let focused_grid_or_editor = focused_after_ui.is_none_or(|id| {
+        id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
     });
     if clean_typing_surface_before
         && is_clean_grid_typing_surface(host.has_any_non_grid_overlay(), ctx)
@@ -5752,6 +6105,31 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
                 )
             });
+        });
+    } else if !ctx.will_discard()
+        && ctx.wants_keyboard_input()
+        && focused_after_ui.is_some()
+        && focused_before_ui == focused_after_ui
+        && ctx.output(|o| o.ime.is_some())
+        && !ctx.memory(|m| m.any_popup_open())
+        && !ui_kit::any_text_edit_context_menu_open(ctx)
+        && host.ctx().interaction.ctx_menu.is_none()
+        && chrome_key_before_ui == host.center_chrome_key()
+    {
+        let active_note_text_id = {
+            let st = host.ctx_mut();
+            st.dialogs.note.note_edit.as_ref().map(|(r, c, _)| {
+                crate::note_editor_dialog::note_editor_text_id(
+                    st.dialogs.note.note_edit_sheet,
+                    *r,
+                    *c,
+                )
+            })
+        };
+        let allow_vertical_arrows = focused_after_ui == active_note_text_id;
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|ev| !should_drain_focused_text_edit_event(ev, allow_vertical_arrows));
         });
     }
 }
@@ -5924,5 +6302,75 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(is_clean_grid_typing_surface(false, &ctx));
         assert!(!is_clean_grid_typing_surface(true, &ctx));
+    }
+
+    #[test]
+    fn focused_text_edit_event_drain_preserves_navigation_and_shortcuts() {
+        let mk = |key: Key, pressed: bool, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        assert!(should_drain_focused_text_edit_event(
+            &egui::Event::Text("a".into()),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &egui::Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::A, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Tab, false, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::F, false, egui::Modifiers::COMMAND),
+            false
+        ));
+        // Tab / Escape / Command / Ctrl / Alt must be preserved
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Tab, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Escape, true, egui::Modifiers::NONE),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::COMMAND),
+            true
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::ALT),
+            true
+        ));
+        // Vertical arrows & Enter drained only when multiline TextEdit locks them;
+        // singleline/dialog inputs preserve Key::Enter (pressed) while draining KeyUp everywhere.
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(!should_drain_focused_text_edit_event(
+            &mk(Key::Enter, true, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::Enter, false, egui::Modifiers::NONE),
+            false
+        ));
+        assert!(should_drain_focused_text_edit_event(
+            &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
+            true
+        ));
     }
 }

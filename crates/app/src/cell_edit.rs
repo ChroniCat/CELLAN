@@ -108,6 +108,7 @@ impl SheetApp {
             self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
             return;
         }
+        self.clear_formula_pick_state();
         self.editor.edit_doc_uid = Some(self.doc_uid);
         self.editor.edit_sheet = Some(self.sheet_idx);
         self.editor.edit_sel = Some((r, c));
@@ -491,8 +492,8 @@ impl SheetApp {
         // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，
         // 再读取所属文档的协作模式、网络句柄与外部链接计数。
         self.return_to_edit_origin();
-        let shared_cells_only = self.only_shared_cell_edits() && self.net.as_ref().is_some_and(|n| !n.hosting)
-            && !self.editor.cse_pending;
+        let shared_cells_only = self.only_shared_cell_edits()
+            && self.net.as_ref().is_some_and(|n| !n.hosting);
         let link_count = self.wb.links.len();
         // 编辑结束（或退回重试）都清掉点选引用的细框与拖拽状态
         self.clear_formula_pick_state();
@@ -682,6 +683,64 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
+            // 改表格标题行的文字 = 原子重命名该列（含跨表结构化引用改写、1步撤销与全对等协作同步）
+            if !is_cse
+                && extra_sheets.is_empty()
+                && growth.is_none()
+                && cell.formula.is_none()
+                && let Value::Text(ref new_hdr) = cell.value
+            {
+                let rename_target = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .tables
+                    .iter()
+                    .find(|t| t.header_row && r == t.range.0 && c >= t.range.1 && c <= t.range.3)
+                    .and_then(|tb| {
+                        let col_index = (c - tb.range.1) as usize;
+                        let old_col = tb.columns.get(col_index)?.clone();
+                        (old_col != new_hdr.as_ref() && !new_hdr.trim().is_empty())
+                            .then_some((tb.name.clone(), col_index, old_col))
+                    });
+                if let Some((table_name, col_index, old_col)) = rename_target {
+                    let intent = sheetcore::table_sync::TableIntent::RenameColumn {
+                        sheet: self.sheet_idx,
+                        table_name,
+                        col_index,
+                        new_name: new_hdr.to_string(),
+                        header_style: style_update.as_ref().map(|(_, st)| st.clone()),
+                    };
+                    match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+                        Ok(_) => match self.execute_table_intent(intent) {
+                            Ok(applied_offline) => {
+                                if applied_offline {
+                                    self.status =
+                                        format!("已重命名表格列：{old_col} → {new_hdr}");
+                                }
+                                self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+                                self.editor.edit_picked_books.clear();
+                                self.release_lock();
+                                if let Some((dr, dc)) = advance {
+                                    self.advance_active(dr, dc);
+                                }
+                                return true;
+                            }
+                            Err(_) => {
+                                self.editing = Some(ed);
+                                self.restore_edit_origin_markers();
+                                return false;
+                            }
+                        },
+                        Err(sheetcore::table_sync::TablePatchError::NoChange) => {}
+                        Err(err) => {
+                            self.status = err.message();
+                            self.editing = Some(ed);
+                            self.restore_edit_origin_markers();
+                            return false;
+                        }
+                    }
+                }
+            }
             let mut main_keys: Vec<(u32, u32)> = if is_cse {
                 // Only the anchor, the active cell (possible quote-style change)
                 // and existing inputs can change. Capture all of them without
@@ -710,6 +769,9 @@ impl SheetApp {
                 .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
                 .collect();
             let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
+            let before_arrays_canonical = is_cse
+                .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
+                .flatten();
 
             let next_runs = if cell.formula.is_none() && let Value::Text(text) = &cell.value {
                 ed.resolved_runs(text)
@@ -824,37 +886,6 @@ impl SheetApp {
                 for &si in &extra_sheets {
                     let _ = self.enqueue_collab_styles(si, vec![(r, c, st.clone())]);
                 }
-            }
-            // 改表格标题行的文字 = 重命名该列（Excel 的行为），公式里的结构化引用跟着改
-            let mut renamed: Option<(String, String)> = None;
-            if let Some(Value::Text(v)) = self.wb.sheet(self.sheet_idx).get(r, c).map(|x| x.value.clone()) {
-                let tb = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .tables
-                    .iter()
-                    .find(|t| r == t.range.0 && c >= t.range.1 && c <= t.range.3)
-                    .cloned();
-                if let Some(tb) = tb {
-                    if let Some(old_col) = tb.columns.get((c - tb.range.1) as usize).cloned() {
-                        if old_col != v.as_ref()
-                            && sheetcore::table::rename_table_column(
-                                &mut self.wb,
-                                &tb.name,
-                                &old_col,
-                                v.as_ref(),
-                            )
-                        {
-                            renamed = Some((old_col, v.to_string()));
-                        }
-                    }
-                }
-            }
-            let table_column_renamed = renamed.is_some();
-            if let Some((old_col, new_col)) = renamed {
-                self.status = format!("已重命名表格列：{old_col} → {new_col}");
-                // Structured references across the workbook were rewritten: rebuild the graph
-                // once below instead of also launching a blocking F9-style recalculation.
             }
             self.wb.dirty = true;
             let key = (self.sheet_idx, r, c);
@@ -973,12 +1004,25 @@ impl SheetApp {
                     &touched_keys, self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2),
                 ));
                 let _ = self.enqueue_collab_cell_ops(array_keys.as_deref().unwrap_or(&touched_keys));
-                if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
+                let arrays_synced = match before_arrays_canonical {
+                    Some(before_arr) => {
+                        self.sync_legacy_arrays_meta(
+                            self.sheet_idx,
+                            before_arr,
+                            shared_cells_only && extra_sheets.is_empty(),
+                        )
+                    }
+                    None => true,
+                };
+                if shared_cells_only
+                    && extra_sheets.is_empty()
+                    && arrays_synced
+                    && (self.wb.links.len() == link_count || self.external_links_covered_for_collab())
+                {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
             }
             self.release_lock();
-            let table_grew = table_grew || table_column_renamed;
             if table_grew { self.recalc_all_and_deps_adaptive(); }
             else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {

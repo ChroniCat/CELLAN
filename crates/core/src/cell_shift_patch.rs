@@ -4,8 +4,15 @@ pub use conditional_paste::ConditionalPastePatch;
 mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
-pub use overlay::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter};
-pub(crate) use overlay::valid_row_intervals;
+pub use overlay::{
+    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter,
+    OverlayScenario as PortableScenario,
+};
+pub(crate) use conditional_paste::{runs_match_value, valid_cell, valid_style};
+pub(crate) use overlay::{
+    valid_excel_label, valid_page_setup, valid_protected_range, valid_row_intervals,
+    valid_sheet_protection, valid_table, valid_workbook_protection,
+};
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -46,7 +53,7 @@ pub(crate) fn valid_thread(r: u32, c: u32, t: &ThreadedComment) -> bool {
 pub(crate) fn valid_link(r: u32, c: u32, l: &Hyperlink) -> bool {
     l.span.0 < crate::sync::MAX_ROWS - r && l.span.1 < crate::sync::MAX_COLS - c
 }
-fn valid_sparkline(sp: &crate::sparkline::Sparkline) -> bool {
+pub(crate) fn valid_sparkline(sp: &crate::sparkline::Sparkline) -> bool {
     valid_point(sp.r, sp.c)
         && valid_rect(&sp.rect)
         && sp
@@ -87,6 +94,16 @@ impl ShiftValue {
             .filter(|_| formula.is_none())
             .map_or(ValueWire::Empty, |c| (&c.value).into());
         Self { value, formula }
+    }
+
+    pub(crate) fn read_authored(sheet: &Sheet, row: u32, col: u32) -> Self {
+        if sheet.spilled.contains(&CellRef::new(row, col)) {
+            return Self {
+                value: ValueWire::Empty,
+                formula: None,
+            };
+        }
+        Self::read(sheet, row, col)
     }
 
     pub fn to_cell(&self) -> Cell {
@@ -130,6 +147,95 @@ pub struct ShiftCell {
 impl ShiftCell {
     pub fn changes_style(&self) -> bool {
         self.before_style != self.after_style || self.before_extras != self.after_extras
+    }
+
+    pub fn changes_input(&self) -> bool {
+        self.before != self.after
+    }
+
+    pub(crate) fn capture_authored_between(
+        before_wb: &Workbook,
+        after_wb: &Workbook,
+        sheet: usize,
+        row: u32,
+        col: u32,
+    ) -> Option<Self> {
+        let before_sh = before_wb.sheets.get(sheet)?;
+        let after_sh = after_wb.sheets.get(sheet)?;
+        let before = ShiftValue::read_authored(before_sh, row, col);
+        let after = ShiftValue::read_authored(after_sh, row, col);
+        let read_style = |wb: &Workbook, sh: &Sheet| {
+            let id = sh.explicit_style_of(row, col);
+            (
+                id.map(|i| wb.styles.get(i).clone()),
+                id.map(|i| StyleExtras::read(wb, i))
+                    .filter(|v| *v != StyleExtras::default()),
+            )
+        };
+        let (before_style, before_extras) = read_style(before_wb, before_sh);
+        let (after_style, after_extras) = read_style(after_wb, after_sh);
+        if before == after && before_style == after_style && before_extras == after_extras {
+            return None;
+        }
+        Some(Self {
+            sheet,
+            row,
+            col,
+            before,
+            after,
+            before_style,
+            after_style,
+            before_extras,
+            after_extras,
+        })
+    }
+
+    /// Build a CAS anchor `ShiftCell` (`before == after`) for a cell whose rich-text
+    /// runs changed without changing its authored text/formula or explicit style.
+    pub(crate) fn anchor_authored(
+        wb: &Workbook,
+        sheet: usize,
+        row: u32,
+        col: u32,
+    ) -> Option<Self> {
+        let sh = wb.sheets.get(sheet)?;
+        let val = ShiftValue::read_authored(sh, row, col);
+        let id = sh.explicit_style_of(row, col);
+        let style = id.map(|i| wb.styles.get(i).clone());
+        let extras = id
+            .map(|i| StyleExtras::read(wb, i))
+            .filter(|v| *v != StyleExtras::default());
+        Some(Self {
+            sheet,
+            row,
+            col,
+            before: val.clone(),
+            after: val,
+            before_style: style.clone(),
+            after_style: style,
+            before_extras: extras.clone(),
+            after_extras: extras,
+        })
+    }
+
+    pub(crate) fn matches_workbook(&self, wb: &Workbook, forward: bool) -> bool {
+        let Some(sh) = wb.sheets.get(self.sheet) else {
+            return false;
+        };
+        let actual = ShiftValue::read_authored(sh, self.row, self.col);
+        let expected = pick(&self.before, &self.after, !forward);
+        if !(actual.formula == expected.formula
+            && (actual.formula.is_some() || actual.value == expected.value))
+        {
+            return false;
+        }
+        let id = sh.explicit_style_of(self.row, self.col);
+        let st = id.map(|i| wb.styles.get(i).clone());
+        let ex = id
+            .map(|i| StyleExtras::read(wb, i))
+            .filter(|v| *v != StyleExtras::default());
+        st == *pick(&self.before_style, &self.after_style, !forward)
+            && ex == *pick(&self.before_extras, &self.after_extras, !forward)
     }
 
     /// Restore an explicit format, including theme/pattern/quotePrefix, for a winning cell write.
@@ -247,7 +353,7 @@ fn merge_map(sheet: &Sheet) -> HashMap<(u32, u32), Rect> {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct SourceGeometry {
+pub(crate) struct SourceGeometry {
     at: (u32, u32),
     target: Option<String>,
     rows: u32,
@@ -257,7 +363,7 @@ struct SourceGeometry {
 }
 
 impl SourceGeometry {
-    fn read(src: &Source) -> Self {
+    pub(crate) fn read(src: &Source) -> Self {
         let (kind, detached) = match &src.kind {
             Kind::Unbound(inner) => (inner.as_ref(), true),
             k => (k, false),
@@ -278,14 +384,14 @@ impl SourceGeometry {
 
     // The local CSV path, import options, source kind, source sheet and size of
     // the imported data belong to this document. Only coordinates can travel.
-    fn compatible(&self, src: &Source) -> bool {
+    pub(crate) fn compatible(&self, src: &Source) -> bool {
         let other = Self::read(src);
         self.rows == other.rows
             && self.cols == other.cols
             && self.internal.as_ref().map(|i| &i.0) == other.internal.as_ref().map(|i| &i.0)
     }
 
-    fn write(&self, src: &mut Source) {
+    pub(crate) fn write(&self, src: &mut Source) {
         if !self.compatible(src) {
             return;
         }
@@ -304,7 +410,7 @@ impl SourceGeometry {
             kind
         };
     }
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         valid_point(self.at.0, self.at.1)
             && self.rows <= crate::sync::MAX_ROWS
             && self.cols <= crate::sync::MAX_COLS
