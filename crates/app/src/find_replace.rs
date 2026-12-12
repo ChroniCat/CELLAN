@@ -60,7 +60,7 @@ pub(crate) struct FindState {
     pub(crate) match_fill: Option<Option<[u8; 3]>>,
     /// 按格式筛选：字体颜色（`Some(rgb)` 指定字色，`None` 不限）
     pub(crate) match_font_color: Option<[u8; 3]>,
-    /// 仅查找/替换可见单元格（跳过筛选隐藏行与手动隐藏行）
+    /// 仅查找/替换可见单元格，跳过筛选隐藏行与手动隐藏的行、列。
     pub(crate) skip_hidden: bool,
     /// 本次查找会话中用户是否显式修改过 `skip_hidden`（避免覆盖用户主动选择）
     pub(crate) skip_hidden_user_override: bool,
@@ -135,6 +135,7 @@ impl FindState {
         self.results_dirty = true;
         self.skip_hidden = false;
         self.skip_hidden_user_override = false;
+        self.replace_formula_results = false;
         self.dialog_kb_active = false;
         if self.auto_selection_scope && self.scope == 2 {
             self.scope = self.non_selection_scope.min(1);
@@ -384,6 +385,7 @@ pub(crate) fn open_new_session(
     find.debounce_since = None;
     let has_filtered_hidden = !wb.sheet(sheet_idx).hidden_rows.is_empty();
     if !was_open {
+        find.replace_formula_results = false;
         find.skip_hidden_user_override = false;
         find.skip_hidden = has_filtered_hidden;
     } else if !find.skip_hidden_user_override && has_filtered_hidden {
@@ -541,10 +543,12 @@ pub(crate) fn replace_current(host: &mut impl FindReplaceHost) {
         }
         SingleReplacePlan::FormulaResultProtected => {
             host.ctx_mut().find.record_history();
-            let msg = format!(
-                "{} 是公式结果：值模式不替换公式，请勾选“替换公式结果”或切到公式模式",
-                cell_name(r, c)
-            );
+            let addr = cell_name(r, c);
+            let msg = if crate::i18n::is_en() {
+                format!("{addr} is a formula result. Enable “Replace matched formulas with fixed values” or search formulas.")
+            } else {
+                format!("{addr} 是公式结果，已跳过。可勾选“将匹配的公式改为固定值”或切换到公式模式")
+            };
             host.find_next(false);
             // find_next 会写“找到…”，这里要保留真正的拒绝原因
             *host.ctx_mut().status = msg;
@@ -1412,12 +1416,117 @@ fn show_compact_find_bar(
     actions
 }
 
+pub(crate) fn formula_review_dialog(
+    ctx: &egui::Context,
+    wb: &Workbook,
+    total: usize,
+    impact: &crate::find_navigation::FormulaImpact,
+) -> Option<bool> {
+    let en = crate::i18n::is_en();
+    let mut open = true;
+    let mut decision = None;
+    ui_kit::window(ctx, if en { "Confirm Replace All" } else { "确认全部替换" }, 456.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let fixed = impact.count - impact.cleared;
+            let title = match (en, fixed, impact.cleared) {
+                (true, _, 0) => format!("Cells to change: {total}. Formulas replaced with values: {fixed}"),
+                (true, _, n) => format!("Cells to change: {total}. Formulas replaced with values: {fixed}. Cleared: {n}"),
+                (false, _, 0) => format!("将修改 {total} 个单元格，其中 {fixed} 个公式将变为固定值"),
+                (false, 0, n) => format!("将修改 {total} 个单元格，其中 {n} 个公式单元格将被清空"),
+                (false, _, n) => format!("将修改 {total} 个单元格，{fixed} 个公式将变为固定值，另有 {n} 个公式单元格将被清空"),
+            };
+            ui_kit::state_banner(ui, ui_kit::StateKind::Warn, &title, if en {
+                "These cells will no longer update when their source data changes."
+            } else {
+                "源数据变化时，这些单元格将不再自动更新。"
+            });
+            let d = &impact.example;
+            let address = format!("{}!{}", wb.sheet(d.sheet).name, cell_name(d.row, d.col));
+            let formula = d.before.formula.as_deref().unwrap_or_default();
+            let result = if matches!(d.after.value, sheetcore::Value::Empty) {
+                if en { "(cleared)" } else { "（清空）" }.to_owned()
+            } else {
+                sheetcore::style::format_cell_value_display(
+                    &d.after.value, d.after_style, &wb.styles, wb.date_system,
+                )
+            };
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new(address).strong()).truncate());
+            for (label, value) in [
+                (if en { "Formula" } else { "原公式" }, formula),
+                (if en { "Result" } else { "替换后" }, result.as_str()),
+            ] {
+                let preview: String = value.chars().take(160).collect();
+                ui.add(egui::Label::new(format!("{label}  {}", preview.replace(['\n', '\r'], " "))).truncate())
+                    .on_hover_text(preview);
+            }
+            // Deliberately avoid accepting Enter carried over from the text input.
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
+                    decision = Some(false);
+                }
+                if ui_kit::secondary_button(ui, if en { "Replace All" } else { "确认替换" }).clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+    if open { decision } else { Some(false) }
+}
+
+fn hidden_in_scope(
+    wb: &Workbook,
+    sheet: usize,
+    find: &FindState,
+    main: (u32, u32, u32, u32),
+    extra: &[(u32, u32, u32, u32)],
+) -> (bool, bool) {
+    let sh = wb.sheet(sheet);
+    let sheets = if find.scope == 1 { wb.sheets.as_slice() } else { std::slice::from_ref(sh) };
+    let rows = sheets.iter().any(|s| !s.hidden_rows.is_empty() || !s.hidden_rows_user.is_empty());
+    let cols = sheets.iter().any(|s| !s.hidden_cols.is_empty());
+    if find.scope != 2 || !(rows || cols) {
+        return (rows, cols);
+    }
+    // A hidden column outside a locked selection is not in the replacement scope.
+    let (main, extra) = if let Some((first, rest)) = find.session_rects.split_first() {
+        (*first, rest)
+    } else {
+        (find.session_rect.unwrap_or(main), extra)
+    };
+    let rects = std::iter::once(main).chain(extra.iter().copied());
+    let hidden_rows = rows && rects.clone().any(|(a, _, b, _)| {
+        sh.hidden_rows.intersects_range(a.min(b), a.max(b))
+            || sh.hidden_rows_user.intersects_range(a.min(b), a.max(b))
+    });
+    let hidden_cols = cols && rects.into_iter().any(|(_, a, _, b)| {
+        sh.hidden_cols.intersects_range(a.min(b), a.max(b))
+    });
+    (hidden_rows, hidden_cols)
+}
+
+fn hidden_scope_label(rows: bool, cols: bool, skip: bool, en: bool) -> Option<&'static str> {
+    let (included, skipped) = match (rows, cols, en) {
+        (true, true, false) => ("含隐藏行列", "已跳过隐藏行列"),
+        (true, false, false) => ("含隐藏行", "已跳过隐藏行"),
+        (false, true, false) => ("含隐藏列", "已跳过隐藏列"),
+        (true, true, true) => ("Includes hidden rows and columns", "Hidden rows and columns skipped"),
+        (true, false, true) => ("Includes hidden rows", "Hidden rows skipped"),
+        (false, true, true) => ("Includes hidden columns", "Hidden columns skipped"),
+        _ => return None,
+    };
+    Some(if skip { skipped } else { included })
+}
+
 /// 查找/替换窗口（内置选区范围感知与内嵌结果列表，支持直接点选任意命中行定位；
 /// 支持一键切换右上角精简悬浮查找条模式）。
 pub(crate) fn show_find_dialog(
     ctx: &egui::Context,
     ui_ctx: &mut FindUiCtx<'_>,
 ) -> Vec<FindUiAction> {
+    if ui_ctx.find.tab != 1 || ui_ctx.find.in_formula || ui_ctx.find.in_comments {
+        ui_ctx.find.replace_formula_results = false;
+    }
     if is_compact_find_bar(ctx) && ui_ctx.find.tab == 0 {
         return show_compact_find_bar(ctx, ui_ctx);
     }
@@ -1440,6 +1549,11 @@ pub(crate) fn show_find_dialog(
     let mut request_refresh = false;
 
     let en = crate::i18n::is_en();
+    let formula_option = if en {
+        "Replace matched formulas with fixed values"
+    } else {
+        "将匹配的公式改为固定值"
+    };
     ui_kit::window(
         ctx,
         if en { "Find & Replace" } else { "查找与替换" },
@@ -1517,6 +1631,8 @@ pub(crate) fn show_find_dialog(
                 text_changed = r.changed();
                 let any_popup = ui.ctx().memory(|m| m.any_popup_open());
                 if !any_popup
+                    && !ui_kit::text_edit_ime_busy(ctx, r.id)
+                    && !ui_kit::text_edit_context_menu_open(ctx, r.id)
                     && (r.lost_focus() || r.has_focus())
                     && ui.input(|i| i.key_pressed(Key::Enter))
                 {
@@ -1769,15 +1885,12 @@ pub(crate) fn show_find_dialog(
                     }
                     let any_popup = ui.ctx().memory(|m| m.any_popup_open());
                     if !any_popup
-                        && (r.lost_focus() || r.has_focus())
-                        && ui.input(|i| i.key_pressed(Key::Enter))
+                        && ui_ctx.find_jobs.find_scan.is_none()
                         && !ui_ctx.find.find.is_empty()
+                        && ui_kit::text_edit_enter_submitted(ui, &r)
                     {
                         do_repl = true;
                         r.request_focus();
-                        ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                        });
                     }
                 });
             }
@@ -1785,10 +1898,24 @@ pub(crate) fn show_find_dialog(
             let has_text_query = !ui_ctx.find.find.is_empty();
             let has_query_before_opts = ui_ctx.find.has_query();
             if ui_ctx.find.tab == 1 {
+                let converting = ui_ctx.find.replace_formula_results;
+                if converting {
+                    let warning = if en {
+                        "Replaced formulas will stop updating. Replace All will ask for confirmation."
+                    } else {
+                        "替换后公式将不再自动更新。全部替换前会显示受影响的公式数量。"
+                    };
+                    ui.colored_label(ui_kit::state_color(ui_kit::StateKind::Warn), warning);
+                }
+                let replace_label = if converting && ui_ctx.wb.sheet(ui_ctx.sheet_idx)
+                    .get(ui_ctx.sel.0, ui_ctx.sel.1).is_some_and(|c| c.formula.is_some())
+                {
+                    if en { "Replace with fixed value" } else { "替换为固定值" }
+                } else if en { "Replace" } else { "替换" };
                 ui.horizontal(|ui| {
                     ui.add_space(if en { 84.0_f32 } else { 64.0_f32 });
-                    ui.add_enabled_ui(has_text_query, |ui| {
-                        if ui_kit::secondary_button(ui, if en { "Replace" } else { "替换" })
+                    ui.add_enabled_ui(has_text_query && ui_ctx.find_jobs.find_scan.is_none(), |ui| {
+                        if ui_kit::secondary_button(ui, replace_label)
                             .clicked()
                         {
                             do_repl = true;
@@ -1808,11 +1935,6 @@ pub(crate) fn show_find_dialog(
             let prev_in_formula = ui_ctx.find.in_formula;
             let prev_order_column = ui_ctx.find.order_column;
             let mut clear_selection_scope = false;
-            let (sheet_has_filtered_hidden, sheet_has_any_hidden) = {
-                let sh = ui_ctx.wb.sheet(ui_ctx.sheet_idx);
-                let f = !sh.hidden_rows.is_empty();
-                (f, f || !sh.hidden_rows_user.is_empty())
-            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(if en { "Within" } else { "范围" }).color(pal.text_weak));
                 let scope_opts = if en {
@@ -1866,40 +1988,20 @@ pub(crate) fn show_find_dialog(
                     &order_opts,
                     if en { 102.0_f32 } else { 72.0_f32 },
                 );
-                if sheet_has_any_hidden && ui_ctx.find.skip_hidden {
-                    if find_status_badge(
-                        ui,
-                        if en { "Hidden rows skipped" } else { "已跳过隐藏行" },
-                        true,
-                        if en {
-                            "Visible cells only is enabled: Find and Replace All will skip filtered or hidden rows. Click to toggle"
-                        } else {
-                            "已启用「仅可见单元格」，查找和全部替换不会修改被筛选或隐藏的行；点击可切换"
-                        },
-                    )
-                    .clicked()
-                    {
-                        ui_ctx.find.skip_hidden = false;
-                        ui_ctx.find.skip_hidden_user_override = true;
-                        ui_ctx.find.results_dirty = ui_ctx.find.has_query();
-                    }
-                } else if sheet_has_filtered_hidden && !ui_ctx.find.skip_hidden {
-                    if find_status_badge(
-                        ui,
-                        if en { "Includes hidden rows" } else { "含隐藏行" },
-                        false,
-                        if en {
-                            "This sheet has filtered hidden rows, and Find/Replace will include them. Click to switch back to Visible cells only"
-                        } else {
-                            "当前工作表存在筛选隐藏行，查找/替换会包含隐藏行；点击可切回「仅可见单元格」"
-                        },
-                    )
-                    .clicked()
-                    {
-                        ui_ctx.find.skip_hidden = true;
-                        ui_ctx.find.skip_hidden_user_override = true;
-                        ui_ctx.find.results_dirty = ui_ctx.find.has_query();
-                    }
+                let (rows, cols) = hidden_in_scope(
+                    ui_ctx.wb, ui_ctx.sheet_idx, ui_ctx.find, ui_ctx.sel_rect, ui_ctx.extra_sel,
+                );
+                let skip = ui_ctx.find.skip_hidden;
+                if let Some(label) = hidden_scope_label(rows, cols, skip, en)
+                    && find_status_badge(ui, label, skip, if en {
+                        "Toggle whether Find and Replace skip filtered rows and manually hidden rows or columns."
+                    } else {
+                        "点击切换查找和替换范围，可跳过筛选隐藏的行和手动隐藏的行、列。"
+                    }).clicked()
+                {
+                    ui_ctx.find.skip_hidden = !skip;
+                    ui_ctx.find.skip_hidden_user_override = true;
+                    ui_ctx.find.results_dirty = ui_ctx.find.has_query();
                 }
             });
             if clear_selection_scope {
@@ -1947,7 +2049,7 @@ pub(crate) fn show_find_dialog(
                 (ui_ctx.find.match_font_color.is_some(), if en { "By font color" } else { "按字色" }),
                 (
                     ui_ctx.find.tab == 1 && ui_ctx.find.replace_formula_results,
-                    if en { "Replace formula results" } else { "替换公式结果" },
+                    formula_option,
                 ),
             ];
             let mut enabled = active_options
@@ -2005,9 +2107,9 @@ pub(crate) fn show_find_dialog(
                                 if en { "Visible cells only" } else { "仅可见单元格" },
                             )
                             .on_hover_text(if en {
-                                "Skip rows hidden by AutoFilter or manually to avoid accidentally changing hidden data."
+                                "Skip filtered rows and manually hidden rows or columns."
                             } else {
-                                "跳过被自动筛选或手动隐藏的行，避免查找和「全部替换」误改隐藏行数据。"
+                                "查找和替换时跳过筛选隐藏的行和手动隐藏的行、列。"
                             })
                             .changed()
                         {
@@ -2026,15 +2128,12 @@ pub(crate) fn show_find_dialog(
                             &mut ui_ctx.find.match_bold,
                             if en { "Bold only" } else { "仅加粗格式" },
                         );
-                        if ui_ctx.find.tab == 1 {
-                            ui.checkbox(
-                                &mut ui_ctx.find.replace_formula_results,
-                                if en { "Replace formula results" } else { "替换公式结果" },
-                            )
+                        if ui_ctx.find.tab == 1 && !ui_ctx.find.in_formula && !ui_ctx.find.in_comments {
+                            ui.checkbox(&mut ui_ctx.find.replace_formula_results, formula_option)
                             .on_hover_text(if en {
-                                "In Values mode, allow replacing matched formulas with constant values."
+                                "Replaced formulas become fixed values and stop updating automatically."
                             } else {
-                                "在值模式下，允许将命中的公式替换为常量。"
+                                "按显示值替换时会移除原公式，源数据变化后结果不再自动更新。"
                             });
                         }
                     });
@@ -2155,6 +2254,9 @@ pub(crate) fn show_find_dialog(
                 ui_ctx.find.match_fill,
                 ui_ctx.find.match_font_color,
             );
+            if ui_ctx.find.tab != 1 || ui_ctx.find.in_formula || ui_ctx.find.in_comments {
+                ui_ctx.find.replace_formula_results = false;
+            }
             let has_query = ui_ctx.find.has_query();
             if new_opts != prev_opts {
                 if has_query {
@@ -2174,6 +2276,8 @@ pub(crate) fn show_find_dialog(
             // 本帧交互产生的脏标记/防抖请求交由外层立刻刷新
             if !do_find
                 && !do_prev
+                && !do_all
+                && !do_repl
                 && should_refresh_inline_hits(
                     ctx,
                     ui_ctx.find,
@@ -3711,6 +3815,26 @@ mod tests {
         assert_eq!(replace_ignore_case("Foo bar FOO", "foo", "baz", false), "baz bar baz");
         assert_eq!(replace_ignore_case("Foo bar FOO", "Foo", "baz", true), "baz bar FOO");
         assert_eq!(replace_ignore_case("unchanged", "", "x", false), "unchanged");
+    }
+
+    #[test]
+    fn visible_scope_badge_tracks_workbook_and_locked_rectangles() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(sheetcore::Sheet::new("Other"));
+        wb.sheets[0].hidden_cols.insert(2);
+        wb.sheets[1].hidden_rows_user.insert(3);
+        let mut find = FindState::default();
+        let main = (4, 0, 0, 0);
+        assert_eq!(hidden_in_scope(&wb, 0, &find, main, &[]), (false, true));
+        find.scope = 1;
+        assert_eq!(hidden_in_scope(&wb, 0, &find, main, &[]), (true, true));
+        find.scope = 2;
+        assert_eq!(hidden_in_scope(&wb, 0, &find, main, &[]), (false, false));
+        assert_eq!(hidden_in_scope(&wb, 0, &find, main, &[(0, 3, 1, 2)]), (false, true));
+        find.session_rects = vec![(0, 0, 1, 1), (2, 2, 2, 2)];
+        let (rows, cols) = hidden_in_scope(&wb, 0, &find, main, &[]);
+        assert_eq!(hidden_scope_label(rows, cols, true, false), Some("已跳过隐藏列"));
+        assert_eq!(hidden_scope_label(rows, cols, false, false), Some("含隐藏列"));
     }
 
     #[test]

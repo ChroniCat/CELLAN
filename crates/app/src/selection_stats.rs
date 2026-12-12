@@ -2,6 +2,7 @@
 
 use super::{SheetApp, filter_choices};
 use eframe::egui;
+use sheetcore::style::StyleTable;
 
 /// 状态栏统计数值分隔方式（对齐 WPS 状态栏统计菜单）：
 /// - `0` (`None`): 普通数字（如 `30429.64`）
@@ -107,30 +108,137 @@ impl StatusStatItem {
     pub(crate) fn display_text(&self) -> String {
         format!("{}: {}", self.label, self.display_value)
     }
+
+    fn copy_tip(&self, display: &str) -> String {
+        let rounded = self.display_value.starts_with('≈')
+            || self.display_value.replace([',', '万', '亿'], "").parse::<f64>()
+                .is_ok_and(|n| Some(n) != self.copy_value.parse::<f64>().ok());
+        let hint = if rounded {
+            crate::i18n::pick("显示值已舍入，单击复制原值", "Rounded for display. Click to copy the original value")
+        } else {
+            crate::i18n::pick("单击复制原值", "Click to copy the original value")
+        };
+        let menu = crate::i18n::pick("右键选择统计项", "Right-click to choose stats");
+        format!("{display}\n{hint} {}\n{menu}", self.copy_value)
+    }
 }
 
-fn format_stat_num(v: f64) -> String {
-    let mut s = format!("{v:.4}");
-    while s.contains('.') && (s.ends_with('0') || s.ends_with('.')) {
-        s.pop();
+/// 单击复制采用可还原 f64 的最短文本。极值转成科学计数法，避免几百个零。
+fn stat_copy_number(v: f64) -> String {
+    if !v.is_finite() || v == 0.0 {
+        sheetcore::model::format_number(v)
+    } else if v.abs() < 1e-10 || v.abs() >= 1e21 {
+        format!("{v:E}")
+    } else {
+        v.to_string()
     }
-    if s == "-0" {
-        s = "0".into();
+}
+
+/// 只在计入的数值具有相同的数字格式时应用。不同字体和填充不影响判断。
+#[derive(Clone)]
+struct StatFormat {
+    style: u16,
+    code: std::sync::Arc<str>,
+}
+
+impl StatFormat {
+    fn from_style(style: u16, styles: &StyleTable) -> Option<Self> {
+        let code = styles.get(style).format.trim();
+        // 普通金额可重新分组。万元等自定义缩放（尾逗号）不能用原始数值替换显示数字后再拼单位。
+        if code.is_empty()
+            || sheetcore::style::is_general_format_code(code)
+            || !code.contains(['0', '#'])
+            || code.contains(['/', '‰'])
+            || code.split(',').skip(1).any(|s| !s.starts_with(['#', '0']))
+            || code.split(';').any(|s| s.matches('%').count() > 1)
+            || sheetcore::style::is_date_format(code)
+        {
+            return None;
+        }
+        Some(Self { style, code: code.into() })
     }
-    s
+
+    fn display(&self, v: f64, sep: StatNumberSep) -> Option<String> {
+        let number = sheetcore::Value::Number(if v == 0.0 { 0.0 } else { v });
+        let painted = sheetcore::style::format_value(&number, &self.code);
+        let text = painted.trim();
+        let mut start = text.find(|ch: char| ch.is_ascii_digit())?;
+        let end = text.rfind(|ch: char| ch.is_ascii_digit())? + 1;
+        // "#.00" can render .50. The decimal point is part of the value, not a unit.
+        if text[..start].ends_with('.') && !text[start..end].contains('.') {
+            start -= 1;
+        }
+        let digits = text[start..end].replace(',', "");
+        if digits.contains(['E', 'e']) {
+            return None;
+        }
+        let visible = digits.parse::<f64>().ok()?;
+        let amount = if text.contains('%') && sheetcore::style::is_percent_format(&self.code) {
+            v.abs() * 100.0
+        } else {
+            v.abs()
+        };
+        if !amount.is_finite() || !visible.is_finite() {
+            return None;
+        }
+        let prefix = &text[..start];
+        let suffix = &text[end..];
+        // 自定义格式可能隐藏负号。统计值不能因此变为正数。
+        if v < 0.0 && !prefix.contains(['-', '(', '−']) && !suffix.contains(['-', '−']) {
+            return None;
+        }
+        let mut result = if amount != 0.0 && visible == 0.0 {
+            // 例如 0.00002 套用 0.00% 时，用 0.002% 取代 0.00%。
+            sheetcore::model::format_number(amount)
+        } else if sep == StatNumberSep::None {
+            text[start..end].to_owned()
+        } else {
+            format_stat_display_value(&digits, sep)
+        };
+        result.insert_str(0, prefix);
+        result.push_str(suffix);
+        if visible != 0.0 && amount != visible
+            && sheetcore::model::format_number(amount) != sheetcore::model::format_number(visible)
+        {
+            result.insert(0, '≈');
+        }
+        Some(result)
+    }
 }
 
 /// 状态栏统计累加器（UI-25）：计数=非空格；数值统计只吃 Number。
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(crate) struct StatsAcc {
     pub(super) count: u64,
     pub(super) nums: u64,
     pub(super) sum: f64,
     min: f64,
     max: f64,
+    format: Option<StatFormat>,
 }
 
 impl StatsAcc {
+    fn add_cell(
+        &mut self,
+        sheet: &sheetcore::Sheet,
+        styles: Option<&StyleTable>,
+        r: u32,
+        c: u32,
+        v: Option<f64>,
+    ) {
+        if v.is_some() && let Some(styles) = styles {
+            if self.nums == 0 {
+                self.format = StatFormat::from_style(sheet.style_of(r, c), styles);
+            } else if let Some(fmt) = &self.format {
+                let style = sheet.style_of(r, c);
+                if fmt.style != style && styles.get(style).format.trim() != fmt.code.as_ref() {
+                    self.format = None;
+                }
+            }
+        }
+        self.add(v);
+    }
+
     pub(super) fn add(&mut self, v: Option<f64>) {
         self.count += 1;
         if let Some(v) = v {
@@ -153,9 +261,13 @@ impl StatsAcc {
         self.count += other.count;
         if other.nums > 0 {
             if self.nums == 0 {
+                self.format = other.format;
                 self.min = other.min;
                 self.max = other.max;
             } else {
+                if self.format.as_ref().map(|f| &f.code) != other.format.as_ref().map(|f| &f.code) {
+                    self.format = None;
+                }
                 self.min = self.min.min(other.min);
                 self.max = self.max.max(other.max);
             }
@@ -164,43 +276,57 @@ impl StatsAcc {
         }
     }
 
+    fn stat_text(&self, bit: u8, sep: StatNumberSep) -> (String, String) {
+        let v = match bit {
+            1 if self.nums > 0 => self.sum / self.nums as f64,
+            8 if self.nums > 0 => self.sum,
+            16 if self.nums > 0 => self.min,
+            32 if self.nums > 0 => self.max,
+            _ => {
+                let n = match bit {
+                    2 => self.count,
+                    4 => self.nums,
+                    _ => 0,
+                }.to_string();
+                return (format_stat_display_value(&n, sep), n);
+            }
+        };
+        let copy = stat_copy_number(v);
+        let display = self.format.as_ref()
+            .filter(|_| v.is_finite() && v.abs() < 1e15)
+            .and_then(|fmt| fmt.display(v, sep))
+            .unwrap_or_else(|| {
+                // 普通数使用工作簿的 15 位有效数字。大整数不能因科学计数四舍五入而变动。
+                if v.fract() == 0.0 {
+                    format_stat_display_value(&copy, sep)
+                } else {
+                    format_stat_display_value(&sheetcore::model::format_number(v), sep)
+                }
+            });
+        (display, copy)
+    }
+
     pub(crate) fn items_with_sep(&self, mask: u8, sep: StatNumberSep) -> Vec<StatusStatItem> {
-        let mut out: Vec<StatusStatItem> = Vec::with_capacity(6);
-        let en = crate::i18n::is_en();
-        let mut push_item = |bit: u8, label: &'static str, raw: String| {
-            let display_value = format_stat_display_value(&raw, sep);
+        let mut out = Vec::with_capacity(6);
+        for (bit, zh, en) in [
+            (1, "平均值", "Average"),
+            (2, "计数", "Count"),
+            (4, "数值计数", "Numerical Count"),
+            (8, "求和", "Sum"),
+            (16, "最小值", "Min"),
+            (32, "最大值", "Max"),
+        ] {
+            let count = if bit == 2 { self.count } else { self.nums };
+            if mask & bit == 0 || count == 0 {
+                continue;
+            }
+            let (display_value, copy_value) = self.stat_text(bit, sep);
             out.push(StatusStatItem {
                 bit,
-                label,
+                label: crate::i18n::pick(zh, en),
                 display_value,
-                copy_value: raw,
+                copy_value,
             });
-        };
-        if mask & 1 != 0 && self.nums > 0 {
-            push_item(
-                1,
-                if en { "Average" } else { "平均值" },
-                format_stat_num(self.sum / self.nums as f64),
-            );
-        }
-        if mask & 2 != 0 && self.count > 0 {
-            push_item(2, if en { "Count" } else { "计数" }, self.count.to_string());
-        }
-        if mask & 4 != 0 && self.nums > 0 {
-            push_item(
-                4,
-                if en { "Numerical Count" } else { "数值计数" },
-                self.nums.to_string(),
-            );
-        }
-        if mask & 8 != 0 && self.nums > 0 {
-            push_item(8, if en { "Sum" } else { "求和" }, format_stat_num(self.sum));
-        }
-        if mask & 16 != 0 && self.nums > 0 {
-            push_item(16, if en { "Min" } else { "最小值" }, format_stat_num(self.min));
-        }
-        if mask & 32 != 0 && self.nums > 0 {
-            push_item(32, if en { "Max" } else { "最大值" }, format_stat_num(self.max));
         }
         out
     }
@@ -224,40 +350,7 @@ impl StatsAcc {
 
     /// 返回统计菜单内任意一项的实时展示值（无数值时按 WPS 习惯展示 `0`）。
     pub(crate) fn popup_value(&self, bit: u8, sep: StatNumberSep) -> String {
-        let raw = match bit {
-            1 => {
-                if self.nums > 0 {
-                    format_stat_num(self.sum / self.nums as f64)
-                } else {
-                    "0".into()
-                }
-            }
-            2 => self.count.to_string(),
-            4 => self.nums.to_string(),
-            8 => {
-                if self.nums > 0 {
-                    format_stat_num(self.sum)
-                } else {
-                    "0".into()
-                }
-            }
-            16 => {
-                if self.nums > 0 {
-                    format_stat_num(self.min)
-                } else {
-                    "0".into()
-                }
-            }
-            32 => {
-                if self.nums > 0 {
-                    format_stat_num(self.max)
-                } else {
-                    "0".into()
-                }
-            }
-            _ => "0".into(),
-        };
-        format_stat_display_value(&raw, sep)
+        self.stat_text(bit, sep).0
     }
 }
 
@@ -291,7 +384,7 @@ fn visit_stats_values(
     sheet: &sheetcore::model::Sheet,
     rects: &[(u32, u32, u32, u32)],
     cancel: Option<&std::sync::atomic::AtomicBool>,
-    visit: impl FnMut(Option<f64>),
+    visit: impl FnMut(u32, u32, Option<f64>),
 ) {
     visit_stats_values_with_disjoint(sheet, rects, false, cancel, visit);
 }
@@ -301,7 +394,7 @@ fn visit_stats_values_with_disjoint(
     rects: &[(u32, u32, u32, u32)],
     known_disjoint: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-    mut visit: impl FnMut(Option<f64>),
+    mut visit: impl FnMut(u32, u32, Option<f64>),
 ) {
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
@@ -349,17 +442,17 @@ fn visit_stats_values_with_disjoint(
                 }
             }
             if disjoint {
-                visit(view.as_f64());
+                visit(r, c, view.as_f64());
             } else if let Some(seen) = seen_coords.as_mut() {
                 if seen.insert((r, c)) {
-                    visit(view.as_f64());
+                    visit(r, c, view.as_f64());
                 }
             } else if i == 0
                 || !rects[..i].iter().any(|&(r1, c1, r2, c2)| {
                     r1 <= r && r <= r2 && c1 <= c && c <= c2
                 })
             {
-                visit(view.as_f64());
+                visit(r, c, view.as_f64());
             }
         };
         let (r1, c1, r2, c2) = rect;
@@ -403,11 +496,12 @@ fn compute_stats_acc(
     rects: &[(u32, u32, u32, u32)],
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> StatsAcc {
-    compute_stats_acc_with_disjoint(sheet, rects, false, cancel)
+    compute_stats_acc_with_disjoint(sheet, None, rects, false, cancel)
 }
 
 fn compute_stats_acc_with_disjoint(
     sheet: &sheetcore::model::Sheet,
+    styles: Option<&StyleTable>,
     rects: &[(u32, u32, u32, u32)],
     known_disjoint: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -445,8 +539,8 @@ fn compute_stats_acc_with_disjoint(
                                 .min(eff_r2);
                             handles.push(s.spawn(move || {
                                 let mut local = StatsAcc::default();
-                                visit_stats_values(sheet, &[(lo, c1, hi, eff_c2)], cancel, |v| {
-                                    local.add(v)
+                                visit_stats_values(sheet, &[(lo, c1, hi, eff_c2)], cancel, |r, c, v| {
+                                    local.add_cell(sheet, styles, r, c, v)
                                 });
                                 local
                             }));
@@ -464,7 +558,9 @@ fn compute_stats_acc_with_disjoint(
         }
     }
     let mut acc = StatsAcc::default();
-    visit_stats_values_with_disjoint(sheet, rects, known_disjoint, cancel, |v| acc.add(v));
+    visit_stats_values_with_disjoint(sheet, rects, known_disjoint, cancel, |r, c, v| {
+        acc.add_cell(sheet, styles, r, c, v)
+    });
     acc
 }
 
@@ -568,7 +664,7 @@ pub(super) fn collect_stats_values(
     rects: &[(u32, u32, u32, u32)],
 ) -> Vec<Option<f64>> {
     let mut vals = Vec::new();
-    visit_stats_values(sheet, rects, None, |v| vals.push(v));
+    visit_stats_values(sheet, rects, None, |_, _, v| vals.push(v));
     vals
 }
 
@@ -624,6 +720,7 @@ pub(super) struct StatsKey {
     document: u64,
     sheet: u64,
     cells: sheetcore::store::CellVersion,
+    style_revision: u64,
     rows: u64,
     visibility: (u64, u64),
     rects: StatsRects,
@@ -683,6 +780,7 @@ impl StatsKey {
     ) -> bool {
         if self.document != doc
             || self.sheet != live.identity
+            || self.style_revision != live.display_style_revision()
             || !self.matches_selection_raw(rects)
         {
             return false;
@@ -770,6 +868,7 @@ impl StatsKey {
     ) -> bool {
         if self.document != doc
             || self.sheet != live.identity
+            || self.style_revision != live.display_style_revision()
             || !self.matches_selection_indexed(sel_idx)
         {
             return false;
@@ -848,9 +947,19 @@ impl StatsKey {
     }
 }
 
+/// 与统计快照一起共享单元格、行和列样式的 COW 存储，继承样式在后台按相同优先级解析。
+fn stats_snapshot(sheet: &sheetcore::Sheet, with_filter: bool) -> std::sync::Arc<sheetcore::Sheet> {
+    let mut snapshot = sheet.selection_stats_snapshot_with_filter(with_filter);
+    snapshot.styles = sheet.styles.clone();
+    snapshot.row_styles = sheet.row_styles.clone();
+    snapshot.col_styles = sheet.col_styles.clone();
+    std::sync::Arc::new(snapshot)
+}
+
 struct StatsWorkItem {
     id: u64,
     snapshot: std::sync::Arc<sheetcore::Sheet>,
+    styles: StyleTable,
     rects: StatsRects,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: egui::Context,
@@ -897,6 +1006,7 @@ impl StatsWorker {
                 }
                 let acc = compute_stats_acc_with_disjoint(
                     &item.snapshot,
+                    Some(&item.styles),
                     item.rects.as_slice(),
                     item.rects.known_disjoint(),
                     Some(&item.cancel),
@@ -920,6 +1030,7 @@ impl StatsWorker {
     fn submit(
         &mut self,
         snapshot: std::sync::Arc<sheetcore::Sheet>,
+        styles: StyleTable,
         rects: StatsRects,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         wake: egui::Context,
@@ -934,6 +1045,7 @@ impl StatsWorker {
         guard.latest = Some(StatsWorkItem {
             id,
             snapshot,
+            styles,
             rects,
             cancel,
             wake,
@@ -1051,6 +1163,7 @@ impl SheetApp {
             document: self.doc_uid,
             sheet: sheet.identity,
             cells: sheet.cell_version().clone(),
+            style_revision: sheet.display_style_revision(),
             rows: sheet.rows.revision(),
             visibility: (
                 sheet.hidden_rows.revision(),
@@ -1066,6 +1179,7 @@ impl SheetApp {
         if !offload {
             let acc = compute_stats_acc_with_disjoint(
                 sheet,
+                Some(&self.wb.styles),
                 sel_idx.all_sorted_raw(),
                 sel_idx.known_disjoint(),
                 None,
@@ -1075,12 +1189,12 @@ impl SheetApp {
             return (result, area);
         }
         if self.caches.stats_job.is_none() {
-            let snapshot =
-                std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(has_active_filter));
+            let snapshot = stats_snapshot(sheet, has_active_filter);
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(
                 snapshot.clone(),
+                self.wb.styles.clone(),
                 StatsRects::Indexed(std::sync::Arc::clone(&sel_idx)),
                 cancel.clone(),
                 ctx.clone(),
@@ -1139,21 +1253,23 @@ impl SheetApp {
         }
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
+            style_revision: sheet.display_style_revision(),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
             rects: StatsRects::Raw(rects.to_vec()), filters: if !offload { stats_filters(sheet, rects).cloned().collect() } else { Vec::new() },
         };
         if !offload {
-            let acc = compute_stats_acc(sheet, rects, None);
+            let acc = compute_stats_acc_with_disjoint(sheet, Some(&self.wb.styles), rects, false, None);
             let result = acc.text(mask);
             self.caches.stat_cache = Some((key, acc, None));
             return result;
         }
         if self.caches.stats_job.is_none() {
-            let snapshot = std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(stats_filters(sheet, rects).next().is_some()));
+            let snapshot = stats_snapshot(sheet, stats_filters(sheet, rects).next().is_some());
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(
                 snapshot.clone(),
+                self.wb.styles.clone(),
                 StatsRects::Raw(rects.to_vec()),
                 cancel.clone(),
                 ctx.clone(),
@@ -1201,7 +1317,7 @@ pub(crate) fn cached_status_stats(
             copy_summary: String::new(),
         };
     }
-    let acc = caches.stat_cache.as_ref().map(|(_, acc, _)| *acc);
+    let acc = caches.stat_cache.as_ref().map(|(_, acc, _)| acc.clone());
     if mask == 0 {
         return StatusStatsSnapshot {
             acc,
@@ -1210,12 +1326,13 @@ pub(crate) fn cached_status_stats(
             copy_summary: String::new(),
         };
     }
-    let items = acc
+    let items = acc.as_ref()
         .map(|a| a.items_with_sep(mask, sep))
         .unwrap_or_default();
-    let copy_summary = acc
-        .map(|a| a.summary_with_sep(mask, sep))
-        .unwrap_or_default();
+    let copy_summary = items.iter()
+        .map(|item| format!("{}: {}", item.label, item.copy_value))
+        .collect::<Vec<_>>()
+        .join("    ");
     StatusStatsSnapshot {
         acc,
         calculating: false,
@@ -1380,10 +1497,10 @@ pub(crate) fn draw_status_bar_stats(
             });
         }
     } else if !snapshot.items.is_empty() {
-        let pad_x = 6.0_f32;
+        let pad_x = if ui.max_rect().width() < 880.0 { 3.0_f32 } else { 6.0_f32 };
         let font_id = egui::FontId::proportional(11.0);
         // 父容器使用 right_to_left 布局，逆序绘制以保持从左到右为「平均值 / 计数 / 数值计数 / 求和 / 最小值 / 最大值」
-        for item in snapshot.items.iter().rev() {
+        for (index, item) in snapshot.items.iter().rev().enumerate() {
             let avail = (ui.available_width() - TRIGGER_RESERVE_W).max(0.0);
             if avail < 28.0 {
                 break;
@@ -1394,6 +1511,10 @@ pub(crate) fn draw_status_bar_stats(
                 .layout_no_wrap(display.clone(), font_id.clone(), status_pal.text_weak)
                 .size()
                 .x;
+            // Leave the remaining items in the menu rather than showing a bare "Count: …".
+            if index > 0 && full_w + pad_x * 2.0 > avail {
+                break;
+            }
             let btn_w = (full_w + pad_x * 2.0).min(avail);
             let (_, rect) = ui.allocate_space(egui::Vec2::new(btn_w, 18.0));
             let id = ui.make_persistent_id(("status_stat_item", item.bit));
@@ -1454,19 +1575,8 @@ pub(crate) fn draw_status_bar_stats(
             }
 
             let showing_toast_here = clicked || toast_alpha_here > 0.0;
-            if !showing_toast_here && !popup_open {
-                let tip = if crate::i18n::is_en() {
-                    format!(
-                        "{display}\nClick to copy {}\nRight-click to choose stats",
-                        item.copy_value
-                    )
-                } else {
-                    format!(
-                        "{display}\n单击左键复制 {}\n右键选择统计项",
-                        item.copy_value
-                    )
-                };
-                resp.clone().on_hover_text(tip);
+            if resp.hovered() && !showing_toast_here && !popup_open {
+                resp.clone().on_hover_text(item.copy_tip(&display));
             }
             resp.context_menu(|ui| {
                 if let Some(summary) = stats_mask_menu(ui, stat_mask, stat_sep, snapshot) {
@@ -1592,7 +1702,7 @@ pub(crate) fn draw_status_stats_popup(
     }
 
     let en = crate::i18n::is_en();
-    let acc = snapshot.acc.unwrap_or_default();
+    let acc = snapshot.acc.clone().unwrap_or_default();
     let font = egui::FontId::proportional(12.5);
     let zh_sep_label = if en {
         "Chinese Unit Grouping (H)"
@@ -1903,7 +2013,7 @@ pub(super) fn stats_mask_menu(
 ) -> Option<String> {
     let mut copied = None;
     let en = crate::i18n::is_en();
-    let acc = snapshot.acc.unwrap_or_default();
+    let acc = snapshot.acc.clone().unwrap_or_default();
     ui.set_min_width(204.0);
     for &(bit, zh, en_lbl, _, _) in &POPUP_STAT_ROWS {
         let name = if en { en_lbl } else { zh };
@@ -2070,23 +2180,28 @@ mod perf_tests {
             display_value: v.into(),
             copy_value: v.into(),
         };
+        let average = |label: &'static str| StatusStatItem {
+            copy_value: "20.166666666666668".into(),
+            ..mk_item(1, label, "20.1666666666667")
+        };
         let default_items = acc.items(0b00_1011);
         assert_eq!(
             default_items,
             vec![
-                mk_item(1, "平均值", "20.1667"),
+                average("平均值"),
                 mk_item(2, "计数", "4"),
                 mk_item(8, "求和", "60.5"),
             ]
         );
         let all_items = acc.items(0b11_1111);
         assert_eq!(all_items.len(), 6);
+        assert!(all_items[0].copy_tip(&all_items[0].display_text()).contains("显示值已舍入"));
         assert_eq!(all_items[2], mk_item(4, "数值计数", "3"));
         assert_eq!(all_items[4], mk_item(16, "最小值", "10"));
         assert_eq!(all_items[5], mk_item(32, "最大值", "30.5"));
         assert_eq!(
             acc.text(0b11_1111),
-            "平均值: 20.1667    计数: 4    数值计数: 3    求和: 60.5    最小值: 10    最大值: 30.5"
+            "平均值: 20.1666666666667    计数: 4    数值计数: 3    求和: 60.5    最小值: 10    最大值: 30.5"
         );
 
         let mut neg_zero = StatsAcc::default();
@@ -2101,12 +2216,158 @@ mod perf_tests {
         assert_eq!(
             acc.items(0b00_1011),
             vec![
-                mk_item(1, "Average", "20.1667"),
+                average("Average"),
                 mk_item(2, "Count", "4"),
                 mk_item(8, "Sum", "60.5"),
             ]
         );
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    }
+
+    #[test]
+    fn status_bar_click_preserves_tiny_and_precise_numbers() {
+        let _env = crate::test_env::TestEnv::new("status-bar-precise-click");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        crate::clipboard::clear_test_clipboard();
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.app.prefs.stat_mask = 8;
+        app.app.prefs.stat_num_sep = 0;
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut time = 1.0;
+        for (a, b, display, copy) in [
+            (0.00002, 0.00002, "0.00004", "0.00004"),
+            (-0.12345, 0.0, "-0.12345", "-0.12345"),
+            (1.0 / 3.0, 0.0, "0.333333333333333", "0.3333333333333333"),
+            (9_007_199_254_740_991.0, 0.0, "9007199254740991", "9007199254740991"),
+            (-1e-20, 0.0, "-1E-20", "-1E-20"),
+            (-0.0, -0.0, "0", "0"),
+        ] {
+            for (row, number) in [(0, a), (1, b)] {
+                app.wb.sheet_mut(0).set(row, 0, Cell { value: Value::Number(number), formula: None });
+            }
+            let before = app.wb.sheet(0).cell_version().clone();
+            let dirty = app.wb.dirty;
+            let out = run_status_bar_frame(&mut app, &ctx, screen, time, vec![]);
+            let pos = find_text_rect(&out.shapes, &format!("求和: {display}"))
+                .unwrap_or_else(|| panic!("缺少求和 {display}")).center();
+            let out = run_status_bar_frame(&mut app, &ctx, screen, time + 0.1, click_events(pos));
+            assert_eq!(copied_commands(&out), vec![copy.to_string()]);
+            assert_eq!(crate::clipboard::read_text().as_deref(), Some(copy));
+            assert_eq!(copy.parse::<f64>().unwrap(), a + b);
+            assert_eq!(app.wb.dirty, dirty);
+            assert_eq!(app.wb.sheet(0).cell_version(), &before);
+            time += 2.0;
+        }
+    }
+
+    #[test]
+    fn status_bar_formats_visible_numbers_and_refreshes_style_cache() {
+        let _env = crate::test_env::TestEnv::new("status-bar-formats");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        crate::clipboard::clear_test_clipboard();
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.app.prefs.stat_mask = 0b00_1011;
+        app.app.prefs.stat_num_sep = 0;
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        app.doc.view.extra_sel = vec![(0, 2, 0, 2), (0, 0, 0, 0)];
+        let mut style = app.wb.styles.get(0).clone();
+        style.format = "0.00%".into();
+        let percent = app.wb.styles.intern(style.clone());
+        style.bold = true;
+        let bold_percent = app.wb.styles.intern(style.clone());
+        style.format = "[$€-407]#,##0.00".into();
+        let currency = app.wb.styles.intern(style);
+        let sh = app.wb.sheet_mut(0);
+        sh.set_col_style(0, percent);
+        sh.set_style(0, 2, bold_percent);
+        sh.set_style(1, 0, currency);
+        sh.hidden_rows_user.insert(1);
+        for (r, c, n) in [(0, 0, 0.125), (0, 2, 0.25), (1, 0, 50.0)] {
+            sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 1.0, vec![]);
+        let pos = find_text_rect(&out.shapes, "求和: 37.50%").expect("同格式数值去重并跳过隐藏行").center();
+        assert!(find_text_rect(&out.shapes, "平均值: 18.75%").is_some());
+        assert!(find_text_rect(&out.shapes, "计数: 2").is_some());
+        let click = run_status_bar_frame(&mut app, &ctx, screen, 1.1, click_events(pos));
+        assert_eq!(copied_commands(&click), vec!["0.375".to_string()]);
+
+        app.wb.sheet_mut(0).set_style(0, 2, currency);
+        assert_eq!(app.selection_stats_label_cached(&ctx, 8), "求和: 0.375");
+        app.wb.sheet_mut(0).set_col_style(0, currency);
+        assert!(app.selection_stats_label_cached(&ctx, 8).starts_with("求和: ≈€"));
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(30_429.0), formula: None });
+        app.app.prefs.stat_num_sep = StatNumberSep::ChineseUnit as u8;
+        let out = run_status_bar_frame(&mut app, &ctx, screen, 3.0, vec![]);
+        let pos = find_text_rect(&out.shapes, "求和: €3万0429.25").expect("保留货币与用户选定的分组").center();
+        let click = run_status_bar_frame(&mut app, &ctx, screen, 3.1, click_events(pos));
+        assert_eq!(copied_commands(&click), vec!["30429.25".to_string()]);
+        let acc = &app.caches.stat_cache.as_ref().unwrap().1;
+        assert_eq!(acc.popup_value(8, StatNumberSep::Thousands), "€30,429.25");
+        let snap = super::cached_status_stats(&app.caches, "", 8, StatNumberSep::ChineseUnit, 4);
+        assert_eq!(snap.copy_summary, "求和: 30429.25");
+        let mut scaled = app.wb.styles.get(0).clone();
+        scaled.format = r#"0.00,,"百万元""#.into();
+        let scaled = app.wb.styles.intern(scaled);
+        app.wb.sheet_mut(0).set_col_style(0, scaled);
+        app.wb.sheet_mut(0).set_style(0, 2, scaled);
+        assert_eq!(app.selection_stats_label_cached(&ctx, 8), "求和: 30429.25");
+        for (code, value, expected) in [
+            ("#.00", 0.0002, "0.0002"),
+            ("#.00%", 0.000002, "0.0002%"),
+        ] {
+            let fmt = super::StatFormat { style: 0, code: code.into() };
+            assert_eq!(fmt.display(value, StatNumberSep::None).as_deref(), Some(expected));
+        }
+        let fmt = super::StatFormat { style: 0, code: "#.00".into() };
+        let half = fmt.display(0.5, StatNumberSep::None).unwrap();
+        assert_eq!(half.parse::<f64>().unwrap(), 0.5);
+    }
+
+    #[test]
+    fn status_bar_worker_tracks_inherited_formats_across_threshold() {
+        let _env = crate::test_env::TestEnv::new("status-bar-style-worker");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut style = app.wb.styles.get(0).clone();
+        style.format = "0.00%".into();
+        let percent = app.wb.styles.intern(style);
+        let sh = app.wb.sheet_mut(0);
+        sh.set_col_style(0, percent);
+        sh.set(0, 0, Cell { value: Value::Number(0.00002), formula: None });
+        app.sel = (0, 0);
+        for area in [4095, 4096, 4097] {
+            app.sel_end = (area - 1, 0);
+            let first = app.selection_stats_label_cached(&ctx, 8);
+            assert_eq!(super::is_calculating_stat_label(&first), area > 4096);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let result = app.selection_stats_label_cached(&ctx, 8);
+                if !super::is_calculating_stat_label(&result) {
+                    assert_eq!(result, "求和: 0.002%");
+                    break;
+                }
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+        }
+        app.wb.sheet_mut(0).set_style(0, 0, 0);
+        assert!(super::is_calculating_stat_label(&app.selection_stats_label_cached(&ctx, 8)));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::is_calculating_stat_label(&app.selection_stats_label_cached(&ctx, 8)) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.selection_stats_label_cached(&ctx, 8), "求和: 0.00002");
     }
 
     #[test]

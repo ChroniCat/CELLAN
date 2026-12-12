@@ -2441,21 +2441,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 } else {
                     crate::i18n::pick("自动保存", "AutoSave")
                 };
-                let as_w = if full.width() >= 1120.0 {
-                    if delegated {
-                        if crate::i18n::is_en() { 110.0 } else { 90.0 }
-                    } else if crate::i18n::is_en() {
-                        88.0
-                    } else {
-                        78.0
-                    }
-                } else {
-                    34.0
-                };
-                let (as_r, as_resp) = tab_ui.allocate_exact_size(
-                    Vec2::new(as_w, 20.0),
-                    Sense::click(),
+                // 保留保存方式的名称，给后方可折叠的页签分配剩余空间。
+                let label_color = if delegated { ribbon_pal.text_weak } else { ribbon_pal.text };
+                let label = tab_ui.painter().layout_no_wrap(
+                    as_label.to_owned(), FontId::proportional(11.0), label_color,
                 );
+                let (as_r, as_resp) = tab_ui.allocate_exact_size(
+                    Vec2::new(34.0 + label.size().x.ceil(), 20.0),
+                    if delegated { Sense::hover() } else { Sense::click() },
+                );
+                ui_kit::a11y_name(&as_resp, as_label, !delegated, (!delegated).then_some(pill_on));
                 let as_pill = Rect::from_min_size(
                     egui::pos2(as_r.left(), as_r.center().y - 8.0),
                     Vec2::new(28.0, 16.0),
@@ -2508,15 +2503,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         Color32::WHITE,
                     );
                 }
-                if full.width() >= 1120.0 {
-                    tab_ui.painter().text(
-                        egui::pos2(as_pill.right() + 5.0, as_r.center().y),
-                        Align2::LEFT_CENTER,
-                        as_label,
-                        FontId::proportional(11.0),
-                        if delegated { ribbon_pal.text_weak } else { ribbon_pal.text },
-                    );
-                }
+                tab_ui.painter().galley(
+                    egui::pos2(as_pill.right() + 5.0, as_r.center().y - label.size().y * 0.5),
+                    label,
+                    label_color,
+                );
                 let hover_tip = if delegated {
                     crate::i18n::pick(
                         "协作原文件由主持人管理。Ctrl+S 可立即请求保存。",
@@ -2543,6 +2534,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         st.app.prefs.autosave = st.app.autosave;
                         st.app.prefs.save();
                     }
+                    *st.status = match (shared_host, !pill_on) {
+                        (true, true) => crate::i18n::pick("已开启此共享工作簿的自动保存", "AutoSave on for this shared workbook"),
+                        (true, false) => crate::i18n::pick("此共享工作簿已关闭自动保存，按 Ctrl+S 保存", "AutoSave off for this shared workbook. Press Ctrl+S to save."),
+                        (false, true) => crate::i18n::pick("已开启自动保存", "AutoSave on"),
+                        (false, false) => crate::i18n::pick("已关闭自动保存，按 Ctrl+S 保存", "AutoSave off. Press Ctrl+S to save."),
+                    }.into();
                 }
                 tab_ui.add_space(6.0);
                 for (i, (icon, action, qname)) in [
@@ -6142,6 +6139,116 @@ fn drain_consumed_typing_events(
 mod tests {
     use super::*;
     use crate::app_state::CanvasFocusKey;
+
+    #[test]
+    fn autosave_label_stays_visible_and_clickable_at_compact_and_wide_widths() {
+        use egui::accesskit::{Role, Toggled};
+        let _env = crate::test_env::TestEnv::new("autosave-ribbon-click");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.app.prefs.autosave = false;
+        let original_dirty = app.wb.dirty;
+        for width in [760.0, 1024.0, 1440.0] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 720.0));
+            let draw = |app: &mut crate::SheetApp, events| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ctx| { let _ = update_phase3_top_chrome_and_formula_bar(app, ctx); },
+                )
+            };
+            let _ = draw(&mut app, vec![]);
+            for enabled in [true, false] {
+                let out = draw(&mut app, vec![]);
+                let label = out.shapes.iter().find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else { return None; };
+                    if t.galley.text() != "自动保存" { return None; }
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(!t.galley.elided && s.clip_rect.contains_rect(rect) && screen.contains_rect(rect),
+                        "{width} 自动保存标签被裁剪 {rect:?}");
+                    Some(rect)
+                }).unwrap_or_else(|| panic!("{width} 缺少自动保存标签"));
+                let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+                let button = tree.nodes.iter().map(|(_, node)| node)
+                    .find(|node| node.role() == Role::Button && node.label() == Some("自动保存"))
+                    .expect("自动保存应可由辅助技术识别");
+                assert_eq!(button.toggled(), Some(if enabled { Toggled::False } else { Toggled::True }));
+                let bounds = button.bounds().unwrap();
+                // 用标签开启，再用文字左侧的开关关闭。两处都必须属于同一点击范围。
+                let pos = if enabled {
+                    label.center()
+                } else {
+                    egui::pos2((bounds.x0 as f32 + label.left()) * 0.5, label.center().y)
+                };
+                let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = draw(&mut app, vec![egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                assert_eq!(app.app.autosave, enabled, "{width} 单击开关或文字应切换状态");
+                assert_eq!(app.app.prefs.autosave, enabled);
+                assert_eq!(crate::ui_prefs::UiPrefs::load().autosave, enabled);
+                assert!(app.status.contains(if enabled { "已开启自动保存" } else { "已关闭自动保存，按 Ctrl+S 保存" }));
+                assert_eq!(app.wb.dirty, original_dirty);
+                assert!(!app.undo.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn autosave_guest_cannot_toggle_host_managed_workbook() {
+        let env = crate::test_env::TestEnv::new("autosave-ribbon-guest");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let path = env.path("managed.xlsx");
+        let (_host, port) = crate::net::host_for_test(1, "Host", "managed.xlsx", "test");
+        app.net = Some(crate::net::join(
+            2, "Guest".into(), "managed.xlsx".into(), &format!("127.0.0.1:{port}"), "test".into(),
+        ).unwrap());
+        app.wb.path = Some(path.clone());
+        app.doc.collab.shared_client_source = Some((app.doc_uid, path));
+        app.doc.collab.joined_doc = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = true;
+        app.app.prefs.autosave = true;
+        assert!(app.is_delegated_collab_client());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(760., 620.));
+        let draw = |app: &mut crate::SheetApp, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| { let _ = update_phase3_top_chrome_and_formula_bar(app, ctx); },
+            )
+        };
+        let _ = draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let pos = out.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None; };
+            if t.galley.text() != "主持人管理" { return None; }
+            let rect = Rect::from_min_size(t.pos, t.galley.size());
+            assert!(screen.contains_rect(rect) && s.clip_rect.contains_rect(rect));
+            Some(rect.center())
+        }).expect("访客必须能看到保存方式");
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("主持人管理") && n.is_disabled()));
+        let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = draw(&mut app, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(app.app.autosave && app.app.prefs.autosave);
+        assert!(app.tasks.shared_autosave.is_none());
+    }
 
     fn sample_chrome_key() -> CenterChromeKey {
         CenterChromeKey {

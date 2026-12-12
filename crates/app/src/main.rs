@@ -13271,6 +13271,20 @@ impl SheetApp {
         if !self.find.open {
             return;
         }
+        // The review owns keyboard input. Do not step through results behind it.
+        if let Some(scan) = self.find_jobs.find_scan.as_mut()
+            && let Some((total, impact)) = scan.formula_review()
+        {
+            match find_replace::formula_review_dialog(ctx, &self.wb, total, impact) {
+                Some(true) => {
+                    scan.confirm_formula_review();
+                    ctx.request_repaint();
+                }
+                Some(false) => self.cancel_find_scan(),
+                None => {}
+            }
+            return;
+        }
         self.sync_find_scope_with_grid_selection();
         if let Some(hits) = self.current_find_hits().filter(|h| !h.is_empty())
             && let Some(up) =
