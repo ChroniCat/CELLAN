@@ -341,7 +341,7 @@ impl Pending {
                             } else {
                                 tr("即将应用填充结果", "Ready to apply Flash Fill")
                             });
-                            cancel = ui.button(tr("取消", "Cancel")).clicked();
+                            cancel = crate::ui_kit::compact_button(ui, tr("取消", "Cancel")).clicked();
                         });
                     });
                 });
@@ -409,7 +409,7 @@ impl Pending {
                             .map(|&(r,c)| cell_name(r,c)).collect::<Vec<_>>();
                         ui.strong(addresses.join("、"));
                         ui.label(&notices.first_message);
-                        if ui.button(tr("查看问题单元格", "Select flagged cells")).clicked() {
+                        if crate::ui_kit::compact_button(ui, tr("查看问题单元格", "Select flagged cells")).clicked() {
                             choice = Decision::Inspect;
                         }
                         tr("继续填充", "Continue")

@@ -629,39 +629,36 @@ impl MenuPanel<'_> {
                     );
                     child_ui.spacing_mut().interact_size = Vec2::ZERO;
                     let text = self.count_buf.text_mut(count_kind);
-                    let te = egui::TextEdit::singleline(text)
-                        .id(input_id)
-                        .frame(false)
+                    let te = ui_kit::singleline_edit_with_id(&mut child_ui, input_id, text, |edit| {
+                        edit.frame(false)
                         .margin(egui::Margin::ZERO)
                         .horizontal_align(egui::Align::Center)
                         .vertical_align(egui::Align::Center)
                         .font(FontId::proportional(12.0))
                         .hint_text("1")
                         .desired_width(edit_rect.width())
-                        .show(&mut child_ui);
+                    });
                     sanitize_count_input(text, count_kind);
                     let len = text.chars().count();
-                    if te.response.gained_focus() {
+                    if te.gained_focus() {
                         select_all_text_edit(ui.ctx(), input_id, len);
                         self.count_buf.select_all_for = Some(input_id);
                     } else if self.count_buf.select_all_for == Some(input_id) {
-                        if te.response.changed() {
+                        if te.changed() {
                             self.count_buf.select_all_for = None;
                         } else if ui.input(|i| i.pointer.primary_released()) {
                             select_all_text_edit(ui.ctx(), input_id, len);
                             self.count_buf.select_all_for = None;
                         }
                     }
-                    if (te.response.has_focus() || te.response.lost_focus())
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                    {
+                    if ui_kit::text_edit_enter_submitted(ui, &te) {
                         result.submitted_count = Some(count_kind);
                     }
                     let count_a11y = match count_kind {
                         CtxInlineCount::Rows => crate::i18n::pick("插入行数", "Rows to insert"),
                         CtxInlineCount::Cols => crate::i18n::pick("插入列数", "Columns to insert"),
                     };
-                    ui_kit::a11y_name(&te.response, count_a11y, true, None);
+                    let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label(count_a11y));
                 } else {
                     ui.painter().text(
                         box_rect.center(),
@@ -871,7 +868,14 @@ impl SheetApp {
         ]
         .into_iter()
         .find(|(_, input_id)| ctx.memory(|m| m.has_focus(*input_id)));
-        let pressed = if let Some((ckind, input_id)) = focused_count {
+        let child_menu = [row_input_id, col_input_id]
+            .into_iter()
+            .any(|id| ui_kit::text_edit_context_menu_open(ctx, id));
+        let composing = focused_count.is_some_and(|(_, id)| ui_kit::text_edit_ime_busy(ctx, id))
+            || ui_kit::ime_event_in_frame(ctx);
+        let pressed = if child_menu || composing {
+            None
+        } else if let Some((ckind, input_id)) = focused_count {
             let k = ctx.input_mut(|i| {
                 [Key::Escape, Key::ArrowUp, Key::ArrowDown]
                     .into_iter()
@@ -1223,7 +1227,7 @@ impl SheetApp {
                         .interact_pos()
                         .is_some_and(|p| !self.interaction.ctx_rects.iter().any(|r| r.contains(p)))
             });
-        let dismiss_outside = pressed != Some(Key::Escape)
+        let dismiss_outside = !child_menu && pressed != Some(Key::Escape)
             && (ui_kit::should_dismiss_popup(ctx, dismiss_pass_id, &self.interaction.ctx_rects)
                 || outside_click);
         if let Some(a) = action {

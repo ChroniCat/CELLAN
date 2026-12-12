@@ -1175,9 +1175,7 @@ pub(crate) fn draw_currency_picker(
                                 search_resp.request_focus();
                             }
                             if !search.is_empty()
-                                && ui
-                                    .small_button("×")
-                                    .on_hover_text(tr("清空搜索", "Clear search"))
+                                && ui_kit::close_icon_button(ui, tr("清空搜索", "Clear search"))
                                     .clicked()
                             {
                                 search.clear();
@@ -2907,7 +2905,7 @@ impl SheetApp {
                                                 ),
                                             );
                                             if !self.dialogs.format.fmt_num_custom_search.is_empty()
-                                                && fmt_chip(ui, false, "×", false, 24.0, tr("清空筛选", "Clear filter")).clicked()
+                                                && ui_kit::close_icon_button(ui, tr("清空筛选", "Clear filter")).clicked()
                                             {
                                                 self.dialogs.format.fmt_num_custom_search.clear();
                                             }

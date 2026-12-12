@@ -732,13 +732,7 @@ pub fn apply_app_theme_and_accent(ctx: &egui::Context, theme: AppTheme, accent: 
     };
     ctx.style_mut_of(egui_theme, |s| {
         let v = &mut s.visuals;
-        v.dark_mode = theme.is_dark();
-        v.panel_fill = p.page_bg;
-        v.window_fill = p.dialog_bg;
-        v.faint_bg_color = p.hover;
-        v.extreme_bg_color = p.grid_bg;
-        // 浅色/护眼主题不强写 override_text_color（保留控件各自语义色），深色/高对比主题确保默认文本清晰可见。
-        v.override_text_color = if theme.is_dark() { Some(p.text) } else { None };
+        crate::ui_kit::apply_widget_visuals(v, p);
         match theme {
             AppTheme::Light | AppTheme::System => {
                 v.selection.bg_fill = acc.sel_bg;
@@ -764,52 +758,6 @@ pub fn apply_app_theme_and_accent(ctx: &egui::Context, theme: AppTheme, accent: 
                 v.text_cursor.stroke = Stroke::new(1.5_f32, Color32::from_rgb(255, 230, 0));
                 v.hyperlink_color = Color32::from_rgb(120, 225, 255);
             }
-        }
-        v.widgets.noninteractive.bg_fill = p.card_bg;
-        v.widgets.noninteractive.weak_bg_fill = p.card_bg;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
-        v.widgets.inactive.bg_fill = if theme == AppTheme::Light {
-            p.surface_subtle()
-        } else {
-            p.card_bg
-        };
-        v.widgets.inactive.weak_bg_fill = p.card_bg;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
-        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.hovered.bg_fill = p.hover;
-        v.widgets.hovered.weak_bg_fill = p.hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.active.bg_fill = p.pressed;
-        v.widgets.active.weak_bg_fill = p.pressed;
-        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
-        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.open = v.widgets.active;
-        v.window_corner_radius = egui::CornerRadius::same(8);
-        v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0_f32, p.card_border);
-        if theme == AppTheme::HighContrast {
-            v.popup_shadow = egui::epaint::Shadow::NONE;
-            v.window_shadow = egui::epaint::Shadow::NONE;
-        } else {
-            let pop_alpha = if theme.is_dark() { 80 } else { 26 };
-            let win_alpha = if theme.is_dark() { 96 } else { 32 };
-            v.popup_shadow = egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 18,
-                spread: 0,
-                color: Color32::from_black_alpha(pop_alpha),
-            };
-            v.window_shadow = egui::epaint::Shadow {
-                offset: [0, 10],
-                blur: 28,
-                spread: 0,
-                color: Color32::from_black_alpha(win_alpha),
-            };
         }
     });
     ctx.set_theme(if theme.is_dark() {

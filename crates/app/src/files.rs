@@ -384,19 +384,9 @@ impl FileTree {
             }
         }
 
-        let body_rect = Rect::from_min_max(
-            Pos2::new(panel_rect.left(), hdr_rect.bottom() + 1.0),
-            panel_rect.max,
-        );
-        if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+        let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
             return (None, close_clicked);
-        }
-        let mut body_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(body_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+        };
 
         // 顶部搜索与路径跳转子卡片
         egui::Frame::NONE
@@ -416,18 +406,18 @@ impl FileTree {
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 2.0).max(80.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        fluent_input_28(ui, &mut self.filter, "过滤文件名…", f32::INFINITY);
+                        let filter = ui_kit::text_input_sized(
+                            ui, None, &mut self.filter, "过滤文件名…", Vec2::new(f32::INFINITY, 28.0),
+                        );
+                        // 实时过滤不需确认，回车只结束输入，不能同时打开目录树中选中的文件。
+                        let _ = ui_kit::text_edit_enter_submitted(ui, &filter);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let input_w = (ui.available_width() - 50.0).max(60.0);
-                            let resp = fluent_input_28(
-                                ui,
-                                &mut self.manual,
-                                "输入本地路径或局域网共享路径…",
-                                input_w,
+                            let resp = ui_kit::text_input_sized(
+                                ui, None, &mut self.manual, "输入本地路径或局域网共享路径…", Vec2::new(input_w, 28.0),
                             );
-                            let submit =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let submit = ui_kit::text_edit_enter_submitted(ui, &resp);
                             if ui_kit::pill(ui, "转到", "加入网络共享或本地文件夹路径").clicked()
                                 || submit
                             {
@@ -611,7 +601,11 @@ impl FileTree {
     }
 
     fn keys(&mut self, ui: &mut egui::Ui, flat: &[(PathBuf, bool)], open: &mut Option<PathBuf>) {
-        if !ui.ui_contains_pointer() || ui.ctx().wants_keyboard_input() || flat.is_empty() {
+        if !ui.ui_contains_pointer()
+            || ui.ctx().wants_keyboard_input()
+            || ui_kit::any_text_edit_context_menu_open(ui.ctx())
+            || flat.is_empty()
+        {
             return;
         }
         let idx = self
@@ -870,25 +864,25 @@ impl FileTree {
         };
         let mut pending: Option<Act> = None;
         resp.clone().context_menu(|ui| {
-            if ui.button(open_lbl).clicked() {
+            if ui_kit::popup_item(ui, open_lbl, true, 0.0).clicked() {
                 pending = Some(Act::Open);
                 ui.close_menu();
             }
-            if ui.button("在资源管理器中显示").clicked() {
+            if ui_kit::popup_item(ui, "在资源管理器中显示", true, 0.0).clicked() {
                 pending = Some(Act::Reveal);
                 ui.close_menu();
             }
-            if ui.button("复制路径").clicked() {
+            if ui_kit::popup_item(ui, "复制路径", true, 0.0).clicked() {
                 pending = Some(Act::CopyPath);
                 ui.close_menu();
             }
             if is_dir {
                 ui.separator();
-                if !is_quick && ui.button("刷新").clicked() {
+                if !is_quick && ui_kit::popup_item(ui, "刷新", true, 0.0).clicked() {
                     pending = Some(Act::Refresh);
                     ui.close_menu();
                 }
-                if ui.button("加入根目录").clicked() {
+                if ui_kit::popup_item(ui, "加入根目录", true, 0.0).clicked() {
                     pending = Some(Act::AddRoot);
                     ui.close_menu();
                 }
@@ -913,51 +907,6 @@ fn ext_of(p: &Path) -> String {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default()
-}
-
-fn fluent_input_28(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) -> Response {
-    let pal = crate::theme::palette();
-    let margin = egui::Margin::symmetric(8, 3);
-    let shape = ui.painter().add(egui::Shape::Noop);
-    let mut response = ui.add(
-        egui::TextEdit::singleline(buf)
-            .frame(false)
-            .margin(margin)
-            .min_size(Vec2::new(0.0, 28.0))
-            .desired_width(width)
-            .vertical_align(egui::Align::Center)
-            .font(FontId::proportional(ui_kit::T_BODY))
-            .text_color(pal.text)
-            .hint_text(
-                egui::RichText::new(hint)
-                    .size(ui_kit::T_BODY)
-                    .color(pal.text_weak),
-            ),
-    );
-    response.rect += margin;
-    let focused = response.has_focus();
-    let hov_t = ui_kit::anim_hover(
-        ui.ctx(),
-        response.id.with("fi28_hov"),
-        response.hovered() && !focused,
-    );
-    let border = if focused {
-        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
-    } else {
-        Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t))
-    };
-    ui.painter().set(
-        shape,
-        egui::epaint::RectShape::new(
-            response.rect,
-            4.0,
-            if focused { pal.grid_bg } else { pal.surface_subtle() },
-            border,
-            egui::StrokeKind::Inside,
-        ),
-    );
-    ui_kit::text_edit_context_menu(ui, &mut response, buf, false, false);
-    response
 }
 
 fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
@@ -1030,6 +979,82 @@ fn copy(ui: &egui::Ui, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_sidebar_enter_respects_ime_menu_and_selected_directory() {
+        let env = crate::test_env::TestEnv::new("file-sidebar-enter");
+        let root = env.path("fixture");
+        let ctx = egui::Context::default();
+        let mut tree = FileTree::new();
+        // 仅展示已缓存的测试目录，不启动后台盘符扫描。
+        tree.quick_rx = None;
+        tree.roots = vec![root.clone()];
+        tree.children.insert(root.clone(), Arc::new(Vec::new()));
+        tree.requests = Some(channel().0);
+        tree.selected = Some(root.clone());
+
+        let draw = |tree: &mut FileTree, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 540.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(tree.ui(ui).is_none());
+                    });
+                },
+            )
+        };
+        let _ = draw(&mut tree, vec![]);
+        let output = draw(&mut tree, vec![]);
+        let position = |hint: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(hint) => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            }).expect("应显示输入框提示")
+        };
+        let click = |tree: &mut FileTree, pos, button| {
+            for pressed in [true, false] {
+                let _ = draw(tree, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+        };
+        let key = |key| [true, false].map(|pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        let filter = position("过滤文件名");
+        click(&mut tree, filter, egui::PointerButton::Primary);
+        let mut events = vec![egui::Event::Ime(egui::ImeEvent::Preedit("bao".into()))];
+        events.extend(key(egui::Key::Enter));
+        let _ = draw(&mut tree, events);
+        assert!(ctx.wants_keyboard_input());
+        let mut events = vec![egui::Event::Ime(egui::ImeEvent::Commit("报".into()))];
+        events.extend(key(egui::Key::Enter));
+        let _ = draw(&mut tree, events);
+        assert_eq!(tree.filter, "报");
+        assert!(ctx.wants_keyboard_input());
+        click(&mut tree, filter, egui::PointerButton::Secondary);
+        assert!(ui_kit::any_text_edit_context_menu_open(&ctx));
+        let _ = draw(&mut tree, key(egui::Key::Enter).to_vec());
+        assert!(ui_kit::any_text_edit_context_menu_open(&ctx));
+        let _ = draw(&mut tree, key(egui::Key::Escape).to_vec());
+        assert!(!ui_kit::any_text_edit_context_menu_open(&ctx));
+        let _ = draw(&mut tree, key(egui::Key::Enter).to_vec());
+        assert!(!tree.expanded.contains(&root), "过滤框回车不得展开目录");
+
+        click(&mut tree, position("输入本地路径"), egui::PointerButton::Primary);
+        let _ = draw(&mut tree, vec![egui::Event::Text(root.display().to_string())]);
+        let _ = draw(&mut tree, key(egui::Key::Enter).to_vec());
+        assert!(tree.expanded.contains(&root), "路径回车只应执行一次转到");
+        let _ = draw(&mut tree, key(egui::Key::Enter).to_vec());
+        assert!(!tree.expanded.contains(&root), "回到目录树后可继续用回车折叠目录");
+    }
 
     #[test]
     fn locate_waits_for_sidebar_and_loads_new_ancestors_before_filtering() {

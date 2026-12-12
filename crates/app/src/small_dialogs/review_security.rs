@@ -1895,27 +1895,6 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
 // 4. 工作表 / 工作簿保护对话框
 // ============================================================================
 
-fn protect_field(ui: &mut egui::Ui, en: bool, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    if !en {
-        ui_kit::field(ui, label, add);
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::Vec2::new(122.0_f32, 22.0_f32),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(12.0_f32)
-                        .color(theme::palette().text_weak),
-                );
-            },
-        );
-        add(ui);
-    });
-}
-
 /// 工作表保护：设置/撤销密码。
 pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
@@ -1975,7 +1954,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     .size(ui_kit::T_SMALL)
                     .color(pal.text_weak),
                 );
-                protect_field(ui, en, tr("密码", "Password"), |ui| {
+                ui_kit::field_with_label_width(ui, tr("密码", "Password"), if en { 122.0 } else { 64.0 }, |ui| {
                     let pw_resp = ui_kit::password_input(
                         ui,
                         "protect_sheet_pw",
@@ -1989,7 +1968,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     ui_kit::autofocus(ui, &pw_resp);
                 });
                 if !d.unprotect {
-                    protect_field(ui, en, tr("确认密码", "Confirm password"), |ui| {
+                    ui_kit::field_with_label_width(ui, tr("确认密码", "Confirm password"), if en { 122.0 } else { 64.0 }, |ui| {
                         ui_kit::password_input(
                             ui,
                             "protect_sheet_confirm",
@@ -2180,7 +2159,7 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     ),
                 );
                 if ctx.wb.protection.is_some() || d.lock_wb_structure {
-                    protect_field(ui, en, tr("工作簿密码", "Workbook password"), |ui| {
+                    ui_kit::field_with_label_width(ui, tr("工作簿密码", "Workbook password"), if en { 122.0 } else { 64.0 }, |ui| {
                         ui_kit::password_input(
                             ui,
                             "protect_wb_pw",

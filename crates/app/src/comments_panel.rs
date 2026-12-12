@@ -1,7 +1,7 @@
 //! 批注管理侧边栏、审阅常用语模板、批量操作与「批注汇总」工作表导出（第二期 P2/P3）。
 
 use crate::{SheetApp, cell_name, theme, ui_icons::Icon, ui_kit};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
 use std::path::PathBuf;
@@ -24,6 +24,21 @@ pub(crate) struct CommentSurfacePalette {
     pub(crate) badge_bg: Color32,
     pub(crate) badge_fg: Color32,
     pub(crate) accent_bar: Color32,
+}
+
+impl CommentCardKind {
+    pub(crate) fn badge(self, ui: &mut egui::Ui, surf: CommentSurfacePalette, replies: Option<usize>) {
+        let tr = crate::i18n::pick;
+        let label = match self {
+            Self::ThreadedResolved => tr("已解决", "Resolved"),
+            Self::ThreadedOpen => tr("讨论", "Thread"),
+            Self::LegacyNote => tr("便签", "Note"),
+        };
+        let counted = replies.map(|n| format!("{label} · {n}"));
+        ui_kit::StatusBadge::new(
+            ui, counted.as_deref().unwrap_or(label), surf.badge_bg, surf.border, surf.badge_fg, true,
+        ).show(ui);
+    }
 }
 
 /// 按当前主题与批注类型返回柔和协调的卡片配色：
@@ -2333,49 +2348,6 @@ impl SheetApp {
             }
         });
 
-        let filter_chip = |ui: &mut egui::Ui, label: &str, active: bool| -> egui::Response {
-            let font = if active {
-                ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL)
-            } else {
-                egui::FontId::proportional(ui_kit::T_SMALL)
-            };
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new((galley.size().x + 14.0).max(38.0), 22.0),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("cchip"), !active && resp.hovered());
-            let (fill, border, ink) = if active {
-                (pal.accent_tint, pal.accent_border(), pal.accent)
-            } else if resp.is_pointer_button_down_on() {
-                (pal.pressed, pal.card_border, pal.text)
-            } else {
-                (
-                    ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t),
-                    ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t),
-                    ui_kit::lerp_color(pal.text_weak, pal.text, hov_t),
-                )
-            };
-            ui.painter().rect(
-                rect,
-                5.0,
-                fill,
-                Stroke::new(1.0_f32, border),
-                egui::StrokeKind::Inside,
-            );
-            let tpos = egui::Align2::CENTER_CENTER
-                .anchor_size(rect.center(), galley.size())
-                .min;
-            ui.painter().galley_with_override_text_color(tpos, galley, ink);
-            ui_kit::focus_ring(ui, &resp, rect, 5.0);
-            resp
-        };
-
         let mini_action_btn = |ui: &mut egui::Ui,
                                label: &str,
                                fg: Color32,
@@ -2436,16 +2408,7 @@ impl SheetApp {
         };
 
         ui_kit::side_panel_card("comments_sidebar_panel", 352.0, 288.0..=480.0)
-            .outer_margin(egui::Margin {
-                left: 6,
-                right: 8,
-                top: 6,
-                bottom: 6,
-            })
-            .inner_margin(egui::Margin::ZERO)
-            .fill(pal.surface_subtle())
-            .with_shadow(true)
-            .lock_height(true)
+            .with_header()
             .show(ctx, |ui, _inner_w| {
                 let panel_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -2497,19 +2460,10 @@ impl SheetApp {
                     },
                 );
 
-                let body_rect = Rect::from_min_max(
-                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
                     return;
-                }
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                };
+                let body_rect = body_ui.max_rect();
                 body_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 // A short pane must leave room for at least the first result.
@@ -2523,7 +2477,7 @@ impl SheetApp {
                         // 范围切换 + 作者下拉
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if filter_chip(
+                            if ui_kit::compact_toggle_button(
                                 ui,
                                 tr("当前表", "Sheet"),
                                 !self.comments_panel.scope_all_sheets,
@@ -2534,7 +2488,7 @@ impl SheetApp {
                                 self.comments_panel.confirm_batch_delete = false;
                                 self.comments_panel.confirm_delete_one = None;
                             }
-                            if filter_chip(
+                            if ui_kit::compact_toggle_button(
                                 ui,
                                 tr("全工作簿", "Workbook"),
                                 self.comments_panel.scope_all_sheets,
@@ -2603,72 +2557,20 @@ impl SheetApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if !self.comments_panel.query.is_empty()
-                                        && filter_chip(ui, tr("清空", "Clear"), false)
+                                        && ui_kit::compact_button(ui, tr("清空", "Clear"))
                                             .on_hover_text(tr("清空搜索条件", "Clear search"))
                                             .clicked()
                                     {
                                         self.comments_panel.query.clear();
                                     }
-                                    let margin = egui::Margin::symmetric(8, 3);
-                                    let shape = ui.painter().add(egui::Shape::Noop);
-                                    let mut q_resp = ui_kit::singleline_edit_with_id(
-                                        ui,
-                                        egui::Id::new("comments_panel_search_query"),
+                                    let q_resp = ui_kit::compact_text_input(
+                                        ui, Some(egui::Id::new("comments_panel_search_query")),
                                         &mut self.comments_panel.query,
-                                        |te| {
-                                            te.frame(false)
-                                                .margin(margin)
-                                                .min_size(Vec2::new(0.0, 26.0))
-                                                .desired_width(f32::INFINITY)
-                                                .vertical_align(egui::Align::Center)
-                                                .font(egui::FontId::proportional(ui_kit::T_BODY))
-                                                .text_color(pal.text)
-                                                .hint_text(
-                                                    egui::RichText::new(tr(
-                                                        "搜索批注内容、作者或单元格…",
-                                                        "Search comment text, author, or cell…",
-                                                    ))
-                                                    .size(ui_kit::T_BODY)
-                                                    .color(pal.text_weak),
-                                                )
-                                        },
+                                        tr("搜索批注内容、作者或单元格…", "Search comment text, author, or cell…"),
                                     );
                                     if q_resp.changed() {
                                         ctx.request_repaint();
                                     }
-                                    q_resp.rect += margin;
-                                    let focused = q_resp.has_focus();
-                                    let hov_t = ui_kit::anim_hover(
-                                        ui.ctx(),
-                                        q_resp.id.with("csq_hov"),
-                                        q_resp.hovered() && !focused,
-                                    );
-                                    let border = if focused {
-                                        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
-                                    } else {
-                                        Stroke::new(
-                                            1.0_f32,
-                                            ui_kit::lerp_color(
-                                                pal.card_border,
-                                                pal.text_muted,
-                                                hov_t,
-                                            ),
-                                        )
-                                    };
-                                    ui.painter().set(
-                                        shape,
-                                        egui::epaint::RectShape::new(
-                                            q_resp.rect,
-                                            4.0,
-                                            if focused {
-                                                pal.grid_bg
-                                            } else {
-                                                pal.surface_subtle()
-                                            },
-                                            border,
-                                            egui::StrokeKind::Inside,
-                                        ),
-                                    );
                                 },
                             );
                         });
@@ -2684,7 +2586,7 @@ impl SheetApp {
                                 CommentStatusFilter::Legacy,
                             ] {
                                 let active = self.comments_panel.status_filter == st;
-                                let mut resp = filter_chip(ui, st.label(), active);
+                                let mut resp = ui_kit::compact_toggle_button(ui, st.label(), active);
                                 if let Some(tip) = st.tooltip() {
                                     resp = resp.on_hover_text(tip);
                                 }
@@ -2719,11 +2621,7 @@ impl SheetApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 if has_unresolved
-                                    && filter_chip(
-                                        ui,
-                                        tr("批量标已解决", "Resolve All"),
-                                        false,
-                                    )
+                                    && ui_kit::compact_button(ui, tr("批量标已解决", "Resolve All"))
                                     .on_hover_text(tr(
                                         "将当前筛选结果全部标记为已解决（可撤销）",
                                         "Mark all filtered comments as resolved (undoable)",
@@ -2762,7 +2660,7 @@ impl SheetApp {
                                             .collect();
                                         actions.push(PanelAction::BatchDelete(all_coords));
                                     }
-                                    if filter_chip(ui, tr("取消", "Cancel"), false).clicked() {
+                                    if ui_kit::compact_button(ui, tr("取消", "Cancel")).clicked() {
                                         self.comments_panel.confirm_batch_delete = false;
                                     }
                                 } else if mini_action_btn(
@@ -2887,36 +2785,7 @@ impl SheetApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let kind_badge = if item.is_thread {
-                                            let st_txt = if item.resolved {
-                                                tr("已解决", "Resolved")
-                                            } else {
-                                                tr("讨论", "Thread")
-                                            };
-                                            format!("{st_txt} · {}", item.reply_count)
-                                        } else {
-                                            tr("便签", "Note").to_owned()
-                                        };
-                                        let bgal = ui.painter().layout_no_wrap(
-                                            kind_badge,
-                                            FontId::proportional(10.0),
-                                            surf.badge_fg,
-                                        );
-                                        let (brect, _) = ui.allocate_exact_size(
-                                            Vec2::new(bgal.size().x + 10.0, 17.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().rect(
-                                            brect,
-                                            8.5,
-                                            surf.badge_bg,
-                                            Stroke::new(1.0_f32, surf.border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let bpos = Align2::CENTER_CENTER
-                                            .anchor_size(brect.center(), bgal.size())
-                                            .min;
-                                        ui.painter().galley(bpos, bgal, surf.badge_fg);
+                                        card_kind.badge(ui, surf, item.is_thread.then_some(item.reply_count));
                                     },
                                 );
                             });
@@ -3140,74 +3009,18 @@ impl SheetApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let send_clicked =
-                                                filter_chip(ui, tr("发送", "Send"), true).clicked();
-                                            let r_margin = egui::Margin::symmetric(8, 3);
-                                            let r_shape = ui.painter().add(egui::Shape::Noop);
+                                                ui_kit::compact_primary_button(ui, tr("发送", "Send")).clicked();
                                             let reply_edit_id = egui::Id::new((
                                                 "comments_panel_reply_draft",
                                                 item.sheet_idx,
                                                 item.row,
                                                 item.col,
                                             ));
-                                            let mut r_resp = ui_kit::singleline_edit_with_id(
-                                                ui,
-                                                reply_edit_id,
-                                                &mut self.comments_panel.reply_draft,
-                                                |te| {
-                                                    te.frame(false)
-                                                        .margin(r_margin)
-                                                        .min_size(Vec2::new(0.0, 26.0))
-                                                        .desired_width(f32::INFINITY)
-                                                        .vertical_align(egui::Align::Center)
-                                                        .font(FontId::proportional(ui_kit::T_BODY))
-                                                        .text_color(pal.text)
-                                                        .hint_text(
-                                                            egui::RichText::new(tr(
-                                                                "输入回复，Enter 发送…",
-                                                                "Write a reply, press Enter to send…",
-                                                            ))
-                                                            .size(ui_kit::T_BODY)
-                                                            .color(pal.text_weak),
-                                                        )
-                                                },
+                                            let r_resp = ui_kit::compact_text_input(
+                                                ui, Some(reply_edit_id), &mut self.comments_panel.reply_draft,
+                                                tr("输入回复，Enter 发送…", "Write a reply, press Enter to send…"),
                                             );
-                                            r_resp.rect += r_margin;
-                                            let r_focused = r_resp.has_focus();
-                                            let r_hov = ui_kit::anim_hover(
-                                                ui.ctx(),
-                                                r_resp.id.with("crp_hov"),
-                                                r_resp.hovered() && !r_focused,
-                                            );
-                                            let r_border = if r_focused {
-                                                Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
-                                            } else {
-                                                Stroke::new(
-                                                    1.0_f32,
-                                                    ui_kit::lerp_color(
-                                                        pal.card_border,
-                                                        pal.text_muted,
-                                                        r_hov,
-                                                    ),
-                                                )
-                                            };
-                                            ui.painter().set(
-                                                r_shape,
-                                                egui::epaint::RectShape::new(
-                                                    r_resp.rect,
-                                                    4.0,
-                                                    if r_focused {
-                                                        pal.grid_bg
-                                                    } else {
-                                                        pal.surface_subtle()
-                                                    },
-                                                    r_border,
-                                                    egui::StrokeKind::Inside,
-                                                ),
-                                            );
-                                            let enter_send = !ui_kit::text_edit_ime_busy(ctx, r_resp.id)
-                                                && !ui_kit::text_edit_context_menu_open(ctx, r_resp.id)
-                                                && r_resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            let enter_send = ui_kit::text_edit_enter_submitted(ui, &r_resp);
                                             if (send_clicked || enter_send)
                                                 && !self
                                                     .comments_panel

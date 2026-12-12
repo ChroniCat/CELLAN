@@ -495,8 +495,7 @@ impl SheetApp {
                     } else {
                         "按首行字段名合并数据值，附来源工作簿和表名。"
                     });
-                    if ui
-                        .button(if en { "Add Workbooks..." } else { "添加其他工作簿…" })
+                    if crate::ui_kit::compact_button(ui, if en { "Add Workbooks..." } else { "添加其他工作簿…" })
                         .clicked()
                     {
                         if let Some(paths) = rfd::FileDialog::new()
@@ -521,7 +520,7 @@ impl SheetApp {
                                 for (i, p) in d.files.iter().enumerate() {
                                     ui.horizontal(|ui| {
                                         ui.label(p.file_name().unwrap_or_default().to_string_lossy());
-                                        if ui.small_button(if en { "Remove" } else { "移除" }).clicked() {
+                                        if crate::ui_kit::small_action(ui, if en { "Remove" } else { "移除" }).clicked() {
                                             remove = Some(i)
                                         }
                                     });
@@ -666,8 +665,7 @@ impl SheetApp {
                             },
                         );
                         if d.split_files
-                            && ui
-                                .button(if en {
+                            && crate::ui_kit::compact_button(ui, if en {
                                     "Choose Output Folder..."
                                 } else {
                                     "选择输出目录…"

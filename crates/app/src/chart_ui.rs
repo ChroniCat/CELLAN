@@ -2100,7 +2100,7 @@ impl SheetApp {
                                                 ui.add_space(4.0);
                                                 ui.horizontal_wrapped(|ui| {
                                                     for (ci, (cat_name, _)) in CHART_CATEGORIES.iter().enumerate() {
-                                                        if ui.selectable_label(w.gallery_cat == ci, chart_category_label(cat_name)).clicked() {
+                                                        if ui_kit::selectable_item(ui, w.gallery_cat == ci, chart_category_label(cat_name)).clicked() {
                                                             w.gallery_cat = ci;
                                                         }
                                                     }
@@ -2475,16 +2475,7 @@ impl SheetApp {
         };
         let panel_w = if en { 356.0_f32 } else { 332.0_f32 };
         ui_kit::side_panel_card("chart_studio_panel", panel_w, 286.0..=440.0)
-            .outer_margin(egui::Margin {
-                left: 6,
-                right: 8,
-                top: 6,
-                bottom: 6,
-            })
-            .inner_margin(egui::Margin::ZERO)
-            .fill(pal.surface_subtle())
-            .with_shadow(true)
-            .lock_height(true)
+            .with_header()
             .show(ctx, |ui, _inner_w| {
                 let panel_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -2504,19 +2495,9 @@ impl SheetApp {
                     },
                 );
 
-                let body_rect = Rect::from_min_max(
-                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
                     return;
-                }
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                };
 
                 if matches!(chart_snapshot.kind, ChartKind::Unknown) || chart_snapshot.is_chartex {
                     egui::Frame::NONE
@@ -3070,7 +3051,7 @@ impl SheetApp {
         ) {
             let mut gap = snap.style.gap_width as f32;
             let resp = ui.add(
-                egui::Slider::new(&mut gap, 20.0..=300.0)
+                ui_kit::VectorSlider::new(&mut gap, 20.0..=300.0)
                     .text(pick("分类间距 %", "Gap Width %"))
                     .integer(),
             );
@@ -3079,7 +3060,7 @@ impl SheetApp {
                     ch.style.gap_width = gap.round() as u16;
                 });
             }
-            if resp.drag_stopped() {
+            if ui_kit::slider_edit_finished(&resp) {
                 self.flush_chart_pending_undo();
             }
         }
@@ -3087,7 +3068,7 @@ impl SheetApp {
         if matches!(snap.kind, ChartKind::Pie | ChartKind::Doughnut) {
             let mut ang = snap.style.first_slice_ang as f32;
             let r1 = ui.add(
-                egui::Slider::new(&mut ang, 0.0..=360.0)
+                ui_kit::VectorSlider::new(&mut ang, 0.0..=360.0)
                     .text(pick("起始角°", "First Slice °"))
                     .integer(),
             );
@@ -3096,12 +3077,12 @@ impl SheetApp {
                     ch.style.first_slice_ang = ang.round() as u16;
                 });
             }
-            if r1.drag_stopped() {
+            if ui_kit::slider_edit_finished(&r1) {
                 self.flush_chart_pending_undo();
             }
             let mut exp = snap.style.pie_explosion as f32;
             let r2 = ui.add(
-                egui::Slider::new(&mut exp, 0.0..=35.0)
+                ui_kit::VectorSlider::new(&mut exp, 0.0..=35.0)
                     .text(pick("扇区分离 %", "Explosion %"))
                     .integer(),
             );
@@ -3110,7 +3091,7 @@ impl SheetApp {
                     ch.style.pie_explosion = exp.round() as u8;
                 });
             }
-            if r2.drag_stopped() {
+            if ui_kit::slider_edit_finished(&r2) {
                 self.flush_chart_pending_undo();
             }
         }
@@ -3118,7 +3099,7 @@ impl SheetApp {
         if snap.kind == ChartKind::Doughnut {
             let mut hole = snap.style.hole_size as f32;
             let rh = ui.add(
-                egui::Slider::new(&mut hole, 20.0..=80.0)
+                ui_kit::VectorSlider::new(&mut hole, 20.0..=80.0)
                     .text(pick("圆环内径 %", "Hole Size %"))
                     .integer(),
             );
@@ -3127,7 +3108,7 @@ impl SheetApp {
                     ch.style.hole_size = hole.round() as u8;
                 });
             }
-            if rh.drag_stopped() {
+            if ui_kit::slider_edit_finished(&rh) {
                 self.flush_chart_pending_undo();
             }
             let mut kpi = snap.analytics.show_center_kpi;
@@ -3340,7 +3321,7 @@ impl SheetApp {
                 if s.hidden {
                     rt = rt.strikethrough();
                 }
-                if ui.selectable_label(sel, rt).clicked() {
+                if ui_kit::selectable_item(ui, sel, rt).clicked() {
                     self.chart_studio.selected_series = si;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3523,7 +3504,7 @@ impl SheetApp {
                 });
 
                 let mut lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
-                let rlw = ui.add(egui::Slider::new(&mut lw, 1.0..=5.0).text(pick("线宽 pt", "Width pt")));
+                let rlw = ui.add(ui_kit::VectorSlider::new(&mut lw, 1.0..=5.0).text(pick("线宽 pt", "Width pt")));
                 if rlw.changed() {
                     self.live_edit_chart(ci, "调整系列线宽", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
@@ -3531,7 +3512,7 @@ impl SheetApp {
                         }
                     });
                 }
-                if rlw.drag_stopped() {
+                if ui_kit::slider_edit_finished(&rlw) {
                     self.flush_chart_pending_undo();
                 }
 
@@ -3621,8 +3602,7 @@ impl SheetApp {
                 (ChartAxisTab::YSecondary, pick("次 Y 轴", "Secondary Y")),
                 (ChartAxisTab::X, pick("X 分类/值轴", "X Axis")),
             ] {
-                if ui
-                    .selectable_label(self.chart_studio.axis_tab == tab, lbl)
+                if ui_kit::selectable_item(ui, self.chart_studio.axis_tab == tab, lbl)
                     .clicked()
                 {
                     self.chart_studio.axis_tab = tab;
@@ -3799,7 +3779,7 @@ impl SheetApp {
         ui_kit::dialog_section_title(ui, pick("数字格式", "Number Format"));
         ui.horizontal_wrapped(|ui| {
             for &(lbl, code) in AXIS_NUM_FMT_PRESETS {
-                if ui.selectable_label(ax.num_fmt == code, axis_num_fmt_label(lbl)).clicked() {
+                if ui_kit::selectable_item(ui, ax.num_fmt == code, axis_num_fmt_label(lbl)).clicked() {
                     let mut next = ax.clone();
                     next.num_fmt = code.to_string();
                     self.mutate_chart_at(ci, "修改坐标轴格式", |ch| {
@@ -3887,7 +3867,7 @@ impl SheetApp {
                     ("l", pick("左侧", "Left")),
                     ("r", pick("右侧", "Right")),
                 ] {
-                    if ui.selectable_label(cur_leg_pos == code, lbl).clicked() {
+                    if ui_kit::selectable_item(ui, cur_leg_pos == code, lbl).clicked() {
                         self.mutate_chart_at(ci, "修改图例位置", |ch| {
                             ch.legend_pos = code.to_string();
                             ch.legend = true;
@@ -4185,7 +4165,7 @@ impl SheetApp {
                         .cloned()
                         .unwrap_or_else(|| format!("#{}", i + 1));
                     let is_tot = snap.analytics.waterfall_totals.contains(&i);
-                    if ui.selectable_label(is_tot, lbl).clicked() {
+                    if ui_kit::selectable_item(ui, is_tot, lbl).clicked() {
                         self.mutate_chart_at(ci, "切换瀑布图小计柱", |ch| {
                             if let Some(pos) =
                                 ch.analytics.waterfall_totals.iter().position(|&x| x == i)
@@ -4427,7 +4407,7 @@ impl SheetApp {
                         (ErrorBarDir::Plus, pick("正向", "Plus")),
                         (ErrorBarDir::Minus, pick("负向", "Minus")),
                     ] {
-                        if ui.selectable_label(eb.dir == d, dlbl).clicked() {
+                        if ui_kit::selectable_item(ui, eb.dir == d, dlbl).clicked() {
                             self.mutate_chart_at(ci, "修改误差线方向", |ch| {
                                 if let Some(e) =
                                     ch.series.get_mut(si).and_then(|s| s.error_bars.as_mut())

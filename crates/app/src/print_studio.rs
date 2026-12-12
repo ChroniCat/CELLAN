@@ -448,60 +448,6 @@ pub(crate) fn paint_out_on_egui(
     }
 }
 
-/// 紧凑 26×26 翻页图标按钮（统一矢量折线箭头、主题适配禁用态、焦点环与提示）
-fn studio_nav_icon_btn(
-    ui: &mut egui::Ui,
-    left: bool,
-    enabled: bool,
-    tip: &str,
-) -> egui::Response {
-    let pal = crate::theme::palette();
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(26.0, 26.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("nav_hov"), enabled && resp.hovered());
-    let fill = if !enabled {
-        pal.surface_subtle()
-    } else if resp.is_pointer_button_down_on() {
-        pal.pressed
-    } else {
-        ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
-    };
-    let border = if enabled && resp.hovered() {
-        pal.accent
-    } else {
-        pal.card_border
-    };
-    ui.painter().rect(
-        rect,
-        4.0,
-        fill,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    ui_kit::focus_ring(ui, &resp, rect, 4.0);
-    let icon_col = if enabled {
-        ui_kit::lerp_color(pal.text_weak, pal.text, hov_t)
-    } else {
-        ui_kit::disabled_color(pal)
-    };
-    if left {
-        ui_kit::caret_left(ui, rect.center(), icon_col);
-    } else {
-        ui_kit::caret_right(ui, rect.center(), icon_col);
-    }
-    ui_kit::a11y_name(&resp, tip, enabled, None);
-    if resp.hovered() || resp.contains_pointer() {
-        resp.on_hover_text(tip)
-    } else {
-        resp
-    }
-}
-
 /// 工作室预览桌面语义底色（与页面布局视图 `page_view` 统一，消除旧式硬灰底）。
 #[inline]
 fn studio_desk_bg(pal: crate::theme::ThemePalette) -> Color32 {
@@ -1953,10 +1899,10 @@ impl SheetApp {
                                                         .color(pal.text_weak),
                                                 );
                                                 changed |= ui
-                                                    .add(egui::Slider::new(
+                                                    .add(ui_kit::VectorSlider::new(
                                                         &mut wm.font_size,
                                                         20.0..=92.0,
-                                                    ))
+                                                    ).a11y_label(tr("字号", "Size")))
                                                     .changed();
                                             });
                                             ui.horizontal(|ui| {
@@ -1967,10 +1913,10 @@ impl SheetApp {
                                                 );
                                                 changed |= ui
                                                     .add(
-                                                        egui::Slider::new(
+                                                        ui_kit::VectorSlider::new(
                                                             &mut wm.angle_deg,
                                                             -60.0..=60.0,
-                                                        )
+                                                        ).a11y_label(tr("角度", "Angle"))
                                                         .suffix("°"),
                                                     )
                                                     .changed();
@@ -1984,7 +1930,7 @@ impl SheetApp {
                                                 let mut pct = wm.opacity * 100.0;
                                                 if ui
                                                     .add(
-                                                        egui::Slider::new(&mut pct, 5.0..=55.0)
+                                                        ui_kit::VectorSlider::new(&mut pct, 5.0..=55.0).a11y_label(tr("透明", "Opacity"))
                                                             .suffix("%"),
                                                     )
                                                     .changed()
@@ -2162,8 +2108,8 @@ impl SheetApp {
                                 !self.print_studio.show_margin_guides;
                         }
                         left_ui.separator();
-                        if studio_nav_icon_btn(
-                            &mut left_ui,
+                        if ui_kit::nav_button(
+                            &mut left_ui, None,
                             true,
                             page_no > 0,
                             tr("上一页", "Previous page"),
@@ -2179,8 +2125,8 @@ impl SheetApp {
                         } else {
                             format!("第 {} / {} 页", page_no + 1, total)
                         });
-                        if studio_nav_icon_btn(
-                            &mut left_ui,
+                        if ui_kit::nav_button(
+                            &mut left_ui, None,
                             false,
                             page_no + 1 < total,
                             tr("下一页", "Next page"),

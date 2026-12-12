@@ -1186,24 +1186,20 @@ impl SheetApp {
                                                                 } else {
                                                                     pal.text
                                                                 };
-                                                                let btn = egui::Button::new(
-                                                                    egui::RichText::new(&b.label)
-                                                                        .size(11.0)
-                                                                        .color(tile_fg),
-                                                                )
-                                                                .fill(tile_fill)
-                                                                .stroke(Stroke::new(
-                                                                    1.0_f32,
-                                                                    if active {
-                                                                        accent
-                                                                    } else {
-                                                                        pal.card_border
-                                                                    },
-                                                                ))
-                                                                .corner_radius(3.0);
                                                                 let r = ui
                                                                     .add_enabled_ui(!blocked, |ui| {
-                                                                        ui.add_sized([44.0, 26.0], btn)
+                                                                        ui_kit::tile_button(
+                                                                            ui,
+                                                                            egui::RichText::new(&b.label)
+                                                                                .size(11.0)
+                                                                                .color(tile_fg),
+                                                                            [44.0, 26.0],
+                                                                            tile_fill,
+                                                                            Stroke::new(
+                                                                                1.0_f32,
+                                                                                if active { accent } else { pal.card_border },
+                                                                            ),
+                                                                        )
                                                                     })
                                                                     .inner;
                                                                 if r.on_hover_text(if crate::i18n::is_en() {
@@ -1247,101 +1243,47 @@ impl SheetApp {
                                             if buckets.len() > 1 {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                                    if ui
-                                                        .add_enabled(
-                                                            !blocked && cur_lo > 0,
-                                                            egui::Button::new(
-                                                                egui::RichText::new(crate::i18n::pick(
-                                                                    "← 向左扩展",
-                                                                    "← Expand Start",
-                                                                ))
-                                                                .size(11.0),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text(crate::i18n::pick(
-                                                            "起始期间向左扩展 1 格",
-                                                            "Extend start period earlier by 1 unit",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        new_keep = Some(apply_bucket_range(
-                                                            cur_lo - 1,
+                                                    let pick = crate::i18n::pick;
+                                                    for (enabled, label, tip, lo, hi) in [
+                                                        (
+                                                            cur_lo > 0,
+                                                            pick("← 向左扩展", "← Expand Start"),
+                                                            pick("起始期间向左扩展 1 格", "Extend start period earlier by 1 unit"),
+                                                            cur_lo.saturating_sub(1),
                                                             cur_hi,
-                                                            &buckets,
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            !blocked && cur_lo < cur_hi,
-                                                            egui::Button::new(
-                                                                egui::RichText::new(crate::i18n::pick(
-                                                                    "收窄起点 →",
-                                                                    "Trim Start →",
-                                                                ))
-                                                                .size(11.0),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text(crate::i18n::pick(
-                                                            "起始期间向右收窄 1 格",
-                                                            "Trim start period later by 1 unit",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        new_keep = Some(apply_bucket_range(
+                                                        ),
+                                                        (
+                                                            cur_lo < cur_hi,
+                                                            pick("收窄起点 →", "Trim Start →"),
+                                                            pick("起始期间向右收窄 1 格", "Trim start period later by 1 unit"),
                                                             cur_lo + 1,
                                                             cur_hi,
-                                                            &buckets,
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            !blocked && cur_hi > cur_lo,
-                                                            egui::Button::new(
-                                                                egui::RichText::new(crate::i18n::pick(
-                                                                    "← 收窄终点",
-                                                                    "← Trim End",
-                                                                ))
-                                                                .size(11.0),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text(crate::i18n::pick(
-                                                            "结束期间向左收窄 1 格",
-                                                            "Trim end period earlier by 1 unit",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        new_keep = Some(apply_bucket_range(
+                                                        ),
+                                                        (
+                                                            cur_hi > cur_lo,
+                                                            pick("← 收窄终点", "← Trim End"),
+                                                            pick("结束期间向左收窄 1 格", "Trim end period earlier by 1 unit"),
                                                             cur_lo,
-                                                            cur_hi - 1,
-                                                            &buckets,
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            !blocked && cur_hi + 1 < buckets.len(),
-                                                            egui::Button::new(
-                                                                egui::RichText::new(crate::i18n::pick(
-                                                                    "向右扩展 →",
-                                                                    "Expand End →",
-                                                                ))
-                                                                .size(11.0),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text(crate::i18n::pick(
-                                                            "结束期间向右扩展 1 格",
-                                                            "Extend end period later by 1 unit",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        new_keep = Some(apply_bucket_range(
+                                                            cur_hi.saturating_sub(1),
+                                                        ),
+                                                        (
+                                                            cur_hi + 1 < buckets.len(),
+                                                            pick("向右扩展 →", "Expand End →"),
+                                                            pick("结束期间向右扩展 1 格", "Extend end period later by 1 unit"),
                                                             cur_lo,
                                                             cur_hi + 1,
-                                                            &buckets,
-                                                        ));
+                                                        ),
+                                                    ] {
+                                                        if ui
+                                                            .add_enabled_ui(!blocked && enabled, |ui| {
+                                                                ui_kit::small_action(ui, egui::RichText::new(label).size(11.0))
+                                                            })
+                                                            .inner
+                                                            .on_hover_text(tip)
+                                                            .clicked()
+                                                        {
+                                                            new_keep = Some(apply_bucket_range(lo, hi, &buckets));
+                                                        }
                                                     }
                                                 });
                                             }
@@ -1409,30 +1351,18 @@ impl SheetApp {
                                                                         } else {
                                                                             pal.text_weak
                                                                         };
-                                                                        let btn = egui::Button::new(
-                                                                            egui::RichText::new(
-                                                                                &it.label,
-                                                                            )
-                                                                            .size(12.0)
-                                                                            .color(fg),
-                                                                        )
-                                                                        .truncate()
-                                                                        .fill(fill)
-                                                                        .stroke(stroke)
-                                                                        .corner_radius(4.0);
                                                                         let btn_resp = ui
-                                                                            .add_enabled_ui(
-                                                                                !blocked,
-                                                                                |ui| {
-                                                                                    ui.add_sized(
-                                                                                        [
-                                                                                            btn_w,
-                                                                                            SLICER_BTN_H,
-                                                                                        ],
-                                                                                        btn,
-                                                                                    )
-                                                                                },
-                                                                            )
+                                                                            .add_enabled_ui(!blocked, |ui| {
+                                                                                ui_kit::tile_button(
+                                                                                    ui,
+                                                                                    egui::RichText::new(&it.label)
+                                                                                        .size(12.0)
+                                                                                        .color(fg),
+                                                                                    [btn_w, SLICER_BTN_H],
+                                                                                    fill,
+                                                                                    stroke,
+                                                                                )
+                                                                            })
                                                                             .inner;
                                                                         if btn_resp
                                                                             .on_hover_ui(|ui| {

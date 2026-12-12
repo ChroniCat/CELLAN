@@ -58,10 +58,14 @@ pub(crate) fn show_with_usage(
     let px = screen.center().x - pw * 0.5;
     let py = screen.top() + if screen.height() < 500.0 { 12.0 } else { 56.0 };
     *state.dialog_modal = true;
-    let mut dismiss = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    let input_id = egui::Id::new("command_search_input");
+    let search_keys = !ui_kit::any_text_edit_context_menu_open(ctx)
+        && !ui_kit::text_edit_ime_busy(ctx, input_id)
+        && !ui_kit::ime_event_in_frame(ctx);
+    let mut dismiss = search_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     // Single-line TextEdit stops at Enter, even if the same frame contains more input.
     // Submit after the field has processed every text event from this frame.
-    let submit = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+    let submit = search_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     let mut run = None;
     let pal_card_id = egui::Id::new("cmd_palette_card");
     let pal_enter = ui_kit::anim_enter(ctx, pal_card_id);
@@ -125,7 +129,6 @@ pub(crate) fn show_with_usage(
                             .max_rect(edit_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    let input_id = egui::Id::new("command_search_input");
                     let typing = ctx.input(|i| {
                         i.events.iter().any(|event| {
                             matches!(
@@ -139,10 +142,8 @@ pub(crate) fn show_with_usage(
                     if reset || typing {
                         ctx.memory_mut(|m| m.request_focus(input_id));
                     }
-                    let mut input = field_ui.add(
-                        egui::TextEdit::singleline(state.query)
-                            .id(input_id)
-                            .frame(false)
+                    let input = ui_kit::singleline_edit_with_id(&mut field_ui, input_id, state.query, |edit| {
+                        edit.frame(false)
                             .font(FontId::proportional(13.0))
                             .text_color(pal.text)
                             .hint_text(
@@ -152,21 +153,14 @@ pub(crate) fn show_with_usage(
                                 ))
                                 .color(pal.text_weak),
                             )
-                            .desired_width(edit_rect.width()),
-                    );
-                    ui_kit::text_edit_context_menu(
-                        &mut field_ui,
-                        &mut input,
-                        state.query,
-                        false,
-                        false,
-                    );
+                            .desired_width(edit_rect.width())
+                    });
 
                     // Read the query after TextEdit consumes this frame's text, including IME commits.
                     let mut hits = palette::filter(state.entries, state.query);
                     palette::rank_entries(&mut hits, state.query, usage);
-                    let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
-                    let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
+                    let down = search_keys && ctx.input(|i| i.key_pressed(Key::ArrowDown));
+                    let up = search_keys && ctx.input(|i| i.key_pressed(Key::ArrowUp));
                     if down || up {
                         input.request_focus();
                     }
@@ -431,6 +425,47 @@ mod tests {
                 order: 1,
             },
         ]
+    }
+
+    #[test]
+    fn command_palette_ime_commit_does_not_run_or_move_the_selection() {
+        let _env = crate::test_env::TestEnv::new("palette-ime");
+        let ctx = egui::Context::default();
+        let entries = sample_entries();
+        let mut open = true;
+        let mut query = String::new();
+        let mut selected_idx = 0;
+        let mut dialog_modal = false;
+        let mut state = CommandPaletteCtx {
+            open: &mut open, query: &mut query, selected_idx: &mut selected_idx,
+            dialog_modal: &mut dialog_modal, entries: &entries, shortcut_triggered: false,
+        };
+        let step = |state: &mut CommandPaletteCtx<'_>, events| {
+            let mut actions = Vec::new();
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                actions.extend(show_with_usage(ctx, state, &HashMap::new()));
+            });
+            actions
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key, pressed, physical_key: None, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(step(&mut state, vec![]).is_empty());
+        assert!(step(&mut state, vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("tou".into())),
+            key(Key::ArrowDown, true), key(Key::ArrowDown, false),
+        ]).is_empty());
+        assert_eq!(*state.selected_idx, 0);
+        assert!(step(&mut state, vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("透视".into())),
+            key(Key::Enter, true), key(Key::Enter, false),
+        ]).is_empty());
+        assert!(*state.open);
+        assert_eq!(state.query, "透视");
+        assert_eq!(step(&mut state, vec![key(Key::Enter, true)]),
+            vec![CommandPaletteAction::RunRibbonAction("InsertPivot".into())]);
+        assert!(!*state.open);
     }
 
     #[test]

@@ -492,6 +492,42 @@ pub(super) fn draw_active_rule_pills(
     action
 }
 
+/// All four rule dialogs route buttons and Enter through the same validity
+/// check. An invalid draft may still be cancelled or have its old rule cleared.
+fn rule_footer(
+    ui: &mut egui::Ui,
+    has_existing_rule: bool,
+    enter: bool,
+    valid_rule: Option<RuleDialogOutcome>,
+) -> RuleDialogOutcome {
+    let mut clear = false;
+    let mut cancel = false;
+    let mut apply = false;
+    ui_kit::footer_split(
+        ui,
+        |ui| {
+            if has_existing_rule {
+                clear = ui_kit::small_action(ui, pick("清除此筛选", "Clear Filter")).clicked();
+            }
+        },
+        |ui| {
+            cancel = ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked();
+            apply = ui.add_enabled_ui(valid_rule.is_some(), |ui| {
+                ui_kit::primary_button(ui, pick("确定", "OK")).clicked()
+            }).inner;
+        },
+    );
+    if clear {
+        RuleDialogOutcome::ClearRule
+    } else if cancel {
+        RuleDialogOutcome::Cancelled
+    } else if apply || enter {
+        valid_rule.unwrap_or(RuleDialogOutcome::KeepOpen)
+    } else {
+        RuleDialogOutcome::KeepOpen
+    }
+}
+
 /// Draw the currently active modal condition dialog (Label / Value / TopN / Date).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_rule_dialog(
@@ -674,40 +710,12 @@ pub(super) fn draw_rule_dialog(
                         .color(pal.text_weak),
                     );
                     ui.add_space(4.0);
-                    let mut clear_clicked = false;
-                    let mut ok_clicked = false;
-                    let mut cancel_clicked = false;
-                    ui_kit::footer(ui, |ui| {
-                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
-                            cancel_clicked = true;
-                        }
-                        if ui
-                            .add_enabled_ui(is_valid, |ui| {
-                                ui_kit::primary_button(ui, pick("确定", "OK"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            ok_clicked = true;
-                        }
-                        if has_existing_rule {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(pick("清除此筛选", "Clear Filter"))
-                                    .clicked()
-                                {
-                                    clear_clicked = true;
-                                }
-                            });
-                        }
-                    });
-                    if clear_clicked {
-                        outcome = RuleDialogOutcome::ClearRule;
-                    } else if cancel_clicked {
-                        outcome = RuleDialogOutcome::Cancelled;
-                    } else if (ok_clicked || enter_ok) && is_valid {
-                        outcome = RuleDialogOutcome::ApplyLabel(pred);
-                    }
+                    outcome = rule_footer(
+                        ui,
+                        has_existing_rule,
+                        enter_ok,
+                        is_valid.then_some(RuleDialogOutcome::ApplyLabel(pred)),
+                    );
                 });
         }
 
@@ -868,40 +876,12 @@ pub(super) fn draw_rule_dialog(
                             .color(pal.err_fg),
                         );
                     }
-                    let mut clear_clicked = false;
-                    let mut ok_clicked = false;
-                    let mut cancel_clicked = false;
-                    ui_kit::footer(ui, |ui| {
-                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
-                            cancel_clicked = true;
-                        }
-                        if ui
-                            .add_enabled_ui(is_valid, |ui| {
-                                ui_kit::primary_button(ui, pick("确定", "OK"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            ok_clicked = true;
-                        }
-                        if has_existing_rule {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(pick("清除此筛选", "Clear Filter"))
-                                    .clicked()
-                                {
-                                    clear_clicked = true;
-                                }
-                            });
-                        }
-                    });
-                    if clear_clicked {
-                        outcome = RuleDialogOutcome::ClearRule;
-                    } else if cancel_clicked {
-                        outcome = RuleDialogOutcome::Cancelled;
-                    } else if (ok_clicked || enter_ok) && is_valid {
-                        outcome = RuleDialogOutcome::ApplyValue(*value_idx, pred);
-                    }
+                    outcome = rule_footer(
+                        ui,
+                        has_existing_rule,
+                        enter_ok,
+                        is_valid.then_some(RuleDialogOutcome::ApplyValue(*value_idx, pred)),
+                    );
                 });
         }
 
@@ -1012,7 +992,7 @@ pub(super) fn draw_rule_dialog(
                             ),
                             (pick("后 5 项", "Bottom 5"), TopNKind::Bottom, TopNMode::Items, "5"),
                         ] {
-                            if ui.small_button(lbl).clicked() {
+                            if ui_kit::small_action(ui, lbl).clicked() {
                                 *kind = k;
                                 *mode = m;
                                 *threshold = v.to_owned();
@@ -1036,48 +1016,15 @@ pub(super) fn draw_rule_dialog(
                             .color(pal.err_fg),
                         );
                     }
-                    let mut clear_clicked = false;
-                    let mut ok_clicked = false;
-                    let mut cancel_clicked = false;
-                    ui_kit::footer(ui, |ui| {
-                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
-                            cancel_clicked = true;
-                        }
-                        if ui
-                            .add_enabled_ui(is_valid, |ui| {
-                                ui_kit::primary_button(ui, pick("确定", "OK"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            ok_clicked = true;
-                        }
-                        if has_existing_rule {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(pick("清除此筛选", "Clear Filter"))
-                                    .clicked()
-                                {
-                                    clear_clicked = true;
-                                }
-                            });
-                        }
-                    });
-                    if clear_clicked {
-                        outcome = RuleDialogOutcome::ClearRule;
-                    } else if cancel_clicked {
-                        outcome = RuleDialogOutcome::Cancelled;
-                    } else if let Some(val) = parsed
-                        && (ok_clicked || enter_ok)
-                        && is_valid
-                    {
-                        outcome = RuleDialogOutcome::ApplyTopN(TopNFilter {
+                    let rule = parsed.filter(|_| is_valid).map(|threshold| {
+                        RuleDialogOutcome::ApplyTopN(TopNFilter {
                             kind: *kind,
                             mode: *mode,
-                            threshold: val,
+                            threshold,
                             value_idx: *value_idx,
-                        });
-                    }
+                        })
+                    });
+                    outcome = rule_footer(ui, has_existing_rule, enter_ok, rule);
                 });
         }
 
@@ -1196,14 +1143,14 @@ pub(super) fn draw_rule_dialog(
                                 .color(pal.text_weak),
                         );
                         let now = today(sys);
-                        if ui.small_button(pick("今天", "Today")).clicked() {
+                        if ui_kit::small_action(ui, pick("今天", "Today")).clicked() {
                             *first = format_input(sys, now);
                             if kind.operands() == 2 {
                                 *last = first.clone();
                             }
                         }
                         if let Some((y, m, _)) = sheetcore::formula::serial_to_date_in(sys, now) {
-                            if ui.small_button(pick("本月初", "Start of Month")).clicked()
+                            if ui_kit::small_action(ui, pick("本月初", "Start of Month")).clicked()
                                 && let Some(s) =
                                     sheetcore::formula::date_to_serial_in(sys, y, m, 1)
                             {
@@ -1212,7 +1159,7 @@ pub(super) fn draw_rule_dialog(
                                     *last = format_input(sys, now);
                                 }
                             }
-                            if ui.small_button(pick("本年初", "Start of Year")).clicked()
+                            if ui_kit::small_action(ui, pick("本年初", "Start of Year")).clicked()
                                 && let Some(s) =
                                     sheetcore::formula::date_to_serial_in(sys, y, 1, 1)
                             {
@@ -1250,7 +1197,6 @@ pub(super) fn draw_rule_dialog(
                             last: None,
                         }),
                     };
-                    let is_valid = built.is_some();
                     if let Some(df) = built {
                         let matched_n = items
                             .iter()
@@ -1283,42 +1229,9 @@ pub(super) fn draw_rule_dialog(
                             .color(pal.err_fg),
                         );
                     }
-                    let mut clear_clicked = false;
-                    let mut ok_clicked = false;
-                    let mut cancel_clicked = false;
-                    ui_kit::footer(ui, |ui| {
-                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
-                            cancel_clicked = true;
-                        }
-                        if ui
-                            .add_enabled_ui(is_valid, |ui| {
-                                ui_kit::primary_button(ui, pick("确定", "OK"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            ok_clicked = true;
-                        }
-                        if has_existing_rule {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(pick("清除此筛选", "Clear Filter"))
-                                    .clicked()
-                                {
-                                    clear_clicked = true;
-                                }
-                            });
-                        }
-                    });
-                    if clear_clicked {
-                        outcome = RuleDialogOutcome::ClearRule;
-                    } else if cancel_clicked {
-                        outcome = RuleDialogOutcome::Cancelled;
-                    } else if let Some(df) = built
-                        && (ok_clicked || enter_ok)
-                    {
-                        outcome = RuleDialogOutcome::ApplyDate(df);
-                    }
+                    outcome = rule_footer(
+                        ui, has_existing_rule, enter_ok, built.map(RuleDialogOutcome::ApplyDate),
+                    );
                 });
         }
     }

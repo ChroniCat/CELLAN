@@ -1745,27 +1745,6 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
     };
 }
 
-fn hyperlink_field(ui: &mut egui::Ui, en: bool, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    if !en {
-        ui_kit::field(ui, label, add);
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::Vec2::new(96.0_f32, 22.0_f32),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(12.0_f32)
-                        .color(theme::palette().text_weak),
-                );
-            },
-        );
-        add(ui);
-    });
-}
-
 /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）。
 pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
@@ -1797,7 +1776,8 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui_kit::dialog_section_title(ui, tr("链接属性", "Link"));
-                hyperlink_field(ui, en, tr("地址", "Address"), |ui| {
+                let label_width = if en { 96.0 } else { 64.0 };
+                ui_kit::field_with_label_width(ui, tr("地址", "Address"), label_width, |ui| {
                     let w = ui.available_width();
                     let r = ui_kit::singleline_edit(ui, &mut url, |te| {
                         te.desired_width(w).hint_text(tr(
@@ -1807,11 +1787,11 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                     });
                     ui_kit::autofocus(ui, &r);
                 });
-                hyperlink_field(ui, en, tr("显示文字", "Text to display"), |ui| {
+                ui_kit::field_with_label_width(ui, tr("显示文字", "Text to display"), label_width, |ui| {
                     let w = ui.available_width();
                     let _ = ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w));
                 });
-                hyperlink_field(ui, en, tr("屏幕提示", "ScreenTip"), |ui| {
+                ui_kit::field_with_label_width(ui, tr("屏幕提示", "ScreenTip"), label_width, |ui| {
                     let w = ui.available_width();
                     let _ = ui_kit::singleline_edit(ui, &mut tooltip, |te| {
                         te.desired_width(w).hint_text(tr(
@@ -2471,8 +2451,11 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
                             for (i, v) in views.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let mark = if active == Some(i) { "● " } else { "　" };
-                                    if ui
-                                        .selectable_label(active == Some(i), format!("{mark}{}", v.name))
+                                    if ui_kit::selectable_item(
+                                        ui,
+                                        active == Some(i),
+                                        format!("{mark}{}", v.name),
+                                    )
                                         .clicked()
                                     {
                                         pick = Some(i);
@@ -2844,7 +2827,7 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
                                     if active {
                                         label = label.font(ui_kit::medium_in(egui_ctx, 12.0)).color(ink);
                                     }
-                                    let row = ui.selectable_label(active, label).on_hover_text(name);
+                                    let row = ui_kit::selectable_item(ui, active, label).on_hover_text(name);
                                     if row.clicked() {
                                         pick = Some(i);
                                     }
@@ -3206,10 +3189,8 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 ui.set_width(ui.available_width());
                 ui_kit::field(ui, tr("名称", "Name"), |ui| {
                     let r = ui_kit::text_input(ui, &mut name, tr("输入工作表名称", "Enter sheet name"));
+                    ok = ui_kit::text_edit_enter_submitted(ui, &r);
                     ui_kit::autofocus(ui, &r);
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        ok = true;
-                    }
                 });
             });
             let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
@@ -3225,7 +3206,7 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 open = false;
             }
         });
-    if ok && host.set_sheet_name(idx, name.trim()) {
+    if open && ok && !name.trim().is_empty() && host.set_sheet_name(idx, name.trim()) {
         return;
     }
     if open {
@@ -3236,6 +3217,52 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_sheet_enter_waits_for_ime_and_commits_one_undo_step() {
+        let _env = crate::test_env::TestEnv::new("rename-sheet-enter");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        let original = app.wb.sheet(0).name.clone();
+        let before = app.undo.depth();
+        app.dialogs.cell_sheet.rename_sheet = Some((0, String::new()));
+        let draw = |app: &mut crate::SheetApp, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(850.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| rename_dialog(app, ctx),
+            );
+        };
+        let enter = [true, false].map(|pressed| egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        assert!(ctx.wants_keyboard_input());
+        for event in [
+            egui::ImeEvent::Preedit("yusuan".into()),
+            egui::ImeEvent::Commit("预算".into()),
+        ] {
+            let mut events = vec![egui::Event::Ime(event)];
+            events.extend(enter.clone());
+            draw(&mut app, events);
+            assert_eq!(app.wb.sheet(0).name, original);
+            assert_eq!(app.undo.depth(), before);
+            assert!(app.dialogs.cell_sheet.rename_sheet.is_some());
+        }
+        draw(&mut app, enter.to_vec());
+        assert!(app.dialogs.cell_sheet.rename_sheet.is_none());
+        assert_eq!(app.wb.sheet(0).name, "预算");
+        assert_eq!(app.undo.depth(), (before.0 + 1, 0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).name, original);
+    }
 
     #[test]
     fn dv_list_ref_and_normalize_handle_inline_ranges_and_sheets() {

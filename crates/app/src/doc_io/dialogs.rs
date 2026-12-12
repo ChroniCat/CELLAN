@@ -313,9 +313,7 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                             ),
                         );
                     }
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
+                    submit = ui_kit::text_edit_enter_submitted(ui, &field);
                     ui_kit::footer_split(
                         ui,
                         |ui| {
@@ -338,7 +336,12 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                     );
                 });
         }
-        if submit {
+        if cancel || !open_win || copy {
+            *host.security_dialogs_mut().0 = None;
+            if copy && open_win && !cancel {
+                save::save(host, true);
+            }
+        } else if submit {
             let pw = host
                 .security_dialogs_mut()
                 .0
@@ -357,11 +360,6 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                 save::save(host, false);
             } else if let Some((_, _, wrong)) = host.security_dialogs_mut().0 {
                 *wrong = true;
-            }
-        } else if cancel || !open_win || copy {
-            *host.security_dialogs_mut().0 = None;
-            if copy {
-                save::save(host, true);
             }
         }
         return;
@@ -412,9 +410,7 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                             .size(12.0),
                     );
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    go = true;
-                }
+                go = ui_kit::text_edit_enter_submitted(ui, &r);
                 let (ok, cancel) =
                     ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
                 if ok {
@@ -426,7 +422,7 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
             });
     }
     if go || close || !open_win {
-        finish_open_password_prompt(host, go);
+        finish_open_password_prompt(host, go && !close && open_win);
     }
 }
 
@@ -477,9 +473,7 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
                             .size(12.0),
                     );
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    apply = true;
-                }
+                apply = ui_kit::text_edit_enter_submitted(ui, &r);
                 let (ok, cancel) =
                     ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
                 if ok {
@@ -490,7 +484,9 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
                 }
             });
     }
-    if apply {
+    if close || !open_win {
+        *host.security_dialogs_mut().2 = None;
+    } else if apply {
         let (pw, confirm, _) = host.security_dialogs_mut().2.clone().unwrap();
         if pw.is_empty() {
             if let Some(v) = host.security_dialogs_mut().2.as_mut() {
@@ -504,14 +500,7 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
             host.set_workbook_open_password(pw);
             *host.security_dialogs_mut().2 = None;
             *host.io_mut().1.backstage = false;
-            return;
         }
-    }
-    if close {
-        open_win = false;
-    }
-    if !open_win {
-        *host.security_dialogs_mut().2 = None;
     }
 }
 
@@ -1253,12 +1242,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         mb_total
                     )
                 };
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .fill(pal.accent)
-                        .text(prog_txt)
-                        .animate(true),
-                );
+                ui_kit::progress_bar(ui, frac, &prog_txt);
             }
 
             if let Some(err) = error.as_deref() {
@@ -1379,6 +1363,65 @@ mod password_tests {
     use crate::{OpenMsg, SheetApp, test_env::TestEnv};
     use sheetcore::{Cell, Value, Workbook};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn encryption_confirmation_cancel_wins_over_enter_in_the_same_frame() {
+        let _env = TestEnv::new("encrypt-cancel-enter");
+        for cancel in [true, false] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.dialogs.security.enc_dlg = Some(("fixture".into(), String::new(), String::new()));
+            let dirty = app.wb.dirty;
+            let draw = |app: &mut SheetApp, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(850.0, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| encrypt_dialog_ui(app, ctx),
+                )
+            };
+            let _ = draw(&mut app, vec![]);
+            let out = draw(&mut app, vec![]);
+            let hint = crate::i18n::pick("请再次输入密码", "Re-enter password");
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == hint => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("应显示再次输入密码的字段");
+            for pressed in [true, false] {
+                let _ = draw(&mut app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            let _ = draw(&mut app, vec![egui::Event::Text("fixture".into())]);
+            assert_eq!(app.dialogs.security.enc_dlg.as_ref().unwrap().1, "fixture");
+            let mut events = vec![egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if cancel {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = draw(&mut app, events);
+            assert!(app.dialogs.security.enc_dlg.is_none());
+            if cancel {
+                assert!(app.wb.encryption.is_none());
+                assert_eq!(app.wb.dirty, dirty);
+            } else {
+                assert_eq!(app.wb.encryption.as_ref().unwrap().password, "fixture");
+                assert!(app.wb.dirty);
+            }
+        }
+    }
 
     fn drain(app: &mut SheetApp) {
         let deadline = Instant::now() + Duration::from_secs(15);

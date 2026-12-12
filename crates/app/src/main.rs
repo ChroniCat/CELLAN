@@ -4110,19 +4110,12 @@ impl SheetApp {
                         q_resp.on_hover_text(format!("队列中还有 {} 条提示：\n{}", queued_count, titles.join("\n")));
                     }
                     for (label, act) in banner.actions.iter().rev() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(label)
-                                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                                        .color(accent),
-                                )
-                                .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(6.0),
-                            )
-                            .clicked()
-                        {
+                        if ui_kit::badge_button(
+                            ui,
+                            egui::RichText::new(label).font(ui_kit::medium_in(ui.ctx(), 12.0)).color(accent),
+                            pal.card_bg,
+                            Stroke::new(1.0_f32, border),
+                        ).clicked() {
                             *clicked_action = Some(act.clone());
                         }
                     }
@@ -8110,8 +8103,8 @@ impl SheetApp {
             KeyTipsOutcome, KeyTipsState, PostKeyTipsIntent, PreModalAction,
         };
 
-        // 画布形状原地文字编辑态期间，所有按键直接交给内联 TextEdit（Esc/Ctrl+Enter 由其自身处理）
-        if self.interaction.tb_inline_edit.is_some() {
+        // Text menus own shortcuts, including Escape to dismiss without cancelling the editor.
+        if self.interaction.tb_inline_edit.is_some() || ui_kit::any_text_edit_context_menu_open(ctx) {
             return;
         }
 

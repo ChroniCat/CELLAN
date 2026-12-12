@@ -775,7 +775,7 @@ pub(crate) fn replace_comment_text_at_opts(
 // Narrow UI Context & Action Return (`FindUiCtx` -> `Vec<FindUiAction>`)
 // ============================================================================
 
-const FIND_INPUT_ID_KEY: &str = "find_dialog_query_input_id";
+pub(crate) const FIND_INPUT_ID_KEY: &str = "find_dialog_query_input_id";
 const FIND_COMPACT_BAR_KEY: &str = "find_dialog_compact_bar_mode";
 const FIND_COMPACT_FOCUS_KEY: &str = "find_compact_bar_request_focus";
 
@@ -1272,36 +1272,13 @@ fn show_compact_find_bar(
                                 text_changed = r.changed();
 
                                 let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), r.id);
-                                let any_popup = ui.ctx().memory(|m| m.any_popup_open());
-                                if !ime_busy
-                                    && !any_popup
-                                    && (r.lost_focus() || r.has_focus())
-                                    && ui.input(|i| i.key_pressed(Key::Enter))
-                                {
-                                    let shift = ui.input(|i| {
-                                        i.modifiers.shift
-                                            || i.events.iter().any(|ev| {
-                                                matches!(
-                                                    ev,
-                                                    egui::Event::Key {
-                                                        key: Key::Enter,
-                                                        pressed: true,
-                                                        modifiers,
-                                                        ..
-                                                    } if modifiers.shift
-                                                )
-                                            })
-                                    });
-                                    if shift {
+                                if let Some(backwards) = ui_kit::search_enter_backwards(ui, &r) {
+                                    if backwards {
                                         do_prev = true;
                                     } else {
                                         do_find = true;
                                     }
                                     r.request_focus();
-                                    ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                                        i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
-                                    });
                                 }
                                 if !ime_busy
                                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -1309,37 +1286,8 @@ fn show_compact_find_bar(
                                     close = true;
                                 }
                                 if !ui_ctx.find.find.is_empty() {
-                                    let (cr, cresp) =
-                                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                    if cresp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    let chov = ui_kit::anim_hover(
-                                        ui.ctx(),
-                                        cresp.id.with("cclr"),
-                                        cresp.hovered(),
-                                    );
-                                    let cbg = ui_kit::lerp_color(
-                                        Color32::TRANSPARENT,
-                                        pal.hover,
-                                        chov,
-                                    );
-                                    if cbg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(cr, 3.0, cbg);
-                                    }
-                                    ui_icons::draw_mono(
-                                        ui.painter(),
-                                        Rect::from_center_size(cr.center(), Vec2::splat(12.0)),
-                                        ui_icons::Icon::Close,
-                                        if cresp.hovered() {
-                                            pal.text
-                                        } else {
-                                            pal.text_weak
-                                        },
-                                    );
-                                    let clr_tip = if en { "Clear search" } else { "清空搜索" };
-                                    ui_kit::a11y_name(&cresp, clr_tip, true, None);
-                                    if cresp.on_hover_text(clr_tip).clicked() {
+                                    let tip = if en { "Clear search" } else { "清空搜索" };
+                                    if ui_kit::close_icon_button_sized(ui, Vec2::splat(18.0), tip).clicked() {
                                         ui_ctx.find.find.clear();
                                         text_changed = true;
                                         r.request_focus();
@@ -1629,59 +1577,17 @@ pub(crate) fn show_find_dialog(
                     ui_ctx.find.dialog_kb_active = true;
                 }
                 text_changed = r.changed();
-                let any_popup = ui.ctx().memory(|m| m.any_popup_open());
-                if !any_popup
-                    && !ui_kit::text_edit_ime_busy(ctx, r.id)
-                    && !ui_kit::text_edit_context_menu_open(ctx, r.id)
-                    && (r.lost_focus() || r.has_focus())
-                    && ui.input(|i| i.key_pressed(Key::Enter))
-                {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    if shift {
+                if let Some(backwards) = ui_kit::search_enter_backwards(ui, &r) {
+                    if backwards {
                         do_prev = true;
                     } else {
                         do_find = true;
                     }
                     r.request_focus();
-                    ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                        i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
-                    });
                 }
                 if has_find_text {
-                    let (crect, cresp) =
-                        ui.allocate_exact_size(Vec2::new(clear_w, 34.0), Sense::click());
-                    if cresp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let chov = ui_kit::anim_hover(ui.ctx(), cresp.id.with("clr_hov"), cresp.hovered());
-                    let cfill = if cresp.is_pointer_button_down_on() {
-                        pal.pressed
-                    } else {
-                        ui_kit::lerp_color(pal.card_bg, pal.hover, chov)
-                    };
-                    let cborder = if cresp.hovered() || cresp.has_focus() {
-                        pal.accent
-                    } else {
-                        pal.card_border
-                    };
-                    ui.painter().rect(
-                        crect,
-                        5.0,
-                        cfill,
-                        Stroke::new(1.0_f32, cborder),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui_icons::draw_mono(
-                        ui.painter(),
-                        Rect::from_center_size(crect.center(), Vec2::splat(16.0)),
-                        ui_icons::Icon::Close,
-                        if cresp.hovered() { pal.text } else { pal.text_weak },
-                    );
-                    ui_kit::focus_ring(ui, &cresp, crect, 5.0);
-                    let clear_tip = if en { "Clear search text" } else { "清空查找内容" };
-                    ui_kit::a11y_name(&cresp, clear_tip, true, None);
-                    if cresp.on_hover_text(clear_tip).clicked() {
+                    let tip = if en { "Clear search text" } else { "清空查找内容" };
+                    if ui_kit::close_icon_button_sized(ui, Vec2::new(clear_w, 34.0), tip).clicked() {
                         ui_ctx.find.find.clear();
                         text_changed = true;
                         ui_ctx.find.dialog_kb_active = true;
@@ -2138,7 +2044,7 @@ pub(crate) fn show_find_dialog(
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        if find_action_button(
+                        if ui_kit::compact_toggle_with_tip(
                             ui,
                             if en { "Pick Cell Fill" } else { "吸取当前格底色" },
                             ui_ctx.find.match_fill.is_some(),
@@ -2158,7 +2064,7 @@ pub(crate) fn show_find_dialog(
                             ui_ctx.find.match_fill = Some(fill);
                             ui_ctx.find.dialog_kb_active = true;
                         }
-                        if find_action_button(
+                        if ui_kit::compact_toggle_with_tip(
                             ui,
                             if en { "No Fill" } else { "无填充" },
                             ui_ctx.find.match_fill == Some(None),
@@ -2177,7 +2083,7 @@ pub(crate) fn show_find_dialog(
                             };
                             ui_ctx.find.dialog_kb_active = true;
                         }
-                        if find_action_button(
+                        if ui_kit::compact_toggle_with_tip(
                             ui,
                             if en { "Pick Font Color" } else { "吸取当前格字色" },
                             ui_ctx.find.match_font_color.is_some(),
@@ -2325,7 +2231,7 @@ pub(crate) fn show_find_dialog(
 
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(has_query, |ui| {
-                    if find_action_button(
+                    if ui_kit::compact_toggle_with_tip(
                         ui,
                         if en { "Find All" } else { "查找全部" },
                         has_query && !ui_ctx.find.results_collapsed,
@@ -2339,7 +2245,7 @@ pub(crate) fn show_find_dialog(
                     {
                         do_list = true;
                     }
-                    if find_action_button(
+                    if ui_kit::compact_toggle_with_tip(
                         ui,
                         if en { "Count" } else { "统计数量" },
                         false,
@@ -2351,7 +2257,7 @@ pub(crate) fn show_find_dialog(
                     }
                 });
                 ui.add_enabled_ui(has_hits_now, |ui| {
-                    if find_action_button(
+                    if ui_kit::compact_toggle_with_tip(
                         ui,
                         if en { "Select All" } else { "全选命中" },
                         false,
@@ -2763,7 +2669,7 @@ fn render_find_results_list(
                             .size(12.0)
                             .color(pal.text_weak),
                         );
-                        if find_action_button(
+                        if ui_kit::compact_toggle_with_tip(
                             ui,
                             if en { "Search Current Sheet" } else { "在当前工作表中查找" },
                             false,
@@ -3220,42 +3126,6 @@ pub(crate) fn format_find_scope_rects(rects: &[(u32, u32, u32, u32)]) -> String 
     }
 }
 
-/// 查找对话框内的紧凑轮廓按钮（清晰可见的边框与悬停/激活状态，避免“查找全部”看起来像纯文本）。
-fn find_action_button(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let pal = theme::palette();
-    let resp = ui
-        .scope(|ui| {
-            let w = &mut ui.visuals_mut().widgets;
-            let (bg, stroke_col, text_col) = if active && enabled {
-                (pal.accent_tint, pal.accent, pal.accent)
-            } else {
-                (pal.card_bg, pal.card_border, pal.text)
-            };
-            w.inactive.weak_bg_fill = bg;
-            w.inactive.bg_fill = bg;
-            w.inactive.bg_stroke = Stroke::new(1.0_f32, stroke_col);
-            w.hovered.weak_bg_fill = pal.hover;
-            w.hovered.bg_fill = pal.hover;
-            w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-            w.active.weak_bg_fill = pal.pressed;
-            w.active.bg_fill = pal.pressed;
-            w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-            let btn = egui::Button::new(egui::RichText::new(label).color(text_col).size(12.0))
-                .corner_radius(5.0)
-                .min_size(Vec2::new(68.0, 26.0));
-            ui.add(btn)
-        })
-        .inner;
-    ui_kit::focus_ring(ui, &resp, resp.rect, 5.0);
-    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
-        resp.on_hover_text(tip)
-    } else {
-        resp
-    }
-}
-
-/// 展开/收起匹配列表的矢量箭头按钮（替代易变豆腐块的 `▾`/`▴` 字符）。
 fn find_collapse_toggle(ui: &mut egui::Ui, collapsed: bool, tip: &str) -> egui::Response {
     let en = crate::i18n::is_en();
     let pal = theme::palette();

@@ -498,122 +498,6 @@ impl SheetApp {
         let draft_count = self.app.recovery_orphans.len();
         let count_pill = (draft_count > 0).then(|| format!("{draft_count} 份"));
 
-        let compact_accent_btn = |ui: &mut egui::Ui, label: &str| -> egui::Response {
-            let font = ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new((galley.size().x + 22.0).max(68.0), 26.0),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("rec_acc"), resp.hovered());
-            let fill = if resp.is_pointer_button_down_on() {
-                pal.accent_hover.gamma_multiply(0.9)
-            } else {
-                ui_kit::lerp_color(pal.accent, pal.accent_hover, hov_t)
-            };
-            ui.painter().rect_filled(rect, 5.0, fill);
-            let pos = Align2::CENTER_CENTER
-                .anchor_size(rect.center(), galley.size())
-                .min;
-            ui.painter()
-                .galley_with_override_text_color(pos, galley, pal.on_accent());
-            ui_kit::focus_ring(ui, &resp, rect, 5.0);
-            resp
-        };
-
-        let compact_sec_btn = |ui: &mut egui::Ui, label: &str| -> egui::Response {
-            let font = FontId::proportional(ui_kit::T_BODY);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new((galley.size().x + 20.0).max(56.0), 26.0),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("rec_sec"), resp.hovered());
-            let fill = if resp.is_pointer_button_down_on() {
-                pal.pressed
-            } else {
-                ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
-            };
-            let border = ui_kit::lerp_color(pal.card_border, pal.accent, hov_t * 0.7);
-            ui.painter().rect(
-                rect,
-                5.0,
-                fill,
-                Stroke::new(1.0_f32, border),
-                egui::StrokeKind::Inside,
-            );
-            let pos = Align2::CENTER_CENTER
-                .anchor_size(rect.center(), galley.size())
-                .min;
-            ui.painter()
-                .galley_with_override_text_color(pos, galley, pal.text);
-            ui_kit::focus_ring(ui, &resp, rect, 5.0);
-            resp
-        };
-
-        let compact_danger_btn = |ui: &mut egui::Ui, label: &str, solid: bool| -> egui::Response {
-            let font = if solid {
-                ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
-            } else {
-                FontId::proportional(ui_kit::T_BODY)
-            };
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new((galley.size().x + 20.0).max(56.0), 26.0),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("rec_dng"), resp.hovered());
-            if solid {
-                let fill = if resp.is_pointer_button_down_on() {
-                    pal.err_fg.gamma_multiply(0.8)
-                } else {
-                    ui_kit::lerp_color(pal.err_fg, pal.err_fg.gamma_multiply(0.88), hov_t)
-                };
-                ui.painter().rect_filled(rect, 5.0, fill);
-                let pos = Align2::CENTER_CENTER
-                    .anchor_size(rect.center(), galley.size())
-                    .min;
-                ui.painter()
-                    .galley_with_override_text_color(pos, galley, pal.on_err());
-            } else {
-                let fill = if resp.is_pointer_button_down_on() {
-                    pal.err_bg.lerp_to_gamma(pal.err_fg, 0.18)
-                } else {
-                    ui_kit::lerp_color(pal.err_bg, pal.err_bg.lerp_to_gamma(pal.err_fg, 0.10), hov_t)
-                };
-                let border = ui_kit::lerp_color(pal.err_border(), pal.err_fg, hov_t * 0.6);
-                ui.painter().rect(
-                    rect,
-                    5.0,
-                    fill,
-                    Stroke::new(1.0_f32, border),
-                    egui::StrokeKind::Inside,
-                );
-                let pos = Align2::CENTER_CENTER
-                    .anchor_size(rect.center(), galley.size())
-                    .min;
-                ui.painter()
-                    .galley_with_override_text_color(pos, galley, pal.err_fg);
-            }
-            ui_kit::focus_ring(ui, &resp, rect, 5.0);
-            resp
-        };
-
         ui_kit::left_side_panel_card("document_recovery", 356.0, 290.0..=520.0)
             .fill(pal.surface_subtle())
             .show(ctx, |ui, inner_w| {
@@ -642,19 +526,9 @@ impl SheetApp {
                     },
                 );
 
-                let body_rect = Rect::from_min_max(
-                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
-                    panel_rect.max,
-                );
-                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                let Some(mut body_ui) = ui_kit::side_panel_body(ui, panel_rect, hdr_rect) else {
                     return;
-                }
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                };
                 body_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 if let Some(pending) = &self.app.recovery_open {
@@ -748,7 +622,7 @@ impl SheetApp {
                                             .wrap(),
                                         );
                                         ui.add_space(4.0);
-                                        if compact_sec_btn(ui, "关闭").clicked() {
+                                        if ui_kit::compact_button(ui, "关闭").clicked() {
                                             open = false;
                                         }
                                     });
@@ -777,7 +651,7 @@ impl SheetApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if confirm_all {
-                                if compact_danger_btn(ui, "确认清空全部", true)
+                                if ui_kit::compact_danger_solid_button(ui, "确认清空全部")
                                     .on_hover_text("再次点击将永久删除所有未保存恢复草稿")
                                     .clicked()
                                 {
@@ -785,10 +659,10 @@ impl SheetApp {
                                     confirm_all = false;
                                     confirm_one = None;
                                 }
-                                if compact_sec_btn(ui, "取消").clicked() {
+                                if ui_kit::compact_button(ui, "取消").clicked() {
                                     confirm_all = false;
                                 }
-                            } else if compact_danger_btn(ui, "全部清理", false)
+                            } else if ui_kit::compact_danger_button(ui, "全部清理")
                                 .on_hover_text("永久清除以下全部待恢复草稿（需二次确认）")
                                 .clicked()
                             {
@@ -798,7 +672,7 @@ impl SheetApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if compact_sec_btn(ui, "稍后处理").clicked() {
+                                    if ui_kit::compact_button(ui, "稍后处理").clicked() {
                                         open = false;
                                     }
                                 },
@@ -1068,25 +942,9 @@ impl SheetApp {
                                                                     .wrap(),
                                                                 );
                                                             }
-                                                            let ime_composing = ctx.input(|i| {
-                                                                i.events.iter().any(|e| {
-                                                                    matches!(
-                                                                        e,
-                                                                        egui::Event::Ime(
-                                                                            egui::ImeEvent::Preedit(s)
-                                                                        ) if !s.is_empty()
-                                                                    )
-                                                                })
-                                                            });
-                                                            if compact_accent_btn(ui, "解密并恢复")
-                                                                .clicked()
-                                                                || (!ime_composing
-                                                                    && pw_resp.lost_focus()
-                                                                    && ui.input(|i| {
-                                                                        i.key_pressed(
-                                                                            egui::Key::Enter,
-                                                                        )
-                                                                    }))
+                                                            let submitted = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
+                                                            if ui_kit::compact_primary_button(ui, "解密并恢复").clicked()
+                                                                || submitted
                                                             {
                                                                 restore_idx = Some(idx);
                                                             }
@@ -1108,7 +966,7 @@ impl SheetApp {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     if !confirming_this
-                                                        && compact_accent_btn(ui, "恢复打开")
+                                                        && ui_kit::compact_primary_button(ui, "恢复打开")
                                                             .clicked()
                                                     {
                                                         restore_idx = Some(idx);
@@ -1120,15 +978,13 @@ impl SheetApp {
                                                         |ui| {
                                                             ui.spacing_mut().item_spacing.x = 6.0;
                                                             if confirming_this {
-                                                                if compact_sec_btn(ui, "取消")
+                                                                if ui_kit::compact_button(ui, "取消")
                                                                     .clicked()
                                                                 {
                                                                     confirm_one = None;
                                                                 }
-                                                                if compact_danger_btn(
-                                                                    ui,
-                                                                    "确认删除",
-                                                                    true,
+                                                                if ui_kit::compact_danger_solid_button(
+                                                                    ui, "确认删除",
                                                                 )
                                                                 .on_hover_text(
                                                                     "确认永久删除此条自动恢复草稿",
@@ -1138,9 +994,7 @@ impl SheetApp {
                                                                     discard_idx = Some(idx);
                                                                     confirm_one = None;
                                                                 }
-                                                            } else if compact_danger_btn(
-                                                                ui, "删除", false,
-                                                            )
+                                                            } else if ui_kit::compact_danger_button(ui, "删除")
                                                             .on_hover_text(
                                                                 "永久删除此条自动恢复草稿（需二次确认）",
                                                             )
@@ -1159,7 +1013,7 @@ impl SheetApp {
                         });
                 }
             });
-        if let Some(idx) = restore_idx {
+        if let Some(idx) = restore_idx.filter(|_| open) {
             let entry = self.app.recovery_orphans[idx].clone();
             let password = self
                 .app.recovery_pw
@@ -1170,7 +1024,7 @@ impl SheetApp {
                 Ok(task) => self.app.recovery_open = Some(task),
                 Err(e) => self.status = format!("无法启动恢复读取（已保留草稿）：{e}"),
             }
-        } else if let Some(idx) = discard_idx {
+        } else if let Some(idx) = discard_idx.filter(|_| open) {
             let entry = self.app.recovery_orphans.remove(idx);
             if self
                 .app.recovery_pw
@@ -1180,7 +1034,7 @@ impl SheetApp {
                 self.app.recovery_pw = None;
             }
             recovery::remove_entry(&entry);
-        } else if discard_all {
+        } else if open && discard_all {
             self.app.recovery_pw = None;
             for entry in self.app.recovery_orphans.drain(..) {
                 recovery::remove_entry(&entry);
