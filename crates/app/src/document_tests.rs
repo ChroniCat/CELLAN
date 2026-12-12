@@ -146,12 +146,15 @@ fn deferred_ctrl_s_saves_only_the_parked_guests_local_copy() {
     check_guest_copy_save(true);
 }
 
-fn check_guest_copy_save(deferred: bool) {
-    let env = crate::test_env::TestEnv::new(if deferred { "manual-parked-guest" } else { "autosave-local-guest" });
+fn join_local_workbook_copy(
+    env: &crate::test_env::TestEnv,
+    initial: &Workbook,
+    deferred: bool,
+) -> (SheetApp, SheetApp, PathBuf, PathBuf) {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let original = env.path("host.xlsx");
     let local = env.path("local.xlsx");
-    sheetcore::xlsx::save_atomic(&original, &book(1.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&original, initial).unwrap();
     std::fs::copy(&original, &local).unwrap();
     let mut host = app();
     host.wb = sheetcore::xlsx::load(&original).unwrap();
@@ -172,6 +175,12 @@ fn check_guest_copy_save(deferred: bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(guest.doc.collab.joined_doc && !guest.is_delegated_collab_client());
+    (host, guest, original, local)
+}
+
+fn check_guest_copy_save(deferred: bool) {
+    let env = crate::test_env::TestEnv::new(if deferred { "manual-parked-guest" } else { "autosave-local-guest" });
+    let (mut host, mut guest, original, local) = join_local_workbook_copy(&env, &book(1.), deferred);
     guest.begin_edit(Some("99".into()));
     assert!(guest.commit_edit(None));
     if deferred {
@@ -1054,6 +1063,12 @@ fn deferred_ctrl_s_leaves_the_next_uncommitted_draft_alone() {
 
 fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> SheetApp {
     let mut app = app();
+    queue_deferred_formula_save(&mut app, path, ctx);
+    assert!(!app.has_pending_save());
+    app
+}
+
+fn queue_deferred_formula_save(app: &mut SheetApp, path: &std::path::Path, ctx: &egui::Context) {
     app.app.autosave = false;
     app.wb.path = Some(path.to_owned());
     for row in 0..650 {
@@ -1070,8 +1085,7 @@ fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> S
     assert!(app.doc.calc.bg_recalc_rx.is_some());
     app.save(false);
     assert!(app.tasks.save_after_recalc);
-    assert!(!app.has_pending_save());
-    app
+    assert!(app.tasks.saving.is_none());
 }
 
 fn finish_parked_formula_save(app: &mut SheetApp, ctx: &egui::Context) {
@@ -1144,6 +1158,91 @@ fn deferred_ctrl_s_survives_switching_workbooks_with_autosave_off() {
     assert!(!other.exists());
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(88.0));
     assert!(app.wb.dirty);
+}
+
+#[test]
+fn deferred_guest_copy_and_second_workbook_save_independently_with_active_draft() {
+    let env = crate::test_env::TestEnv::new("deferred-guest-and-local");
+    let ctx = egui::Context::default();
+    let mut initial = book(1.);
+    initial.sheet_mut(0).set(0, 1, Cell { value: Value::Number(2.), formula: Some("=A1*2".into()) });
+    let (mut host, mut guest, original, local) = join_local_workbook_copy(&env, &initial, true);
+    guest.begin_edit(Some("99".into()));
+    assert!(guest.commit_edit(None));
+    guest.request_silent_bg_recalc();
+    guest.start_silent_recalc(&ctx);
+    guest.save(false);
+    assert!(guest.tasks.save_after_recalc, "{}", guest.status);
+    guest.open_in_new_tab(PathBuf::new());
+    let second = env.path("second.xlsx");
+    queue_deferred_formula_save(&mut guest, &second, &ctx);
+    guest.open_in_new_tab(PathBuf::new());
+    put(&mut guest.wb, 88.);
+    guest.begin_edit(Some("777".into()));
+    finish_parked_formula_save(&mut guest, &ctx);
+    assert_eq!(guest.editing.as_ref().unwrap().buf, "777");
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(88.));
+    assert!(guest.wb.dirty && guest.wb.path.is_none());
+    for (idx, path) in [&local, &second].into_iter().enumerate() {
+        let doc = parked(&guest, idx);
+        assert_eq!(doc.core.wb.path.as_ref(), Some(path));
+        assert!(!doc.core.wb.dirty && !doc.core.tasks.manual_save_queued && !doc.core.tasks.save_after_recalc);
+    }
+    assert_deferred_formula_on_disk(&second);
+    for (path, n) in [(&original, 1.), (&local, 99.)] {
+        let saved = sheetcore::xlsx::load(path).unwrap();
+        assert_eq!(saved.sheet(0).value(0, 0), Value::Number(n));
+        assert_eq!(saved.sheet(0).formula_of(0, 1), Some("=A1*2"));
+        assert_eq!(saved.sheet(0).value(0, 1), Value::Number(n * 2.));
+    }
+    guest.switch_tab(0);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn deferred_ctrl_s_keeps_incompatible_xls_dirty_while_other_workbook_saves() {
+    let env = crate::test_env::TestEnv::new("deferred-xls-declaration");
+    let ctx = egui::Context::default();
+    let first = env.path("first.xlsx");
+    let legacy = env.path("legacy.xls");
+    let recovery = env.path("legacy-recovered.xlsx");
+    sheetcore::xls_write::write(&legacy, &book(5.)).unwrap();
+    let original = std::fs::read(&legacy).unwrap();
+    let mut app = start_deferred_formula_save(&first, &ctx);
+    app.open_in_new_tab(PathBuf::new());
+    app.wb = sheetcore::xlsx::load(&legacy).unwrap();
+    // The scalar result has no spill tail. BIFF8 could encode the formula
+    // itself, but cannot encode the explicit dynamic-array declaration.
+    app.wb.sheet_mut(0).set_with_dynamic_declaration(
+        1, 1, Cell { value: Value::Number(10.), formula: Some("=A1*2".into()) }, true,
+    );
+    app.wb.dirty = true;
+    app.doc_gen += 1;
+    app.request_silent_bg_recalc();
+    app.start_silent_recalc(&ctx);
+    app.save(false);
+    assert!(app.tasks.save_after_recalc, "{}", app.status);
+    app.open_in_new_tab(PathBuf::new());
+    put(&mut app.wb, 88.);
+    app.begin_edit(Some("777".into()));
+    finish_parked_formula_save(&mut app, &ctx);
+    assert_deferred_formula_on_disk(&first);
+    assert!(!parked(&app, 0).core.wb.dirty);
+    assert!(app.editing.is_some());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(88.));
+    let failed = parked(&app, 1);
+    assert!(failed.core.wb.dirty, "a missing declaration must not be acknowledged as saved");
+    assert!(std::fs::read(&legacy).unwrap() == original);
+    assert!(failed.core.wb.sheet(0).is_declared_dynamic_formula(1, 1));
+    let warning = failed.state.load.notice.as_ref().expect("owning tab needs the save error");
+    assert_eq!(warning.target_doc_uid, Some(failed.core.doc_uid));
+    assert!(warning.detail.contains("动态数组"), "{}", warning.detail);
+    sheetcore::xlsx::save_atomic(&recovery, &failed.core.wb).unwrap();
+    let recovered = sheetcore::xlsx::load(&recovery).unwrap();
+    assert!(recovered.sheet(0).is_declared_dynamic_formula(1, 1));
+    assert_eq!(recovered.sheet(0).value(1, 1), Value::Number(10.));
+    assert_eq!(recovered.sheet(0).formula_of(1, 1), Some("=A1*2"));
 }
 
 #[test]

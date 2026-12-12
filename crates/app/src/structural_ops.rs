@@ -4533,6 +4533,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         applied.touched_count() > 0
             && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
                 (next_is_sort || !sh.tables.is_empty()) && sh.filters().any(|f| f.has_any_active())
+                    // 结构快照已恢复高级筛选与表格筛选的并集，单独重算表格会丢失前者。
+                    && !(applied.structural && applied.coord_changed && ctx.wb.has_in_place_advanced_filter(sheet))
             })
     };
     if need_filter_recalc {

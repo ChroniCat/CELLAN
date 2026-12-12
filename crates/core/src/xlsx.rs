@@ -3793,6 +3793,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     }
     let path = target.path();
     let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);
+    // A scalar result can have no spill cells at all. Its explicit declaration
+    // still cannot be represented by either a new BIFF8 file or an in-place patch.
+    let is_xls = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls"));
+    if is_xls && wb.sheets.iter().any(|s| !s.dynamic_formula_declarations().is_empty()) {
+        anyhow::bail!("旧版 .xls 无法保留动态数组声明。请另存为 .xlsx 文件以保留公式和声明");
+    }
     if wb.document_signature_source.is_some() {
         return save_unsigned_copy(target, wb);
     }
@@ -3833,9 +3839,6 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let build_scratch = staging_workbook_dir()?;
     let staged = build_scratch.path().join(&name);
     let _logical_guard = LogicalSaveTargetGuard::set(path);
-    let is_xls = path
-        .extension()
-        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("xls"));
     let is_xlsb=path.extension().is_some_and(|s|s.eq_ignore_ascii_case("xlsb"));
     let mut trusted_sigs = (!is_xls && !is_xlsb && std::env::var("SC_CORRUPT_TMP").is_err())
         .then(|| collect_trusted_signatures(wb));
@@ -7219,6 +7222,36 @@ mod tests {
                 assert_eq!(diag.open_formula_cache.dirty_formulas, cells, "{formula}");
             }
         }
+    }
+
+    #[test]
+    fn xls_refuses_scalar_dynamic_declaration_without_replacing_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("source.xls");
+        let fresh = dir.path().join("copy.XLS");
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(7.), formula: None });
+        save_atomic(&existing, &wb).unwrap();
+        let original = std::fs::read(&existing).unwrap();
+        let mut wb = load(&existing).unwrap();
+        wb.sheet_mut(0).set_with_dynamic_declaration(
+            0, 1, Cell { value: Value::Number(7.), formula: Some("=A1".into()) }, true,
+        );
+        assert!(wb.sheet(0).spilled.is_empty());
+        let err = save_atomic(&fresh, &wb).unwrap_err();
+        assert!(format!("{err:#}").contains("动态数组"));
+        assert!(!fresh.exists());
+        // Also exercise the original-file dispatch used by BIFF8 packages.
+        wb.biff8_source = Some(<sha2::Sha256 as sha2::Digest>::digest(&original).into());
+        assert!(biff8::is_original(&wb, &existing));
+        let err = save_atomic(&existing, &wb).unwrap_err();
+        assert!(format!("{err:#}").contains("动态数组"));
+        assert_eq!(std::fs::read(&existing).unwrap(), original);
+        wb.sheet_mut(0).set_dynamic_formula_declaration(0, 1, false);
+        save_atomic(&fresh, &wb).unwrap();
+        let saved = load(&fresh).unwrap();
+        assert_eq!(saved.sheet(0).value(0, 1), Value::Number(7.));
+        assert!(saved.sheet(0).formula_of(0, 1).is_some());
     }
 
     #[test]
