@@ -8600,7 +8600,14 @@ impl SheetApp {
                 self.chrome.ribbon_collapsed = false;
             }
             KeyTipsOutcome::TriggerRibbonAction(action) => {
-                self.ribbon_action(&action, ctx);
+                if let Some(popup) = self.chrome.ribbon.tabs.get(self.chrome.ribbon_tab)
+                    .and_then(|tab| ribbon::ui::style_keytip_popup(ctx, tab, &action))
+                {
+                    self.chrome.ribbon_sub = None;
+                    self.chrome.ribbon_popup = Some(popup);
+                } else {
+                    self.ribbon_action(&action, ctx);
+                }
                 return;
             }
             KeyTipsOutcome::Continue => {}
