@@ -1840,6 +1840,15 @@ impl Sheet {
         self.cells.formula_cells()
     }
 
+    /// Formula cells in this calculated sheet whose cache might differ from `live`.
+    /// Callers still check current formula ownership and dependencies before adoption.
+    pub fn formula_cache_candidates<'a>(
+        &'a self,
+        live: &'a Self,
+    ) -> impl Iterator<Item = (CellRef, &'a Cell)> + 'a {
+        self.cells.formula_cache_candidates(&live.cells)
+    }
+
     /// Row workers rebuild from shared pages. Keep the live sheet intact until all workers finish.
     pub(crate) fn prepare_row_remap(&mut self, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) -> RemappedRows {
         let mut cells = self.cells.clone();
@@ -3423,6 +3432,14 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    /// Digest captured by the package writer/loader for this exact path.
+    /// Skip filesystem alias resolution on the UI thread. A missing or
+    /// renamed source cannot serve as an incremental collaboration base.
+    pub fn package_digest_for_current_path(&self) -> Option<[u8; 32]> {
+        let source = self.package_revision.snapshot(None)?;
+        (self.path.as_ref() == Some(&source.path)).then_some(source.digest)
+    }
+
     pub fn new_blank() -> Self {
         Self {
             cell_images: Default::default(),

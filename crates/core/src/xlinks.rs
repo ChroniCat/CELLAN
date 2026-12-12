@@ -590,7 +590,7 @@ pub struct BookFilter {
     pub fallback_all: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedFilter {
     pub by_slot: HashMap<usize, Vec<(u32, u32, u32, u32)>>,
     pub fallback_all: bool,
@@ -2513,8 +2513,15 @@ fn cell_view_is_empty(view: crate::store::CellView<'_>) -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static OPEN_LINK_VALUE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn cell_view_eq_value(view: crate::store::CellView<'_>, cached: Option<&Value>) -> bool {
+    #[cfg(test)]
+    OPEN_LINK_VALUE_CHECKS.with(|checks| checks.set(checks.get() + 1));
     use crate::store::CellView;
     match (view, cached) {
         (CellView::Number(n), Some(Value::Number(m))) => n == *m,
@@ -2581,6 +2588,155 @@ fn for_each_filtered_sheet_cell(
             true
         }
     }
+}
+
+// Keep identities, never a source workbook, a page of old cells or a second copy
+// of the target cache. Arc::make_mut detaches even a sole owner from its Weak
+// observers, so the address cannot be reused for a new value while we observe it.
+const MAX_OPEN_LINK_SLABS: usize = 8192;
+const MAX_OPEN_LINK_RECTS: usize = 4096;
+const MAX_OPEN_LINK_SHEETS: usize = 256;
+type LinkRect = (u32, u32, u32, u32);
+type LinkSlab = (u32, u32, std::sync::Weak<crate::store::ColSlab>);
+
+struct OpenLinkSheet {
+    slot: usize,
+    identity: u64,
+    version: crate::store::CellVersion,
+    slabs: Option<Vec<LinkSlab>>,
+}
+
+/// Validation state for one specific open source and destination relationship.
+/// The caller resets this on rebinding, including to a same-named document.
+pub struct OpenLinkSync {
+    cache: std::sync::Weak<BTreeMap<(usize, u32, u32), Value>>,
+    filter: ResolvedFilter,
+    sheets: Vec<OpenLinkSheet>,
+    source_had_names: bool,
+}
+
+fn open_link_slabs<'a>(
+    sheet: &'a crate::model::Sheet,
+    rects: &'a [LinkRect],
+) -> impl Iterator<Item = (u32, u32, u32, &'a std::sync::Arc<crate::store::ColSlab>)> + 'a {
+    use crate::store::PAGE_ROWS;
+    rects.iter().flat_map(move |&(r1, c1, r2, c2)| {
+        sheet.cells.iter_pages_in(r1 / PAGE_ROWS, r2 / PAGE_ROWS).flat_map(move |(page, data)| {
+            let base = page * PAGE_ROWS;
+            let start = r1.max(base);
+            let end = r2.min(base + (PAGE_ROWS - 1));
+            data.cols.iter_entries_in(c1, c2).map(move |(col, slab)| (start, end, col, slab))
+        })
+    })
+}
+
+impl OpenLinkSync {
+    fn rects(filter: &ResolvedFilter, slot: usize) -> &[LinkRect] {
+        if filter.fallback_all {
+            &[(0, 0, u32::MAX, u32::MAX)]
+        } else {
+            filter.by_slot.get(&slot).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    fn capture(link: &ExternalBook, src: &Workbook, filter: ResolvedFilter) -> Option<Self> {
+        if src.sheets.len() > MAX_OPEN_LINK_SHEETS
+            || filter.by_slot.values().map(Vec::len).sum::<usize>() > MAX_OPEN_LINK_RECTS
+        {
+            return None;
+        }
+        let mut remaining = MAX_OPEN_LINK_SLABS;
+        let mut sheets = Vec::new();
+        for (slot, sheet) in src.sheets.iter().enumerate() {
+            let rects = Self::rects(&filter, slot);
+            if rects.is_empty() { continue; }
+            // Large/sparse sources still get a version check. Fall back to the full
+            // comparison upon a cell change if the slab index exceeds the budget.
+            let slabs = open_link_slabs(sheet, rects).map(|(row, _, col, slab)| {
+                remaining = remaining.checked_sub(1)?;
+                Some((row, col, std::sync::Arc::downgrade(slab)))
+            }).collect::<Option<Vec<_>>>();
+            sheets.push(OpenLinkSheet {
+                slot, identity: sheet.identity, version: sheet.cell_version().clone(), slabs,
+            });
+        }
+        Some(Self {
+            cache: std::sync::Arc::downgrade(&link.cache.0),
+            filter,
+            sheets,
+            source_had_names: !src.names.is_empty(),
+        })
+    }
+
+    fn still_matches(&mut self, link: &ExternalBook, src: &Workbook, filter: &ResolvedFilter) -> bool {
+        if self.filter != *filter
+            || self.cache.as_ptr() != std::sync::Arc::as_ptr(&link.cache.0)
+            || (!link.refreshed && link.cache.is_empty())
+            || (filter.fallback_all && src.sheets.len() != self.sheets.len())
+        {
+            return false;
+        }
+        for prior in &mut self.sheets {
+            let Some(sheet) = src.sheets.get(prior.slot) else { return false };
+            if prior.identity != sheet.identity { return false; }
+            if prior.version == *sheet.cell_version() { continue; }
+            let Some(slabs) = prior.slabs.as_mut() else { return false };
+            let mut old = slabs.iter_mut();
+            for (start, end, col, live) in open_link_slabs(sheet, Self::rects(filter, prior.slot)) {
+                let Some((row, c, weak)) = old.next() else { return false };
+                if *row != start || *c != col { return false; }
+                if weak.as_ptr() == std::sync::Arc::as_ptr(live) { continue; }
+                // A write outside the range may still have forked the same
+                // 256-row slab. Compare only the covered rows, including blanks.
+                for r in start..=end {
+                    let cached = link.cache.get(&(prior.slot, r, col));
+                    let same = match live.get_view(r % crate::store::PAGE_ROWS) {
+                        Some(view) if !cell_view_is_empty(view) => cell_view_eq_value(view, cached),
+                        _ => cached.is_none(),
+                    };
+                    if !same { return false; }
+                }
+                *weak = std::sync::Arc::downgrade(live);
+            }
+            if old.next().is_some() { return false; }
+            prior.version = sheet.cell_version().clone();
+        }
+        true
+    }
+}
+
+/// Refresh a live tab without scanning every cached value for unrelated edits.
+/// Values are raw, like the full sync below. Formatting alone is not a value edit.
+pub fn sync_open_link(
+    link: &mut ExternalBook,
+    src: &Workbook,
+    filter: &BookFilter,
+    previous: &mut Option<OpenLinkSync>,
+) -> bool {
+    if !filter.any_ref || src.sheets.is_empty() {
+        *previous = None;
+        return false;
+    }
+    // Keep the historical imported-name fallback for sources that never exposed
+    // names, but do not resurrect the last name explicitly removed in a live tab.
+    let removed_names = src.names.is_empty() && !link.defined_names.is_empty()
+        && previous.as_ref().is_some_and(|p| p.source_had_names);
+    if removed_names { link.defined_names.clear(); }
+    let metadata_matches = !removed_names
+        && link.sheets.iter().eq(src.sheets.iter().map(|sheet| &sheet.name))
+        && (src.names.is_empty() || link.defined_names == src.names);
+    let resolved = metadata_matches.then(|| filter.resolve(&link.sheets, &link.defined_names));
+    if let (Some(prior), Some(ranges)) = (previous.as_mut(), resolved.as_ref())
+        && prior.still_matches(link, src, ranges)
+    {
+        prior.source_had_names = !src.names.is_empty();
+        return false;
+    }
+    let changed = sync_link_from_workbook_filtered(link, src, Some(filter));
+    let ranges = resolved.unwrap_or_else(|| filter.resolve(&link.sheets, &link.defined_names));
+    *previous = OpenLinkSync::capture(link, src, ranges);
+    if removed_names { link.refreshed = true; }
+    changed || removed_names
 }
 
 /// 按当前工作簿实际引用的范围，从同进程已打开的内存 `Workbook` 同步外部链接缓存。
@@ -3204,6 +3360,111 @@ pub fn books_in_formula(f: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked_number(value: f64) -> crate::model::Cell {
+        crate::model::Cell { value: Value::Number(value), formula: None }
+    }
+
+    #[test]
+    fn open_link_unrelated_edits_avoid_scanning_large_ranges_without_pinning_data() {
+        let mut src = Workbook::new_blank();
+        for r in 0..60_000 {
+            src.sheets[0].set(r, 0, linked_number(r as f64));
+        }
+        let mut filter = BookFilter::default();
+        filter.add_sheet_rect(None, (0, 0, 59_999, 0));
+        let mut link = ExternalBook::default();
+        let mut state = None;
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache.len(), 60_000);
+        assert_eq!(std::sync::Arc::strong_count(&link.cache.0), 1);
+        let original = state.as_ref().unwrap().sheets[0].slabs.as_ref().unwrap()[0].2.clone();
+        assert_eq!(original.strong_count(), 1, "must not retain a source snapshot");
+
+        src.sheets[0].set(1, 1, linked_number(-1.0));
+        OPEN_LINK_VALUE_CHECKS.with(|n| n.set(0));
+        assert!(!sync_link_from_workbook_filtered(&mut link, &src, Some(&filter)));
+        let baseline = OPEN_LINK_VALUE_CHECKS.with(|n| n.replace(0));
+        assert_eq!(baseline, 60_000);
+        assert!(!sync_open_link(&mut link, &src, &filter, &mut state));
+        let outside = OPEN_LINK_VALUE_CHECKS.with(|n| n.replace(0));
+        assert_eq!(outside, 0);
+
+        // 60,000 and 59,999 share a slab, but only the latter belongs to the range.
+        src.sheets[0].set(60_000, 0, linked_number(-2.0));
+        assert!(!sync_open_link(&mut link, &src, &filter, &mut state));
+        let adjacent = OPEN_LINK_VALUE_CHECKS.with(|n| n.replace(0));
+        assert_eq!(adjacent, 60_000 % crate::store::PAGE_ROWS as usize);
+        eprintln!("open-link value checks: baseline={baseline}, unrelated column={outside}, adjacent row={adjacent}");
+        src.sheets[0].set_style(1, 0, 1);
+        assert!(!sync_open_link(&mut link, &src, &filter, &mut state));
+        src.sheets[0].remove(0, 0);
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert!(!link.cache.contains_key(&(0, 0, 0)));
+        assert!(original.upgrade().is_none());
+    }
+
+    #[test]
+    fn open_link_validates_target_formula_result_filter_and_sparse_deletion() {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].set(0, 0, crate::model::Cell {
+            value: Value::Number(1.0), formula: Some("1+1".into()),
+        });
+        let mut filter = BookFilter::default();
+        filter.add_sheet_rect(None, (0, 0, 0, 0));
+        let mut link = ExternalBook::default();
+        let mut state = None;
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        src.sheets[0].set_formula_cache(0, 0, Value::Number(2.0));
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 0, 0)], Value::Number(2.0));
+        link.cache.insert((0, 0, 0), Value::Number(88.0));
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 0, 0)], Value::Number(2.0));
+        src.sheets[0].set(850_000, 10, linked_number(7.0));
+        assert!(!sync_open_link(&mut link, &src, &filter, &mut state));
+        filter.add_sheet_rect(None, (850_000, 10, 850_000, 10));
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 850_000, 10)], Value::Number(7.0));
+        src.sheets[0].remove(850_000, 10);
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache.len(), 1);
+        src.sheets[0].remove(0, 0);
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        link.refreshed = false;
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert!(link.refreshed && link.cache.is_empty());
+    }
+
+    #[test]
+    fn open_link_rechecks_name_changes_renames_and_replaced_sheets() {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "Data".to_owned();
+        src.sheets[0].set(0, 0, linked_number(10.0));
+        src.sheets[0].set(1, 0, linked_number(20.0));
+        src.names.push(("Amount".into(), None, "Data!A1".into()));
+        let mut filter = BookFilter::default();
+        filter.add_name(None, "Amount");
+        let mut link = ExternalBook::default();
+        let mut state = None;
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 0, 0)], Value::Number(10.0));
+        src.names[0].2 = "Data!A2".into();
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 1, 0)], Value::Number(20.0));
+        src.names.clear();
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert!(link.defined_names.is_empty());
+        filter.fallback_all = true;
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        src.sheets[0].name = "Other".to_owned();
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.sheets, ["Other"]);
+        src.sheets[0] = crate::model::Sheet::new("Other");
+        src.sheets[0].set(0, 0, linked_number(30.0));
+        assert!(sync_open_link(&mut link, &src, &filter, &mut state));
+        assert_eq!(link.cache[&(0, 0, 0)], Value::Number(30.0));
+    }
 
     #[test]
     fn external_ids_in_order() {

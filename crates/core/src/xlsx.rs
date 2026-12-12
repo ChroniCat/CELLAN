@@ -5411,6 +5411,11 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
 
 /// 两个路径是否指向同一个文件（另存为时用户可能把目标选回原路径）
 pub fn same_file(a: &Path, b: &Path) -> bool {
+    // The normal in-place save passes the exact source path. Its identity needs
+    // no network lookup; the worker still verifies the approved file digest.
+    if a.as_os_str() == b.as_os_str() {
+        return true;
+    }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => {

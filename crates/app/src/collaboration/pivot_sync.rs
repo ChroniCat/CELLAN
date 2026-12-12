@@ -781,6 +781,7 @@ impl SheetApp {
             }
         };
 
+        self.discard_superseded_pivot_refreshes();
         if apply_res.sheets_changed {
             self.remap_local_collab_sheets(&apply_res.removed_sheets, &apply_res.inserted_sheets);
             if let Some(prev_id) = prev_sheet_id

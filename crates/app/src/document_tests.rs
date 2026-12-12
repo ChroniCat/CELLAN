@@ -180,16 +180,38 @@ fn check_guest_copy_save(deferred: bool) {
         guest.save(false);
         assert!(guest.tasks.save_after_recalc, "{}", guest.status);
         guest.open_in_new_tab(PathBuf::new());
-        assert!(parked(&guest, 0).core.tasks.manual_save_queued);
+        assert!(parked(&guest, 0).state.calc.parked_pivot.as_ref().unwrap().has_pending_save());
     } else {
         guest.tasks.last_edit = Some(Instant::now() - Duration::from_secs(1));
     }
     guest.tick_autosave(None);
+    if deferred {
+        finish_parked_formula_save(&mut guest, &egui::Context::default());
+    }
     wait_for_background_saves(&mut guest);
     assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(99.0));
     assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
     if deferred {
         assert!(!parked(&guest, 0).core.tasks.manual_save_queued);
+        guest.switch_tab(0);
+        // A second Ctrl+S during an in-flight write uses the ordinary manual
+        // queue. Parking must also let that request finish on the local copy.
+        for value in ["101", "102"] {
+            guest.sel = (0, 0);
+            guest.sel_end = guest.sel;
+            guest.begin_edit(Some(value.into()));
+            assert!(guest.commit_edit(None), "{}", guest.status);
+            guest.save(false);
+            assert!(guest.tasks.saving.is_some(), "{}", guest.status);
+        }
+        assert!(guest.tasks.manual_save_queued);
+        guest.switch_tab(1);
+        wait_for_background_saves(&mut guest);
+        guest.tick_autosave(None);
+        wait_for_background_saves(&mut guest);
+        assert!(!parked(&guest, 0).core.tasks.manual_save_queued);
+        assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(102.0));
+        assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
         guest.switch_tab(0);
     }
     guest.leave_session();
@@ -1052,6 +1074,18 @@ fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> S
     app
 }
 
+fn finish_parked_formula_save(app: &mut SheetApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let foreground = app.doc_uid;
+    while app.has_pending_save() {
+        app.poll_parked_pivot_refreshes(ctx);
+        app.poll_save();
+        assert!(Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc_uid, foreground);
+}
+
 fn assert_deferred_formula_on_disk(path: &std::path::Path) {
     let wb = sheetcore::xlsx::load(path).unwrap();
     assert_eq!(wb.sheets[0].value(0, 0), Value::Number(21.0));
@@ -1102,8 +1136,8 @@ fn deferred_ctrl_s_survives_switching_workbooks_with_autosave_off() {
     put(&mut app.wb, 88.0);
     app.advance_save_and_exit(&ctx);
     app.tick_autosave(Some(&ctx));
-    assert!(parked(&app, 0).core.tasks.saving.is_some(), "{}", app.status);
-    wait_for_background_saves(&mut app);
+    assert!(parked(&app, 0).state.calc.parked_pivot.as_ref().unwrap().has_pending_save());
+    finish_parked_formula_save(&mut app, &ctx);
     assert_deferred_formula_on_disk(&path);
     let first = &parked(&app, 0).core;
     assert!(!first.wb.dirty && !first.tasks.save_after_recalc && !first.tasks.manual_save_queued);
@@ -2404,7 +2438,6 @@ fn edits_made_while_disconnected_survive_the_rejoin_snapshot_and_reach_the_host(
     let net = b.net.as_ref().unwrap();
     net.inject_event_for_test(crate::net::NetEvent::Welcome {
         room_id: net.connected_room_id(),
-        generation: 0,
         peers: vec![(1, "甲".into(), 1)],
         delta_sync: false,
         clock: 0,
@@ -4397,7 +4430,6 @@ fn disconnected_guest_still_blocks_unsynced_table_creation() {
         .unwrap()
         .inject_event_for_test(crate::net::NetEvent::Welcome {
             room_id: guest.net.as_ref().unwrap().connected_room_id(),
-            generation: 0,
             peers: vec![(1, "宿主".into(), 0)],
             delta_sync: false,
             clock: 1,
@@ -6970,7 +7002,6 @@ fn multitab_p2_parked_pending_home_join_denied_or_disconnected_never_panics_or_h
             }
             "welcome" => fake_net.inject_event_for_test(net::NetEvent::Welcome {
                 room_id: fake_net.connected_room_id(),
-                generation: 0,
                 peers: vec![(9, "占位".into(), 0)],
                 delta_sync: false,
                 clock: 1,

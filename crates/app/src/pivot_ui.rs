@@ -543,6 +543,20 @@ pub(crate) struct BgModelPivotDone {
     before: PivotRefreshBefore,
 }
 
+/// Only the worker and its dependent commands travel with the document.
+/// Dialogs, drag state and other foreground UI always stay in the window.
+pub(crate) struct ParkedPivotRefresh {
+    running: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
+    queue: std::collections::VecDeque<QueuedPivotRefresh>,
+    save: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
+}
+
+impl ParkedPivotRefresh {
+    pub(crate) fn has_pending_save(&self) -> bool {
+        self.save.is_some()
+    }
+}
+
 struct QueuedPivotRefresh {
     document: u64,
     id: u64,
@@ -1755,8 +1769,122 @@ impl SheetApp {
         self.advance_pivot_refreshes(false);
     }
 
-    // A document being parked must carry a completed report (and its save request)
-    // with it. Normal GUI frames only poll the running worker.
+    /// A committed remote pivot patch supplies the full authoritative model
+    /// list. A local worker can have the same source revision and anchor yet
+    /// carry a superseded layout and an obsolete undo snapshot.
+    pub(crate) fn discard_superseded_pivot_refreshes(&mut self) {
+        if self.workspace.polling_parked_collab {
+            if let Some(job) = &mut self.doc.calc.parked_pivot {
+                if let Some(rx) = job.running.take() {
+                    crate::recalc_sched::dispose_large_value(rx);
+                }
+                job.queue.clear();
+                if job.save.is_none() {
+                    self.doc.calc.parked_pivot = None;
+                }
+            }
+        } else {
+            if let Some(rx) = self.pivot_ui.bg_rx.take() {
+                crate::recalc_sched::dispose_large_value(rx);
+            }
+            self.pivot_ui.queued_refreshes.clear();
+            self.pivot_ui.pending_undo_pivots_before = None;
+        }
+    }
+
+    pub(crate) fn park_pivot_refreshes(&mut self) {
+        if self.tasks.save_after_recalc {
+            self.pivot_ui.save_after_refresh.get_or_insert((self.doc_uid, false, None));
+            self.tasks.save_after_recalc = false;
+        }
+        if self.pivot_ui.bg_rx.is_some() || !self.pivot_ui.queued_refreshes.is_empty()
+            || self.pivot_ui.save_after_refresh.is_some()
+        {
+            self.doc.calc.parked_pivot = Some(Box::new(ParkedPivotRefresh {
+                running: self.pivot_ui.bg_rx.take(),
+                queue: std::mem::take(&mut self.pivot_ui.queued_refreshes),
+                save: self.pivot_ui.save_after_refresh.take(),
+            }));
+        }
+    }
+
+    pub(crate) fn restore_pivot_refreshes(&mut self) {
+        self.restore_parked_pivot_job();
+        // A foreground Ctrl+S can now satisfy the deferred request. Keep only
+        // one owner for it, without consuming a Save As or a signing choice.
+        if self.wb.dirty && self.pivot_ui.bg_rx.is_none() && self.pivot_ui.queued_refreshes.is_empty()
+            && matches!(&self.pivot_ui.save_after_refresh, Some((uid, false, None)) if *uid == self.doc_uid)
+        {
+            self.pivot_ui.save_after_refresh = None;
+            self.tasks.save_after_recalc = true;
+        }
+    }
+
+    fn restore_parked_pivot_job(&mut self) {
+        if let Some(job) = self.doc.calc.parked_pivot.take() {
+            self.pivot_ui.bg_rx = job.running;
+            self.pivot_ui.queued_refreshes = job.queue;
+            self.pivot_ui.save_after_refresh = job.save;
+        }
+    }
+
+    pub(crate) fn poll_parked_pivot_refreshes(&mut self, ctx: &egui::Context) {
+        for idx in 0..self.workspace.tabs.len() {
+            let crate::TabSlot::Parked(doc) = &self.workspace.tabs[idx] else { continue };
+            if doc.state.calc.parked_pivot.is_none() || doc.state.collab.in_snapshot { continue; }
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            let foreground = std::mem::take(&mut self.pivot_ui);
+            let activate = self.with_parked_doc_shielded(idx, |app| {
+                app.restore_parked_pivot_job();
+                // A save request may require a native dialog. Do not open a dialog
+                // or finish an edit on behalf of another tab in the temporary swap.
+                let save = app.pivot_ui.save_after_refresh.take();
+                app.poll_pivot_model_bg();
+                let mut activate = false;
+                if let Some((doc, dialog, certificate)) = save.filter(|s| s.0 == app.doc_uid) {
+                    let running = app.pivot_ui.bg_rx.is_some();
+                    let interactive = dialog || certificate.is_some()
+                        || app.wb.path.as_deref().is_none_or(|path| !sheetcore::xlsx::can_save_document_to(&app.wb, path))
+                        || app.wb.document_signature_source.is_some()
+                        || app.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
+                        || app.shared_source_requires_host() || app.is_delegated_collab_client();
+                    if !running && !interactive {
+                        app.poll_silent_recalc();
+                        app.start_silent_recalc(ctx);
+                    }
+                    if !running && !interactive && !crate::doc_io::save::active_calculation_in_flight(app) {
+                        crate::doc_io::save::save_committed(app, false, None);
+                        if app.tasks.saving.is_none() && !app.tasks.manual_save_queued
+                            && !app.tasks.save_after_recalc
+                        {
+                            app.set_notice(crate::NoticeBanner {
+                                level: crate::NoticeLevel::Error,
+                                title: "后台保存未开始".into(),
+                                detail: app.status.clone(),
+                                actions: Vec::new(),
+                                tag: Some("parked_save"),
+                                target_doc_uid: Some(doc),
+                            });
+                        }
+                    } else {
+                        app.pivot_ui.save_after_refresh = Some((doc, dialog, certificate));
+                        activate = !running && interactive;
+                    }
+                }
+                app.park_pivot_refreshes();
+                activate
+            });
+            self.pivot_ui = foreground;
+            if activate == Some(true) && self.editing.is_none() && !ctx.wants_keyboard_input() {
+                self.switch_tab(idx);
+                // The normal foreground poll handles this document's deferred dialog.
+                break;
+            }
+        }
+    }
+
+    // Replacing an entire document from a restore point still needs a barrier.
+    // Ordinary switches and opens transfer the receiver without waiting.
     pub(crate) fn finish_pivot_refreshes_before_park(&mut self) {
         while self.pivot_ui.bg_rx.is_some() { self.advance_pivot_refreshes(true); }
     }

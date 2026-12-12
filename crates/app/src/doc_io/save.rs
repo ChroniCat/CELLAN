@@ -17,6 +17,15 @@ use crate::{NoticeAction, NoticeBanner, NoticeLevel};
 
 use super::{DocIoHost, sheet_layout_revs, tabs};
 
+/// A successful save invalidates both the open-time digest and any delayed
+/// response from that reader. Reuse the save receipt, never reread the path.
+fn saved_base_hash(wb: &Workbook, biff: Option<&sheetcore::sync::Biff8SaveReceipt>) -> String {
+    biff.map(|receipt| receipt.new_source)
+        .or_else(|| wb.package_digest_for_current_path())
+        .map(hex::encode)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 pub(crate) fn receive_host_save(host: &mut impl DocIoHost, clock: u64) {
     receive_host_save_with_watermark(host, clock, None);
@@ -349,6 +358,12 @@ pub(crate) fn receive_host_save_with_watermark(
         {
             c.doc.collab.synced_names = None;
         }
+        // A delegated save can replace the disk file without giving this
+        // guest its new OOXML digest. Do not re-host under the old file hash.
+        c.tasks.base_hash_rx = None;
+        if c.wb.biff8_source.is_none() {
+            c.doc.collab.wb_base_hash.clear();
+        }
         c.wb.dirty = false;
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
         if was_waiting {
@@ -570,7 +585,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
     };
     let save_host_info = save_host(host);
     let deps_for_save = host.fresh_deps_for_worker();
-    host.flush_revision_writer();
+    let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
     H::prepare_audit_save_ctx(
         c.wb,
@@ -581,6 +596,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
         a.audit_keypair,
         c.doc.audit.rev.len(),
     );
+    c.tasks.revision_barrier = revision_barrier;
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -679,11 +695,12 @@ pub(super) fn start_csv_export(
         return Err(crate::i18n::pick("工作簿正在关闭，请先取消关闭再导出", "Cancel closing the workbook before exporting.").into());
     }
     let path = target.path().to_owned();
-    if other_paths.iter().chain(c.wb.path.iter()).chain(c.tasks.open_path.iter())
+    let protected: Vec<_> = other_paths.iter().chain(c.wb.path.iter()).chain(c.tasks.open_path.iter())
         .chain(c.tasks.saving.iter().map(|save| &save.target))
-        .any(|p| single_instance::same_file_path(p, &path))
-    {
-        return Err(crate::i18n::pick("目标文件正在工作簿中使用，请选择其他路径", "The destination is in use. Choose another file.").into());
+        .cloned().collect();
+    let in_use = crate::i18n::pick("目标文件正在工作簿中使用，请选择其他路径", "The destination is in use. Choose another file.");
+    if protected.contains(&path) {
+        return Err(in_use.into());
     }
     let session = c.net.as_ref().map(|n| n.session_id.clone());
     let snapshot = sheetcore::csv::CsvExportSnapshot::capture(
@@ -692,7 +709,12 @@ pub(super) fn start_csv_export(
     );
     let (tx, rx) = std::sync::mpsc::channel();
     crate::recalc_sched::save_worker_pool().submit(move || {
-        let result = if let Some(message) = check_save_host(target.path(), session.as_deref()) {
+        // Check aliases before any write. The approved target is the original
+        // selection, never a fresh digest read after waiting for this worker.
+        let probe = single_instance::PathComparison::new(target.path());
+        let result = if protected.iter().any(|p| probe.matches(p)) {
+            Err(in_use.to_owned())
+        } else if let Some(message) = check_save_host(target.path(), session.as_deref()) {
             Err(message)
         } else {
             snapshot.write_to_target(&target, delim, encoding, bom).map_err(|e| e.to_string())
@@ -863,7 +885,8 @@ pub(crate) fn start_document_save_to(
         _ => pick_save_path(wb, false)?.ok_or_else(|| "已取消保存".to_string())?,
     };
     let path = selection.path().to_owned();
-    if tasks.csv_export.as_ref().is_some_and(|job| single_instance::same_file_path(&job.target, &path)) {
+    let export_path = tasks.csv_export.as_ref().map(|job| job.target.clone());
+    if export_path.as_ref() == Some(&path) {
         return Err("此路径正在导出 CSV，请选择其他目标".into());
     }
     if !sheetcore::xlsx::can_save_document_to(wb, &path) {
@@ -909,10 +932,11 @@ pub(crate) fn start_document_save_to(
         Some(generation),
         certificate,
         move |target| {
-            if others
-                .iter()
-                .any(|p| single_instance::same_file_path(p, target))
-            {
+            let probe = single_instance::PathComparison::new(target);
+            if export_path.as_ref().is_some_and(|p| probe.matches(p)) {
+                return Some("此路径正在导出 CSV，请选择其他目标".into());
+            }
+            if others.iter().any(|p| probe.matches(p)) {
                 return Some(format!(
                     "{} 已由其他标签页打开或正在保存，请选择其他目标",
                     target.display()
@@ -1072,9 +1096,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             c.wb.load_incomplete = false;
                             clear_load_incomplete = true;
                         }
-                        if let Some(ref biff8) = biff8_receipt {
-                            c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
-                        }
+                        c.tasks.base_hash_rx = None;
+                        c.doc.collab.wb_base_hash = saved_base_hash(c.wb, biff8_receipt.as_ref());
                         if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
                             net.notify_saved_receipt_with_receipts(
                                 clock,
@@ -1212,6 +1235,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if applied {
                                 doc.state.calc.deps_built &= used_dirty_graph;
                             }
+                            if applied || !doc.core.tasks.needs_full {
+                                crate::recalc_sched::cancel_document_recalc(&mut doc.state.calc);
+                            }
                             doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
                         }
                         doc.title = path
@@ -1240,9 +1266,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     doc.state.load.notice = None;
                                 }
                             }
-                            if let Some(ref biff8) = biff8_receipt {
-                                doc.state.collab.wb_base_hash = hex::encode(biff8.new_source);
-                            }
+                            doc.core.tasks.base_hash_rx = None;
+                            doc.state.collab.wb_base_hash =
+                                saved_base_hash(&doc.core.wb, biff8_receipt.as_ref());
                             if let (Some(net), Some((clock, cursor))) =
                                 (doc.core.net.as_ref(), saved_host)
                             {
@@ -1360,10 +1386,14 @@ pub(crate) fn has_pending_save(host: &impl DocIoHost) -> bool {
     }
     let (c, _) = host.io_ref();
     c.tasks.saving.is_some() || c.tasks.csv_export.is_some()
+        || c.net.as_ref().is_some_and(|n| n.has_pending_host_writes())
         || c.workspace
             .tabs
             .iter()
-            .any(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some() || doc.core.tasks.csv_export.is_some()))
+            .any(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some()
+                || doc.core.tasks.csv_export.is_some()
+                || doc.core.net.as_ref().is_some_and(|n| n.has_pending_host_writes())
+                || doc.state.calc.parked_pivot.as_ref().is_some_and(|p| p.has_pending_save())))
 }
 
 pub(crate) fn guest_can_save_local_copy(host: &impl DocIoHost) -> bool {
@@ -1418,6 +1448,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     (*c.doc_uid, allowed)
                 }
                 TabSlot::Parked(doc) => {
+                    if doc.state.calc.parked_pivot.is_some() { continue; }
                     let allowed = match &doc.core.net {
                         Some(n) if n.hosting => {
                             doc.core.tasks.manual_save_queued
@@ -1471,7 +1502,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                         ctx,
                         is_editing,
                         last_typing,
-                        false,
+                        doc.state.calc.bg_recalc_rx.is_some(),
                     ),
                 };
                 (active, due)
@@ -1487,7 +1518,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         } else {
             None
         };
-        host.flush_revision_writer();
+        let revision_barrier = host.revision_barrier();
         let (c, a) = host.io_mut();
         let my_name = a.my_name.to_string();
         let mut kp_cache = a.audit_keypair.clone();
@@ -1533,6 +1564,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         if a.audit_keypair.is_none() && kp_cache.is_some() {
             *a.audit_keypair = kp_cache;
         }
+        tasks.revision_barrier = revision_barrier;
         tasks.automatic_history_save = !tasks.manual_save_queued;
         let save_result = start_document_save(
             wb,
@@ -1614,7 +1646,7 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
             || c.workspace.tabs.iter().any(|t| {
                 matches!(
                     t,
-                    TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()
+                    TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
                 )
             }));
     if !headless_exit && (dirty || pending_save || c.workspace.tab_close_confirm.is_some()) {
@@ -1738,7 +1770,7 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
                 c.workspace.tabs.iter().position(|tab| {
                     matches!(
                         tab,
-                        TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()
+                        TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
                     )
                 })
             };
@@ -1790,6 +1822,15 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     choose_path: bool,
 ) {
     let active_tab = host.io_mut().0.workspace.active_tab;
+    let (c, _) = host.io_ref();
+    if match c.workspace.tabs.get(idx) {
+        Some(TabSlot::Parked(doc)) => doc.state.calc.parked_pivot.is_some()
+            || doc.core.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
+        Some(TabSlot::Active) => c.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
+        None => true,
+    } {
+        return;
+    }
     if idx == active_tab && host.pivot_bg_running() {
         host.poll_pivot_model_bg();
         return;
@@ -2023,7 +2064,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     } else {
         None
     };
-    host.flush_revision_writer();
+    let revision_barrier = host.revision_barrier();
     let result = {
         let (c, a) = host.io_mut();
         let my_name = a.my_name.to_string();
@@ -2039,6 +2080,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     &mut kp_cache,
                     c.doc.audit.rev.len(),
                 );
+                c.tasks.revision_barrier = revision_barrier;
                 start_document_save(
                     c.wb,
                     c.tasks,
@@ -2061,6 +2103,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     doc.state.audit.rev.len(),
                 );
                 let parked_deps = fresh_parked_deps(doc);
+                doc.core.tasks.revision_barrier = revision_barrier;
                 start_document_save(
                     &mut doc.core.wb,
                     &mut doc.core.tasks,

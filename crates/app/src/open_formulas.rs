@@ -120,6 +120,7 @@ mod tests {
         let (aux_tx, results) = channel();
         let cfg = OpenAuxConfig {
             aux_tx,
+            revision_barrier: Default::default(),
             worker: None,
             path: None,
             my_pubkey: None,
@@ -130,6 +131,39 @@ mod tests {
         worker.submit(cfg, None).join().unwrap();
         assert!(results.try_recv().is_ok());
         assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn first_paint_precedes_revision_barrier_and_aux_loads_preceding_edits() {
+        let env = crate::test_env::TestEnv::new("open-revision-barrier");
+        let path = env.path("book.xlsx");
+        let (release, wait) = channel();
+        let (aux_tx, aux_rx) = channel();
+        let (tx, rx) = channel();
+        let cfg = OpenAuxConfig {
+            aux_tx,
+            revision_barrier: crate::RevisionBarrier(Some(wait)),
+            worker: None,
+            path: Some(path.clone()),
+            my_pubkey: None,
+            protected: false,
+            views_key: String::new(),
+            legacy_rev: false,
+        };
+        let worker = std::thread::spawn(move || {
+            finish_open_with_aux(&tx, Workbook::new_blank(), LoadDiag::default(), String::new(), Some(cfg));
+        });
+        let timeout = Duration::from_secs(10);
+        assert!(matches!(rx.recv_timeout(timeout), Ok(OpenMsg::Loaded(..))));
+        assert!(matches!(aux_rx.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout)));
+        let entry = sheetcore::revision::Entry::new("host", 1, "before open", "Sheet1");
+        sheetcore::revision::append_audit(&path, &entry).unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let aux = aux_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(aux.revisions.len(), 1);
+        assert_eq!(aux.revisions[0].label, "before open");
+        assert!(matches!(rx.recv_timeout(timeout), Ok(OpenMsg::DepsReady(..))));
     }
 
     #[test]
@@ -180,6 +214,7 @@ mod tests {
 
 pub(super) struct OpenAuxConfig {
     pub aux_tx: Sender<OpenAuxData>,
+    pub revision_barrier: crate::RevisionBarrier,
     pub worker: Option<OpenIoWorker>,
     pub path: Option<PathBuf>,
     pub my_pubkey: Option<String>,
@@ -237,6 +272,8 @@ fn run_open_aux(cfg: OpenAuxConfig, wb_aux: Option<Workbook>) {
         crate::recent::load()
     });
     let revisions = if !cfg.protected {
+        // Parsing, first paint and audit verification may overlap the log writer.
+        cfg.revision_barrier.wait();
         cfg.path
             .as_deref()
             .map(|p| {

@@ -48,6 +48,7 @@ pub(super) fn finish_shift_snapshot(
     pending: &ShiftPending,
     room_tx_pending: &RoomTxPending,
     got_receipt: bool,
+    done: NetEvent,
 ) {
     if !got_receipt {
         let had_shift = lock_unpoison(pending).take().is_some();
@@ -60,7 +61,7 @@ pub(super) fn finish_shift_snapshot(
             }));
         }
     }
-    let _ = events.send(NetEvent::SnapshotDone);
+    let _ = events.send(done);
 }
 
 type Stamp = (CellShiftPhase, u64, u64);

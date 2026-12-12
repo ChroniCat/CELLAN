@@ -57,20 +57,57 @@ pub fn normalize_forward_path(path: PathBuf) -> PathBuf {
 
 /// 比较两个路径是否指向同一个本地文件（优先 canonicalize，Windows 回退忽略大小写比对）
 pub fn same_file_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    PathComparison::new(b).matches(a)
+}
+
+// Resolve the requested file at most once per operation, never cache a network
+// path across requests: a symlink or the share behind it may have changed.
+pub(crate) struct PathComparison<'a> {
+    requested: &'a Path,
+    canonical: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PATH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn canonical_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    PATH_LOOKUPS.with(|count| count.set(count.get() + 1));
+    std::fs::canonicalize(path).ok()
+}
+
+impl<'a> PathComparison<'a> {
+    pub(crate) fn new(requested: &'a Path) -> Self {
+        Self { requested, canonical: std::cell::OnceCell::new() }
     }
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        if path == self.requested {
+            return true;
+        }
+        if let Some(requested) = self.canonical.get_or_init(|| canonical_path(self.requested))
+            && let Some(candidate) = canonical_path(path)
+        {
+            return requested == &candidate;
+        }
+        cfg!(windows) && path.to_string_lossy().eq_ignore_ascii_case(&self.requested.to_string_lossy())
     }
-    #[cfg(windows)]
-    {
-        return a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy());
-    }
-    #[cfg(not(windows))]
-    false
+}
+
+fn accept_forward(state: &Mutex<InstanceState>, path: &Path) -> (bool, Option<eframe::egui::Context>) {
+    let (files, wake) = {
+        let Ok(st) = state.lock() else { return (false, None) };
+        if st.accept_new_tab || st.open_files.iter().any(|p| p == path) {
+            return (true, st.wake_ctx.clone());
+        }
+        (st.open_files.clone(), st.wake_ctx.clone())
+    };
+    // The GUI also locks InstanceState to publish tab changes. Never hold that
+    // lock during filesystem access, even while refusing new tabs on shutdown.
+    let probe = PathComparison::new(path);
+    (files.iter().any(|p| probe.matches(p)), wake)
 }
 
 fn spawn_listener(listener: TcpListener, state: Arc<Mutex<InstanceState>>) -> Role {
@@ -99,14 +136,7 @@ fn spawn_listener(listener: TcpListener, state: Arc<Mutex<InstanceState>>) -> Ro
                     let path = PathBuf::from(trimmed);
                     // 直接在后台线程比对并判定：界面最小化/被遮挡时不重绘，
                     // 不能等 UI 线程回复再决定，否则发送方会超时
-                    let (accept, wake) = state
-                        .lock()
-                        .map(|st| {
-                            let already_open =
-                                st.open_files.iter().any(|p| same_file_path(p, &path));
-                            (already_open || st.accept_new_tab, st.wake_ctx.clone())
-                        })
-                        .unwrap_or((false, None));
+                    let (accept, wake) = accept_forward(&state, &path);
                     // The GUI receiver may have been dropped while an old
                     // clipboard owner finishes in the background.
                     let accept = accept && tx.send(path).is_ok();
@@ -254,6 +284,30 @@ pub fn set_default(exe: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_path_handoff_and_candidate_scan_bound_filesystem_lookups() {
+        let env = crate::test_env::TestEnv::new("shared-path-handoff");
+        let book = env.path("book.xlsx");
+        let other = env.path("other.xlsx");
+        std::fs::write(&book, b"one").unwrap();
+        std::fs::write(&other, b"two").unwrap();
+        let alias = env.path("dir").join("..").join("book.xlsx");
+        std::fs::create_dir_all(env.path("dir")).unwrap();
+        let state = Mutex::new(InstanceState {
+            open_files: vec![other, book.clone()],
+            accept_new_tab: true,
+            wake_ctx: None,
+        });
+        PATH_LOOKUPS.with(|n| n.set(0));
+        assert!(accept_forward(&state, &alias).0);
+        state.lock().unwrap().accept_new_tab = false;
+        assert!(accept_forward(&state, &book).0);
+        assert_eq!(PATH_LOOKUPS.with(|n| n.get()), 0);
+        assert!(accept_forward(&state, &alias).0);
+        assert_eq!(PATH_LOOKUPS.with(|n| n.get()), 3, "one request and two candidates");
+        assert!(!accept_forward(&state, &env.path("not-open.xlsx")).0);
+    }
 
     fn reserve_loopback_port() -> u16 {
         let sock = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");

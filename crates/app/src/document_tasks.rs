@@ -336,6 +336,8 @@ pub(crate) struct DocumentTasks {
     /// A former guest must not automatically overwrite a shared workbook.
     pub autosave_after_detach: Option<bool>,
     pub saving: Option<PendingSave>,
+    /// Ordered after the edits represented by the next user-document save.
+    pub(crate) revision_barrier: crate::RevisionBarrier,
     /// Set only by a user-document save, never for temporary exports or recovery snapshots.
     pub history_root: Option<PathBuf>,
     pub automatic_history_save: bool,
@@ -350,6 +352,9 @@ pub(crate) struct DocumentTasks {
     pub open_label: Option<String>,
     pub open_started: Option<Instant>,
     pub open_path: Option<PathBuf>,
+    pub(crate) pending_duplicate_owner: Option<PathBuf>,
+    /// Waiting for the open password on this tab. Only the error text is retained.
+    pub(crate) pending_open_password: Option<String>,
     pub open_ctrl: Option<OpenControl>,
     /// 后台加载/手动重算发起时各表的 cell_revision 快照（纯格式变更不丢弃结果）
     pub open_recalc_revs: Vec<u64>,
@@ -489,11 +494,23 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-fn sheet_calc_is_self_contained(sheet: &sheetcore::Sheet, other_sheets_have_tables: bool) -> bool {
+// One allowance per result, shared across sheets. A normal incremental recalculation
+// visits only forked 256-row column slabs, even on sheets with millions of formulas.
+const PARTIAL_CACHE_CELL_LIMIT: usize = 16_384;
+
+fn sheet_calc_is_self_contained(
+    sheet: &sheetcore::Sheet,
+    other_sheets_have_tables: bool,
+    remaining: &mut usize,
+) -> bool {
     if !sheet.has_formulas() {
         return true;
     }
     for (_, cell) in sheet.formula_cells() {
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
         let Some(f) = cell.formula.as_deref() else { continue };
         if f.contains('!')
             || (other_sheets_have_tables && f.contains('['))
@@ -525,7 +542,7 @@ pub(crate) enum ApplyOutcome {
     /// (including untouched cross-sheet formulas) was safely adopted; only `concurrent_edits`
     /// and their dependents remain dirty.
     PartialUntaintedAdopted,
-    /// Concurrent edits tainted too many cells to diff synchronously on the UI thread, while
+    /// A dependency query or cache comparison exceeded the synchronous UI work budget, while
     /// workbook invariants and the dependency graph remained valid; an incremental background
     /// job can retry with merged seeds without downgrading to a full-workbook recalculation.
     NeedsIncrementalRetry,
@@ -687,6 +704,9 @@ impl CalculatedSnapshot {
             && !d.requires_full_recalc()
         {
             const UI_TAINTED_CLOSURE_LIMIT: usize = 16_384;
+            if concurrent_edits.len() > UI_TAINTED_CLOSURE_LIMIT {
+                return ApplyOutcome::NeedsIncrementalRetry;
+            }
             match d.edit_closure_limited(concurrent_edits, UI_TAINTED_CLOSURE_LIMIT) {
                 Some(mut tainted) => {
                     tainted.extend(concurrent_edits.iter().copied());
@@ -696,21 +716,19 @@ impl CalculatedSnapshot {
                             *slot = true;
                         }
                     }
-                    Some(Ok((tainted, tainted_sheets)))
+                    Some((tainted, tainted_sheets))
                 }
-                None => Some(Err(())),
+                None => return ApplyOutcome::NeedsIncrementalRetry,
             }
         } else {
             None
         };
-        let untainted_sheets: Option<&[bool]> = match &partial_plan {
-            Some(Ok((_, ts))) => Some(ts.as_slice()),
-            _ => None,
-        };
+        let untainted_sheets = partial_plan.as_ref().map(|(_, ts)| ts.as_slice());
         // 1) Adopt completely untouched sheets (either self-contained, or untainted by the
         //    concurrent-edit closure — including cross-sheet refs, defined names and spills!)
         let mut adopted_full = vec![false; live.sheets.len()];
         let allow_self_contained = live.names.is_empty() && !live.calc_iterate;
+        let mut remaining = PARTIAL_CACHE_CELL_LIMIT;
         if allow_self_contained || untainted_sheets.is_some() {
             let table_sheet_count = if allow_self_contained {
                 live.sheets.iter().filter(|s| !s.tables.is_empty()).count()
@@ -737,7 +755,7 @@ impl CalculatedSnapshot {
                         } else {
                             table_sheet_count > 1
                         };
-                        sheet_calc_is_self_contained(sheet, other_sheets_have_tables)
+                        sheet_calc_is_self_contained(sheet, other_sheets_have_tables, &mut remaining)
                     }
                 };
                 if can_take {
@@ -748,11 +766,10 @@ impl CalculatedSnapshot {
             }
         }
         // 2) Partial cell-level adoption across remaining sheets outside the tainted closure.
-        if let Some(plan) = partial_plan {
-            let Ok((tainted, _)) = plan else {
-                return ApplyOutcome::NeedsIncrementalRetry;
-            };
-            let mut all_covered = true;
+        if let Some((tainted, _)) = partial_plan {
+            // Collect first, so a late overflow cannot leave a half-applied cache on
+            // a sheet that is still changing. Whole-sheet adoptions above are independent.
+            let mut updates = Vec::new();
             let mut total_reseeds: Vec<(usize, u32, u32)> = Vec::new();
             for (si, (sheet, result)) in live
                 .sheets
@@ -764,23 +781,27 @@ impl CalculatedSnapshot {
                     continue;
                 }
                 if sheet.cell_version() == result.cell_version()
-                    && sheet.spill_shapes == result.spill_shapes
-                    && sheet.spilled == result.spilled
+                    && sheet.spill_shapes.ptr_eq(&result.spill_shapes)
+                    && sheet.spilled.ptr_eq(&result.spilled)
                 {
                     live.calc_pending_sheets.remove(&si);
                     continue;
                 }
                 let mut reseeded: Vec<(usize, u32, u32)> = Vec::new();
                 if !result.spill_shapes.is_empty() || !sheet.spill_shapes.is_empty() {
-                    if !Self::collect_spill_reseeds(si, sheet, result, &tainted, &mut reseeded) {
-                        all_covered = false;
-                        continue;
+                    if let Err(outcome) = Self::collect_spill_reseeds(
+                        si, sheet, result, &tainted, &mut reseeded, &mut remaining,
+                    ) {
+                        return outcome;
                     }
                 }
                 let reseeded_set: std::collections::HashSet<(usize, u32, u32)> =
                     reseeded.iter().copied().collect();
-                let mut updates: Vec<(u32, u32, sheetcore::Value)> = Vec::new();
-                for (cref, calc_cell) in result.formula_cells() {
+                for (cref, calc_cell) in result.formula_cache_candidates(sheet) {
+                    if remaining == 0 {
+                        return ApplyOutcome::NeedsIncrementalRetry;
+                    }
+                    remaining -= 1;
                     let key = (si, cref.row, cref.col);
                     if tainted.contains(&key) || reseeded_set.contains(&key) {
                         continue;
@@ -789,20 +810,18 @@ impl CalculatedSnapshot {
                         && live_cell.formula == calc_cell.formula
                         && live_cell.value != calc_cell.value
                     {
-                        updates.push((cref.row, cref.col, calc_cell.value.clone()));
+                        updates.push((key, calc_cell.value.clone()));
                     }
-                }
-                for (r, c, val) in updates {
-                    sheet.set_formula_cache(r, c, val);
                 }
                 total_reseeds.extend(reseeded);
             }
-            if all_covered {
-                if !total_reseeds.is_empty() {
-                    PARTIAL_SPILL_RESEEDS.with(|slot| *slot.borrow_mut() = total_reseeds);
-                }
-                return ApplyOutcome::PartialUntaintedAdopted;
+            for ((si, r, c), val) in updates {
+                live.sheets[si].set_formula_cache(r, c, val);
             }
+            if !total_reseeds.is_empty() {
+                PARTIAL_SPILL_RESEEDS.with(|slot| *slot.borrow_mut() = total_reseeds);
+            }
+            return ApplyOutcome::PartialUntaintedAdopted;
         }
         ApplyOutcome::NeedsFullRecalc
     }
@@ -816,13 +835,17 @@ impl CalculatedSnapshot {
         result: &sheetcore::Sheet,
         tainted: &std::collections::HashSet<(usize, u32, u32)>,
         out: &mut Vec<(usize, u32, u32)>,
-    ) -> bool {
-        // Comparing a spill is O(area). Beyond this budget a background pass is cheaper.
-        const MAX_COMPARED_SPILL_CELLS: u64 = 1 << 20;
-        if live.spill_shapes != result.spill_shapes {
-            return false;
+        remaining: &mut usize,
+    ) -> Result<(), ApplyOutcome> {
+        if live.spill_shapes.len() != result.spill_shapes.len() {
+            return Err(ApplyOutcome::NeedsFullRecalc);
         }
-        let mut budget = MAX_COMPARED_SPILL_CELLS;
+        if result.spill_shapes.len() > *remaining {
+            return Err(ApplyOutcome::NeedsIncrementalRetry);
+        }
+        if live.spill_shapes != result.spill_shapes {
+            return Err(ApplyOutcome::NeedsFullRecalc);
+        }
         for (anchor, &(rows, cols)) in &result.spill_shapes {
             let key = (si, anchor.row, anchor.col);
             if tainted.contains(&key) {
@@ -831,10 +854,10 @@ impl CalculatedSnapshot {
             }
             let (rows, cols) = (rows.max(1), cols.max(1));
             let area = u64::from(rows) * u64::from(cols);
-            if area > budget {
-                return false;
+            if area > *remaining as u64 {
+                return Err(ApplyOutcome::NeedsIncrementalRetry);
             }
-            budget -= area;
+            *remaining -= area as usize;
             let differs = (0..rows).any(|dr| {
                 (0..cols).any(|dc| {
                     let (r, c) = (anchor.row.saturating_add(dr), anchor.col.saturating_add(dc));
@@ -845,7 +868,7 @@ impl CalculatedSnapshot {
                 out.push(key);
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -1350,6 +1373,7 @@ impl DocumentTasks {
             .map(|c| c.keypair.pubkey_hex.clone());
         let touch_recent_on_save = snapshot.path.as_deref() != Some(target.as_path());
         let history_root = self.history_root.take();
+        let revision_barrier = std::mem::take(&mut self.revision_barrier);
         let automatic_history_save = self.automatic_history_save;
         let (history_tx, history_rx) = mpsc::channel();
         self.history_warning = Some(history_rx);
@@ -1368,6 +1392,7 @@ impl DocumentTasks {
                 Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
                 Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
             };
+            revision_barrier.wait();
             // A missing original has no package to inherit on Save As.
             let template_path = snapshot.path.take().filter(|p| p.exists());
             snapshot.path = template_path.clone();
@@ -1851,6 +1876,14 @@ impl DocumentTasks {
                                 SaveCalcAdoption::PartialAdopted
                             }
                             _ => {
+                                if outcome == ApplyOutcome::NeedsIncrementalRetry {
+                                    // The save finished for the captured generation only. Retain
+                                    // its pending seeds as well as edits made during the save.
+                                    self.needs_full |= !pending.used_dirty_graph
+                                        || self.dirty_recalc_seeds.is_empty();
+                                    self.dirty_recalc_seeds.extend(concurrent_edits);
+                                    wb.calc_pending = true;
+                                }
                                 if any_sheet_updated {
                                     SaveCalcAdoption::PartialAdopted
                                 } else {
@@ -2070,9 +2103,213 @@ pub(crate) fn humanize_save_error_text(raw: &str) -> String {
 mod tests;
 
 #[cfg(test)]
+mod revision_barrier_tests {
+    use super::*;
+    use crate::{RevisionBarrier, RevisionLogWriter, test_env::TestEnv};
+    use sheetcore::revision::{self, Entry};
+
+    #[test]
+    fn unclaimed_and_cancelled_barriers_preserve_log_order_rotation_and_drop() {
+        let env = TestEnv::new("revision-barrier-order");
+        let path = env.path("document.xlsx");
+        let log = revision::audit_log_path(&path);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::File::create(&log).unwrap().set_len(8 * 1024 * 1024).unwrap();
+        let mut writer = RevisionLogWriter::default();
+        let entry = |label| Entry::new("host", 1, label, "Sheet1");
+        writer.enqueue(path.clone(), entry("first"), false);
+        let unclaimed = writer.barrier();
+        drop(writer.barrier());
+        writer.enqueue(path.clone(), entry("second"), false);
+        let caught_up = writer.barrier().0.unwrap().recv_timeout(Duration::from_secs(10));
+        drop(unclaimed);
+        caught_up.unwrap();
+        assert!(log.with_extension("jsonl.old").is_file());
+        assert_eq!(revision::load_audit(&path, 500).len(), 2);
+        writer.enqueue(path.clone(), entry("last"), false);
+        writer.enqueue(path.clone(), entry("legacy"), true);
+        drop(writer);
+        let entries = revision::load_audit(&path, 500);
+        let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["first", "second", "last"]);
+        assert_eq!(revision::load(&path, 200)[0].label, "legacy");
+    }
+
+    #[test]
+    fn failed_append_is_reported_even_after_barrier_is_abandoned() {
+        let env = TestEnv::new("revision-barrier-failure");
+        let bad = env.path("blocked.xlsx");
+        std::fs::create_dir_all(revision::audit_log_path(&bad)).unwrap();
+        let good = env.path("ok.xlsx");
+        let mut writer = RevisionLogWriter::default();
+        let entry = Entry::new("host", 1, "attempt", "Sheet1");
+        writer.enqueue(bad, entry.clone(), false);
+        drop(writer.barrier());
+        writer.enqueue(good.clone(), entry, false);
+        writer.barrier().0.unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(writer.take_write_failures(), 1);
+        assert_eq!(writer.take_write_failures(), 0);
+        assert_eq!(revision::load_audit(&good, 500).len(), 1);
+    }
+
+    #[test]
+    fn save_worker_waits_for_revision_barrier_and_preserves_save_errors() {
+        let env = TestEnv::new("revision-barrier-save");
+        let path = env.path("book.xlsx");
+        let mut wb = Workbook::new_blank();
+        let mut tasks = DocumentTasks::default();
+        let (release, wait) = mpsc::channel();
+        let (checked, checks) = mpsc::channel();
+        tasks.revision_barrier = RevisionBarrier(Some(wait));
+        // A test timeout releases the worker even if a future regression waits on the caller.
+        let (resume, gate) = mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let resumed = gate.recv_timeout(Duration::from_secs(10)).is_ok();
+            let _ = release.send(());
+            resumed
+        });
+        tasks.start_save_checked(&mut wb, path.clone(), None, None, None, move |_| {
+            checked.send(()).unwrap();
+            Some("target rejected".to_string())
+        });
+        assert!(tasks.saving.is_some());
+        assert!(tasks.revision_barrier.0.is_none());
+        assert_eq!(checks.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(tasks.poll_save(&mut wb).is_none());
+        resume.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        checks.recv_timeout(Duration::from_secs(10)).unwrap();
+        let started = Instant::now();
+        loop {
+            if let Some(result) = tasks.poll_save(&mut wb) {
+                assert_eq!(result.unwrap_err(), "target rejected");
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wb.dirty);
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
 mod partial_calc_tests {
     use super::*;
     use sheetcore::model::{Cell, Sheet, Value};
+
+    #[test]
+    fn concurrent_recalc_checks_only_forked_formula_slabs() {
+        let _env = crate::test_env::TestEnv::new("concurrent-recalc-forked-slabs");
+        let mut wb = Workbook::new_blank();
+        let constant = Cell { value: Value::Number(1.0), formula: Some("=1".into()) };
+        for row in 0..100_000 {
+            wb.sheets[0].set(row, 1, constant.clone());
+        }
+        // One worker change in B, plus a concurrent user edit to A on the same page.
+        wb.sheets[0].set(500, 1, Cell { value: Value::Empty, formula: Some("=2".into()) });
+        wb.sheets[0].set(500, 2, Cell { value: Value::Empty, formula: Some("=A501+1".into()) });
+        let deps = sheetcore::formula::deps::Deps::build(&wb);
+        let revisions = vec![wb.sheets[0].cell_revision()];
+        let mut worker = wb.clone();
+        assert_eq!(worker.sheets[0].formula_cache_candidates(&wb.sheets[0]).count(), 0);
+        worker.sheets[0].set_formula_cache(500, 1, Value::Number(2.0));
+        worker.sheets[0].set_formula_cache(500, 2, Value::Number(1.0));
+        wb.sheets[0].set(500, 0, Cell { value: Value::Number(42.0), formula: None });
+        // Replacing a formula by a literal in a worker-modified slab must survive.
+        wb.sheets[0].set(501, 1, Cell { value: Value::Number(88.0), formula: None });
+        let candidates = worker.sheets[0].formula_cache_candidates(&wb.sheets[0]).count();
+        assert_eq!(candidates, 257, "one 256-row slab and one dependent");
+        let start = Instant::now();
+        let outcome = CalculatedSnapshot { revisions, workbook: Box::new(worker) }
+            .apply_with_deps_and_edits(&mut wb, Some(&deps), &[(0, 500, 0), (0, 501, 1)]);
+        eprintln!("partial recalc: 100001 formulas, {candidates} candidates, {:?}", start.elapsed());
+        assert_eq!(outcome, ApplyOutcome::PartialUntaintedAdopted);
+        assert_eq!(wb.sheets[0].value(500, 1), Value::Number(2.0));
+        assert_eq!(wb.sheets[0].value(500, 2), Value::Empty);
+        assert_eq!(wb.sheets[0].value(501, 1), Value::Number(88.0));
+        assert!(wb.sheets[0].get(501, 1).unwrap().formula.is_none());
+    }
+
+    #[test]
+    fn concurrent_recalc_budget_defers_atomically_and_preserves_inputs() {
+        let _env = crate::test_env::TestEnv::new("concurrent-recalc-budget");
+        let limit = PARTIAL_CACHE_CELL_LIMIT as u32;
+        for count in [limit - 1, limit, limit + 1] {
+            let mut wb = Workbook::new_blank();
+            let constant = Cell { value: Value::Empty, formula: Some("=7".into()) };
+            for row in 0..count {
+                wb.sheets[0].set(row, 1, constant.clone());
+            }
+            let revisions = vec![wb.sheets[0].cell_revision()];
+            let mut worker = wb.clone();
+            for row in 0..count {
+                worker.sheets[0].set_formula_cache(row, 1, Value::Number(7.0));
+            }
+            let deps = sheetcore::formula::deps::Deps::empty();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+            let before = wb.sheets[0].cell_revision();
+            let outcome = CalculatedSnapshot { revisions, workbook: Box::new(worker) }
+                .apply_with_deps_and_edits(&mut wb, Some(&deps), &[(0, 0, 0)]);
+            if count <= limit {
+                assert_eq!(outcome, ApplyOutcome::PartialUntaintedAdopted);
+                assert_eq!(wb.sheets[0].value(count - 1, 1), Value::Number(7.0));
+            } else {
+                assert_eq!(outcome, ApplyOutcome::NeedsIncrementalRetry);
+                assert_eq!(wb.sheets[0].cell_revision(), before);
+                assert_eq!(wb.sheets[0].value(0, 1), Value::Empty);
+                assert!(take_partial_spill_reseeds().is_empty());
+            }
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Number(99.0));
+        }
+    }
+
+    #[test]
+    fn save_over_budget_keeps_original_and_concurrent_dirty_seeds() {
+        let env = crate::test_env::TestEnv::new("save-recalc-budget");
+        let path = env.path("budget.xlsx");
+        let mut wb = Workbook::new_blank();
+        let last = PARTIAL_CACHE_CELL_LIMIT as u32;
+        let number = |v| Cell { value: Value::Number(v), formula: None };
+        wb.sheets[0].set(0, 0, number(2.0));
+        wb.sheets[0].set(0, 2, number(4.0));
+        let formula = Cell { value: Value::Number(0.0), formula: Some("=$A$1+1".into()) };
+        for row in 0..=last {
+            wb.sheets[0].set(row, 1, formula.clone());
+        }
+        wb.sheets[0].set(0, 3, Cell { value: Value::Number(40.0), formula: Some("=C1*10".into()) });
+        let deps = std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&wb));
+        let mut tasks = DocumentTasks::default();
+        tasks.dirty_recalc_seeds.insert((0, 0, 0));
+        tasks.start_save_checked(&mut wb, path.clone(), Some(deps.clone()), None, None, |_| None);
+        assert!(tasks.save_recalculating);
+        wb.sheets[0].set(0, 2, number(7.0));
+        wb.dirty = true;
+        tasks.save_concurrent_edits.push((0, 0, 2));
+        tasks.save_tracked_revs[0] = wb.sheets[0].cell_revision();
+        let start = Instant::now();
+        tasks.save_poll_deps = Some(deps.clone());
+        loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                assert_eq!(res.unwrap(), (path.clone(), false));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wb.dirty && wb.calc_pending);
+        assert!(!tasks.needs_full);
+        let seeds: Vec<_> = tasks.dirty_recalc_seeds.iter().copied().collect();
+        assert_eq!(seeds, vec![(0, 0, 0), (0, 0, 2)]);
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(7.0));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(0.0));
+        sheetcore::formula::recalc_dirty(&mut wb, &deps, &seeds);
+        assert_eq!(wb.sheets[0].value(last, 1), Value::Number(3.0));
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Number(70.0));
+        let saved = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(saved.sheets[0].value(0, 2), Value::Number(4.0));
+        assert_eq!(saved.sheets[0].value(last, 1), Value::Number(3.0));
+    }
 
     #[test]
     fn partial_calc_preserves_untouched_self_contained_sheets_and_skips_cross_sheet_refs() {

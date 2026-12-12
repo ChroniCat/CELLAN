@@ -54,6 +54,7 @@ pub(crate) struct RecalcSchedCtx<'a> {
 
 /// 公式重算调度对应用宿主的窄回调门面。
 pub(crate) trait RecalcSchedHost {
+    fn processing_parked_book(&self) -> bool { false }
     fn ctx_mut(&mut self) -> RecalcSchedCtx<'_>;
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
@@ -109,10 +110,29 @@ impl Drop for CollectHeapOnDrop {
     }
 }
 
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
 struct WorkerPoolState {
-    queue: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    queue: VecDeque<Job>,
+    parked: VecDeque<Job>,
+    foreground_streak: u8,
     spawned: usize,
     idle: usize,
+}
+
+impl WorkerPoolState {
+    // Prioritize the visible workbook without starving queued hidden tabs.
+    // Save and housekeeping jobs still use their own FIFO pools.
+    fn next_job(&mut self) -> Option<Job> {
+        if !self.parked.is_empty() && (self.queue.is_empty() || self.foreground_streak >= 3) {
+            self.foreground_streak = 0;
+            self.parked.pop_front()
+        } else {
+            self.foreground_streak = if self.parked.is_empty() { 0 } else { self.foreground_streak + 1 };
+            self.queue.pop_front()
+        }
+    }
 }
 
 /// Reusable persistent OS worker pool for heavy workbook I/O, saving, recalculation,
@@ -141,21 +161,22 @@ impl WorkerPool {
             stack_size,
             below_normal,
             shared: Arc::new((
-                std::sync::Mutex::new(WorkerPoolState {
-                    queue: VecDeque::new(),
-                    spawned: 0,
-                    idle: 0,
-                }),
+                std::sync::Mutex::new(WorkerPoolState::default()),
                 std::sync::Condvar::new(),
             )),
         }
     }
 
     pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        self.submit_for_book(false, job)
+    }
+
+    fn submit_for_book(&self, parked: bool, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         let (lock, cvar) = &*self.shared;
         let spawn_idx = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.queue.push_back(Box::new(job));
+            let queue = if parked { &mut state.parked } else { &mut state.queue };
+            queue.push_back(Box::new(job));
             if state.idle == 0 && state.spawned < self.max_workers {
                 let idx = state.spawned;
                 state.spawned += 1;
@@ -181,7 +202,7 @@ impl WorkerPool {
                     let next_job = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = state.queue.pop_front() {
+                            if let Some(job) = state.next_job() {
                                 break job;
                             }
                             state.idle += 1;
@@ -199,7 +220,8 @@ impl WorkerPool {
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.spawned = state.spawned.saturating_sub(1);
                 if state.spawned == 0 {
-                    let _ = state.queue.pop_back();
+                    let queue = if parked { &mut state.parked } else { &mut state.queue };
+                    let _ = queue.pop_back();
                     return Err(err);
                 }
                 cvar.notify_one();
@@ -211,7 +233,10 @@ impl WorkerPool {
 
 pub(crate) fn calc_worker_pool() -> &'static WorkerPool {
     static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| WorkerPool::new("workbook-calculation", 4, 16 * 1024 * 1024, false))
+    POOL.get_or_init(|| {
+        let cpu = std::thread::available_parallelism().map_or(4, usize::from);
+        WorkerPool::new("workbook-calculation", cpu.saturating_sub(1).clamp(1, 4), 16 * 1024 * 1024, false)
+    })
 }
 
 pub(crate) fn save_worker_pool() -> &'static WorkerPool {
@@ -524,6 +549,7 @@ pub(crate) fn recalc_async(host: &mut impl RecalcSchedHost, sheet: Option<usize>
 // ============================================================================
 
 pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
+    let parked = host.processing_parked_book();
     let ctx = host.ctx_mut();
     let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
     if total_cells <= 1_200 {
@@ -563,7 +589,7 @@ pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
         let (tx, rx) = std::sync::mpsc::channel();
         ctx.calc.bg_deps_rx = Some(rx);
         // Interactive edits wait for this graph; never starve it at below-normal priority.
-        let _ = calc_worker_pool().submit(move || {
+        let _ = calc_worker_pool().submit_for_book(parked, move || {
             let deps = Deps::build(&sk);
             let _ = tx.send((uid, epoch, generation, Box::new(deps)));
         });
@@ -758,11 +784,14 @@ pub(crate) fn flush_pending_dep_updates(host: &mut impl RecalcSchedHost) -> bool
 }
 
 pub(crate) fn cancel_silent_recalc(host: &mut impl RecalcSchedHost) {
-    let ctx = host.ctx_mut();
-    if let Some(c) = ctx.calc.bg_recalc_cancel.take() {
+    cancel_document_recalc(host.ctx_mut().calc);
+}
+
+pub(crate) fn cancel_document_recalc(calc: &mut DocCalcState) {
+    if let Some(c) = calc.bg_recalc_cancel.take() {
         c.store(true, Ordering::Relaxed);
     }
-    if let Some(rx) = ctx.calc.bg_recalc_rx.take()
+    if let Some(rx) = calc.bg_recalc_rx.take()
         && let Ok((_, _, _, calculated, deps)) = rx.try_recv()
     {
         drop(calculated);
@@ -793,6 +822,7 @@ fn active_viewport_hint(ctx: &RecalcSchedCtx<'_>) -> Option<(usize, u32, u32, u3
 }
 
 pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
+    if host.ctx_mut().in_snapshot { return; }
     let _ = flush_pending_dep_updates(host);
     {
         let ctx = host.ctx_mut();
@@ -1053,7 +1083,11 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
 
     match followup {
         RecalcFollowup::None => {}
-        RecalcFollowup::AiRecalculated(g) => host.ai_recalculated(g),
+        RecalcFollowup::AiRecalculated(g) => {
+            if !host.processing_parked_book() {
+                host.ai_recalculated(g);
+            }
+        }
         RecalcFollowup::SpawnWorker(wake) => spawn_silent_recalc_worker(host, wake),
         RecalcFollowup::RequestFullBg => request_silent_bg_recalc(host),
     }
@@ -1070,6 +1104,7 @@ pub(crate) fn spawn_silent_recalc_worker(
     host: &mut impl RecalcSchedHost,
     wake: Option<egui::Context>,
 ) {
+    let parked = host.processing_parked_book();
     let ctx = host.ctx_mut();
     ctx.calc.bg_recalc_concurrent_edits.clear();
     ctx.calc.bg_recalc_first_dirty = None;
@@ -1104,7 +1139,7 @@ pub(crate) fn spawn_silent_recalc_worker(
     ctx.calc.bg_recalc_rx = Some(rx);
     // User edits are waiting for this result (and a close/save may wait for it too), so run
     // it on the normal-priority calculation pool rather than the below-normal housekeeping pool.
-    let _ = calc_worker_pool().submit(move || {
+    let _ = calc_worker_pool().submit_for_book(parked, move || {
         let mut wb2 = wb_now;
         let rebuilt = if let Some((deps, seeds)) = incremental {
             if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
@@ -1167,6 +1202,7 @@ pub(crate) fn spawn_silent_recalc_worker(
 pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &egui::Context) {
     let (should_spawn, needs_flush_check, repaint_wait) = {
         let ctx = host.ctx_mut();
+        if ctx.in_snapshot { return; }
         ctx.calc.bg_recalc_wake = Some(egui_ctx.clone());
         // The open worker owns the first calculation. Edits made meanwhile remain pending.
         if ctx.tasks.open_path.is_some() && !ctx.joined_doc && !ctx.in_snapshot {
@@ -1285,21 +1321,19 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         {
             // Verify no untracked mutation occurred on any sheet outside `keys`, then advance
             // `open_tracked_revs` for the sheets touched by this `fast_recalc_cells` call.
-            let mut touched_sheets = Vec::new();
-            for &(si, _, _) in keys {
-                if !touched_sheets.contains(&si) {
-                    touched_sheets.push(si);
-                }
+            let too_many = ctx.calc.open_edited_keys.len().saturating_add(keys.len())
+                > CONCURRENT_EDIT_REPLAY_MAX_KEYS;
+            let mut touched_sheets = std::collections::HashSet::new();
+            if !too_many {
+                touched_sheets.extend(keys.iter().map(|key| key.0));
             }
-            let other_sheets_clean = ctx.tasks.open_tracked_revs.len() == ctx.wb.sheets.len()
+            let other_sheets_clean = !too_many
+                && ctx.tasks.open_tracked_revs.len() == ctx.wb.sheets.len()
                 && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
                     touched_sheets.contains(&si)
                         || sh.cell_revision() == ctx.tasks.open_tracked_revs[si]
                 });
-            if !other_sheets_clean
-                || ctx.calc.open_edited_keys.len().saturating_add(keys.len())
-                    > CONCURRENT_EDIT_REPLAY_MAX_KEYS
-            {
+            if !other_sheets_clean {
                 ctx.calc.open_edited_keys.clear();
                 ctx.calc.open_edited_keys_overflow = true;
             } else {
@@ -1315,21 +1349,19 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             && ctx.tasks.save_recalculating
             && !ctx.tasks.save_concurrent_edits_overflow
         {
-            let mut touched_sheets = Vec::new();
-            for &(si, _, _) in keys {
-                if !touched_sheets.contains(&si) {
-                    touched_sheets.push(si);
-                }
+            let too_many = ctx.tasks.save_concurrent_edits.len().saturating_add(keys.len())
+                > CONCURRENT_EDIT_REPLAY_MAX_KEYS;
+            let mut touched_sheets = std::collections::HashSet::new();
+            if !too_many {
+                touched_sheets.extend(keys.iter().map(|key| key.0));
             }
-            let other_sheets_clean = ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
+            let other_sheets_clean = !too_many
+                && ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
                 && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
                     touched_sheets.contains(&si)
                         || sh.cell_revision() == ctx.tasks.save_tracked_revs[si]
                 });
-            if !other_sheets_clean
-                || ctx.tasks.save_concurrent_edits.len().saturating_add(keys.len())
-                    > CONCURRENT_EDIT_REPLAY_MAX_KEYS
-            {
+            if !other_sheets_clean {
                 ctx.tasks.save_concurrent_edits.clear();
                 ctx.tasks.save_concurrent_edits_overflow = true;
             } else {
@@ -1354,7 +1386,9 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         let needs_adaptive = {
             let ctx = host.ctx_mut();
             let mut too_many_dep_updates = false;
-            if ctx.calc.deps_built && !ctx.calc.deps.requires_full_recalc() {
+            if ctx.calc.deps_built && !ctx.calc.deps.requires_full_recalc()
+                && !ctx.calc.deps.no_cell_updates_possible(ctx.wb)
+            {
                 // Pasting/filling tens of thousands of VLOOKUPs stays incremental: dependencies are
                 // batch-updated and only the edited closure is recalculated. Throwing the graph
                 // away is reserved for edits that replace most formulas of the workbook.
@@ -3218,6 +3252,20 @@ mod tests {
             0,
             "offloaded old Arc<Deps> should be freed by disposal worker"
         );
+    }
+
+    #[test]
+    fn foreground_work_yields_to_parked_books_without_reordering() {
+        let _env = crate::test_env::TestEnv::new("worker-queue");
+        let mut state = WorkerPoolState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for n in [10, 11, 1, 2, 3, 4, 5, 6, 7] {
+            let channel = tx.clone();
+            let queue = if n >= 10 { &mut state.parked } else { &mut state.queue };
+            queue.push_back(Box::new(move || channel.send(n).unwrap()));
+        }
+        while let Some(job) = state.next_job() { job(); }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2, 3, 10, 4, 5, 6, 11, 7]);
     }
 
     #[test]

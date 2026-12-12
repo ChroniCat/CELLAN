@@ -517,7 +517,8 @@ fn b1_takeover_acknowledged_freeze_missing_from_successor_keeps_original() {
         poll_until(&mut [&mut *guest], 8000, "old network acknowledgment", |p| {
             p[0].net.as_ref().unwrap().received_watermark_for_test() > before
         });
-        let seq = old.net.as_ref().unwrap().current_watermark_cursor().unwrap().0;
+        let seq = guest.net.as_ref().unwrap().received_watermark_for_test();
+        assert!(old.net.as_ref().unwrap().current_watermark_cursor().is_none());
         assert!(guest.net.as_ref().unwrap().save_watermark_satisfied(Some(seq)));
         assert_eq!(old.wb.sheet(0).freeze, None);
     });
@@ -551,8 +552,7 @@ fn b1_takeover_other_peers_cannot_confirm_a_pending_freeze() {
         // The old host's UI has yet to arbitrate the request while unrelated traffic continues.
         n.broadcast_style(0, vec![(9, 3, sheetcore::style::CellStyle { bold: true, ..Default::default() })]);
         n.broadcast_merge(0, (11, 0, 11, 1), true);
-        let after = n.current_watermark_cursor().unwrap().0;
-        assert!(after >= seq + 2);
+        let after = seq + 2;
         poll_until(&mut [&mut *guest], 8000, "independent room changes", |p| {
             p[0].net.as_ref().unwrap().received_watermark_for_test() >= after
         });
@@ -570,25 +570,27 @@ fn b1_takeover_other_peers_cannot_confirm_a_pending_freeze() {
     host.leave_session();
 }
 
+fn sync_cell_and_guest_freeze(old: &mut SheetApp, guest: &mut SheetApp) {
+    old.begin_edit(Some("17".into()));
+    assert!(old.commit_edit(None));
+    poll_until(&mut [&mut *old, &mut *guest], 8000, "old room input", |p| {
+        p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0)
+    });
+    guest.sel = (2, 1);
+    guest.sel_end = guest.sel;
+    guest.ribbon_action("FreezePanes", &egui::Context::default());
+    poll_until(&mut [old, guest], 8000, "guest freeze acknowledged", |p| {
+        p[0].wb.sheet(0).freeze == Some((2, 1))
+            && p[0].net.as_ref().unwrap().current_watermark_cursor().is_some_and(|(seq, _)|
+                p[1].net.as_ref().unwrap().received_watermark_for_test() == seq)
+    });
+}
+
 #[test]
 fn b1_takeover_interrupted_snapshot_keeps_local_cells_and_layout() {
     let env = crate::test_env::TestEnv::new("takeover-interrupted");
     let path = env.path("takeover.xlsx");
-    let (mut host, mut guest) = reconnect_to_successor(&path, |old, guest| {
-        old.begin_edit(Some("17".into()));
-        assert!(old.commit_edit(None));
-        poll_until(&mut [&mut *old, &mut *guest], 8000, "old room input", |p| {
-            p[1].wb.sheet(0).value(0, 0) == Value::Number(17.0)
-        });
-        guest.sel = (2, 1);
-        guest.sel_end = guest.sel;
-        guest.ribbon_action("FreezePanes", &egui::Context::default());
-        poll_until(&mut [&mut *old, &mut *guest], 8000, "guest freeze acknowledged", |p| {
-            p[0].wb.sheet(0).freeze == Some((2, 1))
-                && p[1].net.as_ref().unwrap().received_watermark_for_test()
-                    == p[0].net.as_ref().unwrap().current_watermark_cursor().unwrap().0
-        });
-    });
+    let (mut host, mut guest) = reconnect_to_successor(&path, sync_cell_and_guest_freeze);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         host.poll_net();
@@ -643,12 +645,22 @@ fn b1_takeover_new_address_preserves_pending_guest_freeze() {
 
 #[test]
 fn b1_takeover_parked_tab_keeps_latest_of_two_completed_snapshots() {
+    parked_takeover(false);
+}
+
+#[test]
+fn b1_takeover_rejected_third_room_retains_second_snapshot_and_freeze() {
+    parked_takeover(true);
+}
+
+fn parked_takeover(keep_second: bool) {
     fn park_through_snapshot(host: &mut SheetApp, guest: &mut SheetApp) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             host.poll_net();
             while let Ok(ev) = guest.net.as_ref().unwrap().events.try_recv() {
-                let done = matches!(ev, net::NetEvent::SnapshotDone);
+                let done = matches!(ev, net::NetEvent::SnapshotDone
+                    | net::NetEvent::PreparedSnapshotDone(_) | net::NetEvent::DeltaSnapshotDone(_));
                 guest.doc.collab.pending_bg_net_events.push(ev);
                 if done { return; }
             }
@@ -659,7 +671,13 @@ fn b1_takeover_parked_tab_keeps_latest_of_two_completed_snapshots() {
 
     let env = crate::test_env::TestEnv::new("takeover-parked-twice");
     let path = env.path("takeover.xlsx");
-    let (mut second, mut guest) = reconnect_to_successor(&path, |_, _| {});
+    let (mut second, mut guest) = reconnect_to_successor(&path, |old, guest| {
+        if keep_second { sync_cell_and_guest_freeze(old, guest); }
+    });
+    if keep_second {
+        assert_eq!(second.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(second.wb.sheet(0).freeze, Some((2, 1)));
+    }
     park_through_snapshot(&mut second, &mut guest);
     let addr = ("127.0.0.1", second.net.as_ref().unwrap().port);
     second.net.take().unwrap().shutdown();
@@ -677,10 +695,18 @@ fn b1_takeover_parked_tab_keeps_latest_of_two_completed_snapshots() {
     park_through_snapshot(&mut third, &mut guest);
     // Process both room introductions in one UI turn, after the reader completed both.
     guest.poll_net();
-    assert_eq!(guest.doc.collab.shift_intro.room_id, "room-c");
-    assert!(guest.is_delegated_collab_client());
-    assert_eq!(guest.wb.sheet(0).value(2, 3), Value::Number(91.0),
-        "room B must not consume room C's prepared workbook");
+    if keep_second {
+        assert!(guest.net.is_none());
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(17.0));
+        assert_eq!(guest.wb.sheet(0).freeze, Some((2, 1)));
+        assert_eq!(guest.wb.sheet(0).value(2, 3), Value::Empty);
+        assert!(guest.wb.dirty && guest.wb.sheet(0).freeze_dirty);
+    } else {
+        assert_eq!(guest.doc.collab.shift_intro.room_id, "room-c");
+        assert!(guest.is_delegated_collab_client());
+        assert_eq!(guest.wb.sheet(0).value(2, 3), Value::Number(91.0),
+            "room B must not consume room C's prepared workbook");
+    }
     guest.leave_session();
     third.leave_session();
 }

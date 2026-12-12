@@ -944,7 +944,7 @@ pub(crate) fn park_current(host: &mut impl DocIoHost) -> Box<DocSession> {
 }
 
 pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool) -> Box<DocSession> {
-    host.finish_pivot_refreshes_before_park();
+    host.park_pivot_refreshes();
     host.clear_transient_on_doc_switch(preserve_edit);
     host.invalidate_caches_on_doc_switch();
     let deps_built_before = host.io_ref().0.doc.calc.deps_built;
@@ -971,11 +971,6 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
     }
     c.doc.calc.open_edited_keys.clear();
     c.doc.calc.open_edited_keys_overflow = false;
-    // Switching tabs cancels the active recalculation. Keep Ctrl+S on its original
-    // document so the normal parked save worker recalculates that workbook if needed.
-    if std::mem::take(&mut c.tasks.save_after_recalc) && c.wb.dirty {
-        c.tasks.manual_save_queued = true;
-    }
     c.doc.collab.clear_transient_on_park();
     if c.workspace
         .pending_home_join_doc
@@ -1084,6 +1079,7 @@ pub(crate) fn activate_parked_inner(
         c.workspace.confirm_close_target = None;
         (*c.doc_uid, c.net.is_none())
     };
+    host.restore_pivot_refreshes();
     host.ai_sync_sandbox_mounts(doc_uid);
     if !preserve_edit {
         host.cancel_edit();
@@ -1313,6 +1309,10 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
     if !path.as_os_str().is_empty() && open::focus_existing_tab_by_path(host, &path) {
         return;
     }
+    open_in_new_tab_after_check(host, path);
+}
+
+pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) {
     if !host.finish_pending_edit() {
         return;
     }
@@ -1351,7 +1351,10 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
         host.ai_sync_sandbox_mounts(uid);
     } else {
         host.reset_editor_state();
-        open::open_path(host, path);
+        // The old document keeps its uid while this placeholder is loading.
+        // Give the placeholder its own identity before it can be parked/reordered.
+        *host.io_mut().0.doc_uid = next_doc_uid();
+        open::open_path_in_new_slot(host, path);
     }
 }
 
@@ -1408,7 +1411,8 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 *c.doc_uid,
                 c.wb.dirty,
                 c.tasks.saving.is_some(),
-                c.tasks.reorder.is_some() || pivot_running,
+                c.tasks.reorder.is_some() || pivot_running
+                    || c.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
                 active_delegated,
                 active_covers,
             ),
@@ -1416,7 +1420,8 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 doc.core.doc_uid,
                 doc.core.wb.dirty,
                 doc.core.tasks.saving.is_some(),
-                doc.core.tasks.reorder.is_some(),
+                doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
+                    || doc.core.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
                 crate::collab_session::is_doc_delegated_collab_client(
                     doc.core.doc_uid,
                     doc.core.wb.path.as_ref(),
@@ -1584,7 +1589,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
         a.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);
         a.xlink_resolved.retain(|&(doc, _), _| doc != closing_uid);
         a.xlink_tab_gens
-            .retain(|&(doc, _), (src, _, _)| doc != closing_uid && *src != closing_uid);
+            .retain(|&(doc, _), stamp| doc != closing_uid && stamp.source_uid != closing_uid);
         a.xlink_tab_uids
             .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
         a.xlinks_trusted_docs.remove(&closing_uid);
