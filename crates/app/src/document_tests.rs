@@ -52,6 +52,80 @@ fn overlapping_background_edits_keep_both_closures_and_reuse_the_index() {
     assert_eq!(app.wb.sheets[0].value(650, 1), Value::Number(22.0));
 }
 
+fn dirty_large_autosave_tab(app: &mut SheetApp, path: PathBuf, age: u64) {
+    app.wb.path = Some(path);
+    for row in 1..=50_000 {
+        app.wb.sheets[0].set(row, 0, Cell { value: Value::Number(row as f64), formula: None });
+    }
+    assert!(!DocumentTasks::large_for_autosave(&app.wb));
+    put(&mut app.wb, age as f64);
+    assert!(DocumentTasks::large_for_autosave(&app.wb));
+    let since = Instant::now() - Duration::from_secs(age);
+    app.tasks.last_edit = Some(since);
+    app.tasks.autosave_dirty_since = Some(since);
+}
+
+#[test]
+fn large_autosave_waits_without_snapshot_and_rechecks_tab_after_switch() {
+    let env = crate::test_env::TestEnv::new("large-autosave-tabs");
+    let mut app = app();
+    app.app.autosave = true;
+    app.workspace.has_open_workbook = true;
+    let a = env.path("first.xlsx");
+    let b = env.path("older.xlsx");
+    dirty_large_autosave_tab(&mut app, a.clone(), 10);
+    app.open_in_new_tab(PathBuf::new());
+    dirty_large_autosave_tab(&mut app, b.clone(), 20);
+    app.tick_autosave(None);
+    assert!(app.tasks.large_autosave_running);
+    let waiting = parked(&app, 0);
+    assert!(waiting.core.wb.dirty && waiting.core.tasks.saving.is_none());
+    app.switch_tab(0);
+    put(&mut app.wb, 99.0);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_none() && app.wb.dirty);
+    assert!(parked(&app, 1).core.tasks.large_autosave_running);
+    wait_for_background_saves(&mut app);
+    assert!(!parked(&app, 1).core.tasks.large_autosave_running);
+    assert_eq!(sheetcore::xlsx::load(&b).unwrap().sheet(0).value(0, 0), Value::Number(20.0));
+    app.tasks.shared_autosave = Some(false);
+    app.tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(61));
+    app.tick_autosave(None);
+    assert!(app.wb.dirty && !a.exists() && app.tasks.saving.is_none());
+    app.tasks.shared_autosave = Some(true);
+    app.tick_autosave(None);
+    assert!(app.tasks.large_autosave_running);
+    wait_for_background_saves(&mut app);
+    assert_eq!(sheetcore::xlsx::load(&a).unwrap().sheet(0).value(0, 0), Value::Number(99.0));
+}
+
+#[test]
+fn large_autosave_allows_queued_ctrl_s_and_releases_slot_on_error() {
+    let env = crate::test_env::TestEnv::new("large-autosave-priority");
+    let mut app = app();
+    app.app.autosave = true;
+    app.workspace.has_open_workbook = true;
+    let blocked = env.path("blocked.xlsx");
+    let manual = env.path("manual.xlsx");
+    dirty_large_autosave_tab(&mut app, blocked.clone(), 10);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    session_lock::write_session(&blocked, &listener.local_addr().unwrap().to_string(), "other", "other-session", 1).unwrap();
+    app.open_in_new_tab(PathBuf::new());
+    dirty_large_autosave_tab(&mut app, manual.clone(), 8);
+    app.tick_autosave(None);
+    assert!(parked(&app, 0).core.tasks.large_autosave_running);
+    assert!(app.tasks.saving.is_none());
+    app.tasks.manual_save_queued = true;
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.as_ref().is_some_and(|save| !save.quiet));
+    assert!(!app.tasks.manual_save_queued && !app.tasks.large_autosave_running);
+    wait_for_background_saves(&mut app);
+    let failed = parked(&app, 0);
+    assert!(failed.core.wb.dirty && failed.core.tasks.autosave_retry_at.is_some());
+    assert!(!failed.core.tasks.large_autosave_running && !blocked.exists());
+    assert_eq!(sheetcore::xlsx::load(&manual).unwrap().sheet(0).value(0, 0), Value::Number(8.0));
+}
+
 #[test]
 fn autosave_probes_a_foreign_host_only_after_idle_and_backoff() {
     let env = crate::test_env::TestEnv::new("autosave-probe");

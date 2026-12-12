@@ -247,6 +247,7 @@ fn paired_apps(
     env: &crate::test_env::TestEnv,
     contexts: &[egui::Context; 2],
     rows: u32,
+    disk_fixture: bool,
 ) -> [Box<SheetApp>; 2] {
     let mut host = Box::new(start(&contexts[0]));
     let mut guest = Box::new(start(&contexts[1]));
@@ -261,14 +262,24 @@ fn paired_apps(
             },
         );
     }
+    let template = env.path("base.xlsx");
+    if disk_fixture {
+        sheetcore::xlsx::save(&template, &wb).unwrap();
+    }
     for idx in 0..3 {
         let name = format!("pair-{idx}");
         for (site, app) in [(1, &mut host), (2, &mut guest)] {
             if idx > 0 {
                 app.new_document();
             }
-            app.wb = wb.clone();
-            app.wb.path = Some(env.path(&format!("{name}-{site}.xlsx")));
+            let path = env.path(&format!("{name}-{site}.xlsx"));
+            if disk_fixture {
+                std::fs::copy(&template, &path).unwrap();
+                app.wb = sheetcore::xlsx::load(&path).unwrap();
+            } else {
+                app.wb = wb.clone();
+                app.wb.path = Some(path);
+            }
             app.set_deps(sheetcore::formula::deps::Deps::build(&app.wb).into());
             app.doc.collab.peer = Some(Peer::new(site));
             app.undo.set_site(site);
@@ -278,6 +289,9 @@ fn paired_apps(
         peer.seed_workbook(&wb);
         server.set_base_hash("base".into());
         server.seed_snapshot(peer, &wb, cursor(1, 0));
+        if disk_fixture {
+            server.set_host_file_path(host.wb.path.clone());
+        }
         host.net = Some(server);
         let client = net::join_with_base(
             2,
@@ -363,8 +377,14 @@ fn sample_resources(pairs: usize) -> std::io::Result<()> {
     let jobs = crate::recalc_sched::workload();
     println!(
         "SHARED_RESOURCE pairs={pairs} rss_bytes={} private_bytes={} threads={threads} handles={handles} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}",
-        memory.WorkingSetSize, memory.PrivateUsage, jobs.queued, jobs.running,
-        jobs.finished, jobs.withdrawn, jobs.snapshots, jobs.disposed,
+        memory.WorkingSetSize,
+        memory.PrivateUsage,
+        jobs.queued,
+        jobs.running,
+        jobs.finished,
+        jobs.withdrawn,
+        jobs.snapshots,
+        jobs.disposed,
     );
     Ok(())
 }
@@ -374,6 +394,45 @@ fn sample_resources(_: usize) -> std::io::Result<()> {
     Err(std::io::Error::other("resource sampling requires Windows"))
 }
 
+fn tab_tasks(app: &SheetApp, index: usize) -> &DocumentTasks {
+    match &app.workspace.tabs[index] {
+        TabSlot::Active => &app.tasks,
+        TabSlot::Parked(doc) => &doc.core.tasks,
+    }
+}
+
+// Keep at most one measurement window, even on multi-hour runs.
+#[derive(Default)]
+struct SaveSamples {
+    host: Vec<f64>,
+    guest: Vec<f64>,
+    delivery: Vec<f64>,
+}
+
+impl SaveSamples {
+    fn report(&mut self, busy: usize, pairs: usize) {
+        for (metric, values) in [
+            ("host", &mut self.host),
+            ("guest", &mut self.guest),
+            ("delivery", &mut self.delivery),
+        ] {
+            let n = values.len();
+            if n == 0 {
+                continue;
+            }
+            values.sort_by(f64::total_cmp);
+            println!(
+                "AUTOSAVE_TIMING pairs={pairs} busy={busy} metric={metric} n={n} p95_ms={:.3} p99_ms={:.3} peak_ms={:.3} gt50={}",
+                values[(n * 95).div_ceil(100) - 1],
+                values[(n * 99).div_ceil(100) - 1],
+                values[n - 1],
+                values.iter().filter(|&&ms| ms > 50.).count(),
+            );
+            values.clear();
+        }
+    }
+}
+
 #[test]
 fn two_editors_three_tabs_converge_and_reopen() {
     let env = crate::test_env::TestEnv::new("shared-editors");
@@ -381,7 +440,13 @@ fn two_editors_three_tabs_converge_and_reopen() {
     let rows = setting("ROWS", 8192, 4096, 500_000);
     let duration = Duration::from_secs(setting("SECONDS", 0, 0, 86400).into());
     let contexts = [egui::Context::default(), egui::Context::default()];
-    let mut apps = paired_apps(&env, &contexts, rows);
+    // Unset preserves the in-memory reference workload. Explicit 0 and 1 use
+    // identical on-disk books, with autosave enabled only for the host in 1.
+    let disk_fixture = std::env::var_os("CELLAN_SHARED_ON").is_some();
+    let autosave = setting("ON", 0, 0, 1) == 1;
+    let mut apps = paired_apps(&env, &contexts, rows, disk_fixture);
+    apps[0].app.autosave = autosave;
+    let mut samples = [SaveSamples::default(), SaveSamples::default()];
     let mut values = [[1., 2.]; 3];
     let mut timings = Vec::new();
     let mut peak = 0.0f64;
@@ -397,6 +462,9 @@ fn two_editors_three_tabs_converge_and_reopen() {
     let mut last = started;
     let mut cpu = crate::slow_frame::cpu_ms();
     loop {
+        // Classify the whole pair by host activity before either user edits.
+        let busy = disk_fixture && (0..3).any(|i| tab_tasks(&apps[0], i).saving.is_some());
+        let sample = &mut samples[usize::from(busy)];
         let start = Instant::now();
         let mut input_ms = [0.0; 2];
         for site in 0..2 {
@@ -424,6 +492,13 @@ fn two_editors_three_tabs_converge_and_reopen() {
                 // Count the synchronous tab switch and input against that
                 // client's next frame, without charging it the other user's work.
                 let dt = std::mem::take(&mut input_ms[site]) + draw(app, ctx);
+                if disk_fixture {
+                    if site == 0 {
+                        sample.host.push(dt);
+                    } else {
+                        sample.guest.push(dt);
+                    }
+                }
                 timings.push(dt);
                 peak = peak.max(dt);
             }
@@ -439,7 +514,11 @@ fn two_editors_three_tabs_converge_and_reopen() {
             );
             std::thread::sleep(Duration::from_millis(4));
         }
-        delivery.push(start.elapsed().as_secs_f64() * 1000.);
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        delivery.push(elapsed);
+        if disk_fixture {
+            sample.delivery.push(elapsed);
+        }
         round += 1;
         let finished = round >= 6 && started.elapsed() >= duration;
         if finished || last.elapsed() >= Duration::from_secs(30) {
@@ -456,6 +535,11 @@ fn two_editors_three_tabs_converge_and_reopen() {
                 crate::slow_frame::working_set() / 1048576,
                 now_cpu.saturating_sub(cpu)
             );
+            if disk_fixture {
+                for (busy, sample) in samples.iter_mut().enumerate() {
+                    sample.report(busy, round);
+                }
+            }
             if resources {
                 sample_resources(round).expect("process resource sample after convergence");
             }
@@ -474,14 +558,50 @@ fn two_editors_three_tabs_converge_and_reopen() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    if autosave {
+        // Let the normal scheduler save later edits too. Checking the original
+        // files below must not be masked by a final forced write.
+        let drain = Instant::now();
+        loop {
+            let mut pending = 0;
+            for i in 0..3 {
+                let tasks = tab_tasks(&apps[0], i);
+                assert!(tasks.autosave_retry_at.is_none(), "tab {i} save failed");
+                if tasks.saving.is_some() || book(&apps[0], i).dirty || tasks.last_save_ms.is_none()
+                {
+                    pending += 1;
+                }
+            }
+            if pending == 0 {
+                break;
+            }
+            assert!(
+                drain.elapsed() < Duration::from_secs(150),
+                "{pending} tabs still pending"
+            );
+            for (app, ctx) in apps.iter_mut().zip(&contexts) {
+                draw(app, ctx);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "AUTOSAVE_DRAIN books=3 elapsed_ms={}",
+            drain.elapsed().as_millis()
+        );
+    }
     for app in apps.iter().rev() {
         for net in nets(app) {
             net.shutdown();
         }
     }
     for (i, want) in values.iter().enumerate() {
-        let path = env.path(&format!("saved-{i}.xlsx"));
-        sheetcore::xlsx::save(&path, book(&apps[0], i)).unwrap();
+        let path = if autosave {
+            env.path(&format!("pair-{i}-1.xlsx"))
+        } else {
+            let path = env.path(&format!("saved-{i}.xlsx"));
+            sheetcore::xlsx::save(&path, book(&apps[0], i)).unwrap();
+            path
+        };
         let saved = sheetcore::xlsx::load(&path).unwrap();
         assert!(check(&saved, *want, rows));
         for r in 0..2 {

@@ -2554,6 +2554,7 @@ impl SheetApp {
                 workbook_windows: Vec::new(),
                 split_grids: HashMap::new(),
                 polling_parked_collab: false,
+                autosave_pace: Default::default(),
             },
             app: AppRuntimeState {
                 prefs: loaded_prefs,
@@ -17797,6 +17798,7 @@ impl doc_io::DocIoHost for SheetApp {
             });
         }
     }
+    fn backup_busy(&self) -> bool { self.app.backup_center.is_busy() }
     fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf) {
         SheetApp::on_backup_doc_saved(self, doc_uid, old_path, new_path);
     }

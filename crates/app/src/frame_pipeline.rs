@@ -554,6 +554,9 @@ pub(crate) fn run_frame(
         chrome_key_before_ui,
         focused_before_ui,
     );
+    if frame_start.elapsed() >= Duration::from_millis(50) {
+        host.ctx_mut().workspace.autosave_pace.note_slow_frame(Instant::now());
+    }
     trace.finish(|| {
         let st = host.ctx();
         let rooms = usize::from(st.net.is_some()) + st.workspace.tabs.iter()

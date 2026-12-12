@@ -13,7 +13,7 @@ try {
         [Environment]::SetEnvironmentVariable($key, $dir, "Process")
     }
     # Always exercise the small correctness fixture here. Timed workloads run separately.
-    foreach ($key in @('CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
+    foreach ($key in @('CELLAN_SHARED_ON','CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
                        'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES')) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         # PowerShell 7 can bind $null to an empty string, which is not a valid integer setting.
@@ -62,6 +62,8 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "xlsx::tests::autosave_serializes_sheet_work_and_restores_budget",
+        "xlsx::tests::autosave_multisheet_roundtrip_preserves_target_guard",
         "parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations",
         "parallel_budget::tests::nested_formula_and_data_pools_process_each_chunk_once",
         "parallel_budget::tests::reserves_ui_and_caller_without_penalizing_a_single_job",
@@ -328,6 +330,9 @@ try {
         "open_formulas::tests::first_paint_precedes_revision_barrier_and_aux_loads_preceding_edits",
         "document_tasks::revision_barrier_tests::unclaimed_and_cancelled_barriers_preserve_log_order_rotation_and_drop",
         "document_tasks::revision_barrier_tests::failed_append_is_reported_even_after_barrier_is_abandoned",
+        "doc_io::save::autosave_pacing_bounds_contention_and_respects_the_dirty_deadline",
+        "document_tests::large_autosave_waits_without_snapshot_and_rechecks_tab_after_switch",
+        "document_tests::large_autosave_allows_queued_ctrl_s_and_releases_slot_on_error",
         "document_tasks::revision_barrier_tests::save_worker_waits_for_revision_barrier_and_preserves_save_errors",
         "doc_io::open_path_tests::shared_path_alias_keeps_dirty_owner_and_avoids_ui_filesystem_lookups",
         "doc_io::open_path_tests::shared_path_command_line_aliases_collapse_and_exact_loading_tab_focuses_immediately",

@@ -320,7 +320,9 @@ pub(crate) struct DocumentTasks {
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
     /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
-    /// Time preparing and writing the workbook, excluding history archival and UI polling.
+    /// Automatic large saves include the entire worker cost, including both history
+    /// captures. Other saves retain their write timing for the existing debounce policy.
+    /// Never include UI polling latency in either measurement.
     pub last_save_ms: Option<u64>,
     /// Saved generation and adopted generation, only for a clean same-path save.
     pub(crate) clean_save_generations: Option<(u64, u64)>,
@@ -342,6 +344,8 @@ pub(crate) struct DocumentTasks {
     /// Set only by a user-document save, never for temporary exports or recovery snapshots.
     pub history_root: Option<PathBuf>,
     pub automatic_history_save: bool,
+    /// Quiet manual, delegated and close saves are not automatic saves.
+    pub(crate) large_autosave_running: bool,
     pub history_warning: Option<Receiver<String>>,
     pub pending_host: bool,
     pub pending_join: Option<String>,
@@ -1050,6 +1054,12 @@ impl DocumentTasks {
         can_save
     }
 
+    const LARGE_AUTOSAVE_CELLS: usize = 50_000;
+
+    pub(crate) fn large_for_autosave(wb: &Workbook) -> bool {
+        wb.sheets.iter().map(|s| s.len()).sum::<usize>() > Self::LARGE_AUTOSAVE_CELLS
+    }
+
     /// Compute `(quiet_ms, max_ms)` autosave debounce/cap windows for `wb`.
     pub(crate) fn autosave_windows(&self, wb: &Workbook) -> (u64, u64) {
         let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
@@ -1073,7 +1083,7 @@ impl DocumentTasks {
         } else if legacy_binary {
             // Native .xls rewrites the whole BIFF8 workbook + CFB container on every save
             // (unlike .xlsx delta-zip patching). Back off smoothly during continuous edits.
-            if total_cells > 50_000 {
+            if total_cells > Self::LARGE_AUTOSAVE_CELLS {
                 let quiet = last_ms.saturating_mul(8).clamp(10_000, 60_000);
                 (quiet, quiet.max(30_000))
             } else if last_ms > 250 {
@@ -1085,7 +1095,7 @@ impl DocumentTasks {
             } else {
                 (1_500, 10_000)
             }
-        } else if total_cells > 50_000 {
+        } else if total_cells > Self::LARGE_AUTOSAVE_CELLS {
             let backoff_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
             (backoff_ms, backoff_ms)
         } else if last_ms > 250 {
@@ -1352,6 +1362,9 @@ impl DocumentTasks {
         check_target: impl FnOnce(&Path) -> Option<String> + Send + 'static,
     ) {
         debug_assert!(self.saving.is_none());
+        let large_auto = self.automatic_history_save && Self::large_for_autosave(wb);
+        self.large_autosave_running = large_auto;
+        let snapshot_started = Instant::now();
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
         let path_changed_with_env =
@@ -1417,7 +1430,12 @@ impl DocumentTasks {
             None
         };
         let tx_err = tx.clone();
-        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
+        let pool = if large_auto {
+            crate::recalc_sched::large_autosave_pool()
+        } else {
+            crate::recalc_sched::save_worker_pool()
+        };
+        if let Err(err) = pool.submit(move || {
             let approved = match approved {
                 Ok(approved) if approved.path() == target => approved,
                 Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
@@ -1741,6 +1759,7 @@ impl DocumentTasks {
                         snapshot, &cert.thumbprint, cert.use_wps_results,
                     ),
                 Some(_) => Err(anyhow::anyhow!("待签署的工作簿路径已变化")),
+                None if large_auto => sheetcore::xlsx::save_autosave_snapshot_to_target(&approved, snapshot),
                 None => sheetcore::xlsx::save_snapshot_to_target(&approved, snapshot),
             }.map(|(receipt, snapshot)| {
                     let workbook_time = preparation_time + write_started.elapsed();
@@ -1818,7 +1837,8 @@ impl DocumentTasks {
                             precomputed_verification,
                         });
                     }
-                    (receipt, calculated, workbook_time)
+                    let elapsed = if large_auto { snapshot_started.elapsed() } else { workbook_time };
+                    (receipt, calculated, elapsed)
                 })
                 .map_err(|e| humanize_save_anyhow(&e));
             let _ = tx.send(result);
@@ -1835,6 +1855,7 @@ impl DocumentTasks {
             Err(TryRecvError::Disconnected) => Err("保存线程意外退出，改动尚未保存".into()),
         };
         let pending = self.saving.take().unwrap();
+        self.large_autosave_running = false;
         let save_start_gen = self.save_start_generation.take();
         self.clean_save_generations = None;
         let audit_rx = self.audit_baseline_rx.take();

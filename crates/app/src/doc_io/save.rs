@@ -1,6 +1,7 @@
 //! 文档保存、后台保存轮询、自动保存、退出保存队列与宿主保存回执（M2-4b）。
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use sheetcore::Workbook;
@@ -1394,6 +1395,55 @@ pub(crate) fn closing_document(host: &impl DocIoHost, uid: u64) -> bool {
         || c.workspace.pending_tab_closes.contains(&uid)
 }
 
+/// Per-window pacing only. Pending work stays on its document and is rechecked
+/// after every tab switch, permission change or close request.
+#[derive(Default)]
+pub(crate) struct AutosavePace {
+    not_before: Option<Instant>,
+    waiting_since: Option<Instant>,
+}
+
+impl AutosavePace {
+    const GAP: Duration = Duration::from_millis(500);
+
+    pub(crate) fn note_slow_frame(&mut self, now: Instant) {
+        self.not_before = Some(now + Self::GAP);
+    }
+
+    fn defer(&mut self, now: Instant, first: Instant, pressure: bool) -> bool {
+        // Never let repeated slow frames or a busy backup queue indefinitely
+        // postpone the next eligible book. A running large save owns its slot
+        // until its receipt (including failure) is consumed.
+        if pressure || self.not_before.is_some_and(|until| now < until) {
+            let waiting = *self.waiting_since.get_or_insert(now);
+            if now.saturating_duration_since(waiting) < Duration::from_secs(2)
+                && now.saturating_duration_since(first) < Duration::from_secs(60)
+            {
+                return true;
+            }
+        }
+        self.waiting_since = None;
+        self.not_before = Some(now + Self::GAP);
+        false
+    }
+}
+
+#[test]
+fn autosave_pacing_bounds_contention_and_respects_the_dirty_deadline() {
+    let mut pace = AutosavePace::default();
+    let now = Instant::now();
+    let dirty = now - Duration::from_secs(5);
+    assert!(!pace.defer(now, dirty, false));
+    assert!(pace.defer(now + Duration::from_millis(499), dirty, false));
+    assert!(!pace.defer(now + Duration::from_millis(500), dirty, false));
+    let next = now + Duration::from_secs(1);
+    pace.note_slow_frame(next);
+    assert!(pace.defer(next, dirty, false));
+    assert!(pace.defer(next + Duration::from_secs(1), dirty, true));
+    assert!(!pace.defer(next + Duration::from_secs(2), dirty, true));
+    assert!(!pace.defer(next + Duration::from_secs(3), now - Duration::from_secs(60), true));
+}
+
 /// Write committed edits from every eligible workbook. An in-cell draft remains
 /// in the editor until committed, including while its workbook is saving.
 pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Context>) {
@@ -1403,16 +1453,27 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             c.tasks.autosave_after_detach = None;
         }
     }
-    let tab_count = host.io_mut().0.workspace.tabs.len();
+    let now = Instant::now();
+    let guest_copy_ok = guest_can_save_local_copy(host);
+    let pivot_running = host.pivot_bg_running();
+    let is_editing = host.is_editing()
+        || host.is_note_editing()
+        || ctx.is_some_and(|c| c.wants_keyboard_input());
+    let tab_count = host.io_ref().0.workspace.tabs.len();
+    let mut oldest: Option<(Instant, usize)> = None;
+    let mut ready = Vec::new();
+    let mut large_running = false;
+    let mut other_saving = false;
     for index in 0..tab_count {
-        let guest_copy_ok = guest_can_save_local_copy(host);
-        let pivot_running = host.pivot_bg_running();
-        let is_editing = host.is_editing()
-            || host.is_note_editing()
-            || ctx.is_some_and(|c| c.wants_keyboard_input());
-        let (active, due) = {
+        let active = {
             let (c, a) = host.io_mut();
             let active = index == c.workspace.active_tab;
+            let tasks = match &c.workspace.tabs[index] {
+                TabSlot::Active => &*c.tasks,
+                TabSlot::Parked(doc) => &doc.core.tasks,
+            };
+            large_running |= tasks.large_autosave_running;
+            other_saving |= tasks.saving.is_some() || tasks.save_after_recalc;
             let (uid, enabled) = match &c.workspace.tabs[index] {
                 TabSlot::Active => {
                     let enabled = a.autosave || c.tasks.manual_save_queued;
@@ -1451,36 +1512,67 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             // A deferred Ctrl+S already owns this document's next save.
             let deferred_manual = active && c.tasks.save_after_recalc;
             if !enabled || is_closing || deferred_manual || (active && pivot_running) {
-                (active, false)
-            } else {
-                let last_typing = a.last_typing_input;
-                let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
-                let due = match &mut c.workspace.tabs[index] {
-                    TabSlot::Active => c.tasks.autosave_due_for_doc(
-                        c.wb,
-                        c.doc.load.load_diag.as_ref(),
-                        Some(*c.doc_gen),
-                        ctx,
-                        is_editing,
-                        last_typing,
-                        active_bg_recalc,
-                    ),
-                    TabSlot::Parked(doc) => doc.core.tasks.autosave_due_for_doc(
-                        &doc.core.wb,
-                        doc.state.load.load_diag.as_ref(),
-                        Some(doc.core.doc_gen),
-                        ctx,
-                        is_editing,
-                        last_typing,
-                        doc.state.calc.bg_recalc_rx.is_some(),
-                    ),
-                };
-                (active, due)
+                continue;
             }
+            let last_typing = a.last_typing_input;
+            let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
+            let due = match &mut c.workspace.tabs[index] {
+                TabSlot::Active => c.tasks.autosave_due_for_doc(
+                    c.wb,
+                    c.doc.load.load_diag.as_ref(),
+                    Some(*c.doc_gen),
+                    ctx,
+                    is_editing,
+                    last_typing,
+                    active_bg_recalc,
+                ),
+                TabSlot::Parked(doc) => doc.core.tasks.autosave_due_for_doc(
+                    &doc.core.wb,
+                    doc.state.load.load_diag.as_ref(),
+                    Some(doc.core.doc_gen),
+                    ctx,
+                    is_editing,
+                    last_typing,
+                    doc.state.calc.bg_recalc_rx.is_some(),
+                ),
+            };
+            if !due {
+                continue;
+            }
+            let (wb, tasks) = match &c.workspace.tabs[index] {
+                TabSlot::Active => (&*c.wb, &*c.tasks),
+                TabSlot::Parked(doc) => (&doc.core.wb, &doc.core.tasks),
+            };
+            if !tasks.manual_save_queued && DocumentTasks::large_for_autosave(wb) {
+                // Do not prepare snapshots, audit state or room cursors for waiting tabs.
+                let first = tasks.autosave_dirty_since.unwrap_or(now);
+                if oldest.is_none_or(|(since, _)| first < since) {
+                    oldest = Some((first, index));
+                }
+                continue;
+            }
+            active
         };
-        if !due {
-            continue;
+        ready.push((index, active));
+    }
+
+    // Manual requests and small documents retain their normal dispatch. No
+    // snapshot or mutable document reference survives the eligibility pass.
+    let pressure = !ready.is_empty() || other_saving || host.backup_busy();
+    let (c, _) = host.io_mut();
+    if let Some((first, index)) = oldest {
+        if large_running || c.workspace.autosave_pace.defer(now, first, pressure) {
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else {
+            ready.push((index, index == c.workspace.active_tab));
         }
+    } else {
+        c.workspace.autosave_pace.waiting_since = None;
+    }
+
+    for (index, active) in ready {
         let other_paths = other_document_paths(host, index);
         let save_host_info = save_host_for_tab(host, index);
         let active_deps_for_save = if active {

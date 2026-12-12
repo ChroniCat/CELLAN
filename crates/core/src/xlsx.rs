@@ -3725,6 +3725,39 @@ pub fn save_snapshot_to_target(target: &SaveTarget, wb: Workbook) -> Result<(Sav
     Ok((receipt, snapshot.into_owned()))
 }
 
+thread_local! {
+    // All sheet jobs run inline for autosave, so nested compression sees the same policy.
+    static AUTOSAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AUTOSAVE.set(self.0);
+        }
+    }
+    let _restore = Restore(AUTOSAVE.replace(true));
+    save()
+}
+
+fn save_parallelism(fallback: usize) -> usize {
+    if AUTOSAVE.get() {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(fallback, usize::from)
+    }
+}
+
+/// Keep XLSX compression on the save worker during automatic saves. The target
+/// checks, commit, package validation and receipt are shared with manual saves.
+pub fn save_autosave_snapshot_to_target(
+    target: &SaveTarget,
+    wb: Workbook,
+) -> Result<(SaveReceipt, Workbook)> {
+    with_autosave_budget(|| save_snapshot_to_target(target, wb))
+}
+
 fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt> {
     let path = target.path();
     anyhow::ensure!(
@@ -7019,6 +7052,65 @@ mod tests {
                 assert_eq!(actual.border, expected.border, "row {row}, style {kind}");
                 assert_eq!(actual.diagonal, expected.diagonal, "row {row}, style {kind}");
             }
+        }
+    }
+
+    #[test]
+    fn autosave_serializes_sheet_work_and_restores_budget() {
+        let manual = save_parallelism(2);
+        assert!(!AUTOSAVE.get());
+        with_autosave_budget(|| {
+            assert_eq!(save_parallelism(2), 1);
+            with_autosave_budget(|| assert!(AUTOSAVE.get()));
+            assert!(AUTOSAVE.get());
+            std::thread::spawn(|| assert!(!AUTOSAVE.get())).join().unwrap();
+
+            // Unsupported streaming must discard only the tentative entry.
+            let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (part, accepted) in [("sheet.xml", true), ("declined.xml", false)] {
+                let result = fresh::write_parallel_deflate_entry(
+                    &mut out, part, 2, Some("worksheet"), |w| {
+                        w.write_all(b"<worksheet/>")?;
+                        Ok(accepted)
+                    },
+                ).unwrap();
+                assert_eq!(result.flatten().is_some(), accepted);
+            }
+            let archive = zip::ZipArchive::new(out.finish().unwrap()).unwrap();
+            assert_eq!(archive.len(), 1);
+            assert!(archive.index_for_name("sheet.xml").is_some());
+        });
+        assert!(!AUTOSAVE.get());
+        assert_eq!(save_parallelism(2), manual);
+    }
+
+    #[test]
+    fn autosave_multisheet_roundtrip_preserves_target_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autosave.xlsx");
+        let number = |v| Cell { value: Value::Number(v), formula: None };
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Summary"));
+        for sheet in &mut wb.sheets {
+            for row in 0..32_768 {
+                sheet.set(row, 0, number(f64::from(row)));
+            }
+        }
+        let target = SaveTarget::new_file(&path).unwrap();
+        let (receipt, mut wb) = save_autosave_snapshot_to_target(&target, wb).unwrap();
+        receipt.adopt_document(&mut wb, &path, true);
+        wb.sheets[0].set(0, 0, number(-1.0));
+        wb.sheets[1].set(1, 0, number(-2.0));
+        let in_place = SaveTarget::for_workbook(&wb, &path).unwrap();
+        let (_, mut wb) = save_autosave_snapshot_to_target(&in_place, wb).unwrap();
+        wb.sheets[0].set(0, 0, number(-3.0));
+        assert!(save_autosave_snapshot_to_target(&in_place, wb).is_err());
+        assert!(!AUTOSAVE.get());
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.sheets[0].value(0, 0), Value::Number(-1.0));
+        assert_eq!(loaded.sheets[1].value(1, 0), Value::Number(-2.0));
+        for sheet in &loaded.sheets {
+            assert_eq!(sheet.value(32_767, 0), Value::Number(32_767.0));
         }
     }
 

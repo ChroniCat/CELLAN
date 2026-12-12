@@ -136,7 +136,7 @@ impl Drop for CollectHeapOnDrop {
 }
 
 mod workers;
-pub(crate) use workers::{BookJob, BookSchedule, bg_calc_worker_pool, calc_worker_pool, save_worker_pool};
+pub(crate) use workers::{BookJob, BookSchedule, bg_calc_worker_pool, calc_worker_pool, large_autosave_pool, save_worker_pool};
 pub(crate) use workers::{Workload, cancel_queued, workload};
 #[cfg(test)]
 use workers::WorkerPool;

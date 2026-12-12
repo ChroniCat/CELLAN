@@ -40,6 +40,24 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 
 脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对两个测试的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
 
+### 多人编辑时的自动保存对照
+
+默认性能脚本保留内存基准。要测真实自动保存，在工作树中另开一个 PowerShell 进程运行下面的命令。两组都由 `TestEnv` 创建并重新加载三份独立的本地文件，两个客户端在三个房间内双向编辑。第一组关闭自动保存，第二组让主持人对三个工作簿开启自动保存。
+
+```powershell
+$env:CARGO_PROFILE_BENCH_LTO = 'off'
+$env:CARGO_PROFILE_BENCH_CODEGEN_UNITS = '32'
+$env:CELLAN_SHARED_ROWS = '250000'
+$env:CELLAN_SHARED_SECONDS = '32'
+foreach ($mode in '0', '1') {
+    $env:CELLAN_SHARED_ON = $mode
+    & "$env:USERPROFILE\.cargo\bin\cargo.exe" test --locked --offline --profile bench -p app --no-default-features --features glow --bin app -- --exact shared_perf_tests::two_editors_three_tabs_converge_and_reopen --test-threads=1 --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "共享自动保存对照失败，模式 $mode" }
+}
+```
+
+`AUTOSAVE_TIMING` 按每轮输入开始时主持端是否有保存任务分组，`busy=1` 表示有任务。分别观察主持端和访客的帧耗时、双端值与公式收敛耗时及超过 50 毫秒的样本数。持续编辑结束后，开启组继续轮询直至三份文件均自动保存了最后的改动，输出 `AUTOSAVE_DRAIN`，再重开三个原文件校验值和公式。此等待不计入持续编辑时间。比较资源受限场景时，保持两组进程的处理器亲和性相同。回环测试无法代替真实网络盘或物理显示器上的验收。
+
 ### 第四阶段资源采样
 
 后续需要观察持续编辑时的资源变化，可在原命令后加 `-CollectResources`。默认不开启。下面的短验证只跑一轮加入场景，双端完成六轮编辑和最后的保存重开检查，不等待指定时长。
@@ -69,6 +87,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 4. 默认 `-MaxJoinFrameMs 50` 限制每组单次协作轮询峰值，`-MaxLiveP95Ms 50` 限制持续编辑各区间的界面帧 95 分位。设为 0 可单独采集对应耗时，内容、公式与超时断言始终生效。测试用无窗口的 egui 更新，不测真实显示器、显卡驱动、输入法、无线网络和共享盘时延。
 
 ## 调度与正确性
+
+- 每个窗口对超过 50,000 个单元格的工作簿逐份启动自动保存，优先选择到期且等待最久的工作簿。排队期间保留原文档的未保存状态，派发时才捕获快照与协作水位。切页、关闭、权限变化和保存失败仍走原有检查。小表保留原有调度。
+- 大表自动保存使用单独的低优先级工作线程，限制 XLSX 工作表写出与压缩的并行度。Ctrl+S、关闭前保存和主持人收到的保存请求仍走普通保存线程池，同一文件的写入仍须按顺序完成。
+- 大表自动保存的退避计时从创建快照前开始，包含排队、保存前备份、文件写入和工作线程内的版本历史。独立的保存后备份通过繁忙状态参与调度。一次大表自动保存启动或出现 50 毫秒慢帧后，调度器通常留出 500 毫秒。遇到持续慢帧、其他保存或备份积压时，额外退让最多 2 秒。待保存达到 60 秒时跳过额外退让，仍须等上一份大表自动保存完成并通过当前文档的保存检查。
 
 - 同一窗口的协作接收共享 4 毫秒软预算。每个有积压的标签至少推进一个完整事件，连续光标消息可以一起消费。结构修改、事务和快照边界保持先后顺序。单个事件可能超过预算。需要坐标一致的直接排空入口仍处理全部待接收事件。
 - 大批量增量在接收线程合并、构建候选单元格页。界面安装前校验工作表身份、存储代次、公式与清空状态。基线过期、复杂内容或未取得基线时，按合并后的操作逐项应用。完整快照与结束事件一起传递。主持人尚未应用全部已接收的写入时，不把超前进度登记为已保存的检查点。

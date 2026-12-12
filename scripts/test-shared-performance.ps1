@@ -28,6 +28,8 @@ try {
     $profilePath = Join-Path $run 'profile'
     [void][IO.Directory]::CreateDirectory($tmp)
     [void][IO.Directory]::CreateDirectory($profilePath)
+    $prior['CELLAN_SHARED_ON'] = [Environment]::GetEnvironmentVariable('CELLAN_SHARED_ON', 'Process')
+    Remove-Item -LiteralPath 'Env:CELLAN_SHARED_ON' -ErrorAction SilentlyContinue
     $vars = @{
         TEMP = $tmp
         TMP = $tmp

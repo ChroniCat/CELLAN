@@ -2766,7 +2766,7 @@ pub(super) fn write_with_style_receipt(
     let mut parallel_sheets: HashMap<String, ParallelDeltaPart> = HashMap::new();
     let mut changed_sst = false;
     let sst_exists = sst.is_some();
-    if sheets.len() >= 2 {
+    if sheets.len() >= 2 && !super::AUTOSAVE.get() {
         let mut jobs: Vec<(String, usize, &Sheet, &Store, Changes)> =
             Vec::with_capacity(sheets.len());
         for (part, (sheet, store, changes)) in sheets.drain() {

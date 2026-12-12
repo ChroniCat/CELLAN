@@ -1770,6 +1770,22 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
     const MIN_CHUNK_BYTES: usize = 512 * 1024;
     const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
     const IN_MEM_COMPRESSED_CAP: u64 = 32 * 1024 * 1024;
+    // Even one LazyPool worker would overlap the producer. During autosave
+    // reuse the streaming XML verifier on the caller instead of spawning it.
+    if super::AUTOSAVE.get() {
+        out.start_file(
+            part,
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(i64::from(level))),
+        )?;
+        let mut writer = VerifiedXmlWriter::new(&mut *out);
+        if !producer(&mut writer)? {
+            out.abort_file()?;
+            return Ok(None);
+        }
+        return Ok(Some(writer.finish(expected_root)?));
+    }
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
@@ -2145,7 +2161,7 @@ fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
     data: &[u8],
 ) -> Result<Option<(u32, u64)>> {
     const CHUNK_BYTES: usize = 1024 * 1024;
-    if data.len() < CHUNK_BYTES * 2 {
+    if super::AUTOSAVE.get() || data.len() < CHUNK_BYTES * 2 {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let sig = (crc.sum(), data.len() as u64);
@@ -2545,9 +2561,7 @@ impl<'a> FreshSst<'a> {
         let total_cells: usize = ordered_sheets.iter().map(|(_, s)| s.len()).sum();
         let per_sheet: Vec<(bool, FxHashMap<(usize, usize), (u32, &'a str)>, Vec<(usize, usize)>)> =
             if ordered_sheets.len() >= 2 && total_cells >= 32_768 {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let workers = super::save_parallelism(4)
                     .min(12)
                     .min(ordered_sheets.len());
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -5503,9 +5517,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
     shell_check.feed(footer.as_bytes());
     let shell_ok = shell_check.finish_document(Some("worksheet"));
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
+    let workers = super::save_parallelism(2)
         .min(max_bands.max(1))
         .clamp(1, 16);
     let (row_xfs, row_levels) = prepare_row_meta_vecs(sheet, direct_xf)?;
@@ -5795,9 +5807,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     }
     if large_jobs.len() >= 2 {
         large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
-        let avail = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
+        let avail = super::save_parallelism(2)
             .min(8);
         let workers = avail.min(large_jobs.len());
         let inner_bands = (avail / large_jobs.len()).max(1);
@@ -5851,9 +5861,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     }
 
     if small_jobs.len() >= 2 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
+        let workers = super::save_parallelism(2)
             .min(8)
             .min(small_jobs.len());
         let next_job = std::sync::atomic::AtomicUsize::new(0);
@@ -6026,9 +6034,7 @@ pub(super) fn write(
         if let Some(dxf) = direct_xf {
             if large_jobs.len() >= 2 {
                 large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
-                let avail = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(2)
+                let avail = super::save_parallelism(2)
                     .min(16);
                 let workers = avail.min(large_jobs.len());
                 let inner_bands = (avail / large_jobs.len()).max(2);
@@ -6092,9 +6098,7 @@ pub(super) fn write(
             Mem(Vec<u8>),
             File(tempfile::TempPath),
         }
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
+        let workers = super::save_parallelism(2)
             .min(16)
             .min(small_jobs.len());
         let next_job = std::sync::atomic::AtomicUsize::new(0);
@@ -7468,9 +7472,7 @@ pub(super) fn rebuild_from_base(
         });
         let base_archive = super::sheets::ArchiveBytes::open(base)?;
         let base_slice = base_archive.as_slice();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
+        let workers = super::save_parallelism(2)
             .min(16)
             .min(fallback_jobs.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);

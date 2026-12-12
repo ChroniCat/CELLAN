@@ -379,6 +379,13 @@ pub(crate) fn calc_worker_pool() -> &'static WorkerPool {
     })
 }
 
+/// Keep manual saves and close requests runnable even on a two-core machine.
+/// The UI admits one large automatic snapshot per window before submitting here.
+pub(crate) fn large_autosave_pool() -> &'static WorkerPool {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("cellan-autosave", 1, 8 * 1024 * 1024, true))
+}
+
 pub(crate) fn save_worker_pool() -> &'static WorkerPool {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
     // A busy open/parser must never take the last slot for a save or close.
