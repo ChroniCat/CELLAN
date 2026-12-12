@@ -6397,7 +6397,13 @@ impl SidePanelCard {
                                     .max_rect(locked_rect)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                            // Hover strokes can extend into the card padding. Keep the
+                            // layout locked and never paint beyond the card or parent.
+                            let clip = locked_rect
+                                .expand(ui.visuals().clip_rect_margin.max(0.0))
+                                .intersect(locked_rect + self.inner_margin)
+                                .intersect(ui.clip_rect());
+                            child.set_clip_rect(clip);
                             child.set_min_width(inner_w);
                             child.set_max_width(inner_w);
                             child.spacing_mut().scroll.floating = false;
@@ -7531,6 +7537,57 @@ mod state_tests {
         assert!(!rephc);
 
         crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn side_panel_card_preserves_clip_margin_for_edge_hover_stroke() {
+        let _env = crate::test_env::TestEnv::new("panel-hover-clip");
+        let ctx = egui::Context::default();
+        let mut tab = Rect::NOTHING;
+        for (frame, padding) in [10, 10, 0].into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(frame as f64 + 1.0),
+                events: if frame == 1 {
+                    vec![egui::Event::PointerMoved(tab.center())]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                side_panel_card("edge_hover_clip", 296.0, 260.0..=380.0)
+                    .inner_margin(egui::Margin::same(padding))
+                    .show(ctx, |ui, _| {
+                        let bounds = ui.max_rect();
+                        if padding == 0 {
+                            assert!(bounds.contains_rect(ui.clip_rect()));
+                        } else {
+                            assert!(ui.clip_rect().left() < bounds.left());
+                        }
+                        ui.horizontal(|ui| {
+                            let response = ui.selectable_label(true, "Edge");
+                            tab = response.rect;
+                            if frame == 1 {
+                                assert!(response.hovered());
+                            }
+                        });
+                    });
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            if frame == 1 {
+                let (stroke, clip) = output.shapes.iter().find_map(|paint| {
+                    if let egui::Shape::Rect(r) = &paint.shape
+                        && r.rect.contains(tab.center()) && r.rect.width() < tab.width() + 10.0
+                    {
+                        Some((r.rect, paint.clip_rect))
+                    } else {
+                        None
+                    }
+                }).expect("hovered tab must be painted");
+                assert!(clip.contains_rect(stroke), "clip={clip:?} tab={stroke:?}");
+            }
+        }
     }
 
     #[test]

@@ -714,7 +714,7 @@ pub(crate) fn draw_shape_studio_panel(
                     0 => {
                         // 1. 预设主题样式
                         ui.label(
-                            egui::RichText::new(pick("WPS 快捷样式", "Quick Styles"))
+                            egui::RichText::new(pick("快捷样式", "Quick Styles"))
                                 .size(11.5)
                                 .strong()
                                 .color(pal.text_weak),
@@ -1093,4 +1093,50 @@ pub(crate) fn draw_shape_studio_panel(
             });
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_studio_quick_styles_and_vector_sliders() {
+        let _env = crate::test_env::TestEnv::new("shape-studio-quick-styles");
+        let ctx = egui::Context::default();
+        let mut tb = TextBox::default();
+        tb.kind = ShapeKind::RoundedRect;
+        tb.fill = Some([0x44, 0x72, 0xC4]);
+        tb.line = Some([0x2F, 0x55, 0x97]);
+        tb.line_width_pt = 2.0;
+        let mut tab = 0;
+        let mut render = |time| ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_shape_studio_panel(ctx, &mut tb, (180.0, 100.0), &mut tab, 1);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        let _ = render(1.0);
+        let output = render(2.0);
+        let mut title = false;
+        let mut thumbs = 0;
+        for paint in &output.shapes {
+            match &paint.shape {
+                egui::Shape::Text(text) => {
+                    let label = text.galley.text();
+                    title |= label == pick("快捷样式", "Quick Styles");
+                    assert!(!label.contains("WPS"), "{label}");
+                }
+                egui::Shape::Circle(c) if (4.9..=5.9).contains(&c.radius) => thumbs += 1,
+                _ => {}
+            }
+        }
+        assert!(title, "expected the localized Quick Styles label");
+        // Opacity and line width each paint a thumb fill and outline.
+        assert!(thumbs >= 4, "expected two vector sliders, got {thumbs} circles");
+    }
 }
