@@ -12,6 +12,13 @@ try {
         [void][IO.Directory]::CreateDirectory($dir)
         [Environment]::SetEnvironmentVariable($key, $dir, "Process")
     }
+    # Always exercise the small correctness fixture here. Timed workloads run separately.
+    foreach ($key in @('CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
+                       'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS')) {
+        $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+        # PowerShell 7 can bind $null to an empty string, which is not a valid integer setting.
+        Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+    }
     $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
     if (-not (Test-Path -LiteralPath $cargo)) { $cargo = "cargo" }
 
@@ -916,7 +923,11 @@ try {
     Write-Host "[gate] All required data integrity regressions passed ($($verifiedNames.Count) unique names)."
 } finally {
     foreach ($key in $prior.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $prior[$key], "Process")
+        if ($null -eq $prior[$key]) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $prior[$key], 'Process')
+        }
     }
     if ((Split-Path -Parent ([IO.Path]::GetFullPath($runDir))) -eq $targetRoot -and (Test-Path -LiteralPath $runDir)) {
         Remove-Item -LiteralPath $runDir -Recurse -Force

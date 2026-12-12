@@ -75,12 +75,20 @@ try {
                 throw "Missing or incomplete suite $key"
             }
         }
+        . (Join-Path $PSScriptRoot 'performance-report.ps1')
+        $changes = @(git -c core.quotepath=false diff --no-renames --name-only $base $sha --)
+        if ($LASTEXITCODE) { throw 'Cannot classify the candidate' }
+        $perfVerdict = 'not applicable'
+        if (Test-CellanPerformanceImpact $changes) {
+            Assert-Candidate
+            $perfVerdict = Invoke-CellanPerformanceAdmission $sha (Join-Path $out 'performance')
+        }
         Assert-Candidate
     } catch {
-        Set-GateStatus failure "Windows Metrics or Gate failed against $base"
+        Set-GateStatus failure "Windows admission failed against $base"
         throw
     }
-    $message = "Windows MSVC, Metrics, $($g.total_suites_passed) suites, $($g.total_passed) checks passed against $base"
+    $message = "Windows MSVC, Metrics, $($g.total_suites_passed) suites, $($g.total_passed) checks, perf $perfVerdict against $base"
     Set-GateStatus success $message
     Write-Host "$sha $message"
 } finally {

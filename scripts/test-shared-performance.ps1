@@ -1,14 +1,19 @@
-# Synthetic data and loopback TCP only. Accept no user paths or live workbooks.
+# Synthetic data and loopback TCP only. OutJson is an output path.
 [CmdletBinding()]
 param(
     [ValidateRange(4096, 500000)][int]$Rows = 250000,
     [ValidateRange(1, 1000)][int]$Rounds = 5,
     [ValidateRange(0, 86400)][int]$Seconds = 60,
     [ValidateRange(0, 60000)][int]$MaxJoinFrameMs = 50,
-    [ValidateRange(0, 60000)][int]$MaxLiveP95Ms = 50
+    [ValidateRange(0, 60000)][int]$MaxLiveP95Ms = 50,
+    [string]$OutJson
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'shared-performance-results.ps1')
+if ($OutJson) {
+    $OutJson = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutJson)
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $prior = @{}
 Push-Location -LiteralPath $repo
@@ -40,19 +45,34 @@ try {
     }
     $log = Join-Path $run 'measurements.log'
     Write-Host "Loopback performance results in $log"
-    & $cargo test --locked --offline --profile bench -p app --no-default-features --features glow --bin app -- shared_perf_tests:: --test-threads=1 --nocapture |
-        Tee-Object -FilePath $log
-    $code = $LASTEXITCODE
-    if ($code -ne 0) { throw "Shared workbook tests failed ($code)" }
-    $results = Get-Content -LiteralPath $log
-    if (!($results -cmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored;') -or
-        @($results -cmatch 'SHARED_JOIN round=').Count -ne 4 * $Rounds -or
-        !($results -cmatch 'SHARED_LIVE pairs=')) {
-        throw 'Missing shared workbook measurement or test'
+    # Native stderr includes Rust warnings and a title update on almost every edit.
+    # Redirect it separately so Windows PowerShell does not turn a warning into a terminating error.
+    $diagnostics = Join-Path $run 'diagnostics.log'
+    $savedAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $cargo test --locked --offline --profile bench -p app --no-default-features --features glow --bin app -- shared_perf_tests:: --test-threads=1 --nocapture 2> $diagnostics |
+            Tee-Object -FilePath $log -ErrorAction Stop
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedAction
     }
+    if ($code -ne 0) {
+        Get-Content -LiteralPath $diagnostics -Tail 60 | Out-Host
+        throw "Shared workbook tests failed ($code). See $diagnostics"
+    }
+    $report = ConvertFrom-SharedPerformanceLog -Lines (Get-Content -LiteralPath $log) -Rows $Rows -Rounds $Rounds -Seconds $Seconds
+    if (!$OutJson) { $OutJson = Join-Path $run 'results.json' }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutJson))
+    [IO.File]::WriteAllText($OutJson, ($report | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+    Write-Host "Shared performance JSON in $OutJson"
 } finally {
     foreach ($key in $prior.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $prior[$key], 'Process')
+        if ($null -eq $prior[$key]) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $prior[$key], 'Process')
+        }
     }
     Pop-Location
 }

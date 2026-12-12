@@ -36,7 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-pe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-shared-performance.ps1 -Rows 250000 -Rounds 5 -Seconds 14400
 ```
 
-脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。每次运行都核对测试数量、四组加入样本和持续编辑输出。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
+脚本使用 `--profile bench`、Glow、关闭 LTO 和 32 个 codegen units，执行完恢复原进程环境变量。结果写入 Cargo 目标目录下独立的 `shared-perf-*/measurements.log`。编译和运行诊断单独写入 `diagnostics.log`。同目录的 `results.json` 保留逐组加入、逐段编辑与汇总数据。可用 `-OutJson` 指定新的 JSON 路径。脚本核对两个测试的全名、成功状态、每轮四种修改规模、三个房间完成数、编辑时长和样本计数。常规合入与发版通过[性能成绩单](performance-governance.md#性能成绩单)调用默认专项。正常数据完整性门禁用 8,192 行和至少六轮双向编辑检查正确性，不按调试构建的速度判断是否通过。
 
 ### 如何判读结果
 

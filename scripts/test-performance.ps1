@@ -1,0 +1,113 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string]$OutDirectory,
+    [string]$ExpectedCommit,
+    [string]$FixedBaseline,
+    [string]$StableBaseline
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+$repo = Split-Path -Parent $PSScriptRoot
+$sha = & git -C $repo rev-parse --verify HEAD
+if ($LASTEXITCODE -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot identify performance candidate' }
+$dirty = [bool](& git -C $repo status --porcelain=v1 --untracked-files=all)
+if ($LASTEXITCODE -or ($ExpectedCommit -and ($dirty -or $sha -cne $ExpectedCommit))) {
+    throw 'Performance admission requires the clean candidate commit'
+}
+if ($ExpectedCommit -and ($FixedBaseline -or $StableBaseline)) { throw 'Admission uses project references only' }
+if (!$OutDirectory) {
+    $OutDirectory = Join-Path $repo ('target\performance\' + $sha + '\' + [guid]::NewGuid().ToString('N'))
+}
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDirectory)
+if (Test-Path -LiteralPath $out) { throw "Use a fresh performance output directory: $out" }
+[void][IO.Directory]::CreateDirectory($out)
+Write-Host "Performance reports in $out"
+
+function Invoke-PerformanceSample([int]$Index) {
+    $script:phase = "wave-$Index"
+    $wavePath = Join-Path $out "wave-$Index.json"
+    $sharedPath = Join-Path $out "shared-$Index.json"
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'arch-baseline.ps1') -Mode Perf -OutJson $wavePath |
+        Out-Host
+    if ($LASTEXITCODE) { throw "Performance benchmarks or assertions failed ($LASTEXITCODE)" }
+    $wave = Get-Content -LiteralPath $wavePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($wave.commit -cne $sha -or $wave.mode -ne 'Perf') { throw 'Wrong performance sample commit or mode' }
+    $metrics = Get-CellanWaveMetrics $wave
+
+    $script:phase = "shared-$Index"
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-shared-performance.ps1') -OutJson $sharedPath |
+        Out-Host
+    if ($LASTEXITCODE) { throw "Shared workbook tests or timing limits failed ($LASTEXITCODE)" }
+    $shared = Get-Content -LiteralPath $sharedPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Add-CellanSharedMetrics $metrics $shared
+    if ($shared.metrics.join_peak_ms -gt 50 -or $shared.metrics.frame_p95_ms -gt 50) {
+        throw 'Shared workbook measurements exceed the 50 ms admission limit'
+    }
+    $script:phase = "comparison-$Index"
+    [pscustomobject]@{index=$Index; metrics=[pscustomobject]$metrics; shared=$shared.metrics}
+}
+
+# Keep the official Release profile unchanged outside this child process.
+$overrides = @{
+    CARGO_PROFILE_RELEASE_LTO='off'; CARGO_PROFILE_RELEASE_CODEGEN_UNITS='32'
+    CARGO_PROFILE_BENCH_LTO='off'; CARGO_PROFILE_BENCH_CODEGEN_UNITS='32'
+}
+$prior = @{}
+$phase = 'references'
+try {
+    foreach ($key in $overrides.Keys) {
+        $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+        [Environment]::SetEnvironmentVariable($key, $overrides[$key], 'Process')
+    }
+    $machine = Get-CellanPerformanceEnvironment
+    if (!$FixedBaseline) { $FixedBaseline = Join-Path $repo 'docs\performance-fixed.json' }
+    $fixed = Read-CellanPerformanceReference $FixedBaseline
+    Assert-CellanReferenceCoverage $fixed
+    $stable = if ($StableBaseline) { Read-CellanPerformanceReference $StableBaseline } else { Get-CellanPreviousRelease $repo }
+    if ($stable) {
+        # v2.5 predates shared_perf_tests. All subsequent archived reports must have both groups.
+        $legacy = $stable.commit -eq '02da6ea5a49867532e792210a845c59880f86256'
+        Assert-CellanReferenceCoverage $stable -WaveOnly:$legacy
+    }
+    if (!$stable) { Write-Warning 'No measured reference for the archived version. Stable comparison unavailable.' }
+    $rules = @(Read-CellanCalibrations (Join-Path $repo 'docs\performance-calibration.json'))
+    $runs = @(Invoke-PerformanceSample 1)
+    $report = New-CellanPerformanceReport $sha $dirty $machine $runs $fixed $stable $rules
+    if ($report.needs_confirmation) {
+        Write-Host 'Repeating calibrated outliers twice. All raw samples will be retained.'
+        $runs += @(Invoke-PerformanceSample 2; Invoke-PerformanceSample 3)
+        $report = New-CellanPerformanceReport $sha $dirty $machine $runs $fixed $stable $rules
+    }
+    $phase = 'candidate'
+    $head = & git -C $repo rev-parse --verify HEAD
+    if ($LASTEXITCODE -or $head -cne $sha) { throw 'HEAD changed during performance tests' }
+    $changed = [bool](& git -C $repo status --porcelain=v1 --untracked-files=all)
+    if ($LASTEXITCODE -or ($changed -and !$dirty)) { throw 'Candidate changed during performance tests' }
+    $phase = 'report'
+    Write-CellanPerformanceReport $report $out
+    foreach ($kind in 'fixed','stable') {
+        $comparison = $report.comparisons[$kind]
+        Write-Host ("[performance] {0} {1}: compared={2}, alerts={3}, missing or incomparable={4}" -f $kind, $comparison.commit,
+            $comparison.compared, $comparison.warnings, $comparison.unverified)
+    }
+    Write-Host "[performance] $($report.verdict) $sha"
+} catch {
+    $failure = [ordered]@{schema_version=1; commit=$sha; verdict='NO-GO'; failed_phase=$phase}
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText((Join-Path $out 'failure.json'), ($failure | ConvertTo-Json), $utf8)
+    $reason = "# CELLAN NO-GO`n`nCommit $sha`n`nFailed during $phase. See the command output and completed samples.`n"
+    [IO.File]::WriteAllText((Join-Path $out 'report.md'), $reason, $utf8)
+    throw
+} finally {
+    foreach ($key in $prior.Keys) {
+        if ($null -eq $prior[$key]) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $prior[$key], 'Process')
+        }
+    }
+}
+if ($report.verdict -eq 'NO-GO') { exit 2 }
+exit 0

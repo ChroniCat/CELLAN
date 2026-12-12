@@ -44,7 +44,8 @@ python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --wor
 
 按 [M7–M10 准入规范](performance-governance.md)复核本次改动。以下是人工核对项，专项测试的适用范围和未验证项写入[验证记录](performance-governance.md#验证记录)。
 
-- [ ] 核对候选提交号、变更范围和适用的回归。正式发版前单独运行 [Release](../AGENTS.md)，核对性能报告中的缺测和告警。发布脚本会复跑数据完整性检查。
+- [ ] 核对候选提交号、变更范围和适用的回归。正式发版前单独运行 [Release](../AGENTS.md)，核对性能报告中的缺测和告警。发布脚本会复跑数据完整性检查并生成[性能成绩单](performance-governance.md#性能成绩单)。
+- [ ] 核对双人三表的测试规模、轮数、最慢帧和超时次数，记录与固定基准、上一稳定版的差异。标注缺测或环境不可比的项目。正式发版验收后核对主仓 `dist/performance/<完整提交号>.json` 和 `dist/CELLAN/版本.txt` 中的提交号一致。
 - [ ] 涉及多工作簿或协作时，区分小样本行为测试与[共享性能专项](shared-performance.md)的结论。核对前台响应、后台进度、保存重开和重连后的数据。
 - [ ] 涉及计算或资源生命周期时，核对局部和全量路径、实际工作量、切页或关闭后的任务归属与释放。明确长测时长和真实设备覆盖范围。
 

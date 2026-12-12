@@ -218,6 +218,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Admission failed' }
 git push origin HEAD:refs/heads/main
 ```
 
-[验证脚本](../scripts/verify-main.ps1) 每次创建独立报告，重跑 Metrics 和 Gate，检查提交、基线、测试组和忽略数。省略 `-Publish` 仅本地验证。启用后使用已有 GitHub HTTPS 凭据向当前提交登记状态，需有写入提交状态的权限。主线变化、合并或变基生成新提交后要重新验证。此检查信任有权发布状态的维护者。仓库规则拒绝缺少成功状态的提交。
+[验证脚本](../scripts/verify-main.ps1) 每次创建独立报告，重跑 Metrics 和 Gate，检查提交、基线、测试组和忽略数。修改 Rust 仓库代码、依赖、构建配置、性能脚本或基准时还会运行[性能成绩单](performance-governance.md#性能成绩单)。记录报告路径，并核对基准和本次变更相关的告警。省略 `-Publish` 仅本地验证。启用后使用已有 GitHub HTTPS 凭据向当前提交登记状态，需有写入提交状态的权限。主线变化、合并或变基生成新提交后要重新验证。此检查信任有权发布状态的维护者。仓库规则拒绝缺少成功状态的提交。
 
 [托管工作流](../.github/workflows/admission.yml) 可手动发起独立复核，使用只读仓库权限。个人样本、发布凭据及本机数据不进入托管环境。
