@@ -51,6 +51,9 @@ fn poll(peers: &mut [SheetApp], ctx: &egui::Context, monitor: bool) {
         p.poll_silent_recalc();
         p.start_silent_recalc(ctx);
         p.poll_save();
+        if p.app.backup_center.is_busy() {
+            p.tick_backup_center(ctx);
+        }
         if monitor {
             p.tick_session_monitor(ctx);
         }
@@ -82,7 +85,7 @@ fn wait(
             for p in peers.iter() {
                 let c = &p.doc.collab;
                 eprintln!(
-                    "{} host={} joined={} snapshot={} lost={} dirty={} saving={} live={} marker={:?} A1={:?} B1={:?} status={}",
+                    "{} host={} joined={} snapshot={} lost={} dirty={} saving={} backup={} live={} marker={:?} A1={:?} B1={:?} status={}",
                     p.app.my_name,
                     host(p),
                     c.joined_doc,
@@ -90,6 +93,7 @@ fn wait(
                     c.room_lost,
                     p.wb.dirty,
                     p.tasks.saving.is_some(),
+                    p.app.backup_center.is_busy(),
                     p.net.as_ref().is_some_and(|n| n.is_live()),
                     p.wb.sheet(0).value(2, 0),
                     p.wb.sheet(0).value(0, 0),
@@ -133,6 +137,14 @@ fn ledger(wb: &Workbook, expected: &[i32], shifted: bool, amount: i32) -> bool {
             .all(|(i, &v)| cell(wb, 0, i as u32 + 2, v))
 }
 
+// The save callback can enqueue a separate vault job. Give the UI its
+// result before the host leaves, without adding vault time to the XLSX timer.
+fn drain_backups(peers: &mut [SheetApp], ctx: &egui::Context) {
+    wait(peers, ctx, "backup_drained", |ps| {
+        ps.iter().all(|p| !p.app.backup_center.is_busy())
+    });
+}
+
 fn autosave(
     peers: &mut [SheetApp],
     ctx: &egui::Context,
@@ -151,6 +163,7 @@ fn autosave(
         started && ps.iter().all(|p| !p.wb.dirty && p.tasks.saving.is_none())
     });
     peers[h].app.autosave = false;
+    drain_backups(peers, ctx);
     let disk = sheetcore::xlsx::load(path).unwrap();
     assert_eq!(disk.sheet(0).freeze, Some((2, 1)));
     assert_eq!(
@@ -318,8 +331,12 @@ fn scenario(count: usize) {
         p.leave_session();
     }
     peers.iter_mut().find(|p| host(p)).unwrap().leave_session();
+    drop(peers);
+    drop(failed);
+    drop(ctx);
+    drop(env);
     eprintln!(
-        "MATRIX pass clients={count} burst={} ms={}",
+        "MATRIX scenario_done clients={count} burst={} ms={}",
         count * 8,
         start.elapsed().as_millis()
     );
@@ -365,6 +382,7 @@ fn host_save_during_guest_edit_advances_only_after_covering_receipt() {
         ps[0].tick_autosave(None);
         ps.iter().all(|p| !p.wb.dirty && p.tasks.saving.is_none())
     });
+    drain_backups(&mut peers, &ctx);
     let disk = sheetcore::xlsx::load(&path).unwrap();
     assert!(cell(&disk, 0, 0, 17) && cell(&disk, 0, 1, 23));
     assert!(peers[1].doc.collab.pending_ooxml.is_none());

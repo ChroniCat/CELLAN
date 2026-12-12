@@ -137,7 +137,11 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 ## 协作故障模拟
 
-在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-fault-matrix.ps1`。默认依次运行 7、17、29 端，可追加 `-Clients 29` 单独回放。每档独立进程，日志位于 `target/fault-matrix-<运行编号>/`。固定种子 29890 控制写入次序，实际网络调度和接任者可能变化。
+在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-fault-matrix.ps1`。默认依次运行 7、17、29 端。追加 `-Clients 17 -Repeat 8` 可单独回放 17 端八次。每次每档独立进程，日志位于 `target/fault-matrix-<运行编号>/`。固定种子 29890 控制写入次序，实际网络调度和接任者可能变化。
+
+检查 `results.csv` 中每个进程的 PID、断言结果、退出码及状态。只有 `passed` 表示该档完整通过。`exit_after_pass` 表示用例已通过但进程异常退出，整轮仍判失败。保留对应的 `.out` 和 `.log`，用同一 PID 的异常记录定位。进程总耗时 `ProcessMs` 包括启动与退出，不能当作接任或保存耗时。
+
+保存场景分别记录 XLSX 自动保存和备份结果处理（`backup_drained`）。后者只确认应用收到了任务结果。测试主动释放各端和隔离环境后才写 `scenario_done`，此时仍需外层脚本检查进程退出。
 
 [故障用例](../crates/app/src/fault_matrix_tests.rs)每档在一个进程内运行多个无界面 SheetApp 实例，端数包含主持人。实例使用本机回环 TCP 和标记为共享的隔离目录。每端连续写 8 个独占单元格，检查所有值和公式。随后断开一名访客，在离线窗口插入行，重连后撤销、重做、冻结窗格并自动保存。
 
