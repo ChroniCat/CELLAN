@@ -1579,6 +1579,11 @@ impl<'a> Iterator for StyleColumnIter<'a> {
 
 impl CellStyles {
     #[inline]
+    pub fn version(&self) -> &CellVersion {
+        &self.version
+    }
+
+    #[inline]
     pub(crate) fn page(&self, pi: u32) -> Option<&Arc<StylePage>> {
         if pi < DIRECT_PAGE_LIMIT {
             self.pages.get(pi as usize)?.as_ref()
@@ -1590,6 +1595,23 @@ impl CellStyles {
     #[inline]
     pub(crate) fn page_col(&self, pi: u32, col: u32) -> Option<&Arc<StyleColumn>> {
         self.page(pi)?.get_col(col)
+    }
+
+    /// Returns `true` if any explicit cell style exists in column `col` within `[r1, r2]`.
+    pub fn has_any_in_col_range(&self, r1: u32, r2: u32, col: u32) -> bool {
+        if r1 > r2 || self.is_empty() {
+            return false;
+        }
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        for pi in p1..=p2 {
+            if let Some(page) = self.page(pi)
+                && page.cols.has_col(col)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -4132,6 +4154,11 @@ impl ValueSlab {
         matches!(self.repr, ValueSlabRepr::Sparse(_))
     }
 
+    #[inline]
+    pub fn is_materialized(&self) -> bool {
+        self.dense_cache.get().is_some()
+    }
+
     /// Borrow `(codes, dict)` when this slab is stored in 1-byte `DictText` form.
     /// `dict[0]` is `Value::Empty`, and `dict[1..]` are distinct `Value::Text` values.
     #[inline]
@@ -4205,9 +4232,73 @@ impl ValueSlab {
         }
     }
 
-    /// Visit every occupied `(ro, &Value)` in ascending row order without materializing `dense_cache`.
+    /// Visit every occupied `(ro, &'a Value)` in ascending row order within `[start, end)`
+    /// without materializing `dense_cache`.
     #[inline]
-    pub fn for_each_occupied(&self, mut f: impl FnMut(usize, &Value)) {
+    pub fn for_each_occupied_in<'a>(&'a self, start: usize, end: usize, mut f: impl FnMut(usize, &'a Value)) {
+        let _ = self.try_for_each_occupied_in(start, end, |ro, v| {
+            f(ro, v);
+            Ok::<(), ()>(())
+        });
+    }
+
+    /// Fallible zero-materialization iteration over occupied `(ro, &'a Value)` in `[start, end)`.
+    #[inline]
+    pub fn try_for_each_occupied_in<'a, E>(
+        &'a self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &'a Value) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let hi = end.min(self.len as usize);
+        if start >= hi {
+            return Ok(());
+        }
+        let mask = row_range_mask(start as u32, (hi - 1) as u32);
+        let sw = start / 64;
+        let ew = (hi - 1) / 64;
+        match &self.repr {
+            ValueSlabRepr::Sparse(items) => {
+                let mut rank = count_bits_below(&self.present, start as u32);
+                for w in sw..=ew {
+                    let mut bits = self.present[w] & mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        f(w * 64 + tz, &items[rank])?;
+                        rank += 1;
+                    }
+                }
+            }
+            ValueSlabRepr::Dict { codes, dict } => {
+                for w in sw..=ew {
+                    let mut bits = self.present[w] & mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        f(ro, &dict[codes[ro] as usize])?;
+                    }
+                }
+            }
+            ValueSlabRepr::Dense(vals) => {
+                for w in sw..=ew {
+                    let mut bits = self.present[w] & mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        f(ro, &vals[ro])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every occupied `(ro, &'a Value)` in ascending row order without materializing `dense_cache`.
+    #[inline]
+    pub fn for_each_occupied<'a>(&'a self, mut f: impl FnMut(usize, &'a Value)) {
         match &self.repr {
             ValueSlabRepr::Sparse(items) => {
                 let mut rank = 0usize;
@@ -4877,7 +4968,89 @@ impl MixedSlab {
     }
 
     #[inline]
-    pub fn for_each_occupied(&self, mut f: impl FnMut(usize, &Cell)) {
+    pub fn is_materialized(&self) -> bool {
+        self.dense_cache.get().is_some()
+    }
+
+    #[inline]
+    pub fn has_formula_in(&self, start: usize, end: usize) -> bool {
+        let hi = end.min(self.len());
+        if start >= hi {
+            return false;
+        }
+        if self.dirty_mut
+            && let MixedSlabRepr::Dense(cells) = &self.repr
+        {
+            return cells[start..hi.min(cells.len())]
+                .iter()
+                .any(|c| c.formula.is_some());
+        }
+        has_bits_in(&self.formula_mask, start, hi)
+    }
+
+    #[inline]
+    pub fn for_each_occupied_in<'a>(&'a self, start: usize, end: usize, mut f: impl FnMut(usize, &'a Cell)) {
+        let _ = self.try_for_each_occupied_in(start, end, |ro, c| {
+            f(ro, c);
+            Ok::<(), ()>(())
+        });
+    }
+
+    #[inline]
+    pub fn try_for_each_occupied_in<'a, E>(
+        &'a self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &'a Cell) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let hi = end.min(self.len());
+        if start >= hi {
+            return Ok(());
+        }
+        if self.dirty_mut
+            && let MixedSlabRepr::Dense(cells) = &self.repr
+        {
+            let lim = hi.min(cells.len());
+            for (ro, c) in cells[start..lim].iter().enumerate() {
+                if !c.is_blank() {
+                    f(start + ro, c)?;
+                }
+            }
+            return Ok(());
+        }
+        let mask = row_range_mask(start as u32, (hi - 1) as u32);
+        let sw = start / 64;
+        let ew = (hi - 1) / 64;
+        match &self.repr {
+            MixedSlabRepr::Sparse(items) => {
+                let mut rank = count_bits_below(&self.present, start as u32);
+                for w in sw..=ew {
+                    let mut bits = self.present[w] & mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        f(w * 64 + tz, &items[rank])?;
+                        rank += 1;
+                    }
+                }
+            }
+            MixedSlabRepr::Dense(cells) => {
+                for w in sw..=ew {
+                    let mut bits = self.present[w] & mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        f(ro, &cells[ro])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn for_each_occupied<'a>(&'a self, mut f: impl FnMut(usize, &'a Cell)) {
         if self.dirty_mut
             && let MixedSlabRepr::Dense(cells) = &self.repr
         {
@@ -7202,15 +7375,72 @@ impl Store {
         })
     }
 
-    /// 单列范围内的连续访问：跨页拼接
+    /// Zero-materialization iteration over occupied rows in column `c` within `[r1, r2]`.
+    /// Stops early if `f` returns `false`.
+    pub fn for_each_col_occupied_row(
+        &self,
+        r1: u32,
+        r2: u32,
+        c: u32,
+        mut f: impl FnMut(u32) -> bool,
+    ) {
+        if r1 > r2 {
+            return;
+        }
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        for (pi, page) in self.iter_pages_in(p1, p2) {
+            if !page.has_col(c) {
+                continue;
+            }
+            let Some(slab) = page.cols.get(c) else { continue };
+            let base = pi * PAGE_ROWS;
+            let start = r1.saturating_sub(base) as usize;
+            let end = ((r2 - base) as usize + 1).min(slab.len());
+            if start >= end {
+                continue;
+            }
+            let rmask = row_range_mask(start as u32, (end - 1) as u32);
+            let pm = slab.row_mask();
+            let sw = start / 64;
+            let ew = (end - 1) / 64;
+            for w in sw..=ew {
+                let mut bits = pm[w] & rmask[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let row = base + w as u32 * 64 + tz;
+                    if !f(row) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 单列范围内的连续访问：跨页拼接（零 dense_cache 物化）
     pub fn column_span(&self, r1: u32, r2: u32, c: u32) -> Vec<Cow<'_, Cell>> {
         let mut out = Vec::new();
-        for (_, slice) in self.column_typed_slices(r1, r2, c) {
-            match slice {
-                ColSlice::Numbers { present, start, values } => {
-                    for (i, &n) in values.iter().enumerate() {
-                        let ro = start + i;
-                        if (present[ro / 64] & (1u64 << (ro % 64))) != 0 {
+        if r1 > r2 {
+            return out;
+        }
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        for (pi, page) in self.iter_pages_in(p1, p2) {
+            if !page.has_col(c) {
+                continue;
+            }
+            let Some(slab) = page.cols.get(c) else { continue };
+            let base = pi * PAGE_ROWS;
+            let start = r1.saturating_sub(base) as usize;
+            let end = ((r2 - base) as usize + 1).min(slab.len());
+            if start >= end {
+                continue;
+            }
+            match slab.as_ref() {
+                ColSlab::Numbers(ns) => {
+                    for ro in start..end {
+                        if let Some(n) = ns.get(ro as u32) {
                             out.push(Cow::Owned(Cell {
                                 value: Value::Number(n),
                                 formula: None,
@@ -7220,16 +7450,22 @@ impl Store {
                         }
                     }
                 }
-                ColSlice::Values(vs) => {
-                    out.extend(vs.iter().map(|v| {
-                        Cow::Owned(Cell {
-                            value: v.clone(),
+                ColSlab::Values(vs) => {
+                    for ro in start..end {
+                        let val = vs.get_val(ro).cloned().unwrap_or(Value::Empty);
+                        out.push(Cow::Owned(Cell {
+                            value: val,
                             formula: None,
-                        })
-                    }));
+                        }));
+                    }
                 }
-                ColSlice::Mixed(cs) => {
-                    out.extend(cs.iter().map(Cow::Borrowed));
+                ColSlab::Mixed(cs) => {
+                    for ro in start..end {
+                        match cs.get_cell(ro) {
+                            Some(cell) => out.push(Cow::Borrowed(cell)),
+                            None => out.push(Cow::Owned(Cell::default())),
+                        }
+                    }
                 }
             }
         }

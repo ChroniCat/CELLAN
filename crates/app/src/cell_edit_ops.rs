@@ -825,23 +825,16 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         let applied = if !any_border_edge {
             apply_style_cached(host, apply_non_edge)
         } else {
-            let rects = host.sel_rects();
-            apply_style_xy(host, move |s, r, c| {
-                if let Some(&(t, l, b, right)) = rects
-                    .iter()
-                    .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
-                {
-                    for (i, at_edge) in [c == l, c == right, r == t, r == b].into_iter().enumerate()
-                    {
-                        if at_edge && side_changed[i] {
-                            s.border[i] = lines[i];
-                        }
-                        if !at_edge && i < 2 && inside_v_changed {
-                            s.border[i] = lines[5];
-                        }
-                        if !at_edge && i >= 2 && inside_h_changed {
-                            s.border[i] = lines[4];
-                        }
+            apply_style_rect_edges(host, move |s, edges| {
+                for (i, at_edge) in edges.into_iter().enumerate() {
+                    if at_edge && side_changed[i] {
+                        s.border[i] = lines[i];
+                    }
+                    if !at_edge && i < 2 && inside_v_changed {
+                        s.border[i] = lines[5];
+                    }
+                    if !at_edge && i >= 2 && inside_h_changed {
+                        s.border[i] = lines[4];
                     }
                 }
                 apply_non_edge(s);
@@ -1443,6 +1436,159 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     apply_style_xy(host, move |st, _r, _c| f(st))
 }
 
+/// Decompose a visible rect `(vr1, vc1, vr2, vc2)` against its owning selection rect
+/// `(t, l, b, right)` into at most 9 disjoint sub-rectangles, each carrying a constant
+/// `[at_left, at_right, at_top, at_bottom]` edge mask for O(pages) slab-level style remapping.
+fn decompose_rect_edge_bands(
+    outer: (u32, u32, u32, u32),
+    vis: (u32, u32, u32, u32),
+) -> Vec<((u32, u32, u32, u32), [bool; 4])> {
+    let (t, l, b, right) = outer;
+    let (vr1, vc1, vr2, vc2) = vis;
+    let mut row_bands: [(u32, u32, bool, bool); 3] = [(0, 0, false, false); 3];
+    let mut rn = 0usize;
+    if vr1 <= t && t <= vr2 {
+        row_bands[rn] = (t, t, true, t == b);
+        rn += 1;
+    }
+    if t.saturating_add(1) < b {
+        let ir1 = vr1.max(t + 1);
+        let ir2 = vr2.min(b - 1);
+        if ir1 <= ir2 {
+            row_bands[rn] = (ir1, ir2, false, false);
+            rn += 1;
+        }
+    }
+    if b > t && vr1 <= b && b <= vr2 {
+        row_bands[rn] = (b, b, false, true);
+        rn += 1;
+    }
+
+    let mut col_bands: [(u32, u32, bool, bool); 3] = [(0, 0, false, false); 3];
+    let mut cn = 0usize;
+    if vc1 <= l && l <= vc2 {
+        col_bands[cn] = (l, l, true, l == right);
+        cn += 1;
+    }
+    if l.saturating_add(1) < right {
+        let ic1 = vc1.max(l + 1);
+        let ic2 = vc2.min(right - 1);
+        if ic1 <= ic2 {
+            col_bands[cn] = (ic1, ic2, false, false);
+            cn += 1;
+        }
+    }
+    if right > l && vc1 <= right && right <= vc2 {
+        col_bands[cn] = (right, right, false, true);
+        cn += 1;
+    }
+
+    let mut out = Vec::with_capacity(rn * cn);
+    for &(sr1, sr2, at_top, at_bot) in &row_bands[..rn] {
+        for &(sc1, sc2, at_left, at_right) in &col_bands[..cn] {
+            out.push(((sr1, sc1, sr2, sc2), [at_left, at_right, at_top, at_bot]));
+        }
+    }
+    out
+}
+
+/// Apply edge-dependent styles (borders / format-dialog borders) using O(pages) slab-level
+/// `StyleRemapCache` on large offline rectangular selections instead of per-cell `CellStyle::clone()`.
+pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bool; 4])>(
+    host: &mut impl CellStyleHost,
+    f: F,
+) -> bool {
+    let sel_rects = host.sel_rects();
+    if sel_rects.len() == 1 && !host.has_net() {
+        {
+            let ctx = host.ctx_mut();
+            if ctx.deps_pending {
+                *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+                return false;
+            }
+        }
+        let prot_denied = {
+            let ctx = host.ctx_mut();
+            ctx.wb
+                .sheet(ctx.sheet_idx)
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+        };
+        if prot_denied && host.rects_have_locked(&sel_rects) {
+            *host.ctx_mut().status =
+                "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+            return false;
+        }
+        let mut rects = host.visible_rects_for_filter(&sel_rects);
+        {
+            let ctx = host.ctx_mut();
+            clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
+        }
+        if rects.is_empty() {
+            return false;
+        }
+        let total: u64 = rects
+            .iter()
+            .map(|(r1, c1, r2, c2)| (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64)
+            .sum();
+        if !rects.iter().any(|&rc| is_axis_rect(rc))
+            && total > sheetcore::undo::COW_BATCH_THRESHOLD as u64
+        {
+            let si = host.ctx_mut().sheet_idx;
+            for &rect in &rects {
+                if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
+                    *host.ctx_mut().status = format!(
+                        "{holder} 正在编辑 {}，不能设置格式",
+                        sheetcore::cell_name(row, col)
+                    );
+                    return false;
+                }
+            }
+            let outer = sel_rects[0];
+            let (before_sheet, focus, recalc) = {
+                let ctx = host.ctx_mut();
+                let before_sheet = ctx.wb.sheet(si).clone();
+                let mut caches: [Option<sheetcore::model::StyleRemapCache>; 16] =
+                    std::array::from_fn(|_| None);
+                for &vis in &rects {
+                    for (sub_rect, edges) in decompose_rect_edge_bands(outer, vis) {
+                        let mask_idx = (edges[0] as usize)
+                            | ((edges[1] as usize) << 1)
+                            | ((edges[2] as usize) << 2)
+                            | ((edges[3] as usize) << 3);
+                        let cache = caches[mask_idx]
+                            .get_or_insert_with(|| sheetcore::model::StyleRemapCache::new(&ctx.wb.styles));
+                        let mut apply_band = |st: &mut sheetcore::style::CellStyle| f(st, edges);
+                        ctx.wb
+                            .remap_sheet_style_rect_cached(si, sub_rect, cache, &mut apply_band);
+                    }
+                }
+                let focus = (si, ctx.sel.0, ctx.sel.1);
+                let recalc = if ctx.wb.precision_as_displayed {
+                    sheetcore::tx::RecalcScope::Full
+                } else {
+                    sheetcore::tx::RecalcScope::None
+                };
+                (before_sheet, focus, recalc)
+            };
+            host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
+            let undo_id = host.ctx_mut().undo.top_undo_id();
+            host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+            std::thread::spawn(move || drop(before_sheet));
+            return true;
+        }
+    }
+    apply_style_xy(host, move |st, r, c| {
+        if let Some(&(t, l, b, right)) = sel_rects
+            .iter()
+            .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
+        {
+            f(st, [c == l, c == right, r == t, r == b]);
+        }
+    })
+}
+
 /// 同上，但闭包能拿到格子坐标（画边框要用）。
 pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
     host: &mut impl CellStyleHost,
@@ -1814,21 +1960,13 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
 /// 只给选区外沿加边框（内部各格不重复画）。
 #[allow(dead_code)]
 pub(crate) fn outer_border(host: &mut impl CellStyleHost, style: u8, color: [u8; 3]) {
-    let (r1, c1, r2, c2) = host.sel_rect();
-    apply_style_xy(host, move |st, r, c| {
+    apply_style_rect_edges(host, move |st, edges| {
         let mut b = st.border;
         // 左 右 上 下
-        if c == c1 {
-            b[0] = sheetcore::style::Border { style, color };
-        }
-        if c == c2 {
-            b[1] = sheetcore::style::Border { style, color };
-        }
-        if r == r1 {
-            b[2] = sheetcore::style::Border { style, color };
-        }
-        if r == r2 {
-            b[3] = sheetcore::style::Border { style, color };
+        for (i, at_edge) in edges.into_iter().enumerate() {
+            if at_edge {
+                b[i] = sheetcore::style::Border { style, color };
+            }
         }
         st.border = b;
     });
@@ -4306,5 +4444,37 @@ mod tests {
             col_host.format_dlg.fmt_mixed.bold,
             "explicit row style-0 pin over styled column must report mixed bold"
         );
+    }
+
+    #[test]
+    fn apply_style_rect_edges_large_selection_matches_per_cell_borders_and_undo() {
+        let mut host = MockCellStyleHost::new();
+        // 3,000 x 3 = 9,000 cells (> COW_BATCH_THRESHOLD = 4,096), non-axis selection.
+        host.sel = (2, 1);
+        host.sel_end = (3001, 3);
+        let pen = sheetcore::style::Border { style: 2, color: [10, 20, 30] };
+        let ok = apply_style_rect_edges(&mut host, move |st, edges| {
+            for (i, at_edge) in edges.into_iter().enumerate() {
+                if at_edge {
+                    st.border[i] = pen;
+                }
+            }
+        });
+        assert!(ok);
+        let sh = host.wb.sheet(0);
+        let b_of = |r, c| host.wb.styles.get(sh.style_of(r, c)).border;
+        // 4 corners: [left, right, top, bottom]
+        assert_eq!(b_of(2, 1), [pen, Default::default(), pen, Default::default()]);
+        assert_eq!(b_of(2, 3), [Default::default(), pen, pen, Default::default()]);
+        assert_eq!(b_of(3001, 1), [pen, Default::default(), Default::default(), pen]);
+        assert_eq!(b_of(3001, 3), [Default::default(), pen, Default::default(), pen]);
+        // 4 edges (non-corner)
+        assert_eq!(b_of(2, 2), [Default::default(), Default::default(), pen, Default::default()]);
+        assert_eq!(b_of(3001, 2), [Default::default(), Default::default(), Default::default(), pen]);
+        assert_eq!(b_of(1500, 1), [pen, Default::default(), Default::default(), Default::default()]);
+        assert_eq!(b_of(1500, 3), [Default::default(), pen, Default::default(), Default::default()]);
+        // Interior untouched (style 0!)
+        assert_eq!(sh.style_of(1500, 2), 0);
+        assert_eq!(b_of(1500, 2), [Default::default(); 4]);
     }
 }

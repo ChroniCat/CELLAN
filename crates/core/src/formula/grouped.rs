@@ -1,6 +1,98 @@
 use super::*;
 use crate::pivot_engine::PivotRowKind;
 
+/// Per-recalc cached summary of a pivot source column's numeric (general vs calendar-date)
+/// and exact text values, avoiding O(source_rows) rescans on every `GETPIVOTDATA` call.
+pub(super) struct PivotSrcColScan {
+    /// `canonical_f64_bits -> bitflags`: bit 0 = has_general, bit 1 = has_date.
+    num_flags: FxHashMap<u64, u8>,
+    raw_texts: FxHashSet<String>,
+    texts_complete: bool,
+}
+
+impl PivotSrcColScan {
+    const MAX_TRACKED_TEXTS: usize = 65_536;
+
+    fn build(wb: &Workbook, src_idx: usize, r1: u32, r2: u32, col: u32) -> Self {
+        let src = wb.sheet(src_idx);
+        let mut num_flags: FxHashMap<u64, u8> = FxHashMap::default();
+        let mut raw_texts: FxHashSet<String> = FxHashSet::default();
+        let mut texts_complete = true;
+        let mut cal_cache: FxHashMap<u16, bool> = FxHashMap::default();
+        for (pos, cell) in src.iter_rect_views((r1, col, r2, col)) {
+            match cell.value().as_ref() {
+                crate::Value::Number(n) => {
+                    let bits = if *n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() };
+                    let sid = src.style_of(pos.row, col);
+                    let is_cal = *cal_cache.entry(sid).or_insert_with(|| {
+                        crate::style::is_calendar_format(&wb.styles.get(sid).format)
+                    });
+                    let bit = if is_cal { 2u8 } else { 1u8 };
+                    *num_flags.entry(bits).or_insert(0) |= bit;
+                }
+                crate::Value::Text(t) => {
+                    if texts_complete {
+                        if raw_texts.len() < Self::MAX_TRACKED_TEXTS {
+                            if !raw_texts.contains(t.as_ref()) {
+                                raw_texts.insert(t.as_ref().to_owned());
+                            }
+                        } else {
+                            texts_complete = false;
+                            raw_texts.clear();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            num_flags,
+            raw_texts,
+            texts_complete,
+        }
+    }
+}
+
+fn lookup_pivot_src_col_flags(
+    wb: &Workbook,
+    cache: &mut FxHashMap<(usize, u32, u32, u32), PivotSrcColScan>,
+    src_idx: usize,
+    r1: u32,
+    r2: u32,
+    col: u32,
+    item: &crate::Value,
+    n: f64,
+    numeric_query: bool,
+) -> (bool, bool, bool) {
+    let key = (src_idx, r1, r2, col);
+    if !cache.contains_key(&key) {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, PivotSrcColScan::build(wb, src_idx, r1, r2, col));
+    }
+    let scan = &cache[&key];
+    let has_exact_text = if !numeric_query {
+        if let crate::Value::Text(t) = item {
+            if scan.texts_complete {
+                scan.raw_texts.contains(t.as_ref())
+            } else {
+                // Rare ultra-high-cardinality unique text column: exact fallback scan.
+                let src = wb.sheet(src_idx);
+                src.iter_rect_views((r1, col, r2, col))
+                    .any(|(_, cell)| cell.value().as_ref() == item)
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let bits = if n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() };
+    let flags = scan.num_flags.get(&bits).copied().unwrap_or(0);
+    (has_exact_text, (flags & 1) != 0, (flags & 2) != 0)
+}
+
 impl Calc<'_> {
     pub(super) fn get_pivot_data(&mut self, nodes: &[Node], si: usize) -> FValue {
         if nodes.len() < 2 || nodes.len() % 2 != 0 {
@@ -183,8 +275,13 @@ impl Calc<'_> {
                 _ => false,
             }
         };
+        let lookup_idx = p.last_meta.lookup_index();
+        let src_data_r1 = r1.saturating_add(1);
+        let src_data_r2 = p.spec.source.2;
+        let wb_ref = self.wb;
+        let src_scans = &mut self.pivot_src_col_scans;
         for ((name, caption), item) in fields.iter().zip(&typed_items) {
-            let key = |group: &crate::pivot::GroupBy, col: u32| {
+            let mut key = |group: &crate::pivot::GroupBy, col: u32, axis_hint: Option<(bool, usize)>| {
                 if *group != crate::pivot::GroupBy::None {
                     return caption.clone();
                 }
@@ -201,7 +298,7 @@ impl Calc<'_> {
                                 [month, day, year] if year.len() == 4 => format!("{year}-{month}-{day}"),
                                 _ => text.to_string(),
                             };
-                            crate::pivot_field_filter::date::parse_input(self.wb.date_system, &iso)
+                            crate::pivot_field_filter::date::parse_input(wb_ref.date_system, &iso)
                         })
                     }
                     _ => None,
@@ -211,20 +308,34 @@ impl Calc<'_> {
                 let general = crate::pivot::member_key(&numeric, group);
                 let date = crate::pivot::typed_member_key(&numeric, group, true);
                 let numeric_query = matches!(item, crate::Value::Number(_));
-                let serial_text = !numeric_query && caption.parse::<f64>().is_ok();
-                let mut has_general = false;
-                let mut has_date = false;
-                for (pos, cell) in src.iter_rect_views((r1.saturating_add(1), col, p.spec.source.2, col)) {
-                    let raw = cell.value();
-                    if !numeric_query && raw.as_ref() == item { return original; }
-                    if raw.as_ref() == &numeric {
-                        if crate::style::is_calendar_format(&self.wb.styles.get(src.style_of(pos.row, col)).format) {
-                            has_date = true;
-                        } else {
-                            has_general = true;
-                            if numeric_query { return general; }
-                        }
+                if let Some((is_row, lvl)) = axis_hint {
+                    if numeric_query && !lookup_idx.axis_has_date(is_row, lvl) {
+                        return general;
                     }
+                    if !lookup_idx.axis_has_member(is_row, lvl, &original)
+                        && !lookup_idx.axis_has_member(is_row, lvl, &general)
+                        && !lookup_idx.axis_has_member(is_row, lvl, &date)
+                    {
+                        return original;
+                    }
+                }
+                let serial_text = !numeric_query && caption.parse::<f64>().is_ok();
+                let (has_exact_text, has_general, has_date) = lookup_pivot_src_col_flags(
+                    wb_ref,
+                    src_scans,
+                    src_idx,
+                    src_data_r1,
+                    src_data_r2,
+                    col,
+                    item,
+                    n,
+                    numeric_query,
+                );
+                if has_exact_text {
+                    return original;
+                }
+                if numeric_query && has_general {
+                    return general;
                 }
                 if has_general && serial_text { general }
                 else if has_date && !serial_text { date }
@@ -240,7 +351,7 @@ impl Calc<'_> {
                     .map(|(i, _)| i)
             };
             if let Some(i) = pick_axis(&p.spec.rows, &p.options.row_ext, &row_keys) {
-                let raw_k = key(&p.spec.rows[i].group, p.spec.rows[i].col);
+                let raw_k = key(&p.spec.rows[i].group, p.spec.rows[i].col, Some((true, i)));
                 let resolved = p
                     .options
                     .row_ext
@@ -254,7 +365,7 @@ impl Calc<'_> {
                     .unwrap_or(raw_k);
                 row_keys[i] = Some(resolved);
             } else if let Some(i) = pick_axis(&p.spec.cols, &p.options.col_ext, &col_keys) {
-                let raw_k = key(&p.spec.cols[i].group, p.spec.cols[i].col);
+                let raw_k = key(&p.spec.cols[i].group, p.spec.cols[i].col, Some((false, i)));
                 let resolved = p
                     .options
                     .col_ext
@@ -271,7 +382,7 @@ impl Calc<'_> {
                 header(f.col).eq_ignore_ascii_case(name)
                     && f.keep.len() == 1
                     && {
-                        let wanted = key(&crate::pivot::GroupBy::None, f.col);
+                        let wanted = key(&crate::pivot::GroupBy::None, f.col, None);
                         crate::pivot::member_matches(&wanted, &f.keep[0]) || f.keep[0].eq_ignore_ascii_case(&wanted)
                     }
             }) {
@@ -289,23 +400,29 @@ impl Calc<'_> {
         };
         let m = &p.last_meta;
         let values_on_rows = m.row_value_idx.iter().any(Option::is_some);
-        let row = m.row_kinds.iter().enumerate().find_map(|(i, k)| {
-            (matches!(
-                k,
-                PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
-            ) && (!values_on_rows || m.row_value_idx.get(i).copied().flatten() == Some(value))
-                && matches(
-                    &row_keys,
-                    m.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
-                ))
-            .then_some(i)
-        });
-        let col = m.col_paths_by_grid_col.iter().enumerate().find_map(|(i, cp)| {
-            (i >= m.row_label_cols as usize
-                && (values_on_rows || m.col_value_idx.get(i).copied().flatten() == Some(value))
-                && matches(&col_keys, cp.as_ref()))
-            .then_some(i)
-        });
+        let row = match lookup_idx.find_row(value, &row_keys) {
+            Some(hit) => hit,
+            None => m.row_kinds.iter().enumerate().find_map(|(i, k)| {
+                (matches!(
+                    k,
+                    PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
+                ) && (!values_on_rows || m.row_value_idx.get(i).copied().flatten() == Some(value))
+                    && matches(
+                        &row_keys,
+                        m.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
+                    ))
+                .then_some(i)
+            }),
+        };
+        let col = match lookup_idx.find_col(value, &col_keys) {
+            Some(hit) => hit,
+            None => m.col_paths_by_grid_col.iter().enumerate().find_map(|(i, cp)| {
+                (i >= m.row_label_cols as usize
+                    && (values_on_rows || m.col_value_idx.get(i).copied().flatten() == Some(value))
+                    && matches(&col_keys, cp.as_ref()))
+                .then_some(i)
+            }),
+        };
         match (row, col) {
             (Some(r), Some(c)) => to_fvalue(
                 &self

@@ -9396,6 +9396,14 @@ impl SheetApp {
         cell_edit_ops::apply_style_xy(self, f)
     }
 
+    /// 针对矩形边框类样式变更，按 9 宫格边界分解并复用 `StyleRemapCache` 避免大选区逐格克隆
+    fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bool; 4])>(
+        &mut self,
+        f: F,
+    ) -> bool {
+        cell_edit_ops::apply_style_rect_edges(self, f)
+    }
+
     /// 只给选区外沿加边框（内部各格不重复画）
     fn outer_border(&mut self, style: u8, color: [u8; 3]) {
         cell_edit_ops::outer_border(self, style, color);

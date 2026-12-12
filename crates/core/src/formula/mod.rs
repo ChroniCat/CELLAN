@@ -1418,6 +1418,12 @@ struct XLookupBlockSource {
     approx_pos: Option<Option<Vec<usize>>>,
 }
 
+struct XLookupExprConcatSource {
+    orig_len: usize,
+    eff_len: usize,
+    hash: lookup_cache::Index,
+}
+
 enum LookupInput<'n> {
     Reference(ResolvedRange<'n>),
     Value(Arg),
@@ -1426,6 +1432,7 @@ enum LookupInput<'n> {
 enum XLookupSource<'n> {
     Range(XLookupRangeSource<'n>),
     Block(XLookupBlockSource),
+    ExprConcat(XLookupExprConcatSource),
 }
 
 impl XLookupSource<'_> {
@@ -1434,6 +1441,7 @@ impl XLookupSource<'_> {
         match self {
             Self::Range(r) => (r.raw_rows, r.raw_cols),
             Self::Block(b) => (b.rows, b.cols),
+            Self::ExprConcat(e) => (e.orig_len, 1),
         }
     }
 
@@ -1442,6 +1450,7 @@ impl XLookupSource<'_> {
         match self {
             Self::Range(r) => r.vertical,
             Self::Block(b) => b.vertical,
+            Self::ExprConcat(_) => true,
         }
     }
 }
@@ -2623,6 +2632,15 @@ pub struct Calc<'a> {
     sum_prefixes: FxHashMap<PrefixKey, SumPrefixes>,
     sum_ends: FxHashMap<PrefixKey, i64>,
     prefix_values: usize,
+    /// Expanding-prefix conditional (`=COUNTIF($A$2:A2, A2)` / `=SUMIF($A$2:A2, A2, $B$2:B2)`)
+    /// anchor tracking (`Some(first_r2)` after first hit, `None` once confirmed expanding),
+    /// formula-readiness cache, and per-key running prefix-sum cache.
+    expanding_cond_ends: FxHashMap<(usize, i64, i64), Option<i64>>,
+    expanding_cond_ready: FxHashMap<(usize, i64, i64, i64), bool>,
+    expanding_sumif_prefixes: FxHashMap<(RangeKey, RangeKey, CritCacheKey), Vec<f64>>,
+    expanding_sumif_floats: usize,
+    /// Per-recalc cached pivot source column scans for `GETPIVOTDATA`.
+    pivot_src_col_scans: FxHashMap<(usize, u32, u32, u32), grouped::PivotSrcColScan>,
     pub agg_hits: u64,
     pub agg_miss: u64,
 }
@@ -2875,6 +2893,11 @@ impl<'a> Calc<'a> {
             sum_prefixes: FxHashMap::default(),
             sum_ends: FxHashMap::default(),
             prefix_values: 0,
+            expanding_cond_ends: FxHashMap::default(),
+            expanding_cond_ready: FxHashMap::default(),
+            expanding_sumif_prefixes: FxHashMap::default(),
+            expanding_sumif_floats: 0,
+            pivot_src_col_scans: FxHashMap::default(),
             agg_hits: 0,
             agg_miss: 0,
             cur_sheet: 0,
@@ -3939,23 +3962,31 @@ impl<'a> Calc<'a> {
             let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                 continue; // O(1) skip: Numbers and Values slabs never contain formulas!
             };
-            for ro in p.start..p.end {
-                let cell = &cs[ro];
-                if cell.formula.is_some() {
-                    let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
-                    let k = (si, abs_row, col);
-                    if self.has_memo(k) {
-                        continue;
+            if !cs.has_formula_in(p.start, p.end) {
+                continue;
+            }
+            if cs
+                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                    if cell.formula.is_some() {
+                        let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
+                        let k = (si, abs_row, col);
+                        if self.has_memo(k) {
+                            return Ok(());
+                        }
+                        if check_cursor.as_mut().is_some_and(|cur| cur.get(abs_row).is_some()) {
+                            return Ok(());
+                        }
+                        let out_of_scope_valid = self.outside_scope(k)
+                            && !callable_cache_candidate(&cell.value);
+                        if !out_of_scope_valid {
+                            return Err(());
+                        }
                     }
-                    if check_cursor.as_mut().is_some_and(|cur| cur.get(abs_row).is_some()) {
-                        continue;
-                    }
-                    let out_of_scope_valid = self.outside_scope(k)
-                        && !callable_cache_candidate(&cell.value);
-                    if !out_of_scope_valid {
-                        return None;
-                    }
-                }
+                    Ok(())
+                })
+                .is_err()
+            {
+                return None;
             }
         }
         let mut values = vec![FValue::Empty; length];
@@ -3983,20 +4014,13 @@ impl<'a> Calc<'a> {
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
-                    for ro in p.start..p.end {
-                        let v = &vs[ro];
-                        if !v.is_empty() {
-                            let idx = (page_base + ro as u32 - r1) as usize;
-                            values[idx] = to_fvalue(v);
-                        }
-                    }
+                    vs.for_each_occupied_in(p.start, p.end, |ro, v| {
+                        let idx = (page_base + ro as u32 - r1) as usize;
+                        values[idx] = to_fvalue(v);
+                    });
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    for ro in p.start..p.end {
-                        let cell = &cs[ro];
-                        if cell.is_blank() {
-                            continue;
-                        }
+                    cs.for_each_occupied_in(p.start, p.end, |ro, cell| {
                         let abs_row = page_base + ro as u32;
                         let idx = (abs_row - r1) as usize;
                         let fv = if cell.formula.is_some() {
@@ -4014,7 +4038,7 @@ impl<'a> Calc<'a> {
                             to_fvalue(&cell.value)
                         };
                         values[idx] = fv;
-                    }
+                    });
                 }
             }
         }
@@ -6718,6 +6742,12 @@ impl<'a> Calc<'a> {
                     {
                         return v;
                     }
+                    if id == FuncId::Match
+                        && let Some(v) =
+                            self.try_eval_match_expr_concat(&key_val, &nodes[1], nodes, si)
+                    {
+                        return v;
+                    }
                     return self.call_generic_id(id, name.as_str(), nodes, si);
                 };
                 self.eval_lookup_fast(id, key_val, lr, nodes, si)
@@ -7169,6 +7199,17 @@ impl<'a> Calc<'a> {
             conditional_index::CondCrit::from_fvalue(crit_val)
         };
         if let Some(value) = self.sparse_single_if_typed(id, range_tuple, sum_spec, &cond_crit) {
+            if self.requested.is_none() && !self.aborted {
+                self.agg_cache.insert(key, value.clone());
+            }
+            return value;
+        }
+        if let Some(value) =
+            self.try_eval_expanding_single_if(id, si2, rr, sum_spec, &cond_crit, &key.crit)
+        {
+            if let Some(start) = t0 {
+                prof_record(&format!("{name}#expand"), start.elapsed().as_secs_f64());
+            }
             if self.requested.is_none() && !self.aborted {
                 self.agg_cache.insert(key, value.clone());
             }
@@ -8303,6 +8344,21 @@ impl<'a> Calc<'a> {
         if is_3d_ref_node(node) {
             return Err(ErrKind::Value);
         }
+        if matches!(match_mode, 0 | 2)
+            && (search_mode == 1 || search_mode == -1)
+            && matches!(node, Node::Binary(BinOp::Concat, ..) | Node::Func(..))
+            && let Some((terms, orig_len, eff_len)) = self.try_extract_concat_lookup_terms(node, si)
+        {
+            let hash = self.build_expr_concat_lookup_index(&terms, eff_len);
+            if self.requested.is_some() {
+                return Err(ErrKind::Ref);
+            }
+            return Ok(XLookupSource::ExprConcat(XLookupExprConcatSource {
+                orig_len,
+                eff_len,
+                hash,
+            }));
+        }
         let input = self.lookup_input(node, si)?;
         if let LookupInput::Reference(lr) = input {
             let is_ext = lr.is_ext();
@@ -8767,6 +8823,39 @@ impl<'a> Calc<'a> {
                     None
                 };
                 functions::xlookup_search(&b.data, n, 1, pos, key, match_mode, search_mode)
+            }
+            XLookupSource::ExprConcat(e) => {
+                let reverse = search_mode == -1;
+                let mut hit = if match_mode == 2 {
+                    match key {
+                        FValue::Text(pat) => {
+                            if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                                if reverse {
+                                    e.hash.get_last_text_str(&lit)
+                                } else {
+                                    e.hash.get_first_text_str(&lit)
+                                }
+                            } else {
+                                e.hash.find_wildcard(pat, reverse)
+                            }
+                        }
+                        _ => {
+                            if reverse {
+                                e.hash.get_last_fvalue(key)
+                            } else {
+                                e.hash.get_first_fvalue(key)
+                            }
+                        }
+                    }
+                } else if reverse {
+                    e.hash.get_last_fvalue(key)
+                } else {
+                    e.hash.get_first_fvalue(key)
+                };
+                if reverse && e.eff_len < e.orig_len && hit == Some(e.eff_len - 1) {
+                    hit = Some(e.orig_len - 1);
+                }
+                Ok(hit)
             }
         }
     }
@@ -9462,24 +9551,29 @@ impl<'a> Calc<'a> {
                     let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                         continue;
                     };
-                    if !cs.has_formulas() {
+                    if !cs.has_formula_in(p.start, p.end) {
                         continue;
                     }
-                    for ro in p.start..p.end {
-                        let cell = &cs[ro];
-                        if cell.formula.is_some() {
-                            let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
-                            let k = (si, abs_row, col);
-                            if self.has_memo(k)
-                                || check_cursor
-                                    .as_mut()
-                                    .is_some_and(|cur| cur.get(abs_row).is_some())
-                                || self.batch_results.is_some_and(|br| br.get(k).is_some())
-                            {
-                                continue;
+                    if cs
+                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                            if cell.formula.is_some() {
+                                let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
+                                let k = (si, abs_row, col);
+                                if self.has_memo(k)
+                                    || check_cursor
+                                        .as_mut()
+                                        .is_some_and(|cur| cur.get(abs_row).is_some())
+                                    || self.batch_results.is_some_and(|br| br.get(k).is_some())
+                                {
+                                    return Ok(());
+                                }
+                                return Err(());
                             }
-                            return false;
-                        }
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        return false;
                     }
                 }
             }
@@ -9587,7 +9681,7 @@ impl<'a> Calc<'a> {
                         }
                     }
                     crate::store::ColSlab::Values(vs) => {
-                        for (off, val) in vs[p.start..p.end].iter().enumerate() {
+                        vs.for_each_occupied_in(p.start, p.end, |ro, val| {
                             match val {
                                 crate::Value::Empty => {}
                                 crate::Value::Number(n) => {
@@ -9601,7 +9695,7 @@ impl<'a> Calc<'a> {
                                     if id == FuncId::CountA {
                                         *non_empty += 1;
                                     } else if !ignore_err {
-                                        let pos = (page_base + (p.start + off) as u32, col);
+                                        let pos = (page_base + ro as u32, col);
                                         if earliest_err.is_none_or(|(prev, _)| pos < prev) {
                                             *earliest_err = Some((pos, *e));
                                         }
@@ -9611,51 +9705,16 @@ impl<'a> Calc<'a> {
                                     *non_empty += 1;
                                 }
                             }
-                        }
+                        });
                     }
                     crate::store::ColSlab::Mixed(cs) => {
                         if slab_uses_cached_only {
                             // Clean slab (no dirty/memo/parallel overrides): zero hash lookups!
-                            for ro in p.start..p.end {
-                                let cell = &cs[ro];
-                                if cell.is_blank() {
-                                    continue;
-                                }
-                                if cell.formula.is_some() && callable_cache_candidate(&cell.value) {
-                                    return false;
-                                }
-                                match &cell.value {
-                                    crate::Value::Empty => {}
-                                    crate::Value::Number(n) => {
-                                        *non_empty += 1;
-                                        *num_count += 1;
-                                        sum.push(*n);
-                                        *min_v = (*min_v).min(*n);
-                                        *max_v = (*max_v).max(*n);
+                            if cs
+                                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                                    if cell.formula.is_some() && callable_cache_candidate(&cell.value) {
+                                        return Err(());
                                     }
-                                    crate::Value::Error(e) => {
-                                        if id == FuncId::CountA {
-                                            *non_empty += 1;
-                                        } else if !ignore_err {
-                                            let pos = (page_base + ro as u32, col);
-                                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                                *earliest_err = Some((pos, *e));
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        *non_empty += 1;
-                                    }
-                                }
-                            }
-                        } else {
-                            for ro in p.start..p.end {
-                                let cell = &cs[ro];
-                                if cell.is_blank() {
-                                    continue;
-                                }
-                                let abs_row = page_base + ro as u32;
-                                if cell.formula.is_none() {
                                     match &cell.value {
                                         crate::Value::Empty => {}
                                         crate::Value::Number(n) => {
@@ -9669,7 +9728,7 @@ impl<'a> Calc<'a> {
                                             if id == FuncId::CountA {
                                                 *non_empty += 1;
                                             } else if !ignore_err {
-                                                let pos = (abs_row, col);
+                                                let pos = (page_base + ro as u32, col);
                                                 if earliest_err.is_none_or(|(prev, _)| pos < prev) {
                                                     *earliest_err = Some((pos, *e));
                                                 }
@@ -9679,48 +9738,87 @@ impl<'a> Calc<'a> {
                                             *non_empty += 1;
                                         }
                                     }
-                                } else {
-                                    let k = (si, abs_row, col);
-                                    let fv = if let Some(m) = self.get_memo(k) {
-                                        m.scalar()
-                                    } else if let Some(val) =
-                                        agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
-                                    {
-                                        val.scalar()
-                                    } else if let Some(val) =
-                                        self.batch_results.and_then(|br| br.get(k))
-                                    {
-                                        val.scalar()
-                                    } else {
-                                        if callable_cache_candidate(&cell.value) {
-                                            return false;
-                                        }
-                                        to_fvalue(&cell.value)
-                                    };
-                                    match fv {
-                                        FValue::Empty => {}
-                                        FValue::Number(n) => {
-                                            *non_empty += 1;
-                                            *num_count += 1;
-                                            sum.push(n);
-                                            *min_v = (*min_v).min(n);
-                                            *max_v = (*max_v).max(n);
-                                        }
-                                        FValue::Error(e) => {
-                                            if id == FuncId::CountA {
+                                    Ok(())
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        } else {
+                            if cs
+                                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                                    let abs_row = page_base + ro as u32;
+                                    if cell.formula.is_none() {
+                                        match &cell.value {
+                                            crate::Value::Empty => {}
+                                            crate::Value::Number(n) => {
                                                 *non_empty += 1;
-                                            } else if !ignore_err {
-                                                let pos = (abs_row, col);
-                                                if earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                                    *earliest_err = Some((pos, e));
+                                                *num_count += 1;
+                                                sum.push(*n);
+                                                *min_v = (*min_v).min(*n);
+                                                *max_v = (*max_v).max(*n);
+                                            }
+                                            crate::Value::Error(e) => {
+                                                if id == FuncId::CountA {
+                                                    *non_empty += 1;
+                                                } else if !ignore_err {
+                                                    let pos = (abs_row, col);
+                                                    if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                        *earliest_err = Some((pos, *e));
+                                                    }
                                                 }
                                             }
+                                            _ => {
+                                                *non_empty += 1;
+                                            }
                                         }
-                                        _ => {
-                                            *non_empty += 1;
+                                    } else {
+                                        let k = (si, abs_row, col);
+                                        let fv = if let Some(m) = self.get_memo(k) {
+                                            m.scalar()
+                                        } else if let Some(val) =
+                                            agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
+                                        {
+                                            val.scalar()
+                                        } else if let Some(val) =
+                                            self.batch_results.and_then(|br| br.get(k))
+                                        {
+                                            val.scalar()
+                                        } else {
+                                            if callable_cache_candidate(&cell.value) {
+                                                return Err(());
+                                            }
+                                            to_fvalue(&cell.value)
+                                        };
+                                        match fv {
+                                            FValue::Empty => {}
+                                            FValue::Number(n) => {
+                                                *non_empty += 1;
+                                                *num_count += 1;
+                                                sum.push(n);
+                                                *min_v = (*min_v).min(n);
+                                                *max_v = (*max_v).max(n);
+                                            }
+                                            FValue::Error(e) => {
+                                                if id == FuncId::CountA {
+                                                    *non_empty += 1;
+                                                } else if !ignore_err {
+                                                    let pos = (abs_row, col);
+                                                    if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                        *earliest_err = Some((pos, e));
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                *non_empty += 1;
+                                            }
                                         }
                                     }
-                                }
+                                    Ok(())
+                                })
+                                .is_err()
+                            {
+                                return false;
                             }
                         }
                     }
@@ -10033,18 +10131,25 @@ impl<'a> Calc<'a> {
         for &(si2, r1, r2, col) in &cols_spec {
             let sheet = self.wb.sheets.get(si2)?;
             for p in sheet.cf_pages((r1, col, r2, col)) {
-                if let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() {
-                    for ro in p.start..p.end {
-                        let cell = &cs[ro];
-                        if cell.formula.is_some() {
-                            let k = (si2, p.page * crate::store::PAGE_ROWS + ro as u32, col);
-                            if !self.has_memo(k)
-                                && !self.parallel_values.is_some_and(|pv| pv.is_ready(k))
-                                && !(self.outside_scope(k) && !callable_cache_candidate(&cell.value))
-                            {
-                                return None;
+                if let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref()
+                    && cs.has_formula_in(p.start, p.end)
+                {
+                    if cs
+                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                            if cell.formula.is_some() {
+                                let k = (si2, p.page * crate::store::PAGE_ROWS + ro as u32, col);
+                                if !self.has_memo(k)
+                                    && !self.parallel_values.is_some_and(|pv| pv.is_ready(k))
+                                    && !(self.outside_scope(k) && !callable_cache_candidate(&cell.value))
+                                {
+                                    return Err(());
+                                }
                             }
-                        }
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        return None;
                     }
                 }
             }
@@ -10074,15 +10179,17 @@ impl<'a> Calc<'a> {
                             match p.cells.as_ref() {
                                 crate::store::ColSlab::Numbers(_) => {}
                                 crate::store::ColSlab::Values(vs) => {
-                                    for ro in p.start..p.end {
-                                        if let crate::Value::Error(e) = &vs[ro] {
-                                            return Some(FValue::Error(*e));
+                                    if let Err(e) = vs.try_for_each_occupied_in(p.start, p.end, |_, v| {
+                                        if let crate::Value::Error(e) = v {
+                                            return Err(*e);
                                         }
+                                        Ok(())
+                                    }) {
+                                        return Some(FValue::Error(e));
                                     }
                                 }
                                 crate::store::ColSlab::Mixed(cs) => {
-                                    for ro in p.start..p.end {
-                                        let cell = &cs[ro];
+                                    if let Err(e) = cs.try_for_each_occupied_in(p.start, p.end, |ro, cell| {
                                         if cell.formula.is_some() {
                                             let abs_r = page_base + ro as u32;
                                             let k = (present_si, abs_r, present_col);
@@ -10096,11 +10203,14 @@ impl<'a> Calc<'a> {
                                                 to_fvalue(&cell.value)
                                             };
                                             if let FValue::Error(e) = fv {
-                                                return Some(FValue::Error(e));
+                                                return Err(e);
                                             }
                                         } else if let crate::Value::Error(e) = &cell.value {
-                                            return Some(FValue::Error(*e));
+                                            return Err(*e);
                                         }
+                                        Ok(())
+                                    }) {
+                                        return Some(FValue::Error(e));
                                     }
                                 }
                             }
@@ -10168,6 +10278,491 @@ impl<'a> Calc<'a> {
         }
         self.range_reads += len * cols_spec.len();
         Some(FValue::number(total))
+    }
+
+    /// Fast O(log K) expanding-prefix evaluator for cumulative `COUNTIF($A$2:A2, A2)`,
+    /// `COUNTBLANK($A$2:A2)`, and `SUMIF($A$2:A2, A2, $B$2:B2)` formulas.
+    ///
+    /// Instead of building a fresh `SharedCondColumn` (or materializing a growing slice) for
+    /// every row `r2 = r1, r1+1, ..., r1+N`, builds ONE `SharedCondColumn` anchored at `(si, r1, col)`
+    /// up to `col_max_row`, then answers every prefix `r1..=r2` via binary search over sorted row offsets
+    /// (plus lazily cached per-key running sums for `SUMIF`).
+    fn try_eval_expanding_single_if(
+        &mut self,
+        id: FuncId,
+        si: usize,
+        rr: &ResolvedRange<'_>,
+        sum_spec: Option<RangeKey>,
+        crit: &conditional_index::CondCrit,
+        crit_key: &CritCacheKey,
+    ) -> Option<FValue> {
+        use conditional_index::CondCritKind;
+        if self.requested.is_some() || rr.a_row < 0 || rr.a_col < 0 {
+            return None;
+        }
+        if rr.a_col != rr.b_col || rr.a_row > rr.b_row {
+            return None;
+        }
+        let r1 = rr.a_row;
+        let r2 = rr.b_row;
+        let col = rr.a_col;
+        let anchor_key = (si, r1, col);
+        // Require at least two distinct end rows on the same `(si, r1, col)` anchor so a
+        // standalone small formula like `=COUNTIF($A$2:A5, "x")` never scans a 50k-row column.
+        match self.expanding_cond_ends.get(&anchor_key).copied() {
+            Some(None) => {} // Already confirmed expanding!
+            Some(Some(prev_r2)) if prev_r2 != r2 => {
+                self.expanding_cond_ends.insert(anchor_key, None);
+            }
+            Some(Some(_)) => return None,
+            None => {
+                if self.expanding_cond_ends.len() >= 1024 {
+                    self.expanding_cond_ends.clear();
+                }
+                self.expanding_cond_ends.insert(anchor_key, Some(r2));
+                return None;
+            }
+        }
+
+        // Validate sum_spec alignment when SUMIF has an explicit sum_range.
+        let sum_anchor: Option<(usize, i64, i64)> = if id == FuncId::SumIf {
+            match sum_spec {
+                Some((s_si, sr1, sc1, sr2, sc2)) => {
+                    if sc1 != sc2 || sr1 < 0 || sc1 < 0 || (sr2 - sr1) != (r2 - r1) {
+                        return None;
+                    }
+                    Some((s_si, sr1, sc1))
+                }
+                None => Some((si, r1, col)),
+            }
+        } else {
+            None
+        };
+
+        // Determine the full column end row covering all active data in the anchored column(s).
+        let mut max_span = (self.col_max_row(si, col as u32) as i64 - r1).max(0);
+        if let Some((s_si, sr1, sc1)) = sum_anchor
+            && (s_si, sr1, sc1) != (si, r1, col)
+        {
+            max_span = max_span.max((self.col_max_row(s_si, sc1 as u32) as i64 - sr1).max(0));
+        }
+        // Only engage the full-column expanding index when the column is tall enough to pay off.
+        if max_span < 64 {
+            return None;
+        }
+        let full_r2 = (r1 + max_span).min(1_048_575);
+        if !self.col_range_ready_for_expanding_cond(si, r1, full_r2, col) {
+            return None;
+        }
+        let full_cond_gk = self.grid_key_coords(si, r1, col, full_r2, col)?;
+        let full_val_gk = if let Some((s_si, sr1, sc1)) = sum_anchor {
+            if (s_si, sr1, sc1) == (si, r1, col) {
+                Some(full_cond_gk)
+            } else {
+                let full_sr2 = (sr1 + (full_cond_gk.3 - full_cond_gk.1)).min(1_048_575);
+                if (full_sr2 - sr1) != (full_cond_gk.3 - full_cond_gk.1) {
+                    return None;
+                }
+                if !self.col_range_ready_for_expanding_cond(s_si, sr1, full_sr2, sc1) {
+                    return None;
+                }
+                Some(self.grid_key_coords(s_si, sr1, sc1, full_sr2, sc1)?)
+            }
+        } else {
+            None
+        };
+
+        let cond_sc = self.shared_cond_col_internal(full_cond_gk)?;
+        let req_len = (r2 - r1 + 1) as usize;
+        let max_off = (r2 - r1) as u32;
+        let tail_empty = req_len.saturating_sub(cond_sc.len);
+
+        if matches!(id, FuncId::CountIf | FuncId::CountBlank) {
+            if id == FuncId::CountBlank || matches!(crit.kind, CondCritKind::BlankOrEmptyStr) {
+                if !cond_sc.has_empty && !cond_sc.has_non_num {
+                    return Some(FValue::number(tail_empty as f64));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let empty_cells = dict
+                    .get(&lookup_cache::CondKey::Empty)
+                    .map_or(0, |v| v.partition_point(|&ro| ro <= max_off))
+                    + tail_empty;
+                let empty_str_key = lookup_cache::CondKey::Text("".into());
+                let empty_strs = dict
+                    .get(&empty_str_key)
+                    .map_or(0, |v| v.partition_point(|&ro| ro <= max_off));
+                return Some(FValue::number((empty_cells + empty_strs) as f64));
+            }
+            return match &crit.kind {
+                CondCritKind::EmptyOnly => {
+                    if !cond_sc.has_empty {
+                        return Some(FValue::number(tail_empty as f64));
+                    }
+                    let dict = cond_sc.typed_dict()?;
+                    let n = dict
+                        .get(&lookup_cache::CondKey::Empty)
+                        .map_or(0, |v| v.partition_point(|&ro| ro <= max_off))
+                        + tail_empty;
+                    Some(FValue::number(n as f64))
+                }
+                CondCritKind::NonEmpty => {
+                    if !cond_sc.has_empty {
+                        return Some(FValue::number(req_len.saturating_sub(tail_empty) as f64));
+                    }
+                    let dict = cond_sc.typed_dict()?;
+                    let empty_cells = dict
+                        .get(&lookup_cache::CondKey::Empty)
+                        .map_or(0, |v| v.partition_point(|&ro| ro <= max_off))
+                        + tail_empty;
+                    Some(FValue::number(req_len.saturating_sub(empty_cells) as f64))
+                }
+                CondCritKind::Never => Some(FValue::number(0.0)),
+                CondCritKind::Number { op, val } if matches!(*op, "=" | "<>") => {
+                    if !val.is_finite()
+                        || cond_sc.has_coerced_non_strict
+                        || (cond_sc.has_non_num && cond_sc.has_non_coerced_text)
+                    {
+                        return None;
+                    }
+                    let sorted = cond_sc.sorted_nums()?;
+                    let target = if *val == 0.0 { 0.0 } else { *val };
+                    let lo = sorted.partition_point(|&(v, _)| v < target);
+                    let hi = sorted.partition_point(|&(v, _)| v <= target);
+                    let eq_cnt = sorted[lo..hi].partition_point(|&(_, ro)| ro <= max_off);
+                    let cnt = if *op == "=" {
+                        eq_cnt
+                    } else {
+                        req_len.saturating_sub(eq_cnt)
+                    };
+                    Some(FValue::number(cnt as f64))
+                }
+                CondCritKind::Text {
+                    op: "=",
+                    lower,
+                    wild: false,
+                } if !lower.is_empty() => {
+                    if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
+                        return Some(FValue::number(0.0));
+                    }
+                    let collated = cond_sc.collated_text_rows()?;
+                    let n = collated
+                        .get(lower)
+                        .map_or(0, |rows| rows.partition_point(|&ro| ro <= max_off));
+                    Some(FValue::number(n as f64))
+                }
+                CondCritKind::ExactBool { op: "=", val } => {
+                    if !cond_sc.has_bool {
+                        return Some(FValue::number(0.0));
+                    }
+                    let dict = cond_sc.typed_dict()?;
+                    let n = dict
+                        .get(&lookup_cache::CondKey::Bool(*val))
+                        .map_or(0, |rows| rows.partition_point(|&ro| ro <= max_off));
+                    Some(FValue::number(n as f64))
+                }
+                CondCritKind::ExactError { op: "=", err } => {
+                    if !cond_sc.has_error {
+                        return Some(FValue::number(0.0));
+                    }
+                    let dict = cond_sc.typed_dict()?;
+                    let n = dict
+                        .get(&lookup_cache::CondKey::Error(*err))
+                        .map_or(0, |rows| rows.partition_point(|&ro| ro <= max_off));
+                    Some(FValue::number(n as f64))
+                }
+                _ => None,
+            };
+        }
+
+        // Expanding SUMIF for exact equality criteria (`=num`, `=text`, `=bool`, `=err`).
+        let full_val_gk = full_val_gk?;
+        let val_sc = if full_val_gk == full_cond_gk {
+            cond_sc.clone()
+        } else {
+            self.shared_cond_col_internal(full_val_gk)?
+        };
+        if val_sc.has_error || val_sc.has_non_finite {
+            return None;
+        }
+
+        // Helper to answer prefix sum for a sorted slice of matching row offsets `rows[..cnt]`.
+        fn eval_rows_prefix_sum<F: FnMut(usize) -> u32>(
+            this: &mut Calc<'_>,
+            cond_sc: &lookup_cache::SharedCondColumn,
+            val_sc: &lookup_cache::SharedCondColumn,
+            full_cond_gk: RangeKey,
+            full_val_gk: RangeKey,
+            crit_key: &CritCacheKey,
+            rows_len: usize,
+            cnt: usize,
+            mut row_at: F,
+            check_non_empty: bool,
+        ) -> FValue {
+            if cnt == 0 {
+                return FValue::number(0.0);
+            }
+            if cnt <= 32 {
+                let mut sum = 0.0f64;
+                for i in 0..cnt {
+                    let ro = row_at(i) as usize;
+                    if check_non_empty && !cond_sc.is_non_empty_at(ro) {
+                        continue;
+                    }
+                    sum += val_sc.strict_number_at(ro);
+                }
+                return FValue::number(sum);
+            }
+            let pkey = (full_cond_gk, full_val_gk, crit_key.clone());
+            if let Some(pref) = this.expanding_sumif_prefixes.get(&pkey) {
+                return FValue::number(pref[cnt - 1]);
+            }
+            if this.expanding_sumif_floats + rows_len > 1_048_576
+                || this.expanding_sumif_prefixes.len() >= 16_384
+            {
+                this.expanding_sumif_prefixes.clear();
+                this.expanding_sumif_floats = 0;
+            }
+            let mut pref = Vec::with_capacity(rows_len);
+            let mut acc = 0.0f64;
+            for i in 0..rows_len {
+                let ro = row_at(i) as usize;
+                if !check_non_empty || cond_sc.is_non_empty_at(ro) {
+                    acc += val_sc.strict_number_at(ro);
+                }
+                pref.push(acc);
+            }
+            let ans = pref[cnt - 1];
+            this.expanding_sumif_floats += pref.len();
+            this.expanding_sumif_prefixes.insert(pkey, pref);
+            FValue::number(ans)
+        }
+
+        if let CondCritKind::Number { op: "=", val: target } = crit.kind
+            && target.is_finite()
+            && !cond_sc.has_coerced_non_strict
+            && (!cond_sc.has_non_num || !cond_sc.has_non_coerced_text)
+            && let Some(sorted) = cond_sc.sorted_nums()
+        {
+            let target = if target == 0.0 { 0.0 } else { target };
+            let lo = sorted.partition_point(|&(v, _)| v < target);
+            let hi = sorted.partition_point(|&(v, _)| v <= target);
+            let slice = &sorted[lo..hi];
+            let cnt = slice.partition_point(|&(_, ro)| ro <= max_off);
+            let check_non_empty = target == 0.0 && cond_sc.has_empty;
+            return Some(eval_rows_prefix_sum(
+                self,
+                &cond_sc,
+                &val_sc,
+                full_cond_gk,
+                full_val_gk,
+                crit_key,
+                slice.len(),
+                cnt,
+                |i| slice[i].1,
+                check_non_empty,
+            ));
+        }
+
+        let typed_key = match &crit.kind {
+            CondCritKind::Text {
+                op: "=",
+                lower,
+                wild: false,
+            } if !lower.is_empty() => Some(lookup_cache::CondKey::Text(lower.clone())),
+            CondCritKind::ExactBool { op: "=", val } => Some(lookup_cache::CondKey::Bool(*val)),
+            CondCritKind::ExactError { op: "=", err } => Some(lookup_cache::CondKey::Error(*err)),
+            _ => None,
+        };
+        if let Some(ck) = typed_key {
+            if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict && !cond_sc.has_error {
+                return Some(FValue::number(0.0));
+            }
+            if let Some(dict) = cond_sc.typed_dict() {
+                let rows = match &ck {
+                    lookup_cache::CondKey::Text(text) => cond_sc.collated_text_rows()?.get(text),
+                    _ => dict.get(&ck).map(std::sync::Arc::as_ref),
+                };
+                let Some(rows) = rows else {
+                    return Some(FValue::number(0.0));
+                };
+                let cnt = rows.partition_point(|&ro| ro <= max_off);
+                return Some(eval_rows_prefix_sum(
+                    self,
+                    &cond_sc,
+                    &val_sc,
+                    full_cond_gk,
+                    full_val_gk,
+                    crit_key,
+                    rows.len(),
+                    cnt,
+                    |i| rows[i],
+                    false,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff every cell in `(si, r1..=r2, col)` can be safely indexed up front
+    /// without triggering forward-reference cycles on unevaluated in-scope formulas.
+    fn col_range_ready_for_expanding_cond(&mut self, si: usize, r1: i64, r2: i64, col: i64) -> bool {
+        let key = (si, r1, r2, col);
+        if let Some(&ready) = self.expanding_cond_ready.get(&key) {
+            return ready;
+        }
+        let Some(sheet) = self.wb.sheets.get(si) else {
+            return false;
+        };
+        let mut ready = true;
+        for p in sheet.cf_pages((r1 as u32, col as u32, r2 as u32, col as u32)) {
+            let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
+                continue;
+            };
+            if !cs.has_formula_in(p.start, p.end) {
+                continue;
+            }
+            let base = p.page * crate::store::PAGE_ROWS;
+            if cs
+                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                    if cell.formula.is_some() {
+                        let k = (si, base + ro as u32, col as u32);
+                        let ok = self.has_memo(k)
+                            || self.parallel_values.is_some_and(|pv| pv.is_ready(k))
+                            || (self.outside_scope(k) && !callable_cache_candidate(&cell.value));
+                        if !ok {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                })
+                .is_err()
+            {
+                ready = false;
+                break;
+            }
+        }
+        if self.expanding_cond_ready.len() >= 128 {
+            self.expanding_cond_ready.clear();
+        }
+        self.expanding_cond_ready.insert(key, ready);
+        ready
+    }
+
+    /// Extract concat terms & effective row height for `A:A&B:B` / `A1:A100&"-"&B1:B100`
+    /// lookup expressions used by `XLOOKUP`, `XMATCH`, and `MATCH(..., 0)`.
+    fn try_extract_concat_lookup_terms(
+        &mut self,
+        node: &Node,
+        si: usize,
+    ) -> Option<(Vec<ExprColTerm>, usize, usize)> {
+        let mut terms = Vec::new();
+        if !self.collect_concat_terms(node, si, &mut terms) || terms.len() < 2 {
+            return None;
+        }
+        let mut orig_len = 1usize;
+        let mut has_multi_row = false;
+        for t in &terms {
+            if let ExprColTerm::Col((_, r1, _, r2, _)) = t {
+                let th = (*r2 - *r1 + 1) as usize;
+                if th > 1 {
+                    if has_multi_row && orig_len != th {
+                        return None;
+                    }
+                    has_multi_row = true;
+                    orig_len = th;
+                }
+            }
+        }
+        if !has_multi_row {
+            return None;
+        }
+        let mut max_off: usize = 0;
+        for t in &terms {
+            if let ExprColTerm::Col((t_si, r1, c1, r2, _)) = t
+                && *r2 > *r1
+            {
+                let cm = self.col_max_row(*t_si, *c1 as u32) as i64;
+                if cm >= *r1 {
+                    max_off = max_off.max((cm.min(*r2) - *r1) as usize);
+                }
+            }
+        }
+        // Keep 1 prototype blank row past `max_off` so blank-row keys (`""`, `"-"`) still match.
+        let eff_len = (max_off + 2).min(orig_len).max(1);
+        Some((terms, orig_len, eff_len))
+    }
+
+    /// Fast path for `MATCH(k, A:A&B:B, 0)` (including array-broadcast keys and wildcards),
+    /// reusing `SharedCalcCaches` concat lookup indexes without materializing the column per cell.
+    fn try_eval_match_expr_concat(
+        &mut self,
+        key_val: &FValue,
+        lookup_node: &Node,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        if nodes.len() != 3 {
+            return None;
+        }
+        if !matches!(lookup_node, Node::Binary(BinOp::Concat, ..) | Node::Func(..)) {
+            return None;
+        }
+        let mode_val = self.eval_node(&nodes[2], si);
+        if matches!(mode_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let mode_scalar = mode_val.scalar();
+        if let FValue::Error(e) = mode_scalar {
+            return Some(FValue::Error(e));
+        }
+        let Ok(mode_num) = mode_scalar.to_number() else {
+            return None;
+        };
+        if mode_num != 0.0 {
+            return None;
+        }
+        let (terms, _orig_len, eff_len) = self.try_extract_concat_lookup_terms(lookup_node, si)?;
+        let ix = self.build_expr_concat_lookup_index(&terms, eff_len);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        let match_one = |k: &FValue| -> FValue {
+            if let Err(e) = functions::check_legacy_key(k) {
+                return FValue::Error(e);
+            }
+            if let FValue::Error(e) = k {
+                return FValue::Error(*e);
+            }
+            let eff_key = if matches!(k, FValue::Empty) {
+                Cow::Owned(FValue::number(0.0))
+            } else {
+                Cow::Borrowed(k)
+            };
+            let hit = match eff_key.as_ref() {
+                FValue::Text(pat) if functions::is_wildcard(pat) => {
+                    if let Some(lit) = functions::unescape_wildcard_if_literal(pat) {
+                        ix.get_first_text_str(&lit)
+                    } else {
+                        ix.find_wildcard(pat, false)
+                    }
+                }
+                other => ix.get_first_legacy(other),
+            };
+            hit.map(|i| FValue::number((i + 1) as f64))
+                .unwrap_or(FValue::Error(ErrKind::Na))
+        };
+        if let FValue::Array(arr) = key_val
+            && (arr.rows > 1 || arr.cols > 1)
+        {
+            let Ok(total) = checked_array_len(arr.rows, arr.cols, 1_000_000) else {
+                return Some(FValue::Error(ErrKind::Value));
+            };
+            let out: Vec<FValue> = arr.data.iter().take(total).map(match_one).collect();
+            return Some(FValue::Array(std::sync::Arc::new(value::Array::new(
+                arr.rows, arr.cols, out,
+            ))));
+        }
+        Some(match_one(&key_val.scalar()))
     }
 
     fn try_eval_sumif_cond_col(
@@ -10845,13 +11440,12 @@ impl<'a> Calc<'a> {
                                     }
                                 }
                                 crate::store::ColSlab::Values(vs) => {
-                                    for ro in p.start..p.end {
-                                        let val = &vs[ro];
+                                    vs.for_each_occupied_in(p.start, p.end, |ro, val| {
                                         match val {
-                                            crate::Value::Empty => continue,
+                                            crate::Value::Empty => return,
                                             crate::Value::Number(_) if skip_numbers_fast => {
                                                 non_blank_seen += 1;
-                                                continue;
+                                                return;
                                             }
                                             _ => {}
                                         }
@@ -10880,50 +11474,55 @@ impl<'a> Calc<'a> {
                                                 }
                                             }
                                         }
-                                    }
+                                    });
                                 }
                                 crate::store::ColSlab::Mixed(cs) => {
-                                    for ro in p.start..p.end {
-                                        let cell = &cs[ro];
-                                        if cell.formula.is_none() {
-                                            match &cell.value {
-                                                crate::Value::Empty => continue,
-                                                crate::Value::Number(_) if skip_numbers_fast => {
-                                                    non_blank_seen += 1;
-                                                    continue;
-                                                }
-                                                _ => {}
-                                            }
-                                            non_blank_seen += 1;
-                                            if crit.matches_value(&cell.value) {
-                                                count += 1;
-                                            }
-                                            if build_text_index && !text_overflow {
+                                    if cs
+                                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                                            if cell.formula.is_none() {
                                                 match &cell.value {
-                                                    crate::Value::Number(_)
-                                                    | crate::Value::Error(_)
-                                                    | crate::Value::Bool(_) => {}
-                                                    crate::Value::Empty => empty_value_seen += 1,
-                                                    crate::Value::Text(s) => {
-                                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                                        let key_s = if s.is_ascii() {
-                                                            s.to_ascii_lowercase()
-                                                        } else {
-                                                            s.to_lowercase()
-                                                        };
-                                                        text_map.entry(key_s).or_default().push(row_off);
-                                                        text_entries += 1;
-                                                        if text_entries > 2_097_152 {
-                                                            text_overflow = true;
+                                                    crate::Value::Empty => return Ok(()),
+                                                    crate::Value::Number(_) if skip_numbers_fast => {
+                                                        non_blank_seen += 1;
+                                                        return Ok(());
+                                                    }
+                                                    _ => {}
+                                                }
+                                                non_blank_seen += 1;
+                                                if crit.matches_value(&cell.value) {
+                                                    count += 1;
+                                                }
+                                                if build_text_index && !text_overflow {
+                                                    match &cell.value {
+                                                        crate::Value::Number(_)
+                                                        | crate::Value::Error(_)
+                                                        | crate::Value::Bool(_) => {}
+                                                        crate::Value::Empty => empty_value_seen += 1,
+                                                        crate::Value::Text(s) => {
+                                                            let row_off = (page_base + ro as u32 - r1) as usize;
+                                                            let key_s = if s.is_ascii() {
+                                                                s.to_ascii_lowercase()
+                                                            } else {
+                                                                s.to_lowercase()
+                                                            };
+                                                            text_map.entry(key_s).or_default().push(row_off);
+                                                            text_entries += 1;
+                                                            if text_entries > 2_097_152 {
+                                                                text_overflow = true;
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                Ok(())
+                                            } else {
+                                                // Formula cell with no memo/scope -> abort parallel stream and fall back
+                                                aborted.store(true, Ordering::Relaxed);
+                                                Err(())
                                             }
-                                        } else {
-                                            // Formula cell with no memo/scope -> abort parallel stream and fall back
-                                            aborted.store(true, Ordering::Relaxed);
-                                            return;
-                                        }
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
                                     }
                                 }
                             }
@@ -11034,14 +11633,10 @@ impl<'a> Calc<'a> {
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
-                    for ro in p.start..p.end {
-                        let val = &vs[ro];
-                        if val.is_empty() {
-                            continue;
-                        }
+                    vs.for_each_occupied_in(p.start, p.end, |ro, val| {
                         non_blank_seen += 1;
                         if skip_numbers_fast && matches!(val, crate::Value::Number(_)) {
-                            continue;
+                            return;
                         }
                         if crit.matches_value(val) {
                             count += 1;
@@ -11067,84 +11662,86 @@ impl<'a> Calc<'a> {
                                 }
                             }
                         }
-                    }
+                    });
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    for ro in p.start..p.end {
-                        let cell = &cs[ro];
-                        if cell.is_blank() {
-                            continue;
-                        }
-                        non_blank_seen += 1;
-                        if cell.formula.is_none() {
-                            if skip_numbers_fast && matches!(cell.value, crate::Value::Number(_)) {
-                                continue;
-                            }
-                            if crit.matches_value(&cell.value) {
-                                count += 1;
-                            }
-                            if build_text_index && !text_overflow {
-                                match &cell.value {
-                                    crate::Value::Number(_)
-                                    | crate::Value::Error(_)
-                                    | crate::Value::Bool(_) => {}
-                                    crate::Value::Empty => empty_value_seen += 1,
-                                    crate::Value::Text(s) => {
-                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                        let key_s = if s.is_ascii() {
-                                            s.to_ascii_lowercase()
-                                        } else {
-                                            s.to_lowercase()
-                                        };
-                                        text_map.entry(key_s).or_default().push(row_off);
-                                        text_entries += 1;
-                                        if text_entries > 2_097_152 {
-                                            text_overflow = true;
+                    if cs
+                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                            non_blank_seen += 1;
+                            if cell.formula.is_none() {
+                                if skip_numbers_fast && matches!(cell.value, crate::Value::Number(_)) {
+                                    return Ok(());
+                                }
+                                if crit.matches_value(&cell.value) {
+                                    count += 1;
+                                }
+                                if build_text_index && !text_overflow {
+                                    match &cell.value {
+                                        crate::Value::Number(_)
+                                        | crate::Value::Error(_)
+                                        | crate::Value::Bool(_) => {}
+                                        crate::Value::Empty => empty_value_seen += 1,
+                                        crate::Value::Text(s) => {
+                                            let row_off = (page_base + ro as u32 - r1) as usize;
+                                            let key_s = if s.is_ascii() {
+                                                s.to_ascii_lowercase()
+                                            } else {
+                                                s.to_lowercase()
+                                            };
+                                            text_map.entry(key_s).or_default().push(row_off);
+                                            text_entries += 1;
+                                            if text_entries > 2_097_152 {
+                                                text_overflow = true;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        } else {
-                            let abs_row = page_base + ro as u32;
-                            let k = (si, abs_row, col);
-                            let fv = if let Some(m) = self.get_memo(k) {
-                                m.scalar()
-                            } else if let Some(val) =
-                                pv_cursor.as_mut().and_then(|cur| cur.get(abs_row))
-                            {
-                                val.scalar()
-                            } else if self.outside_scope(k) && !callable_cache_candidate(&cell.value) {
-                                to_fvalue(&cell.value)
                             } else {
-                                return None;
-                            };
-                            if crit.matches(&fv) {
-                                count += 1;
-                            }
-                            if build_text_index && !text_overflow {
-                                match fv {
-                                    FValue::Number(_)
-                                    | FValue::Array(_)
-                                    | FValue::Lambda(_)
-                                    | FValue::Error(_)
-                                    | FValue::Bool(_) => {}
-                                    FValue::Empty => empty_value_seen += 1,
-                                    FValue::Text(s) => {
-                                        let row_off = (abs_row - r1) as usize;
-                                        let key_s = if s.is_ascii() {
-                                            s.to_ascii_lowercase()
-                                        } else {
-                                            s.to_lowercase()
-                                        };
-                                        text_map.entry(key_s).or_default().push(row_off);
-                                        text_entries += 1;
-                                        if text_entries > 2_097_152 {
-                                            text_overflow = true;
+                                let abs_row = page_base + ro as u32;
+                                let k = (si, abs_row, col);
+                                let fv = if let Some(m) = self.get_memo(k) {
+                                    m.scalar()
+                                } else if let Some(val) =
+                                    pv_cursor.as_mut().and_then(|cur| cur.get(abs_row))
+                                {
+                                    val.scalar()
+                                } else if self.outside_scope(k) && !callable_cache_candidate(&cell.value) {
+                                    to_fvalue(&cell.value)
+                                } else {
+                                    return Err(());
+                                };
+                                if crit.matches(&fv) {
+                                    count += 1;
+                                }
+                                if build_text_index && !text_overflow {
+                                    match fv {
+                                        FValue::Number(_)
+                                        | FValue::Array(_)
+                                        | FValue::Lambda(_)
+                                        | FValue::Error(_)
+                                        | FValue::Bool(_) => {}
+                                        FValue::Empty => empty_value_seen += 1,
+                                        FValue::Text(s) => {
+                                            let row_off = (abs_row - r1) as usize;
+                                            let key_s = if s.is_ascii() {
+                                                s.to_ascii_lowercase()
+                                            } else {
+                                                s.to_lowercase()
+                                            };
+                                            text_map.entry(key_s).or_default().push(row_off);
+                                            text_entries += 1;
+                                            if text_entries > 2_097_152 {
+                                                text_overflow = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        return None;
                     }
                 }
             }

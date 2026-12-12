@@ -445,18 +445,20 @@ impl<'a> XlsSst<'a> {
                     match slab.as_ref() {
                         crate::store::ColSlab::Numbers(_) => continue,
                         crate::store::ColSlab::Values(vs) => {
-                            for (r_off, val) in vs.iter().enumerate() {
+                            vs.try_for_each_occupied_in(0, vs.len(), |r_off, val| {
                                 if let Value::Text(t) = val {
                                     process_text(base + r_off as u32, col, t, false)?;
                                 }
-                            }
+                                Ok::<(), anyhow::Error>(())
+                            })?;
                         }
                         crate::store::ColSlab::Mixed(cs) => {
-                            for (r_off, cell) in cs.iter().enumerate() {
+                            cs.try_for_each_occupied_in(0, cs.len(), |r_off, cell| {
                                 if let Value::Text(t) = &cell.value {
                                     process_text(base + r_off as u32, col, t, cell.formula.is_some())?;
                                 }
-                            }
+                                Ok::<(), anyhow::Error>(())
+                            })?;
                         }
                     }
                 }

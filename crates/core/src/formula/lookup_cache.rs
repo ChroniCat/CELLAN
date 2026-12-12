@@ -1332,23 +1332,26 @@ fn build_page_key_record(
             }
         }
         ColSlab::Values(vs) => {
-            for ro in start..slice_end {
-                let local = (ro - start) as u16;
-                if vs[ro].is_empty() {
-                    mark_blank(local);
-                } else {
-                    nonempty_count += 1;
+            if NumberSlab::all_present_in(&vs.present, start, slice_end - start) {
+                nonempty_count = (slice_end - start) as u16;
+            } else {
+                for ro in start..slice_end {
+                    let local = (ro - start) as u16;
+                    if (vs.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
+                        nonempty_count += 1;
+                    } else {
+                        mark_blank(local);
+                    }
                 }
             }
         }
         ColSlab::Mixed(cs) => {
             for ro in start..slice_end {
                 let local = (ro - start) as u16;
-                let cell = &cs[ro];
-                if cell.is_blank() {
+                let Some(cell) = cs.get_cell(ro) else {
                     mark_blank(local);
                     continue;
-                }
+                };
                 if cell.formula.is_some() {
                     has_formula = true;
                     if invalid_formula_cache(cell) {
@@ -1425,20 +1428,28 @@ fn insert_page_into_map(
             }
         }
         ColSlab::Values(vs) => {
-            for ro in start..end {
-                let v = &vs[ro];
-                if !v.is_empty() {
-                    map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+            if let Some((codes, dict)) = vs.dict_text() {
+                let mut mapped: Vec<Option<LookupKey>> = vec![None; dict.len()];
+                for (ro, &code) in codes[start..end].iter().enumerate() {
+                    if code == 0 {
+                        continue;
+                    }
+                    let slot = &mut mapped[code as usize];
+                    let lk = slot.get_or_insert_with(|| LookupKey::from_value(&dict[code as usize]));
+                    map.insert_next(lk.clone(), base + (start + ro) as u32 - r1);
                 }
+            } else {
+                vs.for_each_occupied_in(start, end, |ro, v| {
+                    map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                });
             }
         }
         ColSlab::Mixed(cs) => {
-            for ro in start..end {
-                let cell = &cs[ro];
-                if !cell.is_blank() && !cell.value.is_empty() {
+            cs.for_each_occupied_in(start, end, |ro, cell| {
+                if !cell.value.is_empty() {
                     map.insert_next(LookupKey::from_value(&cell.value), base + ro as u32 - r1);
                 }
-            }
+            });
         }
     }
 }
@@ -1477,20 +1488,16 @@ fn remove_page_from_map(
             }
         }
         ColSlab::Values(vs) => {
-            for ro in start..end {
-                let v = &vs[ro];
-                if !v.is_empty() {
-                    map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
-                }
-            }
+            vs.for_each_occupied_in(start, end, |ro, v| {
+                map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+            });
         }
         ColSlab::Mixed(cs) => {
-            for ro in start..end {
-                let cell = &cs[ro];
-                if !cell.is_blank() && !cell.value.is_empty() {
+            cs.for_each_occupied_in(start, end, |ro, cell| {
+                if !cell.value.is_empty() {
                     map.remove_pos(&LookupKey::from_value(&cell.value), base + ro as u32 - r1);
                 }
-            }
+            });
         }
     }
 }
@@ -1505,14 +1512,11 @@ fn slab_lookup_key_at(slab: Option<&Arc<ColSlab>>, ro: usize) -> Option<LookupKe
         ColSlab::Numbers(ns) => ns
             .get(ro as u32)
             .map(|n| LookupKey::Number(canonical_number_bits(n))),
-        ColSlab::Values(vs) => {
-            let v = &vs[ro];
-            (!v.is_empty()).then(|| LookupKey::from_value(v))
-        }
-        ColSlab::Mixed(cs) => {
-            let cell = &cs[ro];
-            (!cell.is_blank() && !cell.value.is_empty()).then(|| LookupKey::from_value(&cell.value))
-        }
+        ColSlab::Values(vs) => vs.get_val(ro).map(LookupKey::from_value),
+        ColSlab::Mixed(cs) => cs
+            .get_cell(ro)
+            .filter(|cell| !cell.value.is_empty())
+            .map(|cell| LookupKey::from_value(&cell.value)),
     }
 }
 
@@ -1532,13 +1536,13 @@ fn slab_cell_same_lookup_value(
             }
         }
         (Some(ColSlab::Values(a)), Some(ColSlab::Values(b))) => {
-            let va = a.get(ro).filter(|v| !v.is_empty());
-            let vb = b.get(ro).filter(|v| !v.is_empty());
+            let va = a.get_val(ro);
+            let vb = b.get_val(ro);
             same_raw_opt_value(va, vb)
         }
         (Some(ColSlab::Mixed(a)), Some(ColSlab::Mixed(b))) => {
-            let va = a.get(ro).filter(|c| !c.is_blank() && !c.value.is_empty()).map(|c| &c.value);
-            let vb = b.get(ro).filter(|c| !c.is_blank() && !c.value.is_empty()).map(|c| &c.value);
+            let va = a.get_cell(ro).filter(|c| !c.value.is_empty()).map(|c| &c.value);
+            let vb = b.get_cell(ro).filter(|c| !c.value.is_empty()).map(|c| &c.value);
             same_raw_opt_value(va, vb)
         }
         _ => false,
@@ -1732,20 +1736,15 @@ fn build_page_key_record_overlay(
                     mark_blank(local);
                 }
             }
-            ColSlab::Values(vs) => {
-                let v = &vs[ro];
-                if v.is_empty() {
-                    mark_blank(local);
-                } else {
-                    out.push((LookupKey::from_value(v), abs_row - r1));
-                }
-            }
+            ColSlab::Values(vs) => match vs.get_val(ro) {
+                None => mark_blank(local),
+                Some(v) => out.push((LookupKey::from_value(v), abs_row - r1)),
+            },
             ColSlab::Mixed(cs) => {
-                let cell = &cs[ro];
-                if cell.is_blank() {
+                let Some(cell) = cs.get_cell(ro) else {
                     mark_blank(local);
                     continue;
-                }
+                };
                 if cell.formula.is_some() {
                     has_formula = true;
                     if eval_scope.overlay_all_formulas {
@@ -1971,11 +1970,11 @@ impl CondPage {
                 Some(_) => None,
                 None => Some(CondKey::Empty),
             },
-            Some(ColSlab::Values(vs)) => match vs.get(ro).filter(|v| !v.is_empty()) {
+            Some(ColSlab::Values(vs)) => match vs.get_val(ro) {
                 None => Some(CondKey::Empty),
                 Some(v) => value_to_cond_key(v),
             },
-            Some(ColSlab::Mixed(cs)) => match cs.get(ro).filter(|c| !c.is_blank()) {
+            Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
                 None => Some(CondKey::Empty),
                 Some(cell) => value_to_cond_key(&cell.value),
             },
@@ -2022,21 +2021,39 @@ impl CondPage {
                     }
                 }
                 Some(ColSlab::Values(vs)) => {
-                    for idx in 0..self.rows_in_page as usize {
-                        let ro = start + idx;
-                        let key_opt = match vs.get(ro).filter(|v| !v.is_empty()) {
-                            None => Some(CondKey::Empty),
-                            Some(v) => value_to_cond_key(v),
-                        };
-                        if let Some(key) = key_opt {
-                            dict.entry(key).or_default().push(idx as u16);
+                    if let Some((codes, raw_dict)) = vs.dict_text() {
+                        let mut mapped: Vec<Option<Option<CondKey>>> = vec![None; raw_dict.len()];
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let code = codes.get(ro).copied().unwrap_or(0);
+                            let key_opt = if code == 0 {
+                                Some(CondKey::Empty)
+                            } else {
+                                mapped[code as usize]
+                                    .get_or_insert_with(|| value_to_cond_key(&raw_dict[code as usize]))
+                                    .clone()
+                            };
+                            if let Some(key) = key_opt {
+                                dict.entry(key).or_default().push(idx as u16);
+                            }
+                        }
+                    } else {
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let key_opt = match vs.get_val(ro) {
+                                None => Some(CondKey::Empty),
+                                Some(v) => value_to_cond_key(v),
+                            };
+                            if let Some(key) = key_opt {
+                                dict.entry(key).or_default().push(idx as u16);
+                            }
                         }
                     }
                 }
                 Some(ColSlab::Mixed(cs)) => {
                     for idx in 0..self.rows_in_page as usize {
                         let ro = start + idx;
-                        let key_opt = match cs.get(ro).filter(|c| !c.is_blank()) {
+                        let key_opt = match cs.get_cell(ro) {
                             None => Some(CondKey::Empty),
                             Some(cell) => value_to_cond_key(&cell.value),
                         };
@@ -2062,11 +2079,11 @@ impl CondPage {
                 Some(_) => None,
                 None => Some(empty_arc.clone()),
             },
-            Some(ColSlab::Values(vs)) => match vs.get(ro).filter(|v| !v.is_empty()) {
+            Some(ColSlab::Values(vs)) => match vs.get_val(ro) {
                 None => Some(empty_arc.clone()),
                 Some(v) => value_to_non_num_lower_text(v),
             },
-            Some(ColSlab::Mixed(cs)) => match cs.get(ro).filter(|c| !c.is_blank()) {
+            Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
                 None => Some(empty_arc.clone()),
                 Some(cell) => value_to_non_num_lower_text(&cell.value),
             },
@@ -2099,21 +2116,39 @@ impl CondPage {
                     }
                 }
                 Some(ColSlab::Values(vs)) => {
-                    for idx in 0..self.rows_in_page as usize {
-                        let ro = start + idx;
-                        let txt_opt = match vs.get(ro).filter(|v| !v.is_empty()) {
-                            None => Some(empty_arc.clone()),
-                            Some(v) => value_to_non_num_lower_text(v),
-                        };
-                        if let Some(txt) = txt_opt {
-                            dict.entry(txt).or_default().push(idx as u16);
+                    if let Some((codes, raw_dict)) = vs.dict_text() {
+                        let mut mapped: Vec<Option<Option<Arc<str>>>> = vec![None; raw_dict.len()];
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let code = codes.get(ro).copied().unwrap_or(0);
+                            let txt_opt = if code == 0 {
+                                Some(empty_arc.clone())
+                            } else {
+                                mapped[code as usize]
+                                    .get_or_insert_with(|| value_to_non_num_lower_text(&raw_dict[code as usize]))
+                                    .clone()
+                            };
+                            if let Some(txt) = txt_opt {
+                                dict.entry(txt).or_default().push(idx as u16);
+                            }
+                        }
+                    } else {
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let txt_opt = match vs.get_val(ro) {
+                                None => Some(empty_arc.clone()),
+                                Some(v) => value_to_non_num_lower_text(v),
+                            };
+                            if let Some(txt) = txt_opt {
+                                dict.entry(txt).or_default().push(idx as u16);
+                            }
                         }
                     }
                 }
                 Some(ColSlab::Mixed(cs)) => {
                     for idx in 0..self.rows_in_page as usize {
                         let ro = start + idx;
-                        let txt_opt = match cs.get(ro).filter(|c| !c.is_blank()) {
+                        let txt_opt = match cs.get_cell(ro) {
                             None => Some(empty_arc.clone()),
                             Some(cell) => value_to_non_num_lower_text(&cell.value),
                         };
@@ -2322,66 +2357,109 @@ fn build_cond_page(
             }
         }
         Some(ColSlab::Values(vs)) => {
-            for idx in 0..rows_in_page as usize {
-                let ro = start + idx;
-                let word = idx / 64;
-                let bit = 1u64 << (idx % 64);
-                match vs.get(ro).filter(|v| !v.is_empty()) {
-                    None => {
+            if let Some((codes, raw_dict)) = vs.dict_text() {
+                // Classify each distinct dictionary entry once instead of re-parsing 256 rows.
+                let mut classified: Vec<Option<(Option<f64>, bool)>> = vec![None; raw_dict.len()];
+                for idx in 0..rows_in_page as usize {
+                    let ro = start + idx;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    let code = codes.get(ro).copied().unwrap_or(0);
+                    if code == 0 {
                         has_empty = true;
                         has_non_num = true;
+                        continue;
                     }
-                    Some(val) => {
-                        nonempty_mask[word] |= bit;
-                        let is_strict = matches!(val, Value::Number(_));
-                        if is_strict {
-                            strict_num_ok[word] |= bit;
-                        }
-                        if matches!(val, Value::Bool(_)) {
-                            has_bool = true;
-                        }
-                        if matches!(val, Value::Error(_)) {
-                            has_error = true;
-                        }
+                    nonempty_mask[word] |= bit;
+                    let (coerced_opt, is_fmt) = *classified[code as usize].get_or_insert_with(|| {
+                        let val = &raw_dict[code as usize];
                         match value_to_coerced_number(val) {
-                            Ok(n) => {
-                                if !is_strict {
-                                    has_coerced_non_strict = true;
-                                }
-                                coerced_nums[idx] = n;
-                                coerced_ok[word] |= bit;
-                                if n.is_finite() {
-                                    sorted_nums.push((super::functions::criteria_number(n), idx as u16));
-                                    if is_strict {
-                                        num_count += 1;
-                                        min_num = min_num.min(n);
-                                        max_num = max_num.max(n);
-                                        if all_exact_int {
-                                            if n.fract() != 0.0 || n.abs() > EXACT as f64 {
-                                                all_exact_int = false;
-                                            } else {
-                                                let w = n as i64;
-                                                int_sum = int_sum.wrapping_add(w);
-                                                int_abs_sum =
-                                                    int_abs_sum.saturating_add(w.unsigned_abs());
-                                                if int_abs_sum > EXACT {
+                            Ok(n) => (Some(n), false),
+                            Err(_) => {
+                                let fmt = matches!(val, Value::Text(s) if super::value::text_could_be_formatted_criteria_number(s));
+                                (None, fmt)
+                            }
+                        }
+                    });
+                    if let Some(n) = coerced_opt {
+                        has_coerced_non_strict = true;
+                        coerced_nums[idx] = n;
+                        coerced_ok[word] |= bit;
+                        if n.is_finite() {
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                        } else {
+                            has_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    } else {
+                        has_non_num = true;
+                        if is_fmt {
+                            has_formatted_num_text = true;
+                        }
+                    }
+                }
+            } else {
+                for idx in 0..rows_in_page as usize {
+                    let ro = start + idx;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    match vs.get_val(ro) {
+                        None => {
+                            has_empty = true;
+                            has_non_num = true;
+                        }
+                        Some(val) => {
+                            nonempty_mask[word] |= bit;
+                            let is_strict = matches!(val, Value::Number(_));
+                            if is_strict {
+                                strict_num_ok[word] |= bit;
+                            }
+                            if matches!(val, Value::Bool(_)) {
+                                has_bool = true;
+                            }
+                            if matches!(val, Value::Error(_)) {
+                                has_error = true;
+                            }
+                            match value_to_coerced_number(val) {
+                                Ok(n) => {
+                                    if !is_strict {
+                                        has_coerced_non_strict = true;
+                                    }
+                                    coerced_nums[idx] = n;
+                                    coerced_ok[word] |= bit;
+                                    if n.is_finite() {
+                                        sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                                        if is_strict {
+                                            num_count += 1;
+                                            min_num = min_num.min(n);
+                                            max_num = max_num.max(n);
+                                            if all_exact_int {
+                                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
                                                     all_exact_int = false;
+                                                } else {
+                                                    let w = n as i64;
+                                                    int_sum = int_sum.wrapping_add(w);
+                                                    int_abs_sum =
+                                                        int_abs_sum.saturating_add(w.unsigned_abs());
+                                                    if int_abs_sum > EXACT {
+                                                        all_exact_int = false;
+                                                    }
                                                 }
                                             }
                                         }
+                                    } else {
+                                        has_non_finite = true;
+                                        all_exact_int = false;
                                     }
-                                } else {
-                                    has_non_finite = true;
-                                    all_exact_int = false;
                                 }
-                            }
-                            Err(_) => {
-                                has_non_num = true;
-                                if !has_formatted_num_text
-                                    && let Value::Text(s) = val
-                                    && super::value::text_could_be_formatted_criteria_number(s)
-                                {
-                                    has_formatted_num_text = true;
+                                Err(_) => {
+                                    has_non_num = true;
+                                    if !has_formatted_num_text
+                                        && let Value::Text(s) = val
+                                        && super::value::text_could_be_formatted_criteria_number(s)
+                                    {
+                                        has_formatted_num_text = true;
+                                    }
                                 }
                             }
                         }
@@ -2394,7 +2472,7 @@ fn build_cond_page(
                 let ro = start + idx;
                 let word = idx / 64;
                 let bit = 1u64 << (idx % 64);
-                match cs.get(ro).filter(|c| !c.is_blank()) {
+                match cs.get_cell(ro) {
                     None => {
                         has_empty = true;
                         has_non_num = true;
@@ -2561,8 +2639,8 @@ fn build_cond_page_overlay(
                     .get(ro as u32)
                     .map(Value::Number)
                     .unwrap_or(Value::Empty),
-                Some(ColSlab::Values(vs)) => vs.get(ro).cloned().unwrap_or(Value::Empty),
-                Some(ColSlab::Mixed(cs)) => match cs.get(ro).filter(|c| !c.is_blank()) {
+                Some(ColSlab::Values(vs)) => vs.get_val(ro).cloned().unwrap_or(Value::Empty),
+                Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
                     None => Value::Empty,
                     Some(cell) => {
                         if cell.formula.is_some() {
@@ -4050,8 +4128,17 @@ impl SharedLookup {
                 Some(ColSlab::Values(vs)) => {
                     let slice_end = end.min(vs.len());
                     if start < slice_end {
-                        for v in &vs[start..slice_end] {
-                            data.push(value_to_fvalue_fast(v));
+                        if let Some((codes, raw_dict)) = vs.dict_text() {
+                            for &code in &codes[start..slice_end] {
+                                data.push(value_to_fvalue_fast(&raw_dict[code as usize]));
+                            }
+                        } else {
+                            for ro in start..slice_end {
+                                match vs.get_val(ro) {
+                                    Some(v) => data.push(value_to_fvalue_fast(v)),
+                                    None => data.push(FValue::Empty),
+                                }
+                            }
                         }
                     }
                     if slice_end < end {
@@ -4061,11 +4148,11 @@ impl SharedLookup {
                 Some(ColSlab::Mixed(cs)) => {
                     let slice_end = end.min(cs.len());
                     if start < slice_end {
-                        for cell in &cs[start..slice_end] {
-                            if cell.is_blank() {
+                        for ro in start..slice_end {
+                            let Some(cell) = cs.get_cell(ro) else {
                                 data.push(FValue::Empty);
                                 continue;
-                            }
+                            };
                             if cell.formula.is_some() {
                                 has_formula = true;
                                 if !allow_formulas || invalid_formula_cache(cell) {
@@ -4873,7 +4960,7 @@ fn slab_has_formula(slab: Option<&Arc<ColSlab>>, page_idx: u32, r1: u32, r2: u32
         let base = page_idx * PAGE_ROWS;
         let lo = r1.saturating_sub(base) as usize;
         let hi = ((r2 - base) as usize + 1).min(cs.len());
-        lo < hi && cs[lo..hi].iter().any(|c| c.formula.is_some())
+        cs.has_formula_in(lo, hi)
     } else {
         false
     }

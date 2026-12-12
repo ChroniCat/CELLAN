@@ -2507,29 +2507,45 @@ impl<'a> FreshSst<'a> {
                 match slab.as_ref() {
                     crate::store::ColSlab::Numbers(_) => continue,
                     crate::store::ColSlab::Values(vs) => {
-                        for (r_off, val) in vs.iter().enumerate() {
-                            let Value::Text(s) = val else { continue };
-                            if has_spilled || has_rich {
-                                let row = base + r_off as u32;
-                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
-                                    || (has_rich
-                                        && sheet
-                                            .rich
-                                            .get(&(row, col))
-                                            .is_some_and(|runs| !runs.is_empty()))
-                                {
+                        if !has_spilled && !has_rich && let Some((codes, dict)) = vs.dict_text() {
+                            let mut seen = [0u8; 256];
+                            for &code in codes {
+                                if code == 0 {
                                     continue;
                                 }
+                                let c = &mut seen[code as usize];
+                                if *c < 2 {
+                                    *c += 1;
+                                    if let Value::Text(s) = &dict[code as usize] {
+                                        record_arc(s);
+                                    }
+                                }
                             }
-                            record_arc(s);
+                        } else {
+                            vs.for_each_occupied(|r_off, val| {
+                                let Value::Text(s) = val else { return };
+                                if has_spilled || has_rich {
+                                    let row = base + r_off as u32;
+                                    if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                        || (has_rich
+                                            && sheet
+                                                .rich
+                                                .get(&(row, col))
+                                                .is_some_and(|runs| !runs.is_empty()))
+                                    {
+                                        return;
+                                    }
+                                }
+                                record_arc(s);
+                            });
                         }
                     }
                     crate::store::ColSlab::Mixed(cs) => {
-                        for (r_off, cell) in cs.iter().enumerate() {
+                        cs.for_each_occupied(|r_off, cell| {
                             if cell.formula.is_some() {
-                                continue;
+                                return;
                             }
-                            let Value::Text(s) = &cell.value else { continue };
+                            let Value::Text(s) = &cell.value else { return };
                             if has_spilled || has_rich {
                                 let row = base + r_off as u32;
                                 if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
@@ -2539,11 +2555,11 @@ impl<'a> FreshSst<'a> {
                                             .get(&(row, col))
                                             .is_some_and(|runs| !runs.is_empty()))
                                 {
-                                    continue;
+                                    return;
                                 }
                             }
                             record_arc(s);
-                        }
+                        });
                     }
                 }
             }

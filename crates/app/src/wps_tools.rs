@@ -868,7 +868,13 @@ impl SheetApp {
             || if mode == FillMode::ValuesOnly || flash {
                 reapply.is_some_and(|last| last.before.iter().any(|&(r,c,_,sid)| sh.style_of(r,c) != sid))
             } else {
-                crate::fill_ops::smart_fill_styles_change(sh, (r1, c1, r2, c2), fill_rect, target, vertical)
+                crate::fill_ops::take_or_compute_smart_fill_styles_change(
+                    sh,
+                    (r1, c1, r2, c2),
+                    fill_rect,
+                    target,
+                    vertical,
+                )
             };
         let intervals = crate::visible_row_intervals_in_range(&sh.hidden_rows, fr1, fr2);
         let req = crate::fill_ops::fill_access_requirements(

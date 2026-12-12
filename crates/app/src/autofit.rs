@@ -830,7 +830,16 @@ impl SheetApp {
                 let max_filter_header_row: Option<u32> = sh.filters().map(|f| f.range.0).max();
                 let has_rich_any = !sh.rich.is_empty();
                 let mut single_line_h: HashMap<(u16, bool), f32> = HashMap::new();
-                let mut wrap_cache: HashMap<(u16, u32, usize), f32> = HashMap::new();
+                let mut ptr_wrap_cache: HashMap<(u16, u32, usize), f32> = HashMap::new();
+                let mut wrap_cache: HashMap<(u16, u32, u64), (Box<str>, f32)> = HashMap::new();
+                let hash_text = |s: &str| -> u64 {
+                    let mut h = 0xcbf29ce484222325u64;
+                    for &b in s.as_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h
+                };
                 for (key, cell) in sh.iter_rect_views((scan_r1, uc1, scan_r2, uc2)) {
                     if cell.is_blank() {
                         continue;
@@ -1009,6 +1018,25 @@ impl SheetApp {
                         }
                         continue;
                     }
+                    // Zero-allocation pointer short-circuit for repeated shared `Arc<str>` plain text
+                    // before formatting & line-break normalization.
+                    if st.wrap
+                        && !sc_log
+                        && !showing_formula
+                        && !st.vertical_text
+                        && st.rotation == 0
+                        && (st.format.is_empty() || st.format == "@")
+                        && let Value::Text(s) = val.as_ref()
+                        && let Some(&cached_h) = ptr_wrap_cache.get(&(
+                            sid,
+                            wrap_max_w.to_bits(),
+                            std::sync::Arc::as_ptr(s) as *const () as usize,
+                        ))
+                    {
+                        saw_content[idx] = true;
+                        best[idx] = best[idx].max((cached_h.max(eff_px) + ROW_AUTOFIT_PAD_Y).ceil());
+                        continue;
+                    }
                     let mut txt = if showing_formula {
                         match cell.formula() {
                             Some(f) if f.starts_with('=') => f.to_string(),
@@ -1029,19 +1057,33 @@ impl SheetApp {
                     let is_num_display =
                         matches!(val.as_ref(), Value::Number(_)) && !showing_formula;
                     let multiline = st.wrap && (!is_num_display || txt.contains('\n'));
-                    if multiline
+                    let content_cache_key = if multiline
                         && !sc_log
-                        && !showing_formula
                         && !st.vertical_text
                         && st.rotation == 0
-                        && (st.format.is_empty() || st.format == "@")
-                        && let Value::Text(s) = val.as_ref()
-                        && let Some(&cached_h) = wrap_cache.get(&(
-                            sid,
-                            wrap_max_w.to_bits(),
-                            std::sync::Arc::as_ptr(s) as *const () as usize,
-                        ))
                     {
+                        Some((sid, wrap_max_w.to_bits(), hash_text(&txt)))
+                    } else {
+                        None
+                    };
+                    if let Some(ck) = content_cache_key
+                        && let Some((cached_txt, cached_h)) = wrap_cache.get(&ck)
+                        && cached_txt.as_ref() == txt.as_str()
+                    {
+                        if !showing_formula
+                            && (st.format.is_empty() || st.format == "@")
+                            && ptr_wrap_cache.len() < 16_384
+                            && let Value::Text(s) = val.as_ref()
+                        {
+                            ptr_wrap_cache.insert(
+                                (
+                                    sid,
+                                    wrap_max_w.to_bits(),
+                                    std::sync::Arc::as_ptr(s) as *const () as usize,
+                                ),
+                                *cached_h,
+                            );
+                        }
                         saw_content[idx] = true;
                         best[idx] = best[idx].max((cached_h.max(eff_px) + ROW_AUTOFIT_PAD_Y).ceil());
                         continue;
@@ -1056,6 +1098,12 @@ impl SheetApp {
                         egui::FontId::new(sz, fam)
                     } else {
                         egui::FontId::new(eff_px, cell_family(fname))
+                    };
+                    let txt_for_cache = if content_cache_key.is_some() && wrap_cache.len() < 32_768
+                    {
+                        Some(txt.clone())
+                    } else {
+                        None
                     };
                     let content_h = if st.vertical_text {
                         eff_px * 1.35 * (txt.chars().count() as f32)
@@ -1095,16 +1143,21 @@ impl SheetApp {
                             f.layout_no_wrap(txt, font, egui::Color32::BLACK).size().y
                         })
                     };
+                    if let (Some(ck), Some(cached_txt)) = (content_cache_key, txt_for_cache) {
+                        wrap_cache
+                            .entry(ck)
+                            .or_insert_with(|| (cached_txt.into_boxed_str(), content_h));
+                    }
                     if multiline
                         && !sc_log
                         && !showing_formula
                         && !st.vertical_text
                         && st.rotation == 0
                         && (st.format.is_empty() || st.format == "@")
-                        && wrap_cache.len() < 4096
+                        && ptr_wrap_cache.len() < 16_384
                         && let Value::Text(s) = val.as_ref()
                     {
-                        wrap_cache.insert(
+                        ptr_wrap_cache.insert(
                             (
                                 sid,
                                 wrap_max_w.to_bits(),

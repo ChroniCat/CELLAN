@@ -975,14 +975,10 @@ impl SheetApp {
                 self.clipboard.last_border_action = action.into();
                 self.clipboard.border_brush = None;
                 self.clipboard.border_brush_start = None;
-                let ranges = self.sel_rects();
                 let color = self.clipboard.last_border_color;
                 let pen = self.clipboard.border_brush_style;
-                self.apply_style_xy(|s, r, c| {
-                    let Some(&(top, left, bottom, right)) = ranges.iter().find(|&&(t, l, b, rr)| {
-                        (t..=b).contains(&r) && (l..=rr).contains(&c)
-                    }) else { return };
-                    let edges = preset_edges(action, [c == left, c == right, r == top, r == bottom], pen);
+                self.apply_style_rect_edges(|s, edge_flags| {
+                    let edges = preset_edges(action, edge_flags, pen);
                     for (edge, style) in s.border.iter_mut().zip(edges) {
                         if let Some(style) = style {
                             *edge = if style == 0 { Default::default() } else { sheetcore::style::Border { style, color } };

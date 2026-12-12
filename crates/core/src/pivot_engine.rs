@@ -913,6 +913,202 @@ pub struct PivotGridMetaInner {
     date_predicates: Vec<(u32, crate::pivot_field_filter::date::PreparedDate)>,
     date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
     pub(crate) date_reference_day: Option<f64>,
+    /// Lazy O(1) lookup index for `GETPIVOTDATA` (invalidated on `PivotGridMeta::deref_mut`).
+    lookup_index: PivotLookupIndexCell,
+}
+
+/// Lazy `OnceLock` wrapper for `PivotLookupIndex` so `PivotGridMetaInner` retains `Clone`/`PartialEq`/`Default`.
+#[derive(Default)]
+struct PivotLookupIndexCell(std::sync::OnceLock<PivotLookupIndex>);
+
+impl Clone for PivotLookupIndexCell {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl std::fmt::Debug for PivotLookupIndexCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PivotLookupIndexCell")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for PivotLookupIndexCell {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// Pre-indexed grid row/column lookup tables for O(1) `GETPIVOTDATA` resolution.
+pub(crate) struct PivotLookupIndex {
+    values_on_rows: bool,
+    exact_rows: HashMap<(Option<usize>, Vec<String>), usize>,
+    exact_cols: HashMap<(Option<usize>, Vec<String>), usize>,
+    row_level_has_date: Vec<bool>,
+    col_level_has_date: Vec<bool>,
+    row_level_members: Vec<HashSet<String>>,
+    col_level_members: Vec<HashSet<String>>,
+}
+
+impl PivotLookupIndex {
+    fn build(meta: &PivotGridMetaInner) -> Self {
+        let values_on_rows = meta.row_value_idx.iter().any(Option::is_some);
+        let mut exact_rows: HashMap<(Option<usize>, Vec<String>), usize> = HashMap::new();
+        let mut exact_cols: HashMap<(Option<usize>, Vec<String>), usize> = HashMap::new();
+        let mut row_level_has_date: Vec<bool> = Vec::new();
+        let mut col_level_has_date: Vec<bool> = Vec::new();
+        let mut row_level_members: Vec<HashSet<String>> = Vec::new();
+        let mut col_level_members: Vec<HashSet<String>> = Vec::new();
+
+        for (i, k) in meta.row_kinds.iter().enumerate() {
+            if !matches!(
+                k,
+                PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
+            ) {
+                continue;
+            }
+            let val_key = if values_on_rows {
+                meta.row_value_idx.get(i).copied().flatten()
+            } else {
+                None
+            };
+            let path = meta
+                .row_paths_by_grid_row
+                .get(i)
+                .and_then(Option::as_ref)
+                .map_or(&[][..], Vec::as_slice);
+            if path.len() > row_level_has_date.len() {
+                row_level_has_date.resize(path.len(), false);
+                row_level_members.resize_with(path.len(), HashSet::new);
+            }
+            let mut norm = Vec::with_capacity(path.len());
+            for (lvl, seg) in path.iter().enumerate() {
+                if seg.starts_with("\u{e000}pt:d") {
+                    row_level_has_date[lvl] = true;
+                }
+                let low = seg.to_ascii_lowercase();
+                row_level_members[lvl].insert(low.clone());
+                norm.push(low);
+            }
+            exact_rows.entry((val_key, norm)).or_insert(i);
+        }
+
+        let start_col = meta.row_label_cols as usize;
+        for (i, cp) in meta.col_paths_by_grid_col.iter().enumerate().skip(start_col) {
+            let val_key = if values_on_rows {
+                None
+            } else {
+                meta.col_value_idx.get(i).copied().flatten()
+            };
+            let path = cp.as_ref().map_or(&[][..], Vec::as_slice);
+            if path.len() > col_level_has_date.len() {
+                col_level_has_date.resize(path.len(), false);
+                col_level_members.resize_with(path.len(), HashSet::new);
+            }
+            let mut norm = Vec::with_capacity(path.len());
+            for (lvl, seg) in path.iter().enumerate() {
+                if seg.starts_with("\u{e000}pt:d") {
+                    col_level_has_date[lvl] = true;
+                }
+                let low = seg.to_ascii_lowercase();
+                col_level_members[lvl].insert(low.clone());
+                norm.push(low);
+            }
+            exact_cols.entry((val_key, norm)).or_insert(i);
+        }
+
+        Self {
+            values_on_rows,
+            exact_rows,
+            exact_cols,
+            row_level_has_date,
+            col_level_has_date,
+            row_level_members,
+            col_level_members,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn axis_has_date(&self, is_row: bool, level: usize) -> bool {
+        let flags = if is_row {
+            &self.row_level_has_date
+        } else {
+            &self.col_level_has_date
+        };
+        flags.get(level).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn axis_has_member(&self, is_row: bool, level: usize, key: &str) -> bool {
+        let members = if is_row {
+            &self.row_level_members
+        } else {
+            &self.col_level_members
+        };
+        let Some(set) = members.get(level) else {
+            return false;
+        };
+        set.contains(&key.to_ascii_lowercase())
+    }
+
+    /// Returns `Some(result)` when the O(1) exact index is mathematically authoritative,
+    /// or `None` when a legacy/ambiguous key requires falling back to linear `member_matches` scan.
+    pub(crate) fn find_row(&self, value: usize, keys: &[Option<String>]) -> Option<Option<usize>> {
+        let mut norm = Vec::with_capacity(keys.len());
+        let mut saw_none = false;
+        for k in keys {
+            match k {
+                Some(s) => {
+                    if saw_none {
+                        // A non-contiguous `None` before `Some` can never match `path.iter().zip(keys)`.
+                        return Some(None);
+                    }
+                    if crate::pivot::legacy_ambiguous(s) {
+                        return None;
+                    }
+                    norm.push(s.to_ascii_lowercase());
+                }
+                None => saw_none = true,
+            }
+        }
+        let val_key = self.values_on_rows.then_some(value);
+        Some(self.exact_rows.get(&(val_key, norm)).copied())
+    }
+
+    /// Returns `Some(result)` when the O(1) exact index is mathematically authoritative,
+    /// or `None` when a legacy/ambiguous key requires falling back to linear `member_matches` scan.
+    pub(crate) fn find_col(&self, value: usize, keys: &[Option<String>]) -> Option<Option<usize>> {
+        let mut norm = Vec::with_capacity(keys.len());
+        let mut saw_none = false;
+        for k in keys {
+            match k {
+                Some(s) => {
+                    if saw_none {
+                        return Some(None);
+                    }
+                    if crate::pivot::legacy_ambiguous(s) {
+                        return None;
+                    }
+                    norm.push(s.to_ascii_lowercase());
+                }
+                None => saw_none = true,
+            }
+        }
+        let val_key = (!self.values_on_rows).then_some(value);
+        Some(self.exact_cols.get(&(val_key, norm)).copied())
+    }
+}
+
+impl PivotGridMetaInner {
+    #[inline]
+    pub(crate) fn lookup_index(&self) -> &PivotLookupIndex {
+        self.lookup_index
+            .0
+            .get_or_init(|| PivotLookupIndex::build(self))
+    }
 }
 
 /// 透视表渲染与交互元数据（`Arc` CoW 共享：`Workbook::clone()` / `PivotTableModel::clone()` O(1) 零深拷贝）。
@@ -950,7 +1146,9 @@ impl std::ops::Deref for PivotGridMeta {
 impl std::ops::DerefMut for PivotGridMeta {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        std::sync::Arc::make_mut(&mut self.0)
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        inner.lookup_index.0.take();
+        inner
     }
 }
 

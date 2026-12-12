@@ -439,6 +439,74 @@ pub(crate) fn smart_fill_steps(
         })
 }
 
+type SmartFillStylesCacheKey = (
+    u64,
+    sheetcore::store::CellVersion,
+    usize,
+    usize,
+    (u32, u32, u32, u32),
+    (u32, u32, u32, u32),
+    u32,
+    bool,
+);
+
+thread_local! {
+    static SMART_FILL_STYLES_CACHE: std::cell::RefCell<Option<(SmartFillStylesCacheKey, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn smart_fill_styles_cache_key(
+    sh: &sheetcore::Sheet,
+    src_rect: (u32, u32, u32, u32),
+    fill_rect: (u32, u32, u32, u32),
+    target: u32,
+    vertical: bool,
+) -> SmartFillStylesCacheKey {
+    (
+        sh.identity,
+        sh.styles.version().clone(),
+        sh.row_styles.len(),
+        sh.col_styles.len(),
+        src_rect,
+        fill_rect,
+        target,
+        vertical,
+    )
+}
+
+/// Store a preflighted `smart_fill_styles_change` result for immediate consumption by
+/// `smart_fill_to_mode_impl`, eliminating the redundant second 500k-cell scan.
+pub(crate) fn cache_smart_fill_styles_change(
+    sh: &sheetcore::Sheet,
+    src_rect: (u32, u32, u32, u32),
+    fill_rect: (u32, u32, u32, u32),
+    target: u32,
+    vertical: bool,
+    result: bool,
+) {
+    let key = smart_fill_styles_cache_key(sh, src_rect, fill_rect, target, vertical);
+    SMART_FILL_STYLES_CACHE.with(|c| *c.borrow_mut() = Some((key, result)));
+}
+
+/// Take the one-shot cached `smart_fill_styles_change` result if the sheet and geometry match,
+/// otherwise compute it directly.
+pub(crate) fn take_or_compute_smart_fill_styles_change(
+    sh: &sheetcore::Sheet,
+    src_rect: (u32, u32, u32, u32),
+    fill_rect: (u32, u32, u32, u32),
+    target: u32,
+    vertical: bool,
+) -> bool {
+    let key = smart_fill_styles_cache_key(sh, src_rect, fill_rect, target, vertical);
+    if let Some((cached_key, result)) = SMART_FILL_STYLES_CACHE.with(|c| c.borrow_mut().take())
+        && cached_key == key
+    {
+        return result;
+    }
+    smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical)
+}
+
 /// 判断 4 向智能拖拽填充是否会改变任意目标单元格样式（与智能填充采样窗口和可见行映射一致）。
 pub(crate) fn smart_fill_styles_change(
     sh: &sheetcore::Sheet,
@@ -447,6 +515,17 @@ pub(crate) fn smart_fill_styles_change(
     target: u32,
     vertical: bool,
 ) -> bool {
+    if sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty() {
+        return false;
+    }
+    if vertical && sh.styles.is_empty() && sh.row_styles.is_empty() {
+        // Only column defaults exist: every row in the same column shares an identical style.
+        return false;
+    }
+    if !vertical && sh.styles.is_empty() && sh.col_styles.is_empty() {
+        // Only row defaults exist: every column in the same row shares an identical style.
+        return false;
+    }
     let (r1, c1, r2, c2) = src_rect;
     let (fr1, fc1, fr2, fc2) = fill_rect;
     let has_hidden = !sh.hidden_rows.is_empty();
@@ -463,10 +542,22 @@ pub(crate) fn smart_fill_styles_change(
         if !down {
             src_rows.reverse();
         }
+        let mut src_styles = Vec::with_capacity(src_rows.len());
         for col in fc1..=fc2 {
+            src_styles.clear();
+            for &sr in &src_rows {
+                src_styles.push(sh.style_of(sr, col));
+            }
+            let first_sid = src_styles[0];
+            if src_styles.iter().all(|&s| s == first_sid)
+                && sh.row_styles.is_empty()
+                && sh.col_styles.get(&col).copied().unwrap_or(0) == first_sid
+                && !sh.styles.has_any_in_col_range(fr1, fr2, col)
+            {
+                continue;
+            }
             for (idx, tr) in smart_fill_steps(sh, fill_rect, true, down, col).enumerate() {
-                let sr = src_rows[idx % src_rows.len()];
-                if sh.style_of(tr, col) != sh.style_of(sr, col) {
+                if sh.style_of(tr, col) != src_styles[idx % src_styles.len()] {
                     return true;
                 }
             }
@@ -483,13 +574,17 @@ pub(crate) fn smart_fill_styles_change(
         if !right {
             src_cols.reverse();
         }
+        let mut src_styles = Vec::with_capacity(src_cols.len());
         for row in fr1..=fr2 {
             if has_hidden && sh.hidden_rows.contains(&row) {
                 continue;
             }
+            src_styles.clear();
+            for &sc in &src_cols {
+                src_styles.push(sh.style_of(row, sc));
+            }
             for (idx, tc) in smart_fill_steps(sh, fill_rect, false, right, row).enumerate() {
-                let sc = src_cols[idx % src_cols.len()];
-                if sh.style_of(row, tc) != sh.style_of(row, sc) {
+                if sh.style_of(row, tc) != src_styles[idx % src_styles.len()] {
                     return true;
                 }
             }
@@ -2321,8 +2416,11 @@ pub(crate) fn smart_fill_to_mode_checked(
             MappedRows::visible_in_range(sh, fr1, fr2, RowFilterMode::FilterHiddenOnly);
         let intervals = mapped.intervals();
         let styles_change = writes_styles
-            && (!writes_cells
-                || smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical));
+            && (!writes_cells || {
+                let chg = smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical);
+                cache_smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical, chg);
+                chg
+            });
         (intervals, styles_change)
     };
     if vis_intervals.is_empty() {

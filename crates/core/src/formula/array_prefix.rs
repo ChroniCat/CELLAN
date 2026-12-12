@@ -427,15 +427,15 @@ impl Calc<'_> {
                     }
                     crate::store::ColSlab::Values(vs) => {
                         for ro in p.start..p.end {
-                            if !matches!(vs[ro], crate::Value::Empty) {
+                            if (vs.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
                                 offs.push((base + ro as u32 - r1) as usize);
                             }
                         }
                     }
                     crate::store::ColSlab::Mixed(cs) => {
+                        let pm = cs.row_mask();
                         for ro in p.start..p.end {
-                            let c = &cs[ro];
-                            if c.formula.is_some() || !matches!(c.value, crate::Value::Empty) {
+                            if (pm[ro / 64] & (1u64 << (ro % 64))) != 0 {
                                 offs.push((base + ro as u32 - r1) as usize);
                             }
                         }

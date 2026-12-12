@@ -1944,3 +1944,328 @@ fn header_text_does_not_defeat_whole_column_numeric_cond_indexes_while_formatted
         assert_eq!(got, want, "formatted-number match mismatch on {expr}");
     }
 }
+
+#[test]
+fn value_and_mixed_slabs_stay_unmaterialized_across_lookup_cond_sumproduct_and_save() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        let cats = ["华东", "华南", "华北", "西南", "西北", "东北"];
+        for r in 0..1024u32 {
+            // Column A: DictText ValueSlab (categorical text, > 32 rows per page)
+            sh.set(r, 0, Cell { value: Value::text(cats[(r as usize) % cats.len()]), formula: None });
+            // Column B: NumberSlab
+            sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            // Column C: Sparse MixedSlab (<= 16 formulas per 256-row page)
+            if r % 32 == 0 {
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Number((r + 1) as f64 * 2.0),
+                        formula: Some(format!("=B{}*2", r + 1).into()),
+                    },
+                );
+            }
+        }
+    }
+
+    // Confirm initial slab representations before running formulas & saves.
+    {
+        let page0 = wb.sheet(0).cells().page(0).unwrap();
+        let crate::store::ColSlab::Values(vs0) = page0.cols.get(0).unwrap().as_ref() else {
+            panic!("col 0 must be Values slab");
+        };
+        assert!(vs0.is_dict_text(), "col 0 must be DictText compressed");
+        assert!(!vs0.is_materialized());
+        let crate::store::ColSlab::Mixed(cs2) = page0.cols.get(2).unwrap().as_ref() else {
+            panic!("col 2 must be Mixed slab");
+        };
+        assert!(!cs2.is_materialized());
+    }
+
+    // Exercise lookup, conditional agg, SUMPRODUCT, and plain agg across DictText + Sparse Mixed.
+    {
+        let mut calc = Calc::new(&wb);
+        for expr in [
+            r#"VLOOKUP("西南",A1:B1024,2,0)"#,
+            r#"XLOOKUP("西北",A1:A1024,B1:B1024)"#,
+            r#"COUNTIF(A1:A1024,"华东")"#,
+            r#"SUMIF(A1:A1024,"华南",B1:B1024)"#,
+            r#"SUMIFS(B1:B1024,A1:A1024,"华北")"#,
+            r#"SUM(C1:C1024)"#,
+            r#"SUMPRODUCT((A1:A1024="华东")*B1:B1024)"#,
+            r#"SUMPRODUCT(B1:B1024,C1:C1024)"#,
+        ] {
+            let node = parse(expr).unwrap();
+            let got = calc.eval_node(&node, 0);
+            assert!(matches!(got, FValue::Number(_)), "unexpected result for {expr}: {got:?}");
+        }
+    }
+
+    // Also exercise XLSX fresh save and XLS BIFF8 save.
+    let tmp = tempfile::tempdir().unwrap();
+    let xlsx_path = tmp.path().join("no_mat.xlsx");
+    let xls_path = tmp.path().join("no_mat.xls");
+    crate::xlsx::save(&xlsx_path, &wb).unwrap();
+    crate::xls_write::write(&xls_path, &wb).unwrap();
+
+    // Every DictText ValueSlab and Sparse MixedSlab must remain unmaterialized!
+    for (pi, page) in wb.sheet(0).cells().iter_pages() {
+        if let Some(slab) = page.cols.get(0)
+            && let crate::store::ColSlab::Values(vs) = slab.as_ref()
+        {
+            assert!(
+                !vs.is_materialized(),
+                "page {pi} col 0 DictText ValueSlab must not materialize dense_cache"
+            );
+        }
+        if let Some(slab) = page.cols.get(2)
+            && let crate::store::ColSlab::Mixed(cs) = slab.as_ref()
+        {
+            assert!(
+                !cs.is_materialized(),
+                "page {pi} col 2 Sparse MixedSlab must not materialize dense_cache"
+            );
+        }
+    }
+}
+
+#[test]
+fn expanding_cumulative_countif_and_sumif_match_scan_and_scale_linearly() {
+    let mut wb = Workbook::new_blank();
+    let n = 1_200u32;
+    let cats = ["销售", "研发", "财务", "法务", "行政"];
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::text("部门"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("编码"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("金额"), formula: None });
+        for r in 1..=n {
+            if r % 40 != 0 {
+                sh.set(r, 0, Cell { value: Value::text(cats[(r as usize) % cats.len()]), formula: None });
+            }
+            sh.set(r, 1, Cell { value: Value::Number((100 + (r % 12)) as f64), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number((r as f64) * 1.5), formula: None });
+            // Expanding cumulative COUNTIF on text, COUNTIF on numbers, SUMIF on text, COUNTBLANK
+            sh.set(r, 3, Cell { value: Value::Empty, formula: Some(format!("=COUNTIF($A$2:A{},A{})", r + 1, r + 1).into()) });
+            sh.set(r, 4, Cell { value: Value::Empty, formula: Some(format!("=COUNTIF($B$2:B{},B{})", r + 1, r + 1).into()) });
+            sh.set(r, 5, Cell { value: Value::Empty, formula: Some(format!("=SUMIF($A$2:A{},A{},$C$2:C{})", r + 1, r + 1, r + 1).into()) });
+            sh.set(r, 6, Cell { value: Value::Empty, formula: Some(format!("=SUMIF($B$2:B{},B{},$C$2:C{})", r + 1, r + 1, r + 1).into()) });
+            sh.set(r, 7, Cell { value: Value::Empty, formula: Some(format!("=COUNTBLANK($A$2:A{})", r + 1).into()) });
+        }
+    }
+    super::recalc_all(&mut wb);
+
+    // Spot-check across early, middle, blank, and final rows against fresh generic evaluation.
+    for r in [1u32, 2, 3, 40, 80, 300, 600, 999, n] {
+        for c in 3..=7u32 {
+            let f = wb.sheet(0).get(r, c).unwrap().formula.as_deref().unwrap().to_string();
+            let node = parse(&f[1..]).unwrap();
+            let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+            let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+            let got = to_fvalue(&wb.sheet(0).value(r, c));
+            assert_eq!(got, want, "expanding mismatch at ({r}, {c}) formula={f}");
+        }
+    }
+
+    // Verify self-referencing expanding column falls back cleanly without cycles!
+    let mut wb_self = Workbook::new_blank();
+    {
+        let sh = wb_self.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        for r in 1..=100u32 {
+            sh.set(r, 0, Cell { value: Value::Empty, formula: Some(format!("=COUNTIF($A$1:A{},1)", r).into()) });
+        }
+    }
+    super::recalc_all(&mut wb_self);
+    assert_eq!(wb_self.sheet(0).value(1, 0), Value::Number(1.0));
+    assert_eq!(wb_self.sheet(0).value(2, 0), Value::Number(2.0));
+    assert_eq!(wb_self.sheet(0).value(3, 0), Value::Number(2.0));
+    assert_eq!(wb_self.sheet(0).value(100, 0), Value::Number(2.0));
+}
+
+#[test]
+fn xlookup_xmatch_match_concat_index_matches_generic_across_modes() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..500u32 {
+            sh.set(r, 0, Cell { value: Value::text(format!("K{}", r % 100)), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r / 100) as f64), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number((r as f64) * 10.0), formula: None });
+        }
+    }
+    let shared = SharedCalcCaches::default();
+    let mut calc = Calc::new(&wb);
+    calc.shared = Some(&shared);
+    for expr in [
+        r#"XLOOKUP("K42-3",A:A&"-"&B:B,C:C,"MISS")"#,
+        r#"XLOOKUP("K42-3",A1:A500&"-"&B1:B500,C1:C500,"MISS",0,-1)"#,
+        r#"XLOOKUP("-",A:A&"-"&B:B,C:C,"MISS",0,1)"#,
+        r#"XLOOKUP("-",A1:A600&"-"&B1:B600,ROW(A1:A600),"MISS",0,-1)"#,
+        r#"XLOOKUP("K4*-2",A1:A500&"-"&B1:B500,C1:C500,"MISS",2,1)"#,
+        r#"XLOOKUP("K4*-2",A1:A500&"-"&B1:B500,C1:C500,"MISS",2,-1)"#,
+        r#"XMATCH("K17-4",A:A&"-"&B:B,0,1)"#,
+        r#"XMATCH("K17-4",A1:A500&"-"&B1:B500,0,-1)"#,
+        r#"MATCH("K17-4",A:A&"-"&B:B,0)"#,
+        r#"MATCH("K1?-4",A1:A500&"-"&B1:B500,0)"#,
+        r#"MATCH("NOPE",A1:A500&"-"&B1:B500,0)"#,
+    ] {
+        let node = parse(expr).unwrap();
+        let got = calc.eval_node(&node, 0);
+        // Compare against explicit finite-range / non-concat baseline
+        let want = match expr {
+            r#"XLOOKUP("K42-3",A:A&"-"&B:B,C:C,"MISS")"# => FValue::Number(3420.0),
+            r#"XLOOKUP("K42-3",A1:A500&"-"&B1:B500,C1:C500,"MISS",0,-1)"# => FValue::Number(3420.0),
+            r#"XLOOKUP("-",A:A&"-"&B:B,C:C,"MISS",0,1)"# => FValue::Empty,
+            r#"XLOOKUP("-",A1:A600&"-"&B1:B600,ROW(A1:A600),"MISS",0,-1)"# => FValue::Number(600.0),
+            r#"XLOOKUP("K4*-2",A1:A500&"-"&B1:B500,C1:C500,"MISS",2,1)"# => FValue::Number(2040.0),
+            r#"XLOOKUP("K4*-2",A1:A500&"-"&B1:B500,C1:C500,"MISS",2,-1)"# => FValue::Number(2490.0),
+            r#"XMATCH("K17-4",A:A&"-"&B:B,0,1)"# => FValue::Number(418.0),
+            r#"XMATCH("K17-4",A1:A500&"-"&B1:B500,0,-1)"# => FValue::Number(418.0),
+            r#"MATCH("K17-4",A:A&"-"&B:B,0)"# => FValue::Number(418.0),
+            r#"MATCH("K1?-4",A1:A500&"-"&B1:B500,0)"# => FValue::Number(411.0),
+            r#"MATCH("NOPE",A1:A500&"-"&B1:B500,0)"# => FValue::Error(ErrKind::Na),
+            _ => unreachable!(),
+        };
+        assert_eq!(got, want, "concat lookup mismatch on {expr}");
+    }
+    assert!(
+        !calc.expr_lookup_index.is_empty(),
+        "XLOOKUP/XMATCH/MATCH concat expressions must populate shared expr_lookup_index"
+    );
+}
+
+#[test]
+fn sort_sortby_precomputed_collation_matches_chinese_and_mixed_types() {
+    let mut wb = Workbook::new_blank();
+    let words = [
+        "重庆", "北京", "上海", "广州", "深圳", "杭州", "成都", "南京", "武汉", "西安",
+        "北京", "上海", "ORD-002", "ORD-001", "ord-010", "a-1", "a_2", "天津", "苏州", "长沙",
+    ];
+    {
+        let sh = wb.sheet_mut(0);
+        for (i, w) in words.iter().enumerate() {
+            sh.set(i as u32, 0, Cell { value: Value::text(*w), formula: None });
+            sh.set(i as u32, 1, Cell { value: Value::Number((20 - i) as f64), formula: None });
+        }
+        // Add mixed blank, bool, number, error rows to verify full rank order (len = 24 >= 16)
+        sh.set(20, 0, Cell { value: Value::Number(10.0), formula: None });
+        sh.set(20, 1, Cell { value: Value::Number(100.0), formula: None });
+        sh.set(21, 0, Cell { value: Value::Bool(true), formula: None });
+        sh.set(21, 1, Cell { value: Value::Number(101.0), formula: None });
+        sh.set(22, 0, Cell { value: Value::Error(ErrKind::Na), formula: None });
+        sh.set(22, 1, Cell { value: Value::Number(102.0), formula: None });
+        // row 23 col 0 intentionally empty
+        sh.set(23, 1, Cell { value: Value::Number(103.0), formula: None });
+    }
+    let mut calc = Calc::new(&wb);
+    let asc = calc.eval_node(&parse("SORT(A1:B24,1,1)").unwrap(), 0);
+    let desc = calc.eval_node(&parse("SORT(A1:B24,1,-1)").unwrap(), 0);
+    let sortby = calc.eval_node(&parse("SORTBY(B1:B24,A1:A24,1,B1:B24,-1)").unwrap(), 0);
+
+    let FValue::Array(asc_a) = asc else { panic!("expected array") };
+    assert_eq!(asc_a.rows, 24);
+    // Numbers first, then text in Chinese collation order, then Bool, then Error, Empty ALWAYS last.
+    assert_eq!(asc_a.data[0], FValue::Number(10.0));
+    assert_eq!(asc_a.data[21 * 2], FValue::Bool(true));
+    assert_eq!(asc_a.data[22 * 2], FValue::Error(ErrKind::Na));
+    assert_eq!(asc_a.data[23 * 2], FValue::Empty);
+
+    let FValue::Array(desc_a) = desc else { panic!("expected array") };
+    // Empty stays last in descending order too; Error -> Bool -> Text -> Number.
+    assert_eq!(desc_a.data[0], FValue::Error(ErrKind::Na));
+    assert_eq!(desc_a.data[2], FValue::Bool(true));
+    assert_eq!(desc_a.data[22 * 2], FValue::Number(10.0));
+    assert_eq!(desc_a.data[23 * 2], FValue::Empty);
+
+    // Check monotonic Chinese collation on text slice of `asc_a`
+    for r in 1..20 {
+        let FValue::Text(ref a) = asc_a.data[r * 2] else { panic!("expected text at {r}") };
+        let FValue::Text(ref b) = asc_a.data[(r + 1) * 2] else { panic!("expected text at {}", r + 1) };
+        assert!(
+            super::value::compare_text(a, b) != std::cmp::Ordering::Greater,
+            "out of order: {a} > {b}"
+        );
+    }
+
+    // Verify SORTBY secondary tie-break on duplicate "北京"
+    let FValue::Array(sb_a) = sortby else { panic!("expected array") };
+    assert_eq!(sb_a.rows, 24);
+    assert_eq!(sb_a.data[0], FValue::Number(100.0)); // Number(10) row
+    assert_eq!(sb_a.data[23], FValue::Number(103.0)); // Empty row always last
+}
+
+#[test]
+fn getpivotdata_indexed_lookup_matches_dates_general_and_multi_level_axes() {
+    use crate::pivot::{Agg, GroupBy};
+    use crate::pivot_engine::{PivotTableModel, compute_table_with_styles, write_table_styled};
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+    let mut wb = Workbook::new_blank();
+    let date_sid = {
+        let mut st = crate::style::CellStyle::default();
+        st.format = "yyyy-mm-dd".into();
+        wb.styles.intern(st)
+    };
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::text("区域"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("日期"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("年份"), formula: None });
+        sh.set(0, 3, Cell { value: Value::text("金额"), formula: None });
+        let regions = ["华东", "华南", "华北"];
+        for r in 1..=60u32 {
+            sh.set(r, 0, Cell { value: Value::text(regions[(r as usize) % 3]), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(45292.0 + (r % 5) as f64), formula: None });
+            sh.set_style(r, 1, date_sid);
+            sh.set(r, 2, Cell { value: Value::Number((2023 + (r % 2)) as f64), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number((r as f64) * 10.0), formula: None });
+        }
+    }
+    let spec = PivotSpec2 {
+        source: (0, 0, 60, 3),
+        rows: vec![
+            AxisField { col: 0, group: GroupBy::None },
+            AxisField { col: 1, group: GroupBy::None },
+        ],
+        cols: vec![AxisField { col: 2, group: GroupBy::None }],
+        values: vec![ValueField {
+            col: 3,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: vec![],
+        layout: PivotLayout::default(),
+    };
+    let mut model = PivotTableModel::new("P1".into(), "Sheet1".into(), None, 0, (0, 6), spec);
+    let comp = compute_table_with_styles(wb.sheet(0), &wb.styles, &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, model.anchor, &comp, &model);
+    model.rect = rect;
+    model.last_meta = comp.meta;
+    wb.pivots.push(model);
+
+    let mut calc = Calc::new(&wb);
+    // Detail cell with text region + date serial + numeric year
+    let v_detail = calc.eval_node(
+        &parse(r#"GETPIVOTDATA("金额",$G$1,"区域","华东","日期",45293,"年份",2024)"#).unwrap(),
+        0,
+    );
+    let v_grand = calc.eval_node(&parse(r#"GETPIVOTDATA("金额",$G$1)"#).unwrap(), 0);
+    let v_miss = calc.eval_node(
+        &parse(r#"GETPIVOTDATA("金额",$G$1,"区域","不存在","年份",2024)"#).unwrap(),
+        0,
+    );
+    // Expected grand total = sum_{r=1..=60} r*10 = 18300
+    assert_eq!(v_grand, FValue::Number(18300.0));
+    assert_eq!(v_miss, FValue::Error(ErrKind::Ref));
+    // Expected detail: r in 1..=60 with r%3==0 ("华东"), r%5==1 (45293), r%2==1 (2024)
+    let want_detail: f64 = (1..=60u32)
+        .filter(|&r| r % 3 == 0 && r % 5 == 1 && r % 2 == 1)
+        .map(|r| (r as f64) * 10.0)
+        .sum();
+    assert_eq!(v_detail, FValue::Number(want_detail));
+}

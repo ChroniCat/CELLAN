@@ -3345,8 +3345,29 @@ impl CowBatchAction {
         {
             return None;
         }
-        let sheet = action.deltas.first()?.sheet;
-        if action.deltas.iter().any(|d| d.sheet != sheet) {
+        Self::from_cell_deltas(
+            &action.deltas,
+            action.label.clone(),
+            action.focus,
+            action.by_site,
+            0,
+            notes,
+        )
+    }
+
+    fn from_cell_deltas(
+        deltas: &[CellDelta],
+        label: String,
+        focus: (usize, u32, u32),
+        by_site: u32,
+        snapshot_identity: u64,
+        notes: Option<NoteUndoEdit>,
+    ) -> Option<(Self, usize)> {
+        if deltas.len() <= COW_BATCH_THRESHOLD {
+            return None;
+        }
+        let sheet = deltas.first()?.sheet;
+        if deltas.iter().any(|d| d.sheet != sheet) {
             return None;
         }
         if let Some(ref n) = notes {
@@ -3365,26 +3386,24 @@ impl CowBatchAction {
         let mut before_dynamic = crate::model::CellSet::default();
         let mut after_dynamic = crate::model::CellSet::default();
 
-        let row_major = action
-            .deltas
+        let row_major = deltas
             .windows(2)
             .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col));
         let col_major = !row_major
-            && action
-                .deltas
+            && deltas
                 .windows(2)
                 .all(|w| (w[0].col, w[0].row) < (w[1].col, w[1].row));
         let unique_order = row_major || col_major;
 
         let (p_lo, p_hi) = if row_major {
             (
-                action.deltas.first().unwrap().row / crate::store::PAGE_ROWS,
-                action.deltas.last().unwrap().row / crate::store::PAGE_ROWS,
+                deltas.first().unwrap().row / crate::store::PAGE_ROWS,
+                deltas.last().unwrap().row / crate::store::PAGE_ROWS,
             )
         } else if col_major {
             let mut lo = u32::MAX;
             let mut hi = 0u32;
-            for d in &action.deltas {
+            for d in deltas {
                 let pi = d.row / crate::store::PAGE_ROWS;
                 lo = lo.min(pi);
                 hi = hi.max(pi);
@@ -3399,10 +3418,10 @@ impl CowBatchAction {
             // 500k intermediate `(ro, &Cell)` Vec allocations.
             let mut page_slices: Vec<(u32, usize, usize)> = Vec::new();
             let mut start = 0usize;
-            while start < action.deltas.len() {
-                let pi = action.deltas[start].row / crate::store::PAGE_ROWS;
+            while start < deltas.len() {
+                let pi = deltas[start].row / crate::store::PAGE_ROWS;
                 let next_page_row = (pi + 1).saturating_mul(crate::store::PAGE_ROWS);
-                let end = start + action.deltas[start..].partition_point(|d| d.row < next_page_row);
+                let end = start + deltas[start..].partition_point(|d| d.row < next_page_row);
                 page_slices.push((pi, start, end));
                 start = end;
             }
@@ -3600,7 +3619,7 @@ impl CowBatchAction {
                 let out: Vec<std::sync::Mutex<Option<PageBuild>>> = (0..page_slices.len())
                     .map(|_| std::sync::Mutex::new(None))
                     .collect();
-                let deltas_ref = action.deltas.as_slice();
+                let deltas_ref = deltas;
                 crate::formula::pool::run_parallel(page_slices.len().min(8), |_| loop {
                     let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if idx >= page_slices.len() {
@@ -3616,7 +3635,7 @@ impl CowBatchAction {
             } else {
                 page_slices
                     .iter()
-                    .map(|&(pi, lo, hi)| build_page(pi, &action.deltas[lo..hi]))
+                    .map(|&(pi, lo, hi)| build_page(pi, &deltas[lo..hi]))
                     .collect()
             };
 
@@ -3722,7 +3741,7 @@ impl CowBatchAction {
             let mut blank_style_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
                 std::collections::BTreeMap::new();
 
-            for d in &action.deltas {
+            for d in deltas {
                 let key = CellRef::new(d.row, d.col);
                 let pi = d.row / crate::store::PAGE_ROWS;
                 let ro = d.row % crate::store::PAGE_ROWS;
@@ -3803,7 +3822,7 @@ impl CowBatchAction {
         } else {
             // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
             let mut seen = crate::model::CellJournal::default();
-            for d in &action.deltas {
+            for d in deltas {
                 let key = CellRef::new(d.row, d.col);
                 let first_visit = seen.insert(key);
                 let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
@@ -3876,7 +3895,7 @@ impl CowBatchAction {
         Some((
             Self {
                 sheet,
-                snapshot_identity: 0,
+                snapshot_identity,
                 paste_widths: None,
                 from_snapshots: false,
                 spill_styles: Default::default(),
@@ -3906,9 +3925,9 @@ impl CowBatchAction {
                 dv: None,
                 notes,
                 refresh_sizes: None,
-                label: action.label.clone(),
-                focus: action.focus,
-                by_site: action.by_site,
+                label,
+                focus,
+                by_site,
                 permutation: None,
             },
             payload,
@@ -4224,6 +4243,11 @@ impl CowBatchAction {
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
             return Some((applied, false, Vec::new(), false));
         };
+        if !self.from_snapshots && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
+            if atomic_paste { return None; }
+            applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
+            return Some((applied, false, Vec::new(), false));
+        }
         if self.dv.as_ref().is_some_and(|dv| !dv.matches(sheet, redo))
             || (atomic_paste && self.cf.as_ref().is_some_and(|(before, after)| {
                 &sheet.cf != if redo { before } else { after }
@@ -4752,32 +4776,10 @@ impl CowBatchAction {
             sheet.set_col_style(c, tgt);
             axis_replayed = true;
             let mut col_cells = Vec::new();
-            for (base_row, slice) in sheet.cells().column_typed_slices(0, u32::MAX, c) {
-                match slice {
-                    crate::store::ColSlice::Numbers { present, start, values } => {
-                        for i in 0..values.len() {
-                            let ro = start + i;
-                            if (present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                col_cells.push(base_row + i as u32);
-                            }
-                        }
-                    }
-                    crate::store::ColSlice::Values(vs) => {
-                        for (i, v) in vs.iter().enumerate() {
-                            if !v.is_empty() {
-                                col_cells.push(base_row + i as u32);
-                            }
-                        }
-                    }
-                    crate::store::ColSlice::Mixed(cs) => {
-                        for (i, cell) in cs.iter().enumerate() {
-                            if !cell.is_blank() {
-                                col_cells.push(base_row + i as u32);
-                            }
-                        }
-                    }
-                }
-            }
+            sheet.cells().for_each_col_occupied_row(0, u32::MAX, c, |r| {
+                col_cells.push(r);
+                true
+            });
             for r in col_cells {
                 applied.touched.push((self.sheet, r, c));
                 applied.style_changes.push((self.sheet, r, c));
@@ -5903,49 +5905,19 @@ fn restore_structure(
         changed_cols.sort_unstable();
         changed_cols.dedup();
         'cols: for c in changed_cols {
-            for (base_row, slice) in target.cells().column_typed_slices(0, u32::MAX, c) {
-                match slice {
-                    crate::store::ColSlice::Numbers { present, start, values } => {
-                        for i in 0..values.len() {
-                            let ro = start + i;
-                            if (present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                let r = base_row + i as u32;
-                                if target.style_of(r, c) != current.style_of(r, c) {
-                                    touched.push((snap.sheet, r, c));
-                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
-                                        break 'cols;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    crate::store::ColSlice::Values(vs) => {
-                        for (i, v) in vs.iter().enumerate() {
-                            if !v.is_empty() {
-                                let r = base_row + i as u32;
-                                if target.style_of(r, c) != current.style_of(r, c) {
-                                    touched.push((snap.sheet, r, c));
-                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
-                                        break 'cols;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    crate::store::ColSlice::Mixed(cs) => {
-                        for (i, cell) in cs.iter().enumerate() {
-                            if !cell.is_blank() {
-                                let r = base_row + i as u32;
-                                if target.style_of(r, c) != current.style_of(r, c) {
-                                    touched.push((snap.sheet, r, c));
-                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
-                                        break 'cols;
-                                    }
-                                }
-                            }
-                        }
+            let mut stop_cols = false;
+            target.cells().for_each_col_occupied_row(0, u32::MAX, c, |r| {
+                if target.style_of(r, c) != current.style_of(r, c) {
+                    touched.push((snap.sheet, r, c));
+                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
+                        stop_cols = true;
+                        return false;
                     }
                 }
+                true
+            });
+            if stop_cols {
+                break 'cols;
             }
         }
     }
@@ -6300,6 +6272,46 @@ impl UndoStack {
             self.push_done(Entry::ChartDiff(stamp, Box::new(diff)));
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
             return id;
+        }
+        if let crate::tx::TxDelta::CellBatch {
+            ref deltas,
+            ref sheet_ids,
+            ref rich,
+            ref overwritten_spills,
+            ref inherited_before,
+        } = commit.delta
+            && deltas.len() > COW_BATCH_THRESHOLD
+            && rich.is_empty()
+            && overwritten_spills.is_empty()
+            && inherited_before.is_empty()
+            && !deltas
+                .iter()
+                .any(|d| d.after.formula.as_deref().is_some_and(|f| f.contains("DISPIMG(")))
+        {
+            let first_sheet = deltas[0].sheet;
+            let expected_sid = if sheet_ids.is_empty() {
+                Some(0)
+            } else if sheet_ids.len() == 1 && sheet_ids[0].0 == first_sheet {
+                Some(sheet_ids[0].1)
+            } else {
+                None
+            };
+            if let Some(sid) = expected_sid
+                && let Some((cow, cow_bytes)) = CowBatchAction::from_cell_deltas(
+                    deltas,
+                    commit.label.clone(),
+                    commit.focus,
+                    commit.by_site,
+                    sid,
+                    None,
+                )
+            {
+                let stamp = next_entry(cow_bytes);
+                let id = stamp.id;
+                self.push_done(Entry::CowBatch(stamp, Box::new(cow)));
+                self.trim_history(HISTORY_PAYLOAD_BUDGET);
+                return id;
+            }
         }
         let bytes = self.tx_delta_bytes(&commit.delta);
         if let crate::tx::TxDelta::Structure(history) = &commit.delta {
@@ -9727,5 +9739,62 @@ mod array_edit_tests {
         assert_eq!(wb.sheets[0].value(999, 0), Value::Number(5999.0));
         assert!(wb.sheets[0].is_declared_dynamic_formula(1, 0));
         assert!(!wb.sheets[0].is_declared_dynamic_formula(2, 0));
+    }
+
+    #[test]
+    fn push_tx_large_cell_batch_compresses_to_cow_batch_and_respects_sheet_id() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        let sid = wb.sheets[0].identity;
+        let count = (COW_BATCH_THRESHOLD + 512) as u32;
+        let mut deltas = Vec::with_capacity(count as usize);
+        for r in 0..count {
+            let after = Cell { value: Value::Number(r as f64), formula: None };
+            wb.sheets[0].set(r, 0, after.clone());
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col: 0,
+                before: Cell::default(),
+                after,
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            });
+        }
+        let commit = crate::tx::TxCommit::from_delta(
+            "大批量写入",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, sid)],
+                rich: Vec::new(),
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        );
+        let id = undo.push_tx(commit);
+        assert!(id > 0);
+        assert!(
+            matches!(undo.done.last(), Some(Entry::CowBatch(_, _))),
+            "large pure CellBatch must compress into Entry::CowBatch"
+        );
+        // Undo & redo round-trip
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert!(wb.sheets[0].get(0, 0).is_none());
+        assert!(wb.sheets[0].get(count - 1, 0).is_none());
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(0.0));
+        assert_eq!(wb.sheets[0].value(count - 1, 0), Value::Number((count - 1) as f64));
+
+        // Sheet identity mismatch must reject replay (matching TxAction::apply_cell_batch).
+        wb.sheets[0].identity = sid.wrapping_add(999);
+        let skipped = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("skipped report");
+        assert_eq!(skipped.skipped, count as usize);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(0.0));
     }
 }

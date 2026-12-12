@@ -33,6 +33,103 @@ fn opt_bool_arg(args: &[Arg], i: usize, default: bool) -> Result<bool, ErrKind> 
     }
 }
 
+/// Precomputed per-element sort key for `SORT` / `SORTBY` so `collate::formula_text_key`
+/// is evaluated at most once per unique text cell (O(N)) rather than twice per O(N log N) comparison,
+/// with all text collation bytes packed into a single contiguous arena.
+#[derive(Clone, Copy)]
+enum FastSortElem {
+    Empty,
+    Number(f64),
+    Text(u32, u32),
+    Bool(bool),
+    Error,
+    Lambda,
+}
+
+impl FastSortElem {
+    #[inline]
+    fn rank(self) -> u8 {
+        match self {
+            Self::Number(_) => 0,
+            Self::Text(_, _) => 1,
+            Self::Bool(_) => 2,
+            Self::Error => 3,
+            Self::Lambda => 4,
+            Self::Empty => 5,
+        }
+    }
+}
+
+struct PrecomputedSortCol {
+    elems: Vec<FastSortElem>,
+    arena: Vec<u8>,
+    desc: bool,
+}
+
+impl PrecomputedSortCol {
+    fn build<'a>(len: usize, desc: bool, mut at: impl FnMut(usize) -> &'a FValue) -> Self {
+        let mut elems = Vec::with_capacity(len);
+        let mut arena = Vec::new();
+        // Pointer-dedup cache for repeated `Arc<str>` values (e.g. DictText / category columns).
+        let mut seen: super::fxhash::FxHashMap<(usize, usize), (u32, u32)> =
+            super::fxhash::FxHashMap::default();
+        for i in 0..len {
+            let elem = match unbox_scalar(at(i)) {
+                FValue::Empty | FValue::Array(_) => FastSortElem::Empty,
+                FValue::Number(n) => FastSortElem::Number(if *n == 0.0 { 0.0 } else { *n }),
+                FValue::Text(s) => {
+                    let pkey = (s.as_ptr() as usize, s.len());
+                    let (start, end) = if let Some(&span) = seen.get(&pkey) {
+                        span
+                    } else {
+                        let key = crate::collate::formula_text_key(s, false);
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&key);
+                        let end = arena.len() as u32;
+                        if seen.len() < 4096 {
+                            seen.insert(pkey, (start, end));
+                        }
+                        (start, end)
+                    };
+                    FastSortElem::Text(start, end)
+                }
+                FValue::Bool(b) => FastSortElem::Bool(*b),
+                FValue::Error(_) => FastSortElem::Error,
+                FValue::Lambda(_) => FastSortElem::Lambda,
+            };
+            elems.push(elem);
+        }
+        Self { elems, arena, desc }
+    }
+
+    #[inline]
+    fn cmp_idx(&self, a: usize, b: usize) -> Ordering {
+        let ea = self.elems[a];
+        let eb = self.elems[b];
+        match (matches!(ea, FastSortElem::Empty), matches!(eb, FastSortElem::Empty)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
+        let ra = ea.rank();
+        let rb = eb.rank();
+        let ord = if ra != rb {
+            ra.cmp(&rb)
+        } else {
+            match (ea, eb) {
+                (FastSortElem::Number(x), FastSortElem::Number(y)) => x.total_cmp(&y),
+                (FastSortElem::Text(s1, e1), FastSortElem::Text(s2, e2)) => {
+                    self.arena[s1 as usize..e1 as usize].cmp(&self.arena[s2 as usize..e2 as usize])
+                }
+                (FastSortElem::Bool(x), FastSortElem::Bool(y)) => x.cmp(&y),
+                _ => Ordering::Equal,
+            }
+        };
+        if self.desc { ord.reverse() } else { ord }
+    }
+}
+
 /// Excel `SORT` / `SORTBY` strict total weak order:
 /// - Non-blank types order as `Number < Text (case-insensitive) < Bool < Error`, reversed when `desc == true`.
 /// - Blank cells (`FValue::Empty`) are ALWAYS sorted last in both ascending and descending order.
@@ -393,16 +490,36 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             }
             if by_col {
                 let mut order: Vec<usize> = (0..cols).collect();
-                order.sort_by(|&a, &b| {
-                    for (ki, &idx) in indices.iter().enumerate() {
-                        let desc = orders.get(ki).copied().unwrap_or(orders[0]);
-                        let ord = sort_key_cmp_dir(&data[idx * cols + a], &data[idx * cols + b], desc);
-                        if ord != Ordering::Equal {
-                            return ord;
+                if cols >= 16 {
+                    let pre: Vec<PrecomputedSortCol> = indices
+                        .iter()
+                        .enumerate()
+                        .map(|(ki, &idx)| {
+                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                            PrecomputedSortCol::build(cols, desc, |c| &data[idx * cols + c])
+                        })
+                        .collect();
+                    order.sort_by(|&a, &b| {
+                        for col in &pre {
+                            let ord = col.cmp_idx(a, b);
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
                         }
-                    }
-                    Ordering::Equal
-                });
+                        Ordering::Equal
+                    });
+                } else {
+                    order.sort_by(|&a, &b| {
+                        for (ki, &idx) in indices.iter().enumerate() {
+                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                            let ord = sort_key_cmp_dir(&data[idx * cols + a], &data[idx * cols + b], desc);
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
                 let mut out = Vec::with_capacity(rows * cols);
                 for i in 0..rows {
                     for &c in &order {
@@ -412,16 +529,36 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 Ok(arr(Array::new(rows, cols, out)))
             } else {
                 let mut order: Vec<usize> = (0..rows).collect();
-                order.sort_by(|&a, &b| {
-                    for (ki, &idx) in indices.iter().enumerate() {
-                        let desc = orders.get(ki).copied().unwrap_or(orders[0]);
-                        let ord = sort_key_cmp_dir(&data[a * cols + idx], &data[b * cols + idx], desc);
-                        if ord != Ordering::Equal {
-                            return ord;
+                if rows >= 16 {
+                    let pre: Vec<PrecomputedSortCol> = indices
+                        .iter()
+                        .enumerate()
+                        .map(|(ki, &idx)| {
+                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                            PrecomputedSortCol::build(rows, desc, |r| &data[r * cols + idx])
+                        })
+                        .collect();
+                    order.sort_by(|&a, &b| {
+                        for col in &pre {
+                            let ord = col.cmp_idx(a, b);
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
                         }
-                    }
-                    Ordering::Equal
-                });
+                        Ordering::Equal
+                    });
+                } else {
+                    order.sort_by(|&a, &b| {
+                        for (ki, &idx) in indices.iter().enumerate() {
+                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                            let ord = sort_key_cmp_dir(&data[a * cols + idx], &data[b * cols + idx], desc);
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
                 let mut out = Vec::with_capacity(rows * cols);
                 for &row in &order {
                     out.extend_from_slice(&data[row * cols..(row + 1) * cols]);
@@ -489,17 +626,37 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 i += 2;
             }
             let mut order: Vec<usize> = (0..expected_len).collect();
-            order.sort_by(|&a, &b| {
-                for &(by, desc) in &keys {
-                    let va = by.get(a).unwrap_or(&FValue::Empty);
-                    let vb = by.get(b).unwrap_or(&FValue::Empty);
-                    let ord = sort_key_cmp_dir(va, vb, desc);
-                    if ord != Ordering::Equal {
-                        return ord;
+            if expected_len >= 16 {
+                let pre: Vec<PrecomputedSortCol> = keys
+                    .iter()
+                    .map(|&(by, desc)| {
+                        PrecomputedSortCol::build(expected_len, desc, |idx| {
+                            by.get(idx).unwrap_or(&FValue::Empty)
+                        })
+                    })
+                    .collect();
+                order.sort_by(|&a, &b| {
+                    for col in &pre {
+                        let ord = col.cmp_idx(a, b);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
-                }
-                Ordering::Equal
-            });
+                    Ordering::Equal
+                });
+            } else {
+                order.sort_by(|&a, &b| {
+                    for &(by, desc) in &keys {
+                        let va = by.get(a).unwrap_or(&FValue::Empty);
+                        let vb = by.get(b).unwrap_or(&FValue::Empty);
+                        let ord = sort_key_cmp_dir(va, vb, desc);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
             if by_col {
                 let mut out = Vec::with_capacity(rows * cols);
                 for r0 in 0..rows {
