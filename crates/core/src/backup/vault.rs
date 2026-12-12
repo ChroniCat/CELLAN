@@ -535,7 +535,9 @@ impl Vault {
             .prefix(".chk.tmp-")
             .tempfile_in(bucket_dir)?;
         tmp.write_all(&sealed)?;
-        tmp.as_file().sync_all()?;
+        // Avoid per-64KiB FlushFileBuffers storms on large workbooks: chunks are immutable,
+        // content-addressed, atomically linked via `persist_noclobber`, AEAD-verified on read,
+        // and only become reachable once the committing `.snap` manifest is `sync_all()`ed.
         match tmp.persist_noclobber(&obj_path) {
             Ok(_) => Ok((id, sealed.len() as u64, 0)),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -856,7 +858,7 @@ impl Vault {
         });
 
         let mut sheet_names = req.sheet_names;
-        let (payload, content_hash, added_bytes, reused_bytes) =
+        let (payload, content_hash, added_bytes, reused_bytes, added_chunks) =
             if looks_like_zip && ooxml_ext && !is_encrypted && !is_signed {
                 src_file.rewind()?;
                 match self.ingest_ooxml_parts(
@@ -947,8 +949,8 @@ impl Vault {
         let snap_path = self.snap_path(&doc_id, &snap_id)?;
         write_manifest_noclobber(&doc_dir, &snap_path, &manifest)?;
 
-        // Update catalog cache atomically under catalog.lock.
-        self.update_catalog_for_doc(&doc_id)?;
+        // Update catalog cache atomically under catalog.lock (incremental object stats, no full objects/ walk).
+        self.update_catalog_for_doc(&doc_id, Some((added_chunks, added_bytes)))?;
 
         Ok(CaptureOutcome::Created(meta))
     }
@@ -959,7 +961,7 @@ impl Vault {
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
         first_package: Option<(u64, &str)>,
-    ) -> Result<Option<(SnapshotPayload, String, u64, u64)>, VaultError> {
+    ) -> Result<Option<(SnapshotPayload, String, u64, u64, usize)>, VaultError> {
         let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut *src_file))
         else {
             return Ok(None);
@@ -987,6 +989,7 @@ impl Vault {
         let mut entries = Vec::with_capacity(zip.len());
         let mut added_bytes = 0u64;
         let mut reused_bytes = 0u64;
+        let mut added_chunks = 0usize;
         let mut raw_buf = vec![0u8; 64 * 1024];
 
         for i in 0..zip.len() {
@@ -1083,6 +1086,7 @@ impl Vault {
                 let (id, added, reused) = self.put_chunk(&data, try_compress)?;
                 added_bytes = added_bytes.saturating_add(added);
                 reused_bytes = reused_bytes.saturating_add(reused);
+                added_chunks += usize::from(added > 0);
                 chunks.push(id);
             } else {
                 let entry = zip
@@ -1093,6 +1097,7 @@ impl Vault {
                     let (id, added, reused) = self.put_chunk(chunk, try_compress)?;
                     added_bytes = added_bytes.saturating_add(added);
                     reused_bytes = reused_bytes.saturating_add(reused);
+                    added_chunks += usize::from(added > 0);
                     chunks.push(id);
                     Ok(())
                 })?;
@@ -1136,6 +1141,7 @@ impl Vault {
             content_hash,
             added_bytes,
             reused_bytes,
+            added_chunks,
         )))
     }
 
@@ -1145,11 +1151,12 @@ impl Vault {
         try_compress: bool,
         expected_bytes: u64,
         expected_sha256: &str,
-    ) -> Result<(SnapshotPayload, String, u64, u64), VaultError> {
+    ) -> Result<(SnapshotPayload, String, u64, u64, usize), VaultError> {
         let reader = BufReader::with_capacity(STREAM_BUF_SIZE, src_file);
         let mut chunks = Vec::new();
         let mut added_bytes = 0u64;
         let mut reused_bytes = 0u64;
+        let mut added_chunks = 0usize;
         let mut hash = Sha256::new();
 
         let total = cdc::chunk_stream(reader, |chunk| -> Result<(), VaultError> {
@@ -1157,6 +1164,7 @@ impl Vault {
             let (id, added, reused) = self.put_chunk(chunk, try_compress)?;
             added_bytes = added_bytes.saturating_add(added);
             reused_bytes = reused_bytes.saturating_add(reused);
+            added_chunks += usize::from(added > 0);
             chunks.push(id);
             Ok(())
         })?;
@@ -1172,10 +1180,15 @@ impl Vault {
             content_hash,
             added_bytes,
             reused_bytes,
+            added_chunks,
         ))
     }
 
-    fn update_catalog_for_doc(&self, doc_id: &str) -> Result<(), VaultError> {
+    fn update_catalog_for_doc(
+        &self,
+        doc_id: &str,
+        added_objects: Option<(usize, u64)>,
+    ) -> Result<(), VaultError> {
         let _cat_lock = self.catalog_lock()?;
         let Some(mut catalog) = try_load_catalog(&self.root) else {
             let rebuilt = self.build_catalog_from_disk_unlocked(false)?;
@@ -1193,7 +1206,13 @@ impl Vault {
         } else {
             catalog.docs.remove(doc_id);
         }
-        let (object_count, total_stored_bytes) = scan_object_disk_usage(&self.root);
+        let (object_count, total_stored_bytes) = match added_objects {
+            Some((added_cnt, added_sz)) => (
+                catalog.stats.object_count.saturating_add(added_cnt),
+                catalog.stats.total_stored_bytes.saturating_add(added_sz),
+            ),
+            None => scan_object_disk_usage(&self.root),
+        };
         let mut snapshot_count = 0usize;
         let mut pinned_count = 0usize;
         let mut total_logical_bytes = 0u64;
@@ -1362,7 +1381,7 @@ impl Vault {
         manifest.meta.pinned = pinned;
         let doc_dir = self.doc_dir(doc_id)?;
         write_manifest_replace(&doc_dir, &path, &manifest)?;
-        self.update_catalog_for_doc(doc_id)?;
+        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
         Ok(manifest.meta)
     }
 
@@ -1388,7 +1407,7 @@ impl Vault {
         manifest.meta.note = note;
         let doc_dir = self.doc_dir(doc_id)?;
         write_manifest_replace(&doc_dir, &path, &manifest)?;
-        self.update_catalog_for_doc(doc_id)?;
+        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
         Ok(manifest.meta)
     }
 
@@ -1418,7 +1437,7 @@ impl Vault {
         if self.load_doc_manifests_unlocked(doc_id)?.is_empty() {
             let _ = fs::remove_dir(&doc_dir);
         }
-        self.update_catalog_for_doc(doc_id)?;
+        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
         Ok(())
     }
 
@@ -1498,8 +1517,8 @@ impl Vault {
         let old_doc_dir = self.doc_dir(&old_doc_id)?;
         let _ = fs::remove_dir(&old_doc_dir);
 
-        self.update_catalog_for_doc(&old_doc_id)?;
-        self.update_catalog_for_doc(&new_doc_id)?;
+        self.update_catalog_for_doc(&old_doc_id, Some((0, 0)))?;
+        self.update_catalog_for_doc(&new_doc_id, Some((0, 0)))?;
         Ok((migrated > 0).then_some(new_doc_id))
     }
 
@@ -1825,8 +1844,32 @@ impl Vault {
         Ok(report)
     }
 
+    /// Fast lock-free check against `catalog.json` to decide whether a post-capture
+    /// retention sweep (which acquires exclusive `gc.lock`) is actually needed right now.
+    pub fn needs_retention(
+        &self,
+        doc_id: &str,
+        policy: &RetentionPolicy,
+        check_age: bool,
+    ) -> bool {
+        let Some(catalog) = try_load_catalog(&self.root) else {
+            return true;
+        };
+        if policy.max_total_bytes > 0 && catalog.stats.total_stored_bytes > policy.max_total_bytes {
+            return true;
+        }
+        if policy.max_versions_per_doc > 0
+            && let Some(doc) = catalog.docs.get(doc_id)
+            && doc.snapshot_count.saturating_sub(doc.pinned_count) > policy.max_versions_per_doc
+        {
+            return true;
+        }
+        check_age && policy.max_age_days > 0
+    }
+
     /// Enforce retention policy (`max_versions_per_doc`, `max_age_days`, `max_total_bytes`)
-    /// while strictly exempting `pinned` snapshots, then run mark-and-sweep GC.
+    /// while strictly exempting `pinned` snapshots, then run mark-and-sweep GC in a single
+    /// snapshot + object pass and write the rebuilt catalog without re-walking disk.
     pub fn enforce_retention(
         &self,
         policy: &RetentionPolicy,
@@ -1839,6 +1882,7 @@ impl Vault {
             None
         };
 
+        let mut removed_temp_files = 0usize;
         let snaps_root = self.root.join("snapshots");
         let mut per_doc: BTreeMap<String, Vec<SnapshotManifest>> = BTreeMap::new();
         if let Ok(entries) = fs::read_dir(&snaps_root) {
@@ -1852,9 +1896,46 @@ impl Vault {
                 if validate_doc_id(&doc_id).is_err() {
                     continue;
                 }
-                let list = self.load_doc_manifests_unlocked(&doc_id)?;
+                let mut list = Vec::new();
+                if let Ok(files) = fs::read_dir(entry.path()) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with(".snap.tmp-") || fname.ends_with(".tmp") {
+                            if fs::remove_file(&p).is_ok() {
+                                removed_temp_files += 1;
+                            }
+                            continue;
+                        }
+                        if p.extension().is_some_and(|e| e == "snap")
+                            && let Ok(manifest) = read_manifest(&p)
+                        {
+                            list.push(manifest);
+                        }
+                    }
+                }
+                list.sort_by(|a, b| {
+                    b.meta
+                        .created_unix_ms
+                        .cmp(&a.meta.created_unix_ms)
+                        .then_with(|| b.meta.snap_id.cmp(&a.meta.snap_id))
+                });
                 if !list.is_empty() {
                     per_doc.insert(doc_id, list);
+                } else {
+                    let _ = fs::remove_dir(entry.path());
+                }
+            }
+        }
+
+        // Clean orphan catalog/key temps in root.
+        if let Ok(root_files) = fs::read_dir(&self.root) {
+            for f in root_files.flatten() {
+                let fname = f.file_name().to_string_lossy().into_owned();
+                if (fname.starts_with(".catalog.json.tmp-") || fname.starts_with(".vault.key.tmp-"))
+                    && fs::remove_file(f.path()).is_ok()
+                {
+                    removed_temp_files += 1;
                 }
             }
         }
@@ -1887,10 +1968,15 @@ impl Vault {
             *list = kept;
         }
 
-        // Pass 3: Global storage quota eviction using exact in-memory chunk refcounts.
+        // Pass 3 + single-pass object sweep: scan `objects/` at most ONCE.
         let mut pinned_exceeds_quota = false;
+        let mut removed_chunks = 0usize;
+        let mut freed_bytes = 0u64;
+        let mut live_bytes = 0u64;
+        let mut live_present = 0usize;
+
         if policy.max_total_bytes > 0 {
-            let mut chunk_sizes: HashMap<String, u64> = HashMap::new();
+            let mut disk_chunks: HashMap<String, (PathBuf, u64)> = HashMap::new();
             let objects = self.root.join("objects");
             if let Ok(buckets) = fs::read_dir(&objects) {
                 for b in buckets.flatten() {
@@ -1900,11 +1986,18 @@ impl Vault {
                     if let Ok(files) = fs::read_dir(b.path()) {
                         for f in files.flatten() {
                             let p = f.path();
+                            let fname = f.file_name().to_string_lossy().into_owned();
+                            if fname.starts_with(".chk.tmp-") || fname.ends_with(".tmp") {
+                                if fs::remove_file(&p).is_ok() {
+                                    removed_temp_files += 1;
+                                }
+                                continue;
+                            }
                             if p.extension().is_some_and(|e| e == "chk")
                                 && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
                             {
                                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                                chunk_sizes.insert(stem.to_owned(), len);
+                                disk_chunks.insert(stem.to_owned(), (p, len));
                             }
                         }
                     }
@@ -1930,56 +2023,149 @@ impl Vault {
                 }
             }
 
-            let mut live_bytes: u64 = refcounts
+            let mut est_live_bytes: u64 = refcounts
                 .keys()
-                .map(|id| chunk_sizes.get(id).copied().unwrap_or(0))
+                .map(|id| disk_chunks.get(id).map_or(0, |(_, len)| *len))
                 .sum();
 
             // Oldest unpinned snapshots first.
             unpinned_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
+            let mut quota_deleted: HashSet<(String, String)> = HashSet::new();
             for (_, doc_id, snap_id, unique) in unpinned_candidates {
-                if live_bytes <= policy.max_total_bytes {
+                if est_live_bytes <= policy.max_total_bytes {
                     break;
                 }
                 if let Ok(p) = self.snap_path(&doc_id, &snap_id)
                     && fs::remove_file(&p).is_ok()
                 {
                     deleted_snapshots += 1;
+                    quota_deleted.insert((doc_id, snap_id));
                     for id in unique {
                         if let Some(rc) = refcounts.get_mut(&id) {
                             *rc = rc.saturating_sub(1);
                             if *rc == 0 {
-                                let sz = chunk_sizes.get(&id).copied().unwrap_or(0);
-                                live_bytes = live_bytes.saturating_sub(sz);
+                                let sz = disk_chunks.get(&id).map_or(0, |(_, len)| *len);
+                                est_live_bytes = est_live_bytes.saturating_sub(sz);
                             }
                         }
                     }
                 }
             }
 
-            if live_bytes > policy.max_total_bytes {
+            if !quota_deleted.is_empty() {
+                for (doc_id, list) in &mut per_doc {
+                    list.retain(|m| !quota_deleted.contains(&(doc_id.clone(), m.meta.snap_id.clone())));
+                }
+            }
+
+            if est_live_bytes > policy.max_total_bytes {
                 pinned_exceeds_quota = true;
             }
-        }
 
-        // Remove empty snapshot directories.
-        for doc_id in per_doc.keys() {
-            if self.load_doc_manifests_unlocked(doc_id)?.is_empty()
-                && let Ok(d) = self.doc_dir(doc_id)
-            {
-                let _ = fs::remove_dir(&d);
+            // Sweep unreferenced chunks directly from our single `disk_chunks` map.
+            for (stem, (p, len)) in disk_chunks {
+                if refcounts.get(&stem).copied().unwrap_or(0) > 0 {
+                    live_present += 1;
+                    live_bytes = live_bytes.saturating_add(len);
+                } else if fs::remove_file(&p).is_ok() {
+                    removed_chunks += 1;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+        } else {
+            let mut live_chunks: HashSet<String> = HashSet::new();
+            for list in per_doc.values() {
+                for manifest in list {
+                    manifest.payload.for_each_chunk(|id| {
+                        live_chunks.insert(id.to_owned());
+                    });
+                }
+            }
+            let objects = self.root.join("objects");
+            if let Ok(buckets) = fs::read_dir(&objects) {
+                for bucket in buckets.flatten() {
+                    if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Ok(files) = fs::read_dir(bucket.path()) else {
+                        continue;
+                    };
+                    for f in files.flatten() {
+                        let p = f.path();
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with(".chk.tmp-") || fname.ends_with(".tmp") {
+                            if fs::remove_file(&p).is_ok() {
+                                removed_temp_files += 1;
+                            }
+                            continue;
+                        }
+                        if p.extension().is_some_and(|e| e == "chk")
+                            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        {
+                            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                            if live_chunks.contains(stem) {
+                                live_present += 1;
+                                live_bytes = live_bytes.saturating_add(len);
+                            } else if fs::remove_file(&p).is_ok() {
+                                removed_chunks += 1;
+                                freed_bytes = freed_bytes.saturating_add(len);
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let gc = self.gc_sweep_exclusive()?;
+        // Remove empty snapshot directories directly from surviving `per_doc`.
+        let mut docs = BTreeMap::new();
+        let mut snapshot_count = 0usize;
+        let mut pinned_count = 0usize;
+        let mut total_logical_bytes = 0u64;
+        for (doc_id, list) in per_doc {
+            if list.is_empty() {
+                if let Ok(d) = self.doc_dir(&doc_id) {
+                    let _ = fs::remove_dir(&d);
+                }
+                continue;
+            }
+            let snaps: Vec<SnapshotMeta> = list.into_iter().map(|m| m.meta).collect();
+            if let Some(summary) = summarize_doc(&snaps) {
+                snapshot_count += summary.snapshot_count;
+                pinned_count += summary.pinned_count;
+                total_logical_bytes = total_logical_bytes.saturating_add(summary.total_logical_bytes);
+                docs.insert(doc_id, summary);
+            }
+        }
+
+        let gc = GcReport {
+            removed_chunks,
+            freed_bytes,
+            removed_temp_files,
+            live_chunks: live_present,
+            live_bytes,
+        };
         let remaining_stored_bytes = gc.live_bytes;
         if policy.max_total_bytes > 0 && remaining_stored_bytes > policy.max_total_bytes {
             pinned_exceeds_quota = true;
         }
 
         let _cat = self.catalog_lock()?;
-        let rebuilt = self.build_catalog_from_disk_unlocked(pinned_exceeds_quota)?;
+        let rebuilt = VaultCatalog {
+            version: CATALOG_VERSION,
+            updated_unix_ms: now_unix_ms(),
+            stats: VaultStats {
+                doc_count: docs.len(),
+                snapshot_count,
+                pinned_count,
+                total_logical_bytes,
+                total_stored_bytes: remaining_stored_bytes,
+                dedup_saved_bytes: total_logical_bytes.saturating_sub(remaining_stored_bytes),
+                object_count: live_present,
+                pinned_exceeds_quota,
+            },
+            docs,
+        };
         save_catalog(&self.root, &rebuilt)?;
 
         Ok(RetentionReport {

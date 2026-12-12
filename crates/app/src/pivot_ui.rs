@@ -767,6 +767,8 @@ pub(crate) struct PivotUiState {
     queued_refreshes: std::collections::VecDeque<QueuedPivotRefresh>,
     pub(super) save_after_refresh: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
     pub last_auto_check_rev: std::collections::HashMap<u64, u64>,
+    /// 源表扩展行探测缓存：pivot_id -> (src_sheet_identity, src_cell_rev, source_rect, excluded_fp, extra_rows)
+    source_expand_cache: std::collections::HashMap<u64, (u64, u64, (u32, u32, u32, u32), u64, u32)>,
     /// 修改透视表规格前捕获的 `wb.pivots` 快照，保证 `Ctrl+Z` 精确还原所有选项/字段改动
     pub pending_undo_pivots_before: Option<Vec<PivotTableModel>>,
 }
@@ -813,6 +815,7 @@ impl PivotUiState {
         self.slicer_picker_checked.clear();
         self.last_grid_origin = None;
         self.profiles_cache = None;
+        self.source_expand_cache.clear();
         self.distinct_items_cache.clear();
         self.overlay_hit_rects.clear();
         self.timeline_drag_draft.clear();
@@ -7878,6 +7881,8 @@ impl SheetApp {
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
         let mut stale_refresh_id: Option<u64> = None;
         let mut auto_refresh_ids: Vec<(u64, u64)> = Vec::new();
+        let mut expand_cache_updates: Vec<(u64, (u64, u64, (u32, u32, u32, u32), u64, u32))> =
+            Vec::new();
         let mut classic_drop: Option<(usize, PivotDragPayload, PivotZone)> = None;
         let mut hit_rects: Vec<Rect> = Vec::new();
 
@@ -8330,9 +8335,35 @@ impl SheetApp {
                 let rev_changed = rev != model.last_source_rev;
                 let extra_rows = if model.options.auto_expand_source {
                     let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
-                    detect_expanded_source_excluding(src_sh, model.spec.source, &excluded)
+                    let mut excl_fp = 0xcbf29ce484222325u64 ^ (excluded.len() as u64);
+                    for &(er1, ec1, er2, ec2) in &excluded {
+                        for v in [er1, ec1, er2, ec2] {
+                            excl_fp ^= u64::from(v);
+                            excl_fp = excl_fp.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    if let Some(&(ci, crev, csrc, cfp, cached_extra)) =
+                        self.pivot_ui.source_expand_cache.get(&model.id)
+                        && ci == src_sh.identity
+                        && crev == rev
+                        && csrc == model.spec.source
+                        && cfp == excl_fp
+                    {
+                        cached_extra
+                    } else {
+                        let computed = detect_expanded_source_excluding(
+                            src_sh,
+                            model.spec.source,
+                            &excluded,
+                        )
                         .map(|nr| nr.2.saturating_sub(model.spec.source.2))
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                        expand_cache_updates.push((
+                            model.id,
+                            (src_sh.identity, rev, model.spec.source, excl_fp, computed),
+                        ));
+                        computed
+                    }
                 } else {
                     0
                 };
@@ -8547,6 +8578,15 @@ impl SheetApp {
             }
         }
 
+        if !expand_cache_updates.is_empty() {
+            if self.pivot_ui.source_expand_cache.len() > 64 {
+                self.pivot_ui.source_expand_cache.clear();
+            }
+            for (pid, entry) in expand_cache_updates {
+                self.pivot_ui.source_expand_cache.insert(pid, entry);
+            }
+        }
+
         // 5. WPS 悬停数据格提示（仅在开启 show_tooltips、未拖动且指针未落在覆盖按钮上时展示）
         if self.editing.is_none()
             && self.interaction.ctx_menu.is_none()
@@ -8558,6 +8598,37 @@ impl SheetApp {
             && grid_vis.contains(ptr)
             && !hit_rects.iter().any(|hr| hr.contains(ptr))
         {
+            fn find_axis_hit<F: Fn(u32) -> f32>(
+                lo: u32,
+                hi: u32,
+                coord: f32,
+                pos_fn: &F,
+                axis: &sheetcore::layout::Axis,
+                scale: f32,
+            ) -> Option<u32> {
+                if lo > hi {
+                    return None;
+                }
+                let first_start = pos_fn(lo);
+                let last_end = pos_fn(hi) + axis.size(hi) * scale;
+                if coord < first_start || coord > last_end {
+                    return None;
+                }
+                let mut a = lo;
+                let mut b = hi;
+                while a < b {
+                    let mid = a + (b - a).div_ceil(2);
+                    if pos_fn(mid) <= coord {
+                        a = mid;
+                    } else {
+                        b = mid - 1;
+                    }
+                }
+                let start = pos_fn(a);
+                let sz = axis.size(a) * scale;
+                (coord >= start && coord <= start + sz).then_some(a)
+            }
+
             for &pidx in &pivots_on_sheet {
                 let model = &self.wb.pivots[pidx];
                 if !model.options.show_tooltips || !pivot_has_fields(model) {
@@ -8569,22 +8640,34 @@ impl SheetApp {
                 if data_r0 > pr2 || data_c0 > pc2 {
                     continue;
                 }
-                let mut hit_cell: Option<(u32, u32)> = None;
-                for r in data_r0..=pr2 {
-                    let y0 = gy(r);
-                    let h = rows.size(r) * scale;
-                    if ptr.y >= y0 && ptr.y <= y0 + h {
-                        for c in data_c0..=pc2 {
-                            let x0 = gx(c);
-                            let w = cols.size(c) * scale;
-                            if ptr.x >= x0 && ptr.x <= x0 + w {
-                                hit_cell = Some((r, c));
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                }
+                let hit_row = if frozen_rows > 0 && ptr.y < body_start_y {
+                    (data_r0 < frozen_rows)
+                        .then(|| {
+                            find_axis_hit(data_r0, pr2.min(frozen_rows - 1), ptr.y, &gy, rows, scale)
+                        })
+                        .flatten()
+                } else {
+                    find_axis_hit(data_r0.max(frozen_rows), pr2, ptr.y, &gy, rows, scale)
+                };
+                let hit_cell = hit_row.and_then(|hr| {
+                    let hit_col = if frozen_cols > 0 && ptr.x < body_start_x {
+                        (data_c0 < frozen_cols)
+                            .then(|| {
+                                find_axis_hit(
+                                    data_c0,
+                                    pc2.min(frozen_cols - 1),
+                                    ptr.x,
+                                    &gx,
+                                    cols,
+                                    scale,
+                                )
+                            })
+                            .flatten()
+                    } else {
+                        find_axis_hit(data_c0.max(frozen_cols), pc2, ptr.x, &gx, cols, scale)
+                    };
+                    hit_col.map(|hc| (hr, hc))
+                });
                 if let Some((hr, hc)) = hit_cell
                     && let Some(tip) = self.pivot_hover_tooltip_text(model, hr, hc)
                 {
@@ -12509,6 +12592,120 @@ mod tests {
             &CanvasFocus::Grid,
             Some(RightSidebarSlot::PivotFields),
             &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+    }
+
+    #[test]
+    fn pivot_source_expand_cache_and_binary_search_tooltip_hit() {
+        let _env = crate::test_env::TestEnv::new("track1-pivot-expand-cache-tooltip");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("区域"), formula: None });
+            sh.set(0, 1, Cell { value: Value::text("金额"), formula: None });
+            for r in 1..=4u32 {
+                sh.set(r, 0, Cell { value: Value::text(format!("R{r}")), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number((r * 100) as f64), formula: None });
+            }
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, 4, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new("缓存测试".into(), "Sheet1".into(), None, 0, (0, 4), spec);
+        model.id = 77;
+        model.options.auto_expand_source = true;
+        model.options.auto_refresh = false;
+        model.options.show_tooltips = true;
+        let comp = compute_table_with_styles(app.wb.sheet(0), &app.wb.styles, &model);
+        let rect = write_table_styled(
+            &mut app.wb.sheets[0],
+            &mut app.wb.styles,
+            model.anchor,
+            &comp,
+            &model,
+        );
+        model.rect = rect;
+        model.last_meta = comp.meta;
+        model.last_source_rev = app.wb.sheet(0).cell_revision();
+        app.wb.pivots.push(model);
+
+        let run_hover = |app: &mut SheetApp, hover: Option<Pos2>| -> egui::FullOutput {
+            let mut events = Vec::new();
+            if let Some(p) = hover {
+                events.push(egui::Event::PointerMoved(p));
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+        };
+
+        let _ = run_hover(&mut app, None);
+        let first_cached = app.pivot_ui.source_expand_cache.get(&77).copied();
+        assert!(first_cached.is_some(), "首次绘制应填充源表扩展探测缓存");
+        assert_eq!(first_cached.unwrap().4, 0, "未新增行时 extra_rows 应为 0");
+
+        // Append 2 new rows below source range -> rev changes and cache updates to extra_rows = 2
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(5, 0, Cell { value: Value::text("R5"), formula: None });
+            sh.set(5, 1, Cell { value: Value::Number(500.0), formula: None });
+            sh.set(6, 0, Cell { value: Value::text("R6"), formula: None });
+            sh.set(6, 1, Cell { value: Value::Number(600.0), formula: None });
+        }
+        let _ = run_hover(&mut app, None);
+        let updated_cached = app.pivot_ui.source_expand_cache.get(&77).copied().unwrap();
+        assert_eq!(updated_cached.4, 2, "源表新增 2 行后扩展缓存必须更新为 2");
+
+        // Hover over data cell (row 1, col 5) of pivot -> binary search must produce tooltip text
+        let (gx0, gy0, scale, _) = app.pivot_ui.last_grid_origin.expect("last_grid_origin");
+        let (cols, rows) = app.view_axes();
+        let data_r = app.wb.pivots[0].rect.0
+            + app.wb.pivots[0].last_meta.page_filter_rows
+            + app.wb.pivots[0].last_meta.header_rows;
+        let data_c = app.wb.pivots[0].rect.1 + app.wb.pivots[0].last_meta.row_label_cols;
+        let pt = Pos2::new(
+            gx0 + (cols.pos(data_c) + cols.size(data_c) * 0.5) * scale,
+            gy0 + (rows.pos(data_r) + rows.size(data_r) * 0.5) * scale,
+        );
+        let out = run_hover(&mut app, Some(pt));
+        let mut texts = Vec::new();
+        fn gather(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+            for s in shapes {
+                match &s.shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            if let egui::Shape::Text(t) = inner {
+                                out.push(t.galley.text().to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        gather(&out.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|t| t.contains("值：") || t.contains("R1")),
+            "二分命中透视数据格后必须展示悬停提示，实际文本：{texts:?}"
         );
     }
 }

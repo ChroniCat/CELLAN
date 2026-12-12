@@ -870,9 +870,9 @@ pub struct PivotCellVisual {
     pub borders: [Option<Border>; 4],
 }
 
-/// 透视表渲染与交互元数据（不落盘，每次计算/加载后生成）
+/// 透视表渲染与交互元数据内容（由 [`PivotGridMeta`] 通过 `Arc` 写时复制共享，避免 `Workbook::clone()` 深拷贝万行字符串数组）
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PivotGridMeta {
+pub struct PivotGridMetaInner {
     pub anchor: (u32, u32),
     pub rect: (u32, u32, u32, u32),
     /// 透视表主体宽度（列数，不含页筛选可能更宽的延伸；0 时回退到 `rect` 宽度）
@@ -915,7 +915,56 @@ pub struct PivotGridMeta {
     pub(crate) date_reference_day: Option<f64>,
 }
 
+/// 透视表渲染与交互元数据（`Arc` CoW 共享：`Workbook::clone()` / `PivotTableModel::clone()` O(1) 零深拷贝）。
+#[derive(Clone, Debug)]
+pub struct PivotGridMeta(std::sync::Arc<PivotGridMetaInner>);
+
+impl Default for PivotGridMeta {
+    fn default() -> Self {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<PivotGridMetaInner>> =
+            std::sync::OnceLock::new();
+        Self(
+            EMPTY
+                .get_or_init(|| std::sync::Arc::new(PivotGridMetaInner::default()))
+                .clone(),
+        )
+    }
+}
+
+impl PartialEq for PivotGridMeta {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl std::ops::Deref for PivotGridMeta {
+    type Target = PivotGridMetaInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PivotGridMeta {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
 impl PivotGridMeta {
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub fn from_inner(inner: PivotGridMetaInner) -> Self {
+        Self(std::sync::Arc::new(inner))
+    }
+
     pub fn label_merge_ranges(&self) -> impl Iterator<Item = crate::merges::MergeRect> + '_ {
         let (row, col) = self.anchor;
         self.label_merges.iter().map(move |&(a,b,c,d)| (row+a, col+b, row+c, col+d))
@@ -7233,7 +7282,7 @@ pub(crate) fn compute_table_inner(
     let mut headers: Vec<Vec<String>> = Vec::new();
     let mut header_values = HashMap::new();
     let mut column_merges = Vec::new();
-    let mut meta = PivotGridMeta {
+    let mut meta = PivotGridMetaInner {
         anchor: model.anchor,
         body_cols: total_cols.max(1) as u32,
         page_filter_rows,
@@ -8899,6 +8948,7 @@ pub(crate) fn compute_table_inner(
         r0 + total_rows_u32.saturating_sub(1),
         c0 + (total_cols.max(1) as u32).saturating_sub(1).max(max_page_rel_col),
     );
+    let mut meta = PivotGridMeta::from_inner(meta);
 
     if opts.merge_labels {
         meta.label_merges = crate::pivot_row_layout::label_merges(&meta, opts.report_layout);
@@ -10812,5 +10862,37 @@ mod tests {
             assert!(rect.3 >= 1, "单列主体带页筛选时返回矩形应覆盖页筛选值列 c0+1：{rect:?}");
             assert!((out_sh.cols.size(0) - 220.0).abs() < 1e-3, "自动列宽不应压窄本已更宽的同表列");
         }
+    }
+
+    #[test]
+    fn pivot_grid_meta_clone_shares_arc_and_splits_on_mut() {
+        let sh = sample_sales_sheet();
+        let spec = PivotSpec2 {
+            source: (0, 0, 6, 5),
+            rows: vec![AxisField::plain(1)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 4,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new("CoW".into(), "销售明细".into(), None, 0, (0, 0), spec);
+        let comp = compute_table(&sh, &model);
+        model.last_meta = comp.meta;
+
+        let mut cloned = model.clone();
+        assert!(
+            model.last_meta.ptr_eq(&cloned.last_meta),
+            "PivotTableModel::clone must share PivotGridMeta via Arc CoW"
+        );
+        cloned.last_meta.anchor = (9, 9);
+        assert!(!model.last_meta.ptr_eq(&cloned.last_meta));
+        assert_eq!(model.last_meta.anchor, (0, 0));
+        assert_eq!(cloned.last_meta.anchor, (9, 9));
     }
 }

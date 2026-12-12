@@ -247,6 +247,7 @@ fn worker_loop(
     res_tx: Sender<BackupWorkerResult>,
     wake_slot: Arc<Mutex<Option<egui::Context>>>,
 ) {
+    let mut last_age_retention: Option<std::time::Instant> = None;
     while let Ok(cmd) = cmd_rx.recv() {
         let capture_doc_uid = match &cmd {
             BackupWorkerCmd::CaptureWorkbook { doc_uid, .. } => Some(*doc_uid),
@@ -263,7 +264,7 @@ fn worker_loop(
             } else {
                 None
             };
-            handle_cmd(&root, cmd)
+            handle_cmd(&root, cmd, &mut last_age_retention)
         }));
         let msg = match res {
             Ok(out) => out,
@@ -282,7 +283,12 @@ fn worker_loop(
     }
 }
 
-fn handle_cmd(root: &Path, cmd: BackupWorkerCmd) -> BackupWorkerResult {
+fn handle_cmd(
+    root: &Path,
+    cmd: BackupWorkerCmd,
+    last_age_retention: &mut Option<std::time::Instant>,
+) -> BackupWorkerResult {
+    const AGE_RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
     match cmd {
         BackupWorkerCmd::CaptureWorkbook {
             doc_uid,
@@ -297,8 +303,15 @@ fn handle_cmd(root: &Path, cmd: BackupWorkerCmd) -> BackupWorkerResult {
                 let out = vault
                     .capture_workbook(&book, req)
                     .map_err(|e| e.to_string())?;
-                if let Some(pol) = policy.as_ref() {
-                    let _ = vault.enforce_retention(pol);
+                if out.is_created()
+                    && let Some(pol) = policy.as_ref()
+                {
+                    let check_age = last_age_retention
+                        .is_none_or(|t| t.elapsed() >= AGE_RETENTION_INTERVAL);
+                    if vault.needs_retention(&out.meta().doc_id, pol, check_age) {
+                        let _ = vault.enforce_retention(pol);
+                        *last_age_retention = Some(std::time::Instant::now());
+                    }
                 }
                 Ok(out)
             })();
@@ -348,7 +361,14 @@ fn handle_cmd(root: &Path, cmd: BackupWorkerCmd) -> BackupWorkerResult {
                     sheet_names: Vec::new(),
                 };
                 let out = vault.capture_file(req).map_err(|e| e.to_string())?;
-                let _ = vault.enforce_retention(&policy);
+                if out.is_created() {
+                    let check_age = last_age_retention
+                        .is_none_or(|t| t.elapsed() >= AGE_RETENTION_INTERVAL);
+                    if vault.needs_retention(&out.meta().doc_id, &policy, check_age) {
+                        let _ = vault.enforce_retention(&policy);
+                        *last_age_retention = Some(std::time::Instant::now());
+                    }
+                }
                 Ok(Some(out))
             })();
             BackupWorkerResult::SavedDocCaptured {
@@ -677,9 +697,11 @@ fn handle_cmd(root: &Path, cmd: BackupWorkerCmd) -> BackupWorkerResult {
         BackupWorkerCmd::CleanupExpired { policy } => {
             let result = (|| -> Result<RetentionReport, String> {
                 let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
-                vault
+                let report = vault
                     .enforce_retention(&policy)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                *last_age_retention = Some(std::time::Instant::now());
+                Ok(report)
             })();
             BackupWorkerResult::CleanupDone { result }
         }

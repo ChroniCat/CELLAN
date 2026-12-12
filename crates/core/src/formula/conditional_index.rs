@@ -494,14 +494,7 @@ impl Sorted {
     /// Returns true if `cond` contains non-empty text cells not already in `coerced_ok`
     /// that parse as formatted numbers or Excel date/time strings.
     fn cond_has_extra_coerced_text(cond: &SharedCondColumn) -> bool {
-        if !cond.has_non_num {
-            return false;
-        }
-        if cond
-            .pages
-            .iter()
-            .all(|p| !p.has_non_num || p.nonempty_mask == p.coerced_ok)
-        {
+        if !cond.has_non_num || !cond.has_non_coerced_text {
             return false;
         }
         let Some(dict) = cond.typed_dict() else {
@@ -1698,12 +1691,7 @@ impl ColumnIndex {
             return self.numbers.is_some();
         }
         if let Some(sc) = &self.shared_col {
-            if !sc.has_non_num
-                || sc
-                    .pages
-                    .iter()
-                    .all(|p| !p.has_non_num || p.nonempty_mask == p.coerced_ok)
-            {
+            if !sc.has_non_num || !sc.has_non_coerced_text {
                 self.tried_numbers = true;
                 self.numbers = sc.sorted_nums();
                 return self.numbers.is_some();

@@ -540,6 +540,7 @@ pub(crate) fn run_frame(
         update_phase5_central_grid_and_chrome_sync(host, ctx, fx_grid_preview);
     trace.phases.grid = t.elapsed();
     // 阶段 6：加载遮罩、收尾探针、空闲休眠重绘调度与纯净打字事件清理
+    PHASE6_CALC_ELAPSED.with(|c| c.set(Duration::ZERO));
     update_phase6_overlays_probes_and_repaint_schedule(
         host,
         ctx,
@@ -547,6 +548,7 @@ pub(crate) fn run_frame(
         frame_start,
         clean_typing_surface_before,
     );
+    trace.phases.calc += PHASE6_CALC_ELAPSED.with(|c| c.replace(Duration::ZERO));
     drain_consumed_typing_events(
         host,
         ctx,
@@ -5669,6 +5671,10 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
     clean_typing_surface_before
 }
 
+thread_local! {
+    static PHASE6_CALC_ELAPSED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 /// 帧阶段 6：自截图、空闲休眠重绘调度、诊断/加载遮罩、退出推进、收尾探针与纯净打字事件清理。
 pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     host: &mut impl FramePipelineHost,
@@ -6021,8 +6027,10 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     host.commit_edit_before_close(ctx);
     host.advance_save_and_exit(ctx);
     // Dispatch isolated background recalculations on the edit frame itself instead of waiting
-    // an extra render frame for next Phase 1.
+    // an extra render frame for next Phase 1, and attribute its cost to `calc_us` (not `other_us`).
+    let t_calc = Instant::now();
     host.start_silent_recalc(ctx);
+    PHASE6_CALC_ELAPSED.with(|c| c.set(c.get() + t_calc.elapsed()));
     if debug_flags::has_any_sc() {
         // QA-07.3 重算探针：装载完成后自动发起一次后台全量重算
         if debug_flags::is_set("SC_RECALC_PROBE")

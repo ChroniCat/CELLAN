@@ -1923,6 +1923,9 @@ pub(crate) struct CondPage {
     pub has_error: bool,
     pub has_empty: bool,
     pub has_coerced_non_strict: bool,
+    /// True iff any non-coerced text cell in this page could parse as a formatted number
+    /// or date/time under `parse_excel_criteria_number` (e.g. `"1,000"`, `"12.5%"`, `"2024-01-15"`).
+    pub has_formatted_num_text: bool,
     pub min_num: f64,
     pub max_num: f64,
     pub num_count: u16,
@@ -2187,6 +2190,7 @@ static FULL_EMPTY_COND_PAGE: std::sync::LazyLock<Arc<CondPage>> = std::sync::Laz
         has_error: false,
         has_empty: true,
         has_coerced_non_strict: false,
+        has_formatted_num_text: false,
         all_exact_int: true,
         min_num: f64::INFINITY,
         max_num: f64::NEG_INFINITY,
@@ -2232,6 +2236,7 @@ fn build_cond_page(
     let mut has_error = false;
     let mut has_empty = false;
     let mut has_coerced_non_strict = false;
+    let mut has_formatted_num_text = false;
     let mut min_num = f64::INFINITY;
     let mut max_num = f64::NEG_INFINITY;
     let mut num_count = 0u16;
@@ -2372,6 +2377,12 @@ fn build_cond_page(
                             }
                             Err(_) => {
                                 has_non_num = true;
+                                if !has_formatted_num_text
+                                    && let Value::Text(s) = val
+                                    && super::value::text_could_be_formatted_criteria_number(s)
+                                {
+                                    has_formatted_num_text = true;
+                                }
                             }
                         }
                     }
@@ -2445,6 +2456,12 @@ fn build_cond_page(
                             }
                             Err(_) => {
                                 has_non_num = true;
+                                if !has_formatted_num_text
+                                    && let Value::Text(s) = &cell.value
+                                    && super::value::text_could_be_formatted_criteria_number(s)
+                                {
+                                    has_formatted_num_text = true;
+                                }
                             }
                         }
                     }
@@ -2471,6 +2488,7 @@ fn build_cond_page(
         has_error,
         has_empty,
         has_coerced_non_strict,
+        has_formatted_num_text,
         min_num,
         max_num,
         num_count,
@@ -2519,6 +2537,7 @@ fn build_cond_page_overlay(
     let mut has_error = false;
     let mut has_empty = false;
     let mut has_coerced_non_strict = false;
+    let mut has_formatted_num_text = false;
     let mut min_num = f64::INFINITY;
     let mut max_num = f64::NEG_INFINITY;
     let mut num_count = 0u16;
@@ -2616,6 +2635,12 @@ fn build_cond_page_overlay(
                 }
                 Err(_) => {
                     has_non_num = true;
+                    if !has_formatted_num_text
+                        && let Value::Text(s) = &resolved
+                        && super::value::text_could_be_formatted_criteria_number(s)
+                    {
+                        has_formatted_num_text = true;
+                    }
                 }
             }
         }
@@ -2639,6 +2664,7 @@ fn build_cond_page_overlay(
         has_error,
         has_empty,
         has_coerced_non_strict,
+        has_formatted_num_text,
         min_num,
         max_num,
         num_count,
@@ -4741,7 +4767,7 @@ impl SharedLookup {
             has_error |= page.has_error;
             has_empty |= page.has_empty;
             has_coerced_non_strict |= page.has_coerced_non_strict;
-            has_non_coerced_text |= page.nonempty_mask != page.coerced_ok;
+            has_non_coerced_text |= page.has_formatted_num_text;
             row_cursor += page.rows_in_page as u32;
             pages.push(page);
         }

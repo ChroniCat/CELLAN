@@ -728,6 +728,26 @@ pub(crate) fn parse_excel_criteria_number(s: &str) -> Option<f64> {
     None
 }
 
+/// Date-system-independent superset check for whether a non-coerced text cell could
+/// ever be parsed by [`parse_excel_criteria_number`] (formatted numbers like `"1,000"`,
+/// `"12.5%"`, currency, or date/time strings like `"2024-01-15"`). Plain text headers
+/// (e.g. `"年份"`, `"Amount"`, `"SKU-001"`) return `false` in nanoseconds so whole-column
+/// numeric `SUMIF(S)`/`COUNTIF(S)` keep hitting shared indexes and `GroupedCriteria`.
+#[inline]
+pub(crate) fn text_could_be_formatted_criteria_number(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if parse_excel_formatted_number(t).is_some() {
+        return true;
+    }
+    // 1900 date system accepts a strict superset of calendar dates compared to 1904.
+    t.bytes()
+        .any(|b| matches!(b, b'-' | b'/' | b':' | b' ' | b'\t') || b >= 0x80)
+        && super::extra::parse_excel_datetime_str(t, false).is_some()
+}
+
 /// 字符数→显示宽度无关的截断（供 UI 用）
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {

@@ -1064,3 +1064,67 @@ fn capture_workbook_sanitizes_non_ooxml_ext_and_preserves_untitled_package_revis
     assert_eq!(m_xlsm.meta().ext, "xlsm");
     assert!(wb.package_revision.snapshot(None).is_none());
 }
+
+#[test]
+fn incremental_catalog_needs_retention_and_single_pass_enforce_match_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path().to_path_buf()).unwrap();
+    let mut wb = Workbook::new_blank();
+    let mut doc_id = String::new();
+    for i in 0..3u32 {
+        wb.sheets[0].set(
+            i,
+            0,
+            Cell {
+                value: Value::Number((i + 1) as f64 * 100.0),
+                formula: None,
+            },
+        );
+        let out = vault
+            .capture_workbook(
+                &wb,
+                CaptureWorkbookRequest {
+                    doc_key: DocKey::Untitled("inc-cat-doc".into()),
+                    title: "inc.xlsx".into(),
+                    original_path: None,
+                    ext: Some("xlsx".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: format!("v{i}"),
+                },
+            )
+            .unwrap();
+        doc_id = out.meta().doc_id.clone();
+    }
+
+    // Incremental catalog object_count & total_stored_bytes must match exact disk scan.
+    let (disk_cnt, disk_bytes) = scan_object_disk_usage(dir.path());
+    let stats = vault.stats().unwrap();
+    assert_eq!(stats.object_count, disk_cnt);
+    assert_eq!(stats.total_stored_bytes, disk_bytes);
+
+    // Under generous policy without age check, needs_retention skips exclusive GC.
+    let generous = RetentionPolicy {
+        max_versions_per_doc: 10,
+        max_age_days: 30,
+        max_total_bytes: disk_bytes.saturating_add(1024 * 1024),
+    };
+    assert!(!vault.needs_retention(&doc_id, &generous, false));
+    assert!(vault.needs_retention(&doc_id, &generous, true));
+
+    // Tight policy triggers needs_retention and single-pass enforce_retention evicts to exact cap.
+    let tight = RetentionPolicy {
+        max_versions_per_doc: 1,
+        max_age_days: 30,
+        max_total_bytes: 1024 * 1024 * 1024,
+    };
+    assert!(vault.needs_retention(&doc_id, &tight, false));
+    let report = vault.enforce_retention(&tight).unwrap();
+    assert_eq!(report.deleted_snapshots, 2);
+    let (disk_cnt2, disk_bytes2) = scan_object_disk_usage(dir.path());
+    let stats2 = vault.stats().unwrap();
+    assert_eq!(stats2.snapshot_count, 1);
+    assert_eq!(stats2.object_count, disk_cnt2);
+    assert_eq!(stats2.total_stored_bytes, disk_bytes2);
+    assert_eq!(report.remaining_stored_bytes, disk_bytes2);
+    assert!(!vault.needs_retention(&doc_id, &tight, false));
+}

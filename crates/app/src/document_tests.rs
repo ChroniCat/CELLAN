@@ -6258,6 +6258,65 @@ fn tab_switch_finishes_replace_broadcast_and_clears_render_caches() {
 }
 
 #[test]
+fn tab_switch_keeps_live_collab_outbox_for_bounded_parked_draining() {
+    let _env = crate::test_env::TestEnv::new("track1-parked-outbox-switch");
+    let mut app = app();
+    app.workspace.has_open_workbook = true;
+    let (host_net, _port) = crate::net::host_for_test(1, "Host", "park-outbox", "pw");
+    let session_id = host_net.outbox_session_id();
+    app.doc.collab.peer = Some(Peer::new(1));
+    app.net = Some(host_net);
+    let ops: Vec<_> = (0..10_000u32)
+        .map(|r| {
+            app.doc.collab.peer.as_mut().unwrap().local_set_shared(
+                0,
+                r,
+                0,
+                &Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            )
+        })
+        .collect();
+    app.doc.collab.outbox.enqueue_cells(app.doc_uid, &session_id, ops);
+
+    // Switching tabs must NOT synchronously drain all 10,000 ops; the parked tab retains its outbox.
+    app.open_in_new_tab(PathBuf::new());
+    let parked_pending = match &app.workspace.tabs[0] {
+        TabSlot::Parked(doc) => doc.state.collab.outbox.pending_ops(),
+        TabSlot::Active => panic!("tab 0 must be parked"),
+    };
+    assert_eq!(
+        parked_pending, 10_000,
+        "switch_tab must not stall UI by synchronously draining a live tab's outbox"
+    );
+
+    // Bounded frame draining progressively flushes the parked tab's outbox within budget (8,192/frame).
+    let _ = app.drain_collab_outbox_frame();
+    let after_one = match &app.workspace.tabs[0] {
+        TabSlot::Parked(doc) => doc.state.collab.outbox.pending_ops(),
+        TabSlot::Active => panic!("tab 0 must be parked"),
+    };
+    assert!(
+        after_one > 0 && after_one < 10_000,
+        "one frame drain must advance parked outbox incrementally without exceeding budget, got {after_one}"
+    );
+    let _ = app.drain_collab_outbox_frame();
+    let after_two = match &app.workspace.tabs[0] {
+        TabSlot::Parked(doc) => doc.state.collab.outbox.pending_ops(),
+        TabSlot::Active => panic!("tab 0 must be parked"),
+    };
+    assert_eq!(after_two, 0, "second frame drain must finish remaining ops");
+
+    if let TabSlot::Parked(doc) = &mut app.workspace.tabs[0]
+        && let Some(net) = doc.core.net.take()
+    {
+        net.shutdown();
+    }
+}
+
+#[test]
 fn new_tab_and_template_start_with_clean_doc_state() {
     let _env = crate::test_env::TestEnv::new("m2-new-tab-template-clean");
     let mut app = app();

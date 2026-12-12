@@ -11092,7 +11092,14 @@ impl DeltaCollector {
         if self.peer.cells.is_empty() {
             return NetEvent::SnapshotDone;
         }
-        let base = self.base.and_then(|rx| rx.try_recv().ok()).unwrap_or_default();
+        let base = self
+            .base
+            .and_then(|rx| {
+                rx.try_recv()
+                    .ok()
+                    .or_else(|| rx.recv_timeout(Duration::from_millis(30)).ok())
+            })
+            .unwrap_or_default();
         NetEvent::DeltaSnapshotDone(Box::new(sheetcore::sync::PreparedDelta::build(self.peer, base)))
     }
 }

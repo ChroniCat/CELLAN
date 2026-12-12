@@ -1,7 +1,8 @@
 //! Delta join uses the guest's existing cells as its base. Never clear the
 //! workbook as a full snapshot would. Only sheet cell data is prepared here.
 use super::{Cell, CellOps, Peer, Sheet, Value};
-use crate::model::{CellJournal, Workbook};
+use crate::model::{CellJournal, CellMetadata, CellRef, CellSet, Workbook};
+use crate::richtext::RichRun;
 use crate::store::CellVersion;
 
 type Key = (usize, u32, u32);
@@ -13,15 +14,15 @@ struct StagedSheet {
     version: CellVersion,
     formula_revision: u64,
     cleared: CellJournal,
+    rich_before: CellMetadata<(u32, u32), Vec<RichRun>>,
+    spilled_before: CellSet<CellRef>,
+    declared_before: CellSet<CellRef>,
+    spill_shapes_before: CellMetadata<CellRef, (u32, u32)>,
+    rich_dirty_before: bool,
+    spill_tail_overwritten_before: bool,
+    removed_spill_requires_recalc_before: bool,
     grid: Sheet,
     touched: bool,
-}
-
-fn plain(sh: &Sheet) -> bool {
-    !sh.loading
-        && sh.spilled.is_empty()
-        && sh.declared_dynamic_formulas.is_empty()
-        && sh.rich.is_empty()
 }
 
 /// A short-lived CoW fork. Never send file paths, undo state or a mutable
@@ -35,18 +36,32 @@ impl DeltaBase {
             wb.sheets
                 .iter()
                 .enumerate()
-                .filter(|(_, sh)| plain(sh))
+                .filter(|(_, sh)| !sh.loading)
                 .map(|(index, sh)| {
                     let mut grid = Sheet::new("");
                     grid.cells = sh.cells.clone();
                     grid.cleared = sh.cleared.clone();
                     grid.formula_revision = sh.formula_revision;
+                    grid.rich = sh.rich.clone();
+                    grid.rich_dirty = sh.rich_dirty;
+                    grid.spilled = sh.spilled.clone();
+                    grid.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
+                    grid.spill_shapes = sh.spill_shapes.clone();
+                    grid.spill_tail_overwritten = sh.spill_tail_overwritten;
+                    grid.removed_spill_requires_recalc = sh.removed_spill_requires_recalc;
                     StagedSheet {
                         index,
                         identity: sh.identity,
                         version: sh.cell_version().clone(),
                         formula_revision: sh.formula_revision,
                         cleared: sh.cleared.clone(),
+                        rich_before: sh.rich.clone(),
+                        spilled_before: sh.spilled.clone(),
+                        declared_before: sh.declared_dynamic_formulas.clone(),
+                        spill_shapes_before: sh.spill_shapes.clone(),
+                        rich_dirty_before: sh.rich_dirty,
+                        spill_tail_overwritten_before: sh.spill_tail_overwritten,
+                        removed_spill_requires_recalc_before: sh.removed_spill_requires_recalc,
                         grid,
                         touched: false,
                     }
@@ -80,6 +95,7 @@ impl PreparedDelta {
     pub fn build(peer: Peer, mut base: DeltaBase) -> Self {
         let mut keys = Vec::with_capacity(peer.cells.len());
         let mut pages = base.0.iter_mut().peekable();
+        let mut saw_biff_rich = false;
         for (&(si, r, c), op) in peer.cells.iter() {
             while pages.peek().is_some_and(|p| p.index < si) {
                 pages.next();
@@ -92,13 +108,17 @@ impl PreparedDelta {
                 value: Value::from(&op.value),
                 formula: op.formula.clone(),
             };
+            // A locally supplied BIFF literal can introduce character-level
+            // formatting. Only the normal setter can project it onto the live sheet.
+            if cell.biff_text().is_some() {
+                saw_biff_rich = true;
+                break;
+            }
             page.grid.apply_collab_cell(r, c, cell);
             page.touched = true;
             keys.push((si, r, c));
         }
-        // A locally supplied BIFF literal can introduce character-level
-        // formatting. Only the normal setter can project it onto the live sheet.
-        if keys.is_empty() || base.0.iter().any(|p| !plain(&p.grid)) {
+        if keys.is_empty() || saw_biff_rich {
             keys.clear();
             base.0.clear();
         }
@@ -126,11 +146,19 @@ impl PreparedDelta {
         let valid = !self.keys.is_empty()
             && self.sheets.0.iter().all(|p| {
                 wb.sheets.get(p.index).is_some_and(|sh| {
-                    plain(sh)
+                    !sh.loading
                         && sh.identity == p.identity
                         && sh.cell_version() == &p.version
                         && sh.cleared == p.cleared
                         && sh.formula_revision == p.formula_revision
+                        && sh.rich.ptr_eq(&p.rich_before)
+                        && sh.spilled.ptr_eq(&p.spilled_before)
+                        && sh.declared_dynamic_formulas.ptr_eq(&p.declared_before)
+                        && sh.spill_shapes.ptr_eq(&p.spill_shapes_before)
+                        && sh.rich_dirty == p.rich_dirty_before
+                        && sh.spill_tail_overwritten == p.spill_tail_overwritten_before
+                        && sh.removed_spill_requires_recalc
+                            == p.removed_spill_requires_recalc_before
                 })
             });
         if !valid {
@@ -140,7 +168,17 @@ impl PreparedDelta {
             let sh = &mut wb.sheets[page.index];
             std::mem::swap(&mut sh.cells, &mut page.grid.cells);
             std::mem::swap(&mut sh.cleared, &mut page.grid.cleared);
+            std::mem::swap(&mut sh.rich, &mut page.grid.rich);
+            std::mem::swap(&mut sh.spilled, &mut page.grid.spilled);
+            std::mem::swap(
+                &mut sh.declared_dynamic_formulas,
+                &mut page.grid.declared_dynamic_formulas,
+            );
+            std::mem::swap(&mut sh.spill_shapes, &mut page.grid.spill_shapes);
             sh.formula_revision = page.grid.formula_revision;
+            sh.rich_dirty = page.grid.rich_dirty;
+            sh.spill_tail_overwritten = page.grid.spill_tail_overwritten;
+            sh.removed_spill_requires_recalc = page.grid.removed_spill_requires_recalc;
             sh.edited = true;
         }
         (self.keys, self.sheets)
@@ -298,5 +336,50 @@ mod tests {
                 assert_eq!(wb.sheet(0).value(3, 0), Value::Number(42.0));
             }
         }
+    }
+
+    #[test]
+    fn delta_page_swap_works_on_sheet_with_existing_rich_headers_and_spills() {
+        let mut wb = Workbook::new_blank();
+        let header_runs = vec![crate::richtext::RichRun::plain("财务标题")];
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("财务标题"), formula: None });
+            sh.rich.insert((0, 0), header_runs.clone());
+            sh.set(0, 1, Cell { value: Value::text("会被覆盖的富文本"), formula: None });
+            sh.rich.insert((0, 1), vec![crate::richtext::RichRun::plain("会被覆盖的富文本")]);
+            sh.spilled.insert(CellRef::new(10, 2));
+            sh.declared_dynamic_formulas.insert(CellRef::new(9, 2));
+            sh.spill_shapes.insert(CellRef::new(9, 2), (2, 1));
+            sh.set(1, 0, Cell { value: Value::Number(1.0), formula: None });
+        }
+
+        let mut source = Peer::new(1);
+        source.apply(edit(1, 10, ValueWire::Number(88.0)));
+        source.apply(Op {
+            sheet: 0,
+            row: 0,
+            col: 1,
+            value: ValueWire::Text("纯文本替换".into()),
+            formula: None,
+            ts: 11,
+            site: 1,
+        });
+
+        let prepared = PreparedDelta::build(source, DeltaBase::capture(&wb));
+        assert!(
+            !prepared.sheets.0.is_empty(),
+            "sheet with existing rich header & dynamic spill must still use fast CoW page swap"
+        );
+        let (keys, _) = wb.install_collab_delta(&mut Peer::new(2), Some(Box::new(prepared)));
+        assert_eq!(keys.len(), 2);
+        assert_eq!(wb.sheet(0).value(1, 0), Value::Number(88.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::text("纯文本替换"));
+        // Unrelated rich header & spill metadata stay intact; overwritten cell's rich text is cleared
+        assert_eq!(wb.sheet(0).rich.get(&(0, 0)), Some(&header_runs));
+        assert!(wb.sheet(0).rich.get(&(0, 1)).is_none());
+        assert!(wb.sheet(0).rich_dirty);
+        assert!(wb.sheet(0).spilled.contains(&CellRef::new(10, 2)));
+        assert!(wb.sheet(0).declared_dynamic_formulas.contains(&CellRef::new(9, 2)));
     }
 }

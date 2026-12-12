@@ -1865,3 +1865,82 @@ fn perf_30mb_verifier_regressions_crit_lambda_and_rank_error_priority() {
     assert_eq!(calc.eval_node(&parse("RANK(#N/A,B1:B100,#DIV/0!)").unwrap(), 0), FValue::Error(ErrKind::Na));
     assert_eq!(calc.eval_node(&parse("RANK.AVG(\"abc\",B1:B100,#DIV/0!)").unwrap(), 0), FValue::Error(ErrKind::Value));
 }
+
+#[test]
+fn header_text_does_not_defeat_whole_column_numeric_cond_indexes_while_formatted_numbers_still_match() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        // Row 0: typical finance table plain text headers
+        sh.set(0, 0, Cell { value: Value::text("年份"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("科目编码"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("金额"), formula: None });
+        for r in 1..=2000u32 {
+            sh.set(r, 0, Cell { value: Value::Number((2020 + (r % 6)) as f64), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((100 + (r % 5)) as f64), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(r as f64), formula: None });
+        }
+    }
+    let sh = wb.sheet(0);
+    let sc = sh.shared_lookup.get_or_build_cond_column_status(
+        sh,
+        (0, 0, 0, 2000, 0),
+        &lookup_cache::LookupEvalScope::UNSCOPED,
+    );
+    let lookup_cache::CondBuildResult::Ready(sc, _) = sc else {
+        panic!("expected Ready SharedCondColumn");
+    };
+    assert!(
+        !sc.has_non_coerced_text,
+        "plain text header must not trigger formatted-number fallback"
+    );
+
+    let mut calc = Calc::new(&wb);
+    for (year, acct) in [(2021, 101), (2022, 102), (2025, 104)] {
+        for expr in [
+            format!("COUNTIF(A:A,{year})"),
+            format!("SUMIF(A:A,{year},C:C)"),
+            format!("SUMIFS(C:C,A:A,{year},B:B,{acct})"),
+            format!("COUNTIFS(A:A,{year},B:B,{acct})"),
+        ] {
+            let node = parse(&expr).unwrap();
+            let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+            let got = calc.eval_node(&node, 0);
+            let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+            assert_eq!(got, want, "mismatch on {expr}");
+        }
+    }
+    assert!(
+        calc.grouped_criteria[0].built_ranges() >= 1 && calc.grouped_criteria[1].built_ranges() >= 1,
+        "SUMIFS/COUNTIFS on numeric columns with text header must populate GroupedCriteria"
+    );
+    drop(calc);
+
+    // Adding a formatted-number text ("1,000") or date string ("2024-01-15") MUST set the flag
+    // and keep numeric equality matching those formatted text cells.
+    wb.sheet_mut(0).set(2001, 0, Cell { value: Value::text("2,021"), formula: None });
+    wb.sheet_mut(0).set(2001, 2, Cell { value: Value::Number(10_000.0), formula: None });
+    let sh2 = wb.sheet(0);
+    let lookup_cache::CondBuildResult::Ready(sc2, _) = sh2
+        .shared_lookup
+        .get_or_build_cond_column_status(
+            sh2,
+            (0, 0, 0, 2001, 0),
+            &lookup_cache::LookupEvalScope::UNSCOPED,
+        )
+    else {
+        panic!("expected Ready SharedCondColumn after formatted text");
+    };
+    assert!(
+        sc2.has_non_coerced_text,
+        "formatted number text like \"2,021\" must set has_non_coerced_text"
+    );
+    let mut calc2 = Calc::new(&wb);
+    for expr in ["COUNTIF(A:A,2021)", "SUMIF(A:A,2021,C:C)", "SUMIFS(C:C,A:A,2021)"] {
+        let node = parse(expr).unwrap();
+        let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+        let got = calc2.eval_node(&node, 0);
+        let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+        assert_eq!(got, want, "formatted-number match mismatch on {expr}");
+    }
+}
