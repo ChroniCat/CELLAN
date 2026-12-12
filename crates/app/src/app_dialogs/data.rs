@@ -5,24 +5,7 @@ use crate::selection_edit::SelectionEdit;
 use crate::sheet_edit_target::SheetEditTarget;
 
 fn dlg_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    if !crate::i18n::is_en() {
-        ui_kit::field(ui, label, add);
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::Vec2::new(112.0, 22.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(12.0)
-                        .color(theme::palette().text_weak),
-                );
-            },
-        );
-        add(ui);
-    });
+    ui_kit::field_with_label_width(ui, label, if crate::i18n::is_en() { 112.0 } else { 64.0 }, add);
 }
 
 fn selection_edit_title(edit: SelectionEdit) -> &'static str {
@@ -1772,7 +1755,7 @@ impl SheetApp {
                                 (false, tr("按原始值", "By Raw Values")),
                             ] {
                                 let selected = mode == st.date_mode;
-                                let button = ui.selectable_label(selected, egui::RichText::new(label)
+                                let button = ui_kit::selectable_item(ui, selected, egui::RichText::new(label)
                                     .color(if selected { pal.text } else { pal.text_weak }));
                                 ui_kit::a11y_role(&button, label, egui::accesskit::Role::RadioButton, Some(selected));
                                 ui_kit::focus_ring(ui, &button, button.rect, 4.0);

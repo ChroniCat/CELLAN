@@ -85,7 +85,7 @@ pub(super) fn field_placement_menu(
             };
             format!("{verb}「{zh}」")
         };
-        if ui.button(label).clicked() {
+        if crate::ui_kit::popup_item(ui, &label, true, 0.0).clicked() {
             result = Some(zone);
             ui.close_menu();
         }
@@ -93,7 +93,27 @@ pub(super) fn field_placement_menu(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The drop target is an insertion slot before removing the source. Moving
+/// down by one therefore uses index + 2 for real and virtual fields alike.
+fn reorder_menu(ui: &mut egui::Ui, index: usize, count: usize) -> Option<usize> {
+    if count <= 1 {
+        return None;
+    }
+    ui.separator();
+    for (zh, en, slot, enabled) in [
+        ("上移", "Move Up", index.saturating_sub(1), index > 0),
+        ("下移", "Move Down", index + 2, index + 1 < count),
+        ("移至开头", "Move to Beginning", 0, index > 0),
+        ("移至末尾", "Move to End", count, index + 1 < count),
+    ] {
+        if crate::ui_kit::popup_item(ui, crate::i18n::pick(zh, en), enabled, 0.0).clicked() {
+            ui.close_menu();
+            return Some(slot);
+        }
+    }
+    None
+}
+
 fn draw_zone_chip_menu(
     ui: &mut egui::Ui,
     action: &mut ChipAct,
@@ -102,21 +122,19 @@ fn draw_zone_chip_menu(
     (zone, index, count): (PivotZone, usize, usize),
 ) {
     if zone != PivotZone::Value
-        && ui
-            .button(crate::i18n::pick("筛选与排序…", "Filter & Sort…"))
-            .clicked()
+        && crate::ui_kit::popup_item(
+            ui, crate::i18n::pick("筛选与排序…", "Filter & Sort…"), true, 0.0,
+        ).clicked()
     {
         *action = ChipAct::FilterSort;
         ui.close_menu();
     }
-    if ui
-        .button(if zone == PivotZone::Value {
-            crate::i18n::pick("值字段设置…", "Value Field Settings…")
-        } else {
-            crate::i18n::pick("字段设置…", "Field Settings…")
-        })
-        .clicked()
-    {
+    let settings = if zone == PivotZone::Value {
+        crate::i18n::pick("值字段设置…", "Value Field Settings…")
+    } else {
+        crate::i18n::pick("字段设置…", "Field Settings…")
+    };
+    if crate::ui_kit::popup_item(ui, settings, true, 0.0).clicked() {
         *action = ChipAct::Click;
         ui.close_menu();
     }
@@ -124,28 +142,11 @@ fn draw_zone_chip_menu(
     if let Some(target) = field_placement_menu(ui, Some(zone)) {
         *placement = Some((payload(), target, None));
     }
-    if count > 1 {
-        ui.separator();
-        for (zh, en, at, enabled) in [
-            ("上移", "Move Up", index.saturating_sub(1), index > 0),
-            ("下移", "Move Down", index + 2, index + 1 < count),
-            ("移至开头", "Move to Beginning", 0, index > 0),
-            ("移至末尾", "Move to End", count, index + 1 < count),
-        ] {
-            if ui
-                .add_enabled(enabled, egui::Button::new(crate::i18n::pick(zh, en)))
-                .clicked()
-            {
-                *placement = Some((payload(), zone, Some(at)));
-                ui.close_menu();
-            }
-        }
+    if let Some(at) = reorder_menu(ui, index, count) {
+        *placement = Some((payload(), zone, Some(at)));
     }
     ui.separator();
-    if ui
-        .button(crate::i18n::pick("移除字段", "Remove Field"))
-        .clicked()
-    {
+    if crate::ui_kit::popup_item(ui, crate::i18n::pick("移除字段", "Remove Field"), true, 0.0).clicked() {
         *action = ChipAct::Remove;
         ui.close_menu();
     }
@@ -163,7 +164,8 @@ fn draw_clamped_chip_popup(
         return;
     }
     let screen = ui.ctx().screen_rect();
-    let pop_w = 152.0_f32.min((screen.width() - 16.0).max(120.0));
+    let preferred_w = if crate::i18n::is_en() { 196.0_f32 } else { 152.0_f32 };
+    let pop_w = preferred_w.min((screen.width() - 16.0).max(120.0));
     let last_h = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(menu_id.with("h")))
@@ -184,8 +186,13 @@ fn draw_clamped_chip_popup(
         .constrain(true)
         .show(ui.ctx(), |ui| {
             crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
-                ui.set_min_width((pop_w - 12.0).max(120.0));
-                add_contents(ui, &mut close_now);
+                ui.set_width((pop_w - 12.0).max(108.0));
+                ui.spacing_mut().item_spacing.y = 2.0;
+                egui::ScrollArea::vertical()
+                    .id_salt(menu_id.with("scroll"))
+                    .max_height((screen.height() - 28.0).max(60.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| add_contents(ui, &mut close_now));
             });
         });
     ui.ctx()
@@ -199,14 +206,10 @@ fn draw_clamped_chip_popup(
 }
 
 fn chip_caret_button(ui: &mut egui::Ui, color: egui::Color32, tip: &str) -> egui::Response {
-    let pal = theme::palette();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(rect, 3.0, pal.hover);
-    }
-    crate::ui_kit::caret(ui, rect.center(), color);
-    resp.on_hover_text(tip)
+    let resp = crate::ui_kit::arrow_glyph_button(ui, egui::vec2(16.0, 18.0), color);
+    crate::ui_kit::focus_ring(ui, &resp, resp.rect, 3.0);
+    crate::ui_kit::a11y_name(&resp, tip, ui.is_enabled(), None);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,14 +250,12 @@ pub(super) fn draw_zone_chip(
             ui.set_width((ui.available_width() - 2.0).max(24.0));
             let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("×").size(11.0).color(pal.text_weak))
-                            .frame(false),
-                    )
-                    .on_hover_text(crate::i18n::pick("移除字段", "Remove Field"))
-                    .clicked()
-                {
+                let tip = crate::i18n::pick("移除字段", "Remove Field");
+                let remove = crate::ui_kit::inline_action(
+                    ui, egui::RichText::new("×").size(11.0).color(pal.text_weak),
+                );
+                crate::ui_kit::a11y_name(&remove, tip, ui.is_enabled(), None);
+                if remove.on_hover_text(tip).clicked() {
                     action = ChipAct::Remove;
                 }
                 let menu_id = ui.make_persistent_id(("pivot_chip_menu", zone as u8, index, col));
@@ -349,26 +350,12 @@ pub(super) fn draw_values_virtual_chip(
         } else {
             format!("移动到「{other_zh}」")
         };
-        if ui.button(mv_lbl).clicked() {
+        if crate::ui_kit::popup_item(ui, &mv_lbl, true, 0.0).clicked() {
             *placement = Some((payload(), other_zone, None));
             ui.close_menu();
         }
-        if visual_count > 1 {
-            ui.separator();
-            for (zh, en, at, enabled) in [
-                ("上移", "Move Up", visual_index.saturating_sub(1), visual_index > 0),
-                ("下移", "Move Down", visual_index + 2, visual_index + 1 < visual_count),
-                ("移至开头", "Move to Beginning", 0, visual_index > 0),
-                ("移至末尾", "Move to End", visual_count, visual_index + 1 < visual_count),
-            ] {
-                if ui
-                    .add_enabled(enabled, egui::Button::new(crate::i18n::pick(zh, en)))
-                    .clicked()
-                {
-                    *placement = Some((payload(), zone, Some(at)));
-                    ui.close_menu();
-                }
-            }
+        if let Some(at) = reorder_menu(ui, visual_index, visual_count) {
+            *placement = Some((payload(), zone, Some(at)));
         }
     };
     let frame = egui::Frame::NONE
@@ -807,6 +794,59 @@ mod tests {
     use sheetcore::pivot::Agg;
     use sheetcore::pivot_engine::{TopNFilter, TopNKind};
     use sheetcore::pivot_multi::PivotSpec2;
+
+    #[test]
+    fn pivot_reorder_menu_disables_edges_and_returns_insertion_slots() {
+        let _env = crate::test_env::TestEnv::new("pivot-reorder-menu-clicks");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::EnUs);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |index, count, events| {
+            let mut target = None;
+            time += 0.1;
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 240.0))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                        ui.set_width(180.0);
+                        if let Some(slot) = reorder_menu(ui, index, count) {
+                            target = Some(slot);
+                        }
+                    });
+                });
+            });
+            (out, target)
+        };
+        let locate = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+        };
+        assert!(locate(&frame(0, 1, vec![]).0, "Move Up").is_none());
+        for (index, label, expected) in [
+            (0, "Move Up", None),
+            (0, "Move Down", Some(2)),
+            (1, "Move to Beginning", Some(0)),
+            (1, "Move to End", Some(3)),
+            (2, "Move Down", None),
+            (2, "Move Up", Some(1)),
+        ] {
+            let (out, _) = frame(index, 3, vec![]);
+            let pos = locate(&out, label).unwrap_or_else(|| panic!("missing {label}"));
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(index, 3, vec![egui::Event::PointerMoved(pos), pointer(true)]);
+            let (_, result) = frame(index, 3, vec![pointer(false)]);
+            assert_eq!(result, expected, "{label} from {index}");
+        }
+    }
 
     #[test]
     fn pivot_field_chips_share_the_visible_drop_area() {

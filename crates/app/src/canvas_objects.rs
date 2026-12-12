@@ -37,6 +37,16 @@ struct LoadedFloatingImage {
     name: String,
 }
 
+/// 仅在裁剪窗口打开期间保留一份草稿，原图字节由 Picture 的 Arc 共享。
+#[derive(Clone, Default)]
+struct PictureCropDraft {
+    target: (u64, u64, usize, u64, usize),
+    original: sheetcore::pic::Picture,
+    session: u64,
+    crop: [f32; 4],
+    rotation: f32,
+}
+
 fn sanitize_image_name(path: &std::path::Path) -> String {
     let raw = path
         .file_stem()
@@ -1236,13 +1246,27 @@ impl SheetApp {
 
     /// 图片裁剪与旋转设置对话框
     pub(crate) fn pic_crop_dialog(&mut self, ctx: &egui::Context) {
+        // 先取走旧草稿，只在同一张原图继续编辑时放回。外部关闭、删除或重排图片也不会串用。
+        let key = egui::Id::new("picture_crop_draft");
+        let previous = ctx.data_mut(|data| data.remove_temp::<PictureCropDraft>(key));
         let Some(idx) = self.dialogs.collab_chart_app.pic_crop_dlg else { return };
-        let Some(pic_snapshot) = self.wb.sheet(self.sheet_idx).pictures.get(idx).cloned() else {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let Some(picture) = sheet.pictures.get(idx) else {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
             return;
         };
-        let mut crop = pic_snapshot.crop;
-        let mut rot = pic_snapshot.rot_deg;
+        let target = (self.doc_uid, self.workspace.wb_epoch, self.sheet_idx, sheet.identity, idx);
+        let draft = previous
+            .filter(|d| d.target == target && d.original == *picture)
+            .unwrap_or_else(|| PictureCropDraft {
+                target,
+                original: picture.clone(),
+                session: ctx.cumulative_pass_nr(),
+                crop: picture.crop,
+                rotation: picture.rot_deg,
+            });
+        let mut crop = draft.crop;
+        let mut rot = draft.rotation;
         let en = crate::i18n::is_en();
         let mut open = true;
         let mut apply = false;
@@ -1254,30 +1278,43 @@ impl SheetApp {
         )
         .open(&mut open)
         .resizable(false)
-        .show(ctx, |ui| {
-            dlg_section(ui, if en { "Rotation" } else { "旋转角度" });
+        .show(ctx, |ui| ui.push_id(draft.session, |ui| {
+            let rotation_label = if en { "Rotation" } else { "旋转角度" };
+            dlg_section(ui, rotation_label);
             ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut rot, 0.0..=359.0).suffix("°").fixed_decimals(0));
+                ui.add(
+                    ui_kit::VectorSlider::new(&mut rot, 0.0..=359.0)
+                        .a11y_label(rotation_label)
+                        .suffix("°")
+                        .fixed_decimals(0),
+                );
                 if ui_kit::secondary_button(ui, "+90°").clicked() {
                     rot = (rot + 90.0).rem_euclid(360.0);
                 }
             });
             dlg_section(ui, if en { "Crop Margins" } else { "四边裁剪比例" });
-            let [ref mut cl, ref mut ct, ref mut cr, ref mut cb] = crop;
             let crop_rows = [
-                (if en { "Left" } else { "左裁剪" }, cl),
-                (if en { "Top" } else { "上裁剪" }, ct),
-                (if en { "Right" } else { "右裁剪" }, cr),
-                (if en { "Bottom" } else { "下裁剪" }, cb),
+                if en { "Left" } else { "左裁剪" },
+                if en { "Top" } else { "上裁剪" },
+                if en { "Right" } else { "右裁剪" },
+                if en { "Bottom" } else { "下裁剪" },
             ];
-            for (label, val) in crop_rows {
-                let mut pct = *val * 100.0;
+            for (side, label) in crop_rows.into_iter().enumerate() {
+                // 导入图片可能单边已裁掉超过 45%。只限制用户调整的一边，每轴保留至少 10%。
+                let opposite = (side + 2) % 4;
+                let max_pct = (90.0 - crop[opposite] * 100.0).clamp(0.0, 45.0);
+                let mut pct = crop[side] * 100.0;
                 ui_kit::field(ui, label, |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut pct, 0.0..=45.0).suffix("%").fixed_decimals(0))
+                        .add(
+                            ui_kit::VectorSlider::new(&mut pct, 0.0..=max_pct)
+                                .a11y_label(label)
+                                .suffix("%")
+                                .fixed_decimals(0),
+                        )
                         .changed()
                     {
-                        *val = pct / 100.0;
+                        crop[side] = pct / 100.0;
                     }
                 });
             }
@@ -1289,7 +1326,17 @@ impl SheetApp {
                     apply = true;
                 }
             });
-        });
+        }));
+        if !open {
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
+            return;
+        }
+        if !reset && !apply {
+            ctx.data_mut(|data| {
+                data.insert_temp(key, PictureCropDraft { crop, rotation: rot, ..draft });
+            });
+            return;
+        }
         if reset {
             if self.object_edit_allowed("还原图片变换") {
                 let before = self.wb.sheet(self.sheet_idx).pictures.clone();
@@ -2687,17 +2734,13 @@ impl SheetApp {
         .resizable(false)
         .show(ctx, |ui| {
             ui_kit::field(ui, if en { "Shape" } else { "形状" }, |ui| {
-                egui::ComboBox::from_id_salt("tb_dlg_shape_kind")
-                    .selected_text(if en { d.kind.label_en() } else { d.kind.label() })
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for k in sheetcore::textbox::ShapeKind::ALL {
-                            let lbl = if en { k.label_en() } else { k.label() };
-                            if ui.selectable_label(d.kind == k, lbl).clicked() {
-                                Self::tb_change_kind(&mut d, k);
-                            }
-                        }
-                    });
+                let options = sheetcore::textbox::ShapeKind::ALL.map(|k| {
+                    (k, if en { k.label_en() } else { k.label() })
+                });
+                let mut kind = d.kind;
+                if ui_kit::combo_box(ui, "tb_dlg_shape_kind", &mut kind, &options, 220.0) {
+                    Self::tb_change_kind(&mut d, kind);
+                }
             });
             let caps = d.capabilities();
             if caps.supports_text {
@@ -2899,6 +2942,166 @@ mod drag_drop_image_tests {
                 _ => {}
             }
         }
+    }
+
+    fn crop_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.pic_crop_dialog(ctx),
+        )
+    }
+
+    fn crop_control(
+        app: &mut SheetApp, ctx: &egui::Context, role: egui::accesskit::Role, label: &str,
+    ) -> (egui::Pos2, Option<f64>) {
+        let _ = crop_frame(app, ctx, vec![]);
+        let out = crop_frame(app, ctx, vec![]);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let node = tree.nodes.iter().map(|(_, n)| n)
+            .find(|n| n.role() == role && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("裁剪窗口中未找到 {role:?} {label}"));
+        let b = node.bounds().unwrap();
+        let pos = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+        (pos, node.numeric_value())
+    }
+
+    fn click_crop_control(
+        app: &mut SheetApp, ctx: &egui::Context, role: egui::accesskit::Role, label: &str,
+    ) {
+        let (pos, _) = crop_control(app, ctx, role, label);
+        for pressed in [true, false] {
+            let _ = crop_frame(app, ctx, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let _ = crop_frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn picture_crop_dialog_keeps_slider_and_rotation_until_apply_and_undo() {
+        use egui::accesskit::Role;
+        let env = crate::test_env::TestEnv::new("picture-crop-apply");
+        let path = env.path("sample.png");
+        write_test_image(&path, 36, 24, [20, 50, 130], image::ImageFormat::Png);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        ctx.enable_accesskit();
+        app.insert_picture_file(&path);
+        let original = app.wb.sheet(0).pictures[0].clone();
+        let history = app.undo.depth();
+        let tr = crate::i18n::pick;
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        click_crop_control(&mut app, &ctx, Role::Slider, tr("左裁剪", "Left"));
+        click_crop_control(&mut app, &ctx, Role::Button, "+90°");
+        let (_, percent) = crop_control(&mut app, &ctx, Role::Slider, tr("左裁剪", "Left"));
+        let percent = percent.unwrap() as f32;
+        assert!((22.0..=23.0).contains(&percent), "轨道中点应接近 22.5%，实际 {percent}");
+        assert_eq!(app.wb.sheet(0).pictures[0], original);
+        assert_eq!(app.undo.depth(), history, "未应用时不创建撤销记录");
+        click_crop_control(&mut app, &ctx, Role::Button, tr("应用", "Apply"));
+        assert!(app.dialogs.collab_chart_app.pic_crop_dlg.is_none());
+        let result = app.wb.sheet(0).pictures[0].clone();
+        assert_eq!(result.rot_deg, 90.0);
+        assert_eq!(result.crop, [percent / 100.0, 0.0, 0.0, 0.0]);
+        assert_eq!(app.undo.depth(), (history.0 + 1, 0));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).pictures[0], original);
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.sheet(0).pictures[0], result);
+    }
+
+    #[test]
+    fn picture_crop_dialog_preserves_imported_edges_and_limits_opposite_edits() {
+        use egui::accesskit::Role;
+        let _env = crate::test_env::TestEnv::new("picture-crop-imported");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        ctx.enable_accesskit();
+        let (_, original) = sheetcore::pic::parse_pic_transform(r#"<a:srcRect l="70000" t="75000"/>"#);
+        app.wb.preview_sheet_pictures(0, vec![sheetcore::pic::Picture {
+            crop: original,
+            ..Default::default()
+        }]);
+        let tr = crate::i18n::pick;
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        click_crop_control(&mut app, &ctx, Role::Button, "+90°");
+        click_crop_control(&mut app, &ctx, Role::Button, tr("应用", "Apply"));
+        let rotated = app.wb.sheet(0).pictures[0].clone();
+        assert_eq!(rotated.crop, original);
+        assert_eq!(rotated.rot_deg, 90.0);
+
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        click_crop_control(&mut app, &ctx, Role::Slider, tr("右裁剪", "Right"));
+        click_crop_control(&mut app, &ctx, Role::Slider, tr("下裁剪", "Bottom"));
+        click_crop_control(&mut app, &ctx, Role::Button, tr("应用", "Apply"));
+        let crop = app.wb.sheet(0).pictures[0].crop;
+        assert_eq!(&crop[..2], &original[..2]);
+        for axis in 0..2 {
+            assert!(crop[axis + 2] > 0.0);
+            assert!(crop[axis] + crop[axis + 2] <= 0.900001);
+        }
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).pictures[0], rotated);
+    }
+
+    #[test]
+    fn picture_crop_dialog_discards_cancelled_reset_and_stale_target_drafts() {
+        use egui::accesskit::Role;
+        let _env = crate::test_env::TestEnv::new("picture-crop-lifetime");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        ctx.enable_accesskit();
+        let picture = sheetcore::pic::Picture::default();
+        app.wb.preview_sheet_pictures(0, vec![picture.clone(), picture.clone()]);
+        app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        let other = app.wb.sheets.len() - 1;
+        app.wb.preview_sheet_pictures(other, vec![picture.clone()]);
+        let history = app.undo.depth();
+        let tr = crate::i18n::pick;
+        let rotate = |app: &mut SheetApp| click_crop_control(app, &ctx, Role::Button, "+90°");
+        let angle = |app: &mut SheetApp| {
+            crop_control(app, &ctx, Role::Slider, tr("旋转角度", "Rotation")).1.unwrap()
+        };
+
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        rotate(&mut app);
+        assert_eq!(angle(&mut app), 90.0);
+        click_crop_control(&mut app, &ctx, Role::Button, tr("关闭", "Close"));
+        assert!(app.dialogs.collab_chart_app.pic_crop_dlg.is_none());
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        assert_eq!(angle(&mut app), 0.0);
+        rotate(&mut app);
+        click_crop_control(&mut app, &ctx, Role::Button, tr("还原", "Reset"));
+        assert_eq!(angle(&mut app), 0.0, "原图本来就是零值也要清掉草稿");
+
+        rotate(&mut app);
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(1);
+        assert_eq!(angle(&mut app), 0.0, "外观相同的另一张图不能复用草稿");
+        rotate(&mut app);
+        app.doc_uid += 1;
+        assert_eq!(angle(&mut app), 0.0);
+        rotate(&mut app);
+        app.workspace.wb_epoch += 1;
+        assert_eq!(angle(&mut app), 0.0);
+        app.dialogs.collab_chart_app.pic_crop_dlg = Some(0);
+        rotate(&mut app);
+        app.sheet_idx = other;
+        assert_eq!(angle(&mut app), 0.0);
+        rotate(&mut app);
+        app.wb.preview_sheet_pictures(other, vec![sheetcore::pic::Picture { rot_deg: 30.0, ..picture }]);
+        assert_eq!(angle(&mut app), 30.0, "协作更新同一张图后要显示新原值");
+        rotate(&mut app);
+        app.doc.collab.room_lost = true;
+        click_crop_control(&mut app, &ctx, Role::Button, tr("应用", "Apply"));
+        assert_eq!(app.wb.sheet(other).pictures[0].rot_deg, 30.0);
+        assert_eq!(app.undo.depth(), history, "取消、无变化、切换和拒写不得创建撤销记录");
     }
 
     #[test]

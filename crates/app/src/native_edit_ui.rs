@@ -65,15 +65,14 @@ impl SheetApp {
             } else {
                 "插删行列时，工作表公式和名称会随位置调整。厂商附件或 VBA 代码中写死的单元格地址会保留原值。"
             });
-            ui.horizontal(|ui| {
-                cancel = ui.button(if en { "Cancel" } else { "取消" }).clicked();
-                proceed = ui
-                    .button(if en {
-                        "Keep Parts & Continue"
-                    } else {
-                        "保留部件并继续编辑"
-                    })
-                    .clicked();
+            // 继续编辑需要显式操作，避免将打开窗口的 Enter 当作同意。
+            ui_kit::footer(ui, |ui| {
+                cancel = ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked();
+                proceed = ui_kit::secondary_button(ui, if en {
+                    "Keep Parts & Continue"
+                } else {
+                    "保留部件并继续编辑"
+                }).clicked();
             });
         });
         if proceed {

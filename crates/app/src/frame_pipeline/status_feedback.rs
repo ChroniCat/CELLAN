@@ -271,13 +271,10 @@ impl Feedback {
         let mut ungroup = false;
         let mut popup = false;
         if let Some(label) = &self.group {
-            ungroup = ui
-                .add(
-                    egui::Button::new(egui::RichText::new(label).size(11.0).color(pal.warn_fg))
-                        .fill(pal.warn_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.warn_border()))
-                        .corner_radius(4.0),
-                )
+            ungroup = crate::ui_kit::badge_button(
+                ui, egui::RichText::new(label).size(11.0).color(pal.warn_fg),
+                pal.warn_bg, egui::Stroke::new(1.0_f32, pal.warn_border()),
+            )
                 .on_hover_text(self.tooltip(pick(
                     "编辑会同时影响多张工作表。点击取消分组，保留当前工作表和选区。",
                     "Edits affect multiple sheets. Click to ungroup and keep the active sheet and selection.",
@@ -286,13 +283,10 @@ impl Feedback {
         }
         let popup_id = egui::Id::new("status_filter_conditions");
         if let Some(label) = &self.filter {
-            let resp = ui
-                .add(
-                    egui::Button::new(egui::RichText::new(label).size(11.0).color(pal.info_fg))
-                        .fill(pal.info_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.info_border()))
-                        .corner_radius(4.0),
-                )
+            let resp = crate::ui_kit::badge_button(
+                ui, egui::RichText::new(label).size(11.0).color(pal.info_fg),
+                pal.info_bg, egui::Stroke::new(1.0_f32, pal.info_border()),
+            )
                 .on_hover_text(self.tooltip(pick(
                     "点击查看所有筛选条件。匹配行包含手动隐藏的行，共用行的其他筛选也会影响计数。+ 表示还有其他筛选区域。",
                     "Click to view all filters. Counts include manually hidden matches and reflect other filters on shared rows. + indicates additional filtered ranges.",

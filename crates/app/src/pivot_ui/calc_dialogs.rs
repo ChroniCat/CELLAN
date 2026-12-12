@@ -383,7 +383,7 @@ impl SheetApp {
                             ui.set_min_width(if en { 320.0_f32 } else { 290.0_f32 });
                             for (i, fname) in all_insertable.iter().enumerate() {
                                 let selected = dlg.selected_field_idx == i;
-                                let resp = ui.selectable_label(selected, fname);
+                                let resp = ui_kit::selectable_item(ui, selected, fname);
                                 if resp.clicked() {
                                     dlg.selected_field_idx = i;
                                 }
@@ -690,9 +690,7 @@ impl SheetApp {
                                     );
                                 }
                                 for (i, (fname, _, _)) in axis_fields.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(dlg.axis_field_idx == i, fname)
-                                        .clicked()
+                                    if ui_kit::selectable_item(ui, dlg.axis_field_idx == i, fname).clicked()
                                     {
                                         dlg.axis_field_idx = i;
                                         dlg.selected_item_idx = 0;
@@ -709,7 +707,7 @@ impl SheetApp {
                                 ui.set_min_width(if en { 186.0_f32 } else { 176.0_f32 });
                                 for (i, it_lbl) in field_items.iter().enumerate() {
                                     let resp =
-                                        ui.selectable_label(dlg.selected_item_idx == i, it_lbl);
+                                        ui_kit::selectable_item(ui, dlg.selected_item_idx == i, it_lbl);
                                     if resp.clicked() {
                                         dlg.selected_item_idx = i;
                                     }
@@ -904,7 +902,7 @@ impl SheetApp {
                             }
                             for (i, (nm, expr)) in dlg.entries.iter().enumerate() {
                                 let lbl = format!("{}. {} = {}", i + 1, nm, expr);
-                                if ui.selectable_label(dlg.selected == i, lbl).clicked() {
+                                if ui_kit::selectable_item(ui, dlg.selected == i, lbl).clicked() {
                                     dlg.selected = i;
                                 }
                             }

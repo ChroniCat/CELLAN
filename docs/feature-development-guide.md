@@ -171,6 +171,21 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 
 默认使用 Release 构建和三轮全量业务样本。快速验证时两边同时传 `-DebugBuild` 和同一 `-Repeat`。`-Development` 仅用于诊断未提交的改动，不能作为正式对比基线。验收核对实际运行版本、能力增减、必跑用例及四类保存重开结果。能力丢失、基线不完整、正确率下降或必要用例缺失都会失败。耗时中位数增加超过 10% 或任一内存峰值增加超过 15% 时默认告警，传入 `-FailOnRegression` 后按失败处理。两类内存峰值的口径不同，不应相加。业务基准不包含模型、预检进程或界面等待，模型轮次和预检流程另有端到端用例。
 
+## 小组件复用
+
+添加控件前先查 [ui_kit.rs](../crates/app/src/ui_kit.rs) 和 [公共组件目录](../crates/app/src/ui_kit)，再查同类页面的调用。页面提供值、文案、权限和响应动作。外观、命中区、焦点、键盘与辅助功能由组件维护。缺少的尺寸或语义样式在原组件中扩展，并补一条实际交互回归。
+
+| 需求 | 优先使用 | 使用要点 |
+| --- | --- | --- |
+| 确认、取消、删除 | `footer_ok_cancel`、`footer_split`、`primary_button`、`secondary_button`、`danger_button` | 模态框仅一个默认确认动作。删除、还原、工具栏操作不要接管默认回车。 |
+| 紧凑操作、选项、链接 | `compact_button`、`compact_primary_button`、`compact_toggle_button`、`small_action`、`action_chip`、`dialog_chip`、`selectable_item`、`link_button` | 用 `ui.add_enabled_ui` 表达禁用。关闭和清空按钮复用 `close_icon_button`，翻页使用 `nav_button`，状态标签使用 `StatusBadge`。 |
+| 输入、搜索、口令 | `text_input`、`password_input`、`singleline_edit_with_id`、`multiline_edit_with_id`、`EditField` | 定制尺寸或富文本仍走同一编辑器。保持焦点 ID 稳定。用 `text_edit_enter_submitted` 确认，查找方向用 `search_enter_backwards`。输入法或剪贴菜单占用键盘时，外层不能误提交或关闭。 |
+| 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
+| 步进、滑杆、进度 | `spin`、`VectorSlider`、`slider_edit_finished`、`progress_bar` | 缩放比例使用 `vector_zoom_slider`。需要确认的弹窗跨帧保存草稿，确认后才走既有提交入口。 |
+| 标签和侧栏 | `dialog_tabs`、`side_panel_card(...).with_header()`、`side_panel_header`、`side_panel_body` | 复用页签、外框、留白与裁剪。专有画布和图标可以定制绘制，沿用已有调色板与交互。 |
+
+`arch_guard_tests::ui_components` 扫描业务代码中的标准控件构造、局部重写控件底色与常见的失焦回车提交模式。它识别常用导入别名和跨行调用。对画笔逐笔绘制的同类控件，审查时仍需核对上表并优先提取公共实现。
+
 ## 交互层准入自检（6 条）
 
 除数据事务边界外，任何新增或改动的 UI 控件、画布手势、侧边栏或弹窗在提测前必须逐项通过以下 6 条交互准入自检：

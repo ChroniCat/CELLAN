@@ -231,7 +231,7 @@ pub(super) fn draw_date_view_toggle(ui: &mut egui::Ui, date_tree_mode: &mut bool
             (false, pick("按原始值", "Raw Values")),
         ] {
             let selected = *date_tree_mode == mode;
-            let btn = ui.selectable_label(
+            let btn = ui_kit::selectable_item(ui,
                 selected,
                 egui::RichText::new(label)
                     .size(11.0)

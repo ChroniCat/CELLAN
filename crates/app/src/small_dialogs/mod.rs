@@ -61,11 +61,7 @@ pub(crate) fn dv_choice<T: Copy + PartialEq>(
 /// 对话框的小节标题（Medium 字重强调）。
 pub(crate) fn dlg_section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(text)
-            .font(ui_kit::medium_in(ui.ctx(), 12.0))
-            .color(theme::palette().text),
-    );
+    ui_kit::dialog_section_title(ui, text);
     ui.add_space(2.0);
 }
 

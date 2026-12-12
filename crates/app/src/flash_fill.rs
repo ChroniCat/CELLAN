@@ -745,12 +745,10 @@ impl Job {
                         } else {
                             "正在生成填充结果"
                         });
-                        ui.add(
-                            egui::ProgressBar::new(ratio)
-                                .desired_width(120.)
-                                .show_percentage(),
-                        );
-                        cancel = ui.button("取消").clicked();
+                        ui.allocate_ui(egui::vec2(120., 17.), |ui| {
+                            crate::ui_kit::progress_bar(ui, ratio, "");
+                        });
+                        cancel = crate::ui_kit::small_action(ui, "取消").clicked();
                     });
                 });
             });
@@ -824,14 +822,13 @@ pub(super) fn badge(
             ui.menu_button(tr("智能填充 ▾", "Flash Fill ▾"), |ui| {
                 ui.set_max_width(280.);
                 if stale {
-                    if ui
-                        .button(tr("仅重试未匹配行", "Retry unmatched only"))
+                    if crate::ui_kit::popup_item(ui, tr("仅重试未匹配行", "Retry unmatched only"), true, 0.)
                         .clicked()
                     {
                         action = Some(Action::Retry);
                         ui.close_menu();
                     }
-                    if ui.button(tr("关闭填充选项", "Dismiss")).clicked() {
+                    if crate::ui_kit::popup_item(ui, tr("关闭填充选项", "Dismiss"), true, 0.).clicked() {
                         session.dismissed = true;
                         ui.close_menu();
                     }
@@ -840,38 +837,34 @@ pub(super) fn badge(
                 ui.label(&session.summary);
                 let missing = session.columns().map(|s| s.unmatched.len()).sum::<usize>();
                 if missing > 0 {
-                    if ui
-                        .button(tr("定位未匹配单元格", "Go to unmatched cell"))
+                    if crate::ui_kit::popup_item(ui, tr("定位未匹配单元格", "Go to unmatched cell"), true, 0.)
                         .clicked()
                     {
                         action = Some(Action::Locate(false));
                     }
                     if missing > 1 {
                         ui.horizontal(|ui| {
-                            if ui.button(tr("上一处", "Previous")).clicked() {
+                            if crate::ui_kit::small_action(ui, tr("上一处", "Previous")).clicked() {
                                 action = Some(Action::Locate(true));
                             }
-                            if ui.button(tr("下一处", "Next")).clicked() {
+                            if crate::ui_kit::small_action(ui, tr("下一处", "Next")).clicked() {
                                 action = Some(Action::Locate(false));
                             }
                         });
-                        if ui
-                            .button(tr("选择全部未匹配单元格", "Select all unmatched"))
+                        if crate::ui_kit::popup_item(ui, tr("选择全部未匹配单元格", "Select all unmatched"), true, 0.)
                             .clicked()
                         {
                             action = Some(Action::Select(false));
                         }
                     }
-                    if ui
-                        .button(tr("仅重试未匹配行", "Retry unmatched only"))
+                    if crate::ui_kit::popup_item(ui, tr("仅重试未匹配行", "Retry unmatched only"), true, 0.)
                         .clicked()
                     {
                         action = Some(Action::Retry);
                     }
                 }
                 if session.columns().any(|s| !s.filled.is_empty())
-                    && ui
-                        .button(tr("选择本次填充结果", "Select filled cells"))
+                    && crate::ui_kit::popup_item(ui, tr("选择本次填充结果", "Select filled cells"), true, 0.)
                         .clicked()
                 {
                     action = Some(Action::Select(true));
@@ -887,7 +880,7 @@ pub(super) fn badge(
                                 ui.strong(format!("{} 列", sheetcore::model::col_label(s.dst_col)));
                             }
                             for (i, label) in s.candidates.iter().enumerate() {
-                                if ui.selectable_label(i == s.active, label).clicked()
+                                if crate::ui_kit::selectable_item(ui, i == s.active, label).clicked()
                                     && i != s.active
                                 {
                                     action = Some(Action::Choose(s.dst_col, i));
@@ -902,11 +895,11 @@ pub(super) fn badge(
                     });
                 ui.separator();
                 if session.undo_id.is_some()
-                    && ui.button(tr("撤销本次填充", "Undo Flash Fill")).clicked()
+                    && crate::ui_kit::popup_item(ui, tr("撤销本次填充", "Undo Flash Fill"), true, 0.).clicked()
                 {
                     action = Some(Action::Undo);
                 }
-                if ui.button(tr("关闭填充选项", "Dismiss")).clicked() {
+                if crate::ui_kit::popup_item(ui, tr("关闭填充选项", "Dismiss"), true, 0.).clicked() {
                     session.dismissed = true;
                 }
                 if action.is_some() || session.dismissed {

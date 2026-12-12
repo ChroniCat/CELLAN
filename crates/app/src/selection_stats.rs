@@ -2097,11 +2097,12 @@ pub(super) fn stats_mask_menu(
         *sep = sep.toggle(StatNumberSep::Thousands);
     }
     ui.separator();
-    if ui
-        .add_enabled(
-            !snapshot.copy_summary.is_empty() && !snapshot.calculating,
-            egui::Button::new(crate::i18n::pick("复制统计结果", "Copy Summary")),
-        )
+    if crate::ui_kit::popup_item(
+        ui,
+        crate::i18n::pick("复制统计结果", "Copy Summary"),
+        !snapshot.copy_summary.is_empty() && !snapshot.calculating,
+        0.0,
+    )
         .clicked()
     {
         copied = Some(snapshot.copy_summary.clone());

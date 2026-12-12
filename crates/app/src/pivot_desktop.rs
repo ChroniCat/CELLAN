@@ -724,14 +724,20 @@ impl DesktopState {
         let pal = crate::theme::palette();
         let mut close_requested = false;
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.horizontal(|ui| {
-            crate::ui_kit::dialog_section_title(ui, "数据透视表字段");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
-                    close_requested = true;
-                }
-            });
-        });
+        crate::ui_kit::side_panel_header(
+            ui,
+            crate::ui_icons::Icon::Pivot,
+            pal.accent_tint,
+            pal.accent_border(),
+            pal.brand_ink(),
+            crate::i18n::pick("数据透视表字段", "PivotTable Fields"),
+            None,
+            |ui| {
+                close_requested = crate::ui_kit::close_icon_button(
+                    ui, crate::i18n::pick("关闭字段列表", "Close Field List"),
+                ).clicked();
+            },
+        );
 
         crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -776,8 +782,12 @@ impl DesktopState {
                         } else {
                             field.caption.clone()
                         };
-                        ui.selectable_value(&mut self.field, field.name.clone(), caption)
-                            .on_hover_text(&field.name);
+                        if crate::ui_kit::selectable_item(ui, self.field == field.name, caption)
+                            .on_hover_text(&field.name)
+                            .clicked()
+                        {
+                            self.field.clone_from(&field.name);
+                        }
                     }
                 });
         });
@@ -896,8 +906,7 @@ impl DesktopState {
     fn show_filter(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) {
         let pal = crate::theme::palette();
         for control in &pivot.controls {
-            if ui
-                .selectable_label(self.control == control.name, &control.name)
+            if crate::ui_kit::selectable_item(ui, self.control == control.name, &control.name)
                 .clicked()
                 || self.control.is_empty()
             {

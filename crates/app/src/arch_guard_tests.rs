@@ -9,10 +9,10 @@
 //!
 //! ## 门禁覆盖范围
 //! 1. **UI / 旧透视表护栏**（0 容忍）：
-//!    - 右侧侧边栏统一走 `ui_kit::side_panel_card`（禁止散装 `SidePanel::right(`）；
-//!    - 所有 `egui::ScrollArea` 必须显式配置 `.auto_shrink(...)`；
-//!    - 面向用户的 UI 展示模块禁止对单元格值裸调 `Value::display()`；
-//!    - 文本输入框统一走 `ui_kit`（`singleline_input` / `singleline_edit` / `multiline_input` / `multiline_edit` / `text_input` / `password_input`，自带右键菜单与中文 IME 守卫），裸 `TextEdit::singleline` / `TextEdit::multiline` / `.text_edit_{singleline,multiline}(` 按文件棘轮锁死存量、零新增；
+//!    - 按组件统一检查按钮、选择器、滑块、进度条、弹层、输入框及普通 Enter 提交，业务模块必须复用 ui_kit；
+//!    - 右侧侧边栏统一走 ui_kit::side_panel_card，覆盖 SidePanel::right 和 SidePanel::new；
+//!    - 所有 egui::ScrollArea 必须在自身的构造链显式设置 .auto_shrink(...)；
+//!    - 面向用户的 UI 展示模块禁止对单元格值裸调 Value::display()；
 //!    - 已退场的旧 1 代 / 2 代透视表模块、字段与弹窗入口不得回流。
 //! 2. **核心与 App 层写入/事务收敛门禁**（全局 0 容忍 + 按文件粒度棘轮基线）：
 //!    - `Sheet::get_mut(r, c)` 双参数生产调用（扫描 `crates/core/src` 与 `crates/app/src`）；
@@ -978,18 +978,30 @@ fn repo_root() -> PathBuf {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    collect_rs_tree(dir, out, false);
+}
+
+fn collect_rs_tree(dir: &Path, out: &mut Vec<PathBuf>, include_test_dirs: bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if include_test_dirs => panic!("{}: {e}", dir.display()),
+        Err(_) => return,
     };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| match e {
+            Ok(entry) => Some(entry.path()),
+            Err(e) if include_test_dirs => panic!("{}: {e}", dir.display()),
+            Err(_) => None,
+        })
+        .collect();
     paths.sort();
     for path in paths {
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(name, "tests" | "target" | ".git") {
+            if matches!(name, "target" | ".git") || (!include_test_dirs && name == "tests") {
                 continue;
             }
-            collect_rs_files(&path, out);
+            collect_rs_tree(&path, out, include_test_dirs);
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -2192,128 +2204,37 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/wps_tools.rs", 17),
 ];
 
-/// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
-/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 7 文件 / 13 处）。
-///
-/// 未登记的新文件与已完成迁移的高频模块（`wps_dialogs.rs`、`wps_menus.rs`、`home_page.rs`、
-/// `chart_ui.rs`、`pivot_ui.rs`、`pivot_ui/calc_dialogs.rs`、`pivot_ui/wps_interact.rs`、
-/// `pivot_desktop.rs`、`print_studio.rs`、`comments_panel.rs`、`note_editor_dialog.rs`、
-/// `audit_ui.rs`、`solver.rs`、`spark_edit.rs`、`workbook_views.rs` 等）默认上限为 `0`，确保零新增裸输入框。
-const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/command_palette.rs", 1),
-    ("crates/app/src/context_menu.rs", 1),
-    ("crates/app/src/files.rs", 1),
-    ("crates/app/src/frame_pipeline.rs", 3),
-    ("crates/app/src/grid/canvas.rs", 1),
-    ("crates/app/src/grid/editor.rs", 3),
-    ("crates/app/src/ribbon/ui.rs", 3),
-];
+/// 裸输入框已全部迁入 ui_kit。保留原棘轮接口，禁止新增额度。
+const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[];
 
 // ============================================================================
 // 7. Existing UI & Legacy Guardrails (Unified onto Token Engine)
 // ============================================================================
 
+mod ui_components;
+
 #[test]
 fn right_side_panels_must_use_ui_kit_side_panel_card() {
-    let root = repo_root();
-    let app_src = root.join("crates/app/src");
-    let mut files = Vec::new();
-    collect_rs_files(&app_src, &mut files);
-
-    // 仅允许唯一封装体 `ui_kit.rs` 与网格右侧滚动条轨道 `grid/mod.rs` 直接调 `SidePanel::right`
-    let allowed = ["crates/app/src/ui_kit.rs", "crates/app/src/grid/mod.rs"];
-    let mut violations = Vec::new();
-
-    for path in files {
-        let rel = rel_posix(&root, &path);
-        if is_test_only_file(&rel) || allowed.contains(&rel.as_str()) {
-            continue;
-        }
-        let content = fs::read_to_string(&path).expect("read app rs file");
-        let parsed = parse_production_source(&content);
-        let tokens = &parsed.tokens;
-        for i in 0..tokens.len().saturating_sub(3) {
-            if tokens[i].kind == TokenKind::Ident("SidePanel")
-                && tokens[i + 1].kind == TokenKind::ColonColon
-                && tokens[i + 2].kind == TokenKind::Ident("right")
-                && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
-            {
-                let start_line = tokens[i].line;
-                let end_line = tokens[i + 3].line;
-                if !parsed.has_allow_tag_in_span(start_line, end_line, "side-panel-right") {
-                    violations.push(format!("{rel}:{start_line}: {}", parsed.snippet(start_line)));
-                }
-            }
-        }
-    }
-
+    let violations = &ui_components::audit().panels;
     assert!(
         violations.is_empty(),
-        "检测到绕过 `ui_kit::side_panel_card` 的裸 `SidePanel::right(`（防撑宽/防回弹护栏）：\n{}",
+        "请通过 ui_kit::side_panel_card 创建右侧栏，防止内容撑宽和回弹：\n{}",
         violations.join("\n")
     );
 }
 
 #[test]
 fn scroll_areas_must_set_auto_shrink() {
-    let root = repo_root();
-    let app_src = root.join("crates/app/src");
-    let mut files = Vec::new();
-    collect_rs_files(&app_src, &mut files);
-
-    let mut violations = Vec::new();
-    let mut checked = 0usize;
-
-    for path in files {
-        let rel = rel_posix(&root, &path);
-        if is_test_only_file(&rel) {
-            continue;
-        }
-        let content = fs::read_to_string(&path).expect("read app rs file");
-        let parsed = parse_production_source(&content);
-        let tokens = &parsed.tokens;
-
-        for i in 0..tokens.len().saturating_sub(3) {
-            if tokens[i].kind == TokenKind::Ident("ScrollArea")
-                && tokens[i + 1].kind == TokenKind::ColonColon
-                && matches!(
-                    tokens[i + 2].kind,
-                    TokenKind::Ident("vertical" | "horizontal" | "both")
-                )
-                && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
-            {
-                checked += 1;
-                let start_line = tokens[i].line;
-                let max_line = start_line + 14;
-                let mut has_auto_shrink = parsed.has_allow_tag_in_span(start_line, max_line, "scroll-shrink");
-                if !has_auto_shrink {
-                    let mut j = i + 3;
-                    while j + 2 < tokens.len() && tokens[j].line <= max_line {
-                        if tokens[j].kind == TokenKind::Dot
-                            && tokens[j + 1].kind == TokenKind::Ident("auto_shrink")
-                            && tokens[j + 2].kind == TokenKind::Open(Delim::Paren)
-                        {
-                            has_auto_shrink = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-                if !has_auto_shrink {
-                    violations.push(format!("{rel}:{start_line}: {}", parsed.snippet(start_line)));
-                }
-            }
-        }
-    }
-
+    let audit = ui_components::audit();
+    let checked = audit.scroll_count;
     assert!(
         checked >= 40,
         "预期扫描到全仓 40+ 处 ScrollArea，实际仅 {checked}"
     );
     assert!(
-        violations.is_empty(),
-        "检测到未显式设置 `.auto_shrink(...)` 的 `ScrollArea`（全宽滚轮响应护栏）：\n{}",
-        violations.join("\n")
+        audit.scroll.is_empty(),
+        "请在每个 ScrollArea 自身的构造链显式设置 .auto_shrink(...)：\n{}",
+        audit.scroll.join("\n")
     );
 }
 
@@ -2485,42 +2406,7 @@ fn ui_modules_must_not_call_bare_value_display() {
     );
 }
 
-/// 检出生产代码中绕过 `ui_kit` 的裸输入框构造（`TextEdit::singleline` / `TextEdit::multiline`
-/// 与 `ui.text_edit_singleline(` / `ui.text_edit_multiline(`，支持跨行写法；
-/// 仅读写光标状态的 `TextEdit::load_state` / `TextEdit::store_state` 不误报）。
-fn find_bare_text_edit_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
-    let tokens = &parsed.tokens;
-    let mut hits = Vec::new();
-    for i in 0..tokens.len() {
-        // Pattern 1: `[egui::]TextEdit::singleline` / `TextEdit::multiline`
-        if i + 2 < tokens.len()
-            && tokens[i].kind == TokenKind::Ident("TextEdit")
-            && tokens[i + 1].kind == TokenKind::ColonColon
-            && let TokenKind::Ident(ctor @ ("singleline" | "multiline")) = tokens[i + 2].kind
-        {
-            hits.push(Hit {
-                line: tokens[i].line,
-                end_line: tokens[i + 2].line,
-                detail: format!("TextEdit::{ctor}"),
-            });
-            continue;
-        }
-        // Pattern 2: `.text_edit_singleline(` / `.text_edit_multiline(`
-        if i + 2 < tokens.len()
-            && tokens[i].kind == TokenKind::Dot
-            && let TokenKind::Ident(method @ ("text_edit_singleline" | "text_edit_multiline")) =
-                tokens[i + 1].kind
-            && tokens[i + 2].kind == TokenKind::Open(Delim::Paren)
-        {
-            hits.push(Hit {
-                line: tokens[i + 1].line,
-                end_line: tokens[i + 2].line,
-                detail: format!(".{method}("),
-            });
-        }
-    }
-    hits
-}
+use ui_components::find_bare_text_edit_hits;
 
 /// AI 草稿编辑器与普通输入框须共用按控件 ID 隔离的 IME 状态。
 /// 键盘事件的行为另由 ai_composer_menu_owns_enter_tab_and_escape_without_sending 验证。
@@ -2538,42 +2424,8 @@ fn ai_composer_must_share_text_edit_input_guards() {
 
 #[test]
 fn bare_text_edit_must_use_ui_kit() {
-    let root = repo_root();
-    let app_src = root.join("crates/app/src");
-    let mut files = Vec::new();
-    collect_rs_files(&app_src, &mut files);
-    assert!(
-        !files.is_empty(),
-        "expected Rust sources under {}",
-        app_src.display()
-    );
-
-    let mut observed = Vec::new();
-    for path in files {
-        let rel = rel_posix(&root, &path);
-        if is_test_only_file(&rel) || rel == "crates/app/src/ui_kit.rs" {
-            continue;
-        }
-        let content = fs::read_to_string(&path).expect("read app rs file");
-        if !content.contains("TextEdit") && !content.contains("text_edit_") {
-            continue;
-        }
-        let parsed = parse_production_source(&content);
-        let hits = find_bare_text_edit_hits(&parsed);
-        if !hits.is_empty() {
-            observed.push(FileHits {
-                rel,
-                entries: hits
-                    .into_iter()
-                    .map(|h| {
-                        let snip = parsed.snippet(h.line).to_owned();
-                        (h.line, h.detail, snip)
-                    })
-                    .collect(),
-            });
-        }
-    }
-
+    assert!(BARE_TEXT_EDIT_BASELINE.is_empty(), "裸输入框已清零，禁止恢复基线额度");
+    let observed = &ui_components::audit().text;
     for migrated in [
         "crates/app/src/ai_agent.rs",
         "crates/app/src/app_dialogs/data.rs",
@@ -2608,7 +2460,7 @@ fn bare_text_edit_must_use_ui_kit() {
         );
     }
 
-    enforce_ratchet("bare_text_edit_must_use_ui_kit", BARE_TEXT_EDIT_BASELINE, &observed);
+    enforce_ratchet("bare_text_edit_must_use_ui_kit", BARE_TEXT_EDIT_BASELINE, observed);
 }
 
 /// 检测生产代码中回流的分散画布焦点字段或分散右侧栏开关字段（字段访问 / 结构体字段声明 / 结构体字面量）。

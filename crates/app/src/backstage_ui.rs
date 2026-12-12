@@ -1431,15 +1431,12 @@ pub(crate) fn show_options_dialog(
                     {
                         prefs_dirty = true;
                     }
-                    if ui
-                        .add_enabled(
-                            opts.has_wb_path,
-                            egui::Button::new(pick(
-                                "查看当前工作簿版本历史…",
-                                "View Version History for Current Workbook…",
-                            )),
-                        )
-                        .clicked()
+                    if ui.add_enabled_ui(opts.has_wb_path, |ui| {
+                        ui_kit::compact_button(ui, pick(
+                            "查看当前工作簿版本历史…",
+                            "View Version History for Current Workbook…",
+                        ))
+                    }).inner.clicked()
                     {
                         do_open_history = true;
                     }
@@ -1589,7 +1586,7 @@ pub(crate) fn show_options_dialog(
                                 .size(11.0)
                                 .color(pal.text_weak),
                             );
-                            if ui.small_button(pick("恢复提醒", "Resume Reminders")).clicked() {
+                            if ui_kit::small_action(ui, pick("恢复提醒", "Resume Reminders")).clicked() {
                                 opts.prefs.update_snoozed_version.clear();
                                 opts.prefs.update_snoozed_until = 0;
                                 prefs_dirty = true;

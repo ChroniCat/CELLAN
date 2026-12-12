@@ -274,10 +274,8 @@ pub(crate) fn account_window(
                     profile_draft,
                     tr("输入显示名称", "Enter display name"),
                 );
+                save = ui_kit::text_edit_enter_submitted(ui, &resp);
                 ui_kit::autofocus(ui, &resp);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    save = true;
-                }
             });
             if !profile_msg.is_empty() {
                 ui.add_space(8.0);
@@ -335,11 +333,7 @@ pub(crate) fn account_window(
                 },
             );
         });
-    let save_draft = if save {
-        Some(profile_draft.clone())
-    } else {
-        None
-    };
+    let save_draft = (open && !about && save).then(|| profile_draft.clone());
     if about {
         *profile_open = false;
         *about_open = true;
@@ -924,43 +918,14 @@ pub(crate) fn delete_sheet_confirm_window(
                 if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     choice = Some(DeleteSheetConfirmChoice::Cancel);
                 }
-                let del_resp = ui
-                    .scope(|ui| {
-                        ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
-                        let w = &mut ui.visuals_mut().widgets;
-                        let bg_idle = pal.err_fg;
-                        let bg_hov = ui_kit::lerp_color(pal.err_fg, pal.text, 0.14);
-                        let bg_act = ui_kit::lerp_color(pal.err_fg, pal.text, 0.24);
-                        w.inactive.weak_bg_fill = bg_idle;
-                        w.inactive.bg_fill = bg_idle;
-                        w.inactive.bg_stroke = Stroke::NONE;
-                        w.hovered.weak_bg_fill = bg_hov;
-                        w.hovered.bg_fill = bg_hov;
-                        w.hovered.bg_stroke = Stroke::NONE;
-                        w.active.weak_bg_fill = bg_act;
-                        w.active.bg_fill = bg_act;
-                        w.active.bg_stroke = Stroke::NONE;
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(tr("确认删除", "Delete Sheet"))
-                                    .font(ui_kit::medium_in(ctx, 12.0))
-                                    .color(pal.on_err()),
-                            )
-                            .corner_radius(6.0)
-                            .min_size(Vec2::new(if en { 104.0_f32 } else { 92.0_f32 }, 32.0)),
-                        )
-                    })
-                    .inner;
-                if del_resp.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                ui_kit::focus_ring(ui, &del_resp, del_resp.rect, 6.0);
-                if del_resp.clicked() {
+                if ui_kit::danger_button(ui, tr("确认删除", "Delete Sheet"), true).clicked()
+                    && choice.is_none()
+                {
                     choice = Some(DeleteSheetConfirmChoice::ConfirmDelete);
                 }
             });
         });
-    if !open && choice.is_none() {
+    if !open {
         choice = Some(DeleteSheetConfirmChoice::Cancel);
     }
     choice
@@ -1029,13 +994,13 @@ pub(crate) fn name_onboarding_window(
                         "Enter your name or nickname (e.g., Alex, Jordan)",
                     ),
                 );
-                ui_kit::autofocus(ui, &resp);
                 if resp.changed() {
                     dlg.error.clear();
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if ui_kit::text_edit_enter_submitted(ui, &resp) {
                     choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
                 }
+                ui_kit::autofocus(ui, &resp);
             });
             if !dlg.error.is_empty() {
                 ui.add_space(8.0);
@@ -1053,7 +1018,7 @@ pub(crate) fn name_onboarding_window(
                 }
             });
         });
-    if !open && choice.is_none() {
+    if !open {
         choice = Some(NameOnboardingChoice::Cancel);
     }
     choice

@@ -439,7 +439,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
             if active {
                 label = label.font(ui_kit::medium_in(ui.ctx(), 12.0)).color(popup_ink);
             }
-            if ui.selectable_label(active, label).clicked() {
+            if ui_kit::selectable_item(ui, active, label).clicked() {
                 select_tab(app, i, false);
                 ui.memory_mut(|m| m.close_popup());
             }
@@ -2938,12 +2938,11 @@ fn edit(
             "RoomPassword" => &mut app.doc.collab.room_password,
             _ => return,
         };
-        let resp = ui.add(
-            egui::TextEdit::singleline(buf)
-                .hint_text(crate::i18n::tr_ribbon_tip(hint))
-                .desired_width(width)
-                .password(password),
-        );
+        let resp = ui_kit::EditField::new(ui.next_auto_id())
+            .masked(password)
+            .show(ui, buf, |edit| {
+                edit.hint_text(crate::i18n::tr_ribbon_tip(hint)).desired_width(width)
+            });
         let _ = attach_lazy_tip(resp, st.tip.as_deref(), c);
     });
 }
@@ -4030,14 +4029,15 @@ fn font_combo_with_host(
         cur.font.as_str()
     };
     let focused = ui.memory(|m| m.has_focus(fid));
-    let lost;
     let arrow_pos;
     let mut arrow_clicked = false;
     let font_menu_open;
     let enter_pick: Option<String>;
     {
         let (font_buf, font_menu, size_menu) = host.compact_font_combo_state_mut();
-        if !focused && font_buf.as_str() != shown_font {
+        if !focused && !ui_kit::text_edit_context_menu_open(ui.ctx(), fid)
+            && font_buf.as_str() != shown_font
+        {
             font_buf.clear();
             font_buf.push_str(shown_font);
         }
@@ -4076,14 +4076,9 @@ fn font_combo_with_host(
                 .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        let mut fr = child.add_sized(
-            Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(font_buf)
-                .id(fid)
-                .frame(false)
-                // 空字体时不再用灰色 hint（Excel 框里永远是具体的字体名）
-                .hint_text(""),
-        );
+        let mut fr = ui_kit::EditField::new(fid)
+            .sized(Vec2::new(text_rect.width(), 20.0))
+            .show(&mut child, font_buf, |edit| edit.frame(false));
         if fr.hovered() || fr.contains_pointer() {
             fr = fr.on_hover_text(crate::i18n::pick(
                 "字体名，回车应用",
@@ -4099,7 +4094,6 @@ fn font_combo_with_host(
                 crate::theme::palette().text,
             );
         }
-        lost = fr.lost_focus();
         // UI-24.2：输入框在 UIA 里要有名字，否则读屏只念「编辑 思源黑体」
         if rc.a11y {
             let _ = ui.ctx().accesskit_node_builder(fid, |node| {
@@ -4118,7 +4112,7 @@ fn font_combo_with_host(
             *font_menu = !*font_menu;
             *size_menu = false;
         }
-        enter_pick = if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        enter_pick = if ui_kit::text_edit_enter_submitted(ui, &fr) {
             Some(font_buf.trim().to_string())
         } else {
             None
@@ -4160,7 +4154,7 @@ fn font_combo_with_host(
                                     }
                                     _ => preview,
                                 };
-                                if ui.selectable_label(cur.font == *name, preview).clicked() {
+                                if ui_kit::selectable_item(ui, cur.font == *name, preview).clicked() {
                                     pick = Some(name.to_string());
                                     close = true;
                                 }
@@ -4197,14 +4191,13 @@ fn size_combo_with_host(
     let cur = rc.cur;
     ui.spacing_mut().interact_size.y = 21.0;
     let sid = egui::Id::new("size_edit");
-    let lost;
     let arrow_pos;
     let mut arrow_clicked = false;
     let size_menu_open;
     let enter_pick: Option<f32>;
     {
         let (size_buf, size_menu, font_menu) = host.compact_size_combo_state_mut();
-        if !ui.memory(|m| m.has_focus(sid)) {
+        if !ui.memory(|m| m.has_focus(sid)) && !ui_kit::text_edit_context_menu_open(ui.ctx(), sid) {
             let want_i = cur.size.round() as i32;
             if size_buf.parse::<i32>().ok() != Some(want_i) {
                 size_buf.clear();
@@ -4247,19 +4240,15 @@ fn size_combo_with_host(
                 .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        let mut sr = child.add_sized(
-            Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(size_buf)
-                .id(sid)
-                .frame(false),
-        );
+        let mut sr = ui_kit::EditField::new(sid)
+            .sized(Vec2::new(text_rect.width(), 20.0))
+            .show(&mut child, size_buf, |edit| edit.frame(false));
         if sr.hovered() || sr.contains_pointer() {
             sr = sr.on_hover_text(crate::i18n::pick(
                 "字号（磅），回车应用",
                 "Font size (pt), press Enter to apply",
             ));
         }
-        lost = sr.lost_focus();
         if rc.a11y {
             let _ = ui.ctx().accesskit_node_builder(sid, |node| {
                 node.set_label(crate::i18n::pick("字号", "Font Size").to_string());
@@ -4277,7 +4266,7 @@ fn size_combo_with_host(
             *size_menu = !*size_menu;
             *font_menu = false;
         }
-        enter_pick = if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        enter_pick = if ui_kit::text_edit_enter_submitted(ui, &sr) {
             size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 72.0))
         } else {
             None
@@ -4308,9 +4297,7 @@ fn size_combo_with_host(
                                 9.0f32, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0,
                                 36.0, 48.0, 72.0,
                             ] {
-                                if ui
-                                    .selectable_label(
-                                        (cur.size - size).abs() < 0.01,
+                                if ui_kit::selectable_item(ui, (cur.size - size).abs() < 0.01,
                                         format!("{size:.0}"),
                                     )
                                     .clicked()
