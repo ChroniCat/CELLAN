@@ -34,6 +34,7 @@ pub(super) enum ImgTexState {
 pub(super) struct ImgCache {
     entries: HashMap<String, Option<egui::TextureHandle>>,
     entry_bytes: HashMap<String, usize>,
+    entry_docs: HashMap<String, Vec<u64>>,
     bytes_used: usize,
     lru: std::collections::VecDeque<String>,
     in_flight: std::collections::HashSet<String>,
@@ -145,6 +146,7 @@ impl ImgCache {
             {
                 if let Some(evict) = self.lru.pop_front() {
                     self.entries.remove(&evict);
+                    self.entry_docs.remove(&evict);
                     if let Some(b) = self.entry_bytes.remove(&evict) {
                         self.bytes_used = self.bytes_used.saturating_sub(b);
                     }
@@ -159,6 +161,44 @@ impl ImgCache {
         self.entries.insert(key, tex);
     }
 
+    fn tag_doc(&mut self, key: &str, doc_uid: u64) {
+        let docs = self.entry_docs.entry(key.to_owned()).or_default();
+        if !docs.contains(&doc_uid) {
+            docs.push(doc_uid);
+        }
+    }
+
+    /// Evict cached GPU textures and in-flight decode records exclusively owned by a closed
+    /// workbook tab so closed documents do not retain up to 192 MiB of VRAM/RAM until LRU fills.
+    pub(super) fn forget_document(&mut self, doc_uid: u64) {
+        if self.entry_docs.is_empty() {
+            return;
+        }
+        let mut evicted: Vec<String> = Vec::new();
+        self.entry_docs.retain(|key, docs| {
+            docs.retain(|&id| id != doc_uid);
+            if docs.is_empty() {
+                evicted.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if evicted.is_empty() {
+            return;
+        }
+        let evict_set: std::collections::HashSet<&str> =
+            evicted.iter().map(String::as_str).collect();
+        self.lru.retain(|k| !evict_set.contains(k.as_str()));
+        for key in &evicted {
+            self.entries.remove(key);
+            self.in_flight.remove(key);
+            if let Some(b) = self.entry_bytes.remove(key) {
+                self.bytes_used = self.bytes_used.saturating_sub(b);
+            }
+        }
+    }
+
     pub(super) fn poll(&mut self, ctx: &egui::Context) {
         if self.in_flight.is_empty() {
             return;
@@ -170,7 +210,10 @@ impl ImgCache {
             }
         }
         for (key, img) in ready {
-            self.in_flight.remove(&key);
+            if !self.in_flight.remove(&key) {
+                // Document was closed while decoding in background; drop decoded pixels immediately.
+                continue;
+            }
             let tex = img.map(|color| {
                 ctx.load_texture(key.clone(), color, egui::TextureOptions::LINEAR)
             });
@@ -180,6 +223,7 @@ impl ImgCache {
 
     fn get_or_request_part(
         &mut self,
+        doc_uid: u64,
         key: &str,
         wb_path: Option<&std::path::Path>,
         part: &str,
@@ -187,6 +231,7 @@ impl ImgCache {
         sync_now: bool,
         ctx: &egui::Context,
     ) -> ImgTexState {
+        self.tag_doc(key, doc_uid);
         if let Some(v) = self.entries.get(key).cloned() {
             self.touch_lru(key);
             return match v {
@@ -223,12 +268,14 @@ impl ImgCache {
 
     fn get_or_request_mem(
         &mut self,
+        doc_uid: u64,
         key: &str,
         bytes: &std::sync::Arc<Vec<u8>>,
         max_dim: u32,
         sync_now: bool,
         ctx: &egui::Context,
     ) -> ImgTexState {
+        self.tag_doc(key, doc_uid);
         if let Some(v) = self.entries.get(key).cloned() {
             self.touch_lru(key);
             return match v {
@@ -268,9 +315,10 @@ impl SheetApp {
         sync_now: bool,
         ctx: &egui::Context,
     ) -> ImgTexState {
+        let doc_uid = self.doc_uid;
         let path = self.wb.path.clone();
         self.caches.img_cache
-            .get_or_request_part(key, path.as_deref(), part, max_dim, sync_now, ctx)
+            .get_or_request_part(doc_uid, key, path.as_deref(), part, max_dim, sync_now, ctx)
     }
 
     /// 内存字节的图片纹理（新插入、尚未保存；多线程按需降采样 + 显存预算 LRU）
@@ -282,8 +330,9 @@ impl SheetApp {
         sync_now: bool,
         ctx: &egui::Context,
     ) -> ImgTexState {
+        let doc_uid = self.doc_uid;
         self.caches.img_cache
-            .get_or_request_mem(key, bytes, max_dim, sync_now, ctx)
+            .get_or_request_mem(doc_uid, key, bytes, max_dim, sync_now, ctx)
     }
 }
 
@@ -312,5 +361,37 @@ mod img_cache_tests {
         assert!(cache.entries.contains_key("k12"));
         assert!(!cache.entries.contains_key("k13"));
         assert!(cache.entries.contains_key("k_extra"));
+    }
+
+    #[test]
+    fn img_cache_forget_document_evicts_exclusive_entries_and_preserves_shared() {
+        let mut cache = ImgCache::default();
+        cache.tag_doc("doc1_only", 1);
+        cache.insert_lru("doc1_only".into(), None);
+        cache.entry_bytes.insert("doc1_only".into(), 4096);
+        cache.bytes_used += 4096;
+
+        cache.tag_doc("shared_key", 1);
+        cache.tag_doc("shared_key", 2);
+        cache.insert_lru("shared_key".into(), None);
+        cache.entry_bytes.insert("shared_key".into(), 2048);
+        cache.bytes_used += 2048;
+
+        cache.tag_doc("doc2_only", 2);
+        cache.insert_lru("doc2_only".into(), None);
+        cache.in_flight.insert("doc1_inflight".into());
+        cache.tag_doc("doc1_inflight", 1);
+
+        cache.forget_document(1);
+        assert!(!cache.entries.contains_key("doc1_only"));
+        assert!(!cache.in_flight.contains("doc1_inflight"));
+        assert!(cache.entries.contains_key("shared_key"));
+        assert!(cache.entries.contains_key("doc2_only"));
+        assert_eq!(cache.bytes_used, 2048);
+
+        cache.forget_document(2);
+        assert!(cache.entries.is_empty());
+        assert!(cache.lru.is_empty());
+        assert_eq!(cache.bytes_used, 0);
     }
 }

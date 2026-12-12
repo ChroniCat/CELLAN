@@ -224,6 +224,14 @@ pub fn log_path(file: &Path) -> PathBuf {
 
 /// 追加一条；日志太大先轮转
 pub fn append(file: &Path, e: &Entry) -> std::io::Result<()> {
+    append_batch(file, std::slice::from_ref(e))
+}
+
+/// 批量追加多条修订日志（单次 open/write/close，保留 ROTATE_BYTES 轮转语义与严格 FIFO 顺序）。
+pub fn append_batch(file: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let dir = dir_for(file);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("revisions.jsonl");
@@ -232,10 +240,15 @@ pub fn append(file: &Path, e: &Entry) -> std::io::Result<()> {
             let _ = std::fs::rename(&path, dir.join("revisions.1.jsonl"));
         }
     }
-    let mut line = serde_json::to_string(e).unwrap_or_default();
-    line.push('\n');
+    let mut buf = String::with_capacity(entries.len().saturating_mul(256));
+    for e in entries {
+        if let Ok(line) = serde_json::to_string(e) {
+            buf.push_str(&line);
+        }
+        buf.push('\n');
+    }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(line.as_bytes())
+    f.write_all(buf.as_bytes())
 }
 
 /// 读最后 `limit` 条（新的在后）
@@ -272,6 +285,14 @@ pub fn audit_log_path(doc: &Path) -> PathBuf {
 
 /// 追加一条结构化审计记录到持久化日志（超过上限自动轮转）
 pub fn append_audit(doc: &Path, entry: &Entry) -> std::io::Result<()> {
+    append_audit_batch(doc, std::slice::from_ref(entry))
+}
+
+/// 批量追加结构化审计记录（单次 open/write/close，保留 ROTATE_BYTES 轮转语义与严格 FIFO 顺序）。
+pub fn append_audit_batch(doc: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let p = audit_log_path(doc);
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
@@ -283,9 +304,14 @@ pub fn append_audit(doc: &Path, entry: &Entry) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&old);
         let _ = std::fs::rename(&p, &old);
     }
-    let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+    let mut buf = String::with_capacity(entries.len().saturating_mul(256));
+    for entry in entries {
+        let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+        buf.push_str(&line);
+        buf.push('\n');
+    }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
-    writeln!(f, "{line}")
+    f.write_all(buf.as_bytes())
 }
 
 /// 读取最近 N 条持久化审计记录
@@ -455,5 +481,25 @@ mod tests {
         }
         assert_eq!(e.range(), "B1:C2");
         assert!(e.delta_text().contains("2 格"));
+    }
+
+    #[test]
+    fn append_batch_and_audit_batch_preserve_order_and_rotation() {
+        let f = tmp("batch-order");
+        let entries: Vec<Entry> = (0..6u32)
+            .map(|i| Entry::new("张三", 1, &format!("op-{i}"), "Sheet1"))
+            .collect();
+        append_batch(&f, &entries[..3]).unwrap();
+        append_batch(&f, &entries[3..]).unwrap();
+        let got = load(&f, 100);
+        let labels: Vec<&str> = got.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["op-0", "op-1", "op-2", "op-3", "op-4", "op-5"]);
+
+        let f_audit = tmp("batch-audit");
+        append_audit_batch(&f_audit, &entries[..4]).unwrap();
+        append_audit_batch(&f_audit, &entries[4..]).unwrap();
+        let got_audit = load_audit(&f_audit, 100);
+        let a_labels: Vec<&str> = got_audit.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(a_labels, ["op-0", "op-1", "op-2", "op-3", "op-4", "op-5"]);
     }
 }

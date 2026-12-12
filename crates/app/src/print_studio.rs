@@ -871,21 +871,21 @@ impl SheetApp {
     fn export_workbook_pdf_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
         let en = crate::i18n::is_en();
         let path = target.path();
+        let async_eligible = !cfg!(test)
+            && std::env::var_os("SC_EXPORT_PDF").is_none()
+            && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
+        if async_eligible {
+            let snapshot = self.wb.clone();
+            self.status = if en {
+                format!("Exporting workbook PDF {} in background…", path.display())
+            } else {
+                format!("正在后台导出整簿 PDF {}…", path.display())
+            };
+            self.tasks.start_workbook_pdf_export_async(snapshot, target);
+            return;
+        }
         match build_pdf_font_pack() {
             Ok(pack) => {
-                let async_eligible = !cfg!(test)
-                    && std::env::var_os("SC_EXPORT_PDF").is_none()
-                    && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
-                if async_eligible {
-                    let snapshot = self.wb.clone();
-                    self.status = if en {
-                        format!("Exporting workbook PDF {} in background…", path.display())
-                    } else {
-                        format!("正在后台导出整簿 PDF {}…", path.display())
-                    };
-                    self.tasks.start_workbook_pdf_export(snapshot, target, pack);
-                    return;
-                }
                 match target.write_export(|stage| sheetcore::print::export_workbook_pdf_with_pack(
                     &self.wb,
                     stage,
@@ -983,6 +983,19 @@ impl SheetApp {
             }
             Some(list)
         };
+        let async_eligible = !cfg!(test)
+            && std::env::var_os("SC_EXPORT_PDF").is_none()
+            && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
+        if async_eligible {
+            self.status = if en {
+                format!("Exporting PDF {} in background…", path.display())
+            } else {
+                format!("正在后台导出 PDF {}…", path.display())
+            };
+            self.tasks
+                .start_pdf_export_async(wb_snap, si, target, indices);
+            return;
+        }
         let pack = match build_pdf_font_pack() {
             Ok(p) => p,
             Err(e) => {
@@ -994,19 +1007,6 @@ impl SheetApp {
                 return;
             }
         };
-        let async_eligible = !cfg!(test)
-            && std::env::var_os("SC_EXPORT_PDF").is_none()
-            && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
-        if async_eligible {
-            self.status = if en {
-                format!("Exporting PDF {} in background…", path.display())
-            } else {
-                format!("正在后台导出 PDF {}…", path.display())
-            };
-            self.tasks
-                .start_pdf_export_pack(wb_snap, si, target, pack, indices);
-            return;
-        }
         match target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
             &wb_snap,
             si,

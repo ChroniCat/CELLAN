@@ -136,6 +136,14 @@ pub enum NetEvent {
         items: Vec<(usize, u32, u32, sheetcore::style::CellStyle)>,
         snapshot: bool,
     },
+    /// 大批量远端调色板格式变更（保留紧凑 `(row, col, palette_idx)` 避免主/读线程按格展开克隆 `CellStyle`）
+    StylePalette {
+        site: u32,
+        sheet: usize,
+        palette: Vec<sheetcore::style::CellStyle>,
+        items: Vec<(u32, u32, u16)>,
+        snapshot: bool,
+    },
     /// 远端整行/整列默认样式变更
     AxisStyles {
         site: u32,
@@ -286,6 +294,7 @@ impl NetEvent {
         match self {
             Self::Ops(ops) => ops.len() as u64,
             Self::Styles { items, .. } | Self::ConfirmedStyles(items) => items.len() as u64,
+            Self::StylePalette { items, .. } => items.len() as u64,
             Self::Sorted(_) | Self::CommittedSortStyles(_) | Self::LocalSortRepair(_)
             | Self::CellShiftCommitted { .. } | Self::RoomTxCommitted { .. }
             | Self::PivotSyncCommitted { .. } | Self::Structural { .. }
@@ -539,16 +548,37 @@ fn m5_audit_dropped_peer_flush_marker_reports_disconnect() {
     assert!(state.disconnected.load(Ordering::Acquire));
 }
 
+/// Per-peer outbound high-priority live frame queue cap. A stalled/blackholed peer hitting
+/// this ceiling is disconnected immediately instead of accumulating unbounded frames in host RAM.
+const LIVE_FRAME_CHANNEL_CAP: usize = 2048;
+
+/// Large `Msg::StylePaletteOp` batches above this size skip per-cell `CellStyle::clone()`
+/// expansion and flow directly into `NetEvent::StylePalette` for `O(palette.len())` interning.
+const STYLE_PALETTE_EVENT_THRESHOLD: usize = 1024;
+
 #[derive(Clone)]
 struct LiveSender {
-    tx: Sender<LiveFrame>,
+    tx: std::sync::mpsc::SyncSender<LiveFrame>,
     compact_v3: Arc<AtomicBool>,
     palette_styles: Arc<AtomicBool>,
     low_prio_update: LowPrioUpdateQueue,
+    peer_stream: Option<Arc<TcpStream>>,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl LiveSender {
-    fn new(tx: Sender<LiveFrame>, compact_v3: Arc<AtomicBool>) -> (Self, LowPrioUpdateQueue) {
+    fn new(
+        tx: std::sync::mpsc::SyncSender<LiveFrame>,
+        compact_v3: Arc<AtomicBool>,
+    ) -> (Self, LowPrioUpdateQueue) {
+        Self::with_stream(tx, compact_v3, None)
+    }
+
+    fn with_stream(
+        tx: std::sync::mpsc::SyncSender<LiveFrame>,
+        compact_v3: Arc<AtomicBool>,
+        peer_stream: Option<Arc<TcpStream>>,
+    ) -> (Self, LowPrioUpdateQueue) {
         let q: LowPrioUpdateQueue = Arc::new((
             Mutex::new((std::collections::VecDeque::with_capacity(LOW_PRIO_UPDATE_CAP), false)),
             std::sync::Condvar::new(),
@@ -559,6 +589,8 @@ impl LiveSender {
                 compact_v3,
                 palette_styles: Arc::new(AtomicBool::new(false)),
                 low_prio_update: q.clone(),
+                peer_stream,
+                overflowed: Arc::new(AtomicBool::new(false)),
             },
             q,
         )
@@ -569,16 +601,40 @@ impl LiveSender {
         self.compact_v3.load(Ordering::Acquire)
     }
 
+    fn try_push(&self, frame: LiveFrame) -> Result<(), ()> {
+        match self.tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                if !self.overflowed.swap(true, Ordering::AcqRel) {
+                    if let Some(stream) = &self.peer_stream {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    let (lock, cvar) = &*self.low_prio_update;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.1 = true;
+                    g.0.clear();
+                    cvar.notify_all();
+                }
+                Err(())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(()),
+        }
+    }
+
     fn send(&self, line: String) -> Result<(), ()> {
-        self.tx.send(LiveFrame::Line(line)).map_err(|_| ())
+        self.try_push(LiveFrame::Line(line))
     }
 
     fn send_compact(&self, raw: Vec<u8>) -> Result<(), ()> {
-        self.tx.send(LiveFrame::Compact(raw)).map_err(|_| ())
+        self.try_push(LiveFrame::Compact(raw))
     }
 
     fn send_prepared(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
-        self.tx.send(LiveFrame::Prepared(payload)).map_err(|_| ())
+        self.try_push(LiveFrame::Prepared(payload))
+    }
+
+    fn send_frame(&self, frame: LiveFrame) -> Result<(), ()> {
+        self.try_push(frame)
     }
 
     /// 低优先级投递 P2P 自更新分片：队列上限 `LOW_PRIO_UPDATE_CAP` 背压限流，且写线程始终优先排空实时协作帧。
@@ -593,7 +649,11 @@ impl LiveSender {
         }
         guard.0.push_back(payload);
         drop(guard);
-        self.tx.send(LiveFrame::PumpUpdate).map_err(|_| ())
+        // Best-effort wake: if high-priority queue is already full, writer drains low_prio_q after it empties.
+        match self.tx.try_send(LiveFrame::PumpUpdate) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(()),
+        }
     }
 }
 
@@ -1500,7 +1560,24 @@ impl StructureProgress {
 type SeqKey = (usize, u32, u32);
 type SeqMap = immutable_chunkmap::map::MapM<SeqKey, u64>;
 type AxisSeqTable = HashMap<usize, BTreeMap<u32, (Option<sheetcore::style::CellStyle>, u64)>>;
-type MergeWatermarkLog = Vec<(u64, usize, u32, u32, u32, u32, bool)>;
+const MAX_WATERMARK_META_LOG: usize = 10_000;
+type MergeWatermarkLog = std::collections::VecDeque<(u64, usize, u32, u32, u32, u32, bool)>;
+type SheetMetaWatermarkLog = std::collections::VecDeque<(u64, usize, sheetcore::sync::SheetMetaKind)>;
+
+/// O(log N) binary partition point over a `VecDeque`'s two contiguous ring slices.
+#[inline]
+fn deque_partition_point<T>(
+    d: &std::collections::VecDeque<T>,
+    pred: impl Fn(&T) -> bool,
+) -> usize {
+    let (a, b) = d.as_slices();
+    let pa = a.partition_point(&pred);
+    if pa < a.len() {
+        pa
+    } else {
+        a.len() + b.partition_point(&pred)
+    }
+}
 
 const SEQ_LOG_CHUNK_SIZE: usize = 1024;
 
@@ -1721,7 +1798,7 @@ struct HostWatermark {
     merges: Arc<MergeWatermarkLog>,
     /// 带单调水位序号的工作表元数据日志（批注、行高列宽、隐藏、冻结、超链接、筛选、工作表标签），
     /// 供水位增量重连精确补发断线期间的 `SheetMetaOp`。
-    sheet_meta: Arc<Vec<(u64, usize, sheetcore::sync::SheetMetaKind)>>,
+    sheet_meta: Arc<SheetMetaWatermarkLog>,
     meta_floor_seq: u64,
     /// 最近几次保存原文件的 `(file_sha256, watermark_seq, structure_revision)` 检查点环，
     /// 使宿主保存后打开共享文件的同事仍可直接走 `O(Δ)` 水位增量入房而非退化为全量快照。
@@ -1742,8 +1819,8 @@ impl Default for HostWatermark {
             axis_rows: Arc::new(HashMap::new()),
             axis_cols: Arc::new(HashMap::new()),
             cached_axis: None,
-            merges: Arc::new(Vec::new()),
-            sheet_meta: Arc::new(Vec::new()),
+            merges: Arc::new(std::collections::VecDeque::new()),
+            sheet_meta: Arc::new(std::collections::VecDeque::new()),
             meta_floor_seq: 0,
             checkpoints: Arc::new(std::collections::VecDeque::new()),
         }
@@ -1932,19 +2009,25 @@ impl HostWatermark {
 
     fn record_merge(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) -> u64 {
         let seq = self.bump();
-        Arc::make_mut(&mut self.merges)
-            .push((seq, sheet, rect.0, rect.1, rect.2, rect.3, on));
+        let log = Arc::make_mut(&mut self.merges);
+        if log.len() >= MAX_WATERMARK_META_LOG
+            && let Some(evicted) = log.pop_front()
+        {
+            self.meta_floor_seq = self.meta_floor_seq.max(evicted.0);
+        }
+        log.push_back((seq, sheet, rect.0, rect.1, rect.2, rect.3, on));
         seq
     }
 
     fn record_sheet_meta(&mut self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> u64 {
         let seq = self.bump();
         let log = Arc::make_mut(&mut self.sheet_meta);
-        if log.len() >= 10_000 {
-            let evicted = log.remove(0);
+        if log.len() >= MAX_WATERMARK_META_LOG
+            && let Some(evicted) = log.pop_front()
+        {
             self.meta_floor_seq = self.meta_floor_seq.max(evicted.0);
         }
-        log.push((seq, sheet, kind));
+        log.push_back((seq, sheet, kind));
         seq
     }
 
@@ -2007,16 +2090,16 @@ impl HostWatermark {
         }
         if !self.merges.is_empty() {
             let merges = Arc::make_mut(&mut self.merges);
-            let mut next = Vec::with_capacity(merges.len());
+            let mut next = std::collections::VecDeque::with_capacity(merges.len());
             for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
                 if msh == sheet {
                     if let Some((nr1, nc1, nr2, nc2)) =
                         shift_structural_merge_rect((r1, c1, r2, c2), op)
                     {
-                        next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                        next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
                     }
                 } else {
-                    next.push((seq, msh, r1, c1, r2, c2, on));
+                    next.push_back((seq, msh, r1, c1, r2, c2, on));
                 }
             }
             *merges = next;
@@ -2050,16 +2133,16 @@ impl HostWatermark {
             }
             if !self.merges.is_empty() {
                 let merges = Arc::make_mut(&mut self.merges);
-                let mut next = Vec::with_capacity(merges.len());
+                let mut next = std::collections::VecDeque::with_capacity(merges.len());
                 for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
                     if msh == sheet {
                         if let Some((nr1, nc1, nr2, nc2)) =
                             shift_structural_merge_rect((r1, c1, r2, c2), op)
                         {
-                            next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                            next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
                         }
                     } else {
-                        next.push((seq, msh, r1, c1, r2, c2, on));
+                        next.push_back((seq, msh, r1, c1, r2, c2, on));
                     }
                 }
                 *merges = next;
@@ -2138,16 +2221,16 @@ impl HostWatermark {
             }
             if !self.merges.is_empty() {
                 let merges = Arc::make_mut(&mut self.merges);
-                let mut next = Vec::with_capacity(merges.len());
+                let mut next = std::collections::VecDeque::with_capacity(merges.len());
                 for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
                     if msh == sheet {
                         if let Some((nr1, nc1, nr2, nc2)) =
                             shift_structural_merge_rect((r1, c1, r2, c2), op)
                         {
-                            next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                            next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
                         }
                     } else {
-                        next.push((seq, msh, r1, c1, r2, c2, on));
+                        next.push_back((seq, msh, r1, c1, r2, c2, on));
                     }
                 }
                 *merges = next;
@@ -2213,7 +2296,7 @@ impl HostWatermark {
         }
         if !self.merges.is_empty() {
             let merges = Arc::make_mut(&mut self.merges);
-            let mut next = Vec::with_capacity(merges.len());
+            let mut next = std::collections::VecDeque::with_capacity(merges.len());
             for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
                 if msh == sheet {
                     if let Some((nr1, nc1, nr2, nc2)) = sheetcore::sync::permute_axis_merge_rect(
@@ -2223,10 +2306,10 @@ impl HostWatermark {
                         n,
                         at,
                     ) {
-                        next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                        next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
                     }
                 } else {
-                    next.push((seq, msh, r1, c1, r2, c2, on));
+                    next.push_back((seq, msh, r1, c1, r2, c2, on));
                 }
             }
             *merges = next;
@@ -2938,38 +3021,48 @@ struct CursorSendState {
     stopped: bool,
 }
 
+const CURSOR_WORKER_IDLE_TTL: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Default)]
 struct CursorSendThrottle {
     inner: Arc<(Mutex<CursorSendState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    spawns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CursorSendThrottle {
     fn send_throttled(&self, cur: Cursor, cmd: &Sender<Cmd>, alive: &Arc<AtomicBool>) {
-        let (lock, _) = &*self.inner;
+        let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.stopped {
             return;
         }
         let now = std::time::Instant::now();
-        if !g.worker_armed
+        if g.pending.is_none()
             && g.last_sent
                 .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_SEND_THROTTLE)
         {
-            // 前缘 0ms 立即发送：首次或间隔 >= 33ms 直接投递，零额外延迟、零辅助线程
+            // 前缘 0ms 立即发送：首次或间隔 >= 33ms 直接投递，零额外延迟、不唤醒辅助线程
             g.last_sent = Some(now);
-            g.pending = None;
             drop(g);
             let _ = cmd.send(Cmd::BroadcastMsg(Msg::CursorMsg(cur)));
             return;
         }
-        // 33ms 窗口内高频连发：合并覆盖单槽 `pending`，尾随定时补发确保不丢最终位置
+        // 33ms 窗口内高频连发：合并覆盖单槽 `pending`，复用常驻空闲退避线程尾随补发最终位置
         g.pending = Some(cur);
-        if !g.worker_armed {
-            g.worker_armed = true;
-            let runner = self.inner.clone();
-            let cmd = cmd.clone();
-            let alive = alive.clone();
-            std::thread::spawn(move || {
+        if g.worker_armed {
+            cvar.notify_one();
+            return;
+        }
+        g.worker_armed = true;
+        #[cfg(test)]
+        self.spawns.fetch_add(1, Ordering::Relaxed);
+        let runner = self.inner.clone();
+        let cmd = cmd.clone();
+        let alive = alive.clone();
+        let _ = std::thread::Builder::new()
+            .name("cellan-cursor-throttle".into())
+            .spawn(move || {
                 let (lock, cvar) = &*runner;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -2977,6 +3070,22 @@ impl CursorSendThrottle {
                         g.pending = None;
                         g.worker_armed = false;
                         return;
+                    }
+                    if g.pending.is_none() {
+                        let (g2, wait_res) = cvar
+                            .wait_timeout(g, CURSOR_WORKER_IDLE_TTL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = g2;
+                        if g.stopped || !alive.load(Ordering::Acquire) {
+                            g.pending = None;
+                            g.worker_armed = false;
+                            return;
+                        }
+                        if g.pending.is_none() && wait_res.timed_out() {
+                            g.worker_armed = false;
+                            return;
+                        }
+                        continue;
                     }
                     let wait_dur = g
                         .last_sent
@@ -2986,13 +3095,14 @@ impl CursorSendThrottle {
                         })
                         .unwrap_or(Duration::ZERO);
                     if !wait_dur.is_zero() {
-                        let (g2, _) = cvar.wait_timeout(g, wait_dur).unwrap();
+                        let (g2, _) = cvar
+                            .wait_timeout(g, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
                         g = g2;
                         continue;
                     }
                     let Some(latest) = g.pending.take() else {
-                        g.worker_armed = false;
-                        return;
+                        continue;
                     };
                     g.last_sent = Some(std::time::Instant::now());
                     drop(g);
@@ -3003,13 +3113,8 @@ impl CursorSendThrottle {
                         return;
                     }
                     g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.pending.is_none() {
-                        g.worker_armed = false;
-                        return;
-                    }
                 }
             });
-        }
     }
 
     fn rename_pending(&self, canonical: &str) {
@@ -8208,11 +8313,11 @@ fn host_initialized(
                         match change {
                             RoomChange::Sort(batch) => {
                                 for peer in &peers {
-                                    let _ = peer.tx.send(LiveFrame::Sort(batch.clone()));
+                                    let _ = peer.send_frame(LiveFrame::Sort(batch.clone()));
                                 }
                             }
                             RoomChange::Correction(correction) => {
-                                for peer in &peers { let _ = peer.tx.send(LiveFrame::Correction(correction.clone())); }
+                                for peer in &peers { let _ = peer.send_frame(LiveFrame::Correction(correction.clone())); }
                             }
                             RoomChange::Cells(ops) => {
                                 let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
@@ -8306,7 +8411,7 @@ fn host_initialized(
                         // their frames to these FIFO queues. Never wait on the dispatcher.
                         let peers = lock_unpoison(&roster).all_senders();
                         for peer in peers {
-                            let _ = peer.tx.send(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
+                            let _ = peer.send_frame(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
                         }
                     }
                     Cmd::Stop => break,
@@ -8572,9 +8677,13 @@ fn host_initialized(
                     let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
                     let output = Arc::new(Mutex::new(HostOutput::new(write_half, sess.fork_sender())));
                     let reader = BufReader::with_capacity(64 * 1024, &*stream);
-                    let (live, rx) = channel::<LiveFrame>();
+                    let (live, rx) = std::sync::mpsc::sync_channel::<LiveFrame>(LIVE_FRAME_CHANNEL_CAP);
                     let peer_compact_flag = Arc::new(AtomicBool::new(false));
-                    let (tx, low_prio_q) = LiveSender::new(live, peer_compact_flag.clone());
+                    let (tx, low_prio_q) = LiveSender::with_stream(
+                        live,
+                        peer_compact_flag.clone(),
+                        Some(Arc::clone(&stream)),
+                    );
                     let (ack_tx, ack_rx) = channel::<(u64,SortResponse)>();
                     let can_sort = Arc::new(AtomicBool::new(false));
                     let write_sort = can_sort.clone();
@@ -8959,14 +9068,13 @@ fn host_initialized(
                                     && resume_watermark <= current_wm
                                     && resume_struct_rev <= struct_rev
                                     && (resume_struct_rev == struct_rev
-                                        || (wm_snapshot
-                                            .merges
-                                            .partition_point(|(s, ..)| *s <= resume_watermark)
-                                            == wm_snapshot.merges.len()
-                                            && wm_snapshot
-                                                .sheet_meta
-                                                .partition_point(|(s, ..)| *s <= resume_watermark)
-                                                == wm_snapshot.sheet_meta.len()));
+                                        || (deque_partition_point(&wm_snapshot.merges, |(s, ..)| {
+                                            *s <= resume_watermark
+                                        }) == wm_snapshot.merges.len()
+                                            && deque_partition_point(
+                                                &wm_snapshot.sheet_meta,
+                                                |(s, ..)| *s <= resume_watermark,
+                                            ) == wm_snapshot.sheet_meta.len()));
                                 let checkpoint_match = (!can_resume && !client_hash.is_empty())
                                     .then(|| wm_snapshot.find_checkpoint(&client_hash))
                                     .flatten();
@@ -8977,14 +9085,14 @@ fn host_initialized(
                                             && cp_wm <= current_wm
                                             && cp_srev <= struct_rev
                                             && (cp_srev == struct_rev
-                                                || (wm_snapshot
-                                                    .merges
-                                                    .partition_point(|(s, ..)| *s <= cp_wm)
-                                                    == wm_snapshot.merges.len()
-                                                    && wm_snapshot
-                                                        .sheet_meta
-                                                        .partition_point(|(s, ..)| *s <= cp_wm)
-                                                        == wm_snapshot.sheet_meta.len()))
+                                                || (deque_partition_point(
+                                                    &wm_snapshot.merges,
+                                                    |(s, ..)| *s <= cp_wm,
+                                                ) == wm_snapshot.merges.len()
+                                                    && deque_partition_point(
+                                                        &wm_snapshot.sheet_meta,
+                                                        |(s, ..)| *s <= cp_wm,
+                                                    ) == wm_snapshot.sheet_meta.len()))
                                     });
                                 let can_legacy_hash_delta = !can_resume
                                     && !can_checkpoint_delta
@@ -9282,11 +9390,12 @@ fn host_initialized(
                                     if !style_ok {
                                         break;
                                     }
-                                    let merge_start = wm_snapshot
-                                        .merges
-                                        .partition_point(|(seq, ..)| *seq <= delta_wm);
+                                    let merge_start = deque_partition_point(
+                                        &wm_snapshot.merges,
+                                        |(seq, ..)| *seq <= delta_wm,
+                                    );
                                     for &(_, msh, r1, c1, r2, c2, on) in
-                                        &wm_snapshot.merges[merge_start..]
+                                        wm_snapshot.merges.iter().skip(merge_start)
                                     {
                                         let _ = tx.send(IntroFrame::Line(
                                             serde_json::to_string(&Msg::MergeOp {
@@ -9302,13 +9411,16 @@ fn host_initialized(
                                             .unwrap(),
                                         ));
                                     }
-                                    let meta_start = wm_snapshot
-                                        .sheet_meta
-                                        .partition_point(|(seq, ..)| *seq <= delta_wm);
+                                    let meta_start = deque_partition_point(
+                                        &wm_snapshot.sheet_meta,
+                                        |(seq, ..)| *seq <= delta_wm,
+                                    );
                                     if meta_start < wm_snapshot.sheet_meta.len() {
                                         let meta_items: Vec<(usize, sheetcore::sync::SheetMetaKind)> =
-                                            wm_snapshot.sheet_meta[meta_start..]
+                                            wm_snapshot
+                                                .sheet_meta
                                                 .iter()
+                                                .skip(meta_start)
                                                 .map(|(_, msh, kind)| (*msh, kind.clone()))
                                                 .collect();
                                         let _ = tx.send(IntroFrame::Line(
@@ -9741,7 +9853,9 @@ fn host_initialized(
                                 if c.site != conn_site {
                                     continue;
                                 }
-                                let _order = lock_unpoison(&room_order);
+                                // Ephemeral presence updates do not participate in cell/structural
+                                // watermark ordering; keep them off the global `room_order` mutex so
+                                // cursor broadcasts never block behind 200k-cell batches or vice versa.
                                 c.site = conn_site;
                                 c.color = (conn_site % 7) as u8;
                                 c.name = lock_unpoison(&roster).name_of(conn_site);
@@ -10005,14 +10119,31 @@ fn host_initialized(
                                     .record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)));
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
-                                let ev: Vec<(usize, u32, u32, sheetcore::style::CellStyle)> = items
-                                    .iter()
-                                    .filter_map(|&(r, c, idx)| {
-                                        palette
-                                            .get(idx as usize)
-                                            .map(|st| (sheet, r, c, st.clone()))
-                                    })
-                                    .collect();
+                                let net_ev = if items.len() > STYLE_PALETTE_EVENT_THRESHOLD {
+                                    // Preserve compact palette representation for large batches:
+                                    // eliminates 200k per-cell `CellStyle::clone()` under `room_order`.
+                                    NetEvent::StylePalette {
+                                        site: conn_site,
+                                        sheet,
+                                        palette: palette.clone(),
+                                        items: items.clone(),
+                                        snapshot: false,
+                                    }
+                                } else {
+                                    let ev: Vec<(usize, u32, u32, sheetcore::style::CellStyle)> = items
+                                        .iter()
+                                        .filter_map(|&(r, c, idx)| {
+                                            palette
+                                                .get(idx as usize)
+                                                .map(|st| (sheet, r, c, st.clone()))
+                                        })
+                                        .collect();
+                                    NetEvent::Styles {
+                                        site: conn_site,
+                                        items: ev,
+                                        snapshot: false,
+                                    }
+                                };
                                 let fwd_msg = Msg::StylePaletteOp {
                                     site: conn_site,
                                     sheet,
@@ -10022,11 +10153,7 @@ fn host_initialized(
                                 };
                                 queue_room_change(&cmd, &roster, exclude, RoomChange::Message(fwd_msg));
                                 emit_room_watermark(&cmd, &roster, seq, struct_rev);
-                                let _ = evt_tx.send(NetEvent::Styles {
-                                    site: conn_site,
-                                    items: ev,
-                                    snapshot: false,
-                                });
+                                let _ = evt_tx.send(net_ev);
                             }
                             Msg::StyleOp { site, sheet, ts, items } => {
                                 let Some(conn_site) = hello_site else { break };
@@ -12391,7 +12518,17 @@ fn join_session(
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
-                            if let Some(decoded) = sheetcore::sync::decode_style_palette(&palette, &items) {
+                            if author != site && items.len() > STYLE_PALETTE_EVENT_THRESHOLD {
+                                if items.iter().all(|&(_, _, idx)| (idx as usize) < palette.len()) {
+                                    let _ = evt_tx.send(NetEvent::StylePalette {
+                                        site: author,
+                                        sheet,
+                                        palette,
+                                        items,
+                                        snapshot: false,
+                                    });
+                                }
+                            } else if let Some(decoded) = sheetcore::sync::decode_style_palette(&palette, &items) {
                                 let items = decoded.into_iter().map(|(r, c, s)| (sheet, r, c, s)).collect();
                                 let event = if author == site {
                                     NetEvent::ConfirmedStyles(items)
@@ -13632,7 +13769,9 @@ mod integrity_tests {
                     }
                     NetEvent::Structural { .. } => panic!("溢出的结构改动不得被接受"),
                     NetEvent::Merge { .. } => panic!("越界合并不得被接受"),
-                    NetEvent::Styles { .. } => panic!("越界样式不得被接受"),
+                    NetEvent::Styles { .. } | NetEvent::StylePalette { .. } => {
+                        panic!("越界样式不得被接受")
+                    }
                     _ => {}
                 }
             }
@@ -16157,9 +16296,9 @@ mod integrity_tests {
         let (s2_srv, _) = listener.accept().unwrap();
         let s1 = Arc::new(s1_srv);
         let s2 = Arc::new(s2_srv);
-        let (ltx1, _lrx1) = channel();
+        let (ltx1, _lrx1) = std::sync::mpsc::sync_channel(LIVE_FRAME_CHANNEL_CAP);
         let (tx1, _) = LiveSender::new(ltx1, Arc::new(AtomicBool::new(false)));
-        let (ltx2, _lrx2) = channel();
+        let (ltx2, _lrx2) = std::sync::mpsc::sync_channel(LIVE_FRAME_CHANNEL_CAP);
         let (tx2, _) = LiveSender::new(ltx2, Arc::new(AtomicBool::new(false)));
 
         let mut roster = RoomRoster::new(1, "Host".into());
@@ -17123,6 +17262,105 @@ mod integrity_tests {
         );
         guest_a.shutdown();
         guest_b.shutdown();
+    }
+
+    #[test]
+    fn live_sender_bounded_overflow_disconnects_slow_peer_without_blocking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server_raw, _) = listener.accept().unwrap();
+        let server = Arc::new(server_raw);
+
+        let (ltx, _lrx) = std::sync::mpsc::sync_channel(2);
+        let (sender, _) = LiveSender::with_stream(
+            ltx,
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::clone(&server)),
+        );
+        assert!(sender.send("frame-1".into()).is_ok());
+        assert!(sender.send("frame-2".into()).is_ok());
+        // Third frame overflows bounded queue immediately without blocking and shuts down the peer socket.
+        assert!(sender.send("frame-3".into()).is_err());
+        assert!(sender.overflowed.load(Ordering::Acquire));
+        let mut buf = [0u8; 8];
+        let n = std::io::Read::read(&mut client, &mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "overflowed peer socket must receive EOF/shutdown");
+    }
+
+    #[test]
+    fn cursor_send_throttle_reuses_worker_across_bursts_and_delivers_trailing_position() {
+        let throttle = CursorSendThrottle::default();
+        let (cmd_tx, cmd_rx) = channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mk = |row| Cursor {
+            site: 2,
+            name: "Peer".into(),
+            color: 1,
+            sheet: 0,
+            row,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        };
+
+        // Burst 1: leading edge sends row=1 immediately, trailing coalesces 2..=5 into row=5.
+        throttle.send_throttled(mk(1), &cmd_tx, &alive);
+        for r in 2..=5 {
+            throttle.send_throttled(mk(r), &cmd_tx, &alive);
+        }
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(50)),
+            Ok(Cmd::BroadcastMsg(Msg::CursorMsg(c))) if c.row == 1
+        ));
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(300)),
+            Ok(Cmd::BroadcastMsg(Msg::CursorMsg(c))) if c.row == 5
+        ));
+        assert_eq!(throttle.spawns.load(Ordering::Relaxed), 1);
+
+        // Wait past throttle window, then run Burst 2: worker must be reused without spawning again.
+        std::thread::sleep(CURSOR_SEND_THROTTLE + Duration::from_millis(15));
+        throttle.send_throttled(mk(10), &cmd_tx, &alive);
+        throttle.send_throttled(mk(11), &cmd_tx, &alive);
+        throttle.send_throttled(mk(12), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(50)),
+            Ok(Cmd::BroadcastMsg(Msg::CursorMsg(c))) if c.row == 10
+        ));
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(300)),
+            Ok(Cmd::BroadcastMsg(Msg::CursorMsg(c))) if c.row == 12
+        ));
+        assert_eq!(
+            throttle.spawns.load(Ordering::Relaxed),
+            1,
+            "second burst within idle TTL must reuse the single parked worker thread"
+        );
+        throttle.shutdown();
+    }
+
+    #[test]
+    fn host_watermark_merges_and_sheet_meta_are_bounded_and_advance_floor_seq() {
+        let mut wm = HostWatermark::default();
+        for i in 0..(MAX_WATERMARK_META_LOG + 25) as u32 {
+            wm.record_merge(0, (i, 0, i, 1), true);
+        }
+        assert_eq!(wm.merges.len(), MAX_WATERMARK_META_LOG);
+        let first_merge_seq = wm.merges.front().unwrap().0;
+        assert!(wm.meta_floor_seq >= first_merge_seq - 1);
+        assert_eq!(
+            deque_partition_point(&wm.merges, |(s, ..)| *s <= first_merge_seq),
+            1
+        );
+
+        for i in 0..(MAX_WATERMARK_META_LOG + 10) as u32 {
+            wm.record_sheet_meta(0, sheetcore::sync::SheetMetaKind::RowHeights(vec![(i, 20.0)]));
+        }
+        assert_eq!(wm.sheet_meta.len(), MAX_WATERMARK_META_LOG);
+        let first_meta_seq = wm.sheet_meta.front().unwrap().0;
+        assert!(wm.meta_floor_seq >= first_meta_seq - 1);
     }
 }
 

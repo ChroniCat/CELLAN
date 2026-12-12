@@ -98,6 +98,17 @@ pub(crate) struct AuditSyncAsyncResult {
     )>,
 }
 
+/// Result returned by an asynchronous crash-recovery audit verification worker so large
+/// recovered workbooks never block the UI thread reading the original `.xlsx` and hashing.
+pub(crate) struct AuditRecoveryAsyncResult {
+    pub doc_uid: u64,
+    pub doc_gen: u64,
+    pub baseline: std::sync::Arc<Workbook>,
+    pub verification: Option<sheetcore::audit::AuditVerification>,
+    pub external_gap_hash: Option<String>,
+    pub rev_count_at_last_save: usize,
+}
+
 /// Snapshot of workbook- and sheet-level formula invariants captured at `OpenMsg::Loaded` so
 /// `OpenMsg::DepsReady` / `OpenMsg::Recalced` only reuse/patch loaded `Deps` when no structural,
 /// defined-name, table, filter/hidden-row, array, or calculation-mode mutation occurred in flight.
@@ -286,6 +297,10 @@ pub(crate) struct DocumentTasks {
     pub audit_verify_rx: Option<Receiver<(u64, u64, Option<sheetcore::audit::AuditVerification>)>>,
     /// Per-document async `AuditSync` verification channel (carried across tab switches with `ParkedDoc`).
     pub audit_sync_rx: Option<Receiver<AuditSyncAsyncResult>>,
+    /// Per-document async crash-recovery audit baseline & verification channel.
+    pub audit_recovery_rx: Option<Receiver<AuditRecoveryAsyncResult>>,
+    /// Per-document async clean-copy `.xlsx` export channel.
+    pub clean_export_rx: Option<Receiver<Result<PathBuf, String>>>,
     /// Per-document async guest audit attestation digest `(doc_uid, doc_id, base_seq, digest)`.
     pub audit_attest_rx: Option<Receiver<(u64, String, u64, [u8; 32])>>,
     /// Workbook/sheet formula invariants captured when `OpenMsg::Loaded` arrives.
@@ -907,6 +922,76 @@ impl DocumentTasks {
             crate::recalc_sched::dispose_large_value(rx);
         }
         true
+    }
+
+    pub fn start_pdf_export_async(
+        &mut self,
+        wb: Workbook,
+        sheet_idx: usize,
+        target: sheetcore::xlsx::SaveTarget,
+        page_indices: Option<Vec<usize>>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.pdf_export = Some(rx);
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
+            let res = match crate::print_studio::build_pdf_font_pack() {
+                Ok(pack) => {
+                    let wb_path = wb.path.clone();
+                    target
+                        .write_export(|stage| {
+                            sheetcore::print::export_pdf_sheet_with_pack(
+                                &wb,
+                                sheet_idx,
+                                stage,
+                                pack,
+                                wb_path.as_deref(),
+                                page_indices.as_deref(),
+                            )
+                        })
+                        .map(|n| (target.path().to_owned(), n))
+                        .map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
+            };
+            crate::recalc_sched::drop_large_workbook_and_collect(wb);
+            let _ = tx.send(res);
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
+        }
+    }
+
+    pub fn start_workbook_pdf_export_async(
+        &mut self,
+        wb: Workbook,
+        target: sheetcore::xlsx::SaveTarget,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.pdf_export = Some(rx);
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
+            let res = match crate::print_studio::build_pdf_font_pack() {
+                Ok(pack) => {
+                    let wb_path = wb.path.clone();
+                    target
+                        .write_export(|stage| {
+                            sheetcore::print::export_workbook_pdf_with_pack(
+                                &wb,
+                                stage,
+                                pack,
+                                wb_path.as_deref(),
+                            )
+                        })
+                        .map(|n| (target.path().to_owned(), n))
+                        .map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
+            };
+            crate::recalc_sched::drop_large_workbook_and_collect(wb);
+            let _ = tx.send(res);
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
+        }
     }
 
     pub fn start_pdf_export_pack(

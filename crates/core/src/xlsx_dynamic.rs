@@ -1,7 +1,9 @@
 //! SpreadsheetML cell metadata distinguishes modern spills from fixed CSE arrays.
 use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
-use std::{collections::HashSet, fs::File};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::fs::File;
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
@@ -15,7 +17,7 @@ pub(super) const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standa
 
 /// Reuse an existing cell metadata record only when it carries dynamic-array
 /// metadata alone. Formatting and unrelated future metadata may vary by producer.
-pub(super) fn editable(zip: &mut zip::ZipArchive<File>) -> Option<u32> {
+pub(super) fn editable<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Option<u32> {
     let rels = super::read_zip_text(zip,RELS).ok()?;
     read_indices(zip,rels.as_bytes(),true).ok()?.into_iter().min()
 }
@@ -95,7 +97,7 @@ fn standalone_dynamic(block: roxmltree::Node<'_, '_>) -> bool {
         matches!(node.attribute("fCollapsed"),None | Some("0" | "false"))
 }
 
-fn read_indices(zip: &mut zip::ZipArchive<File>, rels: &[u8], standalone: bool) -> Result<HashSet<u32>> {
+fn read_indices<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, rels: &[u8], standalone: bool) -> Result<HashSet<u32>> {
     let mut result = HashSet::new();
     let relationships = Document::parse(std::str::from_utf8(rels)?)?;
     let Some(target) = relationships

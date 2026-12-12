@@ -2709,8 +2709,8 @@ struct CellWrite {
 
 // Reconstruct only unambiguous raw XF numbers from the committed style part via the
 // single-pass quick-xml style parser without building a synthetic ZIP or inflating sheets.
-fn committed_style_map(
-    zip: &mut zip::ZipArchive<std::fs::File>,
+fn committed_style_map<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
 ) -> Option<std::sync::Arc<delta::StyleMap>> {
     let parsed = sheets::parse_styles_from_zip(zip).ok()?;
@@ -2762,8 +2762,16 @@ fn committed_style_map(
 
 fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveReceipt> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let book = read_zip_text(&mut zip,"xl/workbook.xml")?;
-    let rels = read_zip_text(&mut zip,"xl/_rels/workbook.xml.rels")?;
+    package_receipt_from_zip(&mut zip, wb, write)
+}
+
+fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &Workbook,
+    write: CellWrite,
+) -> Result<SaveReceipt> {
+    let book = read_zip_text(zip,"xl/workbook.xml")?;
+    let rels = read_zip_text(zip,"xl/_rels/workbook.xml.rels")?;
     let targets = crate::patch::sheet_targets_xml(Some(&book),Some(&rels));
     let rebuilt = std::cell::OnceCell::new();
     let unstyled_map = std::cell::OnceCell::new();
@@ -2774,7 +2782,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
             part: part.clone(),
             source_needs_dom_repair: sheet.source_needs_dom_repair &&
                 (write.used_delta || !(sheet.row_styles_dirty || sheet.col_styles_dirty)),
-            source_cells: SourceCells::capture(&mut zip, part, sheet).map(|mut source| {
+            source_cells: SourceCells::capture(zip, part, sheet).map(|mut source| {
                 if let Some(styles) = &write.styles { styles.attach(&mut source); }
                 else if sheet.source_part.is_none() && sheet.styles.is_empty()
                     && sheet.row_styles.is_empty() && sheet.col_styles.is_empty() {
@@ -2786,7 +2794,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
                     ).clone());
                 }
                 if !source.has_style_map() && let Some(map) = rebuilt.get_or_init(||
-                    committed_style_map(&mut zip, wb)) {
+                    committed_style_map(zip, wb)) {
                     source.set_style_map(map.clone());
                 }
                 source
@@ -3036,7 +3044,15 @@ fn verify_saved_package_against(
         anyhow::bail!("保存产物开头不是 ZIP/CFB 签名，格式无法识别");
     }
     file.rewind()?;
-    let mut zip = zip::ZipArchive::new(file).context("保存产物不是有效的 ZIP（中央目录缺失或文件被截断）")?;
+    verify_saved_zip_reader(file, trusted)?;
+    Ok(None)
+}
+
+fn verify_saved_zip_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(reader).context("保存产物不是有效的 ZIP（中央目录缺失或文件被截断）")?;
     const CRITICAL_XML: [&str; 4] = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"];
     let mut critical = std::collections::HashMap::new();
     for part in CRITICAL_XML {
@@ -3128,7 +3144,7 @@ fn verify_saved_package_against(
             anyhow::bail!("workbook.xml.rels 指向不存在的部件 {target}（解析为 {resolved}）");
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 /// 把一个关系目标解析成包内路径。`base` 是引用方所在目录（如 "xl"）。
@@ -4806,6 +4822,212 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
     Ok(())
 }
 
+/// Pure in-memory encrypted delta fast path: when an encrypted workbook's cached plaintext ZIP
+/// is already in RAM and only cell/style edits occurred (no structural/VBA/pivot/audit/post-delta
+/// patches), apply the delta directly in memory, verify in memory, build the receipt in memory,
+/// and encrypt directly to `path` without writing any temporary plaintext file to `%TEMP%`.
+fn try_save_encrypted_delta_in_memory(
+    path: &Path,
+    wb: &Workbook,
+    base_bytes: &[u8],
+    enc: &crate::crypto::EncryptionSettings,
+    pending_cache: Option<&mut Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)>>,
+) -> Result<Option<SaveReceipt>> {
+    if std::env::var_os("SC_CORRUPT_TMP").is_some()
+        || std::env::var_os("SC_FAIL_SAVE_STEP").is_some()
+        || wb.load_incomplete
+        || wb.has_vba
+        || wb.office_source.is_some()
+        || !wb.pivot_cache_base.definitions.is_empty()
+        || !wb.sources.is_empty()
+        || !wb.links.is_empty()
+        || wb.links_removed
+        || !wb.pivots.is_empty()
+        || !wb.external_pivots.is_empty()
+        || !wb.pivots_removed_parts.is_empty()
+        || !wb.pivot_calc_fields.is_empty()
+        || !wb.pivot_shifts.is_empty()
+        || wb.names_dirty
+        || wb.protection_dirty
+        || wb.audit.log.is_some()
+        || wb.audit.strip_on_save
+        || wb.audit.has_anomaly()
+        || !wb.cell_images.is_empty()
+        || !wb.retired_cell_images.is_empty()
+        || wb.precision_as_displayed
+        || rich_errors::workbook_has_modern_errors(wb)
+    {
+        return Ok(None);
+    }
+    let logical_ext = {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let logical = match name.strip_prefix(".~").and_then(|r| r.split_once(".saving-")) {
+            Some((head, _)) => head.to_string(),
+            None => name,
+        };
+        std::path::Path::new(&logical)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    };
+    if logical_ext.as_deref() != Some("xlsx") {
+        return Ok(None);
+    }
+    let all_sheets_clean_for_mem = !wb.sheets.is_empty()
+        && wb.sheets.iter().all(|s| {
+            s.source_part.is_some()
+                && s.source_cells.is_some()
+                && !s.hidden
+                && !s.very_hidden
+                && !s.cf_dirty
+                && !s.dv_dirty
+                && s.dv.iter().all(|v| !v.multi_select)
+                && !s.charts_dirty
+                && s.deleted_charts.is_empty()
+                && s.charts.is_empty()
+                && !s.tables_dirty
+                && s.tables.is_empty()
+                && !s.notes_dirty
+                && !s.threads_dirty
+                && !s.rich_dirty
+                && !s.protect_dirty
+                && !s.protected_ranges_dirty
+                && !s.view_dirty
+                && !s.tab_color_dirty
+                && !s.outline_pr_dirty
+                && !s.scenarios_dirty
+                && !s.ignored_errors_dirty
+                && !s.sparklines_dirty
+                && !s.textboxes_dirty
+                && !s.foreign_anchors_dirty
+                && !s.pictures_dirty
+                && !s.hyperlinks_dirty
+                && !s.layout_dirty
+                && !s.freeze_dirty
+                && !s.filter_dirty
+                && !s.page_dirty
+                && s.hidden_rows_user.is_empty()
+                && !s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
+        });
+    if !all_sheets_clean_for_mem {
+        return Ok(None);
+    }
+    let Ok(mut base_zip) = zip::ZipArchive::new(std::io::Cursor::new(base_bytes)) else {
+        return Ok(None);
+    };
+    if base_zip.index_for_name("xl/workbook.xml").is_none()
+        || base_zip.index_for_name("xl/vbaProject.bin").is_some()
+        || base_zip.index_for_name("xl/cellimages.xml").is_some()
+        || base_zip
+            .file_names()
+            .any(|n| n.starts_with("xl/richData/") || n.starts_with("xl/pivotTables/"))
+    {
+        return Ok(None);
+    }
+    let Ok(wb_xml) = read_zip_text(&mut base_zip, "xl/workbook.xml") else {
+        return Ok(None);
+    };
+    if crate::patch::date1904_xml(&wb_xml) != wb.date_system.is_1904()
+        || wb_xml.contains("state=")
+    {
+        return Ok(None);
+    }
+    let mut compat_probe = wb_xml.clone();
+    if crate::patch::set_displayed_precision(&mut compat_probe, wb.precision_as_displayed).is_err()
+        || crate::patch::set_compatibility_version(&mut compat_probe, wb.compatibility_version).is_err()
+        || compat_probe != wb_xml
+    {
+        return Ok(None);
+    }
+    let Ok(ct_xml) = read_zip_text(&mut base_zip, "[Content_Types].xml") else {
+        return Ok(None);
+    };
+    if !ct_xml.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+    {
+        return Ok(None);
+    }
+    let rels_xml = read_zip_text(&mut base_zip, "xl/_rels/workbook.xml.rels").ok();
+    let targets = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+    if targets.len() != wb.sheets.len()
+        || !wb.sheets.iter().all(|s| {
+            targets
+                .get(&s.name)
+                .is_some_and(|p| s.source_part.as_deref() == Some(p.as_str()))
+        })
+    {
+        return Ok(None);
+    }
+    // Check base sheet order matches wb.sheets order (structure::prepare_base would reorder otherwise).
+    let base_order: Vec<String> = roxmltree::Document::parse(&wb_xml)
+        .ok()
+        .map(|doc| {
+            doc.descendants()
+                .filter(|n| n.has_tag_name("sheet"))
+                .filter_map(|n| n.attribute("name").map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if base_order.len() != wb.sheets.len()
+        || base_order
+            .iter()
+            .zip(&wb.sheets)
+            .any(|(b, s)| b != &s.name)
+    {
+        return Ok(None);
+    }
+    drop(base_zip);
+
+    let needs_delta = wb.sheets.iter().any(|s| {
+        s.cell_data_needs_save()
+            || s.styles_dirty
+            || s.row_styles_dirty
+            || s.col_styles_dirty
+            || s.merges_dirty
+            || !s.style_edits.is_empty()
+    });
+    let mut saved_styles = None;
+    let mut plain_bytes = Vec::new();
+    let (used_delta, trusted_parts) = if needs_delta {
+        let summary = delta::write_to_memory(base_bytes, wb, &mut saved_styles, &mut plain_bytes)?;
+        if !summary.patched {
+            return Ok(None);
+        }
+        (true, summary.trusted_parts)
+    } else {
+        plain_bytes.extend_from_slice(base_bytes);
+        (false, std::collections::HashMap::new())
+    };
+    let mut pre_encrypt_trusted = collect_trusted_signatures(wb);
+    pre_encrypt_trusted.extend(trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
+    verify_saved_zip_reader(
+        std::io::Cursor::new(plain_bytes.as_slice()),
+        Some(&pre_encrypt_trusted),
+    )
+    .context("加密前的内存明文未通过完整性校验")?;
+    let write = CellWrite {
+        styles: saved_styles,
+        used_delta,
+        created_charts: std::collections::HashMap::new(),
+        trusted_parts,
+    };
+    let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(plain_bytes.as_slice()))?;
+    let receipt = package_receipt_from_zip(&mut out_zip, wb, write)?;
+    drop(out_zip);
+    let cfb_meta = crate::crypto::encrypt_with_fingerprint(path, &plain_bytes, enc)?;
+    if let Some(slot) = pending_cache {
+        *slot = Some((enc.password.clone(), plain_bytes, cfb_meta));
+    } else {
+        let (meta_pair, enc_digest) = match cfb_meta {
+            Some(m) => (Some((m.len, m.fingerprint)), Some(m.digest)),
+            None => (None, None),
+        };
+        decrypted_cache_put_with_meta(path, &enc.password, plain_bytes, meta_pair, enc_digest);
+    }
+    Ok(Some(receipt))
+}
+
 fn write_ooxml_with_cache(
     path: &Path,
     wb: &mut Cow<'_, Workbook>,
@@ -4822,8 +5044,6 @@ fn write_ooxml_with_cache(
         }
         return package_receipt(path, wb, write);
     }
-    let scratch = private_workbook_dir()?;
-    let base = scratch.path().join("source.xlsx");
     let revision_source = wb.package_revision.template(wb.path.as_deref());
     let revision_digest = revision_source.as_ref().map(|s| s.digest);
     // Fast path: match retained encrypted base by its verified SHA-256 digest without opening
@@ -4837,6 +5057,20 @@ fn write_ooxml_with_cache(
     } else {
         None
     };
+    let mut pending_cache = pending_cache;
+    if let (Some(cached), Some(enc)) = (cached_by_digest.as_ref(), wb.encryption.as_ref()) {
+        if let Some(receipt) = try_save_encrypted_delta_in_memory(
+            path,
+            wb,
+            cached.as_slice(),
+            enc,
+            pending_cache.as_deref_mut(),
+        )? {
+            return Ok(receipt);
+        }
+    }
+    let scratch = private_workbook_dir()?;
+    let base = scratch.path().join("source.xlsx");
     let base_override = if let Some(cached) = cached_by_digest {
         std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
         Some(base.as_path())
@@ -4861,6 +5095,17 @@ fn write_ooxml_with_cache(
                 .or(wb.encryption.as_ref())
                 .context("缺少原文件的打开密码")?;
             if let Some(cached) = decrypted_cache_get(src, &credentials.password) {
+                if let Some(enc) = wb.encryption.as_ref()
+                    && let Some(receipt) = try_save_encrypted_delta_in_memory(
+                        path,
+                        wb,
+                        cached.as_slice(),
+                        enc,
+                        pending_cache.as_deref_mut(),
+                    )?
+                {
+                    return Ok(receipt);
+                }
                 std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
             } else {
                 let bytes = crate::crypto::decrypt(src, &credentials.password)?;
@@ -4904,10 +5149,25 @@ fn write_ooxml_with_cache(
         map.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
         map
     });
-    verify_saved_package_against(output, pre_encrypt_trusted.as_ref(), None)
-        .context("加密前的临时明文未通过完整性校验")?;
-    let receipt = package_receipt(output, wb, write)?;
+    // Single read of `output` into RAM, then verify ZIP + build receipt in memory to avoid
+    // 3 separate `File::open` + ZIP central directory parses on the temporary plaintext package.
     let bytes = std::fs::read(output).context("读取临时明文失败")?;
+    anyhow::ensure!(
+        bytes.len() >= 8
+            && (bytes.starts_with(b"PK\x03\x04")
+                || bytes.starts_with(b"PK\x05\x06")
+                || bytes.starts_with(b"PK\x07\x08")),
+        "加密前的临时明文未通过完整性校验：文件头不是有效的 ZIP 签名"
+    );
+    verify_saved_zip_reader(
+        std::io::Cursor::new(bytes.as_slice()),
+        pre_encrypt_trusted.as_ref(),
+    )
+    .context("加密前的临时明文未通过完整性校验")?;
+    let receipt = {
+        let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
+        package_receipt_from_zip(&mut out_zip, wb, write)?
+    };
     let cfb_meta = crate::crypto::encrypt_with_fingerprint(path, &bytes, enc)?;
     if let Some(slot) = pending_cache {
         *slot = Some((enc.password.clone(), bytes, cfb_meta));
@@ -5931,7 +6191,45 @@ fn save_plain_at(
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
     let prepared_base = structure::prepare_base(&original_base, path, wb)?;
     let base = prepared_base.path.clone();
-    let vba = crate::vba::read_vba(&base);
+    // Single ZIP probe on `base`: check VBA presence and reusability metadata together,
+    // eliminating redundant `File::open` + ZIP central directory scans per delta save.
+    let (base_has_vba, base_reusable_ok) = if base.exists() {
+        std::fs::File::open(&base)
+            .ok()
+            .and_then(|f| {
+                zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
+            })
+            .map(|mut zip| {
+                let has_vba = zip.index_for_name("xl/vbaProject.bin").is_some();
+                let reusable = !fail_step_active
+                    && zip
+                        .index_for_name("xl/workbook.xml")
+                        .and_then(|_| read_zip_text(&mut zip, "xl/workbook.xml").ok())
+                        .is_some_and(|wb_xml| {
+                            if crate::patch::date1904_xml(&wb_xml) != wb.date_system.is_1904() {
+                                return false;
+                            }
+                            let rels_xml = zip
+                                .index_for_name("xl/_rels/workbook.xml.rels")
+                                .and_then(|_| {
+                                    read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels").ok()
+                                });
+                            let bt =
+                                crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+                            bt.len() == wb.sheets.len()
+                                && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
+                        });
+                (has_vba, reusable)
+            })
+            .unwrap_or((false, false))
+    } else {
+        (false, false)
+    };
+    let vba = if wb.has_vba || base_has_vba {
+        crate::vba::read_vba(&base)
+    } else {
+        None
+    };
     if wb.has_vba && vba.is_none() {
         anyhow::bail!("找不到工作簿的 VBA 工程，已中止保存以保留原文件");
     }
@@ -6008,29 +6306,7 @@ fn save_plain_at(
             || s.rich_dirty
             || !s.style_edits.is_empty()
     };
-    let reusable_package = !fresh_base
-        && base.exists()
-        && has_restore_base
-        && !fail_step_active
-        && std::fs::File::open(&base)
-            .ok()
-            .and_then(|f| {
-                zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
-            })
-            .is_some_and(|mut zip| {
-                let wb_xml = zip
-                    .index_for_name("xl/workbook.xml")
-                    .and_then(|_| read_zip_text(&mut zip, "xl/workbook.xml").ok());
-                let Some(wb_xml) = wb_xml else { return false };
-                if crate::patch::date1904_xml(&wb_xml) != wb.date_system.is_1904() {
-                    return false;
-                }
-                let rels_xml = zip
-                    .index_for_name("xl/_rels/workbook.xml.rels")
-                    .and_then(|_| read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels").ok());
-                let bt = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
-                bt.len() == wb.sheets.len() && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
-            });
+    let reusable_package = !fresh_base && has_restore_base && !fail_step_active && base_reusable_ok;
 
     let t_write = std::time::Instant::now();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

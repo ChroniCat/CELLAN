@@ -39,8 +39,8 @@ pub(crate) struct PendingStructuralOp {
     pub sheet_name: String,
     pub author: AuditAuthor,
     pub op: sheetcore::structural::Structural,
-    pub prev_dirty_cell_authors: Option<HashMap<(u64, u32, u32), AuditAuthor>>,
-    pub post_dirty_cell_authors: Option<HashMap<(u64, u32, u32), AuditAuthor>>,
+    pub prev_dirty_cell_authors: Option<Arc<HashMap<(u64, u32, u32), AuditAuthor>>>,
+    pub post_dirty_cell_authors: Option<Arc<HashMap<(u64, u32, u32), AuditAuthor>>>,
 }
 
 /// 统一审计面板缓存键（用于零分配判断是否需重建 `all_rows` 与 `user_counts`）
@@ -170,7 +170,8 @@ pub(crate) struct DocAuditState {
     /// 打开或恢复时若检测到绕过审计的外部修改/基线缺口，暂存当时观察到的正文哈希，下次合规保存永久写入链中
     pub pending_external_gap: Option<String>,
     /// 本轮未保存期间每个单元格的真实修改者归属：(sheet_identity, row, col) -> AuditAuthor
-    pub dirty_cell_authors: HashMap<(u64, u32, u32), AuditAuthor>,
+    /// 使用 `Arc` 共享使结构操作快照、撤销/重做与 `DocAuditState::clone` 均为 O(1) 零深拷贝。
+    pub dirty_cell_authors: Arc<HashMap<(u64, u32, u32), AuditAuthor>>,
     /// 本轮未保存期间每个合并区域的真实操作者归属：(sheet_identity, rect) -> (seq, AuditAuthor)
     pub dirty_merge_authors: HashMap<(u64, (u32, u32, u32, u32)), (u64, AuditAuthor)>,
     /// 本轮未保存期间的结构/样式/保护等摘要事件（带单调 seq 与可选 undo_id）
@@ -635,34 +636,66 @@ impl SheetApp {
         };
         log.bind_workbook_sheets(&mut self.wb);
         let expected_hash = log.head_state_hash().map(|s| s.to_string());
+        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+        if !cfg!(test) && (total_cells > 4_096 || original_path.is_some()) {
+            // Defer original-file load & dual SHA-256 verification off the UI thread so crash
+            // recovery never freezes rendering. Keep a CoW baseline until the worker returns.
+            self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+            let wb_snap = self.wb.clone();
+            let orig_owned = original_path.map(str::to_owned);
+            let doc_uid = self.doc_uid;
+            let doc_gen = self.doc_gen;
+            let rev_count = self.doc.audit.rev.len();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.tasks.audit_recovery_rx = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("cellan-audit-recover".into())
+                .spawn(move || {
+                    let cur_hash = sheetcore::audit::workbook_state_hash(&wb_snap);
+                    let recovered_base = orig_owned
+                        .as_deref()
+                        .zip(expected_hash.as_deref())
+                        .and_then(|(orig_str, exp)| {
+                            sheetcore::audit::load_verified_recovery_baseline(
+                                Path::new(orig_str),
+                                exp,
+                                &log,
+                                &wb_snap,
+                            )
+                        });
+                    let ver = sheetcore::audit::verify_workbook_audit(&wb_snap);
+                    let (baseline, external_gap_hash) = if let Some(orig_base) = recovered_base {
+                        (Arc::new(orig_base), None)
+                    } else {
+                        let gap = (expected_hash.as_deref() != Some(cur_hash.as_str()))
+                            .then_some(cur_hash);
+                        (Arc::new(wb_snap), gap)
+                    };
+                    let _ = tx.send(crate::document_tasks::AuditRecoveryAsyncResult {
+                        doc_uid,
+                        doc_gen,
+                        baseline,
+                        verification: ver,
+                        external_gap_hash,
+                        rev_count_at_last_save: rev_count,
+                    });
+                    crate::recalc_sched::collect_current_thread_heap_light();
+                });
+            return;
+        }
         let cur_hash = sheetcore::audit::workbook_state_hash(&self.wb);
 
         // 1. 尝试从原文件加载与审计链头精确匹配的已签名基线
-        let mut recovered_base: Option<Workbook> = None;
-        if let (Some(orig_str), Some(exp)) = (original_path, expected_hash.as_deref()) {
-            let orig_path = Path::new(orig_str);
-            if orig_path.is_file() && !sheetcore::crypto::needs_password(orig_path) {
-                if let Ok(mut orig_wb) = sheetcore::xlsx::load(orig_path) {
-                    let same_doc = orig_wb
-                        .audit
-                        .log
-                        .as_ref()
-                        .is_some_and(|l| l.doc_id == log.doc_id && l.head_seq() == log.head_seq());
-                    if same_doc && sheetcore::audit::workbook_state_hash(&orig_wb) == exp {
-                        // 对齐两份独立加载工作簿的运行时 `Sheet.identity`，使 CoW 净差按逻辑表匹配
-                        for osh in &mut orig_wb.sheets {
-                            if let Some(csh) = self.wb.sheets.iter().find(|c| {
-                                (osh.audit_sheet_idx.is_some() && c.audit_sheet_idx == osh.audit_sheet_idx)
-                                    || c.name == osh.name
-                            }) {
-                                osh.identity = csh.identity;
-                            }
-                        }
-                        recovered_base = Some(orig_wb);
-                    }
-                }
-            }
-        }
+        let recovered_base = original_path
+            .zip(expected_hash.as_deref())
+            .and_then(|(orig_str, exp)| {
+                sheetcore::audit::load_verified_recovery_baseline(
+                    Path::new(orig_str),
+                    exp,
+                    &log,
+                    &self.wb,
+                )
+            });
 
         if let Some(orig_base) = recovered_base {
             self.doc.audit.audit_state.baseline = Some(Arc::new(orig_base));
@@ -795,6 +828,74 @@ impl SheetApp {
                 }
             }
         }
+        if let Some(rx) = &self.tasks.audit_recovery_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.tasks.audit_recovery_rx = None;
+                    if res.doc_uid == self.doc_uid {
+                        replace_audit_baseline(&mut self.doc.audit.audit_state.baseline, Some(res.baseline));
+                        if let Some(gap_hash) = res.external_gap_hash {
+                            self.doc.audit.audit_state.pending_external_gap = Some(gap_hash);
+                            let author = self.my_audit_author().unwrap_or_else(|| AuditAuthor {
+                                display_name: self.app.my_name.clone(),
+                                ..Default::default()
+                            });
+                            self.doc.audit.audit_state.push_bulk_op(
+                                None,
+                                "(工作簿)".into(),
+                                author,
+                                "恢复缺口",
+                                "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口",
+                            );
+                        }
+                        if res.doc_gen == self.doc_gen {
+                            self.doc.audit.audit_state.verification = res.verification;
+                            sync_audit_notice_for(
+                                &mut self.doc.load.notice,
+                                self.doc.audit.audit_state.verification.as_ref(),
+                                self.doc_uid,
+                            );
+                        }
+                        self.doc.audit.audit_state.rev_count_at_last_save = res.rev_count_at_last_save;
+                    } else {
+                        drop_audit_baseline_arc(res.baseline);
+                    }
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.audit_recovery_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.tasks.clean_export_rx {
+            match rx.try_recv() {
+                Ok(Ok(dest)) => {
+                    self.tasks.clean_export_rx = None;
+                    let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
+                    self.status = msg.clone();
+                    self.dialogs.review.audit_archive_msg = Some((true, msg));
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.tasks.clean_export_rx = None;
+                    let msg = format!("导出干净副本失败：{err}");
+                    self.status = msg.clone();
+                    self.dialogs.review.audit_archive_msg = Some((false, msg));
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.clean_export_rx = None;
+                }
+            }
+        }
         self.poll_guest_audit_attest_active(ctx);
         // Poll parked tabs too so switching away during an async audit verification, AuditSync,
         // or debounced guest attestation never drops or stalls completion for the parked document.
@@ -847,6 +948,65 @@ impl SheetApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         doc.core.tasks.audit_sync_rx = None;
+                    }
+                }
+            }
+            if let Some(rx) = &doc.core.tasks.audit_recovery_rx {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        doc.core.tasks.audit_recovery_rx = None;
+                        if res.doc_uid == doc.core.doc_uid {
+                            replace_audit_baseline(
+                                &mut doc.state.audit.audit_state.baseline,
+                                Some(res.baseline),
+                            );
+                            if let Some(gap_hash) = res.external_gap_hash {
+                                doc.state.audit.audit_state.pending_external_gap = Some(gap_hash);
+                                let author = AuditAuthor {
+                                    display_name: self.app.my_name.clone(),
+                                    ..Default::default()
+                                };
+                                doc.state.audit.audit_state.push_bulk_op(
+                                    None,
+                                    "(工作簿)".into(),
+                                    author,
+                                    "恢复缺口",
+                                    "从异常退出恢复草稿另存：崩溃前未落盘的改动无法取得原签名基线逐格回溯，已永久标记状态缺口",
+                                );
+                            }
+                            if res.doc_gen == doc.core.doc_gen {
+                                doc.state.audit.audit_state.verification = res.verification;
+                                sync_audit_notice_for(
+                                    &mut doc.state.load.notice,
+                                    doc.state.audit.audit_state.verification.as_ref(),
+                                    doc.core.doc_uid,
+                                );
+                            }
+                            doc.state.audit.audit_state.rev_count_at_last_save =
+                                res.rev_count_at_last_save;
+                        } else {
+                            drop_audit_baseline_arc(res.baseline);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.core.tasks.audit_recovery_rx = None;
+                    }
+                }
+            }
+            if let Some(rx) = &doc.core.tasks.clean_export_rx {
+                match rx.try_recv() {
+                    Ok(Ok(dest)) => {
+                        doc.core.tasks.clean_export_rx = None;
+                        self.status = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
+                    }
+                    Ok(Err(err)) => {
+                        doc.core.tasks.clean_export_rx = None;
+                        self.status = format!("导出干净副本失败：{err}");
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.core.tasks.clean_export_rx = None;
                     }
                 }
             }
@@ -1037,7 +1197,9 @@ impl SheetApp {
         wb.audit.parse_error = None;
         replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
         if !had_concurrent_edits {
-            audit_state.dirty_cell_authors.clear();
+            if !audit_state.dirty_cell_authors.is_empty() {
+                audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+            }
             audit_state.dirty_merge_authors.clear();
             audit_state.dirty_bulk_ops.clear();
             audit_state.redo_bulk_ops.clear();
@@ -1052,7 +1214,7 @@ impl SheetApp {
             // Retain all local/remote edits made while async verification was in flight so they
             // are NEVER silently absorbed into the verified baseline.
             if let Some(base) = audit_state.baseline.as_deref() {
-                audit_state.dirty_cell_authors.retain(|&(sid, r, c), _| {
+                Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c), _| {
                     let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
                         return false;
                     };
@@ -1279,7 +1441,9 @@ impl SheetApp {
         self.doc.audit.audit_state.pending_strict_tamper_alert = false;
         self.doc.audit.audit_state.pending_upgrade_strict = false;
         self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
-        self.doc.audit.audit_state.dirty_cell_authors.clear();
+        if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
+            self.doc.audit.audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+        }
         self.doc.audit.audit_state.dirty_merge_authors.clear();
         self.doc.audit.audit_state.dirty_bulk_ops.clear();
         self.doc.audit.audit_state.redo_bulk_ops.clear();
@@ -1359,7 +1523,9 @@ impl SheetApp {
                 self.wb.audit.strip_on_save = false;
                 self.wb.dirty = true;
                 self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
-                self.doc.audit.audit_state.dirty_cell_authors.clear();
+                if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
+                    self.doc.audit.audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+                }
                 self.doc.audit.audit_state.dirty_merge_authors.clear();
                 self.doc.audit.audit_state.dirty_bulk_ops.clear();
                 self.doc.audit.audit_state.redo_bulk_ops.clear();
@@ -1407,8 +1573,7 @@ impl SheetApp {
             if d.before.value != d.after.value || d.before.formula != d.after.formula {
                 only_style = false;
                 if let Some(sh) = self.wb.sheets.get(d.sheet) {
-                    self.doc.audit.audit_state
-                        .dirty_cell_authors
+                    Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
                         .insert((sh.identity, d.row, d.col), author.clone());
                 }
             }
@@ -1555,8 +1720,7 @@ impl SheetApp {
                 continue;
             };
             let author = self.audit_author_for_site(op.site);
-            self.doc.audit.audit_state
-                .dirty_cell_authors
+            Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
                 .insert((sh.identity, op.row, op.col), author);
         }
     }
@@ -1586,19 +1750,40 @@ impl SheetApp {
                 ..Default::default()
             }),
         };
-        let prev_authors = undo_id.map(|_| self.doc.audit.audit_state.dirty_cell_authors.clone());
-        // 平移未落盘单元格归属坐标
-        let old = std::mem::take(&mut self.doc.audit.audit_state.dirty_cell_authors);
-        for ((sid, r, c), au) in old {
-            if sid == sheet_id {
-                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
-                    self.doc.audit.audit_state.dirty_cell_authors.insert((sid, nr, nc), au);
+        let prev_authors = undo_id.map(|_| Arc::clone(&self.doc.audit.audit_state.dirty_cell_authors));
+        // 平移未落盘单元格归属坐标（使用 Arc 共享避免大批量编辑后两次整表深拷贝）
+        let old = std::mem::replace(
+            &mut self.doc.audit.audit_state.dirty_cell_authors,
+            Arc::new(HashMap::new()),
+        );
+        let mut shifted = HashMap::with_capacity(old.len());
+        match Arc::try_unwrap(old) {
+            Ok(owned) => {
+                for ((sid, r, c), au) in owned {
+                    if sid == sheet_id {
+                        if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                            shifted.insert((sid, nr, nc), au);
+                        }
+                    } else {
+                        shifted.insert((sid, r, c), au);
+                    }
                 }
-            } else {
-                self.doc.audit.audit_state.dirty_cell_authors.insert((sid, r, c), au);
+            }
+            Err(shared) => {
+                for (&(sid, r, c), au) in shared.iter() {
+                    if sid == sheet_id {
+                        if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                            shifted.insert((sid, nr, nc), au.clone());
+                        }
+                    } else {
+                        shifted.insert((sid, r, c), au.clone());
+                    }
+                }
             }
         }
-        let post_authors = undo_id.map(|_| self.doc.audit.audit_state.dirty_cell_authors.clone());
+        let shifted = Arc::new(shifted);
+        let post_authors = undo_id.map(|_| Arc::clone(&shifted));
+        self.doc.audit.audit_state.dirty_cell_authors = shifted;
         let seq = self.doc.audit.audit_state.alloc_seq();
         if undo_id.is_some() {
             self.doc.audit.audit_state.redo_structural_ops.clear();
@@ -1627,8 +1812,8 @@ impl SheetApp {
             .is_some_and(|e| e.undo_id == Some(undone_id))
         {
             if let Some(entry) = self.doc.audit.audit_state.pending_structural_ops.pop() {
-                if let Some(prev) = entry.prev_dirty_cell_authors.clone() {
-                    self.doc.audit.audit_state.dirty_cell_authors = prev;
+                if let Some(prev) = entry.prev_dirty_cell_authors.as_ref() {
+                    self.doc.audit.audit_state.dirty_cell_authors = Arc::clone(prev);
                 }
                 self.doc.audit.audit_state.redo_structural_ops.push(entry);
             }
@@ -1657,8 +1842,8 @@ impl SheetApp {
             .is_some_and(|e| e.undo_id == Some(redone_id))
         {
             if let Some(mut entry) = self.doc.audit.audit_state.redo_structural_ops.pop() {
-                if let Some(post) = entry.post_dirty_cell_authors.clone() {
-                    self.doc.audit.audit_state.dirty_cell_authors = post;
+                if let Some(post) = entry.post_dirty_cell_authors.as_ref() {
+                    self.doc.audit.audit_state.dirty_cell_authors = Arc::clone(post);
                 }
                 entry.seq = self.doc.audit.audit_state.alloc_seq();
                 self.doc.audit.audit_state.pending_structural_ops.push(entry);
@@ -1968,10 +2153,12 @@ impl SheetApp {
         }
 
         if !wb.dirty {
-            audit_state.dirty_cell_authors.clear();
+            if !audit_state.dirty_cell_authors.is_empty() {
+                audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+            }
         } else if let Some(base) = audit_state.baseline.as_deref() {
             // 保存飞行期间若有并发新改动，只保留相对新基线仍不同的格子归属
-            audit_state.dirty_cell_authors.retain(|&(sid, r, c), _| {
+            Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c), _| {
                 let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
                     return false;
                 };
@@ -2145,12 +2332,33 @@ impl SheetApp {
             self.dialogs.review.audit_archive_msg = Some((false, msg));
             return;
         }
-        let selection = if std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty()) {
+        let sync_override = std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty());
+        let selection = if sync_override {
             selection
         } else {
             let Some(approved) = Self::confirm_bound_export(selection) else { return };
             approved
         };
+        if !cfg!(test) && !sync_override {
+            let wb_snap = self.wb.clone();
+            let dest_bg = dest.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.tasks.clean_export_rx = Some(rx);
+            let msg = format!("正在后台导出对外干净副本：{}…", dest.display());
+            self.status = msg.clone();
+            self.dialogs.review.audit_archive_msg = Some((true, msg));
+            let tx_err = tx.clone();
+            if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
+                let res = sheetcore::audit::save_clean_copy_to(&selection, &wb_snap)
+                    .map(|()| dest_bg)
+                    .map_err(|e| format!("{e:#}"));
+                crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                let _ = tx.send(res);
+            }) {
+                let _ = tx_err.send(Err(format!("无法启动后台导出线程：{err}")));
+            }
+            return;
+        }
         match sheetcore::audit::save_clean_copy_to(&selection, &self.wb) {
             Ok(()) => {
                 let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
@@ -4373,7 +4581,7 @@ mod tests {
         let mut host_audit_state = DocAuditState::default();
         host_audit_state.baseline = Some(Arc::new(host_wb.clone()));
         host_audit_state.peer_identities.insert(2, verified_guest.clone());
-        host_audit_state.dirty_cell_authors.insert(
+        Arc::make_mut(&mut host_audit_state.dirty_cell_authors).insert(
             (host_wb.sheets[0].identity, 0, 1),
             verified_guest.clone(),
         );
@@ -4940,7 +5148,7 @@ mod tests {
         let g_cells = vec![("Sheet1".to_string(), 0, 1, AuditSnap::Empty, AuditSnap::Num(300.0))];
         let g_dig = author_contribution_digest(&log2.doc_id, 2, &g_cells);
         let g_sig = guest_kp.sign_digest(&g_dig).unwrap();
-        app.doc.audit.audit_state.dirty_cell_authors.insert(
+        Arc::make_mut(&mut app.doc.audit.audit_state.dirty_cell_authors).insert(
             (app.wb.sheets[0].identity, 0, 1),
             guest_author.clone(),
         );

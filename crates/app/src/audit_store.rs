@@ -50,11 +50,64 @@ pub fn current_author(display_name: &str, kp: &AuditKeyPair) -> AuditAuthor {
 /// `audit_watermarks.json`, and `audit_trust.json` across UI, save, open-aux, and sync threads.
 static AUDIT_STORE_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static AUDIT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[allow(clippy::type_complexity)]
+static DEVICE_KEYPAIR_CACHE: std::sync::Mutex<
+    Option<(PathBuf, u64, Option<std::time::SystemTime>, AuditKeyPair)>,
+> = std::sync::Mutex::new(None);
+static DEVICE_KEYPAIR_PREWARM_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn key_file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+}
+
+/// 在应用启动阶段于后台线程提前加载/解锁本机 DPAPI 签名密钥对，避免首次打开文件或收到
+/// `NetEvent::Welcome` 时在 UI 线程同步阻塞 Windows DPAPI RPC。
+pub fn prewarm_device_keypair() {
+    if cfg!(test) {
+        return;
+    }
+    if DEVICE_KEYPAIR_PREWARM_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("cellan-audit-keypair".into())
+        .spawn(|| {
+            let _ = load_or_create_device_keypair();
+        });
+}
 
 /// 加载或首次自动生成本机 ECDSA P-256 签名密钥对（私钥经 DPAPI 加密绑定当前 Windows 用户）
 pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = audit_path(IDENTITY_FILE);
+    if let Some((len, mtime)) = key_file_stamp(&path)
+        && let Ok(cache) = DEVICE_KEYPAIR_CACHE.lock()
+        && let Some((c_path, c_len, c_mtime, kp)) = cache.as_ref()
+        && *c_path == path
+        && *c_len == len
+        && *c_mtime == mtime
+    {
+        return Ok(kp.clone());
+    }
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((len, mtime)) = key_file_stamp(&path)
+        && let Ok(cache) = DEVICE_KEYPAIR_CACHE.lock()
+        && let Some((c_path, c_len, c_mtime, kp)) = cache.as_ref()
+        && *c_path == path
+        && *c_len == len
+        && *c_mtime == mtime
+    {
+        return Ok(kp.clone());
+    }
     if path.is_file() {
         let raw = std::fs::read(&path)
             .with_context(|| format!("读取本机审计签名密钥失败: {}", path.display()))?;
@@ -62,6 +115,11 @@ pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
             if plain.len() == 96 {
                 let blob: [u8; 96] = plain.try_into().unwrap();
                 if let Ok(kp) = AuditKeyPair::from_priv_blob(blob) {
+                    if let Some((len, mtime)) = key_file_stamp(&path)
+                        && let Ok(mut cache) = DEVICE_KEYPAIR_CACHE.lock()
+                    {
+                        *cache = Some((path, len, mtime, kp.clone()));
+                    }
                     return Ok(kp);
                 }
             }
@@ -74,6 +132,11 @@ pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
     let kp = sheetcore::audit::generate_keypair()?;
     let protected = sheetcore::audit::dpapi_protect(&kp.priv_blob, KEY_ENTROPY)?;
     write_atomic(&path, &protected)?;
+    if let Some((len, mtime)) = key_file_stamp(&path)
+        && let Ok(mut cache) = DEVICE_KEYPAIR_CACHE.lock()
+    {
+        *cache = Some((path, len, mtime, kp.clone()));
+    }
     Ok(kp)
 }
 

@@ -100,22 +100,18 @@ pub(crate) fn export_pdf_selected(
 ) {
     let path = target.path();
     let (c, _) = host.io_mut();
+    let async_eligible = !cfg!(test)
+        && std::env::var_os("SC_EXPORT_PDF").is_none()
+        && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
+    if async_eligible {
+        let snapshot = c.wb.clone();
+        *c.status = format!("正在后台导出 {}…", path.display());
+        c.tasks
+            .start_pdf_export_async(snapshot, *c.sheet_idx, target, None);
+        return;
+    }
     match print_studio::build_pdf_font_pack() {
         Ok(pack) => {
-            let async_eligible = !cfg!(test)
-                && std::env::var_os("SC_EXPORT_PDF").is_none()
-                && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none()
-                && {
-                    let sh = c.wb.sheet(*c.sheet_idx);
-                    sh.len() > 4_096 || !sh.pictures.is_empty() || !sh.charts.is_empty()
-                };
-            if async_eligible {
-                let snapshot = c.wb.clone();
-                *c.status = format!("正在后台导出 {}…", path.display());
-                c.tasks
-                    .start_pdf_export_pack(snapshot, *c.sheet_idx, target, pack, None);
-                return;
-            }
             match target.write_export(|stage| {
                 sheetcore::print::export_pdf_sheet_with_pack(
                     c.wb,

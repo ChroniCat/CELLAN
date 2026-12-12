@@ -79,6 +79,7 @@ impl net::Net {
             let cost = match &event {
                 net::NetEvent::Ops(ops) => ops.len(),
                 net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
+                net::NetEvent::StylePalette { items, .. } => items.len(),
                 _ => 1,
             };
             let cursor = matches!(&event, net::NetEvent::Cursor(_));
@@ -1238,7 +1239,8 @@ impl SheetApp {
                         }
                     }
                 }
-                crate::net::NetEvent::Styles { site, items, snapshot } => {
+                ev @ (crate::net::NetEvent::Styles { .. }
+                | crate::net::NetEvent::StylePalette { .. }) => {
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let mut applied_count = 0usize;
                     let mut first_sheet: Option<usize> = None;
@@ -1246,49 +1248,155 @@ impl SheetApp {
                         usize,
                         Vec<(u32, u32, sheetcore::style::CellStyle)>,
                     > = std::collections::BTreeMap::new();
-                    let mut intern_cache: std::collections::HashMap<
-                        u64,
-                        Vec<(sheetcore::style::CellStyle, u16)>,
-                    > = std::collections::HashMap::new();
-                    for (sheet, row, col, mut st) in items {
-                        if sheet >= self.wb.sheets.len() {
-                            continue;
+                    let (site, snapshot) = match &ev {
+                        crate::net::NetEvent::Styles { site, snapshot, .. }
+                        | crate::net::NetEvent::StylePalette { site, snapshot, .. } => {
+                            (*site, *snapshot)
                         }
-                        if hosting && !snapshot {
-                            if let Some(p) = self.wb.sheets[sheet]
-                                .protection
-                                .as_ref()
-                                .filter(|p| p.sheet)
-                            {
-                                let cur_id = self.wb.sheets[sheet].style_of(row, col);
-                                let cur_st = self.wb.styles.get(cur_id).clone();
-                                if !p.can(sheetcore::protection::ProtOp::FormatCells) {
-                                    revert_by_sheet
-                                        .entry(sheet)
-                                        .or_default()
-                                        .push((row, col, cur_st));
-                                    continue;
-                                }
-                                // 即使允许设置单元格格式，也不允许访客篡改锁定/隐藏公式标志以绕过工作表保护
-                                if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
-                                    st.locked = cur_st.locked;
-                                    st.hidden = cur_st.hidden;
-                                    revert_by_sheet
-                                        .entry(sheet)
-                                        .or_default()
-                                        .push((row, col, st.clone()));
+                        _ => unreachable!(),
+                    };
+                    let mut resolved: Vec<(usize, u32, u32, u16)> = Vec::new();
+                    match ev {
+                        crate::net::NetEvent::StylePalette {
+                            sheet,
+                            palette,
+                            items,
+                            ..
+                        } => {
+                            if sheet < self.wb.sheets.len() {
+                                let prot = if hosting && !snapshot {
+                                    self.wb.sheets[sheet]
+                                        .protection
+                                        .as_ref()
+                                        .filter(|p| p.sheet)
+                                        .cloned()
+                                } else {
+                                    None
+                                };
+                                resolved.reserve(items.len());
+                                if let Some(p) = prot {
+                                    if !p.can(sheetcore::protection::ProtOp::FormatCells) {
+                                        let rev = revert_by_sheet.entry(sheet).or_default();
+                                        for (row, col, _) in items {
+                                            let cur_id = self.wb.sheets[sheet].style_of(row, col);
+                                            rev.push((
+                                                row,
+                                                col,
+                                                self.wb.styles.get(cur_id).clone(),
+                                            ));
+                                        }
+                                    } else {
+                                        // Intern palette styles once, and lazily cache locked/hidden-sanitized
+                                        // variants per `(palette_idx, locked, hidden)`.
+                                        let base_ids: Vec<u16> = palette
+                                            .iter()
+                                            .map(|st| self.wb.styles.intern(st.clone()))
+                                            .collect();
+                                        let mut san_cache: std::collections::HashMap<
+                                            (u16, bool, bool),
+                                            (u16, sheetcore::style::CellStyle),
+                                        > = std::collections::HashMap::new();
+                                        let rev = revert_by_sheet.entry(sheet).or_default();
+                                        for (row, col, idx) in items {
+                                            let Some(pal_st) = palette.get(idx as usize) else {
+                                                continue;
+                                            };
+                                            let cur_id = self.wb.sheets[sheet].style_of(row, col);
+                                            let (cur_locked, cur_hidden) = {
+                                                let cur_st = self.wb.styles.get(cur_id);
+                                                (cur_st.locked, cur_st.hidden)
+                                            };
+                                            let id = if pal_st.locked != cur_locked
+                                                || pal_st.hidden != cur_hidden
+                                            {
+                                                let key = (idx, cur_locked, cur_hidden);
+                                                let (san_id, san_st) =
+                                                    san_cache.entry(key).or_insert_with(|| {
+                                                        let mut s = pal_st.clone();
+                                                        s.locked = cur_locked;
+                                                        s.hidden = cur_hidden;
+                                                        let sid = self.wb.styles.intern(s.clone());
+                                                        (sid, s)
+                                                    });
+                                                rev.push((row, col, san_st.clone()));
+                                                *san_id
+                                            } else {
+                                                base_ids[idx as usize]
+                                            };
+                                            resolved.push((sheet, row, col, id));
+                                        }
+                                        if rev.is_empty() {
+                                            revert_by_sheet.remove(&sheet);
+                                        }
+                                    }
+                                } else {
+                                    // Unprotected fast path: intern each palette entry ONCE (`O(palette.len())`),
+                                    // eliminating 200k per-cell `CellStyle::clone()` + hash/intern lookups!
+                                    let base_ids: Vec<u16> = palette
+                                        .into_iter()
+                                        .map(|st| self.wb.styles.intern(st))
+                                        .collect();
+                                    for (row, col, idx) in items {
+                                        if let Some(&id) = base_ids.get(idx as usize) {
+                                            resolved.push((sheet, row, col, id));
+                                        }
+                                    }
                                 }
                             }
                         }
-                        let h = sheetcore::sync::cell_style_hash(&st);
-                        let bucket = intern_cache.entry(h).or_default();
-                        let id = if let Some(&(_, id)) = bucket.iter().find(|(s, _)| s == &st) {
-                            id
-                        } else {
-                            let id = self.wb.styles.intern(st.clone());
-                            bucket.push((st, id));
-                            id
-                        };
+                        crate::net::NetEvent::Styles { items, .. } => {
+                            let mut intern_cache: std::collections::HashMap<
+                                u64,
+                                Vec<(sheetcore::style::CellStyle, u16)>,
+                            > = std::collections::HashMap::new();
+                            resolved.reserve(items.len());
+                            for (sheet, row, col, mut st) in items {
+                                if sheet >= self.wb.sheets.len() {
+                                    continue;
+                                }
+                                if hosting && !snapshot {
+                                    if let Some(p) = self.wb.sheets[sheet]
+                                        .protection
+                                        .as_ref()
+                                        .filter(|p| p.sheet)
+                                    {
+                                        let cur_id = self.wb.sheets[sheet].style_of(row, col);
+                                        let cur_st = self.wb.styles.get(cur_id).clone();
+                                        if !p.can(sheetcore::protection::ProtOp::FormatCells) {
+                                            revert_by_sheet
+                                                .entry(sheet)
+                                                .or_default()
+                                                .push((row, col, cur_st));
+                                            continue;
+                                        }
+                                        // 即使允许设置单元格格式，也不允许访客篡改锁定/隐藏公式标志以绕过工作表保护
+                                        if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                            st.locked = cur_st.locked;
+                                            st.hidden = cur_st.hidden;
+                                            revert_by_sheet
+                                                .entry(sheet)
+                                                .or_default()
+                                                .push((row, col, st.clone()));
+                                        }
+                                    }
+                                }
+                                let h = sheetcore::sync::cell_style_hash(&st);
+                                let bucket = intern_cache.entry(h).or_default();
+                                let id = if let Some(&(_, id)) =
+                                    bucket.iter().find(|(s, _)| s == &st)
+                                {
+                                    id
+                                } else {
+                                    let id = self.wb.styles.intern(st.clone());
+                                    bucket.push((st, id));
+                                    id
+                                };
+                                resolved.push((sheet, row, col, id));
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    for (sheet, row, col, id) in resolved {
                         self.wb.sheet_mut(sheet).set_style(row, col, id);
                         if first_sheet.is_none() {
                             first_sheet = Some(sheet);
@@ -3896,5 +4004,57 @@ mod ux_safety_collab_tests {
         app.finish_axis_drag(true);
         assert_eq!(app.app.status_level, StatusLevel::Warn);
         assert!(app.status.contains("协作连接中断"));
+    }
+
+    #[test]
+    fn style_palette_event_large_batch_applies_and_enforces_protection_identically() {
+        let _env = crate::test_env::TestEnv::new("style-palette-event-batch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.net = Some(net::host_for_test(1, "Host", "pal", "pw").0);
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+        app.doc.calc.manual_calc = true;
+
+        // 1. Unprotected sheet: 2,048 cells using a 2-entry palette apply cleanly with O(palette) interning.
+        let s_bold = sheetcore::style::CellStyle { bold: true, ..Default::default() };
+        let s_italic = sheetcore::style::CellStyle { italic: true, ..Default::default() };
+        let items: Vec<(u32, u32, u16)> = (0..2_048u32)
+            .map(|r| (r, 0, (r % 2) as u16))
+            .collect();
+        app.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::StylePalette {
+            site: 2,
+            sheet: 0,
+            palette: vec![s_bold.clone(), s_italic.clone()],
+            items,
+            snapshot: false,
+        });
+        app.poll_net();
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 0)).italic);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(2047, 0)).italic);
+
+        // 2. Protected sheet allowing FormatCells must still strip unauthorized locked/hidden changes.
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.sheet = true;
+        prot.perms.format_cells = true;
+        app.wb.sheets[0].protection = Some(prot);
+        let mut unlock_attempt = sheetcore::style::CellStyle::default();
+        unlock_attempt.bold = true;
+        unlock_attempt.locked = false;
+        unlock_attempt.hidden = true;
+        app.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::StylePalette {
+            site: 2,
+            sheet: 0,
+            palette: vec![unlock_attempt],
+            items: vec![(0, 1, 0), (1, 1, 0)],
+            snapshot: false,
+        });
+        app.poll_net();
+        let applied = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1));
+        assert!(applied.bold);
+        assert!(applied.locked, "guest cannot clear locked bit on protected sheet");
+        assert!(!applied.hidden, "guest cannot set hidden bit on protected sheet");
     }
 }

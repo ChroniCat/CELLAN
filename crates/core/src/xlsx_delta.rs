@@ -15,7 +15,7 @@ use quick_xml::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Seek, Write},
     path::Path,
     sync::Arc,
 };
@@ -339,7 +339,7 @@ fn note_edits_with_source(wb: &Workbook) -> impl Iterator<Item = (&Sheet, &str, 
         .filter_map(|s| Some((s, s.source_part.as_deref()?, s.source_cells.as_ref()?)))
 }
 
-fn check_note_sources(zip: &mut ZipArchive<File>, wb: &Workbook) -> Result<()> {
+fn check_note_sources<R: Read + Seek>(zip: &mut ZipArchive<R>, wb: &Workbook) -> Result<()> {
     for (sheet, part, source) in note_edits_with_source(wb) {
         let prior = source.notes.as_ref().with_context(|| {
             format!(
@@ -1791,8 +1791,8 @@ fn replace_spans(xml: &str, edits: impl IntoIterator<Item = Edit>) -> Vec<u8> {
 
 type PackageParts = HashMap<String, Vec<u8>>;
 
-pub(super) fn invalidate_chain(
-    zip: &mut ZipArchive<File>,
+pub(super) fn invalidate_chain<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
     manual: bool,
 ) -> Result<Option<(PackageParts, HashSet<String>)>> {
     const RELS: &str = "xl/_rels/workbook.xml.rels";
@@ -2465,7 +2465,71 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
 pub(super) fn write_with_style_receipt(
     base: &Path, target: &Path, wb: &Workbook, saved_styles: &mut Option<SavedStyles>,
 ) -> Result<DeltaSummary> {
-    let mut zip = ZipArchive::new(File::open(base)?)?;
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    write_delta_core(
+        || Ok(ZipArchive::new(File::open(base)?)?),
+        |zip, part, sheet| crate::notes::edited_parts(zip, part, sheet),
+        Some(dir),
+        wb,
+        saved_styles,
+        || {
+            let (file, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+            Ok((BufWriter::with_capacity(256 * 1024, file), tp))
+        },
+        |mut writer, tp| {
+            writer.flush()?;
+            drop(writer);
+            tp.persist(target)?;
+            Ok(())
+        },
+    )
+}
+
+/// Apply a worksheet/style delta directly from in-memory base ZIP bytes into an in-memory ZIP buffer,
+/// eliminating plaintext temp-file writes and antivirus re-scans during encrypted workbook saves.
+pub(super) fn write_to_memory(
+    base_bytes: &[u8],
+    wb: &Workbook,
+    saved_styles: &mut Option<SavedStyles>,
+    out_bytes: &mut Vec<u8>,
+) -> Result<DeltaSummary> {
+    let cap = base_bytes.len().saturating_add(4096);
+    write_delta_core(
+        || Ok(ZipArchive::new(std::io::Cursor::new(base_bytes))?),
+        |_, _, _| Ok(None),
+        None,
+        wb,
+        saved_styles,
+        || Ok((std::io::Cursor::new(Vec::with_capacity(cap)), ())),
+        |cursor, ()| {
+            *out_bytes = cursor.into_inner();
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_delta_core<R, W, S, FOpen, FNotes, FMake, FFinish>(
+    open_zip: FOpen,
+    mut edit_notes: FNotes,
+    temp_dir: Option<&Path>,
+    wb: &Workbook,
+    saved_styles: &mut Option<SavedStyles>,
+    make_writer: FMake,
+    finish_writer: FFinish,
+) -> Result<DeltaSummary>
+where
+    R: Read + Seek,
+    W: Write + Seek,
+    FOpen: Fn() -> Result<ZipArchive<R>> + Sync,
+    FNotes: FnMut(&mut ZipArchive<R>, &str, &Sheet) -> Result<Option<HashMap<String, Vec<u8>>>>,
+    FMake: FnOnce() -> Result<(W, S)>,
+    FFinish: FnOnce(W, S) -> Result<()>,
+{
+    let mut zip = open_zip()?;
     check_note_sources(&mut zip, wb)?;
     let mut sheets = HashMap::new();
     let mut new_plain_sheets: HashMap<String, &Sheet> = HashMap::new();
@@ -2603,7 +2667,7 @@ pub(super) fn write_with_style_receipt(
             } else { base_map = Some(map.clone()); }
         }
         if sheet.notes_dirty {
-            let Some(notes) = crate::notes::edited_parts(&mut zip, part, sheet)? else {
+            let Some(notes) = edit_notes(&mut zip, part, sheet)? else {
                 return Ok(DeltaSummary::default());
             };
             for (name, data) in notes {
@@ -2752,11 +2816,6 @@ pub(super) fn write_with_style_receipt(
         return Ok(DeltaSummary::default());
     }
 
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-
     // Parallelize multiple dirty worksheets across CPU cores into single-entry temp ZIPs,
     // then splice via O(1) `raw_copy_file`.
     enum ParallelDeltaPart {
@@ -2783,6 +2842,7 @@ pub(super) fn write_with_style_receipt(
         let workers = avail.min(job_count);
         let inner_bands = (avail / job_count).max(1);
         let formula_names_ref = &formula_names;
+        let open_zip_ref = &open_zip;
         let job_queue = std::sync::Mutex::new(jobs.into_iter());
         let results: std::sync::Mutex<
             Vec<Result<Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>>>,
@@ -2798,7 +2858,7 @@ pub(super) fn write_with_style_receipt(
                 let one = (|| -> Result<
                     Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>,
                 > {
-                    let mut z = ZipArchive::new(File::open(base)?)?;
+                    let mut z = open_zip_ref()?;
                     if let Some((mini, sig, used_sst_before)) =
                         try_parallel_high_dirty_sheet(
                             &mut z,
@@ -2882,7 +2942,7 @@ pub(super) fn write_with_style_receipt(
                         let sig = vw.finish(Some("worksheet"))?;
                         let mini = zw.finish()?.into_inner();
                         Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
-                    } else {
+                    } else if let Some(dir) = temp_dir {
                         let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
                         let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
                         let mut local_sst = false;
@@ -2911,6 +2971,8 @@ pub(super) fn write_with_style_receipt(
                         };
                         zw.finish()?.flush()?;
                         Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
+                    } else {
+                        return Ok(None);
                     }
                 })();
                 res.lock().unwrap().push(one);
@@ -2928,9 +2990,8 @@ pub(super) fn write_with_style_receipt(
         }
     }
 
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let (file, tmp) = tmp.into_parts();
-    let mut out = ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+    let (writer, writer_state) = make_writer()?;
+    let mut out = ZipWriter::new(writer);
     for index in 0..zip.len() {
         let part = zip
             .name_for_index(index)
@@ -3096,13 +3157,13 @@ pub(super) fn write_with_style_receipt(
             out.raw_copy_file(raw)?;
         }
     }
-    out.finish()?.flush()?;
+    let finished_writer = out.finish()?;
     drop(zip);
     if let Some(map) = updated_map {
         let signature = updated_styles_sig.context("缺少更新的样式表")?;
         *saved_styles = Some(SavedStyles { signature, map });
     }
-    tmp.persist(target)?;
+    finish_writer(finished_writer, writer_state)?;
     let any_color_filter_dirty = wb.sheets.iter().any(|s| {
         s.filter_dirty && super::worksheet_filter(s).is_some_and(|f| f.has_any_color_filter())
     });

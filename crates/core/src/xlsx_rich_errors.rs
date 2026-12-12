@@ -577,28 +577,30 @@ fn signature<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option
     Some((entry.size(), entry.crc32()))
 }
 
+pub(super) fn sheet_has_modern_errors(s: &crate::Sheet) -> bool {
+    // Numeric slabs cannot contain errors. In a large numeric workbook
+    // the ordinary save path only inspects one tag per allocated slab.
+    s.cells.iter_pages().any(|(_, page)| {
+        page.cols.iter_entries().any(|(_, slab)| {
+            !matches!(slab.as_ref(), crate::store::ColSlab::Numbers(_))
+                && (0..slab.len()).any(|i| {
+                    slab.get_view(i as u32)
+                        .is_some_and(|v| matches!(v.value().as_ref(), crate::Value::Error(k) if modern(*k)))
+                })
+        })
+    })
+}
+
+pub(super) fn workbook_has_modern_errors(wb: &crate::Workbook) -> bool {
+    wb.sheets.iter().any(sheet_has_modern_errors)
+}
+
 pub(super) fn sync(
     path: &Path,
     wb: &crate::Workbook,
     source: Option<&Path>,
 ) -> Result<Vec<String>> {
-    let has_modern: Vec<bool> = wb
-        .sheets
-        .iter()
-        .map(|s| {
-            // Numeric slabs cannot contain errors. In a large numeric workbook
-            // the ordinary save path only inspects one tag per allocated slab.
-            s.cells.iter_pages().any(|(_, page)| {
-                page.cols.iter_entries().any(|(_, slab)| {
-                    !matches!(slab.as_ref(), crate::store::ColSlab::Numbers(_))
-                        && (0..slab.len()).any(|i| {
-                            slab.get_view(i as u32).is_some_and(|v|
-                        matches!(v.value().as_ref(),crate::Value::Error(k) if modern(*k)))
-                        })
-                })
-            })
-        })
-        .collect();
+    let has_modern: Vec<bool> = wb.sheets.iter().map(sheet_has_modern_errors).collect();
     let mut base = source
         .filter(|p| *p != path)
         .and_then(|p| std::fs::File::open(p).ok())

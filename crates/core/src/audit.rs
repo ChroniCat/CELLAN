@@ -2029,10 +2029,7 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
     }
 
     let n_threads = if total_pages >= 16 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
+        crate::formula::pool::max_workers().min(8)
     } else {
         1
     };
@@ -2083,37 +2080,43 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
                 }
             }
         } else {
-            // Wave-pipelined parallel page serialization (bounded working set) feeding SHA-256 strictly in order.
+            // Wave-pipelined parallel page serialization on the persistent formula worker pool
+            // (zero per-wave OS thread creation, bounded working set, strict in-order SHA-256).
             let workers = n_threads.min(pages.len() / 4).max(2);
             let wave_pages = workers * 4;
+            let mut wave_slots: Vec<std::sync::Mutex<(Vec<u8>, u64)>> = (0..wave_pages)
+                .map(|_| std::sync::Mutex::new((Vec::with_capacity(32 * 1024), 0)))
+                .collect();
             for wave in pages.chunks(wave_pages) {
-                let mut results: Vec<(Vec<u8>, u64)> =
-                    (0..wave.len()).map(|_| (Vec::new(), 0)).collect();
-                let per_worker = wave.len().div_ceil(workers);
-                std::thread::scope(|s| {
-                    for (w_pages, w_res) in
-                        wave.chunks(per_worker).zip(results.chunks_mut(per_worker))
-                    {
-                        s.spawn(move || {
-                            let mut scratch = Vec::new();
-                            for (&(pi, page), dst) in w_pages.iter().zip(w_res.iter_mut()) {
-                                dst.0.reserve(32 * 1024);
-                                dst.1 = serialize_page_canonical(
-                                    pi,
-                                    page,
-                                    legacy_v1_lossy,
-                                    &mut dst.0,
-                                    &mut scratch,
-                                );
-                            }
-                        });
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let wave_len = wave.len();
+                let slots_ref = &wave_slots[..wave_len];
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = Vec::new();
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= wave_len {
+                            break;
+                        }
+                        let (pi, page) = wave[i];
+                        let mut guard = slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
+                        guard.0.clear();
+                        guard.1 = serialize_page_canonical(
+                            pi,
+                            page,
+                            legacy_v1_lossy,
+                            &mut guard.0,
+                            &mut scratch,
+                        );
                     }
                 });
-                for (buf, cnt) in results {
+                for slot in &mut wave_slots[..wave_len] {
+                    let (buf, cnt) = slot.get_mut().unwrap_or_else(|e| e.into_inner());
                     if !buf.is_empty() {
-                        h.update(&buf);
+                        h.update(buf.as_slice());
                     }
-                    cell_count += cnt;
+                    cell_count += *cnt;
+                    *cnt = 0;
                 }
             }
         }
@@ -2130,6 +2133,37 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
         }
     }
     digest
+}
+
+/// 尝试从原磁盘路径加载未加密工作簿并核对其审计链头 `(doc_id, head_seq, expected_hash)`，
+/// 核验一致时将各工作表运行时 `Sheet.identity` 对齐到 `target` 以便后续 CoW 净差按逻辑表匹配。
+pub fn load_verified_recovery_baseline(
+    orig_path: &Path,
+    expected_hash: &str,
+    log: &AuditLog,
+    target: &Workbook,
+) -> Option<Workbook> {
+    if !orig_path.is_file() || crate::crypto::needs_password(orig_path) {
+        return None;
+    }
+    let mut orig_wb = crate::xlsx::load(orig_path).ok()?;
+    let same_doc = orig_wb
+        .audit
+        .log
+        .as_ref()
+        .is_some_and(|l| l.doc_id == log.doc_id && l.head_seq() == log.head_seq());
+    if !same_doc || workbook_state_hash(&orig_wb) != expected_hash {
+        return None;
+    }
+    for osh in &mut orig_wb.sheets {
+        if let Some(csh) = target.sheets.iter().find(|c| {
+            (osh.audit_sheet_idx.is_some() && c.audit_sheet_idx == osh.audit_sheet_idx)
+                || c.name == osh.name
+        }) {
+            osh.identity = csh.identity;
+        }
+    }
+    Some(orig_wb)
 }
 
 #[cfg(test)]
@@ -3978,7 +4012,9 @@ impl AuditLog {
         }
 
         // Batch verify ECDSA signatures with per-thread cached CNG provider & imported keys.
-        let mut sig_ok_vec = vec![false; sig_jobs.len()];
+        let sig_ok_vec: Vec<std::sync::atomic::AtomicBool> = (0..sig_jobs.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
         let run_verify = |job: &SigCheckJob<'_>, verifier: &mut crypto_cng::BatchVerifier| -> bool {
             let Some(pk_hex) = job.pubkey_hex else {
                 return false;
@@ -3989,30 +4025,34 @@ impl AuditLog {
             verifier.verify_p256_sha256(&pk, &job.digest, &sig)
         };
         if sig_jobs.len() >= 16 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
+            let workers = crate::formula::pool::max_workers()
                 .min(8)
                 .min(sig_jobs.len() / 4)
                 .max(1);
-            let chunk_size = sig_jobs.len().div_ceil(workers);
-            std::thread::scope(|s| {
-                for (j_chunk, r_chunk) in sig_jobs
-                    .chunks(chunk_size)
-                    .zip(sig_ok_vec.chunks_mut(chunk_size))
-                {
-                    s.spawn(move || {
-                        let mut verifier = crypto_cng::BatchVerifier::new();
-                        for (job, out) in j_chunk.iter().zip(r_chunk.iter_mut()) {
-                            *out = run_verify(job, &mut verifier);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let jobs_ref = &sig_jobs;
+            let out_ref = &sig_ok_vec;
+            crate::formula::pool::run_parallel(workers, |_| {
+                let mut verifier = crypto_cng::BatchVerifier::new();
+                loop {
+                    let start = next_idx.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                    if start >= jobs_ref.len() {
+                        break;
+                    }
+                    let end = (start + 4).min(jobs_ref.len());
+                    for i in start..end {
+                        if run_verify(&jobs_ref[i], &mut verifier) {
+                            out_ref[i].store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                    });
+                    }
                 }
             });
         } else if !sig_jobs.is_empty() {
             let mut verifier = crypto_cng::BatchVerifier::new();
-            for (job, out) in sig_jobs.iter().zip(sig_ok_vec.iter_mut()) {
-                *out = run_verify(job, &mut verifier);
+            for (job, out) in sig_jobs.iter().zip(sig_ok_vec.iter()) {
+                if run_verify(job, &mut verifier) {
+                    out.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         let mut sig_fail_issues: Vec<Option<AuditIssue>> =
@@ -4021,7 +4061,7 @@ impl AuditLog {
             match entry {
                 PendingEntry::Immediate(issue) => res.push_issue(issue),
                 PendingEntry::SigJob(idx) => {
-                    if !sig_ok_vec[idx]
+                    if !sig_ok_vec[idx].load(std::sync::atomic::Ordering::Relaxed)
                         && let Some(issue) = sig_fail_issues[idx].take()
                     {
                         res.push_issue(issue);
@@ -6812,5 +6852,52 @@ mod tests {
         assert!(blame.iter().all(|r| r.seq == 2 && r.ts_ms == 2000));
         // Must remain strictly sorted by (sheet_idx, row, col).
         assert!(blame.windows(2).all(|w| (w[0].sheet_idx, w[0].row, w[0].col) < (w[1].sheet_idx, w[1].row, w[1].col)));
+    }
+
+    #[test]
+    fn workbook_state_hash_pool_parallel_matches_serial_canonical_digest() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // Populate 40 distinct pages (40 * 256 = 10,240 rows) to force the wave-parallel pool path.
+            for p in 0..40u32 {
+                let r = p * 256 + (p % 7);
+                sh.set(r, 0, Cell { value: Value::Number((p as f64) * 1.25), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(format!("row-{p}").into()), formula: None });
+                if p % 3 == 0 {
+                    sh.set(r, 2, Cell { value: Value::Number(0.0), formula: Some(format!("=A{}+1", r + 1).into()) });
+                }
+            }
+        }
+        let parallel_hash = workbook_state_hash(&wb);
+
+        // Compute the exact serial reference digest using `serialize_page_canonical` directly.
+        let mut h = Sha256::new();
+        let write_str = |h: &mut Sha256, s: &str| {
+            h.update((s.len() as u32).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        h.update(b"CELLAN-WB-STATE-V1\n");
+        h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+        h.update([0u8]); // no workbook protection
+        h.update(0u32.to_le_bytes()); // no defined names
+        h.update((wb.sheets.len() as u32).to_le_bytes());
+        let sh = &wb.sheets[0];
+        write_str(&mut h, &sh.name);
+        h.update([u8::from(sh.hidden), u8::from(sh.very_hidden), 0u8]);
+        h.update(0u32.to_le_bytes()); // no merges
+        let mut buf = Vec::new();
+        let mut scratch = Vec::new();
+        let mut cnt = 0u64;
+        for (pi, page) in sh.cells().iter_pages() {
+            buf.clear();
+            cnt += serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
+            if !buf.is_empty() {
+                h.update(&buf);
+            }
+        }
+        h.update(cnt.to_le_bytes());
+        let serial_hash = hex_encode(&h.finalize());
+        assert_eq!(parallel_hash, serial_hash);
     }
 }

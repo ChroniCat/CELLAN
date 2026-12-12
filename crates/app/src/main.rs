@@ -2225,17 +2225,45 @@ impl RevisionLogWriter {
         let (tx, rx) = std::sync::mpsc::channel::<RevisionWriteCmd>();
         let write_failures = self.write_failures.clone();
         let handle = std::thread::spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
+            let mut pending: Option<RevisionWriteCmd> = None;
+            loop {
+                let first = match pending.take() {
+                    Some(cmd) => cmd,
+                    None => match rx.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => break,
+                    },
+                };
+                match first {
                     RevisionWriteCmd::Append { path, entry, legacy } => {
+                        // Coalesce consecutive Appends targeting the same `(path, legacy)` into a
+                        // single file open/write/close while strictly preserving Flush barriers
+                        // and FIFO ordering across different paths.
+                        let mut batch = vec![entry];
+                        while batch.len() < 128 {
+                            match rx.try_recv() {
+                                Ok(RevisionWriteCmd::Append {
+                                    path: next_path,
+                                    entry: next_entry,
+                                    legacy: next_legacy,
+                                }) if next_path == path && next_legacy == legacy => {
+                                    batch.push(next_entry);
+                                }
+                                Ok(other) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let result = if legacy {
-                            sheetcore::revision::append(&path, &entry)
+                            sheetcore::revision::append_batch(&path, &batch)
                         } else {
-                            sheetcore::revision::append_audit(&path, &entry)
+                            sheetcore::revision::append_audit_batch(&path, &batch)
                         };
                         if result.is_err() {
                             // Report failures even when the corresponding open/save was cancelled.
-                            write_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            write_failures.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     RevisionWriteCmd::Flush(ack) => {
@@ -2453,6 +2481,7 @@ impl SheetApp {
         if !canvas_only {
             install_fonts(ctx);
             ui_kit::apply_theme(ctx);
+            audit_store::prewarm_device_keypair();
         }
         // 截图时关掉淡入动画，否则会抓到窗口半透明的中间帧
         if debug_flags::shot() {
@@ -17723,9 +17752,11 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
         self.caches.image_links.forget(doc_uid);
+        self.caches.img_cache.forget_document(doc_uid);
         self.caches.cf_inputs.forget_document(doc_uid);
         self.caches.normal_page_breaks.forget_document(doc_uid);
         self.caches.diagnostics.forget_document(doc_uid);
+        crate::recalc_sched::collect_current_thread_heap_light();
     }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
 

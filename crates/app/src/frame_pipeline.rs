@@ -5744,6 +5744,9 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             || st.pivot_ui.bg_rx.is_some()
             || st.tasks.audit_verify_rx.is_some()
             || st.tasks.audit_sync_rx.is_some()
+            || st.tasks.audit_recovery_rx.is_some()
+            || st.tasks.clean_export_rx.is_some()
+            || st.tasks.pdf_export.is_some()
             || st.tasks.open_aux_rx.is_some()
             || st.workspace.tabs.iter().any(|t| {
                 matches!(
@@ -5751,6 +5754,8 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     TabSlot::Parked(d)
                         if d.core.tasks.audit_verify_rx.is_some()
                             || d.core.tasks.audit_sync_rx.is_some()
+                            || d.core.tasks.audit_recovery_rx.is_some()
+                            || d.core.tasks.clean_export_rx.is_some()
                             || d.core.tasks.open_aux_rx.is_some()
                 )
             })
