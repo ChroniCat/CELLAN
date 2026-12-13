@@ -1237,7 +1237,6 @@ impl Chart {
             hash_f64_slice_128(&s.sizes).hash(&mut h);
             let clen = s.cats.len();
             clen.hash(&mut h);
-            (s.cats.as_ptr() as usize).hash(&mut h);
             if clen <= 4096 {
                 for c in &s.cats {
                     c.hash(&mut h);
@@ -3421,6 +3420,11 @@ mod tests {
         let xy0 = chart.series[0].xy_data_hash();
         let xys0 = chart.series[0].xy_size_data_hash();
         assert_eq!(h0, chart.content_hash());
+        assert_eq!(
+            chart.clone().content_hash(),
+            h0,
+            "cloned chart must preserve identical content_hash"
+        );
 
         // Single-element in-place edit (no Vec reallocation!) must change both hashes.
         chart.series[0].xv[103] = 0.5;

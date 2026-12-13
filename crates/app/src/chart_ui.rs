@@ -960,7 +960,6 @@ impl SheetApp {
             let mut updates: Vec<(usize, Chart)> = Vec::new();
             for &ci in &dirty_charts {
                 let orig = &self.wb.sheets[self.sheet_idx].charts[ci];
-                let before_hash = orig.content_hash();
                 let mut cloned = orig.clone();
                 sheetcore::charts::refresh_chart_from_sheets(
                     &mut cloned,
@@ -969,7 +968,7 @@ impl SheetApp {
                     Some(&styles),
                     sys,
                 );
-                if cloned.content_hash() != before_hash {
+                if cloned != *orig {
                     updates.push((ci, cloned));
                 }
             }
@@ -1017,7 +1016,6 @@ impl SheetApp {
             if is_populated_pivot || !has_any_ref {
                 continue;
             }
-            let before_hash = orig.content_hash();
             let mut cloned = orig.clone();
             sheetcore::charts::refresh_chart_from_sheets(
                 &mut cloned,
@@ -1026,7 +1024,7 @@ impl SheetApp {
                 Some(&styles),
                 sys,
             );
-            if cloned.content_hash() != before_hash {
+            if cloned != *orig {
                 updates.push((ci, cloned));
             }
         }
