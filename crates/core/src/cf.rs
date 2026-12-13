@@ -1869,9 +1869,9 @@ fn rule_has_formula_cfvo(kind: &CfKind) -> bool {
     }
 }
 
-/// Returns `true` when a `CfvoKind::Formula` expression does not call volatile or
-/// cell-position-dependent functions (`RAND`/`NOW`/`TODAY`/`INDIRECT`/`OFFSET`/`ROW`/`COLUMN`/`CELL`/`INFO`),
-/// so it can be pre-evaluated once per rule block instead of per visible cell.
+/// Returns `true` ONLY when a `CfvoKind::Formula` expression depends exclusively on cells
+/// on the current sheet and calls no volatile, position-dependent, or workbook-level functions,
+/// so caching its resolved value keyed by `(sheet.identity, sheet.cell_version())` is 100% sound.
 fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
     let bytes = f.as_bytes();
     let mut i = 0usize;
@@ -1885,6 +1885,41 @@ fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
         }
         if in_str {
             i += 1;
+            continue;
+        }
+        // Reject cross-sheet refs (`!`, `'`), external/structured refs (`[`, `]`), and non-ASCII
+        // identifiers (e.g. Unicode defined names or sheet names) outside string literals.
+        if !b.is_ascii() || matches!(b, b'!' | b'\'' | b'[' | b']') {
+            return false;
+        }
+        // Skip numeric literals including decimals and scientific notation (e.g. `1e-5`, `1.5E+2`)
+        // so `e`/`E` is never mistaken for an identifier.
+        if b.is_ascii_digit()
+            || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut j = i + 1;
+                if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    i = j;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        // Skip absolute row-range endpoints like `$1:$10`.
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
             continue;
         }
         if b == b'$' || b.is_ascii_alphabetic() || b == b'_' {
@@ -1906,19 +1941,36 @@ fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'(' {
-                let name = ident.trim_start_matches('$');
-                if name.eq_ignore_ascii_case("RAND")
-                    || name.eq_ignore_ascii_case("RANDBETWEEN")
-                    || name.eq_ignore_ascii_case("RANDARRAY")
-                    || name.eq_ignore_ascii_case("NOW")
-                    || name.eq_ignore_ascii_case("TODAY")
-                    || name.eq_ignore_ascii_case("INDIRECT")
-                    || name.eq_ignore_ascii_case("OFFSET")
-                    || name.eq_ignore_ascii_case("INFO")
-                    || name.eq_ignore_ascii_case("CELL")
-                    || name.eq_ignore_ascii_case("ROW")
-                    || name.eq_ignore_ascii_case("COLUMN")
+                if ident.starts_with('$') {
+                    return false;
+                }
+                if ident.eq_ignore_ascii_case("RAND")
+                    || ident.eq_ignore_ascii_case("RANDBETWEEN")
+                    || ident.eq_ignore_ascii_case("RANDARRAY")
+                    || ident.eq_ignore_ascii_case("NOW")
+                    || ident.eq_ignore_ascii_case("TODAY")
+                    || ident.eq_ignore_ascii_case("INDIRECT")
+                    || ident.eq_ignore_ascii_case("OFFSET")
+                    || ident.eq_ignore_ascii_case("INFO")
+                    || ident.eq_ignore_ascii_case("CELL")
+                    || ident.eq_ignore_ascii_case("ROW")
+                    || ident.eq_ignore_ascii_case("COLUMN")
+                    || ident.eq_ignore_ascii_case("SHEET")
+                    || ident.eq_ignore_ascii_case("SHEETS")
                 {
+                    return false;
+                }
+            } else {
+                // Non-function identifier: allow only TRUE/FALSE, valid A1 cell refs,
+                // or whole-column range refs adjacent to `:` (e.g. `A:A`, `$A:$B`).
+                // Conservatively rejects all workbook/sheet defined names.
+                let is_bool = ident.eq_ignore_ascii_case("TRUE")
+                    || ident.eq_ignore_ascii_case("FALSE");
+                let is_a1 = parse_a1(ident).is_some();
+                let is_col_range = ((i < bytes.len() && bytes[i] == b':')
+                    || (start > 0 && bytes[start - 1] == b':'))
+                    && parse_col_only(ident).is_some();
+                if !is_bool && !is_a1 && !is_col_range {
                     return false;
                 }
             }
@@ -1926,7 +1978,7 @@ fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
         }
         i += 1;
     }
-    true
+    !in_str
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4547,6 +4599,119 @@ mod wave5_cf_incremental_tests {
             }
         });
         assert_eq!(live_evals, 4, "after sheet mutation, stale formula_cfvos must be bypassed");
+    }
+
+    #[test]
+    fn formula_cfvo_non_local_and_defined_names_are_not_block_cached() {
+        // Non-local, structured, workbook-level, volatile, and defined-name formulas must NOT be block-cached.
+        for non_cacheable in [
+            "Sheet2!$A$1*0.5",
+            "'Summary'!B2+1",
+            "SUM(Table1[Amount])",
+            "Target*0.5",
+            "目标阈值*0.5",
+            "SHEET()*10",
+            "SHEETS()*10",
+            "COLUMN()*50",
+            "ROW()*10",
+            "RAND()*100",
+        ] {
+            assert!(
+                !cfvo_formula_is_block_cacheable(non_cacheable),
+                "expected non-cacheable: {non_cacheable}"
+            );
+        }
+        // Pure same-sheet formulas (incl. scientific notation, whole-column/row ranges, strings containing `!`) remain cacheable.
+        for cacheable in [
+            "AVERAGE($A$1:$A$100)*0.5",
+            "MAX($A:$A)*1e-2",
+            "PERCENTILE.INC($A$1:$A$100, 0.9)+1.5E+2",
+            "SUM($1:$10)",
+            "IF(TRUE,MAX($A$1:$A$10),0)",
+            "COUNTIF($A$1:$A$10,\"Sheet2!ok\")*10",
+        ] {
+            assert!(
+                cfvo_formula_is_block_cacheable(cacheable),
+                "expected cacheable: {cacheable}"
+            );
+        }
+
+        // End-to-end: cross-sheet & defined-name CFVO formulas must re-evaluate live via eval_val
+        // even when `sh` itself is unchanged, while same-sheet scientific-notation CFVO stays cached.
+        let mut sh = Sheet::new("NonLocalCfvo");
+        for r in 0..5u32 {
+            sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+        }
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![
+                CfRule {
+                    kind: CfKind::Scale {
+                        points: vec![
+                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1*0.5".into() }, [0, 0, 0]),
+                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=Target*0.5".into() }, [200, 200, 200]),
+                        ],
+                    },
+                    stop: false,
+                    priority: 1,
+                },
+                CfRule {
+                    kind: CfKind::Bar {
+                        color: [100, 150, 200],
+                        neg_color: None,
+                        show_value: true,
+                        min: Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() },
+                        max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$A$5)*2e0".into() },
+                    },
+                    stop: false,
+                    priority: 2,
+                },
+            ],
+            pivot: false,
+        });
+
+        let mut st = CfStats::default();
+        let mut pre_evals = 0usize;
+        assert!(refresh_stats_with_eval(&sh, &mut st, |f, _, _| {
+            pre_evals += 1;
+            match f {
+                "MAX($A$1:$A$5)*2e0" => Some(Value::Number(100.0)),
+                _ => Some(Value::Number(50.0)),
+            }
+        }));
+        assert_eq!(pre_evals, 1, "only same-sheet MAX($A$1:$A$5)*2e0 should be block-cached");
+
+        let idx = RuleIndex::new(&sh.cf);
+        let rr = idx.row(&sh.cf, 2); // value = 30.0
+        let mut live_calls = Vec::new();
+        let ov1 = rr.overlay_at_with_eval(&st, &sh, 0, |f, _, _| {
+            live_calls.push(f.to_string());
+            match f {
+                "Sheet2!$A$1*0.5" => Some(Value::Number(0.0)),
+                "Target*0.5" => Some(Value::Number(60.0)),
+                "MAX($A$1:$A$5)*2e0" => Some(Value::Number(999.0)),
+                _ => None,
+            }
+        });
+        // 30 / 60 = 0.5 -> [100, 100, 100]; bar uses cached 100.0 -> 30 / 100 = 0.3
+        assert_eq!(ov1.fill, Some([100, 100, 100]));
+        assert!((ov1.bar.unwrap().0 - 0.3).abs() < 1e-5);
+        assert_eq!(live_calls, vec!["Sheet2!$A$1*0.5", "Target*0.5"]);
+
+        // Simulate external mutation on Sheet2 / Target without mutating `sh`: live_eval reflects immediately!
+        live_calls.clear();
+        let ov2 = rr.overlay_at_with_eval(&st, &sh, 0, |f, _, _| {
+            live_calls.push(f.to_string());
+            match f {
+                "Sheet2!$A$1*0.5" => Some(Value::Number(0.0)),
+                "Target*0.5" => Some(Value::Number(30.0)),
+                "MAX($A$1:$A$5)*2e0" => Some(Value::Number(999.0)),
+                _ => None,
+            }
+        });
+        assert_eq!(ov2.fill, Some([200, 200, 200]));
+        assert!((ov2.bar.unwrap().0 - 0.3).abs() < 1e-5);
+        assert_eq!(live_calls, vec!["Sheet2!$A$1*0.5", "Target*0.5"]);
     }
 
     #[test]
