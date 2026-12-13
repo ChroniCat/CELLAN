@@ -1561,6 +1561,7 @@ type SeqKey = (usize, u32, u32);
 type SeqMap = immutable_chunkmap::map::MapM<SeqKey, u64>;
 type AxisSeqTable = HashMap<usize, BTreeMap<u32, (Option<sheetcore::style::CellStyle>, u64)>>;
 const MAX_WATERMARK_META_LOG: usize = 10_000;
+const DELTA_MERGE_COMPACT_SLACK: usize = 2_048;
 const MAX_STRUCT_HISTORY: usize = MAX_WATERMARK_META_LOG;
 type MergeWatermarkLog = std::collections::VecDeque<(u64, usize, u32, u32, u32, u32, bool)>;
 type SheetMetaWatermarkLog = std::collections::VecDeque<(u64, usize, sheetcore::sync::SheetMetaKind)>;
@@ -1684,12 +1685,20 @@ pub(super) fn compact_and_cap_delta_merges(dm: &mut DeltaMergeLog) -> bool {
     compact_and_cap_delta_merges_with_limit(dm, MAX_WATERMARK_META_LOG)
 }
 
+pub(super) fn maybe_compact_delta_merges(dm: &mut DeltaMergeLog) -> bool {
+    if dm.len() > MAX_WATERMARK_META_LOG + DELTA_MERGE_COMPACT_SLACK {
+        compact_and_cap_delta_merges(dm)
+    } else {
+        false
+    }
+}
+
 pub(super) fn push_bounded_delta_merge(
     dm: &mut DeltaMergeLog,
     entry: (usize, u32, u32, u32, u32, bool),
 ) -> bool {
     dm.push_back(entry);
-    compact_and_cap_delta_merges(dm)
+    maybe_compact_delta_merges(dm)
 }
 
 /// Spawn a worker thread wrapped in `CollectThreadHeapGuard` declared *outside* `f()` so
@@ -17803,6 +17812,30 @@ mod integrity_tests {
         assert_eq!(dm.len(), 8);
         assert_eq!(dm.front(), Some(&(0, 5, 0, 5, 1, true)));
         assert_eq!(dm.back(), Some(&(0, 12, 0, 12, 1, true)));
+
+        // Hysteresis in push_bounded_delta_merge amortizes compaction across DELTA_MERGE_COMPACT_SLACK pushes.
+        let mut hys = DeltaMergeLog::new();
+        let high_water = MAX_WATERMARK_META_LOG + DELTA_MERGE_COMPACT_SLACK;
+        for r in 0..(high_water as u32) {
+            assert!(
+                !push_bounded_delta_merge(&mut hys, (0, r, 0, r, 1, true)),
+                "must not compact before exceeding high-water mark"
+            );
+        }
+        assert_eq!(hys.len(), high_water);
+        assert!(
+            push_bounded_delta_merge(&mut hys, (0, high_water as u32, 0, high_water as u32, 1, true)),
+            "crossing high-water mark must compact down to MAX_WATERMARK_META_LOG and signal eviction"
+        );
+        assert_eq!(hys.len(), MAX_WATERMARK_META_LOG);
+        assert_eq!(
+            hys.front(),
+            Some(&(0, (DELTA_MERGE_COMPACT_SLACK + 1) as u32, 0, (DELTA_MERGE_COMPACT_SLACK + 1) as u32, 1, true))
+        );
+        assert_eq!(
+            hys.back(),
+            Some(&(0, high_water as u32, 0, high_water as u32, 1, true))
+        );
     }
 
     #[test]

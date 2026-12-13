@@ -832,7 +832,6 @@ impl CellShiftHost {
         }
         drop(comments);
         let mut merges = lock_unpoison(&self.merges);
-        let mut evicted_merges = false;
         for m in &canonical.merges {
             let (old, new) = if forward {
                 (m.before, m.after)
@@ -844,11 +843,11 @@ impl CellShiftHost {
                 .map(|m| (m, false))
                 .chain(new.into_iter().map(|m| (m, true)))
             {
-                evicted_merges |=
-                    push_bounded_delta_merge(&mut merges, (sheet, rect.0, rect.1, rect.2, rect.3, on));
+                merges.push_back((sheet, rect.0, rect.1, rect.2, rect.3, on));
                 wm.record_merge(sheet, rect, on);
             }
         }
+        let evicted_merges = maybe_compact_delta_merges(&mut merges);
         drop(merges);
         if evicted_merges {
             lock_unpoison(&self.base_hash).clear();
@@ -1089,18 +1088,15 @@ impl CellShiftHost {
                         let before: BTreeSet<_> = old.iter().copied().collect();
                         let after: BTreeSet<_> = new.iter().copied().collect();
                         let mut merges = lock_unpoison(&self.merges);
-                        let mut evicted_merges = false;
                         for (rect, on) in before
                             .difference(&after)
                             .map(|r| (r, false))
                             .chain(after.difference(&before).map(|r| (r, true)))
                         {
-                            evicted_merges |= push_bounded_delta_merge(
-                                &mut merges,
-                                (s.sheet, rect.0, rect.1, rect.2, rect.3, on),
-                            );
+                            merges.push_back((s.sheet, rect.0, rect.1, rect.2, rect.3, on));
                             wm.record_merge(s.sheet, *rect, on);
                         }
+                        let evicted_merges = maybe_compact_delta_merges(&mut merges);
                         drop(merges);
                         if evicted_merges {
                             lock_unpoison(&self.base_hash).clear();
@@ -1432,11 +1428,11 @@ impl CellShiftHost {
 
         if !merge_changes.is_empty() {
             let mut merges = lock_unpoison(&self.merges);
-            let mut evicted_merges = false;
             for (sh, r1, c1, r2, c2, on) in merge_changes {
-                evicted_merges |= push_bounded_delta_merge(&mut merges, (sh, r1, c1, r2, c2, on));
+                merges.push_back((sh, r1, c1, r2, c2, on));
                 wm.record_merge(sh, (r1, c1, r2, c2), on);
             }
+            let evicted_merges = maybe_compact_delta_merges(&mut merges);
             drop(merges);
             if evicted_merges {
                 lock_unpoison(&self.base_hash).clear();
@@ -1545,14 +1541,11 @@ impl CellShiftHost {
 
                         if !sheet.merges.is_empty() {
                             let mut merges = lock_unpoison(&self.merges);
-                            let mut evicted_merges = false;
                             for &rect in &sheet.merges {
-                                evicted_merges |= push_bounded_delta_merge(
-                                    &mut merges,
-                                    (idx, rect.0, rect.1, rect.2, rect.3, true),
-                                );
+                                merges.push_back((idx, rect.0, rect.1, rect.2, rect.3, true));
                                 wm.record_merge(idx, rect, true);
                             }
+                            let evicted_merges = maybe_compact_delta_merges(&mut merges);
                             drop(merges);
                             if evicted_merges {
                                 lock_unpoison(&self.base_hash).clear();
@@ -1989,16 +1982,13 @@ impl CellShiftHost {
         // 4. Record merges on newly inserted sheets.
         if patch.inserted_sheets.iter().any(|s| !s.merges.is_empty()) {
             let mut merges = lock_unpoison(&self.merges);
-            let mut evicted_merges = false;
             for ins in &patch.inserted_sheets {
                 for &rect in &ins.merges {
-                    evicted_merges |= push_bounded_delta_merge(
-                        &mut merges,
-                        (ins.index, rect.0, rect.1, rect.2, rect.3, true),
-                    );
+                    merges.push_back((ins.index, rect.0, rect.1, rect.2, rect.3, true));
                     wm.record_merge(ins.index, rect, true);
                 }
             }
+            let evicted_merges = maybe_compact_delta_merges(&mut merges);
             drop(merges);
             if evicted_merges {
                 lock_unpoison(&self.base_hash).clear();
