@@ -8,34 +8,361 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 
 struct Table<'a> {
+    rows_len: usize,
+    body: Option<Range<usize>>,
+    item_tag: &'static str,
     rows: Vec<Range<usize>>,
+    rows_complete: bool,
+    lazy_valid: Option<bool>,
     count: Range<usize>,
     end: usize,
     close_empty: Option<String>,
     added: Vec<String>,
-    lookup: Option<HashMap<Cow<'a, str>, u16>>,
+    lookup: Option<super::super::fresh::FxHashMap<Cow<'a, str>, u16>>,
+}
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    let mut pos = 0usize;
+    while pos <= last_start {
+        let rel = super::super::sheets::stream::simd_memchr(first, &haystack[pos..=last_start])?;
+        let i = pos + rel;
+        if &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        pos = i + 1;
+    }
+    None
+}
+
+fn contains_bang_tag(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = super::super::sheets::stream::simd_memchr(b'!', &bytes[pos..]) {
+        let idx = pos + rel;
+        if idx > 0 && bytes[idx - 1] == b'<' {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Scan unprefixed direct `<item_tag ...>...</item_tag>` or `<item_tag .../>` children inside
+/// `xml[body.start..body.end]` (which is already verified free of comments/CDATA/xmlns).
+/// When `max_items` is `Some(k)`, stops as soon as `out.len() >= k` and returns `Some(cursor)`
+/// so callers can resume lazily; when `None`, scans to `body.end` and returns `Some(body.end)`.
+fn scan_direct_items_fast(
+    xml: &str,
+    scan_start: usize,
+    body_end: usize,
+    item_tag: &str,
+    out: Option<&mut Vec<Range<usize>>>,
+    max_items: Option<usize>,
+) -> Option<(usize, usize)> {
+    let bytes = xml.as_bytes();
+    let tag_bytes = item_tag.as_bytes();
+    let mut pos = scan_start;
+    let mut count = 0usize;
+    let mut out = out;
+    while pos < body_end {
+        while pos < body_end && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= body_end {
+            break;
+        }
+        if let Some(limit) = max_items
+            && count >= limit
+        {
+            return Some((count, pos));
+        }
+        if bytes[pos] != b'<' {
+            return None;
+        }
+        let item_start = pos;
+        let name_start = pos + 1;
+        let name_end = name_start + tag_bytes.len();
+        if name_end > body_end || &bytes[name_start..name_end] != tag_bytes {
+            return None;
+        }
+        if name_end >= body_end
+            || !matches!(
+                bytes[name_end],
+                b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+            )
+        {
+            return None;
+        }
+        // Scan end of opening tag respecting quotes.
+        let mut i = name_end;
+        let mut quote = 0u8;
+        let mut open_end = None;
+        while i < body_end {
+            let b = bytes[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                } else if b == b'<' {
+                    return None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                open_end = Some(i + 1);
+                break;
+            } else if b == b'<' {
+                return None;
+            }
+            i += 1;
+        }
+        let oe = open_end?;
+        let item_end = if bytes[oe - 2] == b'/' {
+            oe
+        } else {
+            // Walk nested tags until depth returns to 0.
+            let mut depth = 1usize;
+            let mut cur = oe;
+            while depth > 0 {
+                let rel = super::super::sheets::stream::simd_memchr(b'<', &bytes[cur..body_end])?;
+                let lt = cur + rel;
+                if lt + 1 >= body_end {
+                    return None;
+                }
+                if bytes[lt + 1] == b'/' {
+                    // Closing tag
+                    let gt_rel =
+                        super::super::sheets::stream::simd_memchr(b'>', &bytes[lt + 2..body_end])?;
+                    let gt = lt + 2 + gt_rel;
+                    depth -= 1;
+                    if depth == 0 {
+                        let cname = &bytes[lt + 2..gt];
+                        let cname_trim = cname
+                            .iter()
+                            .rposition(|b| !b.is_ascii_whitespace())
+                            .map_or(&[][..], |end| &cname[..=end]);
+                        if cname_trim != tag_bytes {
+                            return None;
+                        }
+                    }
+                    cur = gt + 1;
+                } else {
+                    // Nested open or self-closing tag
+                    let mut j = lt + 1;
+                    let mut q = 0u8;
+                    let mut end_gt = None;
+                    while j < body_end {
+                        let b = bytes[j];
+                        if q != 0 {
+                            if b == q {
+                                q = 0;
+                            } else if b == b'<' {
+                                return None;
+                            }
+                        } else if b == b'"' || b == b'\'' {
+                            q = b;
+                        } else if b == b'>' {
+                            end_gt = Some(j);
+                            break;
+                        } else if b == b'<' {
+                            return None;
+                        }
+                        j += 1;
+                    }
+                    let gt = end_gt?;
+                    if bytes[gt - 1] != b'/' {
+                        depth += 1;
+                    }
+                    cur = gt + 1;
+                }
+            }
+            cur
+        };
+        if let Some(vec) = out.as_deref_mut() {
+            vec.push(item_start..item_end);
+        }
+        count += 1;
+        pos = item_end;
+    }
+    Some((count, pos))
 }
 
 impl<'a> Table<'a> {
+    fn from_eager(
+        rows: Vec<Range<usize>>,
+        item_tag: &'static str,
+        count: Range<usize>,
+        end: usize,
+        close_empty: Option<String>,
+    ) -> Self {
+        let rows_len = rows.len();
+        Self {
+            rows_len,
+            body: None,
+            item_tag,
+            rows,
+            rows_complete: true,
+            lazy_valid: Some(true),
+            count,
+            end,
+            close_empty,
+            added: Vec::new(),
+            lookup: None,
+        }
+    }
+
+    fn ensure_valid(&mut self, xml: &'a str) -> bool {
+        if let Some(ok) = self.lazy_valid {
+            return ok;
+        }
+        let ok = if let Some(body) = self.body.clone() {
+            scan_direct_items_fast(xml, body.start, body.end, self.item_tag, None, None)
+                .is_some_and(|(cnt, end_pos)| cnt == self.rows_len && end_pos == body.end)
+        } else {
+            self.rows_len == 0
+        };
+        self.lazy_valid = Some(ok);
+        ok
+    }
+
+    fn row_range_lazy(&mut self, xml: &'a str, index: usize) -> Option<Range<usize>> {
+        if !self.ensure_valid(xml) {
+            return None;
+        }
+        if index < self.rows.len() {
+            return Some(self.rows[index].clone());
+        }
+        if self.rows_complete || index >= self.rows_len {
+            return None;
+        }
+        let body = self.body.clone()?;
+        let scan_from = self.rows.last().map_or(body.start, |r| r.end);
+        let need = index + 1 - self.rows.len();
+        let (_, end_pos) = scan_direct_items_fast(
+            xml,
+            scan_from,
+            body.end,
+            self.item_tag,
+            Some(&mut self.rows),
+            Some(need),
+        )?;
+        if end_pos >= body.end && self.rows.len() == self.rows_len {
+            self.rows_complete = true;
+        }
+        self.rows.get(index).cloned()
+    }
+
+    fn ensure_all_rows(&mut self, xml: &'a str) -> bool {
+        if !self.ensure_valid(xml) {
+            return false;
+        }
+        if self.rows_complete {
+            return true;
+        }
+        let Some(body) = self.body.clone() else {
+            self.rows_complete = true;
+            return true;
+        };
+        let scan_from = self.rows.last().map_or(body.start, |r| r.end);
+        let Some((_, _)) = scan_direct_items_fast(
+            xml,
+            scan_from,
+            body.end,
+            self.item_tag,
+            Some(&mut self.rows),
+            None,
+        ) else {
+            return false;
+        };
+        self.rows_complete = true;
+        self.rows.len() == self.rows_len
+    }
+
     fn intern(&mut self, xml: &'a str, value: String) -> Option<u16> {
-        let lookup = self.lookup.get_or_insert_with(|| {
-            let mut map = HashMap::with_capacity(self.rows.len() + 8);
-            for (i, r) in self.rows.iter().enumerate() {
-                if let Ok(idx) = u16::try_from(i) {
-                    map.entry(Cow::Borrowed(&xml[r.clone()])).or_insert(idx);
-                }
+        if !self.ensure_valid(xml) {
+            return None;
+        }
+        if let Some(lookup) = self.lookup.as_mut() {
+            if let Some(&idx) = lookup.get(value.as_str()) {
+                return Some(idx);
             }
-            map
-        });
-        if let Some(&idx) = lookup.get(value.as_str()) {
+            let idx = u16::try_from(self.rows_len + self.added.len()).ok()?;
+            if idx >= 65_490 {
+                return None;
+            }
+            lookup.insert(Cow::Owned(value.clone()), idx);
+            self.added.push(value);
             return Some(idx);
         }
-        let idx = u16::try_from(self.rows.len() + self.added.len()).ok()?;
+
+        // Fast path for sparse style edits (1-3 additions): avoid constructing a 3,000+ entry
+        // HashMap just to check a single appended <xf> or <font>.
+        if self.added.len() < 3 {
+            for (j, existing) in self.added.iter().enumerate() {
+                if existing == &value {
+                    return u16::try_from(self.rows_len + j).ok();
+                }
+            }
+            let maybe_present = if self.rows_complete {
+                true
+            } else if let Some(body) = self.body.as_ref() {
+                find_subslice(xml[body.clone()].as_bytes(), value.as_bytes()).is_some()
+            } else {
+                false
+            };
+            if maybe_present {
+                if !self.rows_complete && !self.ensure_all_rows(xml) {
+                    return None;
+                }
+                let vlen = value.len();
+                for (i, r) in self.rows.iter().enumerate() {
+                    if r.len() == vlen && &xml[r.clone()] == value.as_str() {
+                        return u16::try_from(i).ok();
+                    }
+                }
+            }
+            let idx = u16::try_from(self.rows_len + self.added.len()).ok()?;
+            // Leave room for the collection count and avoid Excel's style limit.
+            if idx >= 65_490 {
+                return None;
+            }
+            self.added.push(value);
+            return Some(idx);
+        }
+
+        if !self.ensure_all_rows(xml) {
+            return None;
+        }
+        let mut map = super::super::fresh::FxHashMap::default();
+        map.reserve(self.rows_len + self.added.len() + 8);
+        for (i, r) in self.rows.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(i) {
+                map.entry(Cow::Borrowed(&xml[r.clone()])).or_insert(idx);
+            }
+        }
+        for (j, added) in self.added.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(self.rows_len + j) {
+                map.entry(Cow::Owned(added.clone())).or_insert(idx);
+            }
+        }
+        if let Some(&idx) = map.get(value.as_str()) {
+            self.lookup = Some(map);
+            return Some(idx);
+        }
+        let idx = u16::try_from(self.rows_len + self.added.len()).ok()?;
         // Leave room for the collection count and avoid Excel's style limit.
         if idx >= 65_490 {
             return None;
         }
-        lookup.insert(Cow::Owned(value.clone()), idx);
+        map.insert(Cow::Owned(value.clone()), idx);
+        self.lookup = Some(map);
         self.added.push(value);
         Some(idx)
     }
@@ -44,7 +371,7 @@ impl<'a> Table<'a> {
         if self.added.is_empty() {
             return;
         }
-        edits.push((self.count, (self.rows.len() + self.added.len()).to_string()));
+        edits.push((self.count, (self.rows_len + self.added.len()).to_string()));
         let rows = self.added.concat();
         if let Some(close) = self.close_empty {
             edits.push((self.end..self.end + 2, format!(">{rows}{close}")));
@@ -619,16 +946,422 @@ pub(super) struct Styles<'a> {
     fills: Option<Table<'a>>,
     borders: Option<Table<'a>>,
     cell_style_xfs: Option<Vec<Range<usize>>>,
+    cell_style_xfs_body: Option<Range<usize>>,
     has_cell_style_xfs: bool,
     formats: Option<NumberFormats<'a>>,
+    lazy_num_fmts: Option<(Option<(Range<usize>, Range<usize>, usize, Option<String>)>, usize)>,
     xfs: Table<'a>,
     resolved: HashMap<(u16, u16, u16), u16>,
 }
 
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            } else if b == b'<' {
+                return None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i + 1);
+        } else if b == b'<' && i > start {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 impl<'a> Styles<'a> {
+    /// 优先走零 DOM、字节偏移快速索引（标准无前缀 `xl/styles.xml`，按需懒解析
+    /// `<fills>` / `<borders>` / `<numFmts>` / `<cellXfs>` 单项），
+    /// 遇到命名空间前缀、注释/CDATA、重绑定或异常结构时无缝回退至完整流式解析器。
+    pub(super) fn new(xml: &'a str) -> Option<Self> {
+        if let Some(fast) = Self::try_new_fast(xml) {
+            return Some(fast);
+        }
+        Self::new_streaming(xml)
+    }
+
+    fn try_new_fast(xml: &'a str) -> Option<Self> {
+        let bytes = xml.as_bytes();
+        if contains_bang_tag(bytes) {
+            return None;
+        }
+        let mut pos = if bytes.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes[pos..].starts_with(b"<?xml") {
+            let end_decl = find_subslice(&bytes[pos + 5..], b"?>")?;
+            pos += 5 + end_decl + 2;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+        if !bytes[pos..].starts_with(b"<styleSheet")
+            || !bytes
+                .get(pos + "<styleSheet".len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            return None;
+        }
+        let root_start = pos;
+        let root_end = find_tag_end(bytes, root_start)?;
+        if bytes[root_end - 2] == b'/' {
+            return None;
+        }
+        let ns_range = find_attr_value_range(xml, root_start, root_end, "xmlns")?;
+        if &xml[ns_range] != NS {
+            return None;
+        }
+        let root_open = xml[root_start..root_end].to_owned();
+        let root_close_pos = xml.rfind("</styleSheet>")?;
+        if root_close_pos < root_end {
+            return None;
+        }
+        if !bytes[root_close_pos + "</styleSheet>".len()..]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+        {
+            return None;
+        }
+
+        let mut fonts: Option<Table<'a>> = None;
+        let mut fills: Option<Table<'a>> = None;
+        let mut borders: Option<Table<'a>> = None;
+        let mut xfs: Option<Table<'a>> = None;
+        let mut cell_style_xfs_body: Option<Range<usize>> = None;
+        let mut has_cell_style_xfs = false;
+        let mut num_fmts_span: Option<(Range<usize>, Range<usize>, usize, Option<String>)> = None;
+        let mut before_fonts: Option<usize> = None;
+
+        let mut cur = root_end;
+        while cur < root_close_pos {
+            while cur < root_close_pos && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur >= root_close_pos {
+                break;
+            }
+            if bytes[cur] != b'<' || bytes.get(cur + 1) == Some(&b'/') {
+                return None;
+            }
+            let open_end = find_tag_end(bytes, cur)?;
+            if open_end > root_close_pos {
+                return None;
+            }
+            let name_start = cur + 1;
+            let mut name_end = name_start;
+            while name_end < open_end
+                && !matches!(
+                    bytes[name_end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+                )
+            {
+                name_end += 1;
+            }
+            let tag = &xml[name_start..name_end];
+            if tag.is_empty() || tag.contains(':') {
+                return None;
+            }
+            let is_empty = bytes[open_end - 2] == b'/';
+            let (body_start, body_end, next_cur) = if is_empty {
+                (open_end - 2, open_end - 2, open_end)
+            } else {
+                let close_tag = format!("</{tag}>");
+                let close_rel =
+                    find_subslice(&bytes[open_end..root_close_pos], close_tag.as_bytes())?;
+                let close_pos = open_end + close_rel;
+                // Bail out to streaming parser if the same tag name is nested inside itself.
+                let nested_pat = format!("<{tag}");
+                if let Some(nrel) = find_subslice(&bytes[open_end..close_pos], nested_pat.as_bytes())
+                    && bytes
+                        .get(open_end + nrel + nested_pat.len())
+                        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
+                {
+                    return None;
+                }
+                (open_end, close_pos, close_pos + close_tag.len())
+            };
+
+            if let Some(sec) = Section::from_tag(tag) {
+                if find_subslice(&bytes[cur..next_cur], b"xmlns").is_some() {
+                    return None;
+                }
+                if sec == Section::Fonts && before_fonts.is_none() {
+                    before_fonts = Some(cur);
+                }
+                match sec {
+                    Section::CellStyleXfs => {
+                        if has_cell_style_xfs {
+                            return None;
+                        }
+                        has_cell_style_xfs = true;
+                        if !is_empty {
+                            cell_style_xfs_body = Some(body_start..body_end);
+                        }
+                    }
+                    Section::NumFmts => {
+                        if num_fmts_span.is_some() {
+                            return None;
+                        }
+                        let cr = find_attr_value_range(xml, cur, open_end, "count")?;
+                        let count_val = xml[cr.clone()].parse::<usize>().ok()?;
+                        if is_empty {
+                            if count_val != 0 {
+                                return None;
+                            }
+                            num_fmts_span = Some((
+                                body_start..body_end,
+                                cr,
+                                0,
+                                Some("</numFmts>".to_owned()),
+                            ));
+                        } else {
+                            num_fmts_span = Some((body_start..body_end, cr, count_val, None));
+                        }
+                    }
+                    Section::Fonts | Section::Fills | Section::Borders | Section::CellXfs => {
+                        let slot = match sec {
+                            Section::Fonts => &mut fonts,
+                            Section::Fills => &mut fills,
+                            Section::Borders => &mut borders,
+                            Section::CellXfs => &mut xfs,
+                            _ => unreachable!(),
+                        };
+                        if slot.is_some() {
+                            return None;
+                        }
+                        let cr = find_attr_value_range(xml, cur, open_end, "count")?;
+                        let count_val = xml[cr.clone()].parse::<usize>().ok()?;
+                        let item_tag = sec.item_name();
+                        if is_empty {
+                            if count_val != 0 {
+                                return None;
+                            }
+                            *slot = Some(Table::from_eager(
+                                Vec::new(),
+                                item_tag,
+                                cr,
+                                open_end - 2,
+                                Some(format!("</{tag}>")),
+                            ));
+                        } else {
+                            let eager_validate = matches!(sec, Section::Fonts | Section::CellXfs);
+                            let lazy_valid = if eager_validate {
+                                let (cnt, end_pos) = scan_direct_items_fast(
+                                    xml, body_start, body_end, item_tag, None, None,
+                                )?;
+                                if cnt != count_val || end_pos != body_end {
+                                    return None;
+                                }
+                                Some(true)
+                            } else {
+                                None
+                            };
+                            *slot = Some(Table {
+                                rows_len: count_val,
+                                body: Some(body_start..body_end),
+                                item_tag,
+                                rows: Vec::new(),
+                                rows_complete: count_val == 0,
+                                lazy_valid,
+                                count: cr,
+                                end: body_end,
+                                close_empty: None,
+                                added: Vec::new(),
+                                lookup: None,
+                            });
+                        }
+                    }
+                }
+            }
+            cur = next_cur;
+        }
+
+        let fonts = fonts?;
+        let xfs = xfs?;
+        let before_fonts = before_fonts?;
+        Some(Self {
+            xml,
+            root_open,
+            root_qname: "styleSheet".to_owned(),
+            prefix: String::new(),
+            fonts,
+            fills,
+            borders,
+            cell_style_xfs: if has_cell_style_xfs && cell_style_xfs_body.is_none() {
+                Some(Vec::new())
+            } else {
+                None
+            },
+            cell_style_xfs_body,
+            has_cell_style_xfs,
+            formats: None,
+            lazy_num_fmts: Some((num_fmts_span, before_fonts)),
+            xfs,
+            resolved: HashMap::new(),
+        })
+    }
+
+    fn ensure_formats(&mut self) -> Option<&mut NumberFormats<'a>> {
+        if let Some((num_fmts_span, before_fonts)) = self.lazy_num_fmts.take() {
+            let mut highest_num_fmt_id: u16 = 163;
+            // Scan all `numFmtId="..."` occurrences in `self.xml` without full XML tokenization.
+            let bytes = self.xml.as_bytes();
+            let needle = b"numFmtId=";
+            let mut pos = 0usize;
+            while let Some(rel) = find_subslice(&bytes[pos..], needle) {
+                let start = pos + rel + needle.len();
+                let mut i = start;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    let vs = i;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        match self.xml[vs..i].parse::<u16>() {
+                            Ok(id) => highest_num_fmt_id = highest_num_fmt_id.max(id),
+                            Err(_) => {
+                                // `numFmtId=` may appear inside a quoted `formatCode` literal;
+                                // fall back to exact XML attribute scanning.
+                                let mut reader = Reader::from_str(self.xml);
+                                highest_num_fmt_id = 163;
+                                loop {
+                                    match reader.read_event().ok()? {
+                                        Event::Start(ref e) | Event::Empty(ref e) => {
+                                            for a in e.attributes() {
+                                                let a = a.ok()?;
+                                                if a.key.as_ref() == "numFmtId" {
+                                                    let id = a.value.parse::<u16>().ok()?;
+                                                    highest_num_fmt_id = highest_num_fmt_id.max(id);
+                                                }
+                                            }
+                                        }
+                                        Event::Eof => break,
+                                        _ => {}
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    pos = i + 1;
+                } else {
+                    pos = start;
+                }
+            }
+
+            let mut codes: HashMap<u16, String> = HashMap::new();
+            let table = if let Some((body, count_range, count_val, close_empty)) = num_fmts_span {
+                if close_empty.is_some() {
+                    Some(Table::from_eager(
+                        Vec::new(),
+                        "numFmt",
+                        count_range,
+                        body.start,
+                        close_empty,
+                    ))
+                } else {
+                    let mut rows = Vec::with_capacity(count_val);
+                    let (cnt, end_pos) = scan_direct_items_fast(
+                        self.xml,
+                        body.start,
+                        body.end,
+                        "numFmt",
+                        Some(&mut rows),
+                        None,
+                    )?;
+                    if cnt != count_val || end_pos != body.end {
+                        return None;
+                    }
+                    for r in &rows {
+                        let frag = &self.xml[r.clone()];
+                        let mut reader = Reader::from_str(frag);
+                        let ev = reader.read_event().ok()?;
+                        let (e, empty) = match ev {
+                            Event::Empty(e) => (e, true),
+                            Event::Start(e) => (e, false),
+                            _ => return None,
+                        };
+                        let mut id_opt = None;
+                        let mut fmt_opt = None;
+                        for a in e.attributes() {
+                            let a = a.ok()?;
+                            match a.key.as_ref() {
+                                "numFmtId" => id_opt = a.value.parse::<u16>().ok(),
+                                "formatCode" => {
+                                    fmt_opt = quick_xml::escape::unescape(&a.value)
+                                        .ok()
+                                        .map(Cow::into_owned);
+                                }
+                                _ => return None,
+                            }
+                        }
+                        if !empty {
+                            loop {
+                                match reader.read_event().ok()? {
+                                    Event::Start(_) | Event::Empty(_) => return None,
+                                    Event::End(_) => break,
+                                    Event::Eof => return None,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let (Some(id), Some(fc)) = (id_opt, fmt_opt) else {
+                            return None;
+                        };
+                        if codes.insert(id, fc).is_some() {
+                            return None;
+                        }
+                    }
+                    Some(Table::from_eager(rows, "numFmt", count_range, body.end, None))
+                }
+            } else {
+                None
+            };
+
+            self.formats = Some(NumberFormats {
+                prefix: self.prefix.clone(),
+                table,
+                before_fonts,
+                codes,
+                next: highest_num_fmt_id.checked_add(1),
+                added: Vec::new(),
+            });
+        }
+        self.formats.as_mut()
+    }
+
+    fn cell_style_xf_range(&mut self, index: usize) -> Option<Range<usize>> {
+        if self.cell_style_xfs.is_none()
+            && let Some(body) = self.cell_style_xfs_body.take()
+        {
+            let mut rows = Vec::new();
+            if let Some((_, end_pos)) =
+                scan_direct_items_fast(self.xml, body.start, body.end, "xf", Some(&mut rows), None)
+                && end_pos == body.end
+            {
+                self.cell_style_xfs = Some(rows);
+            }
+        }
+        self.cell_style_xfs.as_ref()?.get(index).cloned()
+    }
+
     /// 单遍流式索引 `xl/styles.xml`：不构造全量 `roxmltree` DOM，
     /// 仅记录各表子项字节切片范围，后续按需对单个修改记录做微片段解析。
-    pub(super) fn new(xml: &'a str) -> Option<Self> {
+    fn new_streaming(xml: &'a str) -> Option<Self> {
         let mut reader = Reader::from_str(xml);
         let mut depth = 0usize;
         let mut root_open = String::new();
@@ -759,14 +1492,13 @@ impl<'a> Styles<'a> {
                                 };
                                 slot.seen += 1;
                                 if valid && slot.seen == 1 {
-                                    slot.table = Some(Table {
-                                        rows: Vec::new(),
-                                        count: count_range.unwrap(),
-                                        end: end - 2,
-                                        close_empty: Some(format!("</{prefix}{}>", sec.tag_name())),
-                                        added: Vec::new(),
-                                        lookup: None,
-                                    });
+                                    slot.table = Some(Table::from_eager(
+                                        Vec::new(),
+                                        sec.item_name(),
+                                        count_range.unwrap(),
+                                        end - 2,
+                                        Some(format!("</{prefix}{}>", sec.tag_name())),
+                                    ));
                                 } else {
                                     slot.valid = false;
                                     slot.table = None;
@@ -884,14 +1616,13 @@ impl<'a> Styles<'a> {
                             };
                             slot.seen += 1;
                             if ok && slot.seen == 1 {
-                                slot.table = Some(Table {
+                                slot.table = Some(Table::from_eager(
                                     rows,
-                                    count: count_range.unwrap(),
-                                    end: start,
-                                    close_empty: None,
-                                    added: Vec::new(),
-                                    lookup: None,
-                                });
+                                    sec.item_name(),
+                                    count_range.unwrap(),
+                                    start,
+                                    None,
+                                ));
                             } else {
                                 slot.valid = false;
                                 slot.table = None;
@@ -941,21 +1672,24 @@ impl<'a> Styles<'a> {
             fills,
             borders,
             cell_style_xfs,
+            cell_style_xfs_body: None,
             has_cell_style_xfs,
             formats,
+            lazy_num_fmts: None,
             xfs,
             resolved: HashMap::new(),
         })
     }
 
-    fn row_range(&self, table: &str, index: u16) -> Option<Range<usize>> {
+    fn row_range(&mut self, table: &str, index: u16) -> Option<Range<usize>> {
         let i = usize::from(index);
+        let xml = self.xml;
         match table {
-            "fonts" => self.fonts.rows.get(i).cloned(),
-            "fills" => self.fills.as_ref()?.rows.get(i).cloned(),
-            "borders" => self.borders.as_ref()?.rows.get(i).cloned(),
-            "cellXfs" => self.xfs.rows.get(i).cloned(),
-            "cellStyleXfs" => self.cell_style_xfs.as_ref()?.get(i).cloned(),
+            "fonts" => self.fonts.row_range_lazy(xml, i),
+            "fills" => self.fills.as_mut()?.row_range_lazy(xml, i),
+            "borders" => self.borders.as_mut()?.row_range_lazy(xml, i),
+            "cellXfs" => self.xfs.row_range_lazy(xml, i),
+            "cellStyleXfs" => self.cell_style_xf_range(i),
             _ => None,
         }
     }
@@ -1059,8 +1793,7 @@ impl<'a> Styles<'a> {
             let original = self.component(base, "numFmtId", "applyNumberFormat")?;
             fields.push((
                 "numFmtId",
-                self.formats
-                    .as_mut()?
+                self.ensure_formats()?
                     .resolve(original, &old.format, &new.format)?,
             ));
             fields.push(("applyNumberFormat", 1));
@@ -1070,7 +1803,7 @@ impl<'a> Styles<'a> {
         Some(new_xf)
     }
 
-    fn component(&self, base: u16, id: &str, apply: &str) -> Option<u16> {
+    fn component(&mut self, base: u16, id: &str, apply: &str) -> Option<u16> {
         let xf_range = self.row_range("cellXfs", base)?;
         let (wrapped, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[xf_range])?;
         let doc = Document::parse(&wrapped).ok()?;
@@ -1298,7 +2031,7 @@ impl<'a> Styles<'a> {
     }
 
     fn alignment_edits(
-        &self,
+        &mut self,
         xf: Node<'_, '_>,
         xf_range: Range<usize>,
         wrap_off: usize,
@@ -1454,7 +2187,7 @@ impl<'a> Styles<'a> {
         Some(edits)
     }
 
-    fn protection_applied(&self, xf: Node<'_, '_>, old: &CellStyle) -> Option<()> {
+    fn protection_applied(&mut self, xf: Node<'_, '_>, old: &CellStyle) -> Option<()> {
         match xf.attribute("applyProtection") {
             Some("1" | "true") => {}
             None | Some("0" | "false") => {
@@ -1705,5 +2438,110 @@ mod tests {
         assert_eq!(xfs[1].attribute("applyFont"), Some("1"));
         assert_eq!(xfs[1].attribute("applyFill"), Some("1"));
         assert_eq!(xfs[1].attribute("applyAlignment"), Some("1"));
+    }
+
+    #[test]
+    fn fast_byte_offset_styles_matches_streaming_parser_on_3001_styles_and_fallbacks() {
+        use std::fmt::Write as _;
+        let mut xml = String::with_capacity(320_000);
+        xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<numFmts count=\"2\">\
+<numFmt numFmtId=\"164\" formatCode=\"#,##0.0\"/>\
+<numFmt numFmtId=\"165\" formatCode=\"#,##0.00\"/>\
+</numFmts>\
+<fonts count=\"3\">\
+<font><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font>\
+<font><b/><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font>\
+<font><i/><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font>\
+</fonts>\
+<fills count=\"3002\">\
+<fill><patternFill patternType=\"none\"/></fill>\
+<fill><patternFill patternType=\"gray125\"/></fill>",
+        );
+        for i in 0..3000u32 {
+            let _ = write!(
+                xml,
+                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{:02X}{:02X}{:02X}\"/></patternFill></fill>",
+                i & 0xFF,
+                (i >> 8) & 0xFF,
+                (i.wrapping_mul(29)) & 0xFF
+            );
+        }
+        xml.push_str(
+            "</fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\
+<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+<cellXfs count=\"3001\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>",
+        );
+        for i in 0..3000u32 {
+            let nf = if i % 2 == 0 { 164 } else { 165 };
+            let fi = (i % 3) as u16;
+            let fill = i + 2;
+            let _ = write!(
+                xml,
+                "<xf numFmtId=\"{nf}\" fontId=\"{fi}\" fillId=\"{fill}\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\"/>"
+            );
+        }
+        xml.push_str("</cellXfs><dxfs count=\"0\"/></styleSheet>");
+
+        let mut table = StyleTable::new();
+        let base_st = table.get(0).clone();
+        // Create 5 distinct edits (triggers lazy -> FxHashMap upgrade at >= 4 additions + duplicate reuse).
+        let s1 = table.intern(CellStyle {
+            bold: true,
+            color: [0xC8, 0x10, 0x10],
+            ..base_st.clone()
+        });
+        let s2 = table.intern(CellStyle {
+            fill: Some([0x11, 0x22, 0x33]),
+            wrap: true,
+            ..base_st.clone()
+        });
+        let s3 = table.intern(CellStyle {
+            format: "0.000%".into(),
+            ..base_st.clone()
+        });
+        let s4 = table.intern(CellStyle {
+            italic: true,
+            border: [
+                crate::style::Border { style: 1, color: [0, 0, 0] },
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            ],
+            ..base_st.clone()
+        });
+        let s5 = table.intern(CellStyle {
+            bold: true,
+            color: [0x10, 0x80, 0x10],
+            format: "#,##0.0".into(), // hits existing numFmtId 164
+            ..base_st.clone()
+        });
+
+        let mut fast = Styles::try_new_fast(&xml).expect("standard 3001-style sheet must take fast path");
+        let mut slow = Styles::new_streaming(&xml).expect("streaming reference parser");
+
+        for &sid in &[s1, s2, s3, s4, s5, s1] {
+            let f_xf = fast.resolve(0, 0, sid, &table);
+            let s_xf = slow.resolve(0, 0, sid, &table);
+            assert_eq!(f_xf, s_xf, "resolved XF mismatch for sid={sid}");
+        }
+
+        let (fast_xml, mut fast_adds) = fast.finish().expect("fast finish");
+        let (slow_xml, mut slow_adds) = slow.finish().expect("slow finish");
+        fast_adds.sort_unstable();
+        slow_adds.sort_unstable();
+        assert_eq!(fast_adds, slow_adds);
+        assert_eq!(fast_xml, slow_xml, "fast path output must match streaming parser byte-for-byte");
+
+        // Verify fast path safely falls back on comments, prefixes, or bad counts.
+        let commented = xml.replacen("<fonts", "<!-- keep --><fonts", 1);
+        assert!(Styles::try_new_fast(&commented).is_none());
+        assert!(Styles::new(&commented).is_some());
+
+        let prefixed = r#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:fonts count="1"><x:font><x:sz val="11"/></x:font></x:fonts><x:fills count="2"><x:fill><x:patternFill patternType="none"/></x:fill><x:fill><x:patternFill patternType="gray125"/></x:fill></x:fills><x:borders count="1"><x:border/></x:borders><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellXfs></x:styleSheet>"#;
+        assert!(Styles::try_new_fast(prefixed).is_none());
+        assert!(Styles::new(prefixed).is_some());
     }
 }
