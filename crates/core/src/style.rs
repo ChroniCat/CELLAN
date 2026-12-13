@@ -277,12 +277,104 @@ impl CellStyle {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+static NEXT_STYLE_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_style_table_id() -> u64 {
+    NEXT_STYLE_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+const MAX_STYLE_ANCESTORS: usize = 32;
+
+/// Compact hash bucket for `StyleTableInner::ext_index` with zero heap allocation
+/// in the common (collision-free) single-entry case. IDs are kept strictly ascending
+/// so lookups deterministically return the lowest matching style ID.
+#[derive(Clone, Debug)]
+enum StyleBucket {
+    One(u16),
+    Many(Vec<u16>),
+}
+
+impl StyleBucket {
+    #[inline]
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            StyleBucket::One(id) => std::slice::from_ref(id),
+            StyleBucket::Many(ids) => ids.as_slice(),
+        }
+    }
+
+    fn insert(&mut self, id: u16) {
+        match self {
+            StyleBucket::One(first) => {
+                if *first == id {
+                    return;
+                }
+                if id > *first {
+                    *self = StyleBucket::Many(vec![*first, id]);
+                } else {
+                    *self = StyleBucket::Many(vec![id, *first]);
+                }
+            }
+            StyleBucket::Many(ids) => {
+                if ids.last().is_none_or(|&last| id > last) {
+                    ids.push(id);
+                } else if let Err(pos) = ids.binary_search(&id) {
+                    ids.insert(pos, id);
+                }
+            }
+        }
+    }
+
+    /// Removes `id` from this bucket. Returns `true` if the bucket is now empty.
+    fn remove(&mut self, id: u16) -> bool {
+        match self {
+            StyleBucket::One(first) => *first == id,
+            StyleBucket::Many(ids) => {
+                if let Ok(pos) = ids.binary_search(&id) {
+                    ids.remove(pos);
+                }
+                match ids.len() {
+                    0 => true,
+                    1 => {
+                        *self = StyleBucket::One(ids[0]);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn insert_bucket(map: &mut crate::sort_filter::FxHashMap<u64, StyleBucket>, key: u64, id: u16) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(StyleBucket::One(id));
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.get_mut().insert(id);
+        }
+    }
+}
+
+#[inline]
+fn remove_bucket(map: &mut crate::sort_filter::FxHashMap<u64, StyleBucket>, key: u64, id: u16) {
+    if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key) {
+        if e.get_mut().remove(id) {
+            e.remove();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct StyleTableInner {
     styles: Vec<CellStyle>,
-    index: HashMap<u64, u16>,
-    /// Full `(CellStyle, XfTheme, FillPattern, quotePrefix)` lookup index for O(1) `intern_with_ext` / `intern_with_quote`.
-    ext_index: HashMap<u64, u16>,
+    /// Complete hash-bucketed index over every entry `(CellStyle, XfTheme, FillPattern, quotePrefix)`.
+    /// Invariant: every `i in 0..styles.len()` is indexed under its exact current `ext_hash_of`,
+    /// and no stale IDs exist, so hash misses are guaranteed O(1) with no linear fallback scan.
+    ext_index: crate::sort_filter::FxHashMap<u64, StyleBucket>,
     /// 与 styles 同长：每个样式号对应的主题色引用（读盘时记，保存时按它写回）
     themes: Vec<crate::style_theme::XfTheme>,
     /// 与 styles 同长：图案填充（未进 CellStyle，保存时按原 patternType 写回）
@@ -291,6 +383,65 @@ struct StyleTableInner {
     fill_palette: Option<Box<FillPalette>>,
     /// 与 styles 同长：该样式是否带 quotePrefix（未建模属性，保存后单独补）
     quotes: Vec<bool>,
+    /// Unique identifier for this table's current in-place state.
+    /// Freshly minted on creation, CoW fork (`Clone`), and in-place mutations
+    /// (`set_theme`/`set_pattern`/`set_diag`/`set_quote`), never changed on pure appends.
+    snapshot_id: u64,
+    /// `(ancestor_snapshot_id, valid_prefix_len)` pairs guaranteed unchanged relative
+    /// to that ancestor for all style IDs `< valid_prefix_len`.
+    ancestors: Vec<(u64, usize)>,
+}
+
+impl Default for StyleTableInner {
+    fn default() -> Self {
+        Self {
+            styles: Vec::new(),
+            ext_index: crate::sort_filter::FxHashMap::default(),
+            themes: Vec::new(),
+            patterns: Vec::new(),
+            fill_palette: None,
+            quotes: Vec::new(),
+            snapshot_id: next_style_table_id(),
+            ancestors: Vec::new(),
+        }
+    }
+}
+
+impl Clone for StyleTableInner {
+    fn clone(&self) -> Self {
+        let mut ancestors = self.ancestors.clone();
+        let cur_len = self.styles.len();
+        if cur_len > 0 {
+            if ancestors.len() >= MAX_STYLE_ANCESTORS {
+                // Keep index 0 (earliest loaded/saved checkpoint) and drop the next oldest.
+                ancestors.remove(1);
+            }
+            ancestors.push((self.snapshot_id, cur_len));
+        }
+        Self {
+            styles: self.styles.clone(),
+            ext_index: self.ext_index.clone(),
+            themes: self.themes.clone(),
+            patterns: self.patterns.clone(),
+            fill_palette: self.fill_palette.clone(),
+            quotes: self.quotes.clone(),
+            snapshot_id: next_style_table_id(),
+            ancestors,
+        }
+    }
+}
+
+impl StyleTableInner {
+    #[inline]
+    fn record_in_place_mutation(&mut self, mutated_idx: usize) {
+        self.snapshot_id = next_style_table_id();
+        self.ancestors.retain_mut(|(_, valid_len)| {
+            if *valid_len > mutated_idx {
+                *valid_len = mutated_idx;
+            }
+            *valid_len > 0
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +459,35 @@ impl StyleTable {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Returns a guaranteed lower bound `n` such that for every style ID `< n`,
+    /// `self` and `other` have identical `CellStyle`, `XfTheme`, `FillPattern`,
+    /// `DiagBorder`, and `quotePrefix`.
+    ///
+    /// O(1) fast path via `Arc::ptr_eq` and CoW lineage tracking; never produces
+    /// false positives, so callers fall back to field comparison only for `id >= n`.
+    pub(crate) fn unchanged_prefix_len(&self, other: &Self) -> usize {
+        if self.ptr_eq(other) {
+            return self.0.styles.len();
+        }
+        let common_len = self.0.styles.len().min(other.0.styles.len());
+        if common_len == 0 {
+            return 0;
+        }
+        let self_id = self.0.snapshot_id;
+        for &(anc_id, valid_len) in other.0.ancestors.iter().rev() {
+            if anc_id == self_id {
+                return valid_len.min(common_len);
+            }
+        }
+        let other_id = other.0.snapshot_id;
+        for &(anc_id, valid_len) in self.0.ancestors.iter().rev() {
+            if anc_id == other_id {
+                return valid_len.min(common_len);
+            }
+        }
+        0
+    }
+
     /// 工作簿里实际出现的字体名（去重前的原始顺序），供 UI 按需加载系统字体。
     pub fn font_names(&self) -> impl Iterator<Item = &str> {
         self.0
@@ -318,38 +498,128 @@ impl StyleTable {
     }
 }
 
-fn hash_of(s: &CellStyle) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.bold.hash(&mut h);
-    s.italic.hash(&mut h);
-    s.underline.hash(&mut h);
-        s.double_underline.hash(&mut h);
-    if s.accounting_underline { s.accounting_underline.hash(&mut h); }
-        s.vertical_text.hash(&mut h);
-    s.strikethrough.hash(&mut h);
-    s.vert_align.hash(&mut h);
-    s.rotation.hash(&mut h);
-    s.font.hash(&mut h);
-    s.size.to_bits().hash(&mut h);
-    s.color.hash(&mut h);
-    s.fill.hash(&mut h);
-    if let Some(fp) = s.fill_pattern {
-        fp.hash(&mut h);
+#[inline]
+fn f32_hash_bits(v: f32) -> u32 {
+    // Canonicalize -0.0 and +0.0 so `a == b` always implies `hash(a) == hash(b)`.
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+#[inline]
+fn hash_mix(h: u64, v: u64) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    (h.rotate_left(5) ^ v).wrapping_mul(K)
+}
+
+#[inline]
+fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    h = hash_mix(h, bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+        h = hash_mix(h, v);
     }
-    s.halign.hash(&mut h);
-    s.valign.hash(&mut h);
-    s.wrap.hash(&mut h);
-    s.shrink_to_fit.hash(&mut h);
-    s.indent.hash(&mut h);
-    s.format.hash(&mut h);
-    s.border.hash(&mut h);
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = hash_mix(h, u64::from_ne_bytes(tail));
+    }
+    h
+}
+
+#[inline]
+fn hash_finalize(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[inline]
+fn border_u32(b: Border) -> u32 {
+    (b.style as u32)
+        | ((b.color[0] as u32) << 8)
+        | ((b.color[1] as u32) << 16)
+        | ((b.color[2] as u32) << 24)
+}
+
+fn hash_of_raw(s: &CellStyle) -> u64 {
+    let flags: u64 = (s.bold as u64)
+        | ((s.italic as u64) << 1)
+        | ((s.underline as u64) << 2)
+        | ((s.double_underline as u64) << 3)
+        | ((s.accounting_underline as u64) << 4)
+        | ((s.vertical_text as u64) << 5)
+        | ((s.strikethrough as u64) << 6)
+        | ((s.wrap as u64) << 7)
+        | ((s.shrink_to_fit as u64) << 8)
+        | ((s.locked as u64) << 9)
+        | ((s.hidden as u64) << 10)
+        | ((s.vert_align as u64) << 11)
+        | ((s.halign as u64) << 19)
+        | ((s.valign as u64) << 27)
+        | ((s.indent as u64) << 35)
+        | (((s.rotation as u16) as u64) << 43);
+
+    let size_color: u64 = (f32_hash_bits(s.size) as u64)
+        | ((s.color[0] as u64) << 32)
+        | ((s.color[1] as u64) << 40)
+        | ((s.color[2] as u64) << 48);
+
+    let fill_word: u64 = match s.fill {
+        None => 0,
+        Some([r, g, b]) => 1 | ((r as u64) << 1) | ((g as u64) << 9) | ((b as u64) << 17),
+    } | match s.fill_pattern {
+        None => 0,
+        Some(fp) => {
+            (1u64 << 25)
+                | ((fp.kind as u64) << 26)
+                | ((fp.fg[0] as u64) << 34)
+                | ((fp.fg[1] as u64) << 42)
+                | ((fp.fg[2] as u64) << 50)
+        }
+    };
+
+    let b01: u64 = (border_u32(s.border[0]) as u64) | ((border_u32(s.border[1]) as u64) << 32);
+    let b23: u64 = (border_u32(s.border[2]) as u64) | ((border_u32(s.border[3]) as u64) << 32);
+
+    let mut h = hash_mix(0, flags);
+    h = hash_mix(h, size_color);
+    h = hash_mix(h, fill_word);
+    if (b01 | b23) != 0 {
+        h = hash_mix(h, b01);
+        h = hash_mix(h, b23);
+    } else {
+        h = hash_mix(h, 0);
+    }
+    if !s.font.is_empty() {
+        h = hash_bytes(h, s.font.as_bytes());
+    } else {
+        h = hash_mix(h, 0);
+    }
+    if !s.format.is_empty() {
+        h = hash_bytes(h, s.format.as_bytes());
+    } else {
+        h = hash_mix(h, 0);
+    }
     if let Some(d) = &s.diagonal {
-        (d.up, d.down, &d.style, d.color, d.color_theme.map(|(id, tint)| (id, tint.to_bits()))).hash(&mut h);
+        let d_word: u64 = 1
+            | ((d.up as u64) << 1)
+            | ((d.down as u64) << 2)
+            | ((d.color[0] as u64) << 8)
+            | ((d.color[1] as u64) << 16)
+            | ((d.color[2] as u64) << 24);
+        h = hash_mix(h, d_word);
+        h = hash_bytes(h, d.style.as_bytes());
+        if let Some((id, tint)) = d.color_theme {
+            h = hash_mix(h, 1 | ((id as u64) << 8) | ((f32_hash_bits(tint) as u64) << 16));
+        } else {
+            h = hash_mix(h, 0);
+        }
+    } else {
+        h = hash_mix(h, 0);
     }
-    s.locked.hash(&mut h);
-    s.hidden.hash(&mut h);
-    h.finish()
+    h
 }
 
 fn ext_hash_of(
@@ -358,25 +628,50 @@ fn ext_hash_of(
     pattern: Option<&crate::style_ext::FillPattern>,
     quote: bool,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash_of(s).hash(&mut h);
-    theme.font.map(|r| (r.idx, r.tint.to_bits())).hash(&mut h);
-    theme.fill.map(|r| (r.idx, r.tint.to_bits())).hash(&mut h);
-    if let Some(p) = pattern {
-        true.hash(&mut h);
-        p.kind.hash(&mut h);
-        p.fg.hash(&mut h);
-        p.bg.hash(&mut h);
-        p.fg_theme.map(|(i, t)| (i, t.to_bits())).hash(&mut h);
-        p.bg_theme.map(|(i, t)| (i, t.to_bits())).hash(&mut h);
-        p.fg_indexed.hash(&mut h);
-        p.bg_indexed.hash(&mut h);
-    } else {
-        false.hash(&mut h);
+    let mut h = hash_of_raw(s);
+    if theme.font.is_none() && theme.fill.is_none() && pattern.is_none() && !quote {
+        return hash_finalize(h);
     }
-    quote.hash(&mut h);
-    h.finish()
+    h = hash_mix(h, 0x9e37_79b9_7f4a_7c15u64 ^ (quote as u64));
+    if let Some(r) = theme.font {
+        h = hash_mix(h, 1 | ((r.idx as u64) << 8) | ((f32_hash_bits(r.tint) as u64) << 16));
+    } else {
+        h = hash_mix(h, 0);
+    }
+    if let Some(r) = theme.fill {
+        h = hash_mix(h, 1 | ((r.idx as u64) << 8) | ((f32_hash_bits(r.tint) as u64) << 16));
+    } else {
+        h = hash_mix(h, 0);
+    }
+    if let Some(p) = pattern {
+        h = hash_bytes(h, p.kind.as_bytes());
+        let fg_bg: u64 = match p.fg {
+            None => 0,
+            Some([r, g, b]) => 1 | ((r as u64) << 8) | ((g as u64) << 16) | ((b as u64) << 24),
+        } | match p.bg {
+            None => 0,
+            Some([r, g, b]) => {
+                (1u64 << 32) | ((r as u64) << 40) | ((g as u64) << 48) | ((b as u64) << 56)
+            }
+        };
+        h = hash_mix(h, fg_bg);
+        let idx_word: u64 = p.fg_indexed.map_or(0, |i| 1 | ((i as u64) << 8))
+            | p.bg_indexed.map_or(0, |i| (1u64 << 16) | ((i as u64) << 24));
+        h = hash_mix(h, idx_word);
+        if let Some((i, t)) = p.fg_theme {
+            h = hash_mix(h, 1 | ((i as u64) << 8) | ((f32_hash_bits(t) as u64) << 16));
+        } else {
+            h = hash_mix(h, 0);
+        }
+        if let Some((i, t)) = p.bg_theme {
+            h = hash_mix(h, 1 | ((i as u64) << 8) | ((f32_hash_bits(t) as u64) << 16));
+        } else {
+            h = hash_mix(h, 0);
+        }
+    } else {
+        h = hash_mix(h, 0);
+    }
+    hash_finalize(h)
 }
 
 impl StyleTable {
@@ -384,6 +679,40 @@ impl StyleTable {
         let mut t = Self::default();
         t.intern(CellStyle::default_dark());
         t
+    }
+
+    #[inline]
+    fn entry_matches(
+        inner: &StyleTableInner,
+        id: u16,
+        style: &CellStyle,
+        theme: crate::style_theme::XfTheme,
+        pattern: Option<&crate::style_ext::FillPattern>,
+        quote: bool,
+    ) -> bool {
+        let i = id as usize;
+        inner.styles.get(i) == Some(style)
+            && inner.themes.get(i).copied().unwrap_or_default() == theme
+            && inner.patterns.get(i).and_then(|p| p.as_ref()) == pattern
+            && inner.quotes.get(i).copied().unwrap_or(false) == quote
+    }
+
+    #[inline]
+    fn lookup_by_hash(
+        inner: &StyleTableInner,
+        ek: u64,
+        style: &CellStyle,
+        theme: crate::style_theme::XfTheme,
+        pattern: Option<&crate::style_ext::FillPattern>,
+        quote: bool,
+    ) -> Option<u16> {
+        let bucket = inner.ext_index.get(&ek)?;
+        for &id in bucket.as_slice() {
+            if Self::entry_matches(inner, id, style, theme, pattern, quote) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     pub(crate) fn find_style_with_ext(
@@ -394,78 +723,11 @@ impl StyleTable {
         quote: bool,
     ) -> Option<u16> {
         let ek = ext_hash_of(style, theme, pattern, quote);
-        if let Some(&id) = self.0.ext_index.get(&ek) {
-            let i = id as usize;
-            if self.0.styles.get(i) == Some(style)
-                && self.0.themes.get(i).copied().unwrap_or_default() == theme
-                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern
-                && self.0.quotes.get(i).copied().unwrap_or(false) == quote
-            {
-                return Some(id);
-            }
-        }
-        self.0.styles.iter().enumerate().find_map(|(i, st)| {
-            (*st == *style
-                && self.0.themes.get(i).copied().unwrap_or_default() == theme
-                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern
-                && self.0.quotes.get(i).copied().unwrap_or(false) == quote)
-                .then_some(i as u16)
-        })
+        Self::lookup_by_hash(&self.0, ek, style, theme, pattern, quote)
     }
 
-    pub fn intern(&mut self, mut s: CellStyle) -> u16 {
-        if s.fill_pattern.is_some_and(|p| p.kind == 0) {
-            s.fill_pattern = None;
-        }
-        let k = hash_of(&s);
-        if let Some(&id) = self.0.index.get(&k) {
-            if self.0.styles[id as usize] == s
-                && self.0.themes.get(id as usize).copied().unwrap_or_default()
-                    == crate::style_theme::XfTheme::default()
-                && self.0.patterns.get(id as usize).and_then(|p| p.as_ref()).is_none()
-                && !self.0.quotes.get(id as usize).copied().unwrap_or(false)
-            {
-                return id;
-            }
-        }
-        let ek = ext_hash_of(&s, crate::style_theme::XfTheme::default(), None, false);
-        if let Some(&id) = self.0.ext_index.get(&ek) {
-            if self.0.styles[id as usize] == s
-                && self.0.themes.get(id as usize).copied().unwrap_or_default()
-                    == crate::style_theme::XfTheme::default()
-                && self.0.patterns.get(id as usize).and_then(|p| p.as_ref()).is_none()
-                && !self.0.quotes.get(id as usize).copied().unwrap_or(false)
-            {
-                return id;
-            }
-        }
-        for (i, st) in self.0.styles.iter().enumerate() {
-            if *st == s
-                && self.0.themes.get(i).copied().unwrap_or_default()
-                    == crate::style_theme::XfTheme::default()
-                && self.0.patterns.get(i).and_then(|p| p.as_ref()).is_none()
-                && !self.0.quotes.get(i).copied().unwrap_or(false)
-            {
-                let id = i as u16;
-                let inner = std::sync::Arc::make_mut(&mut self.0);
-                inner.index.insert(k, id);
-                inner.ext_index.insert(ek, id);
-                return id;
-            }
-        }
-        let inner = std::sync::Arc::make_mut(&mut self.0);
-        // 保留 u16::MAX (65535) 作为流式加载器 AtomicU16 未初始化哨兵，避免 id 回绕污染索引
-        if inner.styles.len() >= u16::MAX as usize {
-            return inner.styles.len().saturating_sub(1).min((u16::MAX - 1) as usize) as u16;
-        }
-        let id = inner.styles.len() as u16;
-        inner.styles.push(s);
-        inner.themes.push(crate::style_theme::XfTheme::default());
-        inner.patterns.push(None);
-        inner.quotes.push(false);
-        inner.index.insert(k, id);
-        inner.ext_index.insert(ek, id);
-        id
+    pub fn intern(&mut self, s: CellStyle) -> u16 {
+        self.intern_with_ext(s, crate::style_theme::XfTheme::default(), None, false)
     }
 
     /// Map a sparse style from a snapshot without losing its theme, pattern or
@@ -493,35 +755,12 @@ impl StyleTable {
         if s.fill_pattern.is_some_and(|p| p.kind == 0) {
             s.fill_pattern = None;
         }
-        let is_plain = theme == crate::style_theme::XfTheme::default()
-            && pattern.is_none()
-            && !quote;
-        if is_plain {
-            return self.intern(s);
-        }
         let ek = ext_hash_of(&s, theme, pattern.as_ref(), quote);
-        if let Some(&id) = self.0.ext_index.get(&ek) {
-            let i = id as usize;
-            if self.0.styles.get(i) == Some(&s)
-                && self.0.themes.get(i).copied().unwrap_or_default() == theme
-                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern.as_ref()
-                && self.0.quotes.get(i).copied().unwrap_or(false) == quote
-            {
-                return id;
-            }
-        }
-        for (i, st) in self.0.styles.iter().enumerate() {
-            if *st == s
-                && self.0.themes.get(i).copied().unwrap_or_default() == theme
-                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern.as_ref()
-                && self.0.quotes.get(i).copied().unwrap_or(false) == quote
-            {
-                let id = i as u16;
-                std::sync::Arc::make_mut(&mut self.0).ext_index.insert(ek, id);
-                return id;
-            }
+        if let Some(id) = Self::lookup_by_hash(&self.0, ek, &s, theme, pattern.as_ref(), quote) {
+            return id;
         }
         let inner = std::sync::Arc::make_mut(&mut self.0);
+        // 保留 u16::MAX (65535) 作为流式加载器 AtomicU16 未初始化哨兵，避免 id 回绕污染索引
         if inner.styles.len() >= u16::MAX as usize {
             return inner.styles.len().saturating_sub(1).min((u16::MAX - 1) as usize) as u16;
         }
@@ -530,7 +769,7 @@ impl StyleTable {
         inner.themes.push(theme);
         inner.patterns.push(pattern);
         inner.quotes.push(quote);
-        inner.ext_index.insert(ek, id);
+        insert_bucket(&mut inner.ext_index, ek, id);
         id
     }
 
@@ -698,37 +937,27 @@ impl StyleTable {
 
     /// 记录样式号的主题色引用（不参与去重键：主题不同的两格颜色已由解析结果区分）
     pub fn set_theme(&mut self, id: u16, t: crate::style_theme::XfTheme) {
-        if self.0.themes.get(id as usize).copied() == Some(t) {
+        let i = id as usize;
+        if i >= self.0.styles.len() || self.0.themes.get(i).copied() == Some(t) {
             return;
         }
         let inner = std::sync::Arc::make_mut(&mut self.0);
-        let i = id as usize;
-        if i < inner.themes.len() && i < inner.styles.len() {
-            let old_t = inner.themes[i];
-            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
-            let q = inner.quotes.get(i).copied().unwrap_or(false);
-            let k = hash_of(&inner.styles[i]);
-            let old_ek = ext_hash_of(&inner.styles[i], old_t, pat, q);
-            let was_plain = old_t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
-            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
-            if inner.ext_index.get(&old_ek) == Some(&id) {
-                inner.ext_index.remove(&old_ek);
-            }
-            if was_plain && !is_plain && inner.index.get(&k) == Some(&id) {
-                inner.index.remove(&k);
-            }
-            inner.themes[i] = t;
-            if is_plain {
-                inner.index.insert(k, id);
-            }
-            let new_ek = ext_hash_of(
-                &inner.styles[i],
-                t,
-                inner.patterns.get(i).and_then(|p| p.as_ref()),
-                q,
-            );
-            inner.ext_index.insert(new_ek, id);
-        }
+        let old_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        remove_bucket(&mut inner.ext_index, old_ek, id);
+        inner.themes[i] = t;
+        let new_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        insert_bucket(&mut inner.ext_index, new_ek, id);
+        inner.record_in_place_mutation(i);
     }
 
     pub fn theme_of(&self, id: u16) -> crate::style_theme::XfTheme {
@@ -736,25 +965,29 @@ impl StyleTable {
     }
 
     pub fn set_pattern(&mut self, id: u16, p: crate::style_ext::FillPattern) {
-        let inner = std::sync::Arc::make_mut(&mut self.0);
         let i = id as usize;
-        if i < inner.patterns.len() && i < inner.styles.len() {
-            let t = inner.themes.get(i).copied().unwrap_or_default();
-            let q = inner.quotes.get(i).copied().unwrap_or(false);
-            let old_pat = inner.patterns[i].as_ref();
-            let k = hash_of(&inner.styles[i]);
-            let old_ek = ext_hash_of(&inner.styles[i], t, old_pat, q);
-            let was_plain = t == crate::style_theme::XfTheme::default() && old_pat.is_none() && !q;
-            if inner.ext_index.get(&old_ek) == Some(&id) {
-                inner.ext_index.remove(&old_ek);
-            }
-            if was_plain && inner.index.get(&k) == Some(&id) {
-                inner.index.remove(&k);
-            }
-            inner.patterns[i] = Some(p);
-            let new_ek = ext_hash_of(&inner.styles[i], t, inner.patterns[i].as_ref(), q);
-            inner.ext_index.insert(new_ek, id);
+        if i >= self.0.styles.len()
+            || self.0.patterns.get(i).and_then(|x| x.as_ref()) == Some(&p)
+        {
+            return;
         }
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let old_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        remove_bucket(&mut inner.ext_index, old_ek, id);
+        inner.patterns[i] = Some(p);
+        let new_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        insert_bucket(&mut inner.ext_index, new_ek, id);
+        inner.record_in_place_mutation(i);
     }
 
     pub fn pattern_of(&self, id: u16) -> Option<&crate::style_ext::FillPattern> {
@@ -774,106 +1007,56 @@ impl StyleTable {
     }
 
     pub fn set_diag(&mut self, id: u16, d: crate::style_ext::DiagBorder) {
-        let inner = std::sync::Arc::make_mut(&mut self.0);
         let i = id as usize;
-        if i < inner.styles.len() {
-            let t = inner.themes.get(i).copied().unwrap_or_default();
-            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
-            let q = inner.quotes.get(i).copied().unwrap_or(false);
-            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
-            let old = hash_of(&inner.styles[i]);
-            let old_ek = ext_hash_of(&inner.styles[i], t, pat, q);
-            if inner.index.get(&old) == Some(&id) {
-                inner.index.remove(&old);
-            }
-            if inner.ext_index.get(&old_ek) == Some(&id) {
-                inner.ext_index.remove(&old_ek);
-            }
-            inner.styles[i].diagonal = Some(d);
-            if is_plain {
-                inner.index.insert(hash_of(&inner.styles[i]), id);
-            }
-            let new_ek = ext_hash_of(
-                &inner.styles[i],
-                t,
-                inner.patterns.get(i).and_then(|p| p.as_ref()),
-                q,
-            );
-            inner.ext_index.insert(new_ek, id);
+        if i >= self.0.styles.len() || self.0.styles[i].diagonal.as_ref() == Some(&d) {
+            return;
         }
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let old_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        remove_bucket(&mut inner.ext_index, old_ek, id);
+        inner.styles[i].diagonal = Some(d);
+        let new_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        insert_bucket(&mut inner.ext_index, new_ek, id);
+        inner.record_in_place_mutation(i);
     }
 
     /// Intern a style with explicit `quotePrefix` flag without mutating shared unquoted styles.
     pub fn intern_with_quote(&mut self, s: CellStyle, quote: bool) -> u16 {
-        if !quote {
-            return self.intern(s);
-        }
-        let ek = ext_hash_of(&s, crate::style_theme::XfTheme::default(), None, true);
-        if let Some(&id) = self.0.ext_index.get(&ek) {
-            if self.0.styles.get(id as usize) == Some(&s)
-                && self.quote_of(id)
-                && self.theme_of(id) == crate::style_theme::XfTheme::default()
-                && self.pattern_of(id).is_none()
-            {
-                return id;
-            }
-        }
-        for (idx, existing) in self.0.styles.iter().enumerate() {
-            let id = idx as u16;
-            if *existing == s
-                && self.quote_of(id)
-                && self.theme_of(id) == crate::style_theme::XfTheme::default()
-                && self.pattern_of(id).is_none()
-            {
-                std::sync::Arc::make_mut(&mut self.0).ext_index.insert(ek, id);
-                return id;
-            }
-        }
-        let inner = std::sync::Arc::make_mut(&mut self.0);
-        if inner.styles.len() >= u16::MAX as usize {
-            return inner.styles.len().saturating_sub(1).min((u16::MAX - 1) as usize) as u16;
-        }
-        let id = inner.styles.len() as u16;
-        inner.styles.push(s);
-        inner.themes.push(crate::style_theme::XfTheme::default());
-        inner.patterns.push(None);
-        inner.quotes.push(true);
-        inner.ext_index.insert(ek, id);
-        id
+        self.intern_with_ext(s, crate::style_theme::XfTheme::default(), None, quote)
     }
 
     pub fn set_quote(&mut self, id: u16, q: bool) {
-        if self.0.quotes.get(id as usize).copied() == Some(q) {
+        let i = id as usize;
+        if i >= self.0.styles.len() || self.0.quotes.get(i).copied() == Some(q) {
             return;
         }
         let inner = std::sync::Arc::make_mut(&mut self.0);
-        let i = id as usize;
-        if i < inner.quotes.len() && i < inner.styles.len() {
-            let t = inner.themes.get(i).copied().unwrap_or_default();
-            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
-            let old_q = inner.quotes[i];
-            let k = hash_of(&inner.styles[i]);
-            let old_ek = ext_hash_of(&inner.styles[i], t, pat, old_q);
-            let was_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !old_q;
-            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
-            if inner.ext_index.get(&old_ek) == Some(&id) {
-                inner.ext_index.remove(&old_ek);
-            }
-            if was_plain && !is_plain && inner.index.get(&k) == Some(&id) {
-                inner.index.remove(&k);
-            }
-            inner.quotes[i] = q;
-            if is_plain {
-                inner.index.insert(k, id);
-            }
-            let new_ek = ext_hash_of(
-                &inner.styles[i],
-                t,
-                inner.patterns.get(i).and_then(|p| p.as_ref()),
-                q,
-            );
-            inner.ext_index.insert(new_ek, id);
-        }
+        let old_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        remove_bucket(&mut inner.ext_index, old_ek, id);
+        inner.quotes[i] = q;
+        let new_ek = ext_hash_of(
+            &inner.styles[i],
+            inner.themes[i],
+            inner.patterns[i].as_ref(),
+            inner.quotes[i],
+        );
+        insert_bucket(&mut inner.ext_index, new_ek, id);
+        inner.record_in_place_mutation(i);
     }
 
     pub fn quote_of(&self, id: u16) -> bool {
@@ -4403,5 +4586,371 @@ mod tests {
         let mut diag_s = CellStyle { italic: true, ..Default::default() };
         diag_s.diagonal = Some(diag);
         assert_eq!(table.intern(diag_s), id4);
+    }
+
+    fn assert_ext_index_invariants(table: &StyleTable) {
+        let inner = &table.0;
+        assert_eq!(inner.styles.len(), inner.themes.len());
+        assert_eq!(inner.styles.len(), inner.patterns.len());
+        assert_eq!(inner.styles.len(), inner.quotes.len());
+        // 1) Every style ID must be present in its exact current ext_hash bucket.
+        for i in 0..inner.styles.len() {
+            let id = i as u16;
+            let ek = ext_hash_of(
+                &inner.styles[i],
+                inner.themes[i],
+                inner.patterns[i].as_ref(),
+                inner.quotes[i],
+            );
+            let bucket = inner
+                .ext_index
+                .get(&ek)
+                .unwrap_or_else(|| panic!("style id {id} missing from ext_index"));
+            assert!(
+                bucket.as_slice().contains(&id),
+                "style id {id} missing from bucket for hash {ek:#x}"
+            );
+        }
+        // 2) Every bucket must be non-empty, strictly ascending, and match its key.
+        let mut total_indexed = 0usize;
+        for (&ek, bucket) in &inner.ext_index {
+            let ids = bucket.as_slice();
+            assert!(!ids.is_empty(), "empty bucket in ext_index for {ek:#x}");
+            for w in ids.windows(2) {
+                assert!(w[0] < w[1], "bucket not strictly ascending: {ids:?}");
+            }
+            for &id in ids {
+                let i = id as usize;
+                assert!(i < inner.styles.len(), "stale out-of-range id {id}");
+                let actual = ext_hash_of(
+                    &inner.styles[i],
+                    inner.themes[i],
+                    inner.patterns[i].as_ref(),
+                    inner.quotes[i],
+                );
+                assert_eq!(actual, ek, "stale hash key for style id {id}");
+                total_indexed += 1;
+            }
+        }
+        assert_eq!(total_indexed, inner.styles.len(), "indexed id count mismatch");
+    }
+
+    #[test]
+    fn style_bucket_and_hash_collision_handling() {
+        // Direct StyleBucket unit coverage.
+        let mut b = StyleBucket::One(10);
+        b.insert(10);
+        assert_eq!(b.as_slice(), &[10]);
+        b.insert(3);
+        assert_eq!(b.as_slice(), &[3, 10]);
+        b.insert(7);
+        b.insert(7);
+        b.insert(20);
+        assert_eq!(b.as_slice(), &[3, 7, 10, 20]);
+        assert!(!b.remove(99));
+        assert!(!b.remove(7));
+        assert_eq!(b.as_slice(), &[3, 10, 20]);
+        assert!(!b.remove(3));
+        assert!(!b.remove(20));
+        assert!(matches!(b, StyleBucket::One(10)));
+        assert!(!b.remove(5));
+        assert!(b.remove(10));
+
+        // Forced hash collision inside StyleTable: place three distinct styles under one hash key
+        // and verify lookup_by_hash resolves every colliding entry accurately.
+        let mut table = StyleTable::new();
+        let s_a = CellStyle { bold: true, color: [1, 2, 3], ..Default::default() };
+        let s_b = CellStyle { italic: true, color: [4, 5, 6], ..Default::default() };
+        let s_c = CellStyle { underline: true, color: [7, 8, 9], ..Default::default() };
+        let id_a = table.intern(s_a.clone());
+        let id_b = table.intern(s_b.clone());
+        let id_c = table.intern(s_c.clone());
+        let plain = crate::style_theme::XfTheme::default();
+        let forced_key = 0xDEAD_BEEF_CAFE_BABEu64;
+        {
+            let inner = std::sync::Arc::make_mut(&mut table.0);
+            insert_bucket(&mut inner.ext_index, forced_key, id_c);
+            insert_bucket(&mut inner.ext_index, forced_key, id_a);
+            insert_bucket(&mut inner.ext_index, forced_key, id_b);
+        }
+        assert_eq!(
+            StyleTable::lookup_by_hash(&table.0, forced_key, &s_a, plain, None, false),
+            Some(id_a)
+        );
+        assert_eq!(
+            StyleTable::lookup_by_hash(&table.0, forced_key, &s_b, plain, None, false),
+            Some(id_b)
+        );
+        assert_eq!(
+            StyleTable::lookup_by_hash(&table.0, forced_key, &s_c, plain, None, false),
+            Some(id_c)
+        );
+        let missing = CellStyle { strikethrough: true, ..Default::default() };
+        assert_eq!(
+            StyleTable::lookup_by_hash(&table.0, forced_key, &missing, plain, None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn style_table_mutators_reindex_and_canonicalize_neg_zero() {
+        let mut table = StyleTable::new();
+        let plain_s = CellStyle { bold: true, size: 12.0, ..Default::default() };
+        let t1 = crate::style_theme::XfTheme {
+            font: Some(crate::style_theme::ThemeRef { idx: 4, tint: 0.0 }),
+            fill: Some(crate::style_theme::ThemeRef { idx: 5, tint: -0.0 }),
+        };
+        let t1_neg = crate::style_theme::XfTheme {
+            font: Some(crate::style_theme::ThemeRef { idx: 4, tint: -0.0 }),
+            fill: Some(crate::style_theme::ThemeRef { idx: 5, tint: 0.0 }),
+        };
+        let p1 = crate::style_ext::FillPattern {
+            kind: "lightGrid".into(),
+            fg: Some([10, 20, 30]),
+            bg: Some([200, 210, 220]),
+            fg_theme: Some((2, -0.0)),
+            bg_theme: Some((3, 0.0)),
+            fg_indexed: None,
+            bg_indexed: None,
+        };
+        let p1_pos = crate::style_ext::FillPattern {
+            fg_theme: Some((2, 0.0)),
+            bg_theme: Some((3, -0.0)),
+            ..p1.clone()
+        };
+        let diag_neg = crate::style_ext::DiagBorder {
+            style: "thin".into(),
+            color: [9, 8, 7],
+            color_theme: Some((1, -0.0)),
+            up: true,
+            down: false,
+        };
+        let diag_pos = crate::style_ext::DiagBorder {
+            color_theme: Some((1, 0.0)),
+            ..diag_neg.clone()
+        };
+
+        // -0.0 vs +0.0 must hash identically and deduplicate without linear scan.
+        let id_zero = table.intern_with_ext(
+            CellStyle { size: -0.0, diagonal: Some(diag_neg), ..Default::default() },
+            t1,
+            Some(p1.clone()),
+            false,
+        );
+        let id_zero_dup = table.intern_with_ext(
+            CellStyle { size: 0.0, diagonal: Some(diag_pos.clone()), ..Default::default() },
+            t1_neg,
+            Some(p1_pos),
+            false,
+        );
+        assert_eq!(id_zero, id_zero_dup);
+        assert_eq!(
+            table.find_style_with_ext(
+                &CellStyle { size: 0.0, diagonal: Some(diag_pos), ..Default::default() },
+                t1_neg,
+                Some(&p1),
+                false,
+            ),
+            Some(id_zero)
+        );
+        assert_ext_index_invariants(&table);
+
+        // Mutating style B to equal an existing style A puts both in the same bucket;
+        // lookups return the lowest ID, and mutating B away keeps A intact.
+        let id_a = table.intern(plain_s.clone());
+        let id_b = table.intern_with_ext(plain_s.clone(), t1, None, false);
+        assert_ne!(id_a, id_b);
+        table.set_theme(id_b, crate::style_theme::XfTheme::default());
+        assert_ext_index_invariants(&table);
+        assert_eq!(table.intern(plain_s.clone()), id_a);
+        assert_eq!(
+            table.find_style_with_ext(&plain_s, t1, None, false),
+            None,
+            "old theme key must be evicted from ext_index"
+        );
+        // Move id_b to quoted, then patterned, then diagonal — id_a stays findable at every step.
+        table.set_quote(id_b, true);
+        assert_ext_index_invariants(&table);
+        assert_eq!(table.intern(plain_s.clone()), id_a);
+        assert_eq!(table.intern_with_quote(plain_s.clone(), true), id_b);
+
+        table.set_pattern(id_b, p1.clone());
+        assert_ext_index_invariants(&table);
+        assert_eq!(
+            table.find_style_with_ext(&plain_s, Default::default(), Some(&p1), true),
+            Some(id_b)
+        );
+        assert_eq!(table.find_style_with_ext(&plain_s, Default::default(), None, true), None);
+
+        let diag = crate::style_ext::DiagBorder {
+            style: "medium".into(),
+            color: [11, 22, 33],
+            color_theme: None,
+            up: false,
+            down: true,
+        };
+        table.set_diag(id_b, diag.clone());
+        assert_ext_index_invariants(&table);
+        let mut with_diag = plain_s.clone();
+        with_diag.diagonal = Some(diag.clone());
+        assert_eq!(
+            table.find_style_with_ext(&with_diag, Default::default(), Some(&p1), true),
+            Some(id_b)
+        );
+        assert_eq!(
+            table.find_style_with_ext(&plain_s, Default::default(), Some(&p1), true),
+            None
+        );
+
+        // No-op mutators must not trigger CoW clone.
+        let snap = table.clone();
+        table.set_theme(id_b, crate::style_theme::XfTheme::default());
+        table.set_pattern(id_b, p1);
+        table.set_diag(id_b, diag);
+        table.set_quote(id_b, true);
+        assert!(table.ptr_eq(&snap), "no-op set_* calls must keep Arc shared");
+    }
+
+    #[test]
+    fn style_table_unchanged_prefix_len_lineage_and_mutations() {
+        let mut root = StyleTable::new();
+        for i in 0..8u8 {
+            root.intern(CellStyle {
+                fill: Some([i, i.wrapping_mul(3), i.wrapping_mul(7)]),
+                ..Default::default()
+            });
+        }
+        let root_len = root.len();
+        assert_eq!(root.unchanged_prefix_len(&root), root_len);
+
+        // Append-only single-hop & multi-hop CoW forks preserve full prefix.
+        let mut hop1 = root.clone();
+        assert_eq!(root.unchanged_prefix_len(&hop1), root_len);
+        hop1.intern(CellStyle { bold: true, ..Default::default() });
+        assert!(!root.ptr_eq(&hop1));
+        assert_eq!(root.unchanged_prefix_len(&hop1), root_len);
+        assert_eq!(hop1.unchanged_prefix_len(&root), root_len);
+
+        let mut hop2 = hop1.clone();
+        hop2.intern(CellStyle { italic: true, ..Default::default() });
+        assert_eq!(root.unchanged_prefix_len(&hop2), root_len);
+        assert_eq!(hop1.unchanged_prefix_len(&hop2), hop1.len());
+
+        // Sibling divergence at index `root_len` must NOT falsely mark `hop1` vs `sibling` equal.
+        let mut sibling = root.clone();
+        sibling.intern(CellStyle { underline: true, ..Default::default() });
+        assert_eq!(hop1.unchanged_prefix_len(&sibling), 0);
+        assert_eq!(root.unchanged_prefix_len(&sibling), root_len);
+
+        // In-place mutation on child clamps unchanged_prefix_len to mutated_idx.
+        let mut mutated_child = hop2.clone();
+        mutated_child.set_quote(4, true);
+        assert_eq!(root.unchanged_prefix_len(&mutated_child), 4);
+        assert_eq!(hop1.unchanged_prefix_len(&mutated_child), 4);
+        assert_eq!(hop2.unchanged_prefix_len(&mutated_child), 4);
+        mutated_child.set_theme(
+            0,
+            crate::style_theme::XfTheme {
+                font: Some(crate::style_theme::ThemeRef { idx: 2, tint: 0.1 }),
+                fill: None,
+            },
+        );
+        assert_eq!(root.unchanged_prefix_len(&mutated_child), 0);
+
+        // In-place mutation on an ancestor invalidates its snapshot_id.
+        let mut anc = StyleTable::new();
+        let sid = anc.intern(CellStyle { bold: true, ..Default::default() });
+        let mut child = anc.clone();
+        child.intern(CellStyle { italic: true, ..Default::default() });
+        assert_eq!(anc.unchanged_prefix_len(&child), anc.len());
+        anc.set_quote(sid, true);
+        assert_eq!(anc.unchanged_prefix_len(&child), 0);
+
+        // Exceeding MAX_STYLE_ANCESTORS retains the earliest root checkpoint at index 0.
+        let mut chain = root.clone();
+        for k in 0..(MAX_STYLE_ANCESTORS + 10) {
+            let _pin = chain.clone();
+            chain.intern(CellStyle {
+                format: format!("0.0\"{k}\""),
+                ..Default::default()
+            });
+        }
+        assert_eq!(root.unchanged_prefix_len(&chain), root_len);
+    }
+
+    #[test]
+    fn style_table_5000_styles_intern_and_find_o1() {
+        let mut table = StyleTable::new();
+        let n = 5_000usize;
+        let mut specs = Vec::with_capacity(n);
+        let mut ids = Vec::with_capacity(n);
+
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let s = CellStyle {
+                bold: i % 2 == 0,
+                italic: i % 3 == 0,
+                underline: i % 5 == 0,
+                fill: Some([(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, ((i * 37) & 0xFF) as u8]),
+                format: if i % 4 == 0 {
+                    format!("#,##0.0\"u{}\"", i % 17)
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            let theme = if i % 7 == 0 {
+                crate::style_theme::XfTheme {
+                    font: Some(crate::style_theme::ThemeRef {
+                        idx: (i % 10) as u8,
+                        tint: ((i % 5) as f32) * 0.1,
+                    }),
+                    fill: None,
+                }
+            } else {
+                crate::style_theme::XfTheme::default()
+            };
+            let pat = (i % 11 == 0).then(|| crate::style_ext::FillPattern {
+                kind: "solid".into(),
+                fg: s.fill,
+                ..Default::default()
+            });
+            let quote = i % 13 == 0;
+            let id = table.intern_with_ext(s.clone(), theme, pat.clone(), quote);
+            ids.push(id);
+            specs.push((s, theme, pat, quote));
+        }
+        // Re-interning all 5,000 styles must hit existing IDs with zero growth.
+        let len_after_insert = table.len();
+        assert_eq!(len_after_insert, n + 1);
+        for (idx, (s, theme, pat, quote)) in specs.iter().enumerate() {
+            assert_eq!(
+                table.find_style_with_ext(s, *theme, pat.as_ref(), *quote),
+                Some(ids[idx])
+            );
+            assert_eq!(
+                table.intern_with_ext(s.clone(), *theme, pat.clone(), *quote),
+                ids[idx]
+            );
+        }
+        // 5,000 guaranteed misses must also return None in O(1).
+        for i in 0..n {
+            let miss = CellStyle {
+                strikethrough: true,
+                color: [(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 255],
+                ..Default::default()
+            };
+            assert_eq!(
+                table.find_style_with_ext(&miss, Default::default(), None, false),
+                None
+            );
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(table.len(), len_after_insert);
+        assert_ext_index_invariants(&table);
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "5,000-style intern + lookup + miss took too long: {elapsed:?}"
+        );
     }
 }

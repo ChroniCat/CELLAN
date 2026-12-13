@@ -167,7 +167,17 @@ impl StyleMap {
             .flatten()
     }
 
+    #[inline]
     fn unchanged(&self, id: u16, current: &StyleTable) -> bool {
+        let idx = usize::from(id);
+        let old = &self.original;
+        if idx < old.unchanged_prefix_len(current) {
+            return true;
+        }
+        self.unchanged_slow(id, current)
+    }
+
+    fn unchanged_slow(&self, id: u16, current: &StyleTable) -> bool {
         let old = &self.original;
         usize::from(id) < current.len()
             && usize::from(id) < old.len()
@@ -2700,9 +2710,31 @@ where
     let mut updated_styles_sig: Option<Signature> = None;
     if let Some((xml, additions)) = changed_xfs.and_then(font_delta::Styles::finish) {
         let Some(old) = base_map else { return Ok(DeltaSummary::default()); };
+        let prefix = old.original.unchanged_prefix_len(&wb.styles);
+        let old_len = old.original.len();
+        let all_old_unchanged = prefix >= old_len;
+        let mut unchanged_cache: Vec<u8> = if all_old_unchanged {
+            Vec::new()
+        } else {
+            vec![0; old_len]
+        };
+        let mut is_unchanged = |id: u16| -> bool {
+            let idx = usize::from(id);
+            if idx < prefix {
+                return true;
+            }
+            if all_old_unchanged || idx >= old_len {
+                return false;
+            }
+            let slot = &mut unchanged_cache[idx];
+            if *slot == 0 {
+                *slot = if old.unchanged_slow(id, &wb.styles) { 2 } else { 1 };
+            }
+            *slot == 2
+        };
         let mut mapped = old.xfs.clone();
         let mut derived_from = old.derived_from.clone();
-        mapped.retain(|&id, value| value.is_none() || old.xf(id, &wb.styles).is_some());
+        mapped.retain(|&id, value| value.is_none() || is_unchanged(id));
         for (base, id, xf) in additions {
             derived_from.entry(id).and_modify(|origin| {
                 if *origin != Some(base) { *origin = None; }
@@ -2711,10 +2743,14 @@ where
                 if *entry != Some(xf) { *entry = None; }
             }).or_insert(Some(xf));
         }
-        let origin_only=old.origin_only.iter().filter(|(id,_)|old.unchanged(**id,&wb.styles))
-            .map(|(&id,&origin)|(id,origin)).collect();
+        let origin_only = old
+            .origin_only
+            .iter()
+            .filter(|(id, _)| is_unchanged(**id))
+            .map(|(&id, &origin)| (id, origin))
+            .collect();
         let mut canonical_xfs = old.canonical_xfs.clone();
-        canonical_xfs.retain(|&id, _| old.unchanged(id, &wb.styles));
+        canonical_xfs.retain(|&id, _| is_unchanged(id));
         for (&id, &opt) in &mapped {
             if let Some(xf) = opt {
                 canonical_xfs.entry(id).or_insert(xf);
