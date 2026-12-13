@@ -354,3 +354,64 @@ fn crypto_needs_password_buffered_plain_and_encrypted_xls() {
     .unwrap();
     assert!(crypto::needs_password(&encrypted));
 }
+
+#[test]
+fn large_style_table_delta_save_append_and_inplace_mutation_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("styles_600.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    let mut style_ids = Vec::with_capacity(600);
+    for i in 0..600u32 {
+        let mut s = CellStyle::default();
+        s.fill = Some([(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, ((i * 29) & 0xFF) as u8]);
+        s.bold = i % 2 == 0;
+        s.italic = i % 3 == 0;
+        s.format = format!("#,##0.{:0>width$}", 0, width = (i % 4 + 1) as usize);
+        style_ids.push(wb.styles.intern(s));
+    }
+    {
+        let sh = wb.sheet_mut(0);
+        for (idx, &sid) in style_ids.iter().enumerate() {
+            sh.set(idx as u32, 0, cell_num(idx as f64));
+            sh.set_style(idx as u32, 0, sid);
+        }
+    }
+    sheetcore::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+
+    // 1) Append-only style edit must stay on delta save and preserve all styles.
+    let mut loaded = sheetcore::xlsx::load(&path).unwrap();
+    let orig_a2_sid = loaded.sheet(0).style_of(1, 0);
+    let orig_a2_fill = loaded.styles.get(orig_a2_sid).fill;
+    let mut appended = loaded.styles.get(0).clone();
+    appended.bold = true;
+    appended.color = [200, 10, 10];
+    let new_sid = loaded.styles.intern(appended);
+    loaded.sheet_mut(0).set_style(0, 0, new_sid);
+    let r1 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
+    assert!(r1.used_cell_delta, "append-only style edit must use delta save");
+
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.styles.get(reopened.sheet(0).style_of(0, 0)).color, [200, 10, 10]);
+    assert!(reopened.styles.get(reopened.sheet(0).style_of(0, 0)).bold);
+    assert_eq!(reopened.styles.get(reopened.sheet(0).style_of(1, 0)).fill, orig_a2_fill);
+
+    // 2) In-place mutation of an existing style (`set_quote`) must NOT be masked by prefix fast-path:
+    //    assigning that mutated style ID to another cell must decline stale XF reuse and preserve quotePrefix.
+    let mut loaded2 = reopened;
+    let target_sid = loaded2.sheet(0).style_of(2, 0);
+    loaded2.styles.set_quote(target_sid, true);
+    loaded2.sheet_mut(0).set_style(4, 0, target_sid);
+    let r2 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded2).unwrap();
+    assert!(!r2.used_cell_delta, "mutated existing style ID must decline stale raw XF reuse");
+
+    let reopened2 = sheetcore::xlsx::load(&path).unwrap();
+    assert!(
+        reopened2.styles.quote_of(reopened2.sheet(0).style_of(4, 0)),
+        "in-place set_quote mutation must roundtrip faithfully"
+    );
+    assert!(
+        reopened2.styles.quote_of(reopened2.sheet(0).style_of(2, 0)),
+        "original cell sharing mutated style ID must also roundtrip quotePrefix"
+    );
+}

@@ -2714,17 +2714,15 @@ fn committed_style_map<R: std::io::Read + std::io::Seek>(
     wb: &Workbook,
 ) -> Option<std::sync::Arc<delta::StyleMap>> {
     let parsed = sheets::parse_styles_from_zip(zip).ok()?;
-    let mut ids = std::collections::HashMap::new();
+    let mut ids = std::collections::HashMap::with_capacity(parsed.xf_count());
     let mut defaults = std::collections::HashMap::new();
     for index in 0..parsed.xf_count() {
         let raw = u16::try_from(index).ok()?;
         let (mut cell, xf, pattern_owned, quoted) = parsed.resolve_xf(index);
         let pattern = pattern_owned.as_ref();
-        let diagonal = cell.diagonal.clone();
         let matching_id = |candidate: &crate::style::CellStyle| {
             wb.styles
                 .find_style_with_ext(candidate, xf, pattern, quoted)
-                .filter(|&id| wb.styles.diag_of(id) == diagonal.as_ref())
         };
         if let Some(id) = matching_id(&cell) {
             ids.insert(raw, id);
@@ -2743,18 +2741,17 @@ fn committed_style_map<R: std::io::Read + std::io::Seek>(
                     .or_insert(Some(raw));
             }
         };
-        if calibri {
-            let mut implicit_font = cell.clone();
-            implicit_font.font.clear();
-            origin(&implicit_font);
-            if bottom {
-                implicit_font.valign = 0;
-                origin(&implicit_font);
-            }
-        }
         if bottom {
             cell.valign = 0;
             origin(&cell);
+        }
+        if calibri {
+            cell.font.clear();
+            origin(&cell);
+            if bottom {
+                cell.valign = 3;
+                origin(&cell);
+            }
         }
     }
     Some(delta::StyleMap::recovered(&ids, defaults, &wb.styles))
