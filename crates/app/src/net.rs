@@ -1219,7 +1219,7 @@ impl UpdateSeederQueue {
         if !g.worker_running {
             g.worker_running = true;
             let runner = self.inner.clone();
-            std::thread::spawn(move || {
+            spawn_collecting_thread(move || {
                 let (lock, cvar) = &*runner;
                 let mut buf = vec![0u8; UPDATE_SLICE_RAW_BYTES];
                 loop {
@@ -1417,7 +1417,7 @@ fn accept_incoming_update_slice(
         drop(completed.file);
         let streamed_sha = completed.prefix_hash.finalize_hex();
         let evt_tx = evt_tx.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             match crate::update::verify_and_finalize_staged_exe_with_sha(
                 &completed.part_path,
                 &completed.manifest,
@@ -1561,8 +1561,159 @@ type SeqKey = (usize, u32, u32);
 type SeqMap = immutable_chunkmap::map::MapM<SeqKey, u64>;
 type AxisSeqTable = HashMap<usize, BTreeMap<u32, (Option<sheetcore::style::CellStyle>, u64)>>;
 const MAX_WATERMARK_META_LOG: usize = 10_000;
+const MAX_STRUCT_HISTORY: usize = MAX_WATERMARK_META_LOG;
 type MergeWatermarkLog = std::collections::VecDeque<(u64, usize, u32, u32, u32, u32, bool)>;
 type SheetMetaWatermarkLog = std::collections::VecDeque<(u64, usize, sheetcore::sync::SheetMetaKind)>;
+pub(super) type DeltaMergeLog = std::collections::VecDeque<(usize, u32, u32, u32, u32, bool)>;
+pub(super) type HostMetaLog = std::collections::VecDeque<(usize, sheetcore::sync::SheetMetaKind)>;
+
+/// Bounded monotonic structural history log for 72h host rooms.
+///
+/// `len()` always returns the cumulative monotonic `structure_revision` (`base_rev + items.len()`),
+/// while retaining at most `MAX_STRUCT_HISTORY` recent structural operations in a ring `VecDeque`.
+/// Watermark rejoins / conflict checks predating `base_rev` cleanly degrade to full snapshot/resync.
+#[derive(Clone, Default)]
+pub(super) struct HostStructHistory {
+    base_rev: usize,
+    items: std::collections::VecDeque<(usize, sheetcore::structural::Structural)>,
+}
+
+impl HostStructHistory {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.base_rev.saturating_add(self.items.len())
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn base_rev(&self) -> usize {
+        self.base_rev
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn retained_len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn push(&mut self, item: (usize, sheetcore::structural::Structural)) {
+        self.push_with_cap(item, MAX_STRUCT_HISTORY);
+    }
+
+    fn push_with_cap(&mut self, item: (usize, sheetcore::structural::Structural), cap: usize) {
+        let cap = cap.max(1);
+        while self.items.len() >= cap {
+            self.items.pop_front();
+            self.base_rev = self.base_rev.saturating_add(1);
+        }
+        self.items.push_back(item);
+    }
+
+    pub(super) fn since_iter(
+        &self,
+        rev: usize,
+    ) -> Option<impl Iterator<Item = &(usize, sheetcore::structural::Structural)> + '_> {
+        if rev < self.base_rev || rev > self.len() {
+            return None;
+        }
+        Some(self.items.iter().skip(rev - self.base_rev))
+    }
+
+    pub(super) fn since_vec(
+        &self,
+        rev: usize,
+    ) -> Option<Vec<(usize, sheetcore::structural::Structural)>> {
+        self.since_iter(rev).map(|it| it.cloned().collect())
+    }
+
+    pub(super) fn iter_mut(
+        &mut self,
+    ) -> std::collections::vec_deque::IterMut<'_, (usize, sheetcore::structural::Structural)> {
+        self.items.iter_mut()
+    }
+
+    pub(super) fn clear_for_drop(&mut self) {
+        self.items.clear();
+        self.items.shrink_to_fit();
+    }
+}
+
+pub(super) fn push_bounded_meta_log(
+    log: &mut HostMetaLog,
+    sheet: usize,
+    kind: sheetcore::sync::SheetMetaKind,
+) {
+    while log.len() >= MAX_WATERMARK_META_LOG {
+        log.pop_front();
+    }
+    log.push_back((sheet, kind));
+}
+
+pub(super) fn compact_and_cap_delta_merges_with_limit(
+    dm: &mut DeltaMergeLog,
+    limit: usize,
+) -> bool {
+    let limit = limit.max(1);
+    if dm.len() <= limit {
+        return false;
+    }
+    let mut seen: std::collections::HashSet<(usize, u32, u32, u32, u32)> =
+        std::collections::HashSet::with_capacity(dm.len().min(limit));
+    let mut compacted_rev = Vec::with_capacity(dm.len().min(limit));
+    for &(sh, r1, c1, r2, c2, on) in dm.iter().rev() {
+        if seen.insert((sh, r1, c1, r2, c2)) {
+            compacted_rev.push((sh, r1, c1, r2, c2, on));
+        }
+    }
+    compacted_rev.reverse();
+    dm.clear();
+    dm.extend(compacted_rev);
+    let mut evicted = false;
+    while dm.len() > limit {
+        dm.pop_front();
+        evicted = true;
+    }
+    evicted
+}
+
+pub(super) fn compact_and_cap_delta_merges(dm: &mut DeltaMergeLog) -> bool {
+    compact_and_cap_delta_merges_with_limit(dm, MAX_WATERMARK_META_LOG)
+}
+
+pub(super) fn push_bounded_delta_merge(
+    dm: &mut DeltaMergeLog,
+    entry: (usize, u32, u32, u32, u32, bool),
+) -> bool {
+    dm.push_back(entry);
+    compact_and_cap_delta_merges(dm)
+}
+
+/// Spawn a worker thread wrapped in `CollectThreadHeapGuard` declared *outside* `f()` so
+/// every closure-captured `Arc` and local allocation is dropped *before* `mi_collect(true)`
+/// reclaims thread-local and abandoned mimalloc segments.
+pub(super) fn spawn_collecting_thread<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let _guard = crate::recalc_sched::CollectThreadHeapGuard;
+        f();
+    });
+}
+
+fn spawn_named_collecting_thread<F>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _guard = crate::recalc_sched::CollectThreadHeapGuard;
+        f();
+    })
+}
 
 /// O(log N) binary partition point over a `VecDeque`'s two contiguous ring slices.
 #[inline]
@@ -2990,11 +3141,11 @@ pub struct Net {
         Option<SharedStyles>,
     delta_styles:
         Option<SharedStyles>,
-    delta_merges: Option<Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>>,
-    host_meta_log: Option<Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>>,
+    delta_merges: Option<Arc<Mutex<DeltaMergeLog>>>,
+    host_meta_log: Option<Arc<Mutex<HostMetaLog>>>,
     host_threads: Option<HostThreads>,
     host_acked_ts: Option<Arc<Mutex<HashMap<u32, u64>>>>,
-    host_structs: Option<Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>>,
+    host_structs: Option<Arc<Mutex<HostStructHistory>>>,
     host_file_path: Option<Arc<Mutex<Option<std::path::PathBuf>>>>,
     conn_nonce: Arc<AtomicU64>,
     host_audit_identities: Option<Arc<Mutex<HashMap<u32, sheetcore::audit::AuditAuthor>>>>,
@@ -3060,10 +3211,8 @@ impl CursorSendThrottle {
         let runner = self.inner.clone();
         let cmd = cmd.clone();
         let alive = alive.clone();
-        let _ = std::thread::Builder::new()
-            .name("cellan-cursor-throttle".into())
-            .spawn(move || {
-                let (lock, cvar) = &*runner;
+        let _ = spawn_named_collecting_thread("cellan-cursor-throttle", move || {
+            let (lock, cvar) = &*runner;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if g.stopped || !alive.load(Ordering::Acquire) {
@@ -3137,6 +3286,52 @@ impl CursorSendThrottle {
 impl Drop for Net {
     fn drop(&mut self) {
         self.shutdown();
+        self.frame_tail = Default::default();
+        self.takeover.saved = Vec::new();
+        *lock_unpoison(&self.seed_styles) = None;
+        if let Some(hb) = self.host_baseline.take() {
+            *lock_unpoison(&hb) = None;
+        }
+        if let Some(st) = self.state.take() {
+            *lock_unpoison(&st) = Default::default();
+        }
+        if let Some(d) = self.delta_ops.take() {
+            *lock_unpoison(&d) = Default::default();
+        }
+        if let Some(hs) = self.host_styles.take() {
+            *lock_unpoison(&hs) = Default::default();
+        }
+        if let Some(ds) = self.delta_styles.take() {
+            *lock_unpoison(&ds) = Default::default();
+        }
+        if let Some(wm) = self.host_watermark.take() {
+            lock_unpoison(&wm).reset();
+        }
+        if let Some(fk) = self.formula_keys.take() {
+            lock_unpoison(&fk).clear();
+        }
+        if let Some(dm) = self.delta_merges.take() {
+            let mut g = lock_unpoison(&dm);
+            g.clear();
+            g.shrink_to_fit();
+        }
+        if let Some(ml) = self.host_meta_log.take() {
+            let mut g = lock_unpoison(&ml);
+            g.clear();
+            g.shrink_to_fit();
+        }
+        if let Some(ht) = self.host_threads.take() {
+            lock_unpoison(&ht).clear();
+        }
+        if let Some(hs) = self.host_structs.take() {
+            lock_unpoison(&hs).clear_for_drop();
+        }
+        if let Some(sh) = self.shift_host.take() {
+            sh.clear_for_drop();
+        }
+        while self.events.try_recv().is_ok() {}
+        crate::recalc_sched::collect_current_thread_heap();
+        sheetcore::formula::request_worker_heap_collect();
     }
 }
 
@@ -3665,16 +3860,24 @@ fn update_host_shared_ops(
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
     let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
-    let state = Arc::make_mut(&mut state);
-    let delta = Arc::make_mut(&mut delta);
+    let shared_tree = Arc::ptr_eq(&state, &delta);
+    if shared_tree {
+        // Detach `delta`'s alias temporarily so `Arc::make_mut(&mut state)` mutates in place
+        // without triggering a CoW clone when no snapshot is reading, then re-alias after.
+        *delta = Default::default();
+    }
+    let state_map = Arc::make_mut(&mut state);
+    let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
     let mut batch_max_ts = 0u64;
     for op in ops {
         batch_max_ts = batch_max_ts.max(op.ts);
         let key = (op.sheet, op.row, op.col);
-        let prev_winner = state.get(&key);
+        let prev_winner = state_map.get(&key);
         let wins = prev_winner.is_none_or(|v| (op.ts, op.site) > (v.ts, v.site));
-        upsert(state, &op);
-        upsert(delta, &op);
+        upsert(state_map, &op);
+        if let Some(dmap) = delta_map.as_deref_mut() {
+            upsert(dmap, &op);
+        }
         if wins {
             if op.formula.is_some() {
                 fk.insert(key);
@@ -3682,6 +3885,10 @@ fn update_host_shared_ops(
                 fk.remove(&key);
             }
         }
+    }
+    drop(delta_map);
+    if shared_tree {
+        *delta = Arc::clone(&state);
     }
     if batch_max_ts > 0 {
         max_clock.fetch_max(batch_max_ts, Ordering::AcqRel);
@@ -3707,8 +3914,12 @@ fn update_host_styles(state: &SharedStyles, delta: &SharedStyles, sheet: usize,
                       items: &[(u32, u32, sheetcore::style::CellStyle)]) {
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
-    let state = Arc::make_mut(&mut state);
-    let delta = Arc::make_mut(&mut delta);
+    let shared_tree = Arc::ptr_eq(&state, &delta);
+    if shared_tree {
+        *delta = Default::default();
+    }
+    let state_map = Arc::make_mut(&mut state);
+    let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
     let mut shared_by_hash: HashMap<u64, Vec<Arc<sheetcore::style::CellStyle>>> = HashMap::new();
     for (row, col, style) in items {
         let key = (sheet, *row, *col);
@@ -3721,8 +3932,16 @@ fn update_host_styles(state: &SharedStyles, delta: &SharedStyles, sheet: usize,
             bucket.push(Arc::clone(&arc));
             arc
         };
-        state.insert_cow(key, Arc::clone(&shared));
-        delta.insert_cow(key, shared);
+        if let Some(dmap) = delta_map.as_deref_mut() {
+            state_map.insert_cow(key, Arc::clone(&shared));
+            dmap.insert_cow(key, shared);
+        } else {
+            state_map.insert_cow(key, shared);
+        }
+    }
+    drop(delta_map);
+    if shared_tree {
+        *delta = Arc::clone(&state);
     }
 }
 
@@ -3738,14 +3957,24 @@ fn update_host_palette_styles(
         palette.iter().cloned().map(Arc::new).collect();
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
-    let state = Arc::make_mut(&mut state);
-    let delta = Arc::make_mut(&mut delta);
+    let shared_tree = Arc::ptr_eq(&state, &delta);
+    if shared_tree {
+        *delta = Default::default();
+    }
+    let state_map = Arc::make_mut(&mut state);
+    let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
     for &(row, col, idx) in items {
         if let Some(shared) = shared_palette.get(idx as usize) {
             let key = (sheet, row, col);
-            state.insert_cow(key, Arc::clone(shared));
-            delta.insert_cow(key, Arc::clone(shared));
+            state_map.insert_cow(key, Arc::clone(shared));
+            if let Some(dmap) = delta_map.as_deref_mut() {
+                dmap.insert_cow(key, Arc::clone(shared));
+            }
         }
+    }
+    drop(delta_map);
+    if shared_tree {
+        *delta = Arc::clone(&state);
     }
 }
 
@@ -3757,7 +3986,7 @@ fn shift_structural_merge_rect(
 }
 
 fn shift_delta_merges(
-    delta_merges: &Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>,
+    delta_merges: &Mutex<DeltaMergeLog>,
     sheet: usize,
     op: &sheetcore::structural::Structural,
 ) {
@@ -3765,16 +3994,16 @@ fn shift_delta_merges(
     if dm.is_empty() {
         return;
     }
-    let mut next = Vec::with_capacity(dm.len());
+    let mut next = DeltaMergeLog::with_capacity(dm.len());
     for (msh, r1, c1, r2, c2, on) in dm.drain(..) {
         if msh == sheet {
             if let Some((nr1, nc1, nr2, nc2)) =
                 shift_structural_merge_rect((r1, c1, r2, c2), op)
             {
-                next.push((msh, nr1, nc1, nr2, nc2, on));
+                next.push_back((msh, nr1, nc1, nr2, nc2, on));
             }
         } else {
-            next.push((msh, r1, c1, r2, c2, on));
+            next.push_back((msh, r1, c1, r2, c2, on));
         }
     }
     *dm = next;
@@ -3809,7 +4038,17 @@ fn shift_state(
         sheetcore::sync::shift_coord_set(&mut fk, sheet, op);
         fk.iter().copied().collect()
     };
-    for cells in [state, delta_ops] {
+    let shared_ops = {
+        let s = lock_unpoison(state);
+        let mut d = lock_unpoison(delta_ops);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    let op_grids: &[&SharedGrid<Op>] = if shared_ops { &[state] } else { &[state, delta_ops] };
+    for &cells in op_grids {
         shift_grid(cells, sheet, op, |value, row, col| {
             let cell = Arc::make_mut(value);
             cell.row = row;
@@ -3835,7 +4074,28 @@ fn shift_state(
             }
         }
     }
-    for styles in [styles, delta_styles] { shift_grid(styles, sheet, op, |_,_,_| {}); }
+    if shared_ops {
+        let s = lock_unpoison(state);
+        *lock_unpoison(delta_ops) = Arc::clone(&s);
+    }
+    let shared_styles = {
+        let s = lock_unpoison(styles);
+        let mut d = lock_unpoison(delta_styles);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    if shared_styles {
+        shift_grid(styles, sheet, op, |_, _, _| {});
+        let s = lock_unpoison(styles);
+        *lock_unpoison(delta_styles) = Arc::clone(&s);
+    } else {
+        for styles in [styles, delta_styles] {
+            shift_grid(styles, sheet, op, |_, _, _| {});
+        }
+    }
     locks.lock().unwrap_or_else(|e| e.into_inner()).shift_structural(sheet, op);
     {
         let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
@@ -3903,7 +4163,7 @@ fn host_structural_tail_overflow(
     baseline: &SharedBaseline,
     state: &SharedGrid<Op>,
     styles: &SharedStyles,
-    merges: &Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>,
+    merges: &Mutex<DeltaMergeLog>,
     threads: &HostThreads,
     wm: &Mutex<HostWatermark>,
     sheet: usize,
@@ -4050,7 +4310,7 @@ fn permute_state(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
     names: &[String],
     sheet: usize,
     axis: sheetcore::refs::Axis,
@@ -4071,7 +4331,17 @@ fn permute_state(
         sheetcore::sync::permute_coord_set(&mut fk, sheet, axis, from, n, at);
         fk.iter().copied().collect()
     };
-    for cells in [state, delta_ops] {
+    let shared_ops = {
+        let s = lock_unpoison(state);
+        let mut d = lock_unpoison(delta_ops);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    let op_grids: &[&SharedGrid<Op>] = if shared_ops { &[state] } else { &[state, delta_ops] };
+    for &cells in op_grids {
         permute_grid(cells, sheet, axis, from, n, at, |value, row, col| {
             let cell = Arc::make_mut(value);
             cell.row = row;
@@ -4097,8 +4367,27 @@ fn permute_state(
             }
         }
     }
-    for st in [styles, delta_styles] {
-        permute_grid(st, sheet, axis, from, n, at, |_, _, _| {});
+    if shared_ops {
+        let s = lock_unpoison(state);
+        *lock_unpoison(delta_ops) = Arc::clone(&s);
+    }
+    let shared_styles = {
+        let s = lock_unpoison(styles);
+        let mut d = lock_unpoison(delta_styles);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    if shared_styles {
+        permute_grid(styles, sheet, axis, from, n, at, |_, _, _| {});
+        let s = lock_unpoison(styles);
+        *lock_unpoison(delta_styles) = Arc::clone(&s);
+    } else {
+        for st in [styles, delta_styles] {
+            permute_grid(st, sheet, axis, from, n, at, |_, _, _| {});
+        }
     }
     locks
         .lock()
@@ -4125,7 +4414,7 @@ fn permute_state(
     {
         let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
         if !m.is_empty() {
-            let mut next = Vec::with_capacity(m.len());
+            let mut next = DeltaMergeLog::with_capacity(m.len());
             for (msh, r1, c1, r2, c2, on) in m.drain(..) {
                 if msh == sheet {
                     if let Some((nr1, nc1, nr2, nc2)) = sheetcore::sync::permute_axis_merge_rect(
@@ -4135,10 +4424,10 @@ fn permute_state(
                         n,
                         at,
                     ) {
-                        next.push((msh, nr1, nc1, nr2, nc2, on));
+                        next.push_back((msh, nr1, nc1, nr2, nc2, on));
                     }
                 } else {
-                    next.push((msh, r1, c1, r2, c2, on));
+                    next.push_back((msh, r1, c1, r2, c2, on));
                 }
             }
             *m = next;
@@ -4269,9 +4558,9 @@ fn remap_host_sheets_insert(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
-    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
+    meta_log: &Arc<Mutex<HostMetaLog>>,
+    structs: &Arc<Mutex<HostStructHistory>>,
     sheet_names: &Arc<Mutex<Vec<String>>>,
     at: usize,
     name: &str,
@@ -4364,9 +4653,9 @@ fn remap_host_sheets_remove(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
-    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
+    meta_log: &Arc<Mutex<HostMetaLog>>,
+    structs: &Arc<Mutex<HostStructHistory>>,
     sheet_names: &Arc<Mutex<Vec<String>>>,
     at: usize,
 ) {
@@ -4547,9 +4836,9 @@ fn remap_host_sheets_delete_with_formulas(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
-    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
+    meta_log: &Arc<Mutex<HostMetaLog>>,
+    structs: &Arc<Mutex<HostStructHistory>>,
     sheet_names: &Arc<Mutex<Vec<String>>>,
     at: usize,
 ) {
@@ -4696,9 +4985,9 @@ fn remap_host_sheets_reorder(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
-    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
+    meta_log: &Arc<Mutex<HostMetaLog>>,
+    structs: &Arc<Mutex<HostStructHistory>>,
     sheet_names: &Arc<Mutex<Vec<String>>>,
     from: usize,
     to: usize,
@@ -4788,9 +5077,9 @@ fn remap_host_sheets_duplicate(
     locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
     cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
     threads: &HostThreads,
-    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
-    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    merges: &Arc<Mutex<DeltaMergeLog>>,
+    meta_log: &Arc<Mutex<HostMetaLog>>,
+    structs: &Arc<Mutex<HostStructHistory>>,
     sheet_names: &Arc<Mutex<Vec<String>>>,
     from: usize,
     to: usize,
@@ -4870,6 +5159,7 @@ fn remap_host_sheets_duplicate(
             }
         }
         m.extend(cloned);
+        compact_and_cap_delta_merges(&mut m);
     }
     {
         let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
@@ -4886,6 +5176,9 @@ fn remap_host_sheets_duplicate(
             }
         }
         log.extend(cloned);
+        while log.len() > MAX_WATERMARK_META_LOG {
+            log.pop_front();
+        }
     }
     {
         let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
@@ -5618,17 +5911,30 @@ impl Net {
             *hb.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(base));
         }
         let mut seed_max_ts = 1u64;
-        if let Some(st) = &self.state {
-            let mut map = st.lock().unwrap_or_else(|e| e.into_inner());
-            *map = Arc::new(
-                peer.cells
-                    .iter()
-                    .map(|(k, v)| {
-                        seed_max_ts = seed_max_ts.max(v.ts);
-                        (*k, v.clone())
-                    })
-                    .collect(),
-            );
+        if peer.cells.is_empty() {
+            let empty_ops: Arc<Grid<Op>> = Default::default();
+            if let Some(st) = &self.state {
+                *st.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&empty_ops);
+            }
+            if let Some(d) = &self.delta_ops {
+                *d.lock().unwrap_or_else(|e| e.into_inner()) = empty_ops;
+            }
+        } else {
+            if let Some(st) = &self.state {
+                let mut map = st.lock().unwrap_or_else(|e| e.into_inner());
+                *map = Arc::new(
+                    peer.cells
+                        .iter()
+                        .map(|(k, v)| {
+                            seed_max_ts = seed_max_ts.max(v.ts);
+                            (*k, v.clone())
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(d) = &self.delta_ops {
+                *d.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            }
         }
         if let Some(mc) = &self.host_max_clock {
             mc.store(seed_max_ts.max(1), Ordering::Release);
@@ -5642,18 +5948,16 @@ impl Net {
                 }
             }
         }
-        if let Some(d) = &self.delta_ops {
-            *d.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-        }
+        let empty_styles: Arc<Grid<sheetcore::style::CellStyle>> = Default::default();
         if let Some(ds) = &self.delta_styles {
-            *ds.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            *ds.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&empty_styles);
         }
         if let Some(dm) = &self.delta_merges {
             dm.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if let Some(hs) = &self.host_styles {
             // 基准显式样式保留在只读 CoW `BaselineBook` 中，`host_styles` 仅存储建房后的增量改动
-            *hs.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            *hs.lock().unwrap_or_else(|e| e.into_inner()) = empty_styles;
         }
         if let Some(hp) = &self.host_file_path {
             *hp.lock().unwrap_or_else(|e| e.into_inner()) = workbook.path.clone();
@@ -5715,6 +6019,9 @@ impl Net {
         if let Some(hc) = &self.host_cursors {
             hc.lock().unwrap_or_else(|e| e.into_inner()).insert(host_cursor.site, host_cursor);
         }
+        drop(_order);
+        crate::recalc_sched::collect_current_thread_heap();
+        sheetcore::formula::request_worker_heap_collect();
     }
 
     pub fn set_base_hash(&self, hash: String) {
@@ -6230,7 +6537,7 @@ impl Net {
     pub(crate) fn check_sort(&self, target: crate::net_sort::SortTarget, plan: sheetcore::sync::SortPermutation, sheet: sheetcore::Sheet,
                               styles: sheetcore::style::StyleTable, reply: SortVote) {
         let events = self.evt_tx.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             let batch = crate::net_sort::from_sheet(&sheet,&styles,&plan,|| reply.pending()).map(Arc::new);
             let _ = events.send(NetEvent::SortReady(target,batch,reply));
         });
@@ -6273,7 +6580,7 @@ impl Net {
                                     styles: &SharedStyles,
                                     delta_styles: &SharedStyles,
                                     host_locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
-                                    host_structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+                                    host_structs: &Arc<Mutex<HostStructHistory>>,
                                     cmd: &Sender<Cmd>,
                                     evt_tx: &EvtTx,
                                     site: u32,
@@ -6286,10 +6593,10 @@ impl Net {
                     let leases = host_locks.lock().unwrap_or_else(|e| e.into_inner());
                     let (r1, c1, r2, c2) = batch.plan.region;
                     let history = host_structs.lock().unwrap_or_else(|e| e.into_inner());
-                    let later = history.get(batch.plan.structural_revision..);
                     let now = t0.elapsed().as_millis() as u64;
-                    let allowed = later
-                        .is_some_and(|changes| changes.iter().all(|(s, _)| *s != batch.plan.sheet))
+                    let allowed = history
+                        .since_iter(batch.plan.structural_revision)
+                        .is_some_and(|mut changes| changes.all(|(s, _)| *s != batch.plan.sheet))
                         && leases
                             .conflicts_rect(batch.plan.sheet, r1, c1, r2, c2, site, now)
                             .is_none();
@@ -6308,6 +6615,9 @@ impl Net {
                         return;
                     }
                     if !allowed || attempt == 2 {
+                        let later = history
+                            .since_vec(batch.plan.structural_revision)
+                            .unwrap_or_default();
                         let axis_now = wm.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
                         let correction = SortCorrection::capture(
                             batch,
@@ -6315,7 +6625,7 @@ impl Net {
                             axis_now,
                             state,
                             styles,
-                            later.unwrap_or_default(),
+                            &later,
                         );
                         let _ = evt_tx.send(NetEvent::LocalSortRepair(correction));
                         return;
@@ -6344,7 +6654,7 @@ impl Net {
                 let evt_tx = self.evt_tx.clone();
                 let site = self.site;
                 let t0 = self.t0;
-                std::thread::spawn(move || {
+                spawn_collecting_thread(move || {
                     commit_host_sort(
                         batch,
                         &order,
@@ -6893,7 +7203,7 @@ impl Net {
             let wm_clone = wm.clone();
             let hs_clone = self.host_structs.clone();
             let alive = self.alive.clone();
-            std::thread::spawn(move || {
+            spawn_collecting_thread(move || {
                 if !alive.load(Ordering::Acquire) {
                     return;
                 }
@@ -7321,7 +7631,13 @@ impl Net {
             return;
         }
         if let Some(dm) = &self.delta_merges {
-            dm.lock().unwrap_or_else(|e| e.into_inner()).push((sheet, rect.0, rect.1, rect.2, rect.3, on));
+            let evicted = push_bounded_delta_merge(
+                &mut dm.lock().unwrap_or_else(|e| e.into_inner()),
+                (sheet, rect.0, rect.1, rect.2, rect.3, on),
+            );
+            if evicted && let Some(bh) = &self.host_base_hash {
+                bh.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
         }
         let msg = Msg::MergeOp {
             site: self.site,
@@ -7602,8 +7918,7 @@ impl Net {
             for kind in comment_frames(kind) {
                 if let Some(log) = &self.host_meta_log {
                     let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.len() >= 10_000 { g.remove(0); }
-                    g.push((sheet, kind.clone()));
+                    push_bounded_meta_log(&mut g, sheet, kind.clone());
                 }
                 wm_seq = self.host_watermark.as_ref()
                     .map(|wm| wm.lock().unwrap_or_else(|e| e.into_inner()).record_sheet_meta(sheet, kind.clone()));
@@ -7633,8 +7948,11 @@ impl Net {
         if let Some(history) = &self.host_structs {
             let history = history.lock().unwrap_or_else(|e| e.into_inner());
             let progress = self.structure_seen.lock().unwrap_or_else(|e| e.into_inner());
-            if history.get(progress.seen..).is_none_or(|later| later.iter().enumerate().any(|(i,(s,_))|
-                *s == sheet && !progress.applied_out_of_order.contains(&(progress.seen+i)))) {
+            if history.since_iter(progress.seen).is_none_or(|later| {
+                later.enumerate().any(|(i, (s, _))| {
+                    *s == sheet && !progress.applied_out_of_order.contains(&(progress.seen + i))
+                })
+            }) {
                 return Err("正在同步工作表结构，请稍后重新执行插删操作".into());
             }
         }
@@ -8103,6 +8421,8 @@ impl Net {
         self.finish_structure();
         self.pending_sorts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let _ = self.cmd.send(Cmd::Stop);
+        crate::recalc_sched::collect_current_thread_heap();
+        sheetcore::formula::request_worker_heap_collect();
     }
 }
 
@@ -8215,6 +8535,7 @@ fn host_initialized(
     listener: TcpListener, site: u32, name: String, doc: String, password: String,
     session_id: String, started_ms: u64, initialize: impl FnOnce(&Net),
 ) -> std::io::Result<Net> {
+    crate::recalc_sched::ensure_worker_heap_collect_hook();
     if site == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -8267,8 +8588,9 @@ fn host_initialized(
     let host_watermark_for_self = host_watermark.clone();
     let host_max_clock = Arc::new(AtomicU64::new(1));
     let host_max_clock_for_self = host_max_clock.clone();
-    let state: SharedGrid<Op> = Default::default();
-    let delta_ops: SharedGrid<Op> = Default::default();
+    let empty_ops: Arc<Grid<Op>> = Default::default();
+    let state: SharedGrid<Op> = Arc::new(Mutex::new(Arc::clone(&empty_ops)));
+    let delta_ops: SharedGrid<Op> = Arc::new(Mutex::new(empty_ops));
     let host_base_hash: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let write_deny_count = Arc::new(AtomicU64::new(0));
     #[cfg(test)]
@@ -8281,7 +8603,7 @@ fn host_initialized(
         let alive = alive.clone();
         #[cfg(test)]
         let block_exit_flush_for_dispatcher = block_exit_flush_for_test.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             while let Ok(cmd) = cmd_rx.recv() {
                 if !alive.load(Ordering::SeqCst) {
                     break;
@@ -8422,16 +8744,14 @@ fn host_initialized(
 
     // 编辑租约（宿主仲裁，同一格只批一个）
     // 样式表：新加入的人要靠它补齐格式（Op 里只有值）
-    let styles: SharedStyles = Default::default();
-    let delta_styles: SharedStyles = Default::default();
-    let delta_merges: Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let meta_log: Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let empty_styles: Arc<Grid<sheetcore::style::CellStyle>> = Default::default();
+    let styles: SharedStyles = Arc::new(Mutex::new(Arc::clone(&empty_styles)));
+    let delta_styles: SharedStyles = Arc::new(Mutex::new(empty_styles));
+    let delta_merges: Arc<Mutex<DeltaMergeLog>> = Arc::new(Mutex::new(DeltaMergeLog::new()));
+    let meta_log: Arc<Mutex<HostMetaLog>> = Arc::new(Mutex::new(HostMetaLog::new()));
     let host_threads: HostThreads = Arc::new(Mutex::new(HashMap::new()));
     let host_acked_ts: Arc<Mutex<HashMap<u32, u64>>> = Arc::new(Mutex::new(HashMap::new()));
-    let structs: Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let structs: Arc<Mutex<HostStructHistory>> = Arc::new(Mutex::new(HostStructHistory::default()));
     let structs_for_self = structs.clone();
     let locks: Arc<Mutex<sheetcore::sync::LockTable>> = Arc::new(Mutex::new(
         sheetcore::sync::LockTable::new(sheetcore::sync::DEFAULT_LEASE_TTL_MS),
@@ -8474,7 +8794,7 @@ fn host_initialized(
         let stop_signal = stop_signal.clone();
         let evt_tx = evt_tx.clone();
         let now_ms = now_ms;
-        std::thread::spawn(move || loop {
+        spawn_collecting_thread(move || loop {
             if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(5)) {
                 break;
             }
@@ -8557,7 +8877,7 @@ fn host_initialized(
         let host_protocol_upgrade_notice_outer = host_protocol_upgrade_notice.clone();
         let listener_closed_outer = listener_closed.clone();
         let now_ms_outer = now_ms;
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             let listener_guard = AcceptExitGuard {
                 listener: Some(listener),
                 closed: listener_closed_outer,
@@ -8647,7 +8967,7 @@ fn host_initialized(
                 let host_protocol_upgrade_notice = host_protocol_upgrade_notice_outer.clone();
                 let alive_conn = alive.clone();
                 let now_ms = now_ms_outer;
-                std::thread::spawn(move || {
+                spawn_collecting_thread(move || {
                     let _slot = slot;
                     let write_raw = match stream.try_clone() {
                         Ok(s) => s,
@@ -8690,7 +9010,7 @@ fn host_initialized(
                     let (intro, intro_rx) = std::sync::mpsc::sync_channel::<IntroFrame>(8);
                     let mut intro = Some(intro);
                     let write_out = output.clone();
-                    std::thread::spawn(move || {
+                    spawn_collecting_thread(move || {
                         let send_line_opt = |s: String, flush: bool| -> bool {
                             let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                             if s == CTRL_ENABLE_BINARY_V3 {
@@ -8727,6 +9047,13 @@ fn host_initialized(
                             }
                             pending_intro = next.or_else(|| intro_rx.recv().ok());
                         }
+                        {
+                            let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
+                            if out.scratch.capacity() > 64 * 1024 {
+                                out.scratch = Vec::new();
+                            }
+                        }
+                        crate::recalc_sched::collect_current_thread_heap();
 
                         if intro_ok {
                             let mut next_frame = rx.recv().ok();
@@ -8866,6 +9193,7 @@ fn host_initialized(
                     let mut fallback: Option<SortBatch> = None;
                     let mut hello_site: Option<u32> = None;
                     let mut hello_conn_id: u64 = 0;
+                    let mut saw_bye = false;
                     let mut reader = reader;
                     loop {
                         let allow_binary = hello_site.is_some();
@@ -9059,6 +9387,7 @@ fn host_initialized(
                                 let color = (site % 7) as u8;
                                 let hist = structs.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 let struct_rev = hist.len();
+                                let struct_base_rev = hist.base_rev();
                                 let wm_snapshot = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 let current_wm = wm_snapshot.seq;
                                 let can_resume = !resume_room.is_empty()
@@ -9066,6 +9395,7 @@ fn host_initialized(
                                     && resume_watermark >= 1
                                     && resume_watermark >= wm_snapshot.meta_floor_seq
                                     && resume_watermark <= current_wm
+                                    && resume_struct_rev >= struct_base_rev
                                     && resume_struct_rev <= struct_rev
                                     && (resume_struct_rev == struct_rev
                                         || (deque_partition_point(&wm_snapshot.merges, |(s, ..)| {
@@ -9083,6 +9413,7 @@ fn host_initialized(
                                         cp_wm >= 1
                                             && cp_wm >= wm_snapshot.meta_floor_seq
                                             && cp_wm <= current_wm
+                                            && cp_srev >= struct_base_rev
                                             && cp_srev <= struct_rev
                                             && (cp_srev == struct_rev
                                                 || (deque_partition_point(
@@ -9108,6 +9439,16 @@ fn host_initialized(
                                     (0, 0)
                                 };
                                 let is_delta = is_wm_delta || can_legacy_hash_delta;
+                                if !is_delta && struct_base_rev > 0 && !caps.full_tx_overlay {
+                                    drop(order);
+                                    let _ = tx.send(IntroFrame::Line(
+                                        serde_json::to_string(&Msg::Denied {
+                                            reason: "房间结构变更历史已超出旧版本兼容窗口，请升级客户端后加入".into(),
+                                        })
+                                        .unwrap(),
+                                    ));
+                                    break;
+                                }
 
                                 // 锁内仅做 O(1) CoW 根指针克隆，绝不在 room_order 锁内遍历百万格！
                                 let base_arc = if is_delta {
@@ -9128,15 +9469,15 @@ fn host_initialized(
                                 let host_clock = host_max_clock.load(Ordering::Acquire).max(1);
                                 let site_acked_op_ts =
                                     lock_unpoison(&host_acked_ts).get(&site).copied().unwrap_or(0);
-                                let merges = if is_wm_delta {
+                                let merges: Vec<(usize, u32, u32, u32, u32, bool)> = if is_wm_delta {
                                     Vec::new()
                                 } else {
-                                    lock_unpoison(&delta_merges).clone()
+                                    lock_unpoison(&delta_merges).iter().copied().collect()
                                 };
-                                let meta_items_snap = if is_wm_delta {
+                                let meta_items_snap: Vec<(usize, sheetcore::sync::SheetMetaKind)> = if is_wm_delta {
                                     Vec::new()
                                 } else {
-                                    lock_unpoison(&meta_log).clone()
+                                    lock_unpoison(&meta_log).iter().cloned().collect()
                                 };
                                 let known_ids_snap: Vec<(u32, sheetcore::audit::AuditAuthor)> =
                                     lock_unpoison(&audit_ids)
@@ -9223,19 +9564,21 @@ fn host_initialized(
                                         ));
                                     }
                                     let mut skipped_tombstone = false;
-                                    for &(sh_i, ref op) in &hist[delta_srev..] {
-                                        if sh_i >= sheetcore::sync::MAX_SHEET_INDEX {
-                                            skipped_tombstone = true;
-                                            continue;
+                                    if let Some(iter) = hist.since_iter(delta_srev) {
+                                        for &(sh_i, ref op) in iter {
+                                            if sh_i >= sheetcore::sync::MAX_SHEET_INDEX {
+                                                skipped_tombstone = true;
+                                                continue;
+                                            }
+                                            let _ = tx.send(IntroFrame::Line(
+                                                serde_json::to_string(&Msg::Structural {
+                                                    site: 0,
+                                                    sheet: sh_i,
+                                                    op: op.clone(),
+                                                })
+                                                .unwrap(),
+                                            ));
                                         }
-                                        let _ = tx.send(IntroFrame::Line(
-                                            serde_json::to_string(&Msg::Structural {
-                                                site: 0,
-                                                sheet: sh_i,
-                                                op: op.clone(),
-                                            })
-                                            .unwrap(),
-                                        ));
                                     }
                                     if skipped_tombstone {
                                         let _ = tx.send(IntroFrame::Line(
@@ -9246,31 +9589,46 @@ fn host_initialized(
                                         ));
                                     }
                                 } else if !is_delta && !hist.is_empty() {
-                                    let total_hist = hist.len();
-                                    let filtered: Vec<_> = hist
-                                        .into_iter()
-                                        .filter(|(sh_i, _)| *sh_i < sheetcore::sync::MAX_SHEET_INDEX)
-                                        .collect();
-                                    let had_tombstones = filtered.len() != total_hist;
-                                    if std::env::var("SC_DBG").is_ok() {
-                                        eprintln!(
-                                            "[dbg] 下发结构历史 {} 条（跳过已删表墓碑 {} 条）",
-                                            filtered.len(),
-                                            total_hist - filtered.len()
-                                        );
-                                    }
-                                    if !filtered.is_empty() {
-                                        let _ = tx.send(IntroFrame::Line(
-                                            serde_json::to_string(&Msg::StructuralLog { items: filtered }).unwrap(),
-                                        ));
-                                    }
-                                    if had_tombstones {
+                                    if struct_base_rev > 0 {
+                                        // Truncated structural history cannot be indexed from rev 0 in
+                                        // `Msg::StructuralLog`; full-overlay guests receive exact post-shift
+                                        // workbook state and advance straight to `struct_rev`.
                                         let _ = tx.send(IntroFrame::Line(
                                             serde_json::to_string(&Msg::StructureRevision {
                                                 revision: struct_rev,
                                             })
                                             .unwrap(),
                                         ));
+                                    } else {
+                                        let total_hist = hist.len();
+                                        let filtered: Vec<_> = hist
+                                            .since_iter(0)
+                                            .into_iter()
+                                            .flatten()
+                                            .filter(|(sh_i, _)| *sh_i < sheetcore::sync::MAX_SHEET_INDEX)
+                                            .cloned()
+                                            .collect();
+                                        let had_tombstones = filtered.len() != total_hist;
+                                        if std::env::var("SC_DBG").is_ok() {
+                                            eprintln!(
+                                                "[dbg] 下发结构历史 {} 条（跳过已删表墓碑 {} 条）",
+                                                filtered.len(),
+                                                total_hist - filtered.len()
+                                            );
+                                        }
+                                        if !filtered.is_empty() {
+                                            let _ = tx.send(IntroFrame::Line(
+                                                serde_json::to_string(&Msg::StructuralLog { items: filtered }).unwrap(),
+                                            ));
+                                        }
+                                        if had_tombstones {
+                                            let _ = tx.send(IntroFrame::Line(
+                                                serde_json::to_string(&Msg::StructureRevision {
+                                                    revision: struct_rev,
+                                                })
+                                                .unwrap(),
+                                            ));
+                                        }
                                     }
                                 }
                                 // 整行 / 整列默认样式快照（全量握手发全部非零轴样式，水位重连仅发断线期间增量）
@@ -9652,6 +10010,13 @@ fn host_initialized(
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
+                                drop(base_arc);
+                                drop(ops_grid);
+                                drop(styles_grid);
+                                drop(wm_snapshot);
+                                drop(hist);
+                                drop(tx);
+                                crate::recalc_sched::collect_current_thread_heap();
                             }
                             Msg::CellShiftAck {site,seq} => {
                                 if hello_site!=Some(site) {break;}
@@ -9719,19 +10084,23 @@ fn host_initialized(
                                     let next = current.apply(&batch);
                                     let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                     let history = structs.lock().unwrap_or_else(|e| e.into_inner());
-                                    let later = history.get(batch.plan.structural_revision..);
                                     let leases = locks.lock().unwrap_or_else(|e| e.into_inner());
                                     let sheet = batch.plan.sheet;
                                     let allowed = !shift_host.needs_ack(batch.plan.site, hello_conn_id)
-                                        && later.is_some_and(|edits| edits.iter().all(|(s,_)| *s!=sheet))
+                                        && history
+                                            .since_iter(batch.plan.structural_revision)
+                                            .is_some_and(|mut edits| edits.all(|(s, _)| *s != sheet))
                                         && leases.conflicts_rect(sheet,r1,c1,r2,c2,batch.plan.site,now_ms()).is_none();
                                     if allowed && current.publish(&next,&state,&delta_ops,&styles,&delta_styles) {
                                         commit_sort(batch.clone(), history.len());
                                         break;
                                     }
                                     if !allowed || attempt == 2 {
+                                        let later = history
+                                            .since_vec(batch.plan.structural_revision)
+                                            .unwrap_or_default();
                                         let axis_now = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
-                                        let correction = SortCorrection::capture(batch.clone(),&host_baseline,axis_now,&state,&styles,later.unwrap_or_default());
+                                        let correction = SortCorrection::capture(batch.clone(),&host_baseline,axis_now,&state,&styles,&later);
                                         let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Correction(correction)));
                                         break;
                                     }
@@ -9740,14 +10109,21 @@ fn host_initialized(
                             Msg::SortRepairRequest { sheet, first_ts, structural_revision, keys } if can_sort.load(Ordering::Acquire) => {
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 let history = structs.lock().unwrap_or_else(|e| e.into_inner());
-                                let edits = history.get(structural_revision..).unwrap_or_default();
+                                if structural_revision < history.base_rev() {
+                                    let _ = cmd.send(Cmd::Deliver(
+                                        vec![tx.clone()],
+                                        RoomChange::Message(Msg::CellShiftResync),
+                                    ));
+                                    continue;
+                                }
+                                let edits = history.since_vec(structural_revision).unwrap_or_default();
                                 if structural_revision > history.len() {
                                     let msg = Msg::StructureRevision { revision: history.len() };
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(msg)));
                                 }
                                 let base_arc = host_baseline.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
-                                let items = sort_repairs(base_arc.as_deref(),&axis_snap,&state.lock().unwrap_or_else(|e| e.into_inner()),&styles.lock().unwrap_or_else(|e| e.into_inner()),sheet,first_ts,keys,edits);
+                                let items = sort_repairs(base_arc.as_deref(),&axis_snap,&state.lock().unwrap_or_else(|e| e.into_inner()),&styles.lock().unwrap_or_else(|e| e.into_inner()),sheet,first_ts,keys,&edits);
                                 let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::SortRepairs {sheet,first_ts,items})));
                             }
                             Msg::SortPermutation(plan) if can_sort.load(Ordering::Acquire) => {
@@ -9756,8 +10132,8 @@ fn host_initialized(
                                 let (r1,c1,r2,c2) = plan.region;
                                 let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
                                 let current = RoomGrids::capture(&host_baseline,axis_snap,&state,&delta_ops,&styles,&delta_styles);
-                                let same_frame = structs.lock().unwrap_or_else(|e| e.into_inner()).get(plan.structural_revision..)
-                                    .is_some_and(|later| later.iter().all(|(s,_)| *s != plan.sheet));
+                                let same_frame = structs.lock().unwrap_or_else(|e| e.into_inner()).since_iter(plan.structural_revision)
+                                    .is_some_and(|mut later| later.all(|(s,_)| *s != plan.sheet));
                                 let permitted = same_frame && locks.lock().unwrap_or_else(|e| e.into_inner())
                                     .conflicts_rect(plan.sheet,r1,c1,r2,c2,site,now_ms()).is_none();
                                 let candidate = permitted.then(|| current.expand(&plan)).flatten().map(Arc::new);
@@ -9767,8 +10143,8 @@ fn host_initialized(
                                 let order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 let history = structs.lock().unwrap_or_else(|e| e.into_inner());
                                 let leases = locks.lock().unwrap_or_else(|e| e.into_inner());
-                                let allowed = !shift_host.needs_ack(site, hello_conn_id) && history.get(plan.structural_revision..)
-                                    .is_some_and(|later| !later.iter().any(|(s,_)| *s==plan.sheet))
+                                let allowed = !shift_host.needs_ack(site, hello_conn_id) && history.since_iter(plan.structural_revision)
+                                    .is_some_and(|mut later| !later.any(|(s,_)| *s==plan.sheet))
                                     && leases.conflicts_rect(plan.sheet,r1,c1,r2,c2,site,now_ms()).is_none();
                                 let outcome = if !allowed {
                                     if plan.structural_revision > history.len() {
@@ -9915,8 +10291,8 @@ fn host_initialized(
                                     attempts += 1;
                                     let mut order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                     if revision.is_some_and(|rev| {
-                                        structs.lock().unwrap_or_else(|e| e.into_inner()).get(rev..)
-                                            .is_none_or(|later| later.iter().any(|(s,_)| *s==sheet))
+                                        structs.lock().unwrap_or_else(|e| e.into_inner()).since_iter(rev)
+                                            .is_none_or(|mut later| later.any(|(s,_)| *s==sheet))
                                     }) {
                                         let revision = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                         let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::StructureRevision { revision })));
@@ -10346,7 +10722,12 @@ fn host_initialized(
                                     ));
                                     continue;
                                 }
-                                delta_merges.lock().unwrap_or_else(|e| e.into_inner()).push((sheet, r1, c1, r2, c2, on));
+                                if push_bounded_delta_merge(
+                                    &mut delta_merges.lock().unwrap_or_else(|e| e.into_inner()),
+                                    (sheet, r1, c1, r2, c2, on),
+                                ) {
+                                    host_base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                }
                                 let seq = host_watermark
                                     .lock()
                                     .unwrap()
@@ -10448,8 +10829,7 @@ fn host_initialized(
                                 for kind in comment_frames(kind) {
                                     {
                                         let mut g = meta_log.lock().unwrap_or_else(|e| e.into_inner());
-                                        if g.len() >= 10_000 { g.remove(0); }
-                                        g.push((sheet, kind.clone()));
+                                        push_bounded_meta_log(&mut g, sheet, kind.clone());
                                     }
                                     seq = Some(host_watermark.lock().unwrap().record_sheet_meta(sheet, kind.clone()));
                                     let exclude = (!include_sender).then_some(conn_site);
@@ -10861,6 +11241,7 @@ fn host_initialized(
                             Msg::Bye { site } => {
                                 let Some(conn_site) = hello_site else { break };
                                 if site == conn_site {
+                                    saw_bye = true;
                                     break;
                                 }
                             }
@@ -10879,6 +11260,7 @@ fn host_initialized(
                             *lock_unpoison(&host_protocol_upgrade_notice) = None;
                         }
                         if let Some(remaining) = remaining_opt {
+                            shift_host.on_peer_left(site, hello_conn_id, saw_bye);
                             lock_unpoison(&cursors).remove(&site);
                             lock_unpoison(&audit_ids).remove(&site);
                             // 人走了，锁必须放掉并通知宿主与其他全部客户端，绝不残留幽灵锁或幽灵光标
@@ -11168,7 +11550,7 @@ fn connect_any_target(targets: &[String], timeout: Duration) -> std::io::Result<
     let total = addrs.len();
     for sa in addrs {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             let _ = tx.send(TcpStream::connect_timeout(&sa, timeout));
         });
     }
@@ -11427,6 +11809,7 @@ fn join_session(
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
 ) -> std::io::Result<Net> {
+    crate::recalc_sched::ensure_worker_heap_collect_hook();
     if site == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -11543,7 +11926,7 @@ fn join_session(
         let alive = alive.clone();
         let dispatch_events = evt_tx.clone();
         let send_sess = send_sess.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             let mut next_cmd = cmd_rx.recv().ok();
             while let Some(first) = next_cmd.take() {
                 if !alive.load(Ordering::SeqCst) {
@@ -11781,7 +12164,7 @@ fn join_session(
         let stop_signal = stop_signal.clone();
         let client_auth = client_auth.clone();
         let guest_conn_nonce = guest_conn_nonce.clone();
-        std::thread::spawn(move || {
+        spawn_collecting_thread(move || {
             let mut backoff = 1u64;
             let mut synced_once = false;
             // 单调房间水位线（初始快照完成后生效）：闪断重连时仅拉取断线窗口增量而非百万格全量快照
@@ -12282,7 +12665,7 @@ fn join_session(
                             let Ok(response_raw) = connected.try_clone() else { break };
                             let _ = response_raw.set_write_timeout(Some(Duration::from_secs(10)));
                             let mut response = BufWriter::new(response_raw);
-                            std::thread::spawn(move || {
+                            spawn_collecting_thread(move || {
                                 // A busy UI may take longer than a previous-version peer's
                                 // deadline. Request its ordinary cells before that deadline.
                                 // The one-shot vote prevents late work from applying twice.
@@ -12348,6 +12731,13 @@ fn join_session(
                                 ));
                             }
                             finish_shift_snapshot(&evt_tx, &shift_pending_reader, &room_tx_pending_reader, shift_receipt, done);
+                            if pending_snap_ops.capacity() > 0 {
+                                pending_snap_ops = Vec::new();
+                            }
+                            if shift_overlay.capacity() > 0 {
+                                shift_overlay = Vec::new();
+                            }
+                            crate::recalc_sched::collect_current_thread_heap();
                         }
                         Msg::Watermark { seq, structure_revision, ack_site, ack_ts } => {
                             if ack_site == site && ack_ts > 0 {
@@ -12859,6 +13249,13 @@ fn join_session(
                     g.0.clear();
                     cvar.notify_all();
                 }
+                drop(reader);
+                drop(write_half);
+                drop(snap_builder);
+                drop(delta_builder);
+                drop(pending_snap_ops);
+                drop(shift_overlay);
+                crate::recalc_sched::collect_current_thread_heap();
                 if denied {
                     break;
                 }
@@ -17361,6 +17758,109 @@ mod integrity_tests {
         assert_eq!(wm.sheet_meta.len(), MAX_WATERMARK_META_LOG);
         let first_meta_seq = wm.sheet_meta.front().unwrap().0;
         assert!(wm.meta_floor_seq >= first_meta_seq - 1);
+    }
+
+    #[test]
+    fn host_meta_log_vecdeque_bounds_fifo_at_max_watermark_meta_log() {
+        let mut log = HostMetaLog::new();
+        for i in 0..(MAX_WATERMARK_META_LOG as u32 + 37) {
+            push_bounded_meta_log(
+                &mut log,
+                0,
+                sheetcore::sync::SheetMetaKind::RowHeights(vec![(i, 18.0)]),
+            );
+        }
+        assert_eq!(log.len(), MAX_WATERMARK_META_LOG);
+        assert!(matches!(
+            log.front(),
+            Some((0, sheetcore::sync::SheetMetaKind::RowHeights(v))) if v == &[(37, 18.0)]
+        ));
+        assert!(matches!(
+            log.back(),
+            Some((0, sheetcore::sync::SheetMetaKind::RowHeights(v)))
+                if v == &[(MAX_WATERMARK_META_LOG as u32 + 36, 18.0)]
+        ));
+    }
+
+    #[test]
+    fn delta_merges_compacts_toggles_and_caps_distinct_rects() {
+        let mut dm = DeltaMergeLog::new();
+        // Repeated toggles on the same rect compact down to the single latest state without eviction.
+        for i in 0..32u32 {
+            dm.push_back((0, 0, 0, 1, 1, i % 2 == 0));
+        }
+        let evicted_toggles = compact_and_cap_delta_merges_with_limit(&mut dm, 8);
+        assert!(!evicted_toggles, "redundant toggles on the same rect must compact without evicting");
+        assert_eq!(dm.len(), 1);
+        assert_eq!(dm.back(), Some(&(0, 0, 0, 1, 1, false)));
+
+        // Distinct rects beyond the cap evict oldest entries from the front and signal eviction.
+        for r in 1..=12u32 {
+            dm.push_back((0, r, 0, r, 1, true));
+        }
+        let evicted_distinct = compact_and_cap_delta_merges_with_limit(&mut dm, 8);
+        assert!(evicted_distinct, "distinct rects exceeding cap must evict oldest entries");
+        assert_eq!(dm.len(), 8);
+        assert_eq!(dm.front(), Some(&(0, 5, 0, 5, 1, true)));
+        assert_eq!(dm.back(), Some(&(0, 12, 0, 12, 1, true)));
+    }
+
+    #[test]
+    fn host_struct_history_bounds_retained_window_with_monotonic_revision() {
+        let mut hist = HostStructHistory::default();
+        for i in 0..25u32 {
+            hist.push_with_cap(
+                (0, sheetcore::structural::Structural::InsertRows { at: i, n: 1 }),
+                10,
+            );
+        }
+        assert_eq!(hist.len(), 25, "cumulative structure_revision must stay strictly monotonic");
+        assert_eq!(hist.retained_len(), 10);
+        assert_eq!(hist.base_rev(), 15);
+        assert!(hist.since_iter(14).is_none(), "revision predating base_rev must degrade cleanly");
+        assert_eq!(hist.since_vec(15).unwrap().len(), 10);
+        assert_eq!(hist.since_vec(22).unwrap().len(), 3);
+        assert!(hist.since_vec(25).unwrap().is_empty());
+        assert!(hist.since_iter(26).is_none());
+    }
+
+    #[test]
+    fn host_state_and_delta_ops_share_cow_grid_when_seeded_without_overlay() {
+        let _env = crate::test_env::TestEnv::new("host-state-delta-share");
+        let (host, _) = host_for_test(1, "Host", "Doc", "pw");
+        let wb = sheetcore::Workbook::new_blank();
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        host.broadcast_ops(vec![Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: sheetcore::sync::ValueWire::Number(42.0),
+            formula: None,
+            ts: 2,
+            site: 1,
+        }]);
+        let st = lock_unpoison(host.state.as_ref().unwrap());
+        let dt = lock_unpoison(host.delta_ops.as_ref().unwrap());
+        assert!(
+            Arc::ptr_eq(&st, &dt),
+            "host state and delta_ops must share one CoW Grid<Op> when seeded with empty overlay"
+        );
+        assert_eq!(st.get(&(0, 0, 0)).map(|o| &o.value), Some(&sheetcore::sync::ValueWire::Number(42.0)));
     }
 }
 

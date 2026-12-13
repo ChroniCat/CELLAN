@@ -68,6 +68,11 @@ type Stamp = (CellShiftPhase, u64, u64);
 pub(super) type ShiftPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<CellShiftPatch>)>>>;
 pub(super) type RoomTxPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<RoomTxPatch>)>>>;
 
+const MAX_SHIFT_JOURNAL_ENTRIES: usize = 4_096;
+const MAX_SHIFT_JOURNAL_LATEST: usize = 64;
+const MAX_DEPARTED_SHIFT_LATEST: usize = 16;
+const DEPARTED_SHIFT_RECEIPT_TTL: Duration = Duration::from_secs(120);
+
 enum CommittedPayload {
     CellShift(Arc<CellShiftPatch>),
     RoomTx(Arc<RoomTxPatch>),
@@ -78,11 +83,14 @@ struct CommittedShift {
     stamp: Stamp,
     request_digest: [u8; 32],
     payload: CommittedPayload,
+    departed_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
 pub(super) struct ShiftJournal {
     entries: HashMap<(u32, u64), ([u8; 32], Stamp)>,
+    entry_order: std::collections::VecDeque<((u32, u64), u64)>,
+    entries_floor_seq: u64,
     seq: u64,
     coord_ack_seq: u64,
     used_room_tx: bool,
@@ -104,6 +112,122 @@ pub(super) struct ShiftJournal {
     acks: HashMap<u32, (u64, u64)>,
 }
 
+impl ShiftJournal {
+    fn record_entry(&mut self, key: (u32, u64), digest: [u8; 32], stamp: Stamp) {
+        self.record_entry_with_cap(key, digest, stamp, MAX_SHIFT_JOURNAL_ENTRIES);
+    }
+
+    fn record_entry_with_cap(
+        &mut self,
+        key: (u32, u64),
+        digest: [u8; 32],
+        stamp: Stamp,
+        cap: usize,
+    ) {
+        let cap = cap.max(1);
+        self.entries.insert(key, (digest, stamp));
+        self.entry_order.push_back((key, stamp.2));
+        while self.entries.len() > cap {
+            let Some((old_key, old_seq)) = self.entry_order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|(_, (_, _, cur_seq))| *cur_seq == old_seq)
+            {
+                self.entries.remove(&old_key);
+                self.entries_floor_seq = self.entries_floor_seq.max(old_seq);
+            }
+        }
+        if self.entry_order.len() > cap.saturating_mul(2) {
+            let entries = &self.entries;
+            self.entry_order.retain(|(k, seq)| {
+                entries
+                    .get(k)
+                    .is_some_and(|(_, (_, _, cur_seq))| *cur_seq == *seq)
+            });
+        }
+    }
+
+    fn record_latest(
+        &mut self,
+        site: u32,
+        committed: CommittedShift,
+        now: std::time::Instant,
+    ) {
+        self.latest.insert(site, committed);
+        self.prune_latest_at(now, DEPARTED_SHIFT_RECEIPT_TTL);
+    }
+
+    fn on_peer_left_at(
+        &mut self,
+        site: u32,
+        conn_id: u64,
+        graceful_bye: bool,
+        now: std::time::Instant,
+    ) {
+        if self
+            .acks
+            .get(&site)
+            .is_some_and(|(cid, _)| *cid == conn_id)
+        {
+            self.acks.remove(&site);
+        }
+        if graceful_bye {
+            self.latest.remove(&site);
+        } else if let Some(entry) = self.latest.get_mut(&site) {
+            entry.departed_at = Some(now);
+        }
+        self.prune_latest_at(now, DEPARTED_SHIFT_RECEIPT_TTL);
+    }
+
+    fn prune_latest_at(&mut self, now: std::time::Instant, ttl: Duration) {
+        self.latest.retain(|_, entry| {
+            entry
+                .departed_at
+                .is_none_or(|at| now.saturating_duration_since(at) < ttl)
+        });
+        loop {
+            let departed_count = self
+                .latest
+                .values()
+                .filter(|e| e.departed_at.is_some())
+                .count();
+            if departed_count <= MAX_DEPARTED_SHIFT_LATEST {
+                break;
+            }
+            let Some((&victim, _)) = self
+                .latest
+                .iter()
+                .filter(|(_, e)| e.departed_at.is_some())
+                .min_by_key(|(_, e)| (e.departed_at.unwrap(), e.stamp.2))
+            else {
+                break;
+            };
+            self.latest.remove(&victim);
+        }
+        while self.latest.len() > MAX_SHIFT_JOURNAL_LATEST {
+            let victim = self
+                .latest
+                .iter()
+                .min_by_key(|(_, e)| (e.departed_at.is_none(), e.departed_at, e.stamp.2))
+                .map(|(&s, _)| s);
+            let Some(site) = victim else {
+                break;
+            };
+            self.latest.remove(&site);
+        }
+    }
+
+    fn clear_for_drop(&mut self) {
+        self.entries.clear();
+        self.entry_order.clear();
+        self.latest.clear();
+        self.acks.clear();
+    }
+}
+
 pub(super) struct CellShiftHost {
     pub(super) order: Arc<Mutex<()>>,
     pub(super) roster: Arc<Mutex<RoomRoster>>,
@@ -111,7 +235,7 @@ pub(super) struct CellShiftHost {
     pub(super) cmd: Sender<Cmd>,
     pub(super) wm: Arc<Mutex<HostWatermark>>,
     pub(super) clock: Arc<AtomicU64>,
-    pub(super) structs: Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    pub(super) structs: Arc<Mutex<HostStructHistory>>,
     pub(super) locks: Arc<Mutex<sheetcore::sync::LockTable>>,
     pub(super) baseline: SharedBaseline,
     pub(super) base_hash: Arc<Mutex<String>>,
@@ -124,8 +248,8 @@ pub(super) struct CellShiftHost {
     pub(super) styles: SharedStyles,
     pub(super) delta_styles: SharedStyles,
     pub(super) threads: HostThreads,
-    pub(super) merges: Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
-    pub(super) meta_log: Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    pub(super) merges: Arc<Mutex<DeltaMergeLog>>,
+    pub(super) meta_log: Arc<Mutex<HostMetaLog>>,
     pub(super) acked_ts: Arc<Mutex<HashMap<u32, u64>>>,
     pub(super) transactions: Mutex<ShiftJournal>,
     pub(super) seed: Mutex<Option<(u64, u64, Arc<CellShiftOverlay>)>>,
@@ -230,6 +354,20 @@ pub(crate) fn pivot_sync_ops(
 }
 
 impl CellShiftHost {
+    pub(super) fn on_peer_left(&self, site: u32, conn_id: u64, graceful_bye: bool) {
+        lock_unpoison(&self.transactions).on_peer_left_at(
+            site,
+            conn_id,
+            graceful_bye,
+            std::time::Instant::now(),
+        );
+    }
+
+    pub(super) fn clear_for_drop(&self) {
+        *lock_unpoison(&self.seed) = None;
+        lock_unpoison(&self.transactions).clear_for_drop();
+    }
+
     pub(super) fn ack(&self, site: u32, conn: u64, seq: u64) {
         let mut journal = lock_unpoison(&self.transactions);
         if seq != 0 && seq == journal.coord_ack_seq {
@@ -694,6 +832,7 @@ impl CellShiftHost {
         }
         drop(comments);
         let mut merges = lock_unpoison(&self.merges);
+        let mut evicted_merges = false;
         for m in &canonical.merges {
             let (old, new) = if forward {
                 (m.before, m.after)
@@ -705,11 +844,15 @@ impl CellShiftHost {
                 .map(|m| (m, false))
                 .chain(new.into_iter().map(|m| (m, true)))
             {
-                merges.push((sheet, rect.0, rect.1, rect.2, rect.3, on));
+                evicted_merges |=
+                    push_bounded_delta_merge(&mut merges, (sheet, rect.0, rect.1, rect.2, rect.3, on));
                 wm.record_merge(sheet, rect, on);
             }
         }
         drop(merges);
+        if evicted_merges {
+            lock_unpoison(&self.base_hash).clear();
+        }
         let last_ts = (!canonical.cells.is_empty())
             .then(|| first_ts.saturating_add(canonical.cells.len() as u64 - 1));
         if let Some(ack_ts) = last_ts {
@@ -721,19 +864,19 @@ impl CellShiftHost {
         }
         let seq = wm.bump();
         let mut journal = lock_unpoison(&self.transactions);
-        journal
-            .entries
-            .insert((site, id), (canonical_digest, (phase, first_ts, seq)));
+        journal.record_entry((site, id), canonical_digest, (phase, first_ts, seq));
         journal.seq = seq;
         journal.coord_ack_seq = seq;
-        journal.latest.insert(
+        journal.record_latest(
             site,
             CommittedShift {
                 id,
                 stamp: (phase, first_ts, seq),
                 request_digest: digest,
                 payload: CommittedPayload::CellShift(canonical.clone()),
+                departed_at: None,
             },
+            std::time::Instant::now(),
         );
         drop(journal);
         drop(wm);
@@ -946,13 +1089,21 @@ impl CellShiftHost {
                         let before: BTreeSet<_> = old.iter().copied().collect();
                         let after: BTreeSet<_> = new.iter().copied().collect();
                         let mut merges = lock_unpoison(&self.merges);
+                        let mut evicted_merges = false;
                         for (rect, on) in before
                             .difference(&after)
                             .map(|r| (r, false))
                             .chain(after.difference(&before).map(|r| (r, true)))
                         {
-                            merges.push((s.sheet, rect.0, rect.1, rect.2, rect.3, on));
+                            evicted_merges |= push_bounded_delta_merge(
+                                &mut merges,
+                                (s.sheet, rect.0, rect.1, rect.2, rect.3, on),
+                            );
                             wm.record_merge(s.sheet, *rect, on);
+                        }
+                        drop(merges);
+                        if evicted_merges {
+                            lock_unpoison(&self.base_hash).clear();
                         }
                     }
                     if !s.widths.is_empty() {
@@ -1136,9 +1287,7 @@ impl CellShiftHost {
             *entry = (*entry).max(ts);
         }
         let mut journal = lock_unpoison(&self.transactions);
-        journal
-            .entries
-            .insert((site, id), (canonical_digest, (phase, first_ts, seq)));
+        journal.record_entry((site, id), canonical_digest, (phase, first_ts, seq));
         journal.seq = seq;
         journal.used_room_tx = true;
         journal.used_table_image_sync |= canonical.needs_table_image_sync();
@@ -1159,14 +1308,16 @@ impl CellShiftHost {
         if advances_coord_ack {
             journal.coord_ack_seq = seq;
         }
-        journal.latest.insert(
+        journal.record_latest(
             site,
             CommittedShift {
                 id,
                 stamp: (phase, first_ts, seq),
                 request_digest: digest,
                 payload: CommittedPayload::RoomTx(canonical.clone()),
+                departed_at: None,
             },
+            std::time::Instant::now(),
         );
         drop(journal);
         drop(wm);
@@ -1281,9 +1432,14 @@ impl CellShiftHost {
 
         if !merge_changes.is_empty() {
             let mut merges = lock_unpoison(&self.merges);
+            let mut evicted_merges = false;
             for (sh, r1, c1, r2, c2, on) in merge_changes {
-                merges.push((sh, r1, c1, r2, c2, on));
+                evicted_merges |= push_bounded_delta_merge(&mut merges, (sh, r1, c1, r2, c2, on));
                 wm.record_merge(sh, (r1, c1, r2, c2), on);
+            }
+            drop(merges);
+            if evicted_merges {
+                lock_unpoison(&self.base_hash).clear();
             }
         }
 
@@ -1326,10 +1482,7 @@ impl CellShiftHost {
         let mut next_ts = first_ts;
         let push_meta = |sheet_idx: usize, kind: SheetMetaKind, wm: &mut HostWatermark| {
             let mut log = lock_unpoison(&self.meta_log);
-            if log.len() >= 10_000 {
-                log.remove(0);
-            }
-            log.push((sheet_idx, kind.clone()));
+            push_bounded_meta_log(&mut log, sheet_idx, kind.clone());
             wm.record_sheet_meta(sheet_idx, kind);
         };
 
@@ -1392,9 +1545,17 @@ impl CellShiftHost {
 
                         if !sheet.merges.is_empty() {
                             let mut merges = lock_unpoison(&self.merges);
+                            let mut evicted_merges = false;
                             for &rect in &sheet.merges {
-                                merges.push((idx, rect.0, rect.1, rect.2, rect.3, true));
+                                evicted_merges |= push_bounded_delta_merge(
+                                    &mut merges,
+                                    (idx, rect.0, rect.1, rect.2, rect.3, true),
+                                );
                                 wm.record_merge(idx, rect, true);
+                            }
+                            drop(merges);
+                            if evicted_merges {
+                                lock_unpoison(&self.base_hash).clear();
                             }
                         }
                         if !sheet.col_widths.is_empty() {
@@ -1828,11 +1989,19 @@ impl CellShiftHost {
         // 4. Record merges on newly inserted sheets.
         if patch.inserted_sheets.iter().any(|s| !s.merges.is_empty()) {
             let mut merges = lock_unpoison(&self.merges);
+            let mut evicted_merges = false;
             for ins in &patch.inserted_sheets {
                 for &rect in &ins.merges {
-                    merges.push((ins.index, rect.0, rect.1, rect.2, rect.3, true));
+                    evicted_merges |= push_bounded_delta_merge(
+                        &mut merges,
+                        (ins.index, rect.0, rect.1, rect.2, rect.3, true),
+                    );
                     wm.record_merge(ins.index, rect, true);
                 }
+            }
+            drop(merges);
+            if evicted_merges {
+                lock_unpoison(&self.base_hash).clear();
             }
         }
 
@@ -1862,10 +2031,7 @@ impl CellShiftHost {
                     continue;
                 }
                 let kind = sheetcore::sync::SheetMetaKind::ColWidths(items);
-                if meta_log.len() >= 10_000 {
-                    meta_log.remove(0);
-                }
-                meta_log.push((sh, kind.clone()));
+                push_bounded_meta_log(&mut meta_log, sh, kind.clone());
                 wm.record_sheet_meta(sh, kind);
             }
         }
@@ -2202,7 +2368,8 @@ impl CellShiftHost {
         // 此处仅校验过渡代际（N - 1）成员对当前房间已发生事务的细粒度能力要求。
         for _ in 0..4 {
             let (seq, coord_ack_seq, used_room_tx, used_full_overlay_tx, receipt) = {
-                let j = lock_unpoison(&self.transactions);
+                let mut j = lock_unpoison(&self.transactions);
+                j.prune_latest_at(std::time::Instant::now(), DEPARTED_SHIFT_RECEIPT_TTL);
                 if j.used_table_image_sync && !caps.table_image_sync {
                     return Err("房间已使用表格或单元格图片同步，请升级客户端后加入".into());
                 }
@@ -2242,7 +2409,8 @@ impl CellShiftHost {
                 if j.used_subtotal_tx && !caps.supports_peer_eq_meta() {
                     return Err("该房间已使用协作分类汇总同步，请升级客户端后加入".into());
                 }
-                let rec = j.latest.get(&site).map(|receipt| {
+                let rec = j.latest.get_mut(&site).map(|receipt| {
+                    receipt.departed_at = None;
                     let (phase, first_ts, rseq) = receipt.stamp;
                     match &receipt.payload {
                         CommittedPayload::CellShift(patch) => Msg::CellShiftReceipt {
@@ -2450,7 +2618,7 @@ impl Net {
         if let Some(host) = self.shift_host.clone() {
             let site = self.site;
             let pending = self.shift_pending.clone();
-            std::thread::spawn(move || {
+            spawn_collecting_thread(move || {
                 if let Err(reason) =
                     host.validate_and_commit(site, id, phase, revision, patch, None)
                 {
@@ -2551,7 +2719,7 @@ impl Net {
         if let Some(host) = self.shift_host.clone() {
             let site = self.site;
             let pending = self.room_tx_pending.clone();
-            std::thread::spawn(move || {
+            spawn_collecting_thread(move || {
                 if let Err(reason) =
                     host.validate_and_commit_room_tx(site, id, phase, revision, patch, None)
                 {
@@ -2650,5 +2818,85 @@ impl Net {
             return Err("协作发送队列已关闭".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shift_journal_tests {
+    use super::*;
+
+    fn dummy_committed(id: u64, seq: u64) -> CommittedShift {
+        let patch = Arc::new(RoomTxPatch::DefinedNames(
+            sheetcore::tx::DefinedNamesPatch {
+                sheet_names: Vec::new(),
+                before: Vec::new(),
+                after: Vec::new(),
+            },
+        ));
+        CommittedShift {
+            id,
+            stamp: (CellShiftPhase::Forward, seq, seq),
+            request_digest: [id as u8; 32],
+            payload: CommittedPayload::RoomTx(patch),
+            departed_at: None,
+        }
+    }
+
+    #[test]
+    fn shift_journal_entries_lru_cap_evicts_oldest_and_preserves_refreshed_entries() {
+        let mut journal = ShiftJournal::default();
+        let cap = 16usize;
+        for seq in 1..=(cap as u64) {
+            journal.record_entry_with_cap((2, seq), [seq as u8; 32], (CellShiftPhase::Forward, seq, seq), cap);
+        }
+        assert_eq!(journal.entries.len(), cap);
+        // Refresh key (2, 1) with a newer Undo seq so it must survive eviction of older entries.
+        journal.record_entry_with_cap((2, 1), [1u8; 32], (CellShiftPhase::Undo, 1, 100), cap);
+        for i in 1..=10u64 {
+            let seq = 100 + i;
+            journal.record_entry_with_cap((3, i), [i as u8; 32], (CellShiftPhase::Forward, seq, seq), cap);
+        }
+        assert_eq!(journal.entries.len(), cap);
+        assert!(journal.entries.contains_key(&(2, 1)), "refreshed entry must survive LRU eviction");
+        assert!(!journal.entries.contains_key(&(2, 2)), "oldest unrefreshed entry must be evicted");
+        assert!(journal.entries_floor_seq >= 2);
+        assert!(journal.entry_order.len() <= cap * 2);
+    }
+
+    #[test]
+    fn shift_journal_peer_left_evicts_bye_immediately_and_expires_abrupt_departures() {
+        let mut journal = ShiftJournal::default();
+        let t0 = std::time::Instant::now();
+        journal.acks.insert(2, (10, 5));
+        journal.acks.insert(3, (11, 5));
+        journal.record_latest(2, dummy_committed(1, 5), t0);
+        journal.record_latest(3, dummy_committed(2, 6), t0);
+
+        // Graceful Msg::Bye immediately drops the retained receipt payload and stale ack.
+        journal.on_peer_left_at(2, 10, true, t0);
+        assert!(!journal.latest.contains_key(&2));
+        assert!(!journal.acks.contains_key(&2));
+
+        // Abrupt disconnect keeps the receipt for immediate reconnect within TTL...
+        journal.on_peer_left_at(3, 11, false, t0);
+        assert!(journal.latest.contains_key(&3));
+        assert!(journal.latest.get(&3).unwrap().departed_at == Some(t0));
+        assert!(!journal.acks.contains_key(&3));
+
+        // ...and prunes it once DEPARTED_SHIFT_RECEIPT_TTL elapses.
+        journal.prune_latest_at(t0 + DEPARTED_SHIFT_RECEIPT_TTL, DEPARTED_SHIFT_RECEIPT_TTL);
+        assert!(!journal.latest.contains_key(&3));
+
+        // Many abrupt departures within the TTL window stay capped at MAX_DEPARTED_SHIFT_LATEST.
+        for idx in 0..(MAX_DEPARTED_SHIFT_LATEST as u32 + 10) {
+            let site = 100 + idx;
+            let at = t0 + Duration::from_millis(u64::from(idx));
+            journal.record_latest(site, dummy_committed(u64::from(site), u64::from(site)), at);
+            journal.on_peer_left_at(site, u64::from(site), false, at);
+        }
+        let departed = journal.latest.values().filter(|e| e.departed_at.is_some()).count();
+        assert_eq!(departed, MAX_DEPARTED_SHIFT_LATEST);
+        assert!(!journal.latest.contains_key(&100), "oldest departed receipt must be evicted first");
+        assert!(journal.latest.contains_key(&(100 + MAX_DEPARTED_SHIFT_LATEST as u32 + 9)));
     }
 }
