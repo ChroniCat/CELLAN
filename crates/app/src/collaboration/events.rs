@@ -117,6 +117,7 @@ fn spawn_overlay_capture(
     let res = std::thread::Builder::new()
         .name("cellan-overlay-capture".into())
         .spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb_snap);
             for reply in extra_replies {
                 let _ = reply.send(overlay.clone());
@@ -595,7 +596,27 @@ impl SheetApp {
         self.poll_net_frame_until(ctx, std::time::Instant::now() + NET_FRAME_TIME);
     }
 
+    /// Refresh lightweight O(sheets) overlay fingerprints on the active and parked hosting
+    /// tabs so local host metadata/style/chart/CF/merge/pivot/spill changes immediately
+    /// invalidate cached `PreparedOverlayIntro` while plain cell edits do not.
+    pub(crate) fn sync_host_overlay_fingerprints(&mut self) {
+        if let Some(net) = self.net.as_ref()
+            && net.hosting
+        {
+            net.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
+        }
+        for tab in &self.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab
+                && let Some(net) = doc.core.net.as_ref()
+                && net.hosting
+            {
+                net.sync_app_overlay_state(&doc.core.wb, doc.state.calc.manual_calc);
+            }
+        }
+    }
+
     fn poll_net_frame_until(&mut self, ctx: &egui::Context, deadline: std::time::Instant) {
+        self.sync_host_overlay_fingerprints();
         let mut parked = 0;
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
@@ -763,6 +784,11 @@ impl SheetApp {
 
     pub(crate) fn poll_net(&mut self) {
         use net::NetEvent;
+        if let Some(net) = self.net.as_ref()
+            && net.hosting
+        {
+            net.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
+        }
         let dispatch = self.doc.collab.pending_dispatch.take();
         let budget = dispatch.as_ref();
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
@@ -909,6 +935,11 @@ impl SheetApp {
                         }
                     }
                     self.wb.calc_manual |= self.doc.calc.manual_calc;
+                    if let Some(net) = self.net.as_ref()
+                        && net.hosting
+                    {
+                        net.note_app_overlay_captured(&self.wb, self.doc.calc.manual_calc);
+                    }
                     let wb_snap = self.wb.clone();
                     spawn_overlay_capture(wb_snap, reply, extra_replies);
                 }
@@ -4056,5 +4087,454 @@ mod ux_safety_collab_tests {
         assert!(applied.bold);
         assert!(applied.locked, "guest cannot clear locked bit on protected sheet");
         assert!(!applied.hidden, "guest cannot set hidden bit on protected sheet");
+    }
+
+    #[test]
+    fn overlay_cache_hit_and_single_flight_coalescing_across_concurrent_joiners() {
+        let env = crate::test_env::TestEnv::new("p0-11-overlay-cache-single-flight");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.has_open_workbook = true;
+        host.workspace.show_start = false;
+        host.app.prefs.name_onboarded = true;
+        host.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Text("seed-title".into()),
+                ..Default::default()
+            },
+        );
+        host.wb.sheets[0].merges.push((0, 0, 0, 2));
+        host.start_host();
+
+        let (host_addr, share_secret) = host.active_share_addr_and_secret();
+        let host_addr = host_addr.expect("host addr");
+        let link = crate::session_lock::format_share_link(&host_addr, &share_secret);
+
+        let connect_guest = |host: &mut SheetApp, name: &str| -> SheetApp {
+            let mut g = SheetApp::new_with_context(&ctx, None);
+            g.workspace.has_open_workbook = true;
+            g.workspace.show_start = false;
+            g.app.prefs.name_onboarded = true;
+            g.app.my_name = name.into();
+            g.dialogs.collab_chart_app.join_addr = link.clone();
+            g.join_shared();
+            for _ in 0..250 {
+                host.poll_net();
+                g.poll_net();
+                if g.doc.collab.joined_doc
+                    && g.net.as_ref().is_some_and(|n| n.is_live())
+                    && !g.doc.collab.in_snapshot
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(g.doc.collab.joined_doc, "guest {name} must join cleanly");
+            g
+        };
+
+        // 1. Seeded cache hit: two sequential joiners must hit the seeded PreparedOverlayIntro
+        //    with ZERO UI-thread CaptureCellShiftOverlay requests and only 1 JSON/hex encode.
+        let mut g1 = connect_guest(&mut host, "Guest1");
+        let mut g2 = connect_guest(&mut host, "Guest2");
+        assert!(g1.wb.sheet(0).merges.contains(&(0, 0, 0, 2)));
+        assert!(g2.wb.sheet(0).merges.contains(&(0, 0, 0, 2)));
+        let (cap_reqs, hits, _coalesced, enc_calls) =
+            host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        assert_eq!(cap_reqs, 0, "seeded overlay cache must serve joiners with 0 UI captures");
+        assert!(hits >= 2, "expected >= 2 cache hits, got {hits}");
+        assert_eq!(enc_calls, 1, "PreparedOverlayIntro must encode overlay wire frames once");
+        g1.leave_session();
+        g2.leave_session();
+
+        // 2. Single-flight coalescing on cache miss: bump overlay_rev via a merge edit (cache miss),
+        //    then launch 5 concurrent raw Net joiners while delaying the single UI CaptureCellShiftOverlay
+        //    reply briefly so all concurrent joiners coalesce onto ONE capture & ONE encode.
+        host.wb.sheets[0].merges.push((2, 0, 2, 3));
+        host.net
+            .as_ref()
+            .unwrap()
+            .broadcast_merge(0, (2, 0, 2, 3), true);
+        host.sync_host_overlay_fingerprints();
+
+        let join_addr = host_addr.clone();
+        let join_pw = share_secret.clone();
+        let join_barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut join_handles = Vec::new();
+        for idx in 0..5usize {
+            let addr = join_addr.clone();
+            let pw = join_pw.clone();
+            let bar = join_barrier.clone();
+            join_handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let guest_net = net::join(
+                    (100 + idx) as u32,
+                    format!("Burst{idx}"),
+                    String::new(),
+                    &addr,
+                    pw,
+                )
+                .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                let mut got_merge = false;
+                let mut joined = false;
+                while std::time::Instant::now() < deadline {
+                    while let Ok(ev) = guest_net.events.try_recv() {
+                        match ev {
+                            net::NetEvent::CellShiftOverlay { overlay, .. } => {
+                                let mut probe = sheetcore::model::Workbook::new_blank();
+                                let _ = overlay.apply_to(&mut probe);
+                                if probe.sheet(0).merges.contains(&(2, 0, 2, 3)) {
+                                    got_merge = true;
+                                }
+                            }
+                            net::NetEvent::SnapshotDone
+                            | net::NetEvent::PreparedSnapshotDone(_)
+                            | net::NetEvent::DeltaSnapshotDone(_) => {
+                                joined = true;
+                            }
+                            net::NetEvent::Denied(e) => {
+                                panic!("concurrent joiner Burst{idx} denied: {e}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if joined && got_merge {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                guest_net.shutdown();
+                assert!(joined && got_merge, "Burst{idx}: joined={joined} got_merge={got_merge}");
+            }));
+        }
+
+        // Wait briefly so all 5 joiner connections enter `capture_intro` before the UI thread
+        // answers the single coalesced `CaptureCellShiftOverlay` request.
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < std::time::Duration::from_secs(3) {
+            let (reqs, _, coalesced, _) =
+                host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+            if reqs >= 1 && coalesced >= 2 {
+                break;
+            }
+            if reqs >= 1 && wait_start.elapsed() >= std::time::Duration::from_millis(120) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..300 {
+            host.poll_net();
+            if join_handles.iter().all(|h| h.is_finished()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for h in join_handles {
+            h.join().unwrap();
+        }
+        let (reqs_after_burst, hits_after_burst, coalesced_after_burst, enc_after_burst) =
+            host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        assert_eq!(
+            reqs_after_burst, 1,
+            "5 concurrent joiners on cache miss must coalesce into at most 1 UI capture (got {reqs_after_burst})"
+        );
+        assert!(
+            coalesced_after_burst >= 1,
+            "concurrent joiners must wait on leader flight (coalesced={coalesced_after_burst}, hits={hits_after_burst})"
+        );
+        assert_eq!(
+            enc_after_burst, 1,
+            "coalesced burst must serialize/prepare overlay wire frames exactly once"
+        );
+
+        // 3. Subsequent sequential joiner hits the freshly populated cache with 0 extra captures/encodes.
+        let mut g_after = connect_guest(&mut host, "GuestAfterBurst");
+        assert!(g_after.wb.sheet(0).merges.contains(&(2, 0, 2, 3)));
+        let (reqs_final, hits_final, _, enc_final) =
+            host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        assert_eq!(reqs_final, 1, "post-burst joiner must hit cache with 0 extra UI captures");
+        assert!(hits_final > hits_after_burst);
+        assert_eq!(enc_final, 1, "post-burst cache hit must reuse pre-encoded Arc frames");
+
+        g_after.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn plain_cell_edits_during_join_capture_do_not_abort_or_retry_intro() {
+        let env = crate::test_env::TestEnv::new("p0-11-plain-edits-no-abort");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.has_open_workbook = true;
+        host.workspace.show_start = false;
+        host.app.prefs.name_onboarded = true;
+        host.wb.dirty = true;
+        host.start_host();
+
+        let (host_addr, share_secret) = host.active_share_addr_and_secret();
+        let host_addr = host_addr.expect("host addr");
+
+        // Trigger one cache miss via a merge edit so the joining client invokes CaptureCellShiftOverlay.
+        host.wb.sheets[0].merges.push((1, 0, 1, 1));
+        host.net
+            .as_ref()
+            .unwrap()
+            .broadcast_merge(0, (1, 0, 1, 1), true);
+        host.sync_host_overlay_fingerprints();
+
+        let joiner = std::thread::spawn(move || {
+            let guest_net = net::join(
+                77,
+                "ActiveEditGuest".into(),
+                String::new(),
+                &host_addr,
+                share_secret,
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let mut got_overlay = false;
+            let mut got_snapshot_end = false;
+            let mut saw_plain_edit = false;
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = guest_net.events.try_recv() {
+                    match ev {
+                        net::NetEvent::CellShiftOverlay { overlay, .. } => {
+                            let mut probe = sheetcore::model::Workbook::new_blank();
+                            let _ = overlay.apply_to(&mut probe);
+                            if probe.sheet(0).merges.contains(&(1, 0, 1, 1)) {
+                                got_overlay = true;
+                            }
+                        }
+                        net::NetEvent::Ops(ops) => {
+                            if ops.iter().any(|op| {
+                                op.sheet == 0
+                                    && op.row == 11
+                                    && op.col == 0
+                                    && op.value == sheetcore::sync::ValueWire::Number(110.0)
+                            }) {
+                                saw_plain_edit = true;
+                            }
+                        }
+                        net::NetEvent::SnapshotDone
+                        | net::NetEvent::PreparedSnapshotDone(_)
+                        | net::NetEvent::DeltaSnapshotDone(_) => {
+                            got_snapshot_end = true;
+                        }
+                        net::NetEvent::Denied(e) => {
+                            panic!("plain edits must never reject joiner: {e}");
+                        }
+                        _ => {}
+                    }
+                }
+                if got_overlay && got_snapshot_end && saw_plain_edit {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            guest_net.shutdown();
+            assert!(
+                got_overlay && got_snapshot_end && saw_plain_edit,
+                "got_overlay={got_overlay} got_snapshot_end={got_snapshot_end} saw_plain_edit={saw_plain_edit}"
+            );
+        });
+
+        // Intercept CaptureCellShiftOverlay directly from Net before replying, pump 12 plain cell
+        // value edits that advance `wm.seq` while capture is in-flight, then reply with overlay.
+        let mut capture_tx = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while capture_tx.is_none() && std::time::Instant::now() < deadline {
+            while let Ok(ev) = host.net.as_ref().unwrap().events.try_recv() {
+                if let net::NetEvent::CaptureCellShiftOverlay(tx) = ev {
+                    capture_tx = Some(tx);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tx = capture_tx.expect("host must emit CaptureCellShiftOverlay on cache miss");
+
+        let host_net = host.net.as_ref().unwrap();
+        let peer = host.doc.collab.peer.as_mut().unwrap();
+        for r in 0..12u32 {
+            let cell = sheetcore::model::Cell {
+                value: Value::Number((r as f64) * 10.0),
+                ..Default::default()
+            };
+            host.wb.sheets[0].set(r, 0, cell.clone());
+            let op = peer.local_set_shared(0, r, 0, &cell);
+            host_net.broadcast_ops(vec![(*op).clone()]);
+        }
+        host_net.note_app_overlay_captured(&host.wb, host.doc.calc.manual_calc);
+        let _ = tx.send(sheetcore::cell_shift_patch::CellShiftOverlay::capture(&host.wb));
+
+        joiner.join().unwrap();
+        let (cap_reqs, _, _, _) = host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        assert_eq!(
+            cap_reqs, 1,
+            "12 plain cell edits during capture must NOT trigger any retry (cap_reqs={cap_reqs})"
+        );
+        host.leave_session();
+    }
+
+    #[test]
+    fn structural_chart_cf_merge_and_style_edits_invalidate_overlay_cache_immediately() {
+        let env = crate::test_env::TestEnv::new("p0-11-overlay-cache-invalidation");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.has_open_workbook = true;
+        host.workspace.show_start = false;
+        host.app.prefs.name_onboarded = true;
+        host.wb.dirty = true;
+        host.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Number(10.0),
+                ..Default::default()
+            },
+        );
+        host.start_host();
+
+        let (host_addr, share_secret) = host.active_share_addr_and_secret();
+        let host_addr = host_addr.expect("host addr");
+        let link = crate::session_lock::format_share_link(&host_addr, &share_secret);
+
+        let join_snapshot = |host: &mut SheetApp, name: &str| -> SheetApp {
+            let mut g = SheetApp::new_with_context(&ctx, None);
+            g.workspace.has_open_workbook = true;
+            g.workspace.show_start = false;
+            g.app.prefs.name_onboarded = true;
+            g.app.my_name = name.into();
+            g.dialogs.collab_chart_app.join_addr = link.clone();
+            g.join_shared();
+            for _ in 0..250 {
+                host.poll_net();
+                g.poll_net();
+                if g.doc.collab.joined_doc
+                    && g.net.as_ref().is_some_and(|n| n.is_live())
+                    && !g.doc.collab.in_snapshot
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(g.doc.collab.joined_doc, "guest {name} failed to join");
+            g
+        };
+
+        // 1. Merge invalidates cache immediately.
+        host.wb.sheets[0].merges.push((0, 0, 0, 1));
+        host.net
+            .as_ref()
+            .unwrap()
+            .broadcast_merge(0, (0, 0, 0, 1), true);
+        host.sync_host_overlay_fingerprints();
+        let mut g_merge = join_snapshot(&mut host, "GMerge");
+        assert!(g_merge.wb.sheet(0).merges.contains(&(0, 0, 0, 1)));
+        g_merge.leave_session();
+
+        // 2. Chart edit invalidates cache immediately via app overlay fingerprint.
+        let chart = sheetcore::charts::Chart {
+            title: "营收趋势".into(),
+            kind: sheetcore::charts::ChartKind::Bar,
+            anchor: (1, 2, 10, 7),
+            ..Default::default()
+        };
+        host.wb.sheets[0].charts.push(chart);
+        host.sync_host_overlay_fingerprints();
+        let mut g_chart = join_snapshot(&mut host, "GChart");
+        assert_eq!(g_chart.wb.sheet(0).charts.len(), 1);
+        assert_eq!(g_chart.wb.sheet(0).charts[0].title, "营收趋势");
+        g_chart.leave_session();
+
+        // 3. Conditional Formatting (CF) edit invalidates cache immediately.
+        let dxf_idx = host.wb.sheets[0].cf.dxfs.len();
+        host.wb.sheets[0].cf.dxfs.push(sheetcore::cf::Dxf {
+            bold: true,
+            ..Default::default()
+        });
+        host.wb.sheets[0].cf.blocks.push(sheetcore::cf::CfBlock {
+            ranges: vec![(0, 0, 5, 0)],
+            rules: vec![sheetcore::cf::CfRule {
+                kind: sheetcore::cf::CfKind::CellIs {
+                    op: sheetcore::cf::CfOp::Greater,
+                    a: "5".into(),
+                    b: String::new(),
+                    dxf: dxf_idx,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        host.sync_host_overlay_fingerprints();
+        let mut g_cf = join_snapshot(&mut host, "GCF");
+        assert_eq!(g_cf.wb.sheet(0).cf.blocks.len(), 1);
+        g_cf.leave_session();
+
+        // 4. Style edit invalidates cache immediately.
+        let bold_style = sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let sid = host.wb.styles.intern(bold_style.clone());
+        host.wb.sheets[0].set_style(0, 0, sid);
+        host.net
+            .as_ref()
+            .unwrap()
+            .broadcast_style(0, vec![(0, 0, bold_style)]);
+        host.sync_host_overlay_fingerprints();
+        let mut g_style = join_snapshot(&mut host, "GStyle");
+        assert!(g_style.wb.styles.get(g_style.wb.sheet(0).style_of(0, 0)).bold);
+        g_style.leave_session();
+
+        // 5. Structural row insert invalidates cache and shifts existing cell/merge/CF cleanly.
+        host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        host.sync_host_overlay_fingerprints();
+        let mut g_struct = join_snapshot(&mut host, "GStruct");
+        assert_eq!(g_struct.wb.sheet(0).value(1, 0), Value::Number(10.0));
+        assert!(g_struct.wb.sheet(0).merges.contains(&(1, 0, 1, 1)));
+        g_struct.leave_session();
+
+        // 6. Control check: plain cell value edit on already-dirty workbook does NOT invalidate
+        //    the overlay cache (0 extra UI captures), while the joiner still sees the new value.
+        let (reqs_before_plain, hits_before_plain, _, _) =
+            host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        let plain_cell = sheetcore::model::Cell {
+            value: Value::Number(999.0),
+            ..Default::default()
+        };
+        host.wb.sheets[0].set(8, 2, plain_cell.clone());
+        let op = host
+            .doc
+            .collab
+            .peer
+            .as_mut()
+            .unwrap()
+            .local_set_shared(0, 8, 2, &plain_cell);
+        host.net
+            .as_ref()
+            .unwrap()
+            .broadcast_ops(vec![(*op).clone()]);
+        host.sync_host_overlay_fingerprints();
+
+        let mut g_plain = join_snapshot(&mut host, "GPlainHit");
+        assert_eq!(g_plain.wb.sheet(0).value(8, 2), Value::Number(999.0));
+        assert_eq!(g_plain.wb.sheet(0).charts.len(), 1);
+        let (reqs_after_plain, hits_after_plain, _, _) =
+            host.net.as_ref().unwrap().overlay_cache_metrics_for_test();
+        assert_eq!(
+            reqs_after_plain, reqs_before_plain,
+            "plain cell edit must reuse cached overlay with 0 extra UI captures"
+        );
+        assert!(hits_after_plain > hits_before_plain);
+
+        g_plain.leave_session();
+        host.leave_session();
     }
 }

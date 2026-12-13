@@ -1941,6 +1941,15 @@ impl PreparedGuestSnapshot {
 #[derive(Clone, Debug)]
 struct HostWatermark {
     seq: u64,
+    /// Monotonic revision bumped ONLY on overlay-affecting mutations (styles, axis styles,
+    /// merges, sheet metadata, structural shifts, room/pivot/shift transactions, formula
+    /// additions/removals, saves, or clean->dirty transition). Plain cell value edits on
+    /// an already-dirty workbook advance `seq` without invalidating cached `CellShiftOverlay`.
+    overlay_rev: u64,
+    /// Tracks whether the host workbook was clean (`!wb.dirty`) at the last seed/save;
+    /// the first subsequent cell edit transitions `host_clean` (`Some(true)` -> `Some(false)`)
+    /// and therefore bumps `overlay_rev` once.
+    clean_since_seed_or_save: bool,
     /// Monotonic counter incremented on every host `Saved` broadcast so `capture_intro`
     /// retries if an in-place save completes concurrently with overlay capture.
     save_gen: u64,
@@ -1969,6 +1978,8 @@ impl Default for HostWatermark {
     fn default() -> Self {
         Self {
             seq: 1,
+            overlay_rev: 1,
+            clean_since_seed_or_save: false,
             save_gen: 0,
             readback_gen: 0,
             op_seqs: SeqMap::new(),
@@ -1990,6 +2001,7 @@ impl Default for HostWatermark {
 impl HostWatermark {
     fn reset(&mut self) {
         *self = Self {
+            overlay_rev: self.overlay_rev.saturating_add(1).max(1),
             readback_gen: self.readback_gen.wrapping_add(1),
             ..Self::default()
         };
@@ -2061,13 +2073,33 @@ impl HostWatermark {
         shared
     }
 
+    fn bump_overlay_rev(&mut self) -> u64 {
+        self.overlay_rev = self.overlay_rev.saturating_add(1);
+        self.overlay_rev
+    }
+
     fn bump(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
+        self.overlay_rev = self.overlay_rev.saturating_add(1);
+        self.clean_since_seed_or_save = false;
         self.seq
     }
 
     fn record_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) -> u64 {
-        let seq = self.bump();
+        self.record_ops_with_overlay(ops, false)
+    }
+
+    fn record_ops_with_overlay<'a>(
+        &mut self,
+        ops: impl IntoIterator<Item = &'a Op>,
+        touches_formula: bool,
+    ) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if self.clean_since_seed_or_save || touches_formula {
+            self.clean_since_seed_or_save = false;
+            self.bump_overlay_rev();
+        }
         for op in ops {
             let key = (op.sheet, op.row, op.col);
             if self.op_seqs.insert_cow(key, seq) != Some(seq) {
@@ -3493,6 +3525,7 @@ const CTRL_ENABLE_COMPACT_V3: &str = "\u{3}";
 
 enum IntroFrame {
     Line(String),
+    Prepared(Arc<sheetcore::wire::PreparedPayload>),
     Compact(Vec<u8>),
 }
 
@@ -3865,7 +3898,7 @@ fn update_host_shared_ops(
     formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
     max_clock: &AtomicU64,
     ops: impl IntoIterator<Item = Arc<Op>>,
-) {
+) -> bool {
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
     let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -3878,6 +3911,7 @@ fn update_host_shared_ops(
     let state_map = Arc::make_mut(&mut state);
     let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
     let mut batch_max_ts = 0u64;
+    let mut touched_formula = false;
     for op in ops {
         batch_max_ts = batch_max_ts.max(op.ts);
         let key = (op.sheet, op.row, op.col);
@@ -3890,8 +3924,9 @@ fn update_host_shared_ops(
         if wins {
             if op.formula.is_some() {
                 fk.insert(key);
-            } else {
-                fk.remove(&key);
+                touched_formula = true;
+            } else if fk.remove(&key) {
+                touched_formula = true;
             }
         }
     }
@@ -3902,6 +3937,7 @@ fn update_host_shared_ops(
     if batch_max_ts > 0 {
         max_clock.fetch_max(batch_max_ts, Ordering::AcqRel);
     }
+    touched_formula
 }
 
 fn update_formula_keys_for_sort(
@@ -5907,10 +5943,6 @@ impl Net {
     ) {
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         *self.sheet_names.lock().unwrap_or_else(|e| e.into_inner()) = workbook.sheets.iter().map(|s| s.name.clone()).collect();
-        if let Some(host)=&self.shift_host {
-            let wm = lock_unpoison(&host.wm);
-            *lock_unpoison(&host.seed)= Some((wm.seq, wm.save_gen, Arc::new(CellShiftOverlay::capture(workbook))));
-        }
         if let Some(hb) = &self.host_baseline {
             let base = peer
                 .cells
@@ -5989,10 +6021,12 @@ impl Net {
             ha.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         *self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut seeded_wm_key = None;
         if let Some(wm) = &self.host_watermark {
             let mut w_guard = wm.lock().unwrap_or_else(|e| e.into_inner());
             let w = &mut *w_guard;
             w.reset();
+            w.clean_since_seed_or_save = !workbook.dirty;
             if let Some(bh) = &self.host_base_hash {
                 let initial_hash = bh.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if !initial_hash.is_empty() {
@@ -6019,6 +6053,14 @@ impl Net {
                     }
                 }
             }
+            seeded_wm_key = Some((w.overlay_rev, w.save_gen));
+        }
+        if let Some(host) = &self.shift_host {
+            let (overlay_rev, save_gen) = seeded_wm_key.unwrap_or_else(|| {
+                let w = lock_unpoison(&host.wm);
+                (w.overlay_rev, w.save_gen)
+            });
+            host.store_seeded_overlay(overlay_rev, save_gen, CellShiftOverlay::capture(workbook));
         }
         host_cursor.site = self.site;
         host_cursor.color = (self.site % 7) as u8;
@@ -6365,19 +6407,21 @@ impl Net {
     }
 
     fn commit_and_dispatch_shared_ops(&self, ops: Vec<Arc<Op>>) {
+        let mut touched_formula = false;
         if let (Some(state), Some(delta), Some(fk), Some(mc)) = (
             &self.state,
             &self.delta_ops,
             &self.formula_keys,
             &self.host_max_clock,
         ) {
-            update_host_shared_ops(state, delta, fk, mc, ops.iter().cloned());
+            touched_formula = update_host_shared_ops(state, delta, fk, mc, ops.iter().cloned());
         }
         if let Some(roster) = &self.host_roster {
-            let wm_seq = self
-                .host_watermark
-                .as_ref()
-                .map(|wm| wm.lock().unwrap_or_else(|e| e.into_inner()).record_ops(ops.iter().map(Arc::as_ref)));
+            let wm_seq = self.host_watermark.as_ref().map(|wm| {
+                wm.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_ops_with_overlay(ops.iter().map(Arc::as_ref), touched_formula)
+            });
             let struct_rev = self
                 .host_structs
                 .as_ref()
@@ -7193,6 +7237,8 @@ impl Net {
         if let Some(wm) = &self.host_watermark {
             let mut w = wm.lock().unwrap_or_else(|e| e.into_inner());
             w.save_gen = w.save_gen.saturating_add(1);
+            w.bump_overlay_rev();
+            w.clean_since_seed_or_save = true;
             w.readback_gen = w.readback_gen.wrapping_add(1);
             readback_gen = Some(w.readback_gen);
             if let (Some((saved_seq, saved_srev)), Some(mut hash)) = (cursor, checkpoint_hash) {
@@ -8317,46 +8363,27 @@ impl Net {
         self.shutdown_after_flush_with_hook(timeout, baseline_deny_count, in_flight_ops_hint, || {})
     }
 
-    /// 统一主动退出排空状态机（带宿主撤卡回调）：
-    /// 1. 排空出站业务编辑（及访客水位/样式回执）；
-    /// 2. 宿主侧执行 `before_host_closing()`（供上层在 TCP 断开前先撤下 `.elect`/`.lock`）；
-    /// 3. 宿主侧广播 `Msg::HostClosing` 并有限时 flush，让新客户端立即感知宿主优雅退场；
-    /// 4. 执行 `shutdown()` 关闭监听端口与连接。
-    pub(crate) fn shutdown_after_flush_with_hook<F: FnOnce()>(
+    fn flush_outbound_for_exit(
         &self,
         timeout: Duration,
         baseline_deny_count: u64,
         in_flight_ops_hint: usize,
-        before_host_closing: F,
-    ) -> crate::collab_outbox::DeliveryFlushOutcome {
+    ) -> (crate::collab_outbox::DeliveryFlushOutcome, bool) {
         use crate::collab_outbox::DeliveryFlushOutcome;
 
-        let started = std::time::Instant::now();
-        let mut before_host_closing = Some(before_host_closing);
         if !self.alive.load(Ordering::Acquire) || !self.is_live() {
             let rejected = self.write_deny_count() > baseline_deny_count;
-            if self.hosting
-                && let Some(hook) = before_host_closing.take()
-            {
-                hook();
-            }
-            self.shutdown();
-            return if rejected {
+            let outcome = if rejected {
                 DeliveryFlushOutcome::Rejected
             } else {
                 DeliveryFlushOutcome::Disconnected
             };
+            return (outcome, false);
         }
 
         let (guard, finished, state) = FlushGuard::new();
         if self.cmd.send(Cmd::Flush(guard)).is_err() {
-            if self.hosting
-                && let Some(hook) = before_host_closing.take()
-            {
-                hook();
-            }
-            self.shutdown();
-            return DeliveryFlushOutcome::Disconnected;
+            return (DeliveryFlushOutcome::Disconnected, false);
         }
 
         let outcome = match finished.recv_timeout(timeout) {
@@ -8384,11 +8411,61 @@ impl Net {
             }
             Ok(never) => match never {},
         };
+        (outcome, true)
+    }
 
+    /// 统一主动退出排空状态机（带宿主撤卡回调）：
+    /// 1. 排空出站业务编辑（及访客水位/样式回执）；
+    /// 2. 宿主侧执行 `before_host_closing()`（供上层在 TCP 断开前先撤下 `.elect`/`.lock`）；
+    /// 3. 宿主侧广播 `Msg::HostClosing` 并有限时 flush，让新客户端立即感知宿主优雅退场；
+    /// 4. 执行 `shutdown()` 关闭监听端口与连接。
+    #[allow(dead_code)]
+    pub(crate) fn shutdown_after_flush_with_hook<F: FnOnce()>(
+        &self,
+        timeout: Duration,
+        baseline_deny_count: u64,
+        in_flight_ops_hint: usize,
+        before_host_closing: F,
+    ) -> crate::collab_outbox::DeliveryFlushOutcome {
+        use crate::collab_outbox::DeliveryFlushOutcome;
+
+        let started = std::time::Instant::now();
+        let (outcome, can_send_closing) =
+            self.flush_outbound_for_exit(timeout, baseline_deny_count, in_flight_ops_hint);
         if self.hosting {
-            if let Some(hook) = before_host_closing.take() {
-                hook();
+            before_host_closing();
+            if can_send_closing {
+                let closing_wait = if matches!(outcome, DeliveryFlushOutcome::TimedOut { .. }) {
+                    Duration::ZERO
+                } else {
+                    let rem = timeout.saturating_sub(started.elapsed());
+                    let floor = timeout.min(Duration::from_millis(80));
+                    rem.max(floor).min(Duration::from_millis(400))
+                };
+                self.send_host_closing_and_flush(closing_wait);
             }
+        }
+        self.shutdown();
+        outcome
+    }
+
+    /// 统一主动退出排空状态机（支持将宿主 `.elect`/`.lock` 撤卡及随后的 `HostClosing` + `shutdown`
+    /// 卸载到串行 `session_lock` 后台 I/O 队列，严格保持「写卡 -> 撤卡 -> HostClosing -> shutdown」
+    /// FIFO 顺序且零 UI 线程 SMB 阻塞）。
+    pub(crate) fn shutdown_after_flush_with_host_withdraw(
+        self,
+        timeout: Duration,
+        baseline_deny_count: u64,
+        in_flight_ops_hint: usize,
+        withdraw: Option<(std::path::PathBuf, String)>,
+        async_withdraw: bool,
+    ) -> crate::collab_outbox::DeliveryFlushOutcome {
+        use crate::collab_outbox::DeliveryFlushOutcome;
+
+        let started = std::time::Instant::now();
+        let (outcome, can_send_closing) =
+            self.flush_outbound_for_exit(timeout, baseline_deny_count, in_flight_ops_hint);
+        if self.hosting {
             let closing_wait = if matches!(outcome, DeliveryFlushOutcome::TimedOut { .. }) {
                 Duration::ZERO
             } else {
@@ -8396,7 +8473,26 @@ impl Net {
                 let floor = timeout.min(Duration::from_millis(80));
                 rem.max(floor).min(Duration::from_millis(400))
             };
-            self.send_host_closing_and_flush(closing_wait);
+            if let Some((path, sess)) = withdraw {
+                if async_withdraw {
+                    crate::session_lock::enqueue_withdraw_host_session_then(
+                        path,
+                        sess,
+                        Box::new(move || {
+                            if can_send_closing {
+                                self.send_host_closing_and_flush(closing_wait);
+                            }
+                            self.shutdown();
+                        }),
+                    );
+                    return outcome;
+                }
+                crate::session_lock::enqueue_withdraw_host_session(path, sess);
+                crate::session_lock::flush_io_queue();
+            }
+            if can_send_closing {
+                self.send_host_closing_and_flush(closing_wait);
+            }
         }
         self.shutdown();
         outcome
@@ -8787,7 +8883,19 @@ fn host_initialized(
         delta_styles: delta_styles.clone(), threads: host_threads.clone(), merges: delta_merges.clone(),
         meta_log: meta_log.clone(),
         acked_ts: host_acked_ts.clone(),
-        transactions: Default::default(), seed: Default::default(), has_app: Default::default(), t0,
+        transactions: Default::default(),
+        overlay_cache: Default::default(),
+        has_app: Default::default(),
+        app_tracks_overlay: Default::default(),
+        app_overlay_rev: AtomicU64::new(0),
+        app_overlay_fp: Default::default(),
+        #[cfg(test)]
+        overlay_capture_requests: AtomicU64::new(0),
+        #[cfg(test)]
+        overlay_cache_hits: AtomicU64::new(0),
+        #[cfg(test)]
+        overlay_coalesced_waits: AtomicU64::new(0),
+        t0,
     });
     let shift_host_for_self = shift_host.clone();
     let now_ms = {
@@ -9045,6 +9153,10 @@ fn host_initialized(
                             let flush_now = next.is_none();
                             let ok = match item {
                                 IntroFrame::Line(s) => send_line_opt(s, flush_now),
+                                IntroFrame::Prepared(prepared) => {
+                                    let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
+                                    out.write_prepared_opt(&prepared, flush_now).is_ok()
+                                }
                                 IntroFrame::Compact(raw) => {
                                     let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                                     out.write_compact_opt(&raw, flush_now).is_ok()
@@ -10226,8 +10338,8 @@ fn host_initialized(
                                     }
                                 }
                                 let shared: Vec<Arc<Op>> = ops.iter().cloned().map(Arc::new).collect();
-                                update_host_shared_ops(&state, &delta_ops, &formula_keys, &host_max_clock, shared.iter().cloned());
-                                let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_ops(shared.iter().map(Arc::as_ref));
+                                let touched_formula = update_host_shared_ops(&state, &delta_ops, &formula_keys, &host_max_clock, shared.iter().cloned());
+                                let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_ops_with_overlay(shared.iter().map(Arc::as_ref), touched_formula);
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 queue_room_change(&cmd, &roster, Some(conn_site), RoomChange::SharedCells(shared));
                                 emit_room_watermark_ack(&cmd, &roster, seq, struct_rev, conn_site, ack_max_ts);

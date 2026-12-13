@@ -814,6 +814,7 @@ fn discovery_absent_or_expired(file: &Path) -> bool {
 }
 
 pub fn read(file: &Path) -> Option<LockInfo> {
+    flush_pending_writes_for_non_worker_read();
     let text = read_bounded_text(&lock_path(file))?;
     let mut info = LockInfo {
         file: String::new(),
@@ -988,6 +989,7 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
     for sock in uniq {
         let tx = tx.clone();
         std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let _ = tx.send(probe_single_sock(&sock));
         });
     }
@@ -2488,6 +2490,482 @@ pub fn clear_join_blocked_hint(file: &Path) {
     let _ = remove_file_retry(&fw_hint_path(file));
 }
 
+// ============================================================================
+// Serialized Background I/O Worker & Non-Blocking Lock Read Cache (P0-13)
+// ============================================================================
+
+const LOCK_READ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const LOCK_READ_CACHE_MAX_ENTRIES: usize = 64;
+
+struct LockReadCacheEntry {
+    updated_at: Option<std::time::Instant>,
+    info: Option<LockInfo>,
+    in_flight: bool,
+    generation: u64,
+    #[cfg(test)]
+    disk_reads: u64,
+}
+
+enum LockIoOp {
+    WriteSessionFull {
+        file: PathBuf,
+        host: String,
+        hosts: Vec<String>,
+        user: String,
+        session: String,
+        started_ms: u64,
+        secret: String,
+        peer_count: Option<u32>,
+        refresh_election: bool,
+    },
+    WithdrawHostSession {
+        file: PathBuf,
+        session: String,
+        after: Option<Box<dyn FnOnce() + Send>>,
+    },
+    ReleaseElectionFor {
+        file: PathBuf,
+        session: String,
+    },
+    SetDirMarkedShared {
+        doc_uid: u64,
+        file: PathBuf,
+        enabled: bool,
+        wake: Option<eframe::egui::Context>,
+    },
+    RefreshReadCache {
+        file: PathBuf,
+        generation: u64,
+        wake: Option<eframe::egui::Context>,
+    },
+    WriteJoinBlockedHint {
+        file: PathBuf,
+        client_user: String,
+    },
+    ClearJoinBlockedHint {
+        file: PathBuf,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+type DirShareResult = (u64, PathBuf, bool, std::io::Result<()>);
+
+static LOCK_READ_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LOCK_READ_CACHE_POPULATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOCK_IO_PENDING_WRITES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static IN_LOCK_IO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flush_pending_writes_for_non_worker_read() {
+    if LOCK_IO_PENDING_WRITES.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if IN_LOCK_IO_WORKER.with(|f| f.get()) {
+        return;
+    }
+    let _ = flush_io_queue_timeout(std::time::Duration::from_secs(2));
+}
+
+fn lock_read_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, LockReadCacheEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, LockReadCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn dir_share_results() -> &'static std::sync::Mutex<Vec<(std::time::Instant, DirShareResult)>> {
+    static RESULTS: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(std::time::Instant, DirShareResult)>>,
+    > = std::sync::OnceLock::new();
+    RESULTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+static LOCK_IO_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<LockIoOp>>> =
+    std::sync::OnceLock::new();
+
+fn execute_lock_io_op(op: LockIoOp) {
+    struct PendingWriteGuard(bool);
+    impl Drop for PendingWriteGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                LOCK_IO_PENDING_WRITES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+    match op {
+        LockIoOp::WriteSessionFull {
+            file,
+            host,
+            hosts,
+            user,
+            session,
+            started_ms,
+            secret,
+            peer_count,
+            refresh_election: do_refresh,
+        } => {
+            let _done = PendingWriteGuard(true);
+            let _ = write_session_full(
+                &file,
+                &host,
+                &hosts,
+                &user,
+                &session,
+                started_ms,
+                &secret,
+                peer_count,
+            );
+            if do_refresh {
+                refresh_election(&file, &session);
+            }
+            invalidate_read_cache(&file);
+        }
+        LockIoOp::WithdrawHostSession {
+            file,
+            session,
+            after,
+        } => {
+            let _done = PendingWriteGuard(true);
+            withdraw_host_session(&file, &session);
+            invalidate_read_cache(&file);
+            if let Some(cb) = after {
+                cb();
+            }
+        }
+        LockIoOp::ReleaseElectionFor { file, session } => {
+            let _done = PendingWriteGuard(true);
+            release_election_for(&file, &session);
+            invalidate_read_cache(&file);
+        }
+        LockIoOp::SetDirMarkedShared {
+            doc_uid,
+            file,
+            enabled,
+            wake,
+        } => {
+            let _done = PendingWriteGuard(true);
+            let res = set_dir_marked_shared(&file, enabled);
+            invalidate_read_cache(&file);
+            if let Ok(mut guard) = dir_share_results().lock() {
+                let now = std::time::Instant::now();
+                guard.retain(|(at, _)| now.saturating_duration_since(*at) < std::time::Duration::from_secs(30));
+                if guard.len() >= 64 {
+                    let _ = guard.remove(0);
+                }
+                guard.push((now, (doc_uid, file, enabled, res)));
+            }
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        }
+        LockIoOp::RefreshReadCache {
+            file,
+            generation,
+            wake,
+        } => {
+            let info = read(&file);
+            let mut updated = false;
+            if let Ok(mut cache) = lock_read_cache().lock() {
+                if let Some(entry) = cache.get_mut(&file) {
+                    #[cfg(test)]
+                    {
+                        entry.disk_reads = entry.disk_reads.saturating_add(1);
+                    }
+                    if entry.generation == generation {
+                        entry.info = info;
+                        entry.updated_at = Some(std::time::Instant::now());
+                        entry.in_flight = false;
+                        updated = true;
+                    }
+                }
+            }
+            if updated {
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        LockIoOp::WriteJoinBlockedHint { file, client_user } => {
+            write_join_blocked_hint(&file, &client_user);
+        }
+        LockIoOp::ClearJoinBlockedHint { file } => {
+            clear_join_blocked_hint(&file);
+        }
+        LockIoOp::Flush(ack) => {
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn lock_io_sender() -> Option<&'static std::sync::mpsc::Sender<LockIoOp>> {
+    LOCK_IO_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<LockIoOp>();
+            std::thread::Builder::new()
+                .name("cellan-session-lock-io".into())
+                .spawn(move || {
+                    IN_LOCK_IO_WORKER.with(|f| f.set(true));
+                    let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+                    while let Ok(first) = rx.recv() {
+                        execute_lock_io_op(first);
+                        while let Ok(next) = rx.try_recv() {
+                            execute_lock_io_op(next);
+                        }
+                        crate::recalc_sched::collect_current_thread_heap();
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn dispatch_lock_io(op: LockIoOp) {
+    let tracks_write = matches!(
+        op,
+        LockIoOp::WriteSessionFull { .. }
+            | LockIoOp::WithdrawHostSession { .. }
+            | LockIoOp::ReleaseElectionFor { .. }
+            | LockIoOp::SetDirMarkedShared { .. }
+    );
+    if tracks_write {
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    if let Some(tx) = lock_io_sender() {
+        if let Err(std::sync::mpsc::SendError(unsent)) = tx.send(op) {
+            execute_lock_io_op(unsent);
+        }
+    } else {
+        execute_lock_io_op(op);
+    }
+}
+
+/// Immediately invalidate cached `session_lock::read` data for `file` and fence any
+/// older in-flight background refresh so stale results can never repopulate the cache.
+pub(crate) fn invalidate_read_cache(file: &Path) {
+    if !LOCK_READ_CACHE_POPULATED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let next_gen = LOCK_READ_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Ok(mut cache) = lock_read_cache().lock() {
+        if let Some(entry) = cache.get_mut(file) {
+            entry.generation = next_gen;
+            entry.updated_at = None;
+            entry.info = None;
+            entry.in_flight = false;
+        }
+    }
+}
+
+/// Non-blocking cached `session_lock::read` for UI threads:
+/// - Never performs disk/SMB I/O on the calling thread;
+/// - Serves fresh cached entries within 2 seconds;
+/// - Schedules at most one in-flight background refresh per path on the serialized
+///   `cellan-session-lock-io` worker and requests an egui repaint when fresh data arrives.
+pub(crate) fn read_cached_nonblocking(
+    file: &Path,
+    wake: Option<&eframe::egui::Context>,
+) -> Option<LockInfo> {
+    let mut trigger_gen: Option<u64> = None;
+    let cached_info = {
+        let Ok(mut cache) = lock_read_cache().lock() else {
+            return None;
+        };
+        if let Some(entry) = cache.get_mut(file) {
+            let fresh = entry
+                .updated_at
+                .is_some_and(|t| t.elapsed() < LOCK_READ_CACHE_TTL);
+            if !fresh && !entry.in_flight {
+                let generation =
+                    LOCK_READ_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                entry.generation = generation;
+                entry.in_flight = true;
+                trigger_gen = Some(generation);
+            }
+            entry.info.clone()
+        } else {
+            if cache.len() >= LOCK_READ_CACHE_MAX_ENTRIES {
+                if let Some(evict_key) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.updated_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&evict_key);
+                }
+            }
+            let generation =
+                LOCK_READ_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            cache.insert(
+                file.to_path_buf(),
+                LockReadCacheEntry {
+                    updated_at: None,
+                    info: None,
+                    in_flight: true,
+                    generation,
+                    #[cfg(test)]
+                    disk_reads: 0,
+                },
+            );
+            LOCK_READ_CACHE_POPULATED.store(true, std::sync::atomic::Ordering::Release);
+            trigger_gen = Some(generation);
+            None
+        }
+    };
+    if let Some(generation) = trigger_gen {
+        dispatch_lock_io(LockIoOp::RefreshReadCache {
+            file: file.to_path_buf(),
+            generation,
+            wake: wake.cloned(),
+        });
+    }
+    cached_info
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_write_session_full(
+    file: PathBuf,
+    host: String,
+    hosts: Vec<String>,
+    user: String,
+    session: String,
+    started_ms: u64,
+    secret: String,
+    peer_count: Option<u32>,
+    refresh_election: bool,
+) {
+    invalidate_read_cache(&file);
+    dispatch_lock_io(LockIoOp::WriteSessionFull {
+        file,
+        host,
+        hosts,
+        user,
+        session,
+        started_ms,
+        secret,
+        peer_count,
+        refresh_election,
+    });
+}
+
+pub(crate) fn enqueue_withdraw_host_session(file: PathBuf, session: String) {
+    invalidate_read_cache(&file);
+    dispatch_lock_io(LockIoOp::WithdrawHostSession {
+        file,
+        session,
+        after: None,
+    });
+}
+
+pub(crate) fn enqueue_withdraw_host_session_then(
+    file: PathBuf,
+    session: String,
+    after: Box<dyn FnOnce() + Send>,
+) {
+    invalidate_read_cache(&file);
+    dispatch_lock_io(LockIoOp::WithdrawHostSession {
+        file,
+        session,
+        after: Some(after),
+    });
+}
+
+pub(crate) fn enqueue_release_election_for(file: PathBuf, session: String) {
+    invalidate_read_cache(&file);
+    dispatch_lock_io(LockIoOp::ReleaseElectionFor { file, session });
+}
+
+pub(crate) fn enqueue_set_dir_marked_shared(
+    doc_uid: u64,
+    file: PathBuf,
+    enabled: bool,
+    wake: Option<eframe::egui::Context>,
+) {
+    invalidate_read_cache(&file);
+    dispatch_lock_io(LockIoOp::SetDirMarkedShared {
+        doc_uid,
+        file,
+        enabled,
+        wake,
+    });
+}
+
+pub(crate) fn take_dir_share_results_matching(
+    matches_doc: impl Fn(u64) -> bool,
+) -> Vec<DirShareResult> {
+    let Ok(mut guard) = dir_share_results().lock() else {
+        return Vec::new();
+    };
+    if guard.is_empty() {
+        return Vec::new();
+    }
+    let now = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut remaining = Vec::with_capacity(guard.len());
+    for (at, item) in guard.drain(..) {
+        if matches_doc(item.0) {
+            out.push(item);
+        } else if now.saturating_duration_since(at) < std::time::Duration::from_secs(30) {
+            remaining.push((at, item));
+        }
+    }
+    *guard = remaining;
+    out
+}
+
+pub(crate) fn enqueue_write_join_blocked_hint(file: PathBuf, client_user: String) {
+    dispatch_lock_io(LockIoOp::WriteJoinBlockedHint { file, client_user });
+}
+
+pub(crate) fn enqueue_clear_join_blocked_hint(file: PathBuf) {
+    dispatch_lock_io(LockIoOp::ClearJoinBlockedHint { file });
+}
+
+/// Wait until all previously enqueued `session_lock` background I/O operations have finished.
+/// No-op if the worker was never started.
+pub(crate) fn flush_io_queue() {
+    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if tx.send(LockIoOp::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv();
+    }
+}
+
+/// Wait up to `timeout` for all previously enqueued `session_lock` background I/O operations
+/// to complete. Returns `true` if flushed (or worker never started), `false` on timeout.
+pub(crate) fn flush_io_queue_timeout(timeout: std::time::Duration) -> bool {
+    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
+        return true;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if tx.send(LockIoOp::Flush(ack_tx)).is_err() {
+        return true;
+    }
+    ack_rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn read_cache_disk_reads_for_path_for_test(file: &Path) -> u64 {
+    lock_read_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(file).map(|e| e.disk_reads))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_read_cache_for_test(file: &Path) {
+    if let Ok(mut cache) = lock_read_cache().lock() {
+        cache.remove(file);
+    }
+}
+
 #[cfg(test)]
 mod election_state_machine;
 
@@ -3748,6 +4226,96 @@ beat={}
         releaser.join().unwrap();
         assert!(read(&f).is_none(), "transient guard contention must not leak .lock on exit");
         assert!(!elect_path(&f).exists(), ".elect must also be removed cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialized_lock_io_queue_preserves_fifo_order_off_ui_thread() {
+        use std::sync::{Arc, Mutex};
+        let dir = crate::test_env::scratch("lock-io-fifo-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("fifo_queue.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let caller_tid = std::thread::current().id();
+        let events: Arc<Mutex<Vec<(String, std::thread::ThreadId)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        // Seed election for sess-1, then enqueue strict FIFO sequence:
+        // 1. write_session_full(sess-1, refresh_election=true)
+        // 2. withdraw_host_session_then(sess-1, callback verifying clean disk before sess-2)
+        // 3. write_session_full(sess-2, refresh_election=true)
+        // 4. release_election_for(sess-2)
+        assert!(claim_election_for(&f, "sess-fifo-1"));
+        enqueue_write_session_full(
+            f.clone(),
+            "127.0.0.1:7801".into(),
+            vec!["127.0.0.1:7801".into()],
+            "Host1".into(),
+            "sess-fifo-1".into(),
+            1000,
+            "sec1".into(),
+            Some(1),
+            true,
+        );
+        let f_cb = f.clone();
+        let events_cb = events.clone();
+        enqueue_withdraw_host_session_then(
+            f.clone(),
+            "sess-fifo-1".into(),
+            Box::new(move || {
+                // Must observe sess-1 completely withdrawn before sess-2 write executes!
+                assert!(
+                    read(&f_cb).is_none(),
+                    "withdraw must remove sess-1 .lock before callback / next FIFO op"
+                );
+                assert!(
+                    !elect_path(&f_cb).exists(),
+                    "withdraw must remove sess-1 .elect before callback / next FIFO op"
+                );
+                assert!(claim_election_for(&f_cb, "sess-fifo-2"));
+                events_cb
+                    .lock()
+                    .unwrap()
+                    .push(("after-withdraw-1".into(), std::thread::current().id()));
+            }),
+        );
+        enqueue_write_session_full(
+            f.clone(),
+            "127.0.0.1:7802".into(),
+            vec!["127.0.0.1:7802".into()],
+            "Host2".into(),
+            "sess-fifo-2".into(),
+            2000,
+            "sec2".into(),
+            Some(2),
+            true,
+        );
+        enqueue_release_election_for(f.clone(), "sess-fifo-2".into());
+
+        // Drain deterministically and verify exact FIFO outcome + off-UI-thread execution.
+        flush_io_queue();
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "after-withdraw-1");
+        assert_ne!(
+            recorded[0].1, caller_tid,
+            "LockIoWorker must execute on background thread, never blocking caller/UI thread"
+        );
+        let final_lock = read(&f).expect("sess-2 .lock must remain after FIFO write");
+        assert_eq!(final_lock.session, "sess-fifo-2");
+        assert_eq!(final_lock.host, "127.0.0.1:7802");
+        assert!(
+            !elect_path(&f).exists(),
+            "FIFO release_election_for(sess-2) must execute after sess-2 write"
+        );
+
+        // Final withdraw cleans up cleanly in FIFO order.
+        enqueue_withdraw_host_session(f.clone(), "sess-fifo-2".into());
+        flush_io_queue();
+        assert!(read(&f).is_none());
+        assert!(!elect_path(&f).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

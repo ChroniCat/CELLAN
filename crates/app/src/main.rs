@@ -6110,6 +6110,13 @@ impl SheetApp {
     }
 
     fn active_share_addr_and_secret(&self) -> (Option<String>, String) {
+        self.active_share_addr_and_secret_with_ctx(None)
+    }
+
+    fn active_share_addr_and_secret_with_ctx(
+        &self,
+        ctx: Option<&egui::Context>,
+    ) -> (Option<String>, String) {
         let Some(net) = self.net.as_ref() else {
             return (None, String::new());
         };
@@ -6125,10 +6132,15 @@ impl SheetApp {
                 .map(str::to_string);
             from_net
                 .or_else(|| {
+                    if self.doc.collab.collab_ui_probe_path == self.wb.path {
+                        if let Some((_, Some(host), _, _)) = &self.doc.collab.collab_ui_cache {
+                            return Some(host.clone());
+                        }
+                    }
                     self.wb
                         .path
                         .as_ref()
-                        .and_then(|p| session_lock::read(p))
+                        .and_then(|p| session_lock::read_cached_nonblocking(p, ctx))
                         .map(|i| i.host)
                 })
                 .or_else(|| {
@@ -6141,6 +6153,7 @@ impl SheetApp {
 
     /// 局域网实时协作中心：单文件一键局域网共享（不暴露同目录其他文件）、粘贴邀请码秒加、在线成员与锁定定位
     fn members_window(&mut self, ctx: &egui::Context) {
+        self.poll_pending_dir_share_results();
         if !self.dialogs.collab_chart_app.members_open {
             return;
         }
@@ -6159,7 +6172,7 @@ impl SheetApp {
                 probe_path: &mut self.doc.collab.collab_ui_probe_path,
             },
         );
-        let (active_addr, share_secret) = self.active_share_addr_and_secret();
+        let (active_addr, share_secret) = self.active_share_addr_and_secret_with_ctx(Some(ctx));
         let host_addr = active_addr.or(cached_lock_host);
         let current_doc_name = self.tab_title(self.workspace.active_tab);
         let remote_doc_name = self
@@ -6236,23 +6249,17 @@ impl SheetApp {
                     self.doc.collab.collab_ui_probe_rx = None;
                     self.doc.collab.collab_ui_probe_path = None;
                     if let Some(path) = self.wb.path.clone() {
-                        match session_lock::set_dir_marked_shared(&path, en) {
-                            Ok(()) => {
-                                if en {
-                                    self.doc.collab.auto_share = true;
-                                    if self.net.is_none() && self.can_auto_share(&path) {
-                                        self.start_host_auto(&path);
-                                    }
-                                }
-                                self.status = if en {
-                                    "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作"
-                                        .into()
-                                } else {
-                                    "已取消当前目录的协作共享标记".into()
-                                };
-                            }
-                            Err(e) => self.status = format!("设置协作目录失败：{e}"),
-                        }
+                        session_lock::enqueue_set_dir_marked_shared(
+                            self.doc_uid,
+                            path,
+                            en,
+                            Some(ctx.clone()),
+                        );
+                        self.status = if en {
+                            "正在标记为协作目录…".into()
+                        } else {
+                            "正在取消当前目录的协作共享标记…".into()
+                        };
                     }
                 }
                 members_ui::MembersUiAction::ClearJoinError => {
@@ -11910,7 +11917,7 @@ impl SheetApp {
         let share = if page == 5 {
             self.net.as_ref().map(|net| {
                 let hosting = net.hosting;
-                let (addr, secret) = self.active_share_addr_and_secret();
+                let (addr, secret) = self.active_share_addr_and_secret_with_ctx(Some(ctx));
                 let doc_name = self.tab_title(self.workspace.active_tab);
                 backstage_ui::BackstageShareInfo {
                     hosting,
@@ -14171,6 +14178,7 @@ impl HostHeartbeat {
                     .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
         };
         let handle = std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
             loop {
@@ -14273,6 +14281,7 @@ impl HostHeartbeat {
                         won_tiebreak: rival.is_some(),
                     },
                 );
+                session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);
                     session_lock::release_election_for(&worker_path, &worker_session);
@@ -14489,6 +14498,7 @@ impl SessionMonitor {
         let worker_cfg = initial.clone();
         let worker_parked = initial_parked.clone();
         std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
             let mut last_editor: Option<String> = None;
@@ -14810,6 +14820,9 @@ impl Drop for SheetApp {
                 );
             }
         }
+        // Drain any queued async session_lock withdrawals/writes before process teardown
+        // so closed tabs never leave stale `.lock`/`.elect` files behind.
+        session_lock::flush_io_queue_timeout(std::time::Duration::from_secs(2));
     }
 }
 
@@ -15188,6 +15201,7 @@ impl eframe::App for SheetApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         frame_pipeline::run_frame(self, ctx, _frame.info().cpu_usage);
+        self.sync_host_overlay_fingerprints();
     }
 }
 
