@@ -2937,7 +2937,7 @@ impl SheetApp {
                                                             selected,
                                                             tpl.code,
                                                             ink,
-                                                            FontId::monospace(11.5),
+                                                            FontId::monospace(12.0),
                                                             Some((tr(tpl.zh_label, tpl.en_label), pal.text_weak, false)),
                                                         )
                                                         .clicked()

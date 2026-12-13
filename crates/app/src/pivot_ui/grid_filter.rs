@@ -1641,7 +1641,7 @@ impl GridFilterField {
                             if let Some(cs) = cnt {
                                 let g = ui.painter().layout_no_wrap(
                                     cs,
-                                    FontId::proportional(10.5),
+                                    FontId::proportional(11.0),
                                     pal.text_muted,
                                 );
                                 let cw = g.size().x;
@@ -2049,7 +2049,7 @@ impl SheetApp {
                                 ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new(pick("选择字段", "Select field"))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(pal.text_weak),
                                 );
                                 let current = st

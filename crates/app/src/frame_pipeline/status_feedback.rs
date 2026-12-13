@@ -513,19 +513,56 @@ fn show_all_values(ui: &mut egui::Ui, label: &str, items: impl ExactSizeIterator
     if items.len() <= PREVIEW_COUNT {
         return;
     }
-    ui.collapsing(label, |ui| {
-        let height = ui.text_style_height(&egui::TextStyle::Body);
-        egui::ScrollArea::vertical()
-            .id_salt(label)
-            .auto_shrink([false, false])
-            .max_height(110.0)
-            .show_rows(ui, height, items.len(), |ui, rows| {
-                for value in items.skip(rows.start).take(rows.len()) {
-                    ui.add(egui::Label::new(value.as_str()).truncate())
-                        .on_hover_text(value);
-                }
-            });
-    });
+    let pal = crate::theme::palette();
+    let toggle_id = ui.make_persistent_id(("filter_all_values_open", label));
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(80.0), 22.0),
+        egui::Sense::click(),
+    );
+    if hdr_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            hdr_rect,
+            f32::from(crate::tokens::surface::CONTROL_R),
+            pal.hover,
+        );
+    }
+    let caret_c = egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y);
+    if open {
+        crate::ui_kit::caret(ui, caret_c, pal.text_weak);
+    } else {
+        crate::ui_kit::caret_right(ui, caret_c, pal.text_weak);
+    }
+    ui.painter().text(
+        egui::pos2(hdr_rect.left() + 18.0, hdr_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        pal.text_weak,
+    );
+    crate::ui_kit::focus_ring(ui, &hdr_resp, hdr_rect, f32::from(crate::tokens::surface::CONTROL_R));
+    crate::ui_kit::a11y_name(&hdr_resp, label, true, Some(open));
+    if hdr_resp.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(toggle_id, open));
+    }
+    if open {
+        ui.indent(("filter_all_values_body", label), |ui| {
+            crate::ui_kit::style_list_scrollbar(ui);
+            let height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical()
+                .id_salt(label)
+                .auto_shrink([false, false])
+                .max_height(110.0)
+                .show_rows(ui, height, items.len(), |ui, rows| {
+                    for value in items.skip(rows.start).take(rows.len()) {
+                        ui.add(egui::Label::new(value.as_str()).truncate())
+                            .on_hover_text(value);
+                    }
+                });
+        });
+    }
 }
 
 fn show_condition(ui: &mut egui::Ui, title: &str, f: &Filter, col: u32, labels: Option<&[String]>) {

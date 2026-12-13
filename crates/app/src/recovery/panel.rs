@@ -1003,7 +1003,9 @@ impl SheetApp {
                                                             1.0_f32,
                                                             pal.warn_border(),
                                                         ))
-                                                        .corner_radius(7.0)
+                                                        .corner_radius(f32::from(
+                                                            crate::tokens::surface::PILL_R,
+                                                        ))
                                                         .inner_margin(egui::Margin::symmetric(9, 7))
                                                         .show(ui, |ui| {
                                                             ui.set_width((cw - 20.0).max(48.0));

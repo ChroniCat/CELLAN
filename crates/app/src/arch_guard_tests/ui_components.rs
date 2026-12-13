@@ -321,6 +321,50 @@ fn plain_enter<'a>(t: &[Token<'a>], dot: usize, names: &Names<'a>) -> bool {
     enter
 }
 
+/// 检测字体字号参数是否使用了 `.5` 半像素字号字面量（Windows 100%/125% DPI 下易致中文发虚）。
+fn has_half_pt_font_arg(
+    parsed: &ParsedSource<'_>,
+    tokens: &[Token<'_>],
+    open_paren: usize,
+    callee: &str,
+) -> bool {
+    let Some(close_paren) = find_matching_close(tokens, open_paren) else {
+        return false;
+    };
+    let args = split_top_level_commas(&tokens[open_paren + 1..close_paren]);
+    let Some(last) = args.last() else {
+        return false;
+    };
+    if last.len() != 1 || last[0].kind != NumberLit {
+        return false;
+    }
+    let line_txt = parsed.snippet(last[0].line);
+    // 仅在对应调用的括号内扫描，避免同行后续参数（如 `FontId::proportional(10.0), fg, bounds, 1.5`）误报
+    let needle = format!("{callee}(");
+    let search_slice = if let Some(start) = line_txt.find(&needle) {
+        let after = &line_txt[start + needle.len()..];
+        let end = after.find(')').unwrap_or(after.len());
+        &after[..end]
+    } else {
+        // 多行调用时，字面量单独成行，直接检查该行即可
+        line_txt
+    };
+    let bytes = search_slice.as_bytes();
+    for idx in 0..bytes.len() {
+        if bytes[idx] == b'.'
+            && idx > 0
+            && bytes[idx - 1].is_ascii_digit()
+            && bytes.get(idx + 1) == Some(&b'5')
+        {
+            let next = bytes.get(idx + 2).copied();
+            if next.is_none_or(|c| !c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
     let mut sites = Sites::default();
     let t = &parsed.tokens;
@@ -366,6 +410,15 @@ fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
                         .controls
                         .push(hit(".lost_focus() && ...key_pressed(Key::Enter)".into()));
                 }
+                if method == "size"
+                    && has_half_pt_font_arg(parsed, t, i + 2, method)
+                    && !parsed.has_allow_tag_in_span(w[0].line, t[i + 2].line, "half-pt-font")
+                {
+                    sites.controls.push(hit(
+                        "fractional .5pt font size in `.size(…)` (snap to integer tokens::text)"
+                            .into(),
+                    ));
+                }
                 ("Ui", method)
             }
             [Ident(_), ColonColon, Ident(method)] => {
@@ -378,6 +431,17 @@ fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
                     sites.panels.push(hit(
                         "side_panel_card + side_panel_header missing .with_header()".into(),
                     ));
+                }
+                if matches!(
+                    method,
+                    "proportional" | "monospace" | "medium_in" | "bold_in" | "ui_bold_in"
+                ) && t.get(i + 3).is_some_and(|x| x.kind == Open(Paren))
+                    && has_half_pt_font_arg(parsed, t, i + 3, method)
+                    && !parsed.has_allow_tag_in_span(w[0].line, t[i + 3].line, "half-pt-font")
+                {
+                    sites.controls.push(hit(format!(
+                        "fractional .5pt font size in `{method}(…)` (snap to integer tokens::text)"
+                    )));
                 }
                 let Some(ty) = names.resolve(t, i) else {
                     continue;
@@ -552,20 +616,23 @@ fn guard_engine_distinguishes_ui_controls_shortcuts_and_builder_chains() {
     assert!(safe.text.is_empty() && safe.panels.is_empty());
     assert_eq!((safe.scroll.len(), safe.scroll_count), (0, 1));
 
-    // 新增防返潮门禁：裸 Window::new / 手写 Shadow { } / 裸 color_edit_button / side_panel_card 漏 .with_header()
+    // 新增防返潮门禁：裸 Window::new / 手写 Shadow { } / 裸 color_edit_button / side_panel_card 漏 .with_header() / 半像素 .5pt 字号
     let bad_shells = r#"
         fn bad(ctx: &egui::Context, ui: &mut egui::Ui, c: &mut [u8; 3], c32: &mut egui::Color32) {
             egui::Window::new("raw").show(ctx, |_| {});
             let _ = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: egui::Color32::BLACK };
             let _ = ui.color_edit_button_srgb(c);
             let _ = ui.color_edit_button_srgba(c32);
+            let _ = egui::FontId::proportional(11.5);
+            let _ = egui::RichText::new("hi").size(10.5);
+            let _ = ui_kit::medium_in(ctx, 12.5);
             ui_kit::side_panel_card("p", 300.0, 240.0..=400.0).show(ctx, |ui, _| {
                 ui_kit::side_panel_header(ui, Icon::Pivot, c32, c32, c32, "t", None, |_| {});
             });
         }
     "#;
     let shell_hits = inspect(rel, &parse_production_source(bad_shells));
-    assert_eq!(shell_hits.controls.len(), 4, "{:?}", shell_hits.controls);
+    assert_eq!(shell_hits.controls.len(), 7, "{:?}", shell_hits.controls);
     assert_eq!(shell_hits.panels.len(), 1, "{:?}", shell_hits.panels);
 
     let ok_shells = r#"
@@ -574,6 +641,9 @@ fn guard_engine_distinguishes_ui_controls_shortcuts_and_builder_chains() {
         }
         fn good(ctx: &egui::Context, ui: &mut egui::Ui, c: &mut [u8; 3]) {
             let _ = paper_shadow();
+            let _ = egui::FontId::proportional(12.0);
+            let _ = egui::RichText::new("hi").size(11.0);
+            let _ = ui_kit::medium_in(ctx, 12.0);
             ui_kit::color_swatch_picker(ui, "id", c, "tip");
             ui_kit::side_panel_card("p", 300.0, 240.0..=400.0).with_header().show(ctx, |ui, _| {
                 ui_kit::side_panel_header(ui, Icon::Pivot, c32, c32, c32, "t", None, |_| {});

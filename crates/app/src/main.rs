@@ -4168,6 +4168,11 @@ impl SheetApp {
                                 .color(accent),
                         );
                         if !banner.detail.is_empty() {
+                            ui.label(
+                                egui::RichText::new("·")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&banner.detail)

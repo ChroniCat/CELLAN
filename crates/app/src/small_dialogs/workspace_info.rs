@@ -566,7 +566,7 @@ pub(crate) fn draw_status_history_popup(
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(&entry.text)
-                                                        .size(11.5)
+                                                        .size(12.0)
                                                         .color(pal.text),
                                                 )
                                                 .wrap(),
@@ -645,7 +645,7 @@ pub(crate) fn merge_confirm_window(
             egui::Frame::NONE
                 .fill(pal.warn_bg)
                 .stroke(Stroke::new(1.0_f32, pal.warn_border()))
-                .corner_radius(egui::CornerRadius::same(7))
+                .corner_radius(egui::CornerRadius::same(crate::tokens::surface::PILL_R))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -683,7 +683,7 @@ pub(crate) fn merge_confirm_window(
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(lead)
-                                        .font(ui_kit::medium_in(ctx, 12.5))
+                                        .font(ui_kit::medium_in(ctx, 13.0))
                                         .color(pal.text),
                                 )
                                 .wrap(),

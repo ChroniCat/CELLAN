@@ -654,8 +654,8 @@ pub(crate) fn build_resize_hud_layout_job(
     job
 }
 
-/// 绘制跟随光标的列宽/行高实时尺寸 HUD 胶囊（无首帧闪烁、非交互不截断拖拽、严格裁剪在视口内）。
-fn paint_resize_hud_capsule(
+/// 绘制跟随光标的列宽/行高/图形实时尺寸 HUD 胶囊（无首帧闪烁、非交互不截断拖拽、严格裁剪在视口内）。
+pub(super) fn paint_resize_hud_capsule(
     ctx: &egui::Context,
     id_salt: &'static str,
     anchor: egui::Pos2,

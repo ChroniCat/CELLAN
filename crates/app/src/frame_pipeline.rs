@@ -2991,20 +2991,110 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         .layout(egui::Layout::top_down(egui::Align::Min)),
                                 );
                                 body_ui.set_clip_rect(body_rect);
-                                egui::ScrollArea::horizontal()
+                                let scroll_step_id = egui::Id::new("ribbon_hscroll_target");
+                                let pending_x = ctx.data_mut(|d| d.remove_temp::<f32>(scroll_step_id));
+                                let mut sa = egui::ScrollArea::horizontal()
                                     .id_salt("ribbon_scroll")
                                     .auto_shrink([false, false])
                                     .max_height(ribbon_body_h)
                                     .scroll_bar_visibility(
                                         egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                    )
-                                    .show(&mut body_ui, |ui| {
-                                        ui.set_height(ribbon_body_h);
-                                        ui.horizontal_top(|ui| {
-                                            ui.add_space(10.0);
-                                            host.draw_ribbon_body(ui);
-                                        });
+                                    );
+                                if let Some(tx) = pending_x {
+                                    sa = sa.horizontal_scroll_offset(tx.max(0.0));
+                                }
+                                let scroll_out = sa.show(&mut body_ui, |ui| {
+                                    ui.set_height(ribbon_body_h);
+                                    ui.horizontal_top(|ui| {
+                                        ui.add_space(10.0);
+                                        host.draw_ribbon_body(ui);
                                     });
+                                });
+                                let max_scroll = (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
+                                if max_scroll > 4.0 {
+                                    let pal = theme::palette();
+                                    let off_x = scroll_out.state.offset.x;
+                                    let can_left = off_x > 1.5;
+                                    let can_right = off_x < max_scroll - 1.5;
+                                    let btn_w = 20.0_f32;
+                                    let btn_h = (ribbon_body_h - 16.0).clamp(24.0, 40.0);
+                                    let edge_bg = pal.ribbon_bg;
+                                    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+                                    if can_left {
+                                        let fade_r = Rect::from_min_max(
+                                            body_rect.min,
+                                            egui::pos2((body_rect.left() + 30.0).min(body_rect.right()), body_rect.bottom()),
+                                        );
+                                        let mut mesh = egui::Mesh::default();
+                                        let uv = egui::epaint::WHITE_UV;
+                                        mesh.vertices.extend_from_slice(&[
+                                            egui::epaint::Vertex { pos: fade_r.left_top(), uv, color: edge_bg },
+                                            egui::epaint::Vertex { pos: fade_r.right_top(), uv, color: Color32::TRANSPARENT },
+                                            egui::epaint::Vertex { pos: fade_r.right_bottom(), uv, color: Color32::TRANSPARENT },
+                                            egui::epaint::Vertex { pos: fade_r.left_bottom(), uv, color: edge_bg },
+                                        ]);
+                                        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                                        ui.painter().add(egui::Shape::mesh(mesh));
+                                        let br = Rect::from_center_size(
+                                            egui::pos2(body_rect.left() + btn_w * 0.5 + 2.0, body_rect.center().y),
+                                            Vec2::new(btn_w, btn_h),
+                                        );
+                                        let bresp = ui.interact(br, egui::Id::new("ribbon_scroll_left"), Sense::click());
+                                        if bresp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let fill = if bresp.hovered() { pal.hover } else { pal.card_bg };
+                                        ui.painter().rect(
+                                            br,
+                                            f32::from(crate::tokens::surface::CONTROL_R),
+                                            fill,
+                                            Stroke::new(if is_hc { 1.5_f32 } else { 1.0_f32 }, if bresp.hovered() { pal.accent } else { pal.card_border }),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui_kit::caret_left(ui, br.center(), if bresp.hovered() { pal.accent } else { pal.text_weak });
+                                        ui_kit::a11y_name(&bresp, crate::i18n::pick("向左滚动功能区", "Scroll ribbon left"), true, None);
+                                        if bresp.clicked() {
+                                            ctx.data_mut(|d| d.insert_temp(scroll_step_id, (off_x - 180.0).max(0.0)));
+                                        }
+                                    }
+                                    if can_right {
+                                        let fade_r = Rect::from_min_max(
+                                            egui::pos2((body_rect.right() - 30.0).max(body_rect.left()), body_rect.top()),
+                                            body_rect.max,
+                                        );
+                                        let mut mesh = egui::Mesh::default();
+                                        let uv = egui::epaint::WHITE_UV;
+                                        mesh.vertices.extend_from_slice(&[
+                                            egui::epaint::Vertex { pos: fade_r.left_top(), uv, color: Color32::TRANSPARENT },
+                                            egui::epaint::Vertex { pos: fade_r.right_top(), uv, color: edge_bg },
+                                            egui::epaint::Vertex { pos: fade_r.right_bottom(), uv, color: edge_bg },
+                                            egui::epaint::Vertex { pos: fade_r.left_bottom(), uv, color: Color32::TRANSPARENT },
+                                        ]);
+                                        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                                        ui.painter().add(egui::Shape::mesh(mesh));
+                                        let br = Rect::from_center_size(
+                                            egui::pos2(body_rect.right() - btn_w * 0.5 - 2.0, body_rect.center().y),
+                                            Vec2::new(btn_w, btn_h),
+                                        );
+                                        let bresp = ui.interact(br, egui::Id::new("ribbon_scroll_right"), Sense::click());
+                                        if bresp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let fill = if bresp.hovered() { pal.hover } else { pal.card_bg };
+                                        ui.painter().rect(
+                                            br,
+                                            f32::from(crate::tokens::surface::CONTROL_R),
+                                            fill,
+                                            Stroke::new(if is_hc { 1.5_f32 } else { 1.0_f32 }, if bresp.hovered() { pal.accent } else { pal.card_border }),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui_kit::caret_right(ui, br.center(), if bresp.hovered() { pal.accent } else { pal.text_weak });
+                                        ui_kit::a11y_name(&bresp, crate::i18n::pick("向右滚动功能区", "Scroll ribbon right"), true, None);
+                                        if bresp.clicked() {
+                                            ctx.data_mut(|d| d.insert_temp(scroll_step_id, (off_x + 180.0).min(max_scroll)));
+                                        }
+                                    }
+                                }
                             }
                             ui.allocate_rect(card, Sense::hover());
                         });
@@ -5188,7 +5278,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(hist_lbl)
-                                                .size(10.5)
+                                                .size(11.0)
                                                 .color(pill_fg),
                                         )
                                         .sense(Sense::click()),

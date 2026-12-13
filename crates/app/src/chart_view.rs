@@ -2174,6 +2174,8 @@ fn paint_plot_frame_and_y_grid(
     if !chart.style.transparent_bg {
         cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
     }
+    let ppp = cv.painter.pixels_per_point().max(1.0);
+    let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
     let grid_stroke = Stroke::new(1.0_f32, rgb(th.grid));
     let minor_stroke = Stroke::new(0.6_f32, rgb(th.minor_grid));
     let axis_stroke = Stroke::new(1.1_f32, rgb(th.axis_line));
@@ -2181,17 +2183,18 @@ fn paint_plot_frame_and_y_grid(
 
     for (idx, &t) in sc.ticks.iter().enumerate() {
         let y = plot.max.y - plot.height() * sc.norm(t);
+        let sy = snap(y);
         if y_ax.show_major_grid {
             cv.dashed_segment(
-                Pos2::new(plot.min.x, y),
-                Pos2::new(plot.max.x, y),
+                Pos2::new(plot.min.x, sy),
+                Pos2::new(plot.max.x, sy),
                 grid_stroke,
                 LineDash::Dot,
             );
         }
         if y_ax.show_minor_grid && idx + 1 < sc.ticks.len() {
             let mid_v = 0.5 * (t + sc.ticks[idx + 1]);
-            let ym = plot.max.y - plot.height() * sc.norm(mid_v);
+            let ym = snap(plot.max.y - plot.height() * sc.norm(mid_v));
             cv.line_segment([Pos2::new(plot.min.x, ym), Pos2::new(plot.max.x, ym)], minor_stroke);
         }
         if !plot_only && !y_ax.hidden {
@@ -2204,16 +2207,18 @@ fn paint_plot_frame_and_y_grid(
             );
         }
     }
+    let sx = snap(plot.min.x);
+    let sy_bot = snap(plot.max.y);
     cv.line_segment(
-        [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
+        [Pos2::new(plot.min.x, sy_bot), Pos2::new(plot.max.x, sy_bot)],
         axis_stroke,
     );
     cv.line_segment(
-        [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
+        [Pos2::new(sx, plot.min.y), Pos2::new(sx, plot.max.y)],
         axis_stroke,
     );
     if sc.min < 0.0 && sc.max > 0.0 {
-        let zy = plot.max.y - plot.height() * sc.zero_norm();
+        let zy = snap(plot.max.y - plot.height() * sc.zero_norm());
         cv.line_segment(
             [Pos2::new(plot.min.x, zy), Pos2::new(plot.max.x, zy)],
             Stroke::new(1.1_f32, rgb(th.axis_line)),

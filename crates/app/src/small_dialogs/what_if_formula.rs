@@ -690,7 +690,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                                         "暂无已保存的方案",
                                         "No scenarios defined",
                                     ))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(pal.text_weak),
                                 );
                                 ui.add_space(4.0);
@@ -2319,7 +2319,7 @@ pub(crate) fn macro_window(
                 if mods.is_empty() {
                     ui.label(
                         egui::RichText::new(tr("没有可显示的模块", "No modules to display"))
-                            .size(11.5)
+                            .size(12.0)
                             .color(pal.text_weak),
                     );
                 } else {

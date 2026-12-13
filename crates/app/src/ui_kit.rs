@@ -22,11 +22,13 @@ mod actions;
 pub(crate) use actions::*;
 pub(crate) mod workspace_panels;
 
-/// CELLAN 品牌主强调色默认值（极光钴蓝 Aurora Cobalt `#2563EB`，与 `theme::AppAccent::Cobalt` 一致）。
+/// CELLAN 品牌主强调色默认值（极光钴蓝 Aurora Cobalt `#2563EB`，与 `theme::AppAccent::Cobalt` 一致；仅测试断言保留）。
+#[cfg(test)]
 pub const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
 
 /// CELLAN 品牌色板：Material 3 双区极光流体 2×2 C-网格（蓝紫电光 C + 青翠翡翠叠角协同格）。
-/// `BRAND_NAVY` 保持高对比度墨水深蓝，供浅色主题徽章/按钮图标与无障碍文字墨水使用。
+/// `BRAND_NAVY` 保持高对比度墨水深蓝（仅测试断言保留，生产代码统一通过 `palette().brand_ink()` 获取）。
+#[cfg(test)]
 pub const BRAND_NAVY: Color32 = Color32::from_rgb(31, 69, 158);
 #[allow(dead_code)]
 pub const BRAND_MINT: Color32 = Color32::from_rgb(16, 185, 129);
@@ -985,8 +987,11 @@ pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color
 }
 /// 禁用态：Excel 的禁用图标是中性灰 #A6A6A6，比正文浅、比分隔线深
 pub const DISABLED: Color32 = Color32::from_rgb(166, 166, 166);
+#[cfg(test)]
 pub const TEXT: Color32 = Color32::from_rgb(26, 31, 39);
+#[cfg(test)]
 pub const HOVER: Color32 = Color32::from_rgb(238, 242, 247);
+#[cfg(test)]
 pub const PRESSED: Color32 = Color32::from_rgb(222, 228, 237);
 
 /// 标题栏（自绘，含文档标签与窗口按钮）
@@ -5665,8 +5670,12 @@ fn chip(
         egui::StrokeKind::Inside,
     );
     let ink = if !enabled {
-        // egui::Ui::add_enabled_ui(false, ...) 会再乘 0.5 透明度；深色主题下用 text_weak 避免双重变暗至不可辨认
-        if pal.theme.is_dark() { pal.text_weak } else { disabled_color(pal) }
+        // egui::Ui::add_enabled_ui(false, ...) 会再乘 0.5 透明度；用更明亮的前景底色避免双重变暗至难以辨认
+        match pal.theme.resolve() {
+            crate::theme::AppTheme::Dark => pal.text,
+            crate::theme::AppTheme::HighContrast => disabled_color(pal),
+            _ => pal.text_weak,
+        }
     } else if active {
         if pal.theme.is_dark() { pal.text } else { pal.accent }
     } else {
@@ -5699,7 +5708,7 @@ pub fn dialog_segmented_pills<T: Copy + PartialEq>(
     egui::Frame::NONE
         .fill(pal.page_bg)
         .stroke(Stroke::new(1.0_f32, pal.card_border))
-        .corner_radius(5.0)
+        .corner_radius(f32::from(crate::tokens::surface::PILL_R))
         .inner_margin(egui::Margin::same(2))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -6353,7 +6362,19 @@ pub fn draw_floating_toast(
     true
 }
 
+thread_local! {
+    static IN_STACKED_SIDEBAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct StackedSidebarGuard(bool);
+impl Drop for StackedSidebarGuard {
+    fn drop(&mut self) {
+        IN_STACKED_SIDEBAR.with(|c| c.set(self.0));
+    }
+}
+
 /// 悬浮卡片侧边栏通用 42px 顶部卡片帽（纯白顶帽 + 圆角图标徽章 + 标题 + 可选计数胶囊 + 右侧动作区）。
+/// 窄屏与 AI 助手共享堆叠切换栏时自动收紧为 34px 平顶次级工具条，消除 75px 双标题堆叠感。
 #[allow(clippy::too_many_arguments)]
 pub fn side_panel_header(
     ui: &mut egui::Ui,
@@ -6366,10 +6387,11 @@ pub fn side_panel_header(
     add_right: impl FnOnce(&mut egui::Ui),
 ) -> Rect {
     let pal = crate::theme::palette();
+    let stacked = IN_STACKED_SIDEBAR.with(|c| c.get());
     let w = ui.available_width().max(80.0);
-    let hdr_h = 42.0;
+    let hdr_h = if stacked { 34.0 } else { 42.0 };
     let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(w, hdr_h), Sense::hover());
-    let top_r = CARD_R.saturating_sub(1);
+    let top_r = if stacked { 0 } else { CARD_R.saturating_sub(1) };
     ui.painter().rect_filled(
         hdr_rect,
         egui::CornerRadius {
@@ -6387,7 +6409,7 @@ pub fn side_panel_header(
         ],
         Stroke::new(1.0_f32, pal.chrome_separator()),
     );
-    let hdr_inner = hdr_rect.shrink2(Vec2::new(12.0, 6.0));
+    let hdr_inner = hdr_rect.shrink2(Vec2::new(12.0, if stacked { 4.0 } else { 6.0 }));
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(hdr_inner)
@@ -6409,15 +6431,22 @@ pub fn side_panel_header(
     );
     hdr_ui.spacing_mut().item_spacing.x = 7.0;
 
-    let (badge_r, _) = hdr_ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    let badge_sz = if stacked { 22.0 } else { 26.0 };
+    let (badge_r, _) = hdr_ui.allocate_exact_size(Vec2::splat(badge_sz), Sense::hover());
     hdr_ui.painter().rect(
         badge_r,
-        7.0,
+        f32::from(crate::tokens::surface::PILL_R),
         badge_bg,
         Stroke::new(1.0_f32, badge_border),
         egui::StrokeKind::Inside,
     );
-    crate::ui_icons::draw_excel(hdr_ui.painter(), badge_r.shrink(5.5), icon, badge_fg, true);
+    crate::ui_icons::draw_excel(
+        hdr_ui.painter(),
+        badge_r.shrink(if stacked { 4.5 } else { 5.5 }),
+        icon,
+        badge_fg,
+        true,
+    );
 
     let badge = pill_badge.map(|(label, bg, border, fg)| {
         StatusBadge::new(&hdr_ui, label, bg, border, fg, false)
@@ -6425,7 +6454,7 @@ pub fn side_panel_header(
     let pill_w = badge.as_ref().map_or(0.0, StatusBadge::width);
     let show_pill = badge.is_some() && hdr_ui.available_width() > pill_w + 56.0;
     let max_title_w = (hdr_ui.available_width() - if show_pill { pill_w + 7.0 } else { 0.0 }).max(32.0);
-    let title_font = medium_in(ui.ctx(), 14.0);
+    let title_font = medium_in(ui.ctx(), if stacked { 13.0 } else { 14.0 });
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), title_font, pal.text);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_title_w);
     let title_g = hdr_ui.painter().layout_job(job);
@@ -6605,6 +6634,9 @@ impl SidePanelCard {
                             // 彻底阻断内部任何宽控件（如 ui.horizontal 长标签）把 SidePanel min_rect 反推撑宽。
                             let mut avail = ui.available_rect_before_wrap();
                             workspace_panels::switcher(ui, layout, &mut avail);
+                            let _stacked_guard = StackedSidebarGuard(
+                                IN_STACKED_SIDEBAR.with(|c| c.replace(layout.shared())),
+                            );
                             let inner_w = avail.width().max(min_inner);
                             let locked_h = avail.height().max(1.0);
                             let locked_rect =

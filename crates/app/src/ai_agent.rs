@@ -2369,7 +2369,7 @@ impl SheetApp {
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(10.0)
+                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .shadow(ui_kit::card_shadow(pal, 6, 2))
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
@@ -2950,7 +2950,7 @@ impl SheetApp {
                                     top: 10,
                                     bottom: 10,
                                 })
-                                .corner_radius(10.0)
+                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
                                     ui.spacing_mut().item_spacing.y = 6.0;
@@ -3074,7 +3074,7 @@ impl SheetApp {
                                         egui::Frame::NONE
                                             .fill(pal.card_bg)
                                             .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(7.0)
+                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
                                             .inner_margin(egui::Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
                                                 ui.set_width((ui.available_width() - 2.0).max(60.0));
@@ -4094,7 +4094,7 @@ impl SheetApp {
                                             let turn_resp = egui::Frame::NONE
                                                 .fill(pal.card_bg)
                                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(10.0)
+                                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                                 .shadow(ui_kit::card_shadow(pal, 5, 1))
                                                 .inner_margin(egui::Margin {
                                                     left: 11,
@@ -4245,7 +4245,7 @@ impl SheetApp {
                                                                 1.0_f32,
                                                                 pal.chrome_separator(),
                                                             ))
-                                                            .corner_radius(7.0)
+                                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
                                                             .inner_margin(egui::Margin {
                                                                 left: 11,
                                                                 right: 8,
@@ -4316,7 +4316,7 @@ impl SheetApp {
                                                         egui::Frame::NONE
                                                             .fill(box_fill)
                                                             .stroke(Stroke::new(1.0_f32, box_stroke))
-                                                            .corner_radius(7.0)
+                                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
                                                             .inner_margin(egui::Margin::symmetric(
                                                                 8, 4,
                                                             ))
@@ -4717,7 +4717,7 @@ impl SheetApp {
                                                                 1.0_f32,
                                                                 pal.err_border(),
                                                             ))
-                                                            .corner_radius(7.0)
+                                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
                                                             .inner_margin(egui::Margin {
                                                                 left: 12,
                                                                 right: 9,
@@ -4806,7 +4806,7 @@ impl SheetApp {
                                                                                 1.0_f32,
                                                                                 pal.card_border,
                                                                             ))
-                                                                            .corner_radius(5.0)
+                                                                            .corner_radius(f32::from(crate::tokens::surface::CONTROL_R))
                                                                             .inner_margin(
                                                                                 egui::Margin::symmetric(
                                                                                     7, 5,
@@ -4909,7 +4909,7 @@ impl SheetApp {
                                                                 1.0_f32,
                                                                 pal.card_border,
                                                             ))
-                                                            .corner_radius(7.0)
+                                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
                                                             .inner_margin(egui::Margin::symmetric(
                                                                 9, 6,
                                                             ))
@@ -5811,7 +5811,7 @@ fn ai_welcome_prompt_card(
     let shadow = ui_kit::card_shadow(pal, shadow_blur, shadow_y);
     if shadow != egui::epaint::Shadow::NONE {
         ui.painter()
-            .add(shadow.as_shape(card_r, egui::CornerRadius::same(10)));
+            .add(shadow.as_shape(card_r, egui::CornerRadius::same(crate::tokens::surface::CARD_R)));
     }
 
     let bg = if resp.is_pointer_button_down_on() {
@@ -5830,7 +5830,7 @@ fn ai_welcome_prompt_card(
     let border_w = egui::lerp(1.0_f32..=1.25_f32, hover_t);
     ui.painter().rect(
         card_r,
-        10.0,
+        f32::from(crate::tokens::surface::CARD_R),
         bg,
         Stroke::new(border_w, border_col),
         egui::StrokeKind::Inside,
@@ -6265,7 +6265,7 @@ fn ai_execution_mode_pill(
             Color32::PLACEHOLDER,
         );
         let extra_w = if mode == AiExecutionMode::Turbo {
-            10.0
+            16.0
         } else {
             0.0
         };
@@ -6351,7 +6351,7 @@ fn ai_execution_mode_pill(
         } else {
             normal_font.clone()
         };
-        let warning_w = if is_turbo { 13.0 } else { 0.0 };
+        let warning_w = if is_turbo { 15.0 } else { 0.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(lbl.to_owned(), font, fg);
         job.wrap = egui::text::TextWrapping::truncate_at_width(
             (seg_rect.width() - warning_w - 4.0).max(1.0),
@@ -6361,7 +6361,7 @@ fn ai_execution_mode_pill(
         if is_turbo {
             paint_tiny_warn_triangle(
                 ui.painter(),
-                egui::pos2(start_x + 4.0, seg_rect.center().y),
+                egui::pos2(start_x + 4.5, seg_rect.center().y),
                 if is_active { pal.err_fg } else { pal.warn_fg },
             );
         }

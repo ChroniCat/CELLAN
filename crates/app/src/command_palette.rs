@@ -88,9 +88,11 @@ pub(crate) fn show_with_usage(
                 dismiss = true;
             }
         });
+    let pal_default_h = (screen.height() - py - 16.0).clamp(240.0, 480.0);
     egui::Area::new(pal_card_id)
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(px, py + (1.0 - pal_enter) * 3.0))
+        .default_size(Vec2::new(pw, pal_default_h))
         .show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(pal.dialog_bg)
@@ -361,7 +363,7 @@ pub(crate) fn show_with_usage(
                                     },
                                 );
                                 ui_kit::a11y_name(&resp, &entry.label, true, Some(selected));
-                                ui_kit::tab_focus_ring(ui, &resp, rect, 5.0, selected);
+                                ui_kit::tab_focus_ring(ui, &resp, rect, f32::from(crate::tokens::surface::CONTROL_R), selected);
                                 if resp.gained_focus() && !down && !up {
                                     *state.selected_idx = index;
                                 }

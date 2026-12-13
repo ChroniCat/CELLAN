@@ -1242,7 +1242,7 @@ impl SheetApp {
                         ui.scope(|ui| {
                             let orig_widgets = ui.visuals().widgets.clone();
                             ui_kit::style_list_scrollbar(ui);
-                            egui::ScrollArea::vertical()
+                            let ctrl_scroll = egui::ScrollArea::vertical()
                                 .id_salt("print_studio_controls")
                                 .max_height(controls_h)
                                 .auto_shrink([false, false])
@@ -2022,6 +2022,28 @@ impl SheetApp {
                                         });
                                     });
                                 });
+                            // 左侧设置区仍有下方内容时绘制底部轻柔渐隐提示，避免底卡看似生硬拦腰截断
+                            if pal.theme != crate::theme::AppTheme::HighContrast
+                                && ctrl_scroll.content_size.y > ctrl_scroll.inner_rect.height() + 6.0
+                                && ctrl_scroll.state.offset.y + ctrl_scroll.inner_rect.height()
+                                    < ctrl_scroll.content_size.y - 6.0
+                            {
+                                let r = ctrl_scroll.inner_rect;
+                                let fade_r = Rect::from_min_max(
+                                    egui::pos2(r.left(), (r.bottom() - 22.0).max(r.top())),
+                                    egui::pos2((r.right() - 10.0).max(r.left()), r.bottom()),
+                                );
+                                let mut mesh = egui::Mesh::default();
+                                let uv = egui::epaint::WHITE_UV;
+                                mesh.vertices.extend_from_slice(&[
+                                    egui::epaint::Vertex { pos: fade_r.left_top(), uv, color: Color32::TRANSPARENT },
+                                    egui::epaint::Vertex { pos: fade_r.right_top(), uv, color: Color32::TRANSPARENT },
+                                    egui::epaint::Vertex { pos: fade_r.right_bottom(), uv, color: pal.dialog_bg },
+                                    egui::epaint::Vertex { pos: fade_r.left_bottom(), uv, color: pal.dialog_bg },
+                                ]);
+                                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                                ui.painter().add(egui::Shape::mesh(mesh));
+                            }
                         });
                     });
 

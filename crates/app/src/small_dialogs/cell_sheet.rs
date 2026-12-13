@@ -275,6 +275,37 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 ui.close_menu();
             }
         });
+        let cf_preview_row = |ui: &mut egui::Ui,
+                              label: &str,
+                              row_w: f32,
+                              paint_thumb: &dyn Fn(&egui::Painter, egui::Rect)|
+         -> egui::Response {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(row_w.max(140.0), 26.0), egui::Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    rect,
+                    f32::from(crate::tokens::surface::CONTROL_R),
+                    pal.hover,
+                );
+            }
+            let thumb = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 8.0, rect.center().y - 7.0),
+                egui::vec2(34.0, 14.0),
+            );
+            paint_thumb(ui.painter(), thumb);
+            ui.painter().text(
+                egui::pos2(thumb.right() + 8.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(ui_kit::T_BODY),
+                pal.text,
+            );
+            ui_kit::focus_ring(ui, &resp, rect, f32::from(crate::tokens::surface::CONTROL_R));
+            ui_kit::a11y_role(&resp, label, egui::accesskit::Role::MenuItem, None);
+            resp
+        };
         ui.menu_button(tr("数据条", "Data Bars"), |ui| {
             for (zh, en_lbl, rgb) in [
                 ("蓝色", "Blue", [99u8, 142u8, 198u8]),
@@ -282,70 +313,118 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 ("红色", "Red", [248, 105, 107]),
                 ("橙色", "Orange", [255, 166, 76]),
             ] {
-                if ui_kit::popup_item(ui, tr(zh, en_lbl), true, 120.0).clicked() {
+                if cf_preview_row(ui, tr(zh, en_lbl), 148.0, &|p, r| {
+                    p.rect_filled(r, 2.0, pal.grid_bg);
+                    let bar = egui::Rect::from_min_max(
+                        r.min + egui::vec2(1.5, 1.5),
+                        egui::pos2(r.left() + r.width() * 0.72, r.bottom() - 1.5),
+                    );
+                    p.rect_filled(bar, 1.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+                })
+                .clicked()
+                {
                     cmd = Some(PendingCfCmd::Bar(rgb));
                     ui.close_menu();
                 }
             }
         });
         ui.menu_button(tr("图标集", "Icon Sets"), |ui| {
-            for (zh, en_lbl, set) in [
-                ("三色交通灯", "3 Traffic Lights", "3TrafficLights1"),
-                ("三色箭头", "3 Arrows", "3Arrows"),
-                ("五色箭头", "5 Arrows", "5Arrows"),
-                ("四色等级", "4 Ratings", "4Rating"),
-                ("五色等级", "5 Ratings", "5Rating"),
-                ("三色旗帜", "3 Flags", "3Flags"),
-                ("三色符号", "3 Symbols", "3Symbols"),
-                ("四分之一圆", "5 Quarters", "5Quarters"),
-            ] {
-                if ui_kit::popup_item(ui, tr(zh, en_lbl), true, sub_w).clicked() {
+            let icon_sets: &[(&str, &str, &str, [Color32; 3])] = &[
+                ("三色交通灯", "3 Traffic Lights", "3TrafficLights1", [Color32::from_rgb(220, 68, 55), Color32::from_rgb(234, 179, 8), Color32::from_rgb(34, 160, 88)]),
+                ("三色箭头", "3 Arrows", "3Arrows", [Color32::from_rgb(220, 68, 55), Color32::from_rgb(234, 179, 8), Color32::from_rgb(34, 160, 88)]),
+                ("五色箭头", "5 Arrows", "5Arrows", [Color32::from_rgb(220, 68, 55), Color32::from_rgb(234, 179, 8), Color32::from_rgb(34, 160, 88)]),
+                ("四色等级", "4 Ratings", "4Rating", [Color32::from_rgb(59, 130, 246), Color32::from_rgb(59, 130, 246), Color32::from_rgb(59, 130, 246)]),
+                ("五色等级", "5 Ratings", "5Rating", [Color32::from_rgb(59, 130, 246), Color32::from_rgb(59, 130, 246), Color32::from_rgb(59, 130, 246)]),
+                ("三色旗帜", "3 Flags", "3Flags", [Color32::from_rgb(220, 68, 55), Color32::from_rgb(234, 179, 8), Color32::from_rgb(34, 160, 88)]),
+                ("三色符号", "3 Symbols", "3Symbols", [Color32::from_rgb(220, 68, 55), Color32::from_rgb(234, 179, 8), Color32::from_rgb(34, 160, 88)]),
+                ("四分之一圆", "5 Quarters", "5Quarters", [pal.text_muted, pal.text_weak, pal.text]),
+            ];
+            for &(zh, en_lbl, set, cols) in icon_sets {
+                if cf_preview_row(ui, tr(zh, en_lbl), sub_w + 34.0, &|p, r| {
+                    let cy = r.center().y;
+                    if set.contains("Rating") {
+                        for k in 0..4 {
+                            let bh = 3.0 + k as f32 * 2.5;
+                            let bx = r.left() + 4.0 + k as f32 * 7.0;
+                            p.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(bx, r.bottom() - 2.0 - bh),
+                                    egui::pos2(bx + 4.5, r.bottom() - 2.0),
+                                ),
+                                1.0,
+                                cols[0],
+                            );
+                        }
+                    } else if set.contains("Arrow") {
+                        let xs = [r.left() + 6.0, r.center().x, r.right() - 6.0];
+                        for (i, &cx) in xs.iter().enumerate() {
+                            let c = cols[i];
+                            let pts = match i {
+                                0 => vec![egui::pos2(cx, cy + 4.0), egui::pos2(cx - 3.5, cy - 2.5), egui::pos2(cx + 3.5, cy - 2.5)],
+                                1 => vec![egui::pos2(cx + 4.0, cy), egui::pos2(cx - 2.5, cy - 3.5), egui::pos2(cx - 2.5, cy + 3.5)],
+                                _ => vec![egui::pos2(cx, cy - 4.0), egui::pos2(cx - 3.5, cy + 2.5), egui::pos2(cx + 3.5, cy + 2.5)],
+                            };
+                            p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
+                        }
+                    } else {
+                        let xs = [r.left() + 6.0, r.center().x, r.right() - 6.0];
+                        for (i, &cx) in xs.iter().enumerate() {
+                            p.circle_filled(egui::pos2(cx, cy), 4.0, cols[i]);
+                            p.circle_stroke(egui::pos2(cx, cy), 4.0, Stroke::new(0.8_f32, pal.card_border));
+                        }
+                    }
+                })
+                .clicked()
+                {
                     cmd = Some(PendingCfCmd::IconSet(set));
                     ui.close_menu();
                 }
             }
         });
         ui.menu_button(tr("色阶", "Color Scales"), |ui| {
-            if ui_kit::popup_item(ui, tr("绿-黄-红", "Green - Yellow - Red"), true, sub_w).clicked() {
-                cmd = Some(PendingCfCmd::Scale(vec![
-                    (sheetcore::cf::Cfvo::min(), [99, 190, 123]),
-                    (
-                        sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0),
-                        [255, 235, 132],
-                    ),
-                    (sheetcore::cf::Cfvo::max(), [248, 105, 107]),
-                ]));
-                ui.close_menu();
-            }
-            if ui_kit::popup_item(ui, tr("红-黄-绿", "Red - Yellow - Green"), true, sub_w).clicked() {
-                cmd = Some(PendingCfCmd::Scale(vec![
-                    (sheetcore::cf::Cfvo::min(), [248, 105, 107]),
-                    (
-                        sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0),
-                        [255, 235, 132],
-                    ),
-                    (sheetcore::cf::Cfvo::max(), [99, 190, 123]),
-                ]));
-                ui.close_menu();
-            }
-            if ui_kit::popup_item(ui, tr("蓝-白-红", "Blue - White - Red"), true, sub_w).clicked() {
-                cmd = Some(PendingCfCmd::Scale(vec![
-                    (sheetcore::cf::Cfvo::min(), [93, 135, 202]),
-                    (
-                        sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0),
-                        [255, 255, 255],
-                    ),
-                    (sheetcore::cf::Cfvo::max(), [248, 105, 107]),
-                ]));
-                ui.close_menu();
+            let scales: &[(&str, &str, [[u8; 3]; 3])] = &[
+                ("绿-黄-红", "Green - Yellow - Red", [[99, 190, 123], [255, 235, 132], [248, 105, 107]]),
+                ("红-黄-绿", "Red - Yellow - Green", [[248, 105, 107], [255, 235, 132], [99, 190, 123]]),
+                ("蓝-白-红", "Blue - White - Red", [[93, 135, 202], [255, 255, 255], [248, 105, 107]]),
+            ];
+            for &(zh, en_lbl, stops) in scales {
+                if cf_preview_row(ui, tr(zh, en_lbl), sub_w + 34.0, &|p, r| {
+                    let c0 = Color32::from_rgb(stops[0][0], stops[0][1], stops[0][2]);
+                    let c1 = Color32::from_rgb(stops[1][0], stops[1][1], stops[1][2]);
+                    let c2 = Color32::from_rgb(stops[2][0], stops[2][1], stops[2][2]);
+                    let mid_x = r.center().x;
+                    let mut m = egui::Mesh::default();
+                    let uv = egui::epaint::WHITE_UV;
+                    m.vertices.extend_from_slice(&[
+                        egui::epaint::Vertex { pos: r.left_top(), uv, color: c0 },
+                        egui::epaint::Vertex { pos: egui::pos2(mid_x, r.top()), uv, color: c1 },
+                        egui::epaint::Vertex { pos: r.right_top(), uv, color: c2 },
+                        egui::epaint::Vertex { pos: r.left_bottom(), uv, color: c0 },
+                        egui::epaint::Vertex { pos: egui::pos2(mid_x, r.bottom()), uv, color: c1 },
+                        egui::epaint::Vertex { pos: r.right_bottom(), uv, color: c2 },
+                    ]);
+                    m.indices.extend_from_slice(&[0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]);
+                    p.add(egui::Shape::mesh(m));
+                    p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+                })
+                .clicked()
+                {
+                    cmd = Some(PendingCfCmd::Scale(vec![
+                        (sheetcore::cf::Cfvo::min(), stops[0]),
+                        (sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0), stops[1]),
+                        (sheetcore::cf::Cfvo::max(), stops[2]),
+                    ]));
+                    ui.close_menu();
+                }
             }
         });
         ui.separator();
         if ui_kit::popup_item(
             ui,
             tr(
-                "新建自定义规则（公式 / 日期 / 自定义前N项）...",
-                "New Custom Rule (Formula / Date / Top N)...",
+                "新建自定义规则（公式 / 日期 / 自定义前N项）…",
+                "New Custom Rule (Formula / Date / Top N)…",
             ),
             true,
             min_w,
@@ -355,7 +434,7 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
             cmd = Some(PendingCfCmd::NewCustom);
             ui.close_menu();
         }
-        if ui_kit::popup_item(ui, tr("管理规则...", "Manage Rules..."), true, min_w).clicked() {
+        if ui_kit::popup_item(ui, tr("管理规则…", "Manage Rules…"), true, min_w).clicked() {
             cmd = Some(PendingCfCmd::Manage);
             ui.close_menu();
         }
@@ -2162,57 +2241,131 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                     "箭头",
                     "Arrows",
                     &[
-                        ("←", "←", "←"), ("↑", "↑", "↑"), ("→", "→", "→"), ("↓", "↓", "↓"),
-                        ("↔", "↔", "↔"), ("↕", "↕", "↕"), ("⇐", "⇐", "⇐"), ("⇒", "⇒", "⇒"),
-                        ("⇔", "⇔", "⇔"), ("▲", "▲", "▲"), ("▼", "▼", "▼"), ("◀", "◀", "◀"),
-                        ("▶", "▶", "▶"), ("△", "△", "△"), ("▽", "▽", "▽"),
+                        ("←", "向左箭头", "Left Arrow"),
+                        ("↑", "向上箭头", "Up Arrow"),
+                        ("→", "向右箭头", "Right Arrow"),
+                        ("↓", "向下箭头", "Down Arrow"),
+                        ("↔", "左右双向箭头", "Left-Right Arrow"),
+                        ("↕", "上下双向箭头", "Up-Down Arrow"),
+                        ("⇐", "左双线箭头", "Leftwards Double Arrow"),
+                        ("⇒", "右双线箭头", "Rightwards Double Arrow"),
+                        ("⇔", "双向双线箭头", "Left-Right Double Arrow"),
+                        ("▲", "实心上三角", "Black Up Triangle"),
+                        ("▼", "实心下三角", "Black Down Triangle"),
+                        ("◀", "实心左三角", "Black Left Triangle"),
+                        ("▶", "实心右三角", "Black Right Triangle"),
+                        ("△", "空心上三角", "White Up Triangle"),
+                        ("▽", "空心下三角", "White Down Triangle"),
                     ],
                 ),
                 (
                     "数学",
                     "Math",
                     &[
-                        ("∀", "∀", "∀"), ("∂", "∂", "∂"), ("∃", "∃", "∃"), ("∅", "∅", "∅"),
-                        ("∇", "∇", "∇"), ("∈", "∈", "∈"), ("∉", "∉", "∉"), ("∋", "∋", "∋"),
-                        ("∝", "∝", "∝"), ("∠", "∠", "∠"), ("⊥", "⊥", "⊥"), ("∥", "∥", "∥"),
-                        ("∩", "∩", "∩"), ("∪", "∪", "∪"), ("⊂", "⊂", "⊂"), ("⊃", "⊃", "⊃"),
-                        ("⊆", "⊆", "⊆"), ("⊇", "⊇", "⊇"), ("⊕", "⊕", "⊕"), ("⊗", "⊗", "⊗"),
+                        ("∀", "全称量词（对所有）", "For All"),
+                        ("∂", "偏导数符号", "Partial Differential"),
+                        ("∃", "存在量词", "There Exists"),
+                        ("∅", "空集", "Empty Set"),
+                        ("∇", "梯度 / 哈密顿算子", "Nabla"),
+                        ("∈", "属于", "Element Of"),
+                        ("∉", "不属于", "Not An Element Of"),
+                        ("∋", "包含元素", "Contains As Member"),
+                        ("∝", "正比于", "Proportional To"),
+                        ("∠", "角", "Angle"),
+                        ("⊥", "垂直", "Perpendicular"),
+                        ("∥", "平行", "Parallel To"),
+                        ("∩", "交集", "Intersection"),
+                        ("∪", "并集", "Union"),
+                        ("⊂", "真子集", "Subset Of"),
+                        ("⊃", "真超集", "Superset Of"),
+                        ("⊆", "子集", "Subset Of Or Equal To"),
+                        ("⊇", "超集", "Superset Of Or Equal To"),
+                        ("⊕", "异或 / 直和", "Circled Plus"),
+                        ("⊗", "张量积", "Circled Times"),
                     ],
                 ),
                 (
                     "希腊",
                     "Greek",
                     &[
-                        ("α", "α", "α"), ("β", "β", "β"), ("γ", "γ", "γ"), ("δ", "δ", "δ"),
-                        ("ε", "ε", "ε"), ("ζ", "ζ", "ζ"), ("η", "η", "η"), ("θ", "θ", "θ"),
-                        ("ι", "ι", "ι"), ("κ", "κ", "κ"), ("λ", "λ", "λ"), ("μ", "μ", "μ"),
-                        ("ν", "ν", "ν"), ("ξ", "ξ", "ξ"), ("π", "π", "π"), ("ρ", "ρ", "ρ"),
-                        ("σ", "σ", "σ"), ("τ", "τ", "τ"), ("υ", "υ", "υ"), ("φ", "φ", "φ"),
-                        ("χ", "χ", "χ"), ("ψ", "ψ", "ψ"), ("ω", "ω", "ω"), ("Δ", "Δ", "Δ"),
-                        ("Ω", "Ω", "Ω"), ("Σ", "Σ", "Σ"), ("Π", "Π", "Π"), ("Λ", "Λ", "Λ"),
-                        ("Θ", "Θ", "Θ"), ("Φ", "Φ", "Φ"),
+                        ("α", "阿尔法 (Alpha)", "Alpha"),
+                        ("β", "贝塔 (Beta)", "Beta"),
+                        ("γ", "伽马 (Gamma)", "Gamma"),
+                        ("δ", "德尔塔 (Delta)", "Delta"),
+                        ("ε", "艾普西隆 (Epsilon)", "Epsilon"),
+                        ("ζ", "泽塔 (Zeta)", "Zeta"),
+                        ("η", "埃塔 (Eta)", "Eta"),
+                        ("θ", "西塔 (Theta)", "Theta"),
+                        ("ι", "约塔 (Iota)", "Iota"),
+                        ("κ", "卡帕 (Kappa)", "Kappa"),
+                        ("λ", "兰布达 (Lambda)", "Lambda"),
+                        ("μ", "缪 (Mu)", "Mu"),
+                        ("ν", "纽 (Nu)", "Nu"),
+                        ("ξ", "克西 (Xi)", "Xi"),
+                        ("π", "派 (Pi)", "Pi"),
+                        ("ρ", "柔 (Rho)", "Rho"),
+                        ("σ", "西格玛 (Sigma)", "Sigma"),
+                        ("τ", "套 (Tau)", "Tau"),
+                        ("υ", "宇普西隆 (Upsilon)", "Upsilon"),
+                        ("φ", "斐 (Phi)", "Phi"),
+                        ("χ", "希 (Chi)", "Chi"),
+                        ("ψ", "普西 (Psi)", "Psi"),
+                        ("ω", "欧米伽 (Omega)", "Omega"),
+                        ("Δ", "大写德尔塔 (变化量)", "Capital Delta"),
+                        ("Ω", "大写欧米伽 (欧姆)", "Capital Omega"),
+                        ("Σ", "大写西格玛 (求和)", "Capital Sigma"),
+                        ("Π", "大写派 (连乘)", "Capital Pi"),
+                        ("Λ", "大写兰布达", "Capital Lambda"),
+                        ("Θ", "大写西塔", "Capital Theta"),
+                        ("Φ", "大写斐", "Capital Phi"),
                     ],
                 ),
                 (
                     "图形",
                     "Shapes",
                     &[
-                        ("●", "●", "●"), ("○", "○", "○"), ("◆", "◆", "◆"), ("◇", "◇", "◇"),
-                        ("■", "■", "■"), ("□", "□", "□"), ("★", "★", "★"), ("☆", "☆", "☆"),
-                        ("♀", "♀", "♀"), ("♂", "♂", "♂"), ("♪", "♪", "♪"), ("♫", "♫", "♫"),
-                        ("♠", "♠", "♠"), ("♣", "♣", "♣"), ("♥", "♥", "♥"), ("♦", "♦", "♦"),
-                        ("✓", "✓", "✓"), ("✗", "✗", "✗"),
+                        ("●", "实心圆", "Black Circle"),
+                        ("○", "空心圆", "White Circle"),
+                        ("◆", "实心菱形", "Black Diamond"),
+                        ("◇", "空心菱形", "White Diamond"),
+                        ("■", "实心方块", "Black Square"),
+                        ("□", "空心方块", "White Square"),
+                        ("★", "实心五角星", "Black Star"),
+                        ("☆", "空心五角星", "White Star"),
+                        ("♀", "女性符号", "Female Sign"),
+                        ("♂", "男性符号", "Male Sign"),
+                        ("♪", "八分音符", "Eighth Note"),
+                        ("♫", "双八分音符", "Beamed Eighth Notes"),
+                        ("♠", "黑桃", "Black Spade Suit"),
+                        ("♣", "梅花", "Black Club Suit"),
+                        ("♥", "红心", "Black Heart Suit"),
+                        ("♦", "方块", "Black Diamond Suit"),
+                        ("✓", "对勾", "Check Mark"),
+                        ("✗", "叉号", "Ballot X"),
                     ],
                 ),
                 (
                     "编号",
                     "Numbered",
                     &[
-                        ("①", "①", "①"), ("②", "②", "②"), ("③", "③", "③"), ("④", "④", "④"),
-                        ("⑤", "⑤", "⑤"), ("⑥", "⑥", "⑥"), ("⑦", "⑦", "⑦"), ("⑧", "⑧", "⑧"),
-                        ("⑨", "⑨", "⑨"), ("⑩", "⑩", "⑩"), ("Ⅰ", "Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ", "Ⅱ"),
-                        ("Ⅲ", "Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ", "Ⅴ"), ("½", "½", "½"),
-                        ("¼", "¼", "¼"), ("¾", "¾", "¾"),
+                        ("①", "圆圈数字 1", "Circled Digit One"),
+                        ("②", "圆圈数字 2", "Circled Digit Two"),
+                        ("③", "圆圈数字 3", "Circled Digit Three"),
+                        ("④", "圆圈数字 4", "Circled Digit Four"),
+                        ("⑤", "圆圈数字 5", "Circled Digit Five"),
+                        ("⑥", "圆圈数字 6", "Circled Digit Six"),
+                        ("⑦", "圆圈数字 7", "Circled Digit Seven"),
+                        ("⑧", "圆圈数字 8", "Circled Digit Eight"),
+                        ("⑨", "圆圈数字 9", "Circled Digit Nine"),
+                        ("⑩", "圆圈数字 10", "Circled Number Ten"),
+                        ("Ⅰ", "罗马数字 I", "Roman Numeral One"),
+                        ("Ⅱ", "罗马数字 II", "Roman Numeral Two"),
+                        ("Ⅲ", "罗马数字 III", "Roman Numeral Three"),
+                        ("Ⅳ", "罗马数字 IV", "Roman Numeral Four"),
+                        ("Ⅴ", "罗马数字 V", "Roman Numeral Five"),
+                        ("½", "二分之一", "Vulgar Fraction One Half"),
+                        ("¼", "四分之一", "Vulgar Fraction One Quarter"),
+                        ("¾", "四分之三", "Vulgar Fraction Three Quarters"),
                     ],
                 ),
             ];
@@ -2236,23 +2389,27 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 6.0;
                                     ui_kit::dialog_section_title(ui, if en { en_name } else { zh_name });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                        for &(sy, zh_tip, en_tip) in list {
-                                            let tip = if en { en_tip } else { zh_tip };
-                                            let r = ui_kit::tile_button(
-                                                ui,
-                                                egui::RichText::new(sy).size(13.0).color(pal.text),
-                                                [34.0, 28.0],
-                                                pal.card_bg,
-                                                Stroke::new(1.0_f32, pal.card_border),
-                                            );
-                                            ui_kit::a11y_name(&r, tip, true, None);
-                                            if r.on_hover_text(tip).clicked() {
-                                                insert = sy.chars().next();
+                                    let cols = ((ui.available_width() + 4.0) / 38.0).floor().clamp(4.0, 12.0) as usize;
+                                    let cell_w = ((ui.available_width() - 4.0 * (cols.saturating_sub(1) as f32)) / cols as f32).max(30.0);
+                                    for chunk in list.chunks(cols) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                            for &(sy, zh_tip, en_tip) in chunk {
+                                                let tip = if en { en_tip } else { zh_tip };
+                                                let r = ui_kit::tile_button(
+                                                    ui,
+                                                    egui::RichText::new(sy).size(13.0).color(pal.text),
+                                                    [cell_w, 28.0],
+                                                    pal.card_bg,
+                                                    Stroke::new(1.0_f32, pal.card_border),
+                                                );
+                                                ui_kit::a11y_name(&r, tip, true, None);
+                                                if r.on_hover_text(tip).clicked() {
+                                                    insert = sy.chars().next();
+                                                }
                                             }
-                                        }
-                                    });
+                                        });
+                                    }
                                 });
                         }
                     });

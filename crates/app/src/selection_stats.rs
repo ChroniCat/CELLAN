@@ -1734,7 +1734,7 @@ pub(crate) fn draw_status_stats_popup(
 
     let en = crate::i18n::is_en();
     let acc = snapshot.acc.clone().unwrap_or_default();
-    let font = egui::FontId::proportional(12.5);
+    let font = egui::FontId::proportional(12.0);
     let zh_sep_label = if en {
         "Chinese Unit Grouping (H)"
     } else {

@@ -391,7 +391,7 @@ pub(crate) fn draw_color_palette(
             Pos2::new(r.left() + 26.0, r.center().y),
             Align2::LEFT_CENTER,
             none_label,
-            FontId::proportional(11.5),
+            FontId::proportional(12.0),
             pal.text,
         );
         if resp.clicked() {
@@ -466,7 +466,7 @@ pub(crate) fn draw_shape_style_presets_grid(
                     egui::StrokeKind::Inside,
                 );
                 let txt = Color32::from_rgb(p.text_color[0], p.text_color[1], p.text_color[2]);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(11.5), txt);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(12.0), txt);
                 let lbl = if en { p.label_en } else { p.label_zh };
                 if resp.on_hover_text(lbl).clicked() {
                     picked = Some(idx);
@@ -609,7 +609,7 @@ pub(crate) fn draw_shape_context_menu(
                             Pos2::new(r.right() - 8.0, r.center().y),
                             Align2::RIGHT_CENTER,
                             shortcut,
-                            FontId::proportional(10.5),
+                            FontId::proportional(11.0),
                             pal.text_weak,
                         );
                     }

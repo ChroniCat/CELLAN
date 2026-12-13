@@ -1772,7 +1772,7 @@ impl SheetApp {
                                                     egui::pos2(rect.left() + 26.0, rect.center().y),
                                                     egui::Align2::RIGHT_CENTER,
                                                     format!("{}.", idx + 1),
-                                                    egui::FontId::proportional(10.5),
+                                                    egui::FontId::proportional(11.0),
                                                     pal.text_weak,
                                                 );
                                                 let wt: egui::WidgetText = egui::RichText::new(lbl)
@@ -2369,11 +2369,10 @@ impl SheetApp {
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(only_days, |ui| {
                                     ui.label(crate::i18n::pick("天数：", "Number of days:"));
-                                    ui.add(
-                                        egui::DragValue::new(day_step)
-                                            .range(1..=365)
-                                            .speed(1),
-                                    );
+                                    let mut step_f = f64::from((*day_step).clamp(1, 365));
+                                    if ui_kit::spin(ui, &mut step_f, 1.0, 365.0, 1.0, 64.0) {
+                                        *day_step = (step_f.round() as u32).clamp(1, 365);
+                                    }
                                     ui.label(
                                         egui::RichText::new(crate::i18n::pick(
                                             "（仅勾选「日」时生效）",

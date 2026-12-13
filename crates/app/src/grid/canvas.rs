@@ -563,47 +563,12 @@ impl SheetApp {
             }
         }
 
-        // 拖拽/缩放/旋转/变形期间的实时 HUD 气泡提示
+        // 拖拽/缩放/旋转/变形期间的实时 HUD 气泡提示（复用表头缩放 HUD 等宽数字胶囊）
         if let Some(d) = &self.interaction.tb_drag
             && !d.hud_text.is_empty()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let hud_pal = theme::palette();
-            let galley = pt_body.layout_no_wrap(
-                d.hud_text.clone(),
-                FontId::proportional(11.0),
-                hud_pal.text,
-            );
-            let bg_sz = galley.size() + Vec2::new(14.0, 8.0);
-            let hud_pos = egui::pos2(
-                (p.x + 14.0).clamp(
-                    grid_body_clip.left() + 4.0,
-                    (grid_body_clip.right() - bg_sz.x - 4.0).max(grid_body_clip.left() + 4.0),
-                ),
-                (p.y + 18.0).clamp(
-                    grid_body_clip.top() + 4.0,
-                    (grid_body_clip.bottom() - bg_sz.y - 4.0).max(grid_body_clip.top() + 4.0),
-                ),
-            );
-            let bg_rect = Rect::from_min_size(hud_pos, bg_sz);
-            let r_u8 = crate::tokens::surface::PILL_R;
-            let sh = ui_kit::card_shadow(hud_pal, 8, 2);
-            if sh != egui::epaint::Shadow::NONE {
-                pt_body.add(sh.as_shape(bg_rect, egui::CornerRadius::same(r_u8)));
-            }
-            let stroke_w = if hud_pal.theme == theme::AppTheme::HighContrast {
-                1.5_f32
-            } else {
-                1.0_f32
-            };
-            pt_body.rect(
-                bg_rect,
-                r_u8 as f32,
-                hud_pal.dialog_bg,
-                Stroke::new(stroke_w, hud_pal.card_border),
-                egui::StrokeKind::Inside,
-            );
-            pt_body.galley(hud_pos + Vec2::new(7.0, 4.0), galley, hud_pal.text);
+            super::headers::paint_resize_hud_capsule(&resp.ctx, "shape_drag_hud_tooltip", p, &d.hud_text);
         }
 
         tb_rects

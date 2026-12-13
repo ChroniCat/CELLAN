@@ -93,9 +93,12 @@ pub(crate) fn show_backstage(
             let full = Rect::from_min_size(ui.min_rect().min, Vec2::new(screen.width(), h));
             ui.painter().rect_filled(full, 0.0, bs_pal.dialog_bg);
             let _block = ui.interact(full, egui::Id::new("bs_block"), Sense::click());
-            let nav_w = 240.0_f32.min((screen.width() * 0.30).max(176.0));
+            let mica_active = crate::wps_chrome::title_bar_mica_active_opt(ctx)
+                .unwrap_or_else(crate::win_chrome::is_mica_active);
+            let nav_w = crate::home_page::home_rail_width(full.width());
+            let mini_nav = nav_w < 100.0;
             let nav = Rect::from_min_size(full.min, Vec2::new(nav_w, h));
-            ui.painter().rect_filled(nav, 0.0, bs_pal.page_bg);
+            ui.painter().rect_filled(nav, 0.0, bs_pal.rail_bg_mica(mica_active));
             ui.painter().rect_filled(
                 Rect::from_min_max(
                     egui::pos2(nav.right(), nav.top()),
@@ -104,14 +107,14 @@ pub(crate) fn show_backstage(
                 0.0,
                 bs_pal.card_border,
             );
-            // 返回按钮（匹配 Fluent-2 / Lucide `arrow-left` 圆端矢量几何）
+            // 返回按钮（统一圆角与简洁矢量箭头）
             let back = Rect::from_min_size(nav.min + Vec2::new(10.0, 10.0), Vec2::splat(32.0));
             let bresp = ui.interact(back, egui::Id::new("bs_back"), Sense::click());
             let back_hov = ui_kit::anim_hover(ui.ctx(), bresp.id.with("hov"), bresp.hovered());
             if back_hov > 0.0 {
                 ui.painter().rect(
                     back,
-                    6.0,
+                    f32::from(crate::tokens::surface::PILL_R),
                     ui_kit::lerp_color(egui::Color32::TRANSPARENT, bs_pal.hover_on_page, back_hov),
                     Stroke::new(
                         1.0_f32,
@@ -125,24 +128,24 @@ pub(crate) fn show_backstage(
             }
             let bc = back.center();
             let arrow_ink = ui_kit::lerp_color(bs_pal.text_weak, bs_pal.text, 0.72 + 0.28 * back_hov);
-            let arrow_w = 1.75_f32;
-            let arrow_st = Stroke::new(arrow_w, arrow_ink);
+            let arrow_st = Stroke::new(1.75_f32, arrow_ink);
             let tip = egui::pos2(bc.x - 5.0, bc.y);
-            let head_top = egui::pos2(bc.x - 0.2, bc.y - 4.8);
-            let head_bot = egui::pos2(bc.x - 0.2, bc.y + 4.8);
-            let shaft_end = egui::pos2(bc.x + 5.2, bc.y);
             ui.painter().add(egui::epaint::Shape::Path(
-                egui::epaint::PathShape::line(vec![head_top, tip, head_bot], arrow_st),
+                egui::epaint::PathShape::line(
+                    vec![
+                        egui::pos2(bc.x - 0.2, bc.y - 4.6),
+                        tip,
+                        egui::pos2(bc.x - 0.2, bc.y + 4.6),
+                    ],
+                    arrow_st,
+                ),
             ));
-            ui.painter().add(egui::epaint::Shape::Path(
-                egui::epaint::PathShape::line(vec![egui::pos2(tip.x + 0.7, bc.y), shaft_end], arrow_st),
-            ));
-            let cap_r = arrow_w * 0.5;
-            for pt in [head_top, tip, head_bot, shaft_end] {
-                ui.painter().circle_filled(pt, cap_r, arrow_ink);
-            }
+            ui.painter().line_segment(
+                [egui::pos2(tip.x + 0.8, bc.y), egui::pos2(bc.x + 5.2, bc.y)],
+                arrow_st,
+            );
             ui_kit::a11y_name(&bresp, pick("返回", "Back"), true, None);
-            ui_kit::focus_ring(ui, &bresp, back, 6.0);
+            ui_kit::focus_ring(ui, &bresp, back, f32::from(crate::tokens::surface::PILL_R));
             if bresp.on_hover_text(pick("返回（Esc）", "Back (Esc)")).clicked() {
                 close = true;
             }
@@ -159,16 +162,21 @@ pub(crate) fn show_backstage(
             ];
             let mut y = nav.top() + 56.0;
             let (selected_fill, selected_ink) = ui_kit::active_tab_colors(bs_pal);
+            let nav_item_r = f32::from(crate::tokens::surface::CARD_R);
             for (label, page, icon) in items {
+                let pad_x = if mini_nav { 8.0 } else { 10.0 };
                 let r = Rect::from_min_size(
-                    egui::pos2(nav.left() + 10.0, y),
-                    Vec2::new(nav.width() - 20.0, 34.0),
+                    egui::pos2(nav.left() + pad_x, y),
+                    Vec2::new((nav.width() - pad_x * 2.0).max(28.0), 34.0),
                 );
                 let resp = ui.interact(r, egui::Id::new(("bs_nav", page)), Sense::click());
                 let active = bs.page == page;
                 ui_kit::a11y_name(&resp, label, true, Some(active));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if active {
-                    ui.painter().rect_filled(r, 6.0, selected_fill);
+                    ui.painter().rect_filled(r, nav_item_r, selected_fill);
                     ui.painter().rect_filled(
                         Rect::from_min_max(
                             egui::pos2(r.left() + 1.0, r.top() + 7.0),
@@ -178,7 +186,7 @@ pub(crate) fn show_backstage(
                         bs_pal.accent,
                     );
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 6.0, bs_pal.hover_on_page);
+                    ui.painter().rect_filled(r, nav_item_r, bs_pal.hover_on_page);
                 }
                 let ic_col = if active {
                     selected_ink
@@ -194,27 +202,39 @@ pub(crate) fn show_backstage(
                 } else {
                     bs_pal.text
                 };
+                let icon_cx = if mini_nav { r.center().x } else { r.left() + 20.0 };
                 ui_icons::draw_mono(
                     ui.painter(),
                     Rect::from_center_size(
-                        egui::pos2(r.left() + 20.0, r.center().y),
+                        egui::pos2(icon_cx, r.center().y),
                         Vec2::splat(15.0),
                     ),
                     icon,
                     ic_col,
                 );
-                ui.painter().text(
-                    egui::pos2(r.left() + 36.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    if active || page == 7 {
-                        ui_kit::medium_in(ctx, 12.0)
-                    } else {
-                        FontId::proportional(12.0)
-                    },
-                    txt_col,
-                );
-                ui_kit::tab_focus_ring(ui, &resp, r, 6.0, active);
+                if !mini_nav {
+                    let lbl_r = Rect::from_min_max(
+                        egui::pos2(r.left() + 36.0, r.top()),
+                        egui::pos2((r.right() - 8.0).max(r.left() + 40.0), r.bottom()),
+                    );
+                    paint_fitted_label(
+                        ui.painter(),
+                        lbl_r,
+                        label,
+                        if active || page == 7 {
+                            ui_kit::medium_in(ctx, 12.0)
+                        } else {
+                            FontId::proportional(12.0)
+                        },
+                        txt_col,
+                    );
+                }
+                ui_kit::tab_focus_ring(ui, &resp, r, nav_item_r, active);
+                let resp = if mini_nav {
+                    resp.on_hover_text(label)
+                } else {
+                    resp
+                };
                 if resp.clicked() {
                     if page == 7 {
                         actions.push(BackstageAction::GoHome);
@@ -255,47 +275,69 @@ pub(crate) fn show_backstage(
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(&name)
-                                    .font(ui_kit::medium_in(ctx, 15.0))
-                                    .color(bs_pal.text),
-                            );
+                            ui.add_space(6.0);
                             let path = bs
                                 .wb_path
                                 .as_ref()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| pick("未保存", "Unsaved").into());
-                            ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(if i18n::is_en() {
-                                    format!(
-                                        "Sheets: {}    Cells: {}    External Links: {}",
-                                        bs.sheet_count, bs.cell_count, bs.link_count
-                                    )
-                                } else {
-                                    format!(
-                                        "工作表：{} 张    单元格：{} 个    外部链接：{}",
-                                        bs.sheet_count, bs.cell_count, bs.link_count
-                                    )
-                                })
-                                .size(12.0),
-                            );
-                            if let Some(size_txt) = bs.file_size_txt.as_deref() {
-                                ui.label(
-                                    egui::RichText::new(if i18n::is_en() {
-                                        format!("File Size: {size_txt}")
-                                    } else {
-                                        format!("文件大小：{size_txt}")
-                                    })
-                                    .size(12.0),
-                                );
-                            }
-                            ui.add_space(8.0);
-                            ui.separator();
+                            ui_kit::dialog_card_frame(bs_pal)
+                                .inner_margin(egui::Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.label(
+                                        egui::RichText::new(&name)
+                                            .font(ui_kit::medium_in(ctx, 14.0))
+                                            .color(bs_pal.text),
+                                    );
+                                    ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
+                                    ui.add_space(4.0);
+                                    ui_kit::hairline(ui);
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 16.0;
+                                        ui.label(
+                                            egui::RichText::new(if i18n::is_en() {
+                                                format!("Sheets: {}", bs.sheet_count)
+                                            } else {
+                                                format!("工作表：{} 张", bs.sheet_count)
+                                            })
+                                            .size(12.0)
+                                            .color(bs_pal.text),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(if i18n::is_en() {
+                                                format!("Cells: {}", bs.cell_count)
+                                            } else {
+                                                format!("单元格：{} 个", bs.cell_count)
+                                            })
+                                            .size(12.0)
+                                            .color(bs_pal.text),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(if i18n::is_en() {
+                                                format!("External Links: {}", bs.link_count)
+                                            } else {
+                                                format!("外部链接：{}", bs.link_count)
+                                            })
+                                            .size(12.0)
+                                            .color(bs_pal.text),
+                                        );
+                                        if let Some(size_txt) = bs.file_size_txt.as_deref() {
+                                            ui.label(
+                                                egui::RichText::new(if i18n::is_en() {
+                                                    format!("File Size: {size_txt}")
+                                                } else {
+                                                    format!("文件大小：{size_txt}")
+                                                })
+                                                .size(12.0)
+                                                .color(bs_pal.text),
+                                            );
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
                             dlg_section(ui, pick("版本与文档管理", "Versions & Document Management"));
                             ui.horizontal_wrapped(|ui| {
                                 if ui_kit::secondary_button(ui, pick("本地备份中心…", "Backup Center…")).clicked() {
@@ -952,7 +994,7 @@ pub(crate) fn show_options_dialog(
                                     ui.painter(),
                                     label_r,
                                     accent.label(),
-                                    ui_kit::medium_in(ctx, 11.5),
+                                    ui_kit::medium_in(ctx, 12.0),
                                     pal.text,
                                 );
                                 ui_kit::a11y_name(&resp, accent.label(), true, Some(selected));
@@ -1138,20 +1180,20 @@ pub(crate) fn show_options_dialog(
                             let selected = cur_density == code;
                             let btn_w = if i18n::is_en() { 86.0 } else { 64.0 };
                             let (btn_rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
+                            let hov = ui_kit::anim_hover(ctx, resp.id.with("dens_hov"), !selected && resp.hovered());
                             let fill = if selected {
                                 pal.accent_tint
-                            } else if resp.hovered() {
-                                pal.hover
                             } else {
-                                pal.card_bg
+                                ui_kit::lerp_color(pal.card_bg, pal.hover, hov)
                             };
+                            let ctrl_r = f32::from(crate::tokens::surface::CONTROL_R);
                             ui.painter().rect(
                                 btn_rect,
-                                5.0,
+                                ctrl_r,
                                 fill,
                                 Stroke::new(
                                     if selected { 1.5_f32 } else { 1.0_f32 },
@@ -1172,7 +1214,7 @@ pub(crate) fn show_options_dialog(
                                 true,
                                 Some(selected),
                             );
-                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            ui_kit::focus_ring(ui, &resp, btn_rect, ctrl_r);
                             if resp.clicked() && !selected {
                                 opts.prefs.grid_density = code;
                                 prefs_dirty = true;

@@ -1137,7 +1137,7 @@ impl SheetApp {
             anchor.x.clamp(screen.left() + 4.0, (screen.right() - menu_w - 8.0).max(4.0)),
             anchor.y.clamp(screen.top() + 4.0, (screen.bottom() - 56.0).max(screen.top() + 4.0)),
         );
-        let avail_h = (screen.bottom() - pos.y - 28.0).max(160.0);
+        let avail_h = (screen.bottom() - pos.y - 60.0).max(160.0);
 
         let mut act: Option<FileMenuAction> = None;
         let mut active_sub = ctx.data_mut(|d| d.get_temp::<u8>(sub_id).unwrap_or(0));
@@ -1196,7 +1196,7 @@ impl SheetApp {
                             row_idx += 1;
                             let is_kb = kb_cell.get() == Some(my_idx);
                             let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 26.0),
+                                Vec2::new(ui.available_width(), 24.0),
                                 Sense::click(),
                             );
                             if resp.hovered() {
@@ -1209,14 +1209,13 @@ impl SheetApp {
                                 ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
                             };
                             if bg != Color32::TRANSPARENT {
-                                ui.painter().rect_filled(r, 5.0, bg);
+                                ui.painter().rect_filled(r, f32::from(crate::tokens::surface::CONTROL_R), bg);
                             }
-                            ui_icons::draw_excel(
+                            ui_icons::draw_mono(
                                 ui.painter(),
                                 Rect::from_center_size(egui::pos2(r.left() + 14.0, r.center().y), Vec2::splat(15.0)),
                                 icon,
                                 pal.text,
-                                true,
                             );
                             let sc_w = if !shortcut.is_empty() {
                                 let sc_g = ui.painter().layout_no_wrap(
@@ -1253,7 +1252,7 @@ impl SheetApp {
                                 .anchor_size(egui::pos2(r.left() + 30.0, r.center().y), lg.size())
                                 .min;
                             ui.painter_at(r).galley(lpos, lg, pal.text);
-                            ui_kit::focus_ring(ui, &resp, r, 5.0);
+                            ui_kit::focus_ring(ui, &resp, r, f32::from(crate::tokens::surface::CONTROL_R));
                             ui_kit::a11y_role(&resp, label, egui::accesskit::Role::MenuItem, None);
                             if clipped {
                                 resp.on_hover_text(label)
